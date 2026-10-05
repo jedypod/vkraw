@@ -1,3 +1,5 @@
 //! Scene-linear color math, independent of raw and output codecs.
+pub mod camera;
+pub mod gamut;
 pub mod matrix;
 pub mod temperature;
