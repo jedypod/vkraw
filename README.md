@@ -1,7 +1,7 @@
 # vkdemosaic
 
-Rust camera-raw development utility. The CPU baseline targets Linux, Windows,
-and macOS; Vulkan and log JPEG XL are subsequent milestones.
+Rust camera-raw development utility with CPU and Vulkan GDWI processing for
+Linux, Windows, and macOS. Log JPEG XL is a subsequent milestone.
 
 Processing: decode/normalize -> interpolation transfer -> GDWI -> inverse
 transfer -> white balance -> highlight reconstruction -> gamut -> half EXR.
