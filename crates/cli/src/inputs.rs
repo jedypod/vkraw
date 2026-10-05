@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use std::{
     cmp::Ordering,
     collections::HashSet,
-    path::{Path, PathBuf},
+    path::Path,
 };
 use vkdemosaic_core::scheduling::Job;
 pub fn natural(a: &str, b: &str) -> Ordering {
@@ -42,40 +42,10 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     }
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
-pub fn discover(paths: &[PathBuf], patterns: &[String], lists: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    let mut paths = paths.to_vec();
-    for pattern in patterns {
-        let matched: Vec<_> = glob::glob(pattern)?.collect::<std::result::Result<_, _>>()?;
-        ensure!(!matched.is_empty(), "glob matched no files: {pattern}");
-        paths.extend(matched);
-    }
-    for list in lists {
-        let text = std::fs::read_to_string(list)?;
-        let parent = list.parent().unwrap_or(Path::new("."));
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let p = PathBuf::from(line);
-            paths.push(if p.is_absolute() { p } else { parent.join(p) });
-        }
-    }
-    let cwd = std::env::current_dir()?;
-    let mut unique = HashSet::new();
-    let mut paths: Vec<_> = paths
-        .into_iter()
-        .map(|p| {
-            p.canonicalize()
-                .unwrap_or_else(|_| if p.is_absolute() { p } else { cwd.join(p) })
-        })
-        .filter(|p| unique.insert(p.clone()))
-        .collect();
-    paths.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
-    ensure!(
-        !paths.is_empty(),
-        "no inputs; supply paths, --glob or --files-from"
-    );
-    Ok(paths)
-}
+mod discovery;
+pub use discovery::{DiscoveredInput, discover};
 pub fn jobs(
-    inputs: &[PathBuf],
+    inputs: &[DiscoveredInput],
     output: Option<&Path>,
     directory: Option<&Path>,
     overwrite: bool,
@@ -88,7 +58,8 @@ pub fn jobs(
     let mut names = HashSet::new();
     let mut jobs = Vec::new();
     let mut skipped = 0;
-    for input in inputs {
+    for discovered in inputs {
+        let input = &discovered.path;
         let output = if let Some(p) = output {
             p.to_owned()
         } else {
@@ -107,7 +78,7 @@ pub fn jobs(
         let absolute = output
             .canonicalize()
             .unwrap_or(std::env::current_dir()?.join(&output));
-        ensure!(!inputs.contains(&absolute), "output would replace an input");
+        ensure!(!inputs.iter().any(|i| i.path == absolute), "output would replace an input");
         if output.exists() {
             if skip {
                 skipped += 1;
@@ -166,9 +137,14 @@ mod tests {
         let a = d.path().join("one.DNG");
         std::fs::write(&a, []).unwrap();
         assert_eq!(
-            discover(&[a.clone(), a.clone()], &[], &[]).unwrap().len(),
+            discover(&[a.clone(), a.clone()], &[]).unwrap().len(),
             1
         );
-        assert!(jobs(&[a, d.path().join("one.NEF")], None, None, false, false).is_err());
+        let b = d.path().join("one.NEF");
+        std::fs::write(&b, []).unwrap();
+        assert!(jobs(&discover(&[a,b], &[]).unwrap(), None, None, false, false).is_err());
     }
 }
+
+#[cfg(test)]
+mod discovery_tests;

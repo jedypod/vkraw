@@ -11,6 +11,11 @@ use rawler::{
 use rayon::prelude::*;
 use std::{collections::BTreeMap, path::Path};
 
+/// Extensions recognized by rawler (uppercase); callers may match case-insensitively.
+pub fn supported_extensions() -> &'static [&'static str] {
+    rawler::decoders::supported_extensions()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CameraMetadata {
     pub make: String,

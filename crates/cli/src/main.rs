@@ -23,8 +23,6 @@ struct Cli {
     #[arg(value_name = "RAW")]
     paths: Vec<PathBuf>,
     #[arg(long,action=clap::ArgAction::Append)]
-    glob: Vec<String>,
-    #[arg(long,action=clap::ArgAction::Append)]
     files_from: Vec<PathBuf>,
     #[arg(long, conflicts_with = "out_dir")]
     output: Option<PathBuf>,
@@ -81,7 +79,7 @@ struct Cli {
     fail_fast: bool,
 }
 fn convert(c: Cli) -> Result<()> {
-    let paths = inputs::discover(&c.paths, &c.glob, &c.files_from)?;
+    let paths = inputs::discover(&c.paths, &c.files_from)?;
     let (jobs, skipped) = inputs::jobs(
         &paths,
         c.output.as_deref(),
@@ -225,7 +223,7 @@ fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::Comput
 }
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    if cli.paths.is_empty() && cli.files_from.is_empty() && cli.glob.is_empty() {
+    if cli.paths.is_empty() && cli.files_from.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
     }
