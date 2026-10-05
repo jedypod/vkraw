@@ -42,7 +42,7 @@ struct Cli {
         help = "Crop to the DNG active area; default includes all decoded sensor pixels"
     )]
     crop_active_area: bool,
-    #[arg(long, default_value = "gdwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()))]
+    #[arg(long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()))]
     algorithm: String,
     #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
     demosaic_transfer: String,
@@ -317,6 +317,7 @@ mod tests {
     #[test]
     fn scheduling_defaults_and_overrides_parse() {
         let defaults = Cli::try_parse_from(["vkdemosaic", "frame.DNG"]).unwrap();
+        assert_eq!(defaults.algorithm, "dwi");
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(
             defaults.memory_limit,

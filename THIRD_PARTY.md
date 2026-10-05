@@ -4,7 +4,7 @@ The initial repository's MIT LICENSE is preserved. Final project licensing is
 deferred, and all workspace packages disable publishing. The ART-derived module
 has its own GPL-3.0-or-later notice; the assembled program includes that code.
 
-- GDWI is ported from Jed Smith's demosaic-rs `gdwi.rs`, `mdwi_gf.rs`, and
+- DWI interpolation (equations 1–13, `post=0`) and GDWI are ported from Jed Smith's demosaic-rs `gdwi.rs`, `mdwi_gf.rs`, and
   `dwi.rs`. Green follows Wang & Jeon (2015), DOI 10.1109/LSP.2015.2458934;
   chroma follows Lu & Tan (2003), DOI 10.1109/TIP.2003.816004. Reference parity
   uses the linear demosaic transfer. The default sRGB wrapper changes the result.

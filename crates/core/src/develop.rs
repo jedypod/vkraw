@@ -43,7 +43,7 @@ impl Default for DevelopOptions {
     fn default() -> Self {
         Self {
             raw_bayer: None,
-            algorithm: &algorithms::GDWI,
+            algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
             highlight: &highlight::BLEND,

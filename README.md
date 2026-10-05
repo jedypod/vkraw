@@ -1,9 +1,9 @@
 # vkdemosaic
 
-Rust camera-raw development utility with CPU and Vulkan GDWI processing for
+Rust camera-raw development utility with CPU and Vulkan DWI/GDWI processing for
 Linux, Windows, and macOS. Log JPEG XL is a subsequent milestone.
 
-Processing: decode/normalize -> interpolation transfer -> GDWI -> inverse
+Processing: decode/normalize -> interpolation transfer -> demosaic -> inverse
 transfer -> white balance -> highlight reconstruction -> gamut -> half EXR.
 
 Development proceeds through small, dependent draft pull requests. Branches and
@@ -97,10 +97,13 @@ is applied when writing; both source rectangles and the selected output crop
 are recorded in metadata. The camera default crop is retained as metadata.
 Unsupported sensors and invalid crop metadata fail clearly.
 
-Default GDWI demosaics camera-native samples inside a signed, extended sRGB
+Default DWI (Lu & Tan, interpolation only) demosaics camera-native samples inside a signed, extended sRGB
 wrapper. The curve is applied to Bayer samples, then inverted on all RGB planes.
 Negative samples and values above one survive. Select `--demosaic-transfer linear`
-for the supplied GDWI reference behavior. Curves are independent Rust registrations,
+for the supplied interpolation reference behavior. Select `--algorithm gdwi` for
+Wang & Jeon's eight-direction green interpolation; DWI uses four directions,
+with the same diagonal and axial chroma stages. DWI omits the paper's median
+post-processing, preserving measured photosites and efficient local processing. Curves are independent Rust registrations,
 and interpolation-domain types cannot enter linear color stages accidentally.
 
 White balance follows the inverse transfer. Choose `--white-balance as-shot`
@@ -197,7 +200,7 @@ CPU for the batch. Explicit `vulkan` reports failures instead of falling back.
 A CPU-only CLI build is available with
 `cargo build --release -p vkdemosaic --no-default-features --locked`.
 
-Vulkan executes GDWI's green, diagonal chroma, and axial chroma passes on planar
+Vulkan executes DWI/GDWI green, diagonal chroma, and axial chroma passes on planar
 f32 buffers. The same core transfer wrapper surrounds either backend. Transfer
 encoding/inversion, white balance, highlights, gamut conversion and EXR encoding
 currently run on CPU. Pipeline reservations also cover device buffers and readback.
