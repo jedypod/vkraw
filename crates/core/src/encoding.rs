@@ -76,7 +76,7 @@ impl Default for ExrSettings {
             compression: ExrCompression::Dwaa,
             dwa_level: 45.,
             overwrite: false,
-            parallel_blocks: 4,
+            parallel_blocks: 8,
         }
     }
 }

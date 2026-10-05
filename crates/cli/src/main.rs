@@ -65,7 +65,7 @@ struct Convert {
     dwa_level: f32,
     #[arg(
         long,
-        default_value_t = 4,
+        default_value_t = 8,
         help = "Maximum EXR blocks compressed together on the shared pool"
     )]
     encode_blocks: usize,

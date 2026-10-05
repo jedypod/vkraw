@@ -98,7 +98,7 @@ cap: rawler's parser/decoder temporaries, memory mappings, allocator behavior,
 Rayon stacks, runtime libraries, and operating-system caches can add overhead.
 Decode probing also allocates third-party metadata before frame admission.
 
-One Rayon pool serves compute work and EXR packing/compression. At most four
+One Rayon pool serves compute work and EXR packing/compression. At most eight
 EXR blocks are processed together by default; `--encode-blocks N` adjusts this
 bound (use 1 for sequential encoding). Completed batches are written in scanline
 order. Reservations include codec scratch for the configured block limit and
