@@ -219,19 +219,39 @@ pub fn compile(
     wb: &WhiteBalance,
     gamut: Option<&Gamut>,
 ) -> Result<([f32; 3], Matrix)> {
-    let profile = if gamut.is_some() || matches!(wb, WhiteBalance::Temperature { .. }) {
+    let shot_xy = matches!(wb, WhiteBalance::AsShot)
+        && !meta.tags.contains_key(&50728)
+        && meta.tags.contains_key(&50729);
+    let profile = if gamut.is_some() || matches!(wb, WhiteBalance::Temperature { .. }) || shot_xy {
         Some(CameraProfile::from_metadata(meta)?)
     } else {
         None
     };
     let requested = match wb {
         WhiteBalance::Temperature { kelvin, tint } => Some(temperature::white(*kelvin, *tint)?),
+        WhiteBalance::AsShot if shot_xy => {
+            let v = &meta.tags[&50729];
+            ensure!(v.len() == 2, "invalid AsShotWhiteXY");
+            Some([v[0], v[1]])
+        }
         _ => None,
     };
     let gains = match wb {
-        WhiteBalance::AsShot => normalize_gains(meta.as_shot_gains.context(
-            "missing as-shot white balance; select --white-balance none or explicit gains",
-        )?)?,
+        WhiteBalance::AsShot => {
+            if shot_xy {
+                profile
+                    .as_ref()
+                    .unwrap()
+                    .gains_for_white(requested.unwrap())?
+            } else if let Some(n) = meta.tags.get(&50728) {
+                ensure!(n.len() == 3, "invalid AsShotNeutral");
+                normalize_gains([1. / n[0], 1. / n[1], 1. / n[2]])?
+            } else {
+                normalize_gains(meta.as_shot_gains.context(
+                    "missing as-shot white balance; select --white-balance none or explicit gains",
+                )?)?
+            }
+        }
         WhiteBalance::None => [1.; 3],
         WhiteBalance::Gains(g) => normalize_gains(*g)?,
         WhiteBalance::Temperature { .. } => profile

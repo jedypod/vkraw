@@ -162,18 +162,17 @@ pub fn load(path: &Path) -> Result<RawFrame> {
         3 => raw.whitelevel.0[pattern.channel(x, y)],
         _ => raw.whitelevel.0[(y % 2) * 2 + x % 2],
     } as f32;
-    let delta = |tag, index, length| -> Result<Option<&Vec<f64>>> {
+    let delta = |tag, length| -> Result<Option<&Vec<f64>>> {
         if let Some(v) = metadata.tags.get(&tag) {
             ensure!(v.len() == length, "invalid black-level delta dimensions");
             ensure!(v.iter().all(|x| x.is_finite()), "invalid black-level delta");
-            let _ = index;
             Ok(Some(v))
         } else {
             Ok(None)
         }
     };
-    let dh = delta(50715, 0, active.width)?;
-    let dv = delta(50716, 0, active.height)?;
+    let dh = delta(50715, active.width)?;
+    let dv = delta(50716, active.height)?;
     let black_at = |x: usize, y: usize| {
         // DNG repeat pattern is anchored at the active-area origin.
         let bx = (x + black.width - active.x % black.width) % black.width;
@@ -193,12 +192,30 @@ pub fn load(path: &Path) -> Result<RawFrame> {
     };
     ensure!(length == size.pixels(), "decoded sample count mismatch");
     // Validate before allocating. rawler already applies DNG LinearizationTable.
-    for y in 0..size.height {
-        for x in 0..size.width {
+    let mut max_black = f32::NEG_INFINITY;
+    for y in active.y..active.y + active.height {
+        for x in active.x..active.x + active.width {
             ensure!(
                 white(x, y) > black_at(x, y),
                 "white level is not above black level"
             );
+            max_black = max_black.max(black_at(x, y));
+        }
+    }
+    // DNG chapter 5 uses the maximum computed black level of the sample
+    // plane. A single scalar preserves camera-channel ratios. For cameras
+    // exposing differing white levels, use the highest as the scale reference
+    // and retain the actual minimum clipping point separately for each color.
+    let scale = raw.whitelevel.0.iter().copied().max().unwrap() as f32 - max_black;
+    ensure!(
+        scale.is_finite() && scale > 0.,
+        "invalid normalization scale"
+    );
+    let mut clipping = [f32::INFINITY; 3];
+    for y in active.y..active.y + active.height {
+        for x in active.x..active.x + active.width {
+            let c = pattern.channel(x, y);
+            clipping[c] = clipping[c].min((white(x, y) - black_at(x, y)) / scale);
         }
     }
     let plane = Plane::from_fn(size, |x, y| {
@@ -207,7 +224,7 @@ pub fn load(path: &Path) -> Result<RawFrame> {
             RawImageData::Float(v) => v[y * size.width + x],
         };
         let black = black_at(x, y);
-        (sample - black) / (white(x, y) - black)
+        normalize_sample(sample, black, scale)
     });
     let mut orientation = raw.orientation.to_u16();
     if (orientation == 0 || orientation == 1)
@@ -224,7 +241,21 @@ pub fn load(path: &Path) -> Result<RawFrame> {
         } else {
             orientation as u8
         }),
-        clipping: [1.; 3],
+        clipping,
         metadata,
     })
+}
+fn normalize_sample(sample: f32, black: f32, scale: f32) -> f32 {
+    (sample - black) / scale
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn normalization_retains_sign_headroom_and_channel_ratios() {
+        assert_eq!(normalize_sample(9., 10., 100.), -0.01);
+        assert_eq!(normalize_sample(210., 10., 100.), 2.);
+        assert_eq!(normalize_sample(60., 10., 100.), 0.5);
+        assert_eq!(normalize_sample(61., 11., 100.), 0.5);
+    }
 }
