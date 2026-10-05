@@ -164,7 +164,7 @@ fn bounded_parallel_encoding_preserves_serial_bytes_for_all_codecs_and_orientati
         for orientation in 1..=8 {
             let serial = dir.path().join("serial.exr");
             let parallel = dir.path().join("parallel.exr");
-            for (path, parallel_blocks) in [(&serial, 1), (&parallel, 4)] {
+            for (path, parallel_blocks) in [(&serial, Some(1)), (&parallel, None)] {
                 pool.install(|| {
                     encoding::write(
                         path,
@@ -223,7 +223,7 @@ fn invalid_block_limits_and_samples_do_not_create_files() {
             Rect::full(size),
             Orientation(1),
             &ExrSettings {
-                parallel_blocks: 0,
+                parallel_blocks: Some(0),
                 ..Default::default()
             },
             &Metadata::new(),

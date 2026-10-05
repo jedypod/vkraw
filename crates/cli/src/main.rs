@@ -70,10 +70,9 @@ struct Convert {
     dwa_level: f32,
     #[arg(
         long,
-        default_value_t = 8,
-        help = "Maximum EXR blocks compressed together on the shared pool"
+        help = "Maximum concurrent EXR blocks; default adapts to CPU workers and memory budget"
     )]
-    encode_blocks: usize,
+    encode_blocks: Option<usize>,
     #[arg(long,default_value="4GiB",value_parser=inputs::bytes)]
     memory_limit: usize,
     #[arg(long, default_value_t = 4)]
@@ -163,12 +162,15 @@ fn convert(c: Convert) -> Result<()> {
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
     let backend = select_backend(&c.backend)?;
     eprintln!(
-        "{} frames, {skipped} skipped; {}, {} threads, {} MiB budget, {} in flight",
+        "{} frames, {skipped} skipped; {}, {} threads, {} MiB budget, {} in flight; encoder blocks {}",
         jobs.len(),
         backend.name(),
         schedule.threads,
         schedule.memory_limit / 1048576,
-        schedule.max_inflight
+        schedule.max_inflight,
+        settings
+            .parallel_blocks
+            .map_or_else(|| "auto".into(), |n| n.to_string())
     );
     let report = scheduling::run(&jobs, &options, &settings, &schedule, backend.as_ref())?;
     let mut failures = 0;
@@ -267,5 +269,49 @@ fn main() -> std::process::ExitCode {
             eprintln!("error: {e:#}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scheduling_defaults_and_overrides_parse() {
+        let Command::Convert(defaults) =
+            Cli::try_parse_from(["vkdemosaic", "convert", "frame.DNG"])
+                .unwrap()
+                .command
+        else {
+            panic!("convert expected")
+        };
+        assert_eq!(defaults.encode_blocks, None);
+        assert_eq!(
+            defaults.memory_limit,
+            ScheduleOptions::default().memory_limit
+        );
+        assert_eq!(defaults.max_inflight, 4);
+        assert_eq!(defaults.threads, None);
+        let Command::Convert(explicit) = Cli::try_parse_from([
+            "vkdemosaic",
+            "convert",
+            "frame.DNG",
+            "--encode-blocks",
+            "16",
+            "--threads",
+            "8",
+            "--memory-limit",
+            "1GiB",
+            "--max-inflight",
+            "12",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("convert expected")
+        };
+        assert_eq!(explicit.encode_blocks, Some(16));
+        assert_eq!(explicit.memory_limit, 1024 * 1024 * 1024);
+        assert_eq!(explicit.max_inflight, 12);
+        assert_eq!(explicit.threads, Some(8));
     }
 }

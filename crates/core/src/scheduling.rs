@@ -143,20 +143,62 @@ pub fn estimate(
         .checked_add(options.highlight.requirements().scratch_bytes_per_pixel)
         .context("scratch overflow")?;
     let per_pixel = 4usize.checked_add(extra).context("scratch overflow")?;
+    // Scheduled settings are already resolved: do not initialize Rayon's global
+    // pool from the decoder/control thread while estimating their reservation.
+    let threads = settings
+        .parallel_blocks
+        .unwrap_or_else(rayon::current_num_threads);
+    let codec_bytes = settings
+        .compression
+        .allowance(size, settings.block_limit(size, threads)?)?;
     size.pixels()
         .checked_mul(per_pixel)
         .and_then(|n| n.checked_add(working))
         .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
-        .and_then(|n| {
-            n.checked_add(
-                settings
-                    .compression
-                    .allowance(size, settings.parallel_blocks)
-                    .ok()?,
-            )
-        })
+        .and_then(|n| n.checked_add(codec_bytes))
         .and_then(|n| n.checked_add(8 * 1024 * 1024))
         .context("resource estimate overflows")
+}
+// Keep up to three stages overlapped when the budget permits. Automatic mode
+// spends the remaining per-frame allowance on compression workers. Explicit
+// limits are capped to available work/workers, but never reduced for the budget.
+fn resolve_frame_settings(
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    overlap: usize,
+    backend: &dyn ComputeBackend,
+) -> Result<(ExrSettings, usize)> {
+    let limit = settings.block_limit(size, schedule.threads)?;
+    let mut resolved = settings.clone();
+    resolved.parallel_blocks = Some(1);
+    let minimum = estimate(size, file_bytes, options, &resolved, backend)?;
+    let blocks = if settings.parallel_blocks.is_some() {
+        limit
+    } else {
+        let block_bytes = settings.compression.allowance(size, 1)? - 2 * 1024 * 1024;
+        let base = minimum - block_bytes;
+        (1..=overlap.clamp(1, 3))
+            .rev()
+            .find_map(|frames| {
+                let available = (schedule.memory_limit / frames).checked_sub(base)?;
+                let fit = (available / block_bytes).min(limit);
+                (fit > 0).then_some(fit)
+            })
+            .unwrap_or(1)
+    };
+    resolved.parallel_blocks = Some(blocks);
+    // Resolve outside the pool, but estimate using the same worker count that
+    // will encode this frame rather than the unrelated global Rayon pool.
+    let bytes = minimum
+        .checked_add(
+            settings.compression.allowance(size, blocks)?
+                - settings.compression.allowance(size, 1)?,
+        )
+        .context("resource estimate overflows")?;
+    Ok((resolved, bytes))
 }
 fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     match catch_unwind(AssertUnwindSafe(f)) {
@@ -172,7 +214,7 @@ pub fn run(
     backend: &dyn ComputeBackend,
 ) -> Result<BatchReport> {
     ensure!(
-        settings.parallel_blocks > 0,
+        settings.parallel_blocks != Some(0),
         "parallel EXR block limit must be positive"
     );
     ensure!(
@@ -215,26 +257,41 @@ pub fn run(
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     let file_bytes = usize::try_from(std::fs::metadata(&job.input)?.len())?;
                     let size = raw::probe(&job.input)?;
-                    let bytes = match size {
-                        Some(size) => estimate(size, file_bytes, options, settings, backend)?,
-                        None => schedule.memory_limit,
+                    let (frame_settings, bytes) = match size {
+                        Some(size) => resolve_frame_settings(
+                            size,
+                            file_bytes,
+                            options,
+                            settings,
+                            schedule,
+                            jobs.len().min(schedule.max_inflight),
+                            backend,
+                        )?,
+                        None => (settings.clone(), schedule.memory_limit),
                     };
                     let lease = budget.acquire(bytes, size.is_none())?;
                     let start = Instant::now();
                     let frame = pool.install(|| raw::load(&job.input))?;
-                    let actual =
-                        estimate(frame.mosaic.size(), file_bytes, options, settings, backend)?;
+                    let (frame_settings, actual) = resolve_frame_settings(
+                        frame.mosaic.size(),
+                        file_bytes,
+                        options,
+                        &frame_settings,
+                        schedule,
+                        1,
+                        backend,
+                    )?;
                     ensure!(
                         actual <= lease.bytes,
                         "decoded frame requires {actual} bytes; admitted estimate was {}",
                         lease.bytes
                     );
-                    Ok((frame, lease, start.elapsed()))
+                    Ok((frame, lease, start.elapsed(), frame_settings))
                 });
                 match decoded {
-                    Ok((frame, lease, decode_time)) => {
+                    Ok((frame, lease, decode_time, frame_settings)) => {
                         if decoded_tx
-                            .send((index, job, frame, lease, decode_time))
+                            .send((index, job, frame, lease, decode_time, frame_settings))
                             .is_err()
                         {
                             break;
@@ -247,7 +304,7 @@ pub fn run(
         let tx = report_tx.clone();
         let failure = &record_failure;
         scope.spawn(move || {
-            for (index, job, frame, lease, decode_time) in decoded_rx {
+            for (index, job, frame, lease, decode_time, frame_settings) in decoded_rx {
                 let developed = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     pool.install(|| develop::develop(frame, options, backend))
@@ -255,7 +312,7 @@ pub fn run(
                 match developed {
                     Ok(frame) => {
                         if processed_tx
-                            .send((index, job, frame, lease, decode_time))
+                            .send((index, job, frame, lease, decode_time, frame_settings))
                             .is_err()
                         {
                             break;
@@ -268,7 +325,7 @@ pub fn run(
         let tx = report_tx.clone();
         let failure = &record_failure;
         scope.spawn(move || {
-            for (index, job, mut frame, _lease, decode) in processed_rx {
+            for (index, job, mut frame, _lease, decode, frame_settings) in processed_rx {
                 let start = Instant::now();
                 frame
                     .metadata
@@ -279,6 +336,10 @@ pub fn run(
                 frame
                     .metadata
                     .insert("dwaa-level".into(), settings.dwa_level.to_string());
+                frame.metadata.insert(
+                    "encoder-blocks".into(),
+                    frame_settings.parallel_blocks.unwrap().to_string(),
+                );
                 let result = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     pool.install(|| {
@@ -287,7 +348,7 @@ pub fn run(
                             &frame.rgb,
                             frame.crop,
                             frame.orientation,
-                            settings,
+                            &frame_settings,
                             &frame.metadata,
                             options.gamut.as_ref(),
                         )
@@ -341,6 +402,129 @@ mod tests {
             inflight: count,
             cancel: Arc::new(AtomicBool::new(false)),
         })
+    }
+    #[test]
+    fn automatic_blocks_follow_workers_budget_and_frame_count() {
+        let size = Size::new(3464, 2304).unwrap();
+        let options = DevelopOptions::default();
+        let settings = ExrSettings::default();
+        let mut schedule = ScheduleOptions {
+            threads: 32,
+            ..Default::default()
+        };
+        assert_eq!(schedule.memory_limit, 4usize * 1024 * 1024 * 1024);
+        // Deliberately resolve from a different pool than the scheduled workers.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (resolved, bytes) = pool
+            .install(|| {
+                resolve_frame_settings(
+                    size,
+                    24 * 1024 * 1024,
+                    &options,
+                    &settings,
+                    &schedule,
+                    4,
+                    &CpuBackend,
+                )
+            })
+            .unwrap();
+        assert_eq!(resolved.parallel_blocks, Some(32));
+        assert!(bytes * 3 <= schedule.memory_limit);
+        let block_bytes = settings.compression.allowance(size, 1).unwrap() - 2 * 1024 * 1024;
+        let base = bytes - settings.compression.allowance(size, 32).unwrap() + 2 * 1024 * 1024;
+        schedule.memory_limit = (base + 7 * block_bytes) * 3;
+        let (resolved, bytes) = resolve_frame_settings(
+            size,
+            24 * 1024 * 1024,
+            &options,
+            &settings,
+            &schedule,
+            4,
+            &CpuBackend,
+        )
+        .unwrap();
+        assert_eq!(resolved.parallel_blocks, Some(7));
+        assert_eq!(bytes * 3, schedule.memory_limit);
+        let (resolved, _) = resolve_frame_settings(
+            size,
+            24 * 1024 * 1024,
+            &options,
+            &settings,
+            &schedule,
+            1,
+            &CpuBackend,
+        )
+        .unwrap();
+        assert_eq!(resolved.parallel_blocks, Some(32));
+        schedule.memory_limit = base + block_bytes;
+        let (resolved, bytes) = resolve_frame_settings(
+            size,
+            24 * 1024 * 1024,
+            &options,
+            &settings,
+            &schedule,
+            4,
+            &CpuBackend,
+        )
+        .unwrap();
+        assert_eq!(resolved.parallel_blocks, Some(1));
+        assert_eq!(bytes, schedule.memory_limit);
+        schedule.memory_limit -= 1;
+        let (_, bytes) = resolve_frame_settings(
+            size,
+            24 * 1024 * 1024,
+            &options,
+            &settings,
+            &schedule,
+            4,
+            &CpuBackend,
+        )
+        .unwrap();
+        assert!(
+            budget(schedule.memory_limit, 4)
+                .acquire(bytes, false)
+                .is_err()
+        );
+    }
+    #[test]
+    fn explicit_blocks_keep_their_cap_and_small_images_bound_work() {
+        let size = Size::new(3464, 2304).unwrap();
+        let options = DevelopOptions::default();
+        let mut settings = ExrSettings {
+            parallel_blocks: Some(32),
+            ..Default::default()
+        };
+        let schedule = ScheduleOptions {
+            threads: 8,
+            memory_limit: 1,
+            ..Default::default()
+        };
+        let (resolved, bytes) =
+            resolve_frame_settings(size, 0, &options, &settings, &schedule, 4, &CpuBackend)
+                .unwrap();
+        assert_eq!(resolved.parallel_blocks, Some(8));
+        assert!(bytes > schedule.memory_limit); // Explicit mode never silently falls back.
+        settings.parallel_blocks = None;
+        for compression in [
+            encoding::ExrCompression::Dwaa,
+            encoding::ExrCompression::Piz,
+            encoding::ExrCompression::Zip,
+            encoding::ExrCompression::Zips,
+        ] {
+            settings.compression = compression;
+            assert_eq!(
+                settings.block_limit(Size::new(1, 1).unwrap(), 32).unwrap(),
+                1
+            );
+            assert_eq!(settings.block_limit(size, 1).unwrap(), 1);
+        }
+        settings.parallel_blocks = Some(0);
+        assert!(settings.block_limit(size, 32).is_err());
+        settings.parallel_blocks = None;
+        assert!(settings.block_limit(size, 0).is_err());
     }
     #[test]
     fn limits_exclusivity_and_backpressure() {

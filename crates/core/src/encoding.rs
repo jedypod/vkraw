@@ -67,8 +67,30 @@ pub struct ExrSettings {
     pub compression: ExrCompression,
     pub dwa_level: f32,
     pub overwrite: bool,
-    /// Maximum blocks packed/compressed together on the caller's Rayon pool.
-    pub parallel_blocks: usize,
+    /// Maximum concurrent blocks; None lets the scheduler choose from workers and budget.
+    pub parallel_blocks: Option<usize>,
+}
+impl ExrSettings {
+    pub(crate) fn block_limit(&self, size: Size, threads: usize) -> Result<usize> {
+        ensure!(
+            self.parallel_blocks != Some(0),
+            "parallel EXR block limit must be positive"
+        );
+        ensure!(threads > 0, "thread count must be positive");
+        let rows = match self.compression {
+            ExrCompression::Dwaa | ExrCompression::Piz => 32,
+            ExrCompression::Zip => 16,
+            ExrCompression::Zips => 1,
+        };
+        // Either orientation may be exported, so use the larger dimension.
+        let blocks = size.width.max(size.height).div_ceil(rows);
+        Ok(self
+            .parallel_blocks
+            .unwrap_or(threads)
+            .min(threads)
+            .min(blocks)
+            .max(1))
+    }
 }
 impl Default for ExrSettings {
     fn default() -> Self {
@@ -76,7 +98,7 @@ impl Default for ExrSettings {
             compression: ExrCompression::Dwaa,
             dwa_level: 45.,
             overwrite: false,
-            parallel_blocks: 8,
+            parallel_blocks: None,
         }
     }
 }
@@ -92,7 +114,7 @@ pub fn write(
 ) -> Result<()> {
     crop.validate(image.size())?;
     ensure!(
-        settings.parallel_blocks > 0,
+        settings.parallel_blocks != Some(0),
         "parallel EXR block limit must be positive"
     );
     ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
@@ -165,10 +187,7 @@ pub fn write(
         // Use its block API instead, keeping all tasks on the pipeline's pool.
         // Each batch has a fixed bound; no full-image half buffer or unbounded
         // compressed-block queue is created. Results are written in line order.
-        let limit = settings
-            .parallel_blocks
-            .min(rayon::current_num_threads())
-            .max(1);
+        let limit = settings.block_limit(size, rayon::current_num_threads())?;
         block::write(&mut buffered, headers, true, |meta, writer| {
             let mut indices = block::enumerate_ordered_header_block_indices(&meta.headers);
             loop {
