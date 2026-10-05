@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 vkdemosaic-core = { path = "../core" }
+vkdemosaic-vulkan = { path = "../vulkan", optional = true }
 anyhow.workspace = true
 clap.workspace = true
 glob.workspace = true
@@ -15,6 +16,10 @@ rayon.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+default = ["vulkan"]
+vulkan = ["dep:vkdemosaic-vulkan"]
 
 [dev-dependencies]
 tempfile.workspace = true

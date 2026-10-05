@@ -24,6 +24,8 @@ enum Command {
 }
 #[derive(Args)]
 struct Convert {
+    #[arg(long,default_value="auto",value_parser=["auto","cpu","vulkan"])]
+    backend: String,
     #[arg(value_name = "RAW")]
     paths: Vec<PathBuf>,
     #[arg(long,action=clap::ArgAction::Append)]
@@ -142,14 +144,16 @@ fn convert(c: Convert) -> Result<()> {
     }
     let cancellation = schedule.cancellation.clone();
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
+    let backend = select_backend(&c.backend)?;
     eprintln!(
-        "{} frames, {skipped} skipped; CPU, {} threads, {} MiB budget, {} in flight",
+        "{} frames, {skipped} skipped; {}, {} threads, {} MiB budget, {} in flight",
         jobs.len(),
+        backend.name(),
         schedule.threads,
         schedule.memory_limit / 1048576,
         schedule.max_inflight
     );
-    let report = scheduling::run_cpu(&jobs, &options, &settings, &schedule)?;
+    let report = scheduling::run(&jobs, &options, &settings, &schedule, backend.as_ref())?;
     let mut failures = 0;
     for frame in report.frames {
         match frame.result {
@@ -179,6 +183,32 @@ fn convert(c: Convert) -> Result<()> {
         "batch failed ({failures} frame errors)"
     );
     Ok(())
+}
+fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
+    if name == "cpu" {
+        return Ok(Box::new(vkdemosaic_core::backend::CpuBackend));
+    }
+    #[cfg(feature = "vulkan")]
+    {
+        if name == "vulkan" {
+            let gpu = vkdemosaic_vulkan::VulkanBackend::new()?;
+            eprintln!("Vulkan adapter: {}", gpu.adapter_name());
+            return Ok(Box::new(gpu));
+        }
+        let auto = vkdemosaic_vulkan::AutoBackend::new();
+        if let Some(gpu) = &auto.gpu {
+            eprintln!("Vulkan adapter: {}", gpu.adapter_name());
+        }
+        Ok(Box::new(auto))
+    }
+    #[cfg(not(feature = "vulkan"))]
+    {
+        ensure!(
+            name != "vulkan",
+            "this binary was built without Vulkan support"
+        );
+        Ok(Box::new(vkdemosaic_core::backend::CpuBackend))
+    }
 }
 fn main() -> std::process::ExitCode {
     let result = match Cli::parse().command {
