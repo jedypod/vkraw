@@ -1,12 +1,13 @@
 mod inputs;
 use anyhow::{Result, ensure};
 use clap::{CommandFactory, Parser, builder::PossibleValuesParser};
-use std::{path::PathBuf, sync::atomic::Ordering};
+use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
+use vkdemosaic_core::raw::RawSampleMode;
 use vkdemosaic_core::{
     algorithms,
     color::{camera::WhiteBalance, gamut::Gamut},
     develop::{CropMode, DevelopOptions},
-    encoding::{ExrCompression, ExrSettings},
+    encoding::{ExrCompression, ExrSampleType, ExrSettings},
     highlight,
     scheduling::{self, ScheduleOptions},
     transfer,
@@ -25,6 +26,10 @@ struct Cli {
         help = "Raw files, recursive directories, or quoted shell-style globs"
     )]
     paths: Vec<PathBuf>,
+    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="normalized", value_parser=["normalized","sensor"],
+        conflicts_with_all=["algorithm","demosaic_transfer","white_balance","gains","kelvin","tint","highlight","gamut","gamut_file"],
+        help="Export a single Bayer channel, bypassing RGB processing; sensor skips black subtraction and normalization")]
+    raw_bayer: Option<String>,
     #[arg(
         short = 'o',
         long,
@@ -60,8 +65,10 @@ struct Cli {
     gamut: String,
     #[arg(long, conflicts_with = "gamut")]
     gamut_file: Option<PathBuf>,
-    #[arg(long, default_value = "dwaa", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())))]
-    compression: String,
+    #[arg(long, value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())), help="EXR compression; default dwaa (raw Bayer: piz)")]
+    compression: Option<String>,
+    #[arg(long, default_value="half", value_parser=["half","float"], help="EXR sample precision, for RGB and both raw Bayer modes")]
+    sample_type: String,
     #[arg(long, default_value_t = 45.)]
     dwa_level: f32,
     #[arg(
@@ -71,7 +78,7 @@ struct Cli {
     encode_blocks: Option<usize>,
     #[arg(long,default_value="4GiB",value_parser=inputs::bytes)]
     memory_limit: usize,
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 8)]
     max_inflight: usize,
     #[arg(long, help = "CPU workers; default uses all available logical threads")]
     threads: Option<usize>,
@@ -121,7 +128,15 @@ fn convert(c: Cli) -> Result<()> {
     } else {
         Some(Gamut::builtin(&c.gamut)?)
     };
+    let raw_bayer = c.raw_bayer.as_deref().map(|v| {
+        if v == "sensor" {
+            RawSampleMode::Sensor
+        } else {
+            RawSampleMode::Normalized
+        }
+    });
     let options = DevelopOptions {
+        raw_bayer,
         algorithm: algorithms::lookup(&c.algorithm)?,
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
@@ -134,7 +149,16 @@ fn convert(c: Cli) -> Result<()> {
         },
     };
     let settings = ExrSettings {
-        compression: ExrCompression::parse(&c.compression)?,
+        sample_type: if c.sample_type == "float" {
+            ExrSampleType::Float
+        } else {
+            ExrSampleType::Half
+        },
+        compression: ExrCompression::parse(
+            c.compression
+                .as_deref()
+                .unwrap_or(if raw_bayer.is_some() { "piz" } else { "dwaa" }),
+        )?,
         dwa_level: c.dwa_level,
         overwrite: c.overwrite,
         parallel_blocks: c.encode_blocks,
@@ -150,7 +174,11 @@ fn convert(c: Cli) -> Result<()> {
     }
     let cancellation = schedule.cancellation.clone();
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
-    let backend = select_backend(&c.backend)?;
+    let backend = select_backend(if raw_bayer.is_some() {
+        "cpu"
+    } else {
+        &c.backend
+    })?;
     eprintln!(
         "{} frames, {skipped} skipped; {}, {} threads, {} MiB budget, {} in flight; encoder blocks {}",
         jobs.len(),
@@ -176,8 +204,8 @@ fn convert(c: Cli) -> Result<()> {
         .filter(|frame| frame.result.is_err())
         .count();
     eprintln!(
-        "Elapsed {:.3}s; peak reserved {:.1} MiB / {} frames",
-        report.elapsed.as_secs_f64(),
+        "Elapsed {}; peak reserved {:.1} MiB / {} frames",
+        format_duration(report.elapsed),
         report.peak_reserved_bytes as f64 / 1048576.,
         report.peak_inflight
     );
@@ -187,16 +215,23 @@ fn convert(c: Cli) -> Result<()> {
     );
     Ok(())
 }
+fn format_duration(duration: Duration) -> String {
+    if duration < Duration::from_secs(1) {
+        format!("{:.3}ms", duration.as_secs_f64() * 1000.)
+    } else {
+        format!("{:.3}s", duration.as_secs_f64())
+    }
+}
 fn print_frame(frame: &scheduling::FrameReport) {
     match &frame.result {
         Ok(t) => eprintln!(
-            "{} -> {}: decode {:.3}s, demosaic {:.3}s, color {:.3}s, encode {:.3}s",
+            "{} -> {}: decode {}, demosaic {}, color {}, encode {}",
             frame.job.input.display(),
             frame.job.output.display(),
-            t.decode.as_secs_f64(),
-            t.demosaic.as_secs_f64(),
-            t.color.as_secs_f64(),
-            t.encode.as_secs_f64()
+            format_duration(t.decode),
+            format_duration(t.demosaic),
+            format_duration(t.color),
+            format_duration(t.encode)
         ),
         Err(e) => eprintln!("{}: {e:#}", frame.job.input.display()),
     }
@@ -227,8 +262,33 @@ fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::Comput
         Ok(Box::new(vkdemosaic_core::backend::CpuBackend))
     }
 }
+// Optional raw mode accepts both `--raw-bayer sensor` and `--raw-bayer=sensor`.
+// Leave a following positional filename untouched when the mode is omitted.
+fn normalized_cli_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = args.into_iter().peekable();
+    let mut out = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            out.push(arg);
+            out.extend(args);
+            break;
+        }
+        if arg == "--raw-bayer"
+            && args
+                .peek()
+                .is_some_and(|v| v == "normalized" || v == "sensor")
+        {
+            out.push(format!("--raw-bayer={}", args.next().unwrap().to_string_lossy()).into());
+        } else {
+            out.push(arg);
+        }
+    }
+    out
+}
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
@@ -247,6 +307,14 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
     #[test]
+    fn duration_units_change_at_one_second() {
+        assert_eq!(format_duration(Duration::ZERO), "0.000ms");
+        assert_eq!(format_duration(Duration::from_micros(29_500)), "29.500ms");
+        assert_eq!(format_duration(Duration::from_micros(999_999)), "999.999ms");
+        assert_eq!(format_duration(Duration::from_secs(1)), "1.000s");
+        assert_eq!(format_duration(Duration::from_millis(1250)), "1.250s");
+    }
+    #[test]
     fn scheduling_defaults_and_overrides_parse() {
         let defaults = Cli::try_parse_from(["vkdemosaic", "frame.DNG"]).unwrap();
         assert_eq!(defaults.encode_blocks, None);
@@ -254,7 +322,7 @@ mod tests {
             defaults.memory_limit,
             ScheduleOptions::default().memory_limit
         );
-        assert_eq!(defaults.max_inflight, 4);
+        assert_eq!(defaults.max_inflight, 8);
         assert_eq!(defaults.threads, None);
         let explicit = Cli::try_parse_from([
             "vkdemosaic",

@@ -140,3 +140,48 @@ fn prefixless_globs_keep_relative_subdirectories_without_a_root_name() {
     assert!(d.path().join("renders/frame1.exr").is_file());
     assert!(d.path().join("renders/nested/frame2.exr").is_file());
 }
+
+#[test]
+fn raw_modes_default_to_half_and_accept_an_explicit_float_override() {
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    for (mode, precision) in [
+        ("normalized", "half"),
+        ("sensor", "half"),
+        ("sensor", "float"),
+    ] {
+        let output = d.path().join(format!("{mode}-{precision}.exr"));
+        let source = d.path().join("frame.DNG");
+        let mut args: Vec<&std::ffi::OsStr> = vec!["--raw-bayer".as_ref()];
+        if mode == "sensor" {
+            args.push("sensor".as_ref());
+        }
+        args.extend([
+            source.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "--backend".as_ref(),
+            "vulkan".as_ref(),
+        ]);
+        if precision == "float" {
+            args.push("--sample-type".as_ref());
+            args.push("float".as_ref());
+        }
+        let result = run(&args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(log.contains("8 in flight") && log.contains("demosaic 0.000ms"));
+        assert!(!log.contains("Vulkan adapter"));
+        let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
+        assert_eq!(decoded.layer_data.channel_data.list.len(), 1);
+        assert!(match &decoded.layer_data.channel_data.list[0].sample_data {
+            exr::prelude::FlatSamples::F16(_) => precision == "half",
+            exr::prelude::FlatSamples::F32(_) => precision == "float",
+            _ => false,
+        });
+    }
+}
