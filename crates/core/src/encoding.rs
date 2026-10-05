@@ -5,7 +5,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use exr::prelude::*;
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::{BufWriter, Write},
+    path::Path,
+};
 #[derive(Debug, Clone, Copy)]
 pub enum ExrCompression {
     Dwaa,
@@ -136,11 +140,15 @@ pub fn write(
             white: Vec2(g.white_point[0] as f32, g.white_point[1] as f32),
         });
     }
-    output
-        .write()
-        .non_parallel()
-        .to_buffered(temporary.as_file_mut())
-        .with_context(|| format!("encode {}", path.display()))?;
+    {
+        let mut buffered = BufWriter::with_capacity(1024 * 1024, temporary.as_file_mut());
+        output
+            .write()
+            .non_parallel()
+            .to_buffered(&mut buffered)
+            .with_context(|| format!("encode {}", path.display()))?;
+        buffered.flush()?;
+    }
     temporary.as_file().sync_all()?;
     if settings.overwrite {
         temporary.persist(path)?;

@@ -96,10 +96,16 @@ impl Gamut {
                         .all(|(a, b)| (a - b).abs() < 1e-4),
                     "matrix must map RGB white to declared XYZ white with Y=1"
                 );
+                let chromaticities: Option<Vec<_>> = (0..3)
+                    .map(|j| {
+                        let sum = (0..3).map(|i| m[i][j]).sum::<f64>();
+                        (sum.abs() > 1e-12).then_some([m[0][j] / sum, m[1][j] / sum])
+                    })
+                    .collect();
                 Ok(Self {
                     name: c.name,
                     white_point: c.white_point,
-                    primaries: None,
+                    primaries: chromaticities.map(|v| v.try_into().expect("three primaries")),
                     rgb_to_xyz: m,
                     xyz: false,
                 })

@@ -104,6 +104,14 @@ pub fn develop(
     ] {
         metadata.insert(key.into(), value);
     }
+    if let Some(gamut) = &options.gamut {
+        metadata.insert(
+            "gamut-white-point".into(),
+            format!("{:?}", gamut.white_point),
+        );
+        metadata.insert("gamut-rgb-to-xyz".into(), format!("{:?}", gamut.rgb_to_xyz));
+        metadata.insert("gamut-primaries".into(), format!("{:?}", gamut.primaries));
+    }
     Ok(DevelopedFrame {
         rgb,
         crop: frame.crop,
