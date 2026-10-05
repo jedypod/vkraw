@@ -1,0 +1,118 @@
+//! The ordered development pipeline. Only the demosaic stages see encoded data.
+use crate::{
+    algorithms,
+    backend::{ComputeBackend, CpuBackend},
+    color::{
+        camera::{self, WhiteBalance},
+        gamut::Gamut,
+    },
+    encoding::Metadata,
+    highlight,
+    image::{Linear, Orientation, Rect, RgbImage},
+    raw::RawFrame,
+    transfer::{self, DemosaicTransfer},
+};
+use anyhow::Result;
+use std::time::{Duration, Instant};
+
+pub struct DevelopOptions {
+    pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
+    pub demosaic_transfer: &'static dyn DemosaicTransfer,
+    pub white_balance: WhiteBalance,
+    pub highlight: &'static dyn highlight::HighlightReconstruction,
+    pub gamut: Option<Gamut>,
+}
+impl Default for DevelopOptions {
+    fn default() -> Self {
+        Self {
+            algorithm: &algorithms::GDWI,
+            demosaic_transfer: &transfer::SRGB,
+            white_balance: WhiteBalance::AsShot,
+            highlight: &highlight::BLEND,
+            gamut: None,
+        }
+    }
+}
+pub struct DevelopedFrame {
+    pub rgb: RgbImage<Linear>,
+    pub crop: Rect,
+    pub orientation: Orientation,
+    pub metadata: Metadata,
+    pub demosaic_time: Duration,
+    pub color_time: Duration,
+}
+pub fn develop(
+    frame: RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Result<DevelopedFrame> {
+    let (gains, matrix) = camera::compile(
+        &frame.metadata,
+        &options.white_balance,
+        options.gamut.as_ref(),
+    )?;
+    let start = Instant::now();
+    let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
+    let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
+    drop(encoded);
+    let mut rgb = transfer::decode_rgb(encoded_rgb, options.demosaic_transfer);
+    let demosaic_time = start.elapsed();
+    let start = Instant::now();
+    rgb.apply_gains(gains);
+    options.highlight.apply(
+        &mut rgb,
+        std::array::from_fn(|i| frame.clipping[i] * gains[i]),
+    )?;
+    rgb.transform(matrix);
+    rgb.ensure_finite()?;
+    let mut metadata = Metadata::new();
+    for (key, value) in [
+        ("camera/make", frame.metadata.make),
+        ("camera/model", frame.metadata.model),
+        ("algorithm", options.algorithm.name().into()),
+        ("backend", backend.name().into()),
+        ("demosaic-transfer", options.demosaic_transfer.name().into()),
+        (
+            "demosaic-transfer-revision",
+            options.demosaic_transfer.revision().to_string(),
+        ),
+        ("output-transfer", "linear".into()),
+        ("white-balance", format!("{:?}", options.white_balance)),
+        ("rgb-gains", format!("{gains:?}")),
+        ("sensor-clipping", format!("{:?}", frame.clipping)),
+        ("highlight", options.highlight.name().into()),
+        (
+            "gamut",
+            options
+                .gamut
+                .as_ref()
+                .map_or("camera", |g| g.name.as_str())
+                .into(),
+        ),
+        ("camera-to-output-matrix", format!("{matrix:?}")),
+        (
+            "channels",
+            if options.gamut.as_ref().is_some_and(|g| g.xyz) {
+                "R=X G=Y B=Z"
+            } else {
+                "RGB"
+            }
+            .into(),
+        ),
+        ("source-orientation", frame.orientation.0.to_string()),
+        ("source-crop", format!("{:?}", frame.crop)),
+    ] {
+        metadata.insert(key.into(), value);
+    }
+    Ok(DevelopedFrame {
+        rgb,
+        crop: frame.crop,
+        orientation: frame.orientation,
+        metadata,
+        demosaic_time,
+        color_time: start.elapsed(),
+    })
+}
+pub fn develop_cpu(frame: RawFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {
+    develop(frame, options, &CpuBackend)
+}
