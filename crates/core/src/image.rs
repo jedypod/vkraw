@@ -222,15 +222,15 @@ impl RgbImage<Linear> {
         }
     }
     pub fn transform(&mut self, m: [[f64; 3]; 3]) {
+        let m = m.map(|row| row.map(|v| v as f32));
         let [r, g, b] = &mut self.planes;
         r.data_mut()
             .par_iter_mut()
             .zip(g.data_mut().par_iter_mut())
             .zip(b.data_mut().par_iter_mut())
             .for_each(|((r, g), b)| {
-                let v = [*r as f64, *g as f64, *b as f64];
-                let out =
-                    m.map(|row| row.into_iter().zip(v).map(|(a, b)| a * b).sum::<f64>() as f32);
+                let v = [*r, *g, *b];
+                let out = m.map(|row| row.into_iter().zip(v).map(|(a, b)| a * b).sum::<f32>());
                 [*r, *g, *b] = out;
             });
     }

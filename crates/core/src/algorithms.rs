@@ -84,7 +84,7 @@ fn chroma_at(c: Window<'_>, g: Window<'_>, diagonal: bool) -> f32 {
         let p = |i, j| sample(g, d, i, j);
         let (estimate, gradient) = if diagonal {
             (
-                sample(c, d, -1, -1) + p(0, 0) - p(-1, -1),
+                sample(c, d, -1, -1) + (p(0, 0) - p(-1, -1)),
                 (p(-2, -2) - p(-1, -1)).abs()
                     + (p(-1, -1) - p(0, 0)).abs()
                     + (p(-1, -2) - p(0, -1)).abs() / 2.
@@ -92,7 +92,7 @@ fn chroma_at(c: Window<'_>, g: Window<'_>, diagonal: bool) -> f32 {
             )
         } else {
             (
-                sample(c, d, -1, 0) + p(0, 0) - p(-1, 0),
+                sample(c, d, -1, 0) + (p(0, 0) - p(-1, 0)),
                 (p(0, 0) - p(-1, 0)).abs()
                     + (p(-1, 0) - p(-2, 0)).abs()
                     + (p(0, -1) - p(-1, -1)).abs() / 2.
