@@ -1,5 +1,9 @@
 name: Rust
-on: [push, pull_request]
+# Draft stacks are validated locally; avoid duplicate CI for every layer.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 jobs:
   test:
     strategy:
