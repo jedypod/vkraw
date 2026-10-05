@@ -165,7 +165,6 @@ impl<D> BayerImage<D> {
     pub fn samples(&self) -> &[f32] {
         self.plane.data()
     }
-    #[allow(dead_code, reason = "Used by later pipeline stages")]
     pub(crate) fn into_domain<T>(self) -> BayerImage<T> {
         BayerImage {
             plane: self.plane,
@@ -209,7 +208,6 @@ impl<D> RgbImage<D> {
         );
         Ok(())
     }
-    #[allow(dead_code, reason = "Used by later pipeline stages")]
     pub(crate) fn into_domain<T>(self) -> RgbImage<T> {
         RgbImage {
             planes: self.planes,
