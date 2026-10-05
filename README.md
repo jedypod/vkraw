@@ -23,20 +23,19 @@ cargo build --release --locked
 cargo run --release -- frame.DNG --output frame.exr
 cargo run --release -- 'sequence/*.DNG' -o renders \
   --memory-limit 4GiB --max-inflight 4
-cargo run --release -- --files-from frames.txt --compression piz
+cargo run --release -- /media/raw/2026 -o /renders --compression piz
 cargo run --release -- frame.DNG --output comparison.exr \
   --demosaic-transfer linear --highlight off --compression zips
 ```
 
 Conversion is the default; there are no subcommands. `--help` shows accepted
 values and defaults for processing options. Inputs combine positional files,
-directories, quoted shell-style globs (`*`, `?`, `[12]`, `**`), and repeatable
-`--files-from` lists. An existing literal path takes precedence over glob syntax.
+directories, and quoted shell-style globs (`*`, `?`, `[12]`, `**`). An existing
+literal path takes precedence over glob syntax.
 Directory scans use rawler's supported extensions, case-insensitively; supported
 extensions do not imply support for every camera or sensor layout. Recursive
 scans and glob expansion do not follow directory symlinks. Paths are canonicalized,
-deduplicated, and naturally sorted. List entries use the same discovery rules,
-relative to the list's directory. Missing paths, unreadable directories and globs
+deduplicated, and naturally sorted. Missing paths, unreadable directories and globs
 without supported matches fail discovery before processing. Regex is not supported.
 
 Use `-o PATH` or `--output PATH`; omitted output uses the current directory.
