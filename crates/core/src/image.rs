@@ -107,7 +107,7 @@ impl Plane {
     pub fn at(&self, x: isize, y: isize) -> f32 {
         self.get(reflect(x, self.size.width), reflect(y, self.size.height))
     }
-    pub fn window(&self, x: usize, y: usize) -> Window<'_> {
+    pub(crate) fn window(&self, x: usize, y: usize) -> Window<'_> {
         Window {
             plane: self,
             x: x as isize,
