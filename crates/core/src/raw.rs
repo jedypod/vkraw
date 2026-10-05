@@ -109,21 +109,19 @@ pub fn load(path: &Path) -> Result<RawFrame> {
     for kind in [WellKnownIFD::Root, WellKnownIFD::Raw] {
         if let Some(ifd) = decoder.ifd(kind)? {
             for &tag in TAGS {
-                if let Some(entry) = ifd.get_entry(tag) {
-                    if let Some(n) = numbers(&entry.value) {
+                if let Some(entry) = ifd.get_entry(tag)
+                    && let Some(n) = numbers(&entry.value) {
                         metadata.tags.insert(tag, n);
                     }
-                }
             }
             for (tag, signature) in [
                 (50931, &mut metadata.camera_signature),
                 (50932, &mut metadata.profile_signature),
             ] {
-                if let Some(entry) = ifd.get_entry(tag as u16) {
-                    if let Value::Ascii(s) = &entry.value {
+                if let Some(entry) = ifd.get_entry(tag as u16)
+                    && let Value::Ascii(s) = &entry.value {
                         *signature = s.first().cloned().unwrap_or_default();
                     }
-                }
             }
         }
     }
@@ -210,11 +208,10 @@ pub fn load(path: &Path) -> Result<RawFrame> {
         (sample - black) / (white(x, y) - black)
     });
     let mut orientation = raw.orientation.to_u16();
-    if orientation == 0 || orientation == 1 {
-        if let Ok(m) = decoder.raw_metadata(&source, &RawDecodeParams::default()) {
+    if (orientation == 0 || orientation == 1)
+        && let Ok(m) = decoder.raw_metadata(&source, &RawDecodeParams::default()) {
             orientation = m.exif.orientation.unwrap_or(orientation);
         }
-    }
     ensure!(orientation <= 8, "invalid camera orientation");
     Ok(RawFrame {
         mosaic: BayerImage::new(plane, pattern)?,
