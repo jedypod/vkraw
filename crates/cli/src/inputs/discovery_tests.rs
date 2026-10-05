@@ -45,12 +45,29 @@ fn globs_keep_static_roots_and_deduplicate_overlaps() {
     file(&root, "sept/frame10.DNG");
     let bracket = file(&root, "literal[1].DNG");
     assert_eq!(
-        discover(&[bracket.clone()], &[]).unwrap()[0].relative_output,
+        discover(std::slice::from_ref(&bracket), &[]).unwrap()[0].relative_output,
         Path::new("literal[1].exr")
     );
     let pattern = root.join("**/frame[12].DNG");
     let found = discover(&[a.clone(), pattern], &[]).unwrap();
     assert_eq!(found.len(), 2);
+    assert_eq!(
+        discover(&[root.join("sept/frame?.DNG")], &[])
+            .unwrap()
+            .len(),
+        2
+    );
+    // Windows canonical paths include a verbatim prefix containing '?', which
+    // is a path prefix, not a wildcard component.
+    assert_eq!(
+        discover(
+            &[root.canonicalize().unwrap().join("**/frame[12].DNG")],
+            &[]
+        )
+        .unwrap()
+        .len(),
+        2
+    );
     assert_eq!(found[0].relative_output, Path::new("2026/sept/frame1.exr"));
     let selected = discover(&[root.clone(), root.join("sept"), a], &[]).unwrap();
     let frame = selected
@@ -110,4 +127,20 @@ fn recursive_scans_and_globs_do_not_follow_directory_symlink_cycles() {
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].relative_output, Path::new("raw/inside/frame.exr"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_directory_errors_are_not_silently_skipped() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    file(d.path(), "blocked/frame.DNG");
+    let blocked = d.path().join("blocked");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
+    // Privileged test runners can still read mode-000 directories.
+    if fs::read_dir(&blocked).is_err() {
+        assert!(discover(&[d.path().to_owned()], &[]).is_err());
+        assert!(discover(&[d.path().join("**/*.DNG")], &[]).is_err());
+    }
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
 }

@@ -117,7 +117,7 @@ fn collisions_fail_before_creating_destination_directories() {
 fn overwrite_skip_and_input_protection_remain_in_force() {
     let d = tempfile::tempdir().unwrap();
     let source = file(d.path(), "frame.DNG");
-    let inputs = discover(&[source.clone()], &[]).unwrap();
+    let inputs = discover(std::slice::from_ref(&source), &[]).unwrap();
     let out = file(d.path(), "frame.exr");
     assert!(jobs(&inputs, Some(&out), false, false).is_err());
     assert_eq!(jobs(&inputs, Some(&out), false, true).unwrap().1, 1);

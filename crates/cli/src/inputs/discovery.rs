@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use vkdemosaic_core::raw;
 
@@ -164,9 +164,10 @@ fn source(spec: &Path, base: &Path, inputs: &mut Vec<DiscoveredInput>) -> Result
     let wildcard = components
         .iter()
         .position(|c| {
-            c.as_os_str()
-                .to_str()
-                .is_some_and(|s| s.contains(['*', '?', '[']))
+            matches!(c, Component::Normal(_))
+                && c.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.contains(['*', '?', '[']))
         })
         .with_context(|| format!("input does not exist: {}", path.display()))?;
     Pattern::new(
