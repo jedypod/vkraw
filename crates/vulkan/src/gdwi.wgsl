@@ -146,3 +146,21 @@ const TAPS:array<f32,8>=array<f32,8>(-1.0,4.0,-11.0,40.0,40.0,-11.0,4.0,-1.0);
         blue[idx]=diagonal_b[idx];
     }
 }
+
+// Lu & Tan equations 2 and 7: four axial estimates (no median post-process).
+@compute @workgroup_size(16,16) fn dwi_green_pass(@builtin(global_invocation_id) id:vec3<u32>) {
+    if(id.x>=params.width || id.y>=params.height){return;}
+    let pos=vec2<i32>(id.xy);
+    let idx=id.y*params.width+id.x;
+    if(channel(id.xy)==1){green[idx]=mosaic[idx];return;}
+    var sum=0.0; var total=0.0;
+    for(var d=0u;d<4;d+=1) {
+        let estimate=m(pos,d,-1,0,false)+(m(pos,d,0,0,false)-m(pos,d,-2,0,false))/2.0;
+        let gradient=abs(m(pos,d,1,0,false)-m(pos,d,-1,0,false))+abs(m(pos,d,-1,0,false)-m(pos,d,-3,0,false))
+            +abs(m(pos,d,0,0,false)-m(pos,d,-2,0,false))+abs(m(pos,d,0,-1,false)-m(pos,d,-2,-1,false))/2.0
+            +abs(m(pos,d,0,1,false)-m(pos,d,-2,1,false))/2.0;
+        let weight=1.0/(1.0+255.0*gradient);
+        sum+=weight*estimate; total+=weight;
+    }
+    green[idx]=sum/total;
+}

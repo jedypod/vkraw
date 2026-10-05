@@ -18,6 +18,7 @@ pub struct VulkanBackend {
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 3],
+    dwi_pipelines: [wgpu::ComputePipeline; 3],
     adapter_name: String,
     serial: Mutex<()>,
 }
@@ -87,7 +88,7 @@ impl VulkanBackend {
             label: Some("GDWI"),
             source: wgpu::ShaderSource::Wgsl(include_str!("gdwi.wgsl").into()),
         });
-        let pipelines = ["green_pass", "diagonal_pass", "axial_pass"].map(|entry| {
+        let pipeline = |entry| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
@@ -96,7 +97,9 @@ impl VulkanBackend {
                 compilation_options: Default::default(),
                 cache: None,
             })
-        });
+        };
+        let pipelines = ["green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
+        let dwi_pipelines = ["dwi_green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
         if let Some(e) = device.pop_error_scope().await {
             anyhow::bail!("Vulkan shader initialization failed: {e}");
         }
@@ -105,6 +108,7 @@ impl VulkanBackend {
             queue,
             layout,
             pipelines,
+            dwi_pipelines,
             adapter_name: info.name,
             serial: Mutex::new(()),
         })
@@ -134,7 +138,11 @@ impl VulkanBackend {
         );
         Ok(bytes)
     }
-    fn execute(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn execute(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Interpolation>,
+    ) -> Result<RgbImage<Interpolation>> {
         let _serial = self
             .serial
             .lock()
@@ -209,7 +217,12 @@ impl VulkanBackend {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("GDWI stages"),
                 });
-            for pipeline in &self.pipelines {
+            let pipelines = if algorithm.name() == "dwi" {
+                &self.dwi_pipelines
+            } else {
+                &self.pipelines
+            };
+            for pipeline in pipelines {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("GDWI"),
                     timestamp_writes: None,
@@ -271,7 +284,7 @@ impl ComputeBackend for VulkanBackend {
         "vulkan"
     }
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        algorithm.name() == "gdwi"
+        matches!(algorithm.name(), "dwi" | "gdwi")
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         // Six GPU planes + three readback planes, plus conservative CPU fallback
@@ -295,7 +308,7 @@ impl ComputeBackend for VulkanBackend {
             "Vulkan does not support {}",
             algorithm.name()
         );
-        self.execute(input)
+        self.execute(algorithm, input)
     }
 }
 /// Automatic fallback also handles device loss and oversized GPU bindings.
