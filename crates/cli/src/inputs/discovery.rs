@@ -259,21 +259,11 @@ fn preferred(a: &DiscoveredInput, b: &DiscoveredInput) -> bool {
         })
         .is_gt()
 }
-pub fn discover(paths: &[PathBuf], lists: &[PathBuf]) -> Result<Vec<DiscoveredInput>> {
+pub fn discover(paths: &[PathBuf]) -> Result<Vec<DiscoveredInput>> {
     let cwd = std::env::current_dir()?;
     let mut candidates = Vec::new();
     for spec in paths {
         source(spec, &cwd, &mut candidates)?;
-    }
-    for list in lists {
-        let list = list
-            .canonicalize()
-            .with_context(|| format!("read file list {}", list.display()))?;
-        let text = fs::read_to_string(&list)?;
-        let parent = list.parent().context("file list has no parent")?;
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            source(Path::new(line), parent, &mut candidates)?;
-        }
     }
     let mut unique: HashMap<PathBuf, DiscoveredInput> = HashMap::new();
     for candidate in candidates {
@@ -292,7 +282,7 @@ pub fn discover(paths: &[PathBuf], lists: &[PathBuf]) -> Result<Vec<DiscoveredIn
     inputs.sort_by(|a, b| natural(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
     ensure!(
         !inputs.is_empty(),
-        "no inputs; supply files, directories, globs or --files-from"
+        "no inputs; supply files, directories or globs"
     );
     Ok(inputs)
 }

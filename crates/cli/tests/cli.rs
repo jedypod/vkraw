@@ -117,7 +117,26 @@ fn no_inputs_show_help_and_removed_options_fail() {
     let only_options = run(&["--threads".as_ref(), "2".as_ref()]);
     assert!(only_options.status.success());
     assert!(String::from_utf8_lossy(&only_options.stdout).contains("--compression"));
-    for option in ["--glob", "--out-dir"] {
+    for option in ["--glob", "--out-dir", "--files-from"] {
         assert!(!run(&[option.as_ref(), "raw".as_ref()]).status.success());
     }
+}
+
+#[test]
+fn prefixless_globs_keep_relative_subdirectories_without_a_root_name() {
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame1.DNG");
+    raw(d.path(), "nested/frame2.DNG");
+    let result = Command::new(env!("CARGO_BIN_EXE_vkdemosaic"))
+        .current_dir(d.path())
+        .args(["**/*.DNG", "-o", "renders", "--backend", "cpu"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(d.path().join("renders/frame1.exr").is_file());
+    assert!(d.path().join("renders/nested/frame2.exr").is_file());
 }

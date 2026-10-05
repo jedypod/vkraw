@@ -25,8 +25,6 @@ struct Cli {
         help = "Raw files, recursive directories, or quoted shell-style globs"
     )]
     paths: Vec<PathBuf>,
-    #[arg(long,action=clap::ArgAction::Append)]
-    files_from: Vec<PathBuf>,
     #[arg(
         short = 'o',
         long,
@@ -85,7 +83,7 @@ struct Cli {
     fail_fast: bool,
 }
 fn convert(c: Cli) -> Result<()> {
-    let paths = inputs::discover(&c.paths, &c.files_from)?;
+    let paths = inputs::discover(&c.paths)?;
     let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite, c.skip_existing)?;
     ensure!(
         c.gains.is_none() || c.white_balance == "gains",
@@ -231,7 +229,7 @@ fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::Comput
 }
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
-    if cli.paths.is_empty() && cli.files_from.is_empty() {
+    if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
     }
@@ -309,7 +307,7 @@ mod tests {
             [PathBuf::from("one.DNG"), PathBuf::from("two.DNG")]
         );
         assert_eq!(cli.output, Some(PathBuf::from("renders")));
-        for option in ["--glob", "--out-dir"] {
+        for option in ["--glob", "--out-dir", "--files-from"] {
             assert!(Cli::try_parse_from(["vkdemosaic", option, "raw"]).is_err());
         }
         for old_command in ["convert", "list"] {
@@ -323,6 +321,7 @@ mod tests {
         let help = Cli::command().render_long_help().to_string();
         assert!(!help.contains("--glob"));
         assert!(!help.contains("--out-dir"));
+        assert!(!help.contains("--files-from"));
         assert!(help.contains("-o, --output"));
     }
 }

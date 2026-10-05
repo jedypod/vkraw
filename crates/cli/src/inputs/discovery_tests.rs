@@ -17,7 +17,7 @@ fn directories_keep_root_names_and_case_insensitive_raw_extensions() {
     file(&root, "oct/DCIM002.cR3");
     file(&root, ".hidden/frame.DnG");
     file(&root, "sept/preview.jpg");
-    let inputs = discover(&[root], &[]).unwrap();
+    let inputs = discover(&[root]).unwrap();
     assert_eq!(inputs.len(), 3);
     let relative: Vec<_> = inputs.iter().map(|i| i.relative_output.clone()).collect();
     for name in [
@@ -32,7 +32,7 @@ fn directories_keep_root_names_and_case_insensitive_raw_extensions() {
         file(&extensions, &format!("sample.{}", ext.to_ascii_lowercase()));
     }
     assert_eq!(
-        discover(&[extensions], &[]).unwrap().len(),
+        discover(&[extensions]).unwrap().len(),
         vkdemosaic_core::raw::supported_extensions().len()
     );
 }
@@ -45,37 +45,29 @@ fn globs_keep_static_roots_and_deduplicate_overlaps() {
     file(&root, "sept/frame10.DNG");
     let bracket = file(&root, "literal[1].DNG");
     assert_eq!(
-        discover(std::slice::from_ref(&bracket), &[]).unwrap()[0].relative_output,
+        discover(std::slice::from_ref(&bracket)).unwrap()[0].relative_output,
         Path::new("literal[1].exr")
     );
     let pattern = root.join("**/frame[12].DNG");
-    let found = discover(&[a.clone(), pattern], &[]).unwrap();
+    let found = discover(&[a.clone(), pattern]).unwrap();
     assert_eq!(found.len(), 2);
+    assert_eq!(discover(&[root.join("sept/frame?.DNG")]).unwrap().len(), 2);
+    // Windows canonical paths include a verbatim prefix containing '?', which
+    // is a path prefix, not a wildcard component.
     assert_eq!(
-        discover(&[root.join("sept/frame?.DNG")], &[])
+        discover(&[root.canonicalize().unwrap().join("**/frame[12].DNG")])
             .unwrap()
             .len(),
         2
     );
-    // Windows canonical paths include a verbatim prefix containing '?', which
-    // is a path prefix, not a wildcard component.
-    assert_eq!(
-        discover(
-            &[root.canonicalize().unwrap().join("**/frame[12].DNG")],
-            &[]
-        )
-        .unwrap()
-        .len(),
-        2
-    );
     assert_eq!(found[0].relative_output, Path::new("2026/sept/frame1.exr"));
-    let selected = discover(&[root.clone(), root.join("sept"), a], &[]).unwrap();
+    let selected = discover(&[root.clone(), root.join("sept"), a]).unwrap();
     let frame = selected
         .iter()
         .find(|i| i.path.ends_with("frame1.DNG"))
         .unwrap();
     assert_eq!(frame.relative_output, Path::new("sept/frame1.exr"));
-    let reversed = discover(&[root.join("sept"), root], &[]).unwrap();
+    let reversed = discover(&[root.join("sept"), root]).unwrap();
     assert_eq!(
         selected
             .iter()
@@ -94,26 +86,13 @@ fn globs_keep_static_roots_and_deduplicate_overlaps() {
     assert_eq!(&names[..3], &["frame1.DNG", "frame2.DNG", "frame10.DNG"]);
 }
 #[test]
-fn file_lists_resolve_paths_patterns_and_directories_relative_to_the_list() {
-    let d = tempfile::tempdir().unwrap();
-    file(d.path(), "frame1.DNG");
-    file(d.path(), "frame2.DNG");
-    file(d.path(), "nested/frame3.DNG");
-    let list = file(d.path(), "inputs.txt");
-    fs::write(&list, "*.DNG\n\nnested\nframe1.DNG\n").unwrap();
-    let inputs = discover(&[], &[list]).unwrap();
-    assert_eq!(inputs.len(), 3);
-    assert_eq!(inputs[0].relative_output, Path::new("frame1.exr"));
-    assert_eq!(inputs[2].relative_output, Path::new("nested/frame3.exr"));
-}
-#[test]
 fn missing_empty_invalid_and_unsupported_matches_fail_discovery() {
     let d = tempfile::tempdir().unwrap();
     file(d.path(), "preview.jpg");
     for spec in ["missing.DNG", "*.DNG", "[broken", "*.jpg"] {
-        assert!(discover(&[d.path().join(spec)], &[]).is_err(), "{spec}");
+        assert!(discover(&[d.path().join(spec)]).is_err(), "{spec}");
     }
-    assert!(discover(&[d.path().to_owned()], &[]).is_err());
+    assert!(discover(&[d.path().to_owned()]).is_err());
 }
 #[cfg(unix)]
 #[test]
@@ -123,7 +102,7 @@ fn recursive_scans_and_globs_do_not_follow_directory_symlink_cycles() {
     file(&root, "inside/frame.DNG");
     std::os::unix::fs::symlink(&root, root.join("inside/cycle")).unwrap();
     for spec in [root.clone(), root.join("**/*.DNG")] {
-        let inputs = discover(&[spec], &[]).unwrap();
+        let inputs = discover(&[spec]).unwrap();
         assert_eq!(inputs.len(), 1);
         assert_eq!(inputs[0].relative_output, Path::new("raw/inside/frame.exr"));
     }
@@ -139,8 +118,8 @@ fn unreadable_directory_errors_are_not_silently_skipped() {
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
     // Privileged test runners can still read mode-000 directories.
     if fs::read_dir(&blocked).is_err() {
-        assert!(discover(&[d.path().to_owned()], &[]).is_err());
-        assert!(discover(&[d.path().join("**/*.DNG")], &[]).is_err());
+        assert!(discover(&[d.path().to_owned()]).is_err());
+        assert!(discover(&[d.path().join("**/*.DNG")]).is_err());
     }
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
 }

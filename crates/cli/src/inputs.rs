@@ -75,10 +75,10 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("one.DNG");
         std::fs::write(&a, []).unwrap();
-        assert_eq!(discover(&[a.clone(), a.clone()], &[]).unwrap().len(), 1);
+        assert_eq!(discover(&[a.clone(), a.clone()]).unwrap().len(), 1);
         let b = d.path().join("one.NEF");
         std::fs::write(&b, []).unwrap();
-        assert!(jobs(&discover(&[a, b], &[]).unwrap(), None, false, false).is_err());
+        assert!(jobs(&discover(&[a, b]).unwrap(), None, false, false).is_err());
     }
 }
 

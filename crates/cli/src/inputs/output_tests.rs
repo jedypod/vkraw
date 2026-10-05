@@ -16,8 +16,7 @@ fn directory_trees_include_each_source_folder_and_create_parents() {
     file(&root, "sept/DCIM001.CR3");
     file(&root, "oct/DCIM002.CR3");
     let out = d.path().join("renders/new");
-    let (mapped, skipped) =
-        jobs(&discover(&[root], &[]).unwrap(), Some(&out), false, false).unwrap();
+    let (mapped, skipped) = jobs(&discover(&[root]).unwrap(), Some(&out), false, false).unwrap();
     assert_eq!(skipped, 0);
     let outputs: Vec<_> = mapped.iter().map(|j| j.output.clone()).collect();
     for relative in ["2026/sept/DCIM001.exr", "2026/oct/DCIM002.exr"] {
@@ -26,14 +25,14 @@ fn directory_trees_include_each_source_folder_and_create_parents() {
     }
     let second = d.path().join("2025");
     file(&second, "sept/DCIM003.DNG");
-    let (mapped, _) = jobs(&discover(&[second], &[]).unwrap(), Some(&out), false, false).unwrap();
+    let (mapped, _) = jobs(&discover(&[second]).unwrap(), Some(&out), false, false).unwrap();
     assert_eq!(mapped[0].output, out.join("2025/sept/DCIM003.exr"));
 }
 #[test]
 fn single_output_infers_file_directory_extension_and_trailing_separator() {
     let d = tempfile::tempdir().unwrap();
     let input = file(d.path(), "frame.DNG");
-    let inputs = discover(&[input], &[]).unwrap();
+    let inputs = discover(&[input]).unwrap();
     for name in ["new/render.exr", "new/render.custom"] {
         let out = d.path().join(name);
         assert_eq!(
@@ -75,7 +74,7 @@ fn single_output_infers_file_directory_extension_and_trailing_separator() {
 #[test]
 fn multiple_inputs_treat_dotted_output_as_directory() {
     let d = tempfile::tempdir().unwrap();
-    let inputs = discover(&[file(d.path(), "one.DNG"), file(d.path(), "two.DNG")], &[]).unwrap();
+    let inputs = discover(&[file(d.path(), "one.DNG"), file(d.path(), "two.DNG")]).unwrap();
     let out = d.path().join("renders.exr");
     let (mapped, _) = jobs(&inputs, Some(&out), false, false).unwrap();
     assert_eq!(mapped[0].output, out.join("one.exr"));
@@ -87,24 +86,20 @@ fn multiple_inputs_treat_dotted_output_as_directory() {
 fn collisions_fail_before_creating_destination_directories() {
     let d = tempfile::tempdir().unwrap();
     let out = d.path().join("renders");
-    let files = discover(
-        &[file(d.path(), "a/same.DNG"), file(d.path(), "b/same.NEF")],
-        &[],
-    )
-    .unwrap();
+    let files = discover(&[file(d.path(), "a/same.DNG"), file(d.path(), "b/same.NEF")]).unwrap();
     assert!(jobs(&files, Some(&out), false, false).is_err());
     assert!(!out.exists());
     let roots = [d.path().join("a/2026"), d.path().join("b/2026")];
     file(&roots[0], "one.DNG");
     file(&roots[1], "different/two.DNG");
-    assert!(jobs(&discover(&roots, &[]).unwrap(), Some(&out), false, false).is_err());
+    assert!(jobs(&discover(&roots).unwrap(), Some(&out), false, false).is_err());
     assert!(!out.exists());
     let file_input = file(d.path(), "stem.DNG");
     let folder = d.path().join("stem.exr");
     file(&folder, "one.DNG");
     assert!(
         jobs(
-            &discover(&[file_input, folder], &[]).unwrap(),
+            &discover(&[file_input, folder]).unwrap(),
             Some(&out),
             false,
             false
@@ -117,7 +112,7 @@ fn collisions_fail_before_creating_destination_directories() {
 fn overwrite_skip_and_input_protection_remain_in_force() {
     let d = tempfile::tempdir().unwrap();
     let source = file(d.path(), "frame.DNG");
-    let inputs = discover(std::slice::from_ref(&source), &[]).unwrap();
+    let inputs = discover(std::slice::from_ref(&source)).unwrap();
     let out = file(d.path(), "frame.exr");
     assert!(jobs(&inputs, Some(&out), false, false).is_err());
     assert_eq!(jobs(&inputs, Some(&out), false, true).unwrap().1, 1);
@@ -144,7 +139,7 @@ fn destination_aliases_cannot_replace_inputs_or_hide_collisions() {
     let raw = d.path().join("raw");
     let source = file(&raw, "frame.DNG");
     std::os::unix::fs::symlink(&raw, d.path().join("alias")).unwrap();
-    let inputs = discover(&[source], &[]).unwrap();
+    let inputs = discover(&[source]).unwrap();
     assert!(
         jobs(
             &inputs,
