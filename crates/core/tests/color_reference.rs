@@ -79,3 +79,33 @@ fn as_shot_neutral_and_white_xy() {
         assert!((a as f64 - b).abs() < 1e-6);
     }
 }
+
+#[test]
+fn custom_matrix_has_standard_primaries() {
+    use vkdemosaic_core::color::gamut::Gamut;
+    let g = Gamut::builtin("rec2020").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gamut.toml");
+    let matrix: Vec<_> = g.rgb_to_xyz.into_iter().flatten().collect();
+    std::fs::write(
+        &path,
+        format!("name = 'Custom2020'\nwhite_point = [0.3127, 0.329]\nrgb_to_xyz = {matrix:?}\n"),
+    )
+    .unwrap();
+    let custom = Gamut::load(&path).unwrap();
+    for (a, b) in custom
+        .primaries
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .zip(g.primaries.unwrap().into_iter().flatten())
+    {
+        assert!((a - b).abs() < 1e-12);
+    }
+    std::fs::write(
+        path,
+        "name='bad'\nwhite_point=[0.3,0.3]\nrgb_to_xyz=[0,0,0,0,0,0,0,0,0]\n",
+    )
+    .unwrap();
+    assert!(Gamut::load(&dir.path().join("gamut.toml")).is_err());
+}

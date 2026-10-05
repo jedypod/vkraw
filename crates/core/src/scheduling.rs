@@ -142,7 +142,7 @@ pub fn estimate(
         .scratch_bytes_per_pixel()
         .checked_add(options.highlight.requirements().scratch_bytes_per_pixel)
         .context("scratch overflow")?;
-    let per_pixel=4usize.checked_add(extra).context("scratch overflow")?;
+    let per_pixel = 4usize.checked_add(extra).context("scratch overflow")?;
     size.pixels()
         .checked_mul(per_pixel)
         .and_then(|n| n.checked_add(working))
