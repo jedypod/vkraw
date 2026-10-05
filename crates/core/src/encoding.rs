@@ -1,12 +1,15 @@
 //! Half-float EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
     color::gamut::Gamut,
-    image::{Linear, Orientation, Rect, RgbImage, Size},
+    image::{Linear, Orientation, Plane, Rect, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
 use exr::{
     block::{self, UncompressedBlock, writer::ChunksWriter},
-    image::write::layers::{LayersWriter, WritableLayers},
+    image::write::{
+        channels::WritableChannels,
+        layers::{LayersWriter, WritableLayers},
+    },
     prelude::*,
 };
 use rayon::prelude::*;
@@ -63,8 +66,32 @@ impl ExrCompression {
             .context("codec allowance overflows")
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ExrSampleType {
+    #[default]
+    Half,
+    Float,
+}
+impl ExrSampleType {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Half => "half",
+            Self::Float => "float",
+        }
+    }
+    fn exr(self) -> SampleType {
+        match self {
+            Self::Half => SampleType::F16,
+            Self::Float => SampleType::F32,
+        }
+    }
+    fn valid(self, v: f32) -> bool {
+        v.is_finite() && (self == Self::Float || v.abs() <= 65504.)
+    }
+}
 #[derive(Debug, Clone)]
 pub struct ExrSettings {
+    pub sample_type: ExrSampleType,
     pub compression: ExrCompression,
     pub dwa_level: f32,
     pub overwrite: bool,
@@ -96,6 +123,7 @@ impl ExrSettings {
 impl Default for ExrSettings {
     fn default() -> Self {
         Self {
+            sample_type: ExrSampleType::Half,
             compression: ExrCompression::Dwaa,
             dwa_level: 45.,
             overwrite: false,
@@ -126,48 +154,30 @@ pub fn write(
     // Half cannot represent values above 65504. Reject instead of silently
     // replacing scene-linear headroom by infinities.
     ensure!(
-        image.planes().iter().all(|p| p
-            .data()
-            .par_iter()
-            .all(|v| v.is_finite() && v.abs() <= 65504.)),
-        "RGB sample is nonfinite or exceeds finite half-float range"
+        image
+            .planes()
+            .iter()
+            .all(|p| p.data().par_iter().all(|v| settings.sample_type.valid(*v))),
+        "RGB sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".vkdemosaic-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
-    let mut attributes = LayerAttributes {
-        software_name: Some(Text::from(concat!(
-            "vkdemosaic ",
-            env!("CARGO_PKG_VERSION")
-        ))),
-        ..Default::default()
-    };
-    for (key, value) in metadata {
-        let key = Text::new_or_none(format!("vkdemosaic/{key}")).context("invalid metadata key")?;
-        let value = Text::new_or_none(value).context("invalid metadata text")?;
-        attributes.other.insert(key, AttributeValue::Text(value));
-    }
     let crop_size = Size::new(crop.width, crop.height)?;
     let size = orientation.output_size(crop_size);
-    let channels = SpecificChannels::rgb(|p: Vec2<usize>| {
-        let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
-        let [r, g, b] = image.get(crop.x + x, crop.y + y).map(f16::from_f32);
-        (r, g, b)
-    });
-    let encoding = Encoding {
-        compression: settings.compression.compression(settings.dwa_level),
-        blocks: Blocks::ScanLines,
-        line_order: LineOrder::Increasing,
-    };
+    let channels = SpecificChannels::new(
+        (
+            ChannelDescription::named("R", settings.sample_type.exr()),
+            ChannelDescription::named("G", settings.sample_type.exr()),
+            ChannelDescription::named("B", settings.sample_type.exr()),
+        ),
+        |p: Vec2<usize>| {
+            let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
+            let [r, g, b] = image.get(crop.x + x, crop.y + y);
+            (r, g, b)
+        },
+    );
     let mut output = Image::from_layer(Layer::new(
         (size.width, size.height),
-        attributes,
-        encoding,
+        attributes(metadata, settings)?,
+        encoding(settings),
         channels,
     ));
     if let Some(g) = gamut
@@ -180,6 +190,84 @@ pub fn write(
             white: Vec2(g.white_point[0] as f32, g.white_point[1] as f32),
         });
     }
+    write_image(path, &output, size, settings)
+}
+/// Single-channel raw export; precision is selected independently of normalization.
+pub fn write_bayer(
+    path: &Path,
+    plane: &Plane,
+    crop: Rect,
+    settings: &ExrSettings,
+    metadata: &Metadata,
+) -> Result<()> {
+    crop.validate(plane.size())?;
+    ensure!(
+        plane
+            .data()
+            .par_iter()
+            .all(|&v| settings.sample_type.valid(v)),
+        "raw sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
+    );
+    let size = Size::new(crop.width, crop.height)?;
+    let channels = SpecificChannels::build()
+        .with_channel_details::<f32>(ChannelDescription::named("Y", settings.sample_type.exr()))
+        .with_pixel_fn(|p: Vec2<usize>| (plane.get(crop.x + p.x(), crop.y + p.y()),));
+    let output = Image::from_layer(Layer::new(
+        (size.width, size.height),
+        attributes(metadata, settings)?,
+        encoding(settings),
+        channels,
+    ));
+    write_image(path, &output, size, settings)
+}
+fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttributes> {
+    let mut attributes = LayerAttributes {
+        software_name: Some(Text::from(concat!(
+            "vkdemosaic ",
+            env!("CARGO_PKG_VERSION")
+        ))),
+        ..Default::default()
+    };
+    for (key, value) in metadata {
+        let key = Text::new_or_none(format!("vkdemosaic/{key}")).context("invalid metadata key")?;
+        let value = Text::new_or_none(value).context("invalid metadata text")?;
+        attributes.other.insert(key, AttributeValue::Text(value));
+    }
+    attributes.other.insert(
+        Text::from("vkdemosaic/sample-type"),
+        AttributeValue::Text(Text::from(settings.sample_type.name())),
+    );
+    Ok(attributes)
+}
+fn encoding(settings: &ExrSettings) -> Encoding {
+    Encoding {
+        compression: settings.compression.compression(settings.dwa_level),
+        blocks: Blocks::ScanLines,
+        line_order: LineOrder::Increasing,
+    }
+}
+fn write_image<'a, C: WritableChannels<'a>>(
+    path: &Path,
+    output: &'a Image<Layer<C>>,
+    size: Size,
+    settings: &ExrSettings,
+) -> Result<()> {
+    ensure!(
+        settings.parallel_blocks != Some(0),
+        "parallel EXR block limit must be positive"
+    );
+    ensure!(
+        settings.dwa_level.is_finite() && settings.dwa_level >= 0.,
+        "DWAA level must be finite and nonnegative"
+    );
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".vkdemosaic-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
     {
         let mut buffered = BufWriter::with_capacity(1024 * 1024, temporary.as_file_mut());
         let headers = output.write().infer_meta_data();
