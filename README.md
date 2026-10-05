@@ -21,7 +21,7 @@ Requires Rust 1.89 or newer. All packages have publishing disabled.
 cargo build --release --locked
 cargo run --release -- convert frame.DNG --output frame.exr
 cargo run --release -- convert --glob 'sequence/*.DNG' --out-dir renders \
-  --memory-limit 2GiB --max-inflight 4 --threads 8
+  --memory-limit 4GiB --max-inflight 4
 cargo run --release -- convert --files-from frames.txt --compression piz
 cargo run --release -- convert frame.DNG --output comparison.exr \
   --demosaic-transfer linear --highlight off --compression zips
@@ -93,7 +93,7 @@ are atomically persisted after encoding and file synchronization. Existing files
 are protected without `--overwrite`; failed writes remove temporary files.
 
 Decode, processing, and encoding overlap through bounded queues. A frame's
-reservation lasts until writing completes. Both the 2 GiB default memory budget
+reservation lasts until writing completes. Both the 4 GiB default memory budget
 and four-frame default limit apply together. Estimates cover source storage,
 decoder samples, planar processing buffers, algorithm scratch, and codec allowances.
 Unknown dimensions reserve the whole budget exclusively; oversized processing
@@ -102,12 +102,23 @@ cap: rawler's parser/decoder temporaries, memory mappings, allocator behavior,
 Rayon stacks, runtime libraries, and operating-system caches can add overhead.
 Decode probing also allocates third-party metadata before frame admission.
 
-One Rayon pool serves compute work and EXR packing/compression. At most eight
-EXR blocks are processed together by default; `--encode-blocks N` adjusts this
-bound (use 1 for sequential encoding). Completed batches are written in scanline
-order. Reservations include codec scratch for the configured block limit and
-both possible output orientations. No codec worker pool or full-image half copy
-is created. CLI reports stage timings,
+One Rayon pool serves compute work and EXR packing/compression. CPU workers
+default to all logical threads available to the process; `--threads N` overrides
+this count. Encoder concurrency is automatic: for each frame it uses up to the
+worker count, bounded by the available blocks and codec memory allowance. It
+first reserves room for up to three overlapping stages (or fewer inputs/in-flight
+frames), then spends the remaining per-frame budget on encoder blocks. If even
+one block cannot fit at that overlap, it tries fewer overlapping frames; frames
+that cannot fit alone are rejected. `--encode-blocks N` sets an explicit cap
+(use 1 for sequential encoding); explicit caps are limited by available workers
+and blocks but are not reduced to fit the budget.
+
+Completed batches are written in scanline order. Reservations include codec
+scratch for the resolved block limit and both possible output orientations.
+The selected limit is recorded in `vkdemosaic/encoder-blocks` metadata. Standalone
+library writes without a scheduler use the current Rayon worker count in auto
+mode; callers must budget their own memory. No codec worker pool or full-image
+half copy is created. CLI reports stage timings,
 peak reserved bytes, and peak admitted frames; peak RSS is measured externally.
 
 ## Development and validation
