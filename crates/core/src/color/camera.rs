@@ -4,16 +4,13 @@ use crate::raw::CameraMetadata;
 use anyhow::{Context, Result, ensure};
 
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub enum WhiteBalance {
+    #[default]
     AsShot,
     None,
     Gains([f64; 3]),
     Temperature { kelvin: f64, tint: f64 },
-}
-impl Default for WhiteBalance {
-    fn default() -> Self {
-        Self::AsShot
-    }
 }
 #[derive(Clone)]
 struct Calibration {
