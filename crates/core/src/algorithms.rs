@@ -4,15 +4,17 @@ use crate::{
     backend::{DemosaicAlgorithm, Requirements},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Window},
 };
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 pub struct Gdwi;
 pub static GDWI: Gdwi = Gdwi;
+pub static REGISTRY: [&dyn DemosaicAlgorithm; 1] = [&GDWI];
 pub fn lookup(name: &str) -> Result<&'static dyn DemosaicAlgorithm> {
-    match name {
-        "gdwi" => Ok(&GDWI),
-        _ => bail!("unknown demosaic algorithm: {name}"),
-    }
+    REGISTRY
+        .iter()
+        .copied()
+        .find(|algorithm| algorithm.name() == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown demosaic algorithm: {name}"))
 }
 // Offsets below are in the papers' (row, column) convention.
 type Direction = (bool, isize, isize);

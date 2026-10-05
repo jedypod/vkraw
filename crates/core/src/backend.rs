@@ -46,8 +46,9 @@ impl ComputeBackend for CpuBackend {
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         // Mosaic + RGB + declared scratch. Includes scratch for both chroma planes.
+        let per_pixel=16usize.checked_add(algorithm.requirements().scratch_bytes_per_pixel).ok_or_else(||anyhow::anyhow!("working set size overflow"))?;
         size.pixels()
-            .checked_mul(16 + algorithm.requirements().scratch_bytes_per_pixel)
+            .checked_mul(per_pixel)
             .ok_or_else(|| anyhow::anyhow!("working set size overflow"))
     }
     fn demosaic(

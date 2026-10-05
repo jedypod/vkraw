@@ -215,7 +215,31 @@ fn main() -> std::process::ExitCode {
         Command::Convert(c) => convert(*c),
         Command::List => {
             println!(
-                "Algorithms: gdwi\nDemosaic transfers: srgb (default), linear\nHighlights: blend (default), off\nGamuts: camera (default), egamut2, acescg, rec2020, awg3, awg4, xyz-d65\nEXR: dwaa (default level 45), piz, zips, zip"
+                "Algorithms: {}",
+                algorithms::REGISTRY
+                    .iter()
+                    .map(|a| a.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            println!(
+                "Demosaic transfers: {}",
+                transfer::REGISTRY
+                    .iter()
+                    .map(|c| c.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            println!(
+                "Highlights: {}",
+                highlight::REGISTRY
+                    .iter()
+                    .map(|h| h.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            println!(
+                "Gamuts: camera (default), egamut2, acescg, rec2020, awg3, awg4, xyz-d65\nEXR: dwaa (default level 45), piz, zips, zip"
             );
             Ok(())
         }

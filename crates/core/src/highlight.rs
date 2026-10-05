@@ -2,7 +2,7 @@ use crate::{
     backend::{Parameter, Requirements},
     image::{BayerPattern, Linear, RgbImage},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use rayon::prelude::*;
 pub trait HighlightReconstruction: Send + Sync {
     fn name(&self) -> &'static str;
@@ -23,12 +23,13 @@ pub struct Blend;
 pub struct Off;
 pub static BLEND: Blend = Blend;
 pub static OFF: Off = Off;
+pub static REGISTRY: [&dyn HighlightReconstruction; 2] = [&BLEND, &OFF];
 pub fn lookup(name: &str) -> Result<&'static dyn HighlightReconstruction> {
-    match name {
-        "blend" => Ok(&BLEND),
-        "off" => Ok(&OFF),
-        _ => bail!("unknown highlight method: {name}"),
-    }
+    REGISTRY
+        .iter()
+        .copied()
+        .find(|method| method.name() == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown highlight method: {name}"))
 }
 impl HighlightReconstruction for Off {
     fn name(&self) -> &'static str {

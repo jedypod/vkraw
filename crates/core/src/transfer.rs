@@ -3,10 +3,18 @@ use crate::{
     backend::Parameter,
     image::{BayerImage, Interpolation, Linear, RgbImage},
 };
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rayon::prelude::*;
 
 pub trait DemosaicTransfer: Send + Sync {
+    fn requirements(&self) -> crate::backend::Requirements {
+        crate::backend::Requirements {
+            radius: 0,
+            local: true,
+            scratch_bytes_per_pixel: self.scratch_bytes_per_pixel(),
+            patterns: &crate::image::BayerPattern::ALL,
+        }
+    }
     fn name(&self) -> &'static str;
     fn revision(&self) -> u32;
     fn parameters(&self) -> &'static [Parameter] {
@@ -22,12 +30,13 @@ pub struct LinearTransfer;
 pub struct SrgbTransfer;
 pub static LINEAR: LinearTransfer = LinearTransfer;
 pub static SRGB: SrgbTransfer = SrgbTransfer;
+pub static REGISTRY: [&dyn DemosaicTransfer; 2] = [&SRGB, &LINEAR];
 pub fn lookup(name: &str) -> Result<&'static dyn DemosaicTransfer> {
-    match name {
-        "linear" => Ok(&LINEAR),
-        "srgb" => Ok(&SRGB),
-        _ => bail!("unknown demosaic transfer: {name}"),
-    }
+    REGISTRY
+        .iter()
+        .copied()
+        .find(|curve| curve.name() == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown demosaic transfer: {name}"))
 }
 impl DemosaicTransfer for LinearTransfer {
     fn name(&self) -> &'static str {
