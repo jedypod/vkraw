@@ -19,6 +19,8 @@ struct Custom {
     rgb_to_xyz: Option<[f64; 9]>,
 }
 impl Gamut {
+    pub const BUILTIN_NAMES: &'static [&'static str] =
+        &["egamut2", "acescg", "rec2020", "awg3", "awg4", "xyz-d65"];
     pub fn from_primaries(
         name: &str,
         white_point: [f64; 2],

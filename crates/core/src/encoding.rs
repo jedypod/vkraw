@@ -23,6 +23,7 @@ pub enum ExrCompression {
     Zip,
 }
 impl ExrCompression {
+    pub const ALL: [Self; 4] = [Self::Dwaa, Self::Piz, Self::Zips, Self::Zip];
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "dwaa" => Self::Dwaa,

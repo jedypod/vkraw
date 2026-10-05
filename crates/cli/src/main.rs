@@ -1,6 +1,6 @@
 mod inputs;
 use anyhow::{Result, ensure};
-use clap::{Args, Parser, Subcommand};
+use clap::{CommandFactory, Parser, builder::PossibleValuesParser};
 use std::{path::PathBuf, sync::atomic::Ordering};
 use vkdemosaic_core::{
     algorithms,
@@ -12,18 +12,12 @@ use vkdemosaic_core::{
     transfer,
 };
 #[derive(Parser)]
-#[command(version, about = "Scene-linear camera RAW development")]
+#[command(
+    version,
+    about = "Scene-linear camera RAW development",
+    arg_required_else_help = true
+)]
 struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
-#[derive(Subcommand)]
-enum Command {
-    Convert(Box<Convert>),
-    List,
-}
-#[derive(Args)]
-struct Convert {
     #[arg(long,default_value="auto",value_parser=["auto","cpu","vulkan"])]
     backend: String,
     #[arg(value_name = "RAW")]
@@ -41,9 +35,9 @@ struct Convert {
         help = "Crop to the DNG active area; default includes all decoded sensor pixels"
     )]
     crop_active_area: bool,
-    #[arg(long, default_value = "gdwi")]
+    #[arg(long, default_value = "gdwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()))]
     algorithm: String,
-    #[arg(long, default_value = "srgb")]
+    #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
     demosaic_transfer: String,
     #[arg(long,default_value="as-shot",value_parser=["as-shot","none","gains","kelvin"])]
     white_balance: String,
@@ -58,13 +52,13 @@ struct Convert {
         help = "Signed CIE 1960 delta uv; positive toward green"
     )]
     tint: f64,
-    #[arg(long, default_value = "blend")]
+    #[arg(long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()))]
     highlight: String,
-    #[arg(long, default_value = "camera")]
+    #[arg(long, default_value = "camera", value_parser = PossibleValuesParser::new(std::iter::once("camera").chain(Gamut::BUILTIN_NAMES.iter().copied()).collect::<Vec<_>>()))]
     gamut: String,
     #[arg(long, conflicts_with = "gamut")]
     gamut_file: Option<PathBuf>,
-    #[arg(long, default_value = "dwaa")]
+    #[arg(long, default_value = "dwaa", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())))]
     compression: String,
     #[arg(long, default_value_t = 45.)]
     dwa_level: f32,
@@ -86,7 +80,7 @@ struct Convert {
     #[arg(long)]
     fail_fast: bool,
 }
-fn convert(c: Convert) -> Result<()> {
+fn convert(c: Cli) -> Result<()> {
     let paths = inputs::discover(&c.paths, &c.glob, &c.files_from)?;
     let (jobs, skipped) = inputs::jobs(
         &paths,
@@ -230,39 +224,12 @@ fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::Comput
     }
 }
 fn main() -> std::process::ExitCode {
-    let result = match Cli::parse().command {
-        Command::Convert(c) => convert(*c),
-        Command::List => {
-            println!(
-                "Algorithms: {}",
-                algorithms::REGISTRY
-                    .iter()
-                    .map(|a| a.name())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            println!(
-                "Demosaic transfers: {}",
-                transfer::REGISTRY
-                    .iter()
-                    .map(|c| c.name())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            println!(
-                "Highlights: {}",
-                highlight::REGISTRY
-                    .iter()
-                    .map(|h| h.name())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            println!(
-                "Gamuts: camera (default), egamut2, acescg, rec2020, awg3, awg4, xyz-d65\nEXR: dwaa (default level 45), piz, zips, zip"
-            );
-            Ok(())
-        }
-    };
+    let cli = Cli::parse();
+    if cli.paths.is_empty() && cli.files_from.is_empty() && cli.glob.is_empty() {
+        Cli::command().print_help().expect("write help");
+        return std::process::ExitCode::SUCCESS;
+    }
+    let result = convert(cli);
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -277,13 +244,7 @@ mod tests {
     use super::*;
     #[test]
     fn scheduling_defaults_and_overrides_parse() {
-        let Command::Convert(defaults) =
-            Cli::try_parse_from(["vkdemosaic", "convert", "frame.DNG"])
-                .unwrap()
-                .command
-        else {
-            panic!("convert expected")
-        };
+        let defaults = Cli::try_parse_from(["vkdemosaic", "frame.DNG"]).unwrap();
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(
             defaults.memory_limit,
@@ -291,9 +252,8 @@ mod tests {
         );
         assert_eq!(defaults.max_inflight, 4);
         assert_eq!(defaults.threads, None);
-        let Command::Convert(explicit) = Cli::try_parse_from([
+        let explicit = Cli::try_parse_from([
             "vkdemosaic",
-            "convert",
             "frame.DNG",
             "--encode-blocks",
             "16",
@@ -304,14 +264,34 @@ mod tests {
             "--max-inflight",
             "12",
         ])
-        .unwrap()
-        .command
-        else {
-            panic!("convert expected")
-        };
+        .unwrap();
         assert_eq!(explicit.encode_blocks, Some(16));
         assert_eq!(explicit.memory_limit, 1024 * 1024 * 1024);
         assert_eq!(explicit.max_inflight, 12);
         assert_eq!(explicit.threads, Some(8));
+    }
+    #[test]
+    fn help_lists_registered_choices_without_subcommands() {
+        let mut command = Cli::command();
+        assert_eq!(command.get_subcommands().count(), 0);
+        let help = command.render_long_help().to_string();
+        for name in algorithms::REGISTRY
+            .iter()
+            .map(|a| a.name())
+            .chain(transfer::REGISTRY.iter().map(|t| t.name()))
+            .chain(highlight::REGISTRY.iter().map(|h| h.name()))
+            .chain(Gamut::BUILTIN_NAMES.iter().copied())
+            .chain(ExrCompression::ALL.map(|c| c.name()))
+        {
+            assert!(help.contains(name), "missing choice {name}");
+        }
+        for name in Gamut::BUILTIN_NAMES {
+            Gamut::builtin(name).unwrap();
+        }
+        assert!(
+            Cli::try_parse_from(["vkdemosaic", "frame.DNG", "--algorithm", "invalid"]).is_err()
+        );
+        let error = Cli::try_parse_from(["vkdemosaic"]).err().unwrap();
+        assert!(error.to_string().contains("--demosaic-transfer"));
     }
 }
