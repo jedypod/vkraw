@@ -12,6 +12,7 @@ is disabled while licensing of the assembled implementation is reviewed. The
 repository's existing license is preserved; upstream notices apply to their code.
 
 Agent directions and supporting work live in `/work/dev/image/vkdemosaic/ai/`.
+Development plans are retained under `ai/plans/`, including earlier revisions.
 
 ## Build and use
 
@@ -19,23 +20,54 @@ Requires Rust 1.89 or newer. All packages have publishing disabled.
 
 ```sh
 cargo build --release --locked
-cargo run --release -- convert frame.DNG --output frame.exr
-cargo run --release -- convert --glob 'sequence/*.DNG' --out-dir renders \
+cargo run --release -- frame.DNG --output frame.exr
+cargo run --release -- 'sequence/*.DNG' -o renders \
   --memory-limit 4GiB --max-inflight 4
-cargo run --release -- convert --files-from frames.txt --compression piz
-cargo run --release -- convert frame.DNG --output comparison.exr \
+cargo run --release -- --files-from frames.txt --compression piz
+cargo run --release -- frame.DNG --output comparison.exr \
   --demosaic-transfer linear --highlight off --compression zips
-cargo run --release -- list
 ```
 
-Positional files, repeatable `--glob`, and repeatable `--files-from` are combined,
-canonicalized where possible, deduplicated, and naturally sorted. File-list
-paths are relative to the list's directory. Quote globs to let the application
-expand them. Defaults write `<input-stem>.exr` in the current directory.
-Colliding output names are rejected before processing; use separate output
-folders for inputs with identical stems. `--overwrite` and `--skip-existing`
-are mutually exclusive. Frame failures continue the batch and produce a failing
-exit status; `--fail-fast` stops subsequent work. Ctrl-C cancels between stages.
+Conversion is the default; there are no subcommands. `--help` shows accepted
+values and defaults for processing options. Inputs combine positional files,
+directories, quoted shell-style globs (`*`, `?`, `[12]`, `**`), and repeatable
+`--files-from` lists. An existing literal path takes precedence over glob syntax.
+Directory scans use rawler's supported extensions, case-insensitively; supported
+extensions do not imply support for every camera or sensor layout. Recursive
+scans and glob expansion do not follow directory symlinks. Paths are canonicalized,
+deduplicated, and naturally sorted. List entries use the same discovery rules,
+relative to the list's directory. Missing paths, unreadable directories and globs
+without supported matches fail discovery before processing. Regex is not supported.
+
+Use `-o PATH` or `--output PATH`; omitted output uses the current directory.
+An existing directory or trailing separator selects directory output. With one
+input, an existing regular file or a new name with any extension selects file
+output; a new extensionless name selects a directory. With several inputs, PATH
+is a directory even if its name has an extension; an existing file is rejected.
+Output is always EXR, regardless of an explicitly supplied filename extension.
+Parent directories are created recursively after mapping validation.
+
+Directory inputs include their source folder's name inside the destination,
+even for one root:
+
+```sh
+vkdemosaic /media/raw/2026 -o /renders
+# /media/raw/2026/sept/DCIM001.CR3 -> /renders/2026/sept/DCIM001.exr
+vkdemosaic /media/raw/2025 /media/raw/2026 -o /renders
+vkdemosaic '/media/raw/2026/**/*.DNG' -o /renders
+```
+
+Quoted globs preserve paths beneath the directory before the first wildcard,
+including that directory's basename. A prefixless glob uses the working directory
+as an unnamed root. Explicit files and shell-expanded arguments use their
+basenames, so quote patterns to retain source-tree information. For overlapping
+inputs, rooted discovery wins over explicit files, and the most specific root
+wins. Conflicting source-root basenames and destination names are rejected before
+creating output directories; choose distinct source roots or separate runs.
+
+`--overwrite` and `--skip-existing` are mutually exclusive. Frame failures
+continue the batch and produce a failing exit status; `--fail-fast` stops
+subsequent work. Ctrl-C cancels between stages.
 
 ## Processing
 
