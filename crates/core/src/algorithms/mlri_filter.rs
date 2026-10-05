@@ -131,25 +131,33 @@ fn weighted_filter(
         .flat_map_iter(|band| {
             let (y0, y1) = (band * BAND, ((band + 1) * BAND).min(height));
             // Row sums of the products, for the rows the band's windows reach.
-            let rows: Vec<Vec<[f64; 8]>> = (y0 as isize - r..y1 as isize + r)
-                .map(|y| {
-                    let y = reflect(y, height);
+            // Cache mirrored source rows once per band. Small/short images
+            // otherwise duplicate a whole row for every reflected halo tap,
+            // violating the declared per-pixel scratch bound.
+            let rows: Vec<usize> = (y0 as isize - r..y1 as isize + r)
+                .map(|y| reflect(y, height))
+                .collect();
+            let mut cache = std::collections::HashMap::new();
+            for &y in &rows {
+                cache.entry(y).or_insert_with(|| {
                     let row: Vec<[f64; 8]> = (0..width).map(|x| products(x, y)).collect();
                     (0..width as isize)
                         .map(|x| {
-                            let mut sum = [0.0; 8];
+                            let mut sum = [0.; 8];
                             (-r..=r).for_each(|d| add(&mut sum, &row[reflect(x + d, width)]));
                             sum
                         })
-                        .collect()
-                })
-                .collect();
+                        .collect::<Vec<_>>()
+                });
+            }
             let mut out = Vec::with_capacity((y1 - y0) * width);
             for y in y0..y1 {
                 let window_rows = &rows[y - y0..=y - y0 + 2 * radius];
                 out.extend((0..width).map(|x| {
                     let mut sum = [0.0; 8];
-                    window_rows.iter().for_each(|row| add(&mut sum, &row[x]));
+                    window_rows
+                        .iter()
+                        .for_each(|row| add(&mut sum, &cache[row][x]));
                     model(&sum)
                 }));
             }
