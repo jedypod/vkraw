@@ -74,7 +74,7 @@ struct Convert {
         help = "Maximum EXR blocks compressed together on the shared pool"
     )]
     encode_blocks: usize,
-    #[arg(long,default_value="2GiB",value_parser=inputs::bytes)]
+    #[arg(long,default_value="4GiB",value_parser=inputs::bytes)]
     memory_limit: usize,
     #[arg(long, default_value_t = 4)]
     max_inflight: usize,

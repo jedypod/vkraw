@@ -34,7 +34,7 @@ pub struct ScheduleOptions {
 impl Default for ScheduleOptions {
     fn default() -> Self {
         Self {
-            memory_limit: 2 * 1024 * 1024 * 1024,
+            memory_limit: 4usize * 1024 * 1024 * 1024,
             max_inflight: 4,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
             fail_fast: false,
