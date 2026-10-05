@@ -1,0 +1,18 @@
+[package]
+name = "vkdemosaic-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rayon.workspace = true
+serde.workspace = true
+toml.workspace = true
+exr.workspace = true
+rawler.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

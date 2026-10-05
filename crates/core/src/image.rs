@@ -1,0 +1,343 @@
+//! Validated buffers and explicit linear/interpolation sample domains.
+use std::marker::PhantomData;
+
+use anyhow::{Result, ensure};
+use rayon::prelude::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Linear {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interpolation {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub width: usize,
+    pub height: usize,
+}
+
+impl Size {
+    pub fn new(width: usize, height: usize) -> Result<Self> {
+        ensure!(width > 0 && height > 0, "image dimensions must be nonzero");
+        ensure!(
+            width <= i32::MAX as usize && height <= i32::MAX as usize,
+            "image dimensions exceed EXR limits"
+        );
+        width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(24))
+            .ok_or_else(|| anyhow::anyhow!("image buffer size overflows"))?;
+        Ok(Self { width, height })
+    }
+    pub fn pixels(self) -> usize {
+        self.width * self.height
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BayerPattern {
+    Rggb,
+    Grbg,
+    Gbrg,
+    Bggr,
+}
+
+impl BayerPattern {
+    pub const ALL: [Self; 4] = [Self::Rggb, Self::Grbg, Self::Gbrg, Self::Bggr];
+    pub fn channel(self, x: usize, y: usize) -> usize {
+        let tile = match self {
+            Self::Rggb => [0, 1, 1, 2],
+            Self::Grbg => [1, 0, 2, 1],
+            Self::Gbrg => [1, 2, 0, 1],
+            Self::Bggr => [2, 1, 1, 0],
+        };
+        tile[(y & 1) * 2 + (x & 1)]
+    }
+    pub fn shifted(self, x: usize, y: usize) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|p| (0..2).all(|j| (0..2).all(|i| p.channel(i, j) == self.channel(i + x, j + y))))
+            .expect("Bayer translation")
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rggb => "RGGB",
+            Self::Grbg => "GRBG",
+            Self::Gbrg => "GBRG",
+            Self::Bggr => "BGGR",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Plane {
+    size: Size,
+    data: Vec<f32>,
+}
+impl Plane {
+    pub fn new(size: Size, data: Vec<f32>) -> Result<Self> {
+        ensure!(
+            data.len() == size.pixels(),
+            "pixel count does not match dimensions"
+        );
+        Ok(Self { size, data })
+    }
+    pub fn from_fn(size: Size, f: impl Fn(usize, usize) -> f32 + Sync) -> Self {
+        let mut data = vec![0.; size.pixels()];
+        data.par_chunks_mut(size.width)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for (x, v) in row.iter_mut().enumerate() {
+                    *v = f(x, y);
+                }
+            });
+        Self { size, data }
+    }
+    pub fn size(&self) -> Size {
+        self.size
+    }
+    pub fn data(&self) -> &[f32] {
+        &self.data
+    }
+    pub fn data_mut(&mut self) -> &mut [f32] {
+        &mut self.data
+    }
+    pub fn get(&self, x: usize, y: usize) -> f32 {
+        self.data[y * self.size.width + x]
+    }
+    pub fn at(&self, x: isize, y: isize) -> f32 {
+        self.get(reflect(x, self.size.width), reflect(y, self.size.height))
+    }
+    pub fn window(&self, x: usize, y: usize) -> Window<'_> {
+        Window {
+            plane: self,
+            x: x as isize,
+            y: y as isize,
+        }
+    }
+}
+
+fn reflect(i: isize, n: usize) -> usize {
+    if n == 1 {
+        return 0;
+    }
+    let n = n as isize;
+    let i = i.rem_euclid(2 * (n - 1));
+    (if i < n { i } else { 2 * (n - 1) - i }) as usize
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Window<'a> {
+    plane: &'a Plane,
+    x: isize,
+    y: isize,
+}
+impl Window<'_> {
+    pub fn at(self, dx: isize, dy: isize) -> f32 {
+        self.plane.at(self.x + dx, self.y + dy)
+    }
+}
+
+#[derive(Debug)]
+pub struct BayerImage<D> {
+    pub(crate) plane: Plane,
+    pub pattern: BayerPattern,
+    domain: PhantomData<D>,
+}
+impl<D> BayerImage<D> {
+    pub fn new(plane: Plane, pattern: BayerPattern) -> Result<Self> {
+        let s = plane.size();
+        ensure!(
+            s.width >= 2 && s.height >= 2,
+            "Bayer images must be at least 2x2"
+        );
+        ensure!(
+            plane.data().iter().all(|x| x.is_finite()),
+            "nonfinite raw sample"
+        );
+        Ok(Self {
+            plane,
+            pattern,
+            domain: PhantomData,
+        })
+    }
+    pub fn size(&self) -> Size {
+        self.plane.size()
+    }
+    pub fn samples(&self) -> &[f32] {
+        self.plane.data()
+    }
+    pub(crate) fn into_domain<T>(self) -> BayerImage<T> {
+        BayerImage {
+            plane: self.plane,
+            pattern: self.pattern,
+            domain: PhantomData,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct RgbImage<D> {
+    pub(crate) planes: [Plane; 3],
+    domain: PhantomData<D>,
+}
+impl<D> RgbImage<D> {
+    pub fn from_planes(planes: [Plane; 3]) -> Result<Self> {
+        ensure!(
+            planes.iter().all(|p| p.size() == planes[0].size()),
+            "RGB plane size mismatch"
+        );
+        Ok(Self {
+            planes,
+            domain: PhantomData,
+        })
+    }
+    pub fn size(&self) -> Size {
+        self.planes[0].size()
+    }
+    pub fn get(&self, x: usize, y: usize) -> [f32; 3] {
+        self.planes.each_ref().map(|p| p.get(x, y))
+    }
+    pub fn planes(&self) -> &[Plane; 3] {
+        &self.planes
+    }
+    pub fn ensure_finite(&self) -> Result<()> {
+        ensure!(
+            self.planes
+                .iter()
+                .all(|p| p.data().iter().all(|v| v.is_finite())),
+            "processing produced nonfinite RGB"
+        );
+        Ok(())
+    }
+    pub(crate) fn into_domain<T>(self) -> RgbImage<T> {
+        RgbImage {
+            planes: self.planes,
+            domain: PhantomData,
+        }
+    }
+}
+impl RgbImage<Linear> {
+    pub fn apply_gains(&mut self, gains: [f32; 3]) {
+        for (p, g) in self.planes.iter_mut().zip(gains) {
+            p.data_mut().par_iter_mut().for_each(|v| *v *= g);
+        }
+    }
+    pub fn transform(&mut self, m: [[f64; 3]; 3]) {
+        let [r, g, b] = &mut self.planes;
+        r.data_mut()
+            .par_iter_mut()
+            .zip(g.data_mut().par_iter_mut())
+            .zip(b.data_mut().par_iter_mut())
+            .for_each(|((r, g), b)| {
+                let v = [*r as f64, *g as f64, *b as f64];
+                let out =
+                    m.map(|row| row.into_iter().zip(v).map(|(a, b)| a * b).sum::<f64>() as f32);
+                [*r, *g, *b] = out;
+            });
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+impl Rect {
+    pub fn full(s: Size) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: s.width,
+            height: s.height,
+        }
+    }
+    pub fn validate(self, s: Size) -> Result<Self> {
+        ensure!(
+            self.width > 0
+                && self.height > 0
+                && self.x.checked_add(self.width).is_some_and(|v| v <= s.width)
+                && self
+                    .y
+                    .checked_add(self.height)
+                    .is_some_and(|v| v <= s.height),
+            "invalid crop rectangle"
+        );
+        Ok(self)
+    }
+}
+
+/// EXIF orientations 1–8; mapping is from output back to sensor coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct Orientation(pub u8);
+impl Orientation {
+    pub fn output_size(self, s: Size) -> Size {
+        if self.0 >= 5 && self.0 <= 8 {
+            Size {
+                width: s.height,
+                height: s.width,
+            }
+        } else {
+            s
+        }
+    }
+    pub fn source_pixel(self, x: usize, y: usize, s: Size) -> (usize, usize) {
+        let (w, h) = (s.width, s.height);
+        match self.0 {
+            2 => (w - 1 - x, y),
+            3 => (w - 1 - x, h - 1 - y),
+            4 => (x, h - 1 - y),
+            5 => (y, x),
+            6 => (y, h - 1 - x),
+            7 => (w - 1 - y, h - 1 - x),
+            8 => (w - 1 - y, x),
+            _ => (x, y),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reflected_borders_preserve_bayer_parity() {
+        for n in 2..12 {
+            for x in -50..50 {
+                assert_eq!(reflect(x, n) % 2, x.rem_euclid(2) as usize);
+            }
+        }
+    }
+    #[test]
+    fn crops_shift_all_patterns() {
+        for p in BayerPattern::ALL {
+            for y in 0..3 {
+                for x in 0..3 {
+                    assert_eq!(p.shifted(x, y).channel(0, 0), p.channel(x, y));
+                }
+            }
+        }
+    }
+    #[test]
+    fn orientation_is_a_bijection() {
+        let s = Size::new(3, 2).unwrap();
+        for o in 1..=8 {
+            let o = Orientation(o);
+            let out = o.output_size(s);
+            let mut seen = vec![false; 6];
+            for y in 0..out.height {
+                for x in 0..out.width {
+                    let (a, b) = o.source_pixel(x, y, s);
+                    assert!(!seen[b * s.width + a]);
+                    seen[b * s.width + a] = true;
+                }
+            }
+            assert!(seen.into_iter().all(|v| v));
+        }
+    }
+    #[test]
+    fn invalid_sizes_and_buffers_fail() {
+        assert!(Size::new(0, 2).is_err());
+        assert!(Size::new(usize::MAX, 2).is_err());
+        assert!(Plane::new(Size::new(2, 2).unwrap(), vec![0.; 3]).is_err());
+    }
+}

@@ -1,0 +1,3 @@
+//! Camera-native raw development, with file formats isolated in adapters.
+//! Processing contracts and algorithms are independent of command-line parsing.
+pub mod image;
