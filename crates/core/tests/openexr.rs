@@ -134,3 +134,112 @@ fn failed_publication_leaves_destination_and_no_temporary() {
     assert!(destination.is_dir());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn bounded_parallel_encoding_preserves_serial_bytes_for_all_codecs_and_orientations() {
+    let dir = tempfile::tempdir().unwrap();
+    let size = Size::new(37, 135).unwrap();
+    let image = RgbImage::from_planes(std::array::from_fn(|c| {
+        Plane::from_fn(size, |x, y| {
+            ((x * 19 + y * 13 + c * 7) % 101) as f32 / 41. - 0.5
+        })
+    }))
+    .unwrap();
+    let crop = Rect {
+        x: 1,
+        y: 2,
+        width: 35,
+        height: 131,
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    for compression in [
+        ExrCompression::Dwaa,
+        ExrCompression::Piz,
+        ExrCompression::Zip,
+        ExrCompression::Zips,
+    ] {
+        for orientation in 1..=8 {
+            let serial = dir.path().join("serial.exr");
+            let parallel = dir.path().join("parallel.exr");
+            for (path, parallel_blocks) in [(&serial, 1), (&parallel, 4)] {
+                pool.install(|| {
+                    encoding::write(
+                        path,
+                        &image,
+                        crop,
+                        Orientation(orientation),
+                        &ExrSettings {
+                            compression,
+                            parallel_blocks,
+                            overwrite: true,
+                            ..Default::default()
+                        },
+                        &Metadata::new(),
+                        None,
+                    )
+                })
+                .unwrap();
+            }
+            assert_eq!(
+                std::fs::read(&serial).unwrap(),
+                std::fs::read(&parallel).unwrap(),
+                "{} orientation {orientation}",
+                compression.name()
+            );
+        }
+    }
+}
+
+#[test]
+fn invalid_block_limits_and_samples_do_not_create_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let size = Size::new(2, 2).unwrap();
+    for value in [f32::NAN, f32::INFINITY, 65505.] {
+        let image =
+            RgbImage::from_planes(std::array::from_fn(|_| Plane::from_fn(size, |_, _| value)))
+                .unwrap();
+        assert!(
+            encoding::write(
+                &dir.path().join("invalid.exr"),
+                &image,
+                Rect::full(size),
+                Orientation(1),
+                &ExrSettings::default(),
+                &Metadata::new(),
+                None
+            )
+            .is_err()
+        );
+    }
+    let image =
+        RgbImage::from_planes(std::array::from_fn(|_| Plane::from_fn(size, |_, _| 0.1))).unwrap();
+    assert!(
+        encoding::write(
+            &dir.path().join("invalid.exr"),
+            &image,
+            Rect::full(size),
+            Orientation(1),
+            &ExrSettings {
+                parallel_blocks: 0,
+                ..Default::default()
+            },
+            &Metadata::new(),
+            None
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    assert!(ExrCompression::Dwaa.allowance(size, 0).is_err());
+    assert!(ExrCompression::Dwaa.allowance(size, usize::MAX).is_err());
+    assert_eq!(
+        ExrCompression::Dwaa
+            .allowance(Size::new(37, 135).unwrap(), 4)
+            .unwrap(),
+        ExrCompression::Dwaa
+            .allowance(Size::new(135, 37).unwrap(), 4)
+            .unwrap()
+    );
+}

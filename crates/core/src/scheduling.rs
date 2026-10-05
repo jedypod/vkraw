@@ -147,7 +147,14 @@ pub fn estimate(
         .checked_mul(per_pixel)
         .and_then(|n| n.checked_add(working))
         .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
-        .and_then(|n| n.checked_add(settings.compression.allowance(size).ok()?))
+        .and_then(|n| {
+            n.checked_add(
+                settings
+                    .compression
+                    .allowance(size, settings.parallel_blocks)
+                    .ok()?,
+            )
+        })
         .and_then(|n| n.checked_add(8 * 1024 * 1024))
         .context("resource estimate overflows")
 }
@@ -164,6 +171,10 @@ pub fn run(
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
 ) -> Result<BatchReport> {
+    ensure!(
+        settings.parallel_blocks > 0,
+        "parallel EXR block limit must be positive"
+    );
     ensure!(
         schedule.memory_limit > 0 && schedule.max_inflight > 0 && schedule.threads > 0,
         "memory, in-flight count and thread count must be positive"

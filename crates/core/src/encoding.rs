@@ -4,7 +4,12 @@ use crate::{
     image::{Linear, Orientation, Rect, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
-use exr::prelude::*;
+use exr::{
+    block::{self, UncompressedBlock, writer::ChunksWriter},
+    image::write::layers::{LayersWriter, WritableLayers},
+    prelude::*,
+};
+use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
     io::{BufWriter, Write},
@@ -43,10 +48,16 @@ impl ExrCompression {
             Self::Zip => Compression::ZIP16,
         }
     }
-    /// Conservative sequential block codec allowance, plus DWA lookup tables.
-    pub fn allowance(self, size: Size) -> Result<usize> {
+    /// Conservative allowance per concurrent block, plus shared lookup tables.
+    pub fn allowance(self, size: Size, parallel_blocks: usize) -> Result<usize> {
+        ensure!(
+            parallel_blocks > 0,
+            "parallel EXR block limit must be positive"
+        );
         size.width
+            .max(size.height)
             .checked_mul(32 * 6 * 32)
+            .and_then(|n| n.checked_mul(parallel_blocks))
             .and_then(|n| n.checked_add(2 * 1024 * 1024))
             .context("codec allowance overflows")
     }
@@ -56,6 +67,8 @@ pub struct ExrSettings {
     pub compression: ExrCompression,
     pub dwa_level: f32,
     pub overwrite: bool,
+    /// Maximum blocks packed/compressed together on the caller's Rayon pool.
+    pub parallel_blocks: usize,
 }
 impl Default for ExrSettings {
     fn default() -> Self {
@@ -63,6 +76,7 @@ impl Default for ExrSettings {
             compression: ExrCompression::Dwaa,
             dwa_level: 45.,
             overwrite: false,
+            parallel_blocks: 4,
         }
     }
 }
@@ -77,20 +91,23 @@ pub fn write(
     gamut: Option<&Gamut>,
 ) -> Result<()> {
     crop.validate(image.size())?;
+    ensure!(
+        settings.parallel_blocks > 0,
+        "parallel EXR block limit must be positive"
+    );
     ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
     ensure!(
         settings.dwa_level.is_finite() && settings.dwa_level >= 0.,
         "DWAA level must be finite and nonnegative"
     );
-    image.ensure_finite()?;
     // Half cannot represent values above 65504. Reject instead of silently
     // replacing scene-linear headroom by infinities.
     ensure!(
-        image
-            .planes()
-            .iter()
-            .all(|p| p.data().iter().all(|v| v.abs() <= 65504.)),
-        "RGB sample exceeds finite half-float range"
+        image.planes().iter().all(|p| p
+            .data()
+            .par_iter()
+            .all(|v| v.is_finite() && v.abs() <= 65504.)),
+        "RGB sample is nonfinite or exceeds finite half-float range"
     );
     let parent = path
         .parent()
@@ -142,11 +159,39 @@ pub fn write(
     }
     {
         let mut buffered = BufWriter::with_capacity(1024 * 1024, temporary.as_file_mut());
-        output
-            .write()
-            .non_parallel()
-            .to_buffered(&mut buffered)
-            .with_context(|| format!("encode {}", path.display()))?;
+        let headers = output.write().infer_meta_data();
+        let layers = output.layer_data.create_writer(&headers);
+        // The crate's high-level parallel writer creates a private worker pool.
+        // Use its block API instead, keeping all tasks on the pipeline's pool.
+        // Each batch has a fixed bound; no full-image half buffer or unbounded
+        // compressed-block queue is created. Results are written in line order.
+        let limit = settings
+            .parallel_blocks
+            .min(rayon::current_num_threads())
+            .max(1);
+        block::write(&mut buffered, headers, true, |meta, writer| {
+            let mut indices = block::enumerate_ordered_header_block_indices(&meta.headers);
+            loop {
+                let batch: Vec<_> = indices.by_ref().take(limit).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let chunks: exr::error::Result<Vec<_>> = batch
+                    .par_iter()
+                    .map(|&(order, index)| {
+                        let data = layers.extract_uncompressed_block(&meta.headers, index);
+                        UncompressedBlock { index, data }
+                            .compress_to_chunk(&meta.headers)
+                            .map(|chunk| (order, chunk))
+                    })
+                    .collect();
+                for (order, chunk) in chunks? {
+                    writer.write_chunk(order, chunk)?;
+                }
+            }
+            Ok(())
+        })
+        .with_context(|| format!("encode {}", path.display()))?;
         buffered.flush()?;
     }
     temporary.as_file().sync_all()?;

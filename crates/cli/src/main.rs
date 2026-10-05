@@ -63,6 +63,12 @@ struct Convert {
     compression: String,
     #[arg(long, default_value_t = 45.)]
     dwa_level: f32,
+    #[arg(
+        long,
+        default_value_t = 4,
+        help = "Maximum EXR blocks compressed together on the shared pool"
+    )]
+    encode_blocks: usize,
     #[arg(long,default_value="2GiB",value_parser=inputs::bytes)]
     memory_limit: usize,
     #[arg(long, default_value_t = 4)]
@@ -132,6 +138,7 @@ fn convert(c: Convert) -> Result<()> {
         compression: ExrCompression::parse(&c.compression)?,
         dwa_level: c.dwa_level,
         overwrite: c.overwrite,
+        parallel_blocks: c.encode_blocks,
     };
     let mut schedule = ScheduleOptions {
         memory_limit: c.memory_limit,
