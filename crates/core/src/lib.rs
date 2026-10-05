@@ -3,6 +3,7 @@
 pub mod algorithms;
 pub mod backend;
 pub mod color;
+pub mod highlight;
 pub mod image;
 pub mod raw;
 pub mod transfer;
