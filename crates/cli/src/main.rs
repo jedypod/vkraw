@@ -5,7 +5,7 @@ use std::{path::PathBuf, sync::atomic::Ordering};
 use vkdemosaic_core::{
     algorithms,
     color::{camera::WhiteBalance, gamut::Gamut},
-    develop::DevelopOptions,
+    develop::{CropMode, DevelopOptions},
     encoding::{ExrCompression, ExrSettings},
     highlight,
     scheduling::{self, ScheduleOptions},
@@ -36,6 +36,11 @@ struct Convert {
     output: Option<PathBuf>,
     #[arg(long)]
     out_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Crop to the DNG active area; default includes all decoded sensor pixels"
+    )]
+    crop_active_area: bool,
     #[arg(long, default_value = "gdwi")]
     algorithm: String,
     #[arg(long, default_value = "srgb")]
@@ -133,6 +138,11 @@ fn convert(c: Convert) -> Result<()> {
         white_balance,
         highlight: highlight::lookup(&c.highlight)?,
         gamut,
+        crop: if c.crop_active_area {
+            CropMode::ActiveArea
+        } else {
+            CropMode::Full
+        },
     };
     let settings = ExrSettings {
         compression: ExrCompression::parse(&c.compression)?,

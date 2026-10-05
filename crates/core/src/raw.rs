@@ -23,7 +23,9 @@ pub struct CameraMetadata {
 }
 pub struct RawFrame {
     pub mosaic: BayerImage<Linear>,
+    /// Camera default crop, retained as source metadata.
     pub crop: Rect,
+    pub active_area: Rect,
     pub orientation: Orientation,
     pub clipping: [f32; 3],
     pub metadata: CameraMetadata,
@@ -211,6 +213,7 @@ pub fn load(path: &Path) -> Result<RawFrame> {
     Ok(RawFrame {
         mosaic: BayerImage::new(plane, pattern)?,
         crop,
+        active_area: active,
         orientation: Orientation(if orientation == 0 {
             1
         } else {

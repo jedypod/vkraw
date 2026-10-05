@@ -15,12 +15,28 @@ use crate::{
 use anyhow::Result;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, Default)]
+pub enum CropMode {
+    #[default]
+    Full,
+    ActiveArea,
+}
+impl CropMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ActiveArea => "active-area",
+        }
+    }
+}
+
 pub struct DevelopOptions {
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
     pub highlight: &'static dyn highlight::HighlightReconstruction,
     pub gamut: Option<Gamut>,
+    pub crop: CropMode,
 }
 impl Default for DevelopOptions {
     fn default() -> Self {
@@ -30,6 +46,7 @@ impl Default for DevelopOptions {
             white_balance: WhiteBalance::AsShot,
             highlight: &highlight::BLEND,
             gamut: None,
+            crop: CropMode::Full,
         }
     }
 }
@@ -46,6 +63,10 @@ pub fn develop(
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
 ) -> Result<DevelopedFrame> {
+    let crop = match options.crop {
+        CropMode::Full => Rect::full(frame.mosaic.size()),
+        CropMode::ActiveArea => frame.active_area,
+    };
     let (gains, matrix) = camera::compile(
         &frame.metadata,
         &options.white_balance,
@@ -101,6 +122,9 @@ pub fn develop(
         ),
         ("source-orientation", frame.orientation.0.to_string()),
         ("source-crop", format!("{:?}", frame.crop)),
+        ("source-active-area", format!("{:?}", frame.active_area)),
+        ("output-crop-mode", options.crop.name().into()),
+        ("output-crop", format!("{crop:?}")),
     ] {
         metadata.insert(key.into(), value);
     }
@@ -114,7 +138,7 @@ pub fn develop(
     }
     Ok(DevelopedFrame {
         rgb,
-        crop: frame.crop,
+        crop,
         orientation: frame.orientation,
         metadata,
         demosaic_time,
