@@ -142,6 +142,17 @@ impl VulkanBackend {
         );
         Ok(bytes)
     }
+    fn validate_algorithm_size(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> Result<u64> {
+        let bytes = self.validate_size(size)?;
+        if algorithm.name() == "mlri" {
+            mlri::MlriPipelines::validate_size(&self.device, bytes)?;
+        }
+        Ok(bytes)
+    }
     fn execute(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -152,10 +163,7 @@ impl VulkanBackend {
             .lock()
             .map_err(|_| anyhow::anyhow!("Vulkan backend lock poisoned"))?;
         let size = input.size();
-        let bytes = self.validate_size(size)?;
-        if algorithm.name() == "mlri" {
-            self.mlri.validate_size(&self.device, bytes)?;
-        }
+        let bytes = self.validate_algorithm_size(size, algorithm)?;
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<RgbImage<Interpolation>> {
@@ -379,7 +387,7 @@ impl ComputeBackend for AutoBackend {
         if let Some(gpu) = &self.gpu
             && !self.disabled.load(Ordering::Relaxed)
             && gpu.supports(algorithm)
-            && gpu.validate_size(size).is_ok()
+            && gpu.validate_algorithm_size(size, algorithm).is_ok()
         {
             gpu.working_bytes(size, algorithm)
         } else {
@@ -411,38 +419,44 @@ impl ComputeBackend for AutoBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vkdemosaic_core::{algorithms::GDWI, image::BayerPattern};
+    use vkdemosaic_core::{
+        algorithms::{GDWI, MLRI},
+        image::BayerPattern,
+    };
     #[test]
     fn gpu_limit_failure_retries_and_disables_vulkan() {
-        let gpu = match pollster::block_on(VulkanBackend::initialize(Some(64))) {
-            Ok(g) => g,
-            Err(e) => {
-                if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
-                    panic!("{e:#}");
+        // MLRI's packed binding can fail even when a single f32 plane fits.
+        for (algorithm, limit) in [(&GDWI as &dyn DemosaicAlgorithm, 64), (&MLRI, 128)] {
+            let gpu = match pollster::block_on(VulkanBackend::initialize(Some(limit))) {
+                Ok(g) => g,
+                Err(e) => {
+                    if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+                        panic!("{e:#}");
+                    }
+                    return;
                 }
-                return;
+            };
+            let auto = AutoBackend {
+                gpu: Some(gpu),
+                disabled: AtomicBool::new(false),
+            };
+            let size = Size::new(5, 5).unwrap();
+            let input = BayerImage::new(
+                Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),
+                BayerPattern::Rggb,
+            )
+            .unwrap();
+            assert_eq!(auto.name(), "vulkan");
+            assert_eq!(
+                auto.working_bytes(size, algorithm).unwrap(),
+                CpuBackend.working_bytes(size, algorithm).unwrap()
+            );
+            let actual = auto.demosaic(algorithm, &input).unwrap();
+            let expected = CpuBackend.demosaic(algorithm, &input).unwrap();
+            assert_eq!(auto.name(), "cpu");
+            for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                assert_eq!(a.data(), b.data());
             }
-        };
-        let auto = AutoBackend {
-            gpu: Some(gpu),
-            disabled: AtomicBool::new(false),
-        };
-        let size = Size::new(5, 5).unwrap();
-        let input = BayerImage::new(
-            Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),
-            BayerPattern::Rggb,
-        )
-        .unwrap();
-        assert_eq!(auto.name(), "vulkan");
-        assert_eq!(
-            auto.working_bytes(size, &GDWI).unwrap(),
-            CpuBackend.working_bytes(size, &GDWI).unwrap()
-        );
-        let actual = auto.demosaic(&GDWI, &input).unwrap();
-        let expected = CpuBackend.demosaic(&GDWI, &input).unwrap();
-        assert_eq!(auto.name(), "cpu");
-        for (a, b) in actual.planes().iter().zip(expected.planes()) {
-            assert_eq!(a.data(), b.data());
         }
     }
 }

@@ -125,7 +125,7 @@ impl MlriPipelines {
             finish,
         }
     }
-    pub(crate) fn validate_size(&self, device: &wgpu::Device, bytes: u64) -> Result<()> {
+    pub(crate) fn validate_size(device: &wgpu::Device, bytes: u64) -> Result<()> {
         let packed = bytes
             .checked_mul(4)
             .context("MLRI packed buffer overflow")?;
