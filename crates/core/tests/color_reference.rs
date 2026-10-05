@@ -72,7 +72,10 @@ fn as_shot_neutral_and_white_xy() {
     let actual = camera::compile(&meta, &WhiteBalance::AsShot, None)
         .unwrap()
         .0;
-    for (a, b) in actual.into_iter().zip([1.05211106, 1., 0.91822495]) {
-        assert!((a - b).abs() < 1e-6);
+    for (a, b) in actual
+        .into_iter()
+        .zip([0.329 / 0.3127, 1., 0.329 / (1. - 0.3127 - 0.329)])
+    {
+        assert!((a as f64 - b).abs() < 1e-6);
     }
 }
