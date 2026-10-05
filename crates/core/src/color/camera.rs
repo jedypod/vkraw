@@ -3,14 +3,16 @@ use super::{gamut::Gamut, matrix::*, temperature};
 use crate::raw::CameraMetadata;
 use anyhow::{Context, Result, ensure};
 
-#[derive(Debug, Clone)]
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub enum WhiteBalance {
     #[default]
     AsShot,
     None,
     Gains([f64; 3]),
-    Temperature { kelvin: f64, tint: f64 },
+    Temperature {
+        kelvin: f64,
+        tint: f64,
+    },
 }
 #[derive(Clone)]
 struct Calibration {
