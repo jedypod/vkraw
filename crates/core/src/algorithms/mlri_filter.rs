@@ -1,0 +1,252 @@
+//! Weighted minimized-Laplacian filter, ported from Jed Smith's demosaic-rs guided_filter.rs.
+//! Kiku et al., TIP 2016, equations 6–10. Direct separable f64 moment sums,
+//! banded storage and f32 model averaging match the supplied reference.
+use crate::image::{Plane, Size, reflect};
+use rayon::prelude::*;
+/// The weighted minimised-Laplacian guided filter exactly as Kiku et al.'s
+/// code for their TIP 2016 paper does it (`guidedfilter_MLRI_wei.m`, MLRI's
+/// "+wei." variant, eq. 6–10 there), for any of MLRI's sparse Laplacians:
+///
+/// ```text
+///   a = mean(ΔI·Δp) / (mean(ΔI²) + eps)        over the samples (eq. 6)
+///   b = mean(p) − a·mean(I)                                     (eq. 7)
+///   W = 1 / max(mean((p − a·I − b)²), min_cost)                 (eq. 10)
+///   q = (Σ W·a)·I + Σ W·b) / max(Σ W, min_weight_sum)           (eq. 8–9)
+/// ```
+///
+/// with Δ the `kind` Laplacian of the masked guide and input and the sums over
+/// the windows containing the pixel. The code works in 0..255 with `eps`
+/// 1e-32 and both floors 0.01; in 0..1 that is `eps` 1e-32/255², `min_cost`
+/// 0.01/255² and `min_weight_sum` 0.01·255². Window sums are direct sums, so
+/// a window whose guide has no texture at any sample gets exactly
+/// `mean(ΔI²) = 0` and `a = 0` (running or cumulative sums leave rounding
+/// residues there, and `a` becomes the ratio of two of them).
+#[allow(clippy::too_many_arguments)]
+pub fn weighted_minimized_laplacian_filter(
+    guide: &Plane,
+    input: &Plane,
+    mask: &Plane,
+    kind: Laplacian,
+    radius: usize,
+    eps: f64,
+    min_cost: f64,
+    min_weight_sum: f64,
+) -> Plane {
+    weighted_filter(
+        guide,
+        input,
+        mask,
+        radius,
+        eps,
+        Some(kind),
+        min_cost,
+        min_weight_sum,
+    )
+}
+
+/// [`weighted_guided_filter`] (`laplacian` None: least squares on the values)
+/// and [`weighted_minimized_laplacian_filter`].
+#[allow(clippy::too_many_arguments)]
+fn weighted_filter(
+    guide: &Plane,
+    input: &Plane,
+    mask: &Plane,
+    radius: usize,
+    eps: f64,
+    laplacian_kind: Option<Laplacian>,
+    min_cost: f64,
+    min_weight_sum: f64,
+) -> Plane {
+    let (width, height) = (guide.size().width, guide.size().height);
+    assert!(
+        (width, height) == (input.size().width, input.size().height)
+            && (width, height) == (mask.size().width, mask.size().height),
+        "guide, input and mask sizes differ"
+    );
+    let laplacians = laplacian_kind.map(|kind| {
+        let masked = |plane: &Plane| {
+            Plane::from_fn(Size { width, height }, |x, y| {
+                mask.get(x, y) * plane.get(x, y)
+            })
+        };
+        (
+            laplacian(&masked(guide), kind),
+            laplacian(&masked(input), kind),
+        )
+    });
+    // The masked products whose window sums the model needs, in f64: the
+    // residual cost is expanded into them, which cancels in nearly exact fits.
+    let products = |x: usize, y: usize| -> [f64; 8] {
+        let (m, i, p) = (
+            mask.get(x, y) as f64,
+            guide.get(x, y) as f64,
+            input.get(x, y) as f64,
+        );
+        let (lg, lp) = match &laplacians {
+            Some((lg, lp)) => (lg.get(x, y) as f64, lp.get(x, y) as f64),
+            None => (0.0, 0.0),
+        };
+        [
+            m,
+            m * i,
+            m * p,
+            m * i * i,
+            m * i * p,
+            m * p * p,
+            m * lg * lp,
+            m * lg * lg,
+        ]
+    };
+
+    // The model (a, b) of a window from its sums, and its weight.
+    let model = |sums: &[f64; 8]| -> [f32; 3] {
+        let [n, si, sp, sii, sip, spp, sgp, sgg] = *sums;
+        if n <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        let (mean_i, mean_p) = (si / n, sp / n);
+        let (num, den) = match laplacian_kind {
+            None => (
+                sip / n - mean_i * mean_p,
+                (sii / n - mean_i * mean_i).max(0.0),
+            ),
+            Some(_) => (sgp / n, sgg / n),
+        };
+        let den = den + eps;
+        let a = if den > 0.0 { num / den } else { 0.0 };
+        let b = mean_p - a * mean_i;
+        // mean((p − a·I − b)²) over the window's samples, expanded.
+        let cost =
+            (spp - 2.0 * a * sip - 2.0 * b * sp + a * a * sii + 2.0 * a * b * si + b * b * n) / n;
+        [a as f32, b as f32, (1.0 / cost.max(min_cost)) as f32]
+    };
+
+    // Window sums band by band (borders mirrored as in `Plane::at`), so the f64
+    // sums never exist for the whole image at once.
+    const BAND: usize = 64;
+    let r = radius as isize;
+    let add = |a: &mut [f64; 8], b: &[f64; 8]| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+    let models: Vec<[f32; 3]> = (0..height.div_ceil(BAND))
+        .into_par_iter()
+        .flat_map_iter(|band| {
+            let (y0, y1) = (band * BAND, ((band + 1) * BAND).min(height));
+            // Row sums of the products, for the rows the band's windows reach.
+            let rows: Vec<Vec<[f64; 8]>> = (y0 as isize - r..y1 as isize + r)
+                .map(|y| {
+                    let y = reflect(y, height);
+                    let row: Vec<[f64; 8]> = (0..width).map(|x| products(x, y)).collect();
+                    (0..width as isize)
+                        .map(|x| {
+                            let mut sum = [0.0; 8];
+                            (-r..=r).for_each(|d| add(&mut sum, &row[reflect(x + d, width)]));
+                            sum
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut out = Vec::with_capacity((y1 - y0) * width);
+            for y in y0..y1 {
+                let window_rows = &rows[y - y0..=y - y0 + 2 * radius];
+                out.extend((0..width).map(|x| {
+                    let mut sum = [0.0; 8];
+                    window_rows.iter().for_each(|row| add(&mut sum, &row[x]));
+                    model(&sum)
+                }));
+            }
+            out
+        })
+        .collect();
+    let plane = |f: &dyn Fn(&[f32; 3]) -> f32| {
+        Plane::new(Size { width, height }, models.iter().map(f).collect())
+            .expect("model dimensions")
+    };
+    let weight = box_mean(&plane(&|m| m[2]), radius);
+    let weighted_a = box_mean(&plane(&|m| m[2] * m[0]), radius);
+    let weighted_b = box_mean(&plane(&|m| m[2] * m[1]), radius);
+    // The floor of the summed weights, for their mean.
+    let min_weight = (min_weight_sum / ((2 * radius + 1) * (2 * radius + 1)) as f64) as f32;
+    Plane::from_fn(Size { width, height }, |x, y| {
+        let w = weight.get(x, y).max(min_weight);
+        if w > 0.0 {
+            (weighted_a.get(x, y) * guide.get(x, y) + weighted_b.get(x, y)) / w
+        } else {
+            0.0
+        }
+    })
+}
+
+/// The sparse Laplacians of MLRI, all comparing samples two pixels apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Laplacian {
+    /// `2·p − p(±2, 0)`, for estimates along rows (MLRI's green stage).
+    Horizontal,
+    /// `2·p − p(0, ±2)`, for estimates along columns.
+    Vertical,
+    /// `4·p − p(±2, 0) − p(0, ±2)`, for red and blue from a full green plane.
+    Cross,
+}
+
+pub fn laplacian(plane: &Plane, kind: Laplacian) -> Plane {
+    Plane::from_fn(plane.size(), |x, y| {
+        let p = plane.window(x, y);
+        let horizontal = 2.0 * p.at(0, 0) - p.at(-2, 0) - p.at(2, 0);
+        let vertical = 2.0 * p.at(0, 0) - p.at(0, -2) - p.at(0, 2);
+        match kind {
+            Laplacian::Horizontal => horizontal,
+            Laplacian::Vertical => vertical,
+            Laplacian::Cross => horizontal + vertical,
+        }
+    })
+}
+
+/// Sum over the (2r+1)x(2r+1) window around each pixel, borders mirrored as in
+/// [`Plane::at`]: two 1-D passes over whole rows, which vectorise.
+pub fn box_sum(plane: &Plane, radius: usize) -> Plane {
+    let (width, height) = (plane.size().width, plane.size().height);
+    let r = radius as isize;
+    let mut rows = Plane::from_fn(Size { width, height }, |_, _| 0.);
+    if width == 0 {
+        return rows;
+    }
+    rows.data_mut()
+        .par_chunks_mut(width)
+        .enumerate()
+        .for_each(|(y, out)| {
+            let src = &plane.data()[y * width..(y + 1) * width];
+            let padded: Vec<f32> = (-r..width as isize + r)
+                .map(|x| src[reflect(x, width)])
+                .collect();
+            for d in 0..=2 * radius {
+                out.iter_mut()
+                    .zip(&padded[d..d + width])
+                    .for_each(|(o, v)| *o += v);
+            }
+        });
+    let mut sums = Plane::from_fn(Size { width, height }, |_, _| 0.);
+    sums.data_mut()
+        .par_chunks_mut(width)
+        .enumerate()
+        .for_each(|(y, out)| {
+            for d in -r..=r {
+                let row = reflect(y as isize + d, height);
+                out.iter_mut()
+                    .zip(&rows.data()[row * width..(row + 1) * width])
+                    .for_each(|(o, v)| *o += v);
+            }
+        });
+    sums
+}
+
+/// Mean over the (2r+1)x(2r+1) window around each pixel (two 1-D passes).
+pub fn box_mean(plane: &Plane, radius: usize) -> Plane {
+    let r = radius as isize;
+    let size = (2 * radius + 1) as f32;
+    let rows = Plane::from_fn(plane.size(), |x, y| {
+        let w = plane.window(x, y);
+        (-r..=r).map(|d| w.at(d, 0)).sum::<f32>() / size
+    });
+    Plane::from_fn(plane.size(), |x, y| {
+        let w = rows.window(x, y);
+        (-r..=r).map(|d| w.at(0, d)).sum::<f32>() / size
+    })
+}

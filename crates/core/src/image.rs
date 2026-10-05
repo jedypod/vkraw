@@ -116,7 +116,7 @@ impl Plane {
     }
 }
 
-fn reflect(i: isize, n: usize) -> usize {
+pub(crate) fn reflect(i: isize, n: usize) -> usize {
     if n == 1 {
         return 0;
     }
