@@ -213,6 +213,19 @@ pub fn run(
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
 ) -> Result<BatchReport> {
+    run_with_progress(jobs, options, settings, schedule, backend, |_| {})
+}
+/// Report each completion on the coordinating thread while workers are running.
+/// Callbacks receive reports in arrival order; the returned batch remains sorted
+/// by input index. Keep callbacks brief so subsequent status delivery is prompt.
+pub fn run_with_progress(
+    jobs: &[Job],
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    mut on_frame: impl FnMut(&FrameReport),
+) -> Result<BatchReport> {
     ensure!(
         settings.parallel_blocks != Some(0),
         "parallel EXR block limit must be positive"
@@ -246,7 +259,7 @@ pub fn run(
             result: Err(error),
         });
     };
-    std::thread::scope(|scope| {
+    let mut frames = std::thread::scope(|scope| {
         let tx = report_tx.clone();
         let budget = budget.clone();
         let pool = &pool;
@@ -371,9 +384,15 @@ pub fn run(
                 }
             }
         });
+        // Receive before scope joins: otherwise status is delayed until every
+        // decode/develop/encode worker has exited. Drop the coordinating sender
+        // so the last worker sender closes the stream when the batch is done.
+        drop(report_tx);
+        report_rx
+            .into_iter()
+            .inspect(|frame| on_frame(frame))
+            .collect::<Vec<_>>()
     });
-    drop(report_tx);
-    let mut frames: Vec<_> = report_rx.into_iter().collect();
     frames.sort_by_key(|f| f.index);
     let state = budget.state.lock().unwrap();
     Ok(BatchReport {
