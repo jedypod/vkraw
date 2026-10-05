@@ -22,4 +22,5 @@ default = ["vulkan"]
 vulkan = ["dep:vkdemosaic-vulkan"]
 
 [dev-dependencies]
+exr.workspace = true
 tempfile.workspace = true

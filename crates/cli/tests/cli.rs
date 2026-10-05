@@ -1,0 +1,123 @@
+//! Execute the actual binary: no external camera dataset is needed.
+#[path = "../../../tests/support/dng.rs"]
+mod dng;
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+fn run(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_vkdemosaic"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn raw(root: &Path, name: &str) {
+    let path = root.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, dng::fixture()).unwrap();
+}
+#[test]
+fn default_invocation_converts_a_recursive_tree_to_readable_half_exr() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("2026");
+    raw(&root, "sept/frame.DnG");
+    raw(&root, "oct/frame.DNG");
+    let out = d.path().join("renders");
+    let result = run(&[
+        root.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+        "--backend".as_ref(),
+        "cpu".as_ref(),
+        "--compression".as_ref(),
+        "piz".as_ref(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    for relative in ["2026/sept/frame.exr", "2026/oct/frame.exr"] {
+        let image = exr::prelude::read_first_rgba_layer_from_file(
+            out.join(relative),
+            |resolution, _| vec![[0f32; 4]; resolution.width() * resolution.height()],
+            |pixels, position, rgba: (f32, f32, f32, f32)| {
+                pixels[position.y() * 5 + position.x()] = [rgba.0, rgba.1, rgba.2, rgba.3];
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                image.layer_data.size.width(),
+                image.layer_data.size.height()
+            ),
+            (5, 5)
+        );
+        assert!(
+            image
+                .layer_data
+                .channel_data
+                .pixels
+                .iter()
+                .all(|p| p.iter().all(|v| v.is_finite()))
+        );
+    }
+    let again = run(&[
+        root.as_os_str(),
+        "-o".as_ref(),
+        out.as_os_str(),
+        "--skip-existing".as_ref(),
+        "--backend".as_ref(),
+        "cpu".as_ref(),
+    ]);
+    assert!(again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("2 skipped"));
+}
+#[test]
+fn quoted_glob_and_single_filename_outputs_work_without_subcommands() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("2026");
+    raw(&root, "sept/frame.DNG");
+    let pattern = root.join("**/*.DNG");
+    let out = d.path().join("renders");
+    let result = run(&[
+        pattern.as_os_str(),
+        "--output".as_ref(),
+        out.as_os_str(),
+        "--backend".as_ref(),
+        "cpu".as_ref(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(out.join("2026/sept/frame.exr").is_file());
+    let filename = d.path().join("named/custom.output");
+    let source = root.join("sept/frame.DNG");
+    let result = run(&[
+        source.as_os_str(),
+        "-o".as_ref(),
+        filename.as_os_str(),
+        "--backend".as_ref(),
+        "cpu".as_ref(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(&fs::read(filename).unwrap()[..4], &[0x76, 0x2f, 0x31, 0x01]);
+}
+#[test]
+fn no_inputs_show_help_and_removed_options_fail() {
+    let help = run(&[]);
+    assert!(String::from_utf8_lossy(&help.stderr).contains("Usage:"));
+    let only_options = run(&["--threads".as_ref(), "2".as_ref()]);
+    assert!(only_options.status.success());
+    assert!(String::from_utf8_lossy(&only_options.stdout).contains("--compression"));
+    for option in ["--glob", "--out-dir"] {
+        assert!(!run(&[option.as_ref(), "raw".as_ref()]).status.success());
+    }
+}
