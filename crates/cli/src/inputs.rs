@@ -1,10 +1,5 @@
-use anyhow::{Context, Result, ensure};
-use std::{
-    cmp::Ordering,
-    collections::HashSet,
-    path::Path,
-};
-use vkdemosaic_core::scheduling::Job;
+use anyhow::{Context, Result};
+use std::cmp::Ordering;
 pub fn natural(a: &str, b: &str) -> Ordering {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let (mut i, mut j) = (0, 0);
@@ -44,64 +39,8 @@ pub fn natural(a: &str, b: &str) -> Ordering {
 }
 mod discovery;
 pub use discovery::{DiscoveredInput, discover};
-pub fn jobs(
-    inputs: &[DiscoveredInput],
-    output: Option<&Path>,
-    directory: Option<&Path>,
-    overwrite: bool,
-    skip: bool,
-) -> Result<(Vec<Job>, usize)> {
-    ensure!(
-        output.is_none() || inputs.len() == 1,
-        "--output requires exactly one input"
-    );
-    let mut names = HashSet::new();
-    let mut jobs = Vec::new();
-    let mut skipped = 0;
-    for discovered in inputs {
-        let input = &discovered.path;
-        let output = if let Some(p) = output {
-            p.to_owned()
-        } else {
-            let mut name = input
-                .file_stem()
-                .context("no filename stem")?
-                .to_os_string();
-            name.push(".exr");
-            directory.unwrap_or(Path::new(".")).join(name)
-        };
-        ensure!(
-            names.insert(output.to_string_lossy().to_lowercase()),
-            "output collision: {}",
-            output.display()
-        );
-        let absolute = output
-            .canonicalize()
-            .unwrap_or(std::env::current_dir()?.join(&output));
-        ensure!(!inputs.iter().any(|i| i.path == absolute), "output would replace an input");
-        if output.exists() {
-            if skip {
-                skipped += 1;
-                continue;
-            }
-            ensure!(
-                overwrite,
-                "output already exists: {} (use --overwrite or --skip-existing)",
-                output.display()
-            );
-        }
-        jobs.push(Job {
-            input: input.clone(),
-            output,
-        });
-    }
-    for job in &jobs {
-        if let Some(p) = job.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(p)?;
-        }
-    }
-    Ok((jobs, skipped))
-}
+mod output;
+pub use output::jobs;
 pub fn bytes(s: &str) -> Result<usize> {
     let i = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let value = s[..i]
@@ -136,15 +75,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("one.DNG");
         std::fs::write(&a, []).unwrap();
-        assert_eq!(
-            discover(&[a.clone(), a.clone()], &[]).unwrap().len(),
-            1
-        );
+        assert_eq!(discover(&[a.clone(), a.clone()], &[]).unwrap().len(), 1);
         let b = d.path().join("one.NEF");
         std::fs::write(&b, []).unwrap();
-        assert!(jobs(&discover(&[a,b], &[]).unwrap(), None, None, false, false).is_err());
+        assert!(jobs(&discover(&[a, b], &[]).unwrap(), None, false, false).is_err());
     }
 }
 
 #[cfg(test)]
 mod discovery_tests;
+
+#[cfg(test)]
+mod output_tests;

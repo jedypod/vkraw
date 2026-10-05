@@ -20,14 +20,20 @@ use vkdemosaic_core::{
 struct Cli {
     #[arg(long,default_value="auto",value_parser=["auto","cpu","vulkan"])]
     backend: String,
-    #[arg(value_name = "RAW")]
+    #[arg(
+        value_name = "INPUT",
+        help = "Raw files, recursive directories, or quoted shell-style globs"
+    )]
     paths: Vec<PathBuf>,
     #[arg(long,action=clap::ArgAction::Append)]
     files_from: Vec<PathBuf>,
-    #[arg(long, conflicts_with = "out_dir")]
+    #[arg(
+        short = 'o',
+        long,
+        value_name = "PATH",
+        help = "Destination file or directory; default is the current directory"
+    )]
     output: Option<PathBuf>,
-    #[arg(long)]
-    out_dir: Option<PathBuf>,
     #[arg(
         long,
         help = "Crop to the DNG active area; default includes all decoded sensor pixels"
@@ -69,7 +75,7 @@ struct Cli {
     memory_limit: usize,
     #[arg(long, default_value_t = 4)]
     max_inflight: usize,
-    #[arg(long)]
+    #[arg(long, help = "CPU workers; default uses all available logical threads")]
     threads: Option<usize>,
     #[arg(long, conflicts_with = "skip_existing")]
     overwrite: bool,
@@ -80,13 +86,7 @@ struct Cli {
 }
 fn convert(c: Cli) -> Result<()> {
     let paths = inputs::discover(&c.paths, &c.files_from)?;
-    let (jobs, skipped) = inputs::jobs(
-        &paths,
-        c.output.as_deref(),
-        c.out_dir.as_deref(),
-        c.overwrite,
-        c.skip_existing,
-    )?;
+    let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite, c.skip_existing)?;
     ensure!(
         c.gains.is_none() || c.white_balance == "gains",
         "--gains requires --white-balance gains"
@@ -291,5 +291,30 @@ mod tests {
         );
         let error = Cli::try_parse_from(["vkdemosaic"]).err().unwrap();
         assert!(error.to_string().contains("--demosaic-transfer"));
+    }
+    #[test]
+    fn positional_inputs_and_one_output_switch_replace_legacy_switches() {
+        let cli =
+            Cli::try_parse_from(["vkdemosaic", "one.DNG", "two.DNG", "-o", "renders"]).unwrap();
+        assert_eq!(
+            cli.paths,
+            [PathBuf::from("one.DNG"), PathBuf::from("two.DNG")]
+        );
+        assert_eq!(cli.output, Some(PathBuf::from("renders")));
+        for option in ["--glob", "--out-dir"] {
+            assert!(Cli::try_parse_from(["vkdemosaic", option, "raw"]).is_err());
+        }
+        for old_command in ["convert", "list"] {
+            assert_eq!(
+                Cli::try_parse_from(["vkdemosaic", old_command])
+                    .unwrap()
+                    .paths,
+                [PathBuf::from(old_command)]
+            );
+        }
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("--glob"));
+        assert!(!help.contains("--out-dir"));
+        assert!(help.contains("-o, --output"));
     }
 }
