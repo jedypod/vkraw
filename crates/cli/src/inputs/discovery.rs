@@ -131,6 +131,16 @@ fn expand(path: &Path, parts: &[&str], matches: &mut Vec<PathBuf>) -> Result<()>
 }
 fn source(spec: &Path, base: &Path, inputs: &mut Vec<DiscoveredInput>) -> Result<()> {
     let path = base.join(spec);
+    let components: Vec<_> = spec.components().collect();
+    // Windows rejects wildcard-containing paths during metadata lookup; a
+    // valid pattern must still reach expansion rather than fail as a filename.
+    let wildcard = components.iter().position(|c| {
+        matches!(c, Component::Normal(_))
+            && c.as_os_str()
+                .to_str()
+                .is_some_and(|s| s.contains(['*', '?', '[']))
+    });
+
     match fs::metadata(&path) {
         Ok(metadata) if metadata.is_file() => return add(&path, None, inputs),
         Ok(metadata) if metadata.is_dir() => {
@@ -155,21 +165,12 @@ fn source(spec: &Path, base: &Path, inputs: &mut Vec<DiscoveredInput>) -> Result
             "input is not a regular file or directory: {}",
             path.display()
         ),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound && wildcard.is_none() => {
             return Err(e).with_context(|| format!("read input {}", path.display()));
         }
         Err(_) => (),
     }
-    let components: Vec<_> = spec.components().collect();
-    let wildcard = components
-        .iter()
-        .position(|c| {
-            matches!(c, Component::Normal(_))
-                && c.as_os_str()
-                    .to_str()
-                    .is_some_and(|s| s.contains(['*', '?', '[']))
-        })
-        .with_context(|| format!("input does not exist: {}", path.display()))?;
+    let wildcard = wildcard.with_context(|| format!("input does not exist: {}", path.display()))?;
     Pattern::new(
         spec.to_str()
             .context("glob patterns must be valid Unicode")?,
