@@ -1,0 +1,150 @@
+# Testing vkdemosaic
+
+All automated tests, their Python helper, and reference fixtures are tracked in
+this repository. They do not require the author's `ai/` directory, camera footage,
+or upstream source checkouts. Rust dependencies are pinned by `Cargo.lock`.
+Use Rust 1.89 or newer and run commands from the repository root.
+
+## Local checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo check -p vkdemosaic --no-default-features --locked
+```
+
+The workspace suite includes CPU processing, CLI integration, and Vulkan tests.
+A missing Vulkan adapter normally skips hardware checks; the optional native
+OpenEXR checks require the Python setting below. Run with `-- --nocapture` to see
+skip messages. A passing default suite alone does not certify either external
+check. The latest full Linux run passed 75 tests with both checks enabled.
+
+For a machine where only CPU support is needed:
+
+```sh
+cargo test -p vkdemosaic-core -p vkdemosaic --no-default-features --locked
+cargo build --release -p vkdemosaic --no-default-features --locked
+```
+
+For a focused test, select its package and integration-test filename. For example:
+
+```sh
+cargo test -p vkdemosaic-core --test dwi_reference --locked
+cargo test -p vkdemosaic-core --test mlri_reference --locked
+cargo test -p vkdemosaic-core --test raw_export --locked
+cargo test -p vkdemosaic --test cli --locked
+```
+
+## Required Vulkan validation
+
+Linux and Windows need a working Vulkan driver. macOS needs a Vulkan loader and
+MoltenVK. The suite exercises all four Bayer patterns, both interpolation curves,
+small/odd images, borders, measured photosites, flat/ramp images and nearly
+singular MLRI windows. A unit test also forces GPU storage-limit failure and
+checks exact CPU retry, including MLRI's larger packed bindings.
+
+```sh
+VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --locked -- --nocapture
+```
+
+Setting `VKDEMOSAIC_REQUIRE_VULKAN` makes unavailable adapters fail rather than
+skip. Hardware validation has used an NVIDIA RTX 3060; CI's Linux job also
+requires a software Vulkan adapter. This latest Vulkan MLRI revision has been
+validated locally on the RTX 3060; its remote cross-platform run is deferred to
+conserve Actions usage.
+
+Interpolated-value tolerances, after inverse transfer, are
+`1e-5 * max(1, |reference|)` for DWI/GDWI and `3e-4 * max(1, |reference|)` for MLRI.
+The additional MLRI flat/ramp/near-singular test uses `1e-4`. Measured samples
+must survive the transfer round trip within `1e-6 * max(1, |sample|)`.
+CPU MLRI uses f64 moment statistics; GPU MLRI uses paired-f32 statistics and
+explicit rounding boundaries, so interpolated values are not bit-identical.
+
+## Independent OpenEXR validation
+
+Use the reference OpenEXR Python package, independently of the Rust EXR crate.
+For this workspace, keep the Python environment under `../ai/`; another checkout
+can use any external environment location.
+
+```sh
+python3 -m venv ../ai/tools/test-venv
+../ai/tools/test-venv/bin/python -m pip install OpenEXR==3.5.2 numpy==2.5.3
+export VKDEMOSAIC_OPENEXR_PYTHON="$(pwd)/../ai/tools/test-venv/bin/python"
+cargo test -p vkdemosaic-core --test openexr --test raw_export --locked -- --nocapture
+```
+
+`tests/openexr_reference.py` is invoked by the Rust tests; it does not need to be
+run separately. ZIP, ZIPS and PIZ require exact half-sample recovery. DWAA is
+independently decoded and checked against a lossy error bound, with compression
+and metadata checks. Raw export checks both normalized/sensor modes and
+half/float channel types through the native reader as well as the Rust reader.
+Setting `VKDEMOSAIC_OPENEXR_PYTHON` to an invalid Python installation fails these
+checks instead of silently skipping them.
+
+On Windows, use the environment's `Scripts/python.exe` and PowerShell settings:
+
+```powershell
+$env:VKDEMOSAIC_OPENEXR_PYTHON = 'C:\path\to\test-venv\Scripts\python.exe'
+$env:VKDEMOSAIC_REQUIRE_VULKAN = '1'
+cargo test --workspace --locked -- --nocapture
+```
+
+## Test inventory and fixture provenance
+
+| Tracked location | Coverage |
+| --- | --- |
+| `crates/core/tests/{gdwi,dwi,mlri}_reference.rs` | Independent supplied interpolation results, ramps, CFA patterns, borders, signed headroom, measured samples |
+| `crates/core/tests/data/{gdwi,dwi,mlri}-linear.csv` | Checked-in golden interpolation values; sRGB bypassed for upstream parity |
+| `crates/core/tests/art_reference.rs`, `data/art-blend.csv` | ART Blend golden results and degenerate behavior |
+| `crates/core/tests/color_reference.rs` | Independent NumPy-derived DNG matrix result, WB metadata and custom gamut behavior |
+| `crates/core/tests/raw_dng.rs`, `tests/support/dng.rs` | Generated tiny DNG, linearization, black levels, full sensor/active crop and orientation metadata |
+| `crates/core/tests/raw_export.rs` | RGB-stage bypass without calibration/GPU, sensor versus normalized samples, CFA crop origin, precision, half overflow |
+| `crates/core/tests/openexr.rs`, `tests/openexr_reference.py` | Lossless half bits, native DWAA decode, crop/orientation and atomic output behavior |
+| `crates/core/tests/progress.rs` | Prompt completion callbacks, arrival order and exactly-once success/failure reporting |
+| `crates/cli/tests/cli.rs` | Help/defaults/removed switches, synthetic-DNG conversions, source-tree output and raw modes |
+| `crates/cli/src/inputs/{discovery,output}_tests.rs` | Globs/literal paths, mixed-case recursive inputs, natural sorting, overlap deduplication, collisions and output inference |
+| `crates/vulkan/tests/parity.rs`, `crates/vulkan/src/lib.rs` | CPU/GPU parity, near-singular MLRI, CPU fallback and forced binding failures |
+| `#[cfg(test)]` modules beside production code | Transfers, gamut/WB/highlights, resource admission/backpressure/cancellation, timing boundaries, encoding concurrency |
+
+Golden DWI/MLRI values come from the supplied demosaic-rs implementation,
+using `dwi:post=0` and `mlri` reference defaults. Their CSV headers describe the
+deterministic Bayer input; rows contain pattern, width, height, x, y, R, G, B.
+The DWI/MLRI input is `((x*17 + y*31) % 97)/63 - 0.3`, in f32, for 5x5 and
+33x31 images of all four Bayer patterns. MLRI uses sigma 1, directional radius 3
+and chroma radius 5. GDWI fixtures cover the supplied equations. ART fixtures
+come from the original Blend implementation, not the Rust port. Attribution and
+upstream revision information are in [THIRD_PARTY.md](THIRD_PARTY.md).
+These checked-in values remain runnable without those upstream repositories.
+
+## Performance measurements and CI
+
+Performance measurements depend on real camera data and hardware; they are
+separate from correctness tests. Build in release mode, record CPU worker count,
+backend, input dimensions, interpolation curve, WB/highlights, sample precision
+and compression. Compare CPU/GPU outputs using float PIZ (lossless) with WB and
+highlights disabled; compare in linear RGB after inverse transfer. Demosaic stage
+time includes transfer operations and GPU readback; process wall time also
+includes backend setup and shader compilation. Record peak RSS separately from
+the scheduler's conservative reserved-byte budget. Use multiple frames and
+repetitions before making throughput claims.
+
+For example, compare these two conversions of the same frame:
+
+```sh
+vkdemosaic frame.DNG -o cpu.exr --algorithm mlri --backend cpu \
+  --demosaic-transfer srgb --white-balance none --highlight off \
+  --sample-type float --compression piz --threads 32
+vkdemosaic frame.DNG -o gpu.exr --algorithm mlri --backend vulkan \
+  --demosaic-transfer srgb --white-balance none --highlight off \
+  --sample-type float --compression piz --threads 32
+```
+
+Workspace benchmark logs and footage-dependent helper tools stay under `ai/`,
+outside Git; they are not needed to run any correctness test.
+
+`.github/workflows/ci.yml` retains Linux, Windows and macOS checks. Development
+pushes and draft PRs do not trigger Actions; run local checks before pushing.
+The workflow enables automatic `main` checks and manual dispatch once present on
+the default branch. Keep optional remote runs to essential validation, without
+repeated duplicate push/PR runs.
