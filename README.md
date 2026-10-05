@@ -1,6 +1,6 @@
 # vkdemosaic
 
-Rust camera-raw development utility with CPU DWI/GDWI/MLRI and Vulkan DWI/GDWI processing for
+Rust camera-raw development utility with CPU and Vulkan DWI/GDWI/MLRI processing for
 Linux, Windows, and macOS. Log JPEG XL is a subsequent milestone.
 
 Processing: decode/normalize -> interpolation transfer -> demosaic -> inverse
@@ -110,9 +110,9 @@ and interpolation-domain types cannot enter linear color stages accidentally.
 residual interpolation (MLRI2). The reference defaults use sigma 1, a 7x7
 directional window and an 11x11 chroma window, with 27-pixel support. The CPU
 port uses banded f64 moment sums and reference epsilon/floors without clamping.
-The larger scratch requirement is included in frame admission; automatic backend
-selection currently falls back to CPU for MLRI. Parameters are declared in the
-library registry; this milestone fixes them to the reference defaults.
+The larger scratch requirement is included in frame admission. MLRI runs on
+CPU or Vulkan, with automatic CPU fallback on device/resource failure. Parameters
+are declared in the library registry; this milestone fixes them to the reference defaults.
 
 White balance follows the inverse transfer. Choose `--white-balance as-shot`
 (default), `none`, `gains --gains R G B`, or `kelvin --kelvin 6500 --tint 0.005`.
@@ -182,8 +182,15 @@ peak reserved bytes, and peak admitted frames; peak RSS is measured externally.
 
 ## Development and validation
 
+See [TESTING.md](TESTING.md) for the tracked test inventory, fixture provenance,
+focused commands, and required Vulkan/native OpenEXR checks.
+
 Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
 and `cargo test --workspace --locked`. CI defines Linux, Windows, and macOS jobs.
+To conserve Actions usage, development branches and draft PRs are validated
+locally; the workflow enables automatic `main` checks and manual dispatch.
+GitHub manual dispatch requires the workflow to be present on the default branch;
+the development stack remains unmerged for review.
 For independent OpenEXR checks, install OpenEXR 3.5.2 and NumPy 2.5.3 and set
 `VKDEMOSAIC_OPENEXR_PYTHON` to that Python executable. CI requires this check.
 Reference fixtures cover supplied linear-domain GDWI equations and ART's original
@@ -209,7 +216,13 @@ A CPU-only CLI build is available with
 `cargo build --release -p vkdemosaic --no-default-features --locked`.
 
 Vulkan executes DWI/GDWI green, diagonal chroma, and axial chroma passes on planar
-f32 buffers. The same core transfer wrapper surrounds either backend. Transfer
+f32 buffers. MLRI keeps all ten guided filters, directional residuals and chroma
+reconstruction on device, uploading Bayer once and reading final RGB once.
+Its 86 passes reuse scratch buffers: 128 bytes/pixel of device storage plus
+12 bytes/pixel readback, in addition to the conservative host/fallback estimate.
+The largest MLRI binding is 16 bytes/pixel; oversized frames fall back to CPU
+in automatic mode. Workgroup neighborhoods and separable moment/model sums
+limit repeated global-memory reads. The same core transfer wrapper surrounds either backend. Transfer
 encoding/inversion, white balance, highlights, gamut conversion and EXR encoding
 currently run on CPU. Pipeline reservations also cover device buffers and readback.
 Driver memory and shader compilation remain external allocation overhead.
@@ -217,6 +230,20 @@ Driver memory and shader compilation remain external allocation overhead.
 Linux and Windows require a Vulkan-capable driver. macOS requires a Vulkan
 loader and MoltenVK; otherwise automatic mode selects CPU. CI checks software
 Vulkan on Linux; hardware parity was exercised on an NVIDIA RTX 3060. GPU
-interpolated values allow normal f32 rounding differences, while measured
-photosites retain the same transfer round-trip tolerance. Set
+interpolated values allow normal rounding differences: parity tests require
+`1e-5 * max(1, abs(reference))` for DWI/GDWI and `3e-4 * max(1, abs(reference))`
+for MLRI, measured after inverse transfer. MLRI uses paired-f32 statistics
+instead of CPU f64 sums, direct squared residual costs, and materialized
+subtractions/products to preserve CPU rounding in nearly singular models.
+Additional flat/ramp/near-singular tests require `1e-4`; measured photosites
+retain the same `1e-6` transfer round-trip tolerance. Set
 `VKDEMOSAIC_REQUIRE_VULKAN=1` to make missing adapters fail parity tests.
+
+A single full-sensor Sigma fp frame (3464x2304, RTX 3060, 32 CPU workers,
+sRGB interpolation, no white balance or highlights, float PIZ output) measured
+demosaic at 578/304 ms for DWI, 779/323 ms for GDWI and 6.815 s/454 ms for MLRI
+(CPU/Vulkan). This stage includes forward/inverse transfer and GPU readback;
+startup is outside it. These single runs are illustrative, not throughput guarantees.
+Maximum CPU/GPU pixel differences in the lossless float EXRs were
+6.56e-7, 7.75e-7 and 1.30e-6 respectively. Detailed measurements and commands
+are retained under `ai/benchmarks/dwi-mlri-performance.*`.
