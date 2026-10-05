@@ -1,4 +1,5 @@
-//! Vulkan GDWI. Transfer encoding and linear color remain in the core pipeline.
+//! Vulkan DWI/GDWI and MLRI. Transfer encoding and linear color remain in the core pipeline.
+mod mlri;
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
@@ -19,6 +20,7 @@ pub struct VulkanBackend {
     layout: wgpu::BindGroupLayout,
     pipelines: [wgpu::ComputePipeline; 3],
     dwi_pipelines: [wgpu::ComputePipeline; 3],
+    mlri: mlri::MlriPipelines,
     adapter_name: String,
     serial: Mutex<()>,
 }
@@ -45,8 +47,8 @@ impl VulkanBackend {
             limits.max_storage_buffer_binding_size = limit;
         }
         ensure!(
-            limits.max_storage_buffers_per_shader_stage >= 6,
-            "Vulkan adapter needs six storage bindings"
+            limits.max_storage_buffers_per_shader_stage >= 8,
+            "Vulkan adapter needs eight storage bindings"
         );
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -100,6 +102,7 @@ impl VulkanBackend {
         };
         let pipelines = ["green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
         let dwi_pipelines = ["dwi_green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
+        let mlri = mlri::MlriPipelines::new(&device);
         if let Some(e) = device.pop_error_scope().await {
             anyhow::bail!("Vulkan shader initialization failed: {e}");
         }
@@ -109,6 +112,7 @@ impl VulkanBackend {
             layout,
             pipelines,
             dwi_pipelines,
+            mlri,
             adapter_name: info.name,
             serial: Mutex::new(()),
         })
@@ -149,9 +153,15 @@ impl VulkanBackend {
             .map_err(|_| anyhow::anyhow!("Vulkan backend lock poisoned"))?;
         let size = input.size();
         let bytes = self.validate_size(size)?;
+        if algorithm.name() == "mlri" {
+            self.mlri.validate_size(&self.device, bytes)?;
+        }
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<RgbImage<Interpolation>> {
+            if algorithm.name() == "mlri" {
+                return self.mlri.execute(self, input, bytes);
+            }
             let input_buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -206,12 +216,6 @@ impl VulkanBackend {
                 layout: &self.layout,
                 entries: &entries,
             });
-            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("RGB readback"),
-                size: bytes * 3,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -235,39 +239,7 @@ impl VulkanBackend {
                     1,
                 );
             }
-            for (i, p) in [3, 0, 4].into_iter().enumerate() {
-                encoder.copy_buffer_to_buffer(&planes[p], 0, &readback, bytes * i as u64, bytes);
-            }
-            let submission = self.queue.submit([encoder.finish()]);
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(Duration::from_secs(60)),
-            })?;
-            rx.recv_timeout(Duration::from_secs(1))??;
-            let mapped = readback.slice(..).get_mapped_range();
-            let mut output = Vec::with_capacity(3);
-            for plane in mapped.chunks_exact(bytes as usize) {
-                let data = plane
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|v| f32::from_le_bytes(*v))
-                    .collect();
-                output.push(Plane::new(size, data)?);
-            }
-            drop(mapped);
-            readback.unmap();
-            let image = RgbImage::from_planes(
-                output
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("GPU plane count mismatch"))?,
-            )?;
-            image.ensure_finite()?;
-            Ok(image)
+            self.read_rgb(encoder, [&planes[3], &planes[0], &planes[4]], size, bytes)
         })();
         // Always balance scopes, including map/device errors. Explicit Vulkan returns
         // the error; auto mode can reuse the untouched encoded Bayer on CPU.
@@ -278,22 +250,69 @@ impl VulkanBackend {
         }
         operation
     }
+    fn read_rgb(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        planes: [&wgpu::Buffer; 3],
+        size: Size,
+        bytes: u64,
+    ) -> Result<RgbImage<Interpolation>> {
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("RGB readback"),
+            size: bytes * 3,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        for (i, p) in planes.into_iter().enumerate() {
+            encoder.copy_buffer_to_buffer(p, 0, &readback, bytes * i as u64, bytes);
+        }
+        let submission = self.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(60)),
+        })?;
+        rx.recv_timeout(Duration::from_secs(1))??;
+        let mapped = readback.slice(..).get_mapped_range();
+        let mut output = Vec::with_capacity(3);
+        for plane in mapped.chunks_exact(bytes as usize) {
+            let data = plane
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| f32::from_le_bytes(*v))
+                .collect();
+            output.push(Plane::new(size, data)?);
+        }
+        drop(mapped);
+        readback.unmap();
+        let image = RgbImage::from_planes(
+            output
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("GPU plane count mismatch"))?,
+        )?;
+        image.ensure_finite()?;
+        Ok(image)
+    }
 }
 impl ComputeBackend for VulkanBackend {
     fn name(&self) -> &'static str {
         "vulkan"
     }
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        matches!(algorithm.name(), "dwi" | "gdwi")
+        matches!(algorithm.name(), "dwi" | "gdwi" | "mlri")
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
-        // Six GPU planes + three readback planes, plus conservative CPU fallback
-        // workspace and host output. Device/driver allocations are external overhead.
+        // Device buffers and readback, plus conservative CPU fallback workspace
+        // and host output. Driver allocations are external overhead.
         CpuBackend
             .working_bytes(size, algorithm)?
             .checked_add(
                 size.pixels()
-                    .checked_mul(36)
+                    .checked_mul(if algorithm.name() == "mlri" { 140 } else { 36 })
                     .context("GPU storage estimate overflow")?,
             )
             .context("GPU workspace overflow")
