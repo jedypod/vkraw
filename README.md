@@ -22,7 +22,7 @@ Requires Rust 1.89 or newer. All packages have publishing disabled.
 cargo build --release --locked
 cargo run --release -- frame.DNG --output frame.exr
 cargo run --release -- 'sequence/*.DNG' -o renders \
-  --memory-limit 4GiB --max-inflight 4
+  --memory-limit 4GiB --max-inflight 8
 cargo run --release -- /media/raw/2026 -o /renders --compression piz
 cargo run --release -- frame.DNG --output comparison.exr \
   --demosaic-transfer linear --highlight off --compression zips
@@ -70,6 +70,21 @@ completion order can differ from input order. The final summary prints once
 after the batch. Frame failures continue and produce a failing exit status; `--fail-fast` stops
 subsequent work. Ctrl-C cancels between stages.
 
+## Raw Bayer export
+
+`vkdemosaic frame.DNG -o sensor.exr --raw-bayer` exports normalized linear sensor
+samples in one `Y` channel, bypassing demosaic, interpolation transfer, white balance,
+highlights and gamut conversion. `--raw-bayer sensor` (also `--raw-bayer=sensor`)
+skips black subtraction and normalization; rawler's decoder linearization still applies.
+Both modes default to half-float EXR and lossless PIZ. Use `--sample-type float` to
+select 32-bit float for raw or RGB output; values above half's finite limit of 65504
+require this override. Half quantization applies to unnormalized counts too.
+
+Raw output preserves sensor coordinates and records the source orientation instead
+of rotating the Bayer grid. Active-area cropping remains available, with the
+output CFA origin recorded. Explicit RGB processing switches conflict with raw mode;
+no GPU is initialized. `--compression` overrides the raw mode's PIZ default.
+
 ## Processing
 
 The pipeline subtracts repeating black levels and DNG black-level deltas, then
@@ -115,8 +130,8 @@ primaries = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]]
 
 ## EXR and resources
 
-EXR always uses finite half-float channels and scene-linear output. Samples beyond
-half's finite range (65504) are rejected. DWAA level 45 is the default; set
+EXR defaults to finite half-float channels and scene-linear output; `--sample-type float`
+selects 32-bit float. Samples beyond the selected finite range are rejected. DWAA level 45 is the default; set
 `--dwa-level` to tune its lossy compression. DWAA can change grain and fine detail.
 PIZ, ZIPS (one scanline ZIP), and ZIP (16 scanlines) are lossless alternatives.
 Metadata records camera, algorithm, interpolation curve/revision, gains, highlights,
@@ -127,7 +142,7 @@ are protected without `--overwrite`; failed writes remove temporary files.
 
 Decode, processing, and encoding overlap through bounded queues. A frame's
 reservation lasts until writing completes. Both the 4 GiB default memory budget
-and four-frame default limit apply together. Estimates cover source storage,
+and eight-frame default limit apply together. Estimates cover source storage,
 decoder samples, planar processing buffers, algorithm scratch, and codec allowances.
 Unknown dimensions reserve the whole budget exclusively; oversized processing
 sets are rejected. The budget measures reserved pipeline storage, not a strict RSS
@@ -151,7 +166,7 @@ scratch for the resolved block limit and both possible output orientations.
 The selected limit is recorded in `vkdemosaic/encoder-blocks` metadata. Standalone
 library writes without a scheduler use the current Rayon worker count in auto
 mode; callers must budget their own memory. No codec worker pool or full-image
-half copy is created. CLI reports stage timings,
+half copy is created. CLI reports sub-second timings in milliseconds and longer timings in seconds,
 peak reserved bytes, and peak admitted frames; peak RSS is measured externally.
 
 ## Development and validation
