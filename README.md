@@ -12,3 +12,110 @@ is disabled while licensing of the assembled implementation is reviewed. The
 repository's existing license is preserved; upstream notices apply to their code.
 
 Agent directions and supporting work live in `/work/dev/image/vkdemosaic/ai/`.
+
+## Build and use
+
+Requires Rust 1.89 or newer. All packages have publishing disabled.
+
+```sh
+cargo build --release --locked
+cargo run --release -- convert frame.DNG --output frame.exr
+cargo run --release -- convert --glob 'sequence/*.DNG' --out-dir renders \
+  --memory-limit 2GiB --max-inflight 4 --threads 8
+cargo run --release -- convert --files-from frames.txt --compression piz
+cargo run --release -- convert frame.DNG --output comparison.exr \
+  --demosaic-transfer linear --highlight off --compression zips
+cargo run --release -- list
+```
+
+Positional files, repeatable `--glob`, and repeatable `--files-from` are combined,
+canonicalized where possible, deduplicated, and naturally sorted. File-list
+paths are relative to the list's directory. Quote globs to let the application
+expand them. Defaults write `<input-stem>.exr` in the current directory.
+Colliding output names are rejected before processing; use separate output
+folders for inputs with identical stems. `--overwrite` and `--skip-existing`
+are mutually exclusive. Frame failures continue the batch and produce a failing
+exit status; `--fail-fast` stops subsequent work. Ctrl-C cancels between stages.
+
+## Processing
+
+The pipeline subtracts repeating black levels and DNG black-level deltas, then
+normalizes sensor samples without clamping. rawler applies DNG linearization.
+Only 2x2 RGB Bayer layouts with one component per pixel are supported. Full-sensor
+processing preserves the CFA origin; the camera's crop and EXIF orientation are
+applied when writing. Unsupported sensors and invalid crop metadata fail clearly.
+
+Default GDWI demosaics camera-native samples inside a signed, extended sRGB
+wrapper. The curve is applied to Bayer samples, then inverted on all RGB planes.
+Negative samples and values above one survive. Select `--demosaic-transfer linear`
+for the supplied GDWI reference behavior. Curves are independent Rust registrations,
+and interpolation-domain types cannot enter linear color stages accidentally.
+
+White balance follows the inverse transfer. Choose `--white-balance as-shot`
+(default), `none`, `gains --gains R G B`, or `kelvin --kelvin 6500 --tint 0.005`.
+Gains normalize green to one. Kelvin accepts 2000–50000; tint is signed CIE 1960
+Delta-uv, positive toward green. ART Blend is on by default (`--highlight off`
+disables it). It uses gain-adjusted sensor clipping points in linear camera RGB;
+mathematically undefined pixels remain unchanged.
+
+Camera-native export is the default. Select `--gamut egamut2|acescg|rec2020|awg3|awg4|xyz-d65`
+or `--gamut-file custom.toml`. Color calibration follows the DNG dual-illuminant
+model, including analog balance, matching calibration signatures, forward matrices,
+and a color-matrix fallback. Matrices compile in f64, Bradford adapts white points,
+and pixels transform in f32. Missing calibration rejects non-native export.
+Rendering LUTs and profile looks are deferred. XYZ export uses R=X, G=Y, B=Z and
+records this explicitly; camera-native and XYZ exports do not claim RGB primaries.
+
+Custom gamut files specify exactly one of `primaries` or a nine-element,
+row-major `rgb_to_xyz` matrix. The latter must map RGB white to the declared XYZ
+white with Y=1. Virtual primaries are allowed.
+
+```toml
+name = "My gamut"
+white_point = [0.3127, 0.3290]
+primaries = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]]
+```
+
+## EXR and resources
+
+EXR always uses finite half-float channels and scene-linear output. Samples beyond
+half's finite range (65504) are rejected. DWAA level 45 is the default; set
+`--dwa-level` to tune its lossy compression. DWAA can change grain and fine detail.
+PIZ, ZIPS (one scanline ZIP), and ZIP (16 scanlines) are lossless alternatives.
+Metadata records camera, algorithm, interpolation curve/revision, gains, highlights,
+gamut, matrix, crop, orientation, and compression. Defined RGB gamuts carry
+standard EXR chromaticities. Temporary files live beside their destinations and
+are atomically persisted after encoding and file synchronization. Existing files
+are protected without `--overwrite`; failed writes remove temporary files.
+
+Decode, processing, and encoding overlap through bounded queues. A frame's
+reservation lasts until writing completes. Both the 2 GiB default memory budget
+and four-frame default limit apply together. Estimates cover source storage,
+decoder samples, planar processing buffers, algorithm scratch, and codec allowances.
+Unknown dimensions reserve the whole budget exclusively; oversized processing
+sets are rejected. The budget measures reserved pipeline storage, not a strict RSS
+cap: rawler's parser/decoder temporaries, memory mappings, allocator behavior,
+Rayon stacks, runtime libraries, and operating-system caches can add overhead.
+Decode probing also allocates third-party metadata before frame admission.
+
+One Rayon pool serves compute work. Sequential EXR block compression runs in that
+pool so the codec does not create another worker pool. CLI reports stage timings,
+peak reserved bytes, and peak admitted frames; peak RSS is measured externally.
+
+## Development and validation
+
+Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+and `cargo test --workspace --locked`. CI defines Linux, Windows, and macOS jobs.
+For independent OpenEXR checks, install OpenEXR 3.5.2 and NumPy 2.5.3 and set
+`VKDEMOSAIC_OPENEXR_PYTHON` to that Python executable. CI requires this check.
+Reference fixtures cover supplied linear-domain GDWI equations and ART's original
+C++ Blend. Transfer tests cover signed reference values, branch boundaries,
+monotonicity, both round-trip directions, headroom, and measured photosites.
+
+Libraries expose codec-independent buffers and registries plus backend resource
+and execution contracts. See `crates/core/src/{image,backend,algorithms,transfer,color,highlight,raw,encoding,develop,scheduling}.rs`.
+Preserve attribution in [THIRD_PARTY.md](THIRD_PARTY.md). Work and measurements are
+recorded in `/work/dev/image/vkdemosaic/ai/`. Draft branches remain unmerged for review.
+
+Future export work adds selectable output transfers and 10-bit log JPEG XL.
+Demosaic transfers remain independently selectable from output encoding.
