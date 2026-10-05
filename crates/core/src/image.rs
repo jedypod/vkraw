@@ -107,7 +107,7 @@ impl Plane {
     pub fn at(&self, x: isize, y: isize) -> f32 {
         self.get(reflect(x, self.size.width), reflect(y, self.size.height))
     }
-    pub(crate) fn window(&self, x: usize, y: usize) -> Window<'_> {
+    pub fn window(&self, x: usize, y: usize) -> Window<'_> {
         Window {
             plane: self,
             x: x as isize,
@@ -125,7 +125,7 @@ fn reflect(i: isize, n: usize) -> usize {
     (if i < n { i } else { 2 * (n - 1) - i }) as usize
 }
 #[derive(Clone, Copy)]
-pub(crate) struct Window<'a> {
+pub struct Window<'a> {
     plane: &'a Plane,
     x: isize,
     y: isize,
@@ -165,6 +165,7 @@ impl<D> BayerImage<D> {
     pub fn samples(&self) -> &[f32] {
         self.plane.data()
     }
+    #[allow(dead_code, reason = "Used by later pipeline stages")]
     pub(crate) fn into_domain<T>(self) -> BayerImage<T> {
         BayerImage {
             plane: self.plane,
@@ -208,6 +209,7 @@ impl<D> RgbImage<D> {
         );
         Ok(())
     }
+    #[allow(dead_code, reason = "Used by later pipeline stages")]
     pub(crate) fn into_domain<T>(self) -> RgbImage<T> {
         RgbImage {
             planes: self.planes,
