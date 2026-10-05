@@ -1,9 +1,200 @@
-use clap::Parser;
-
+mod inputs;
+use anyhow::{Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use std::{path::PathBuf, sync::atomic::Ordering};
+use vkdemosaic_core::{
+    algorithms,
+    color::{camera::WhiteBalance, gamut::Gamut},
+    develop::DevelopOptions,
+    encoding::{ExrCompression, ExrSettings},
+    highlight,
+    scheduling::{self, ScheduleOptions},
+    transfer,
+};
 #[derive(Parser)]
 #[command(version, about = "Scene-linear camera RAW development")]
-struct Cli {}
-
-fn main() {
-    Cli::parse();
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    Convert(Box<Convert>),
+    List,
+}
+#[derive(Args)]
+struct Convert {
+    #[arg(value_name = "RAW")]
+    paths: Vec<PathBuf>,
+    #[arg(long,action=clap::ArgAction::Append)]
+    glob: Vec<String>,
+    #[arg(long,action=clap::ArgAction::Append)]
+    files_from: Vec<PathBuf>,
+    #[arg(long, conflicts_with = "out_dir")]
+    output: Option<PathBuf>,
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    #[arg(long, default_value = "gdwi")]
+    algorithm: String,
+    #[arg(long, default_value = "srgb")]
+    demosaic_transfer: String,
+    #[arg(long,default_value="as-shot",value_parser=["as-shot","none","gains","kelvin"])]
+    white_balance: String,
+    #[arg(long,num_args=3,value_names=["R","G","B"],allow_hyphen_values=true)]
+    gains: Option<Vec<f64>>,
+    #[arg(long)]
+    kelvin: Option<f64>,
+    #[arg(
+        long,
+        default_value_t = 0.,
+        allow_hyphen_values = true,
+        help = "Signed CIE 1960 delta uv; positive toward green"
+    )]
+    tint: f64,
+    #[arg(long, default_value = "blend")]
+    highlight: String,
+    #[arg(long, default_value = "camera")]
+    gamut: String,
+    #[arg(long, conflicts_with = "gamut")]
+    gamut_file: Option<PathBuf>,
+    #[arg(long, default_value = "dwaa")]
+    compression: String,
+    #[arg(long, default_value_t = 45.)]
+    dwa_level: f32,
+    #[arg(long,default_value="2GiB",value_parser=inputs::bytes)]
+    memory_limit: usize,
+    #[arg(long, default_value_t = 4)]
+    max_inflight: usize,
+    #[arg(long)]
+    threads: Option<usize>,
+    #[arg(long, conflicts_with = "skip_existing")]
+    overwrite: bool,
+    #[arg(long)]
+    skip_existing: bool,
+    #[arg(long)]
+    fail_fast: bool,
+}
+fn convert(c: Convert) -> Result<()> {
+    let paths = inputs::discover(&c.paths, &c.glob, &c.files_from)?;
+    let (jobs, skipped) = inputs::jobs(
+        &paths,
+        c.output.as_deref(),
+        c.out_dir.as_deref(),
+        c.overwrite,
+        c.skip_existing,
+    )?;
+    ensure!(
+        c.gains.is_none() || c.white_balance == "gains",
+        "--gains requires --white-balance gains"
+    );
+    ensure!(
+        c.kelvin.is_none() || c.white_balance == "kelvin",
+        "--kelvin requires --white-balance kelvin"
+    );
+    ensure!(
+        c.tint == 0. || c.white_balance == "kelvin",
+        "--tint requires --white-balance kelvin"
+    );
+    let white_balance = match c.white_balance.as_str() {
+        "as-shot" => WhiteBalance::AsShot,
+        "none" => WhiteBalance::None,
+        "gains" => {
+            let v = c
+                .gains
+                .ok_or_else(|| anyhow::anyhow!("--white-balance gains requires --gains R G B"))?;
+            WhiteBalance::Gains([v[0], v[1], v[2]])
+        }
+        "kelvin" => WhiteBalance::Temperature {
+            kelvin: c
+                .kelvin
+                .ok_or_else(|| anyhow::anyhow!("--white-balance kelvin requires --kelvin"))?,
+            tint: c.tint,
+        },
+        _ => unreachable!(),
+    };
+    let gamut = if let Some(p) = c.gamut_file {
+        Some(Gamut::load(&p)?)
+    } else if c.gamut == "camera" {
+        None
+    } else {
+        Some(Gamut::builtin(&c.gamut)?)
+    };
+    let options = DevelopOptions {
+        algorithm: algorithms::lookup(&c.algorithm)?,
+        demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
+        white_balance,
+        highlight: highlight::lookup(&c.highlight)?,
+        gamut,
+    };
+    let settings = ExrSettings {
+        compression: ExrCompression::parse(&c.compression)?,
+        dwa_level: c.dwa_level,
+        overwrite: c.overwrite,
+    };
+    let mut schedule = ScheduleOptions {
+        memory_limit: c.memory_limit,
+        max_inflight: c.max_inflight,
+        fail_fast: c.fail_fast,
+        ..Default::default()
+    };
+    if let Some(n) = c.threads {
+        schedule.threads = n;
+    }
+    let cancellation = schedule.cancellation.clone();
+    ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
+    eprintln!(
+        "{} frames, {skipped} skipped; CPU, {} threads, {} MiB budget, {} in flight",
+        jobs.len(),
+        schedule.threads,
+        schedule.memory_limit / 1048576,
+        schedule.max_inflight
+    );
+    let report = scheduling::run_cpu(&jobs, &options, &settings, &schedule)?;
+    let mut failures = 0;
+    for frame in report.frames {
+        match frame.result {
+            Ok(t) => eprintln!(
+                "{} -> {}: decode {:.3}s, demosaic {:.3}s, color {:.3}s, encode {:.3}s",
+                frame.job.input.display(),
+                frame.job.output.display(),
+                t.decode.as_secs_f64(),
+                t.demosaic.as_secs_f64(),
+                t.color.as_secs_f64(),
+                t.encode.as_secs_f64()
+            ),
+            Err(e) => {
+                failures += 1;
+                eprintln!("{}: {e:#}", frame.job.input.display());
+            }
+        }
+    }
+    eprintln!(
+        "Elapsed {:.3}s; peak reserved {:.1} MiB / {} frames",
+        report.elapsed.as_secs_f64(),
+        report.peak_reserved_bytes as f64 / 1048576.,
+        report.peak_inflight
+    );
+    ensure!(
+        failures == 0 && !schedule.cancellation.load(Ordering::Relaxed),
+        "batch failed ({failures} frame errors)"
+    );
+    Ok(())
+}
+fn main() -> std::process::ExitCode {
+    let result = match Cli::parse().command {
+        Command::Convert(c) => convert(*c),
+        Command::List => {
+            println!(
+                "Algorithms: gdwi\nDemosaic transfers: srgb (default), linear\nHighlights: blend (default), off\nGamuts: camera (default), egamut2, acescg, rec2020, awg3, awg4, xyz-d65\nEXR: dwaa (default level 45), piz, zips, zip"
+            );
+            Ok(())
+        }
+    };
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
