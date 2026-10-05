@@ -164,25 +164,19 @@ fn convert(c: Cli) -> Result<()> {
             .parallel_blocks
             .map_or_else(|| "auto".into(), |n| n.to_string())
     );
-    let report = scheduling::run(&jobs, &options, &settings, &schedule, backend.as_ref())?;
-    let mut failures = 0;
-    for frame in report.frames {
-        match frame.result {
-            Ok(t) => eprintln!(
-                "{} -> {}: decode {:.3}s, demosaic {:.3}s, color {:.3}s, encode {:.3}s",
-                frame.job.input.display(),
-                frame.job.output.display(),
-                t.decode.as_secs_f64(),
-                t.demosaic.as_secs_f64(),
-                t.color.as_secs_f64(),
-                t.encode.as_secs_f64()
-            ),
-            Err(e) => {
-                failures += 1;
-                eprintln!("{}: {e:#}", frame.job.input.display());
-            }
-        }
-    }
+    let report = scheduling::run_with_progress(
+        &jobs,
+        &options,
+        &settings,
+        &schedule,
+        backend.as_ref(),
+        print_frame,
+    )?;
+    let failures = report
+        .frames
+        .iter()
+        .filter(|frame| frame.result.is_err())
+        .count();
     eprintln!(
         "Elapsed {:.3}s; peak reserved {:.1} MiB / {} frames",
         report.elapsed.as_secs_f64(),
@@ -194,6 +188,20 @@ fn convert(c: Cli) -> Result<()> {
         "batch failed ({failures} frame errors)"
     );
     Ok(())
+}
+fn print_frame(frame: &scheduling::FrameReport) {
+    match &frame.result {
+        Ok(t) => eprintln!(
+            "{} -> {}: decode {:.3}s, demosaic {:.3}s, color {:.3}s, encode {:.3}s",
+            frame.job.input.display(),
+            frame.job.output.display(),
+            t.decode.as_secs_f64(),
+            t.demosaic.as_secs_f64(),
+            t.color.as_secs_f64(),
+            t.encode.as_secs_f64()
+        ),
+        Err(e) => eprintln!("{}: {e:#}", frame.job.input.display()),
+    }
 }
 fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
     if name == "cpu" {

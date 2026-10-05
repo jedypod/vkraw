@@ -65,8 +65,10 @@ inputs, rooted discovery wins over explicit files, and the most specific root
 wins. Conflicting source-root basenames and destination names are rejected before
 creating output directories; choose distinct source roots or separate runs.
 
-`--overwrite` and `--skip-existing` are mutually exclusive. Frame failures
-continue the batch and produce a failing exit status; `--fail-fast` stops
+`--overwrite` and `--skip-existing` are mutually exclusive. Each frame's status
+and stage timings print as its completion report arrives, including failures;
+completion order can differ from input order. The final summary prints once
+after the batch. Frame failures continue and produce a failing exit status; `--fail-fast` stops
 subsequent work. Ctrl-C cancels between stages.
 
 ## Processing
