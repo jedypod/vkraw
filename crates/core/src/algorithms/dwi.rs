@@ -1,0 +1,50 @@
+//! Lu & Tan (2003), DOI 10.1109/TIP.2003.816004, equations 1–13.
+//! Ported from Jed Smith's demosaic-rs dwi.rs; interpolation only (post=0).
+//! The sequential median post-process is intentionally excluded: measured
+//! photosites survive and both CPU and Vulkan use the same local stages.
+use super::gdwi::{AXIAL, chroma, sample};
+use crate::{
+    backend::{DemosaicAlgorithm, Requirements},
+    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
+};
+use anyhow::Result;
+pub struct Dwi;
+pub static DWI: Dwi = Dwi;
+impl DemosaicAlgorithm for Dwi {
+    fn name(&self) -> &'static str {
+        "dwi"
+    }
+    fn requirements(&self) -> Requirements {
+        Requirements {
+            radius: 6,
+            local: true,
+            scratch_bytes_per_pixel: 8,
+            patterns: &BayerPattern::ALL,
+        }
+    }
+    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+        let green = Plane::from_fn(input.size(), |x, y| {
+            if input.pattern.channel(x, y) == 1 {
+                return input.plane.get(x, y);
+            }
+            let mut sum = 0.;
+            let mut total = 0.;
+            for d in AXIAL {
+                let p = |i, j| sample(input.plane.window(x, y), d, i, j);
+                let estimate = p(-1, 0) + (p(0, 0) - p(-2, 0)) / 2.;
+                let gradient = (p(1, 0) - p(-1, 0)).abs()
+                    + (p(-1, 0) - p(-3, 0)).abs()
+                    + (p(0, 0) - p(-2, 0)).abs()
+                    + (p(0, -1) - p(-2, -1)).abs() / 2.
+                    + (p(0, 1) - p(-2, 1)).abs() / 2.;
+                let weight = 1. / (1. + 255. * gradient);
+                sum += weight * estimate;
+                total += weight;
+            }
+            sum / total
+        });
+        let red = chroma(input, &green, 0);
+        let blue = chroma(input, &green, 2);
+        RgbImage::from_planes([red, green, blue])
+    }
+}
