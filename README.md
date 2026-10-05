@@ -42,8 +42,12 @@ exit status; `--fail-fast` stops subsequent work. Ctrl-C cancels between stages.
 The pipeline subtracts repeating black levels and DNG black-level deltas, then
 normalizes sensor samples without clamping. rawler applies DNG linearization.
 Only 2x2 RGB Bayer layouts with one component per pixel are supported. Full-sensor
-processing preserves the CFA origin; the camera's crop and EXIF orientation are
-applied when writing. Unsupported sensors and invalid crop metadata fail clearly.
+processing preserves the CFA origin. Output includes every decoded sensor pixel
+by default, including pixels outside the camera default crop or active area.
+Use `--crop-active-area` to select the DNG active-area rectangle. EXIF orientation
+is applied when writing; both source rectangles and the selected output crop
+are recorded in metadata. The camera default crop is retained as metadata.
+Unsupported sensors and invalid crop metadata fail clearly.
 
 Default GDWI demosaics camera-native samples inside a signed, extended sRGB
 wrapper. The curve is applied to Bayer samples, then inverted on all RGB planes.
