@@ -98,8 +98,12 @@ cap: rawler's parser/decoder temporaries, memory mappings, allocator behavior,
 Rayon stacks, runtime libraries, and operating-system caches can add overhead.
 Decode probing also allocates third-party metadata before frame admission.
 
-One Rayon pool serves compute work. Sequential EXR block compression runs in that
-pool so the codec does not create another worker pool. CLI reports stage timings,
+One Rayon pool serves compute work and EXR packing/compression. At most four
+EXR blocks are processed together by default; `--encode-blocks N` adjusts this
+bound (use 1 for sequential encoding). Completed batches are written in scanline
+order. Reservations include codec scratch for the configured block limit and
+both possible output orientations. No codec worker pool or full-image half copy
+is created. CLI reports stage timings,
 peak reserved bytes, and peak admitted frames; peak RSS is measured externally.
 
 ## Development and validation
