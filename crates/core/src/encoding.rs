@@ -126,8 +126,8 @@ pub fn write(
         encoding,
         channels,
     ));
-    if let Some(g) = gamut {
-        if let Some(p) = g.primaries {
+    if let Some(g) = gamut
+        && let Some(p) = g.primaries {
             output.attributes.chromaticities = Some(exr::meta::attribute::Chromaticities {
                 red: Vec2(p[0][0] as f32, p[0][1] as f32),
                 green: Vec2(p[1][0] as f32, p[1][1] as f32),
@@ -135,7 +135,6 @@ pub fn write(
                 white: Vec2(g.white_point[0] as f32, g.white_point[1] as f32),
             });
         }
-    }
     output
         .write()
         .non_parallel()
