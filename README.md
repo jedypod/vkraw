@@ -1,6 +1,6 @@
 # vkdemosaic
 
-Rust camera-raw development utility with CPU and Vulkan DWI/GDWI processing for
+Rust camera-raw development utility with CPU DWI/GDWI/MLRI and Vulkan DWI/GDWI processing for
 Linux, Windows, and macOS. Log JPEG XL is a subsequent milestone.
 
 Processing: decode/normalize -> interpolation transfer -> demosaic -> inverse
@@ -105,6 +105,14 @@ Wang & Jeon's eight-direction green interpolation; DWI uses four directions,
 with the same diagonal and axial chroma stages. DWI omits the paper's median
 post-processing, preserving measured photosites and efficient local processing. Curves are independent Rust registrations,
 and interpolation-domain types cannot enter linear color stages accidentally.
+
+`--algorithm mlri` selects Kiku et al.'s TIP 2016 weighted minimized-Laplacian
+residual interpolation (MLRI2). The reference defaults use sigma 1, a 7x7
+directional window and an 11x11 chroma window, with 27-pixel support. The CPU
+port uses banded f64 moment sums and reference epsilon/floors without clamping.
+The larger scratch requirement is included in frame admission; automatic backend
+selection currently falls back to CPU for MLRI. Parameters are declared in the
+library registry; this milestone fixes them to the reference defaults.
 
 White balance follows the inverse transfer. Choose `--white-balance as-shot`
 (default), `none`, `gains --gains R G B`, or `kelvin --kelvin 6500 --tint 0.005`.
