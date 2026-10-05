@@ -2,6 +2,7 @@
 //! Processing contracts and algorithms are independent of command-line parsing.
 pub mod algorithms;
 pub mod backend;
+pub mod color;
 pub mod image;
 pub mod raw;
 pub mod transfer;
