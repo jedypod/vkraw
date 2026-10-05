@@ -3,3 +3,4 @@
 pub mod algorithms;
 pub mod backend;
 pub mod image;
+pub mod raw;
