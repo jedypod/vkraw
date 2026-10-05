@@ -79,13 +79,16 @@ fn export_coverage_is_full_by_default_and_active_area_is_optional() {
             (1, 1, 4, 4)
         );
         for c in 0..3 {
-            assert_eq!(full.rgb.planes()[c].data(), active.rgb.planes()[c].data());
+            assert_eq!(
+                rgb(&full).planes()[c].data(),
+                rgb(&active).planes()[c].data()
+            );
         }
         for (name, frame, width) in [("full", full, 5), ("active", active, 4)] {
             let output = dir.path().join(format!("{name}-{orientation}.exr"));
             encoding::write(
                 &output,
-                &frame.rgb,
+                rgb(&frame),
                 frame.crop,
                 frame.orientation,
                 &ExrSettings {
@@ -114,5 +117,14 @@ fn export_coverage_is_full_by_default_and_active_area_is_optional() {
                 }))
             );
         }
+    }
+}
+
+fn rgb(
+    frame: &vkdemosaic_core::develop::DevelopedFrame,
+) -> &vkdemosaic_core::image::RgbImage<vkdemosaic_core::image::Linear> {
+    match &frame.pixels {
+        vkdemosaic_core::develop::DevelopedPixels::Rgb(rgb) => rgb,
+        _ => panic!("expected RGB"),
     }
 }

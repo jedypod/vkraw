@@ -35,7 +35,7 @@ impl Default for ScheduleOptions {
     fn default() -> Self {
         Self {
             memory_limit: 4usize * 1024 * 1024 * 1024,
-            max_inflight: 4,
+            max_inflight: 8,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
             fail_fast: false,
             cancellation: Arc::new(AtomicBool::new(false)),
@@ -136,12 +136,22 @@ pub fn estimate(
 ) -> Result<usize> {
     // Raw decoder storage, normalized mosaic + output + algorithm scratch,
     // source map / compressed input allowance, and codec / metadata allowances.
-    let working = backend.working_bytes(size, options.algorithm)?;
-    let extra = options
-        .demosaic_transfer
-        .scratch_bytes_per_pixel()
-        .checked_add(options.highlight.requirements().scratch_bytes_per_pixel)
-        .context("scratch overflow")?;
+    let working = if options.raw_bayer.is_some() {
+        size.pixels()
+            .checked_mul(4)
+            .context("raw workspace overflow")?
+    } else {
+        backend.working_bytes(size, options.algorithm)?
+    };
+    let extra = if options.raw_bayer.is_some() {
+        0
+    } else {
+        options
+            .demosaic_transfer
+            .scratch_bytes_per_pixel()
+            .checked_add(options.highlight.requirements().scratch_bytes_per_pixel)
+            .context("scratch overflow")?
+    };
     let per_pixel = 4usize.checked_add(extra).context("scratch overflow")?;
     // Scheduled settings are already resolved: do not initialize Rayon's global
     // pool from the decoder/control thread while estimating their reservation.
@@ -284,7 +294,9 @@ pub fn run_with_progress(
                     };
                     let lease = budget.acquire(bytes, size.is_none())?;
                     let start = Instant::now();
-                    let frame = pool.install(|| raw::load(&job.input))?;
+                    let frame = pool.install(|| {
+                        raw::load_with_mode(&job.input, options.raw_bayer.unwrap_or_default())
+                    })?;
                     let (frame_settings, actual) = resolve_frame_settings(
                         frame.mosaic.size(),
                         file_bytes,
@@ -350,21 +362,32 @@ pub fn run_with_progress(
                     .metadata
                     .insert("dwaa-level".into(), settings.dwa_level.to_string());
                 frame.metadata.insert(
+                    "sample-type".into(),
+                    frame_settings.sample_type.name().into(),
+                );
+                frame.metadata.insert(
                     "encoder-blocks".into(),
                     frame_settings.parallel_blocks.unwrap().to_string(),
                 );
                 let result = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
-                    pool.install(|| {
-                        encoding::write(
+                    pool.install(|| match &frame.pixels {
+                        develop::DevelopedPixels::Rgb(rgb) => encoding::write(
                             &job.output,
-                            &frame.rgb,
+                            rgb,
                             frame.crop,
                             frame.orientation,
                             &frame_settings,
                             &frame.metadata,
                             options.gamut.as_ref(),
-                        )
+                        ),
+                        develop::DevelopedPixels::Bayer { plane, .. } => encoding::write_bayer(
+                            &job.output,
+                            plane,
+                            frame.crop,
+                            &frame_settings,
+                            &frame.metadata,
+                        ),
                     })
                 });
                 match result {

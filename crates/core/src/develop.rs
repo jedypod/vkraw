@@ -8,8 +8,8 @@ use crate::{
     },
     encoding::Metadata,
     highlight,
-    image::{Linear, Orientation, Rect, RgbImage},
-    raw::RawFrame,
+    image::{Linear, Orientation, Plane, Rect, RgbImage},
+    raw::{RawFrame, RawSampleMode},
     transfer::{self, DemosaicTransfer},
 };
 use anyhow::Result;
@@ -31,6 +31,7 @@ impl CropMode {
 }
 
 pub struct DevelopOptions {
+    pub raw_bayer: Option<RawSampleMode>,
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
@@ -41,6 +42,7 @@ pub struct DevelopOptions {
 impl Default for DevelopOptions {
     fn default() -> Self {
         Self {
+            raw_bayer: None,
             algorithm: &algorithms::GDWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
@@ -50,8 +52,12 @@ impl Default for DevelopOptions {
         }
     }
 }
+pub enum DevelopedPixels {
+    Rgb(RgbImage<Linear>),
+    Bayer { plane: Plane, mode: RawSampleMode },
+}
 pub struct DevelopedFrame {
-    pub rgb: RgbImage<Linear>,
+    pub pixels: DevelopedPixels,
     pub crop: Rect,
     pub orientation: Orientation,
     pub metadata: Metadata,
@@ -67,6 +73,57 @@ pub fn develop(
         CropMode::Full => Rect::full(frame.mosaic.size()),
         CropMode::ActiveArea => frame.active_area,
     };
+    if let Some(mode) = options.raw_bayer {
+        anyhow::ensure!(
+            frame.sample_mode == mode,
+            "raw sample mode does not match development options"
+        );
+        let mut metadata = Metadata::new();
+        for (key, value) in [
+            ("camera/make", frame.metadata.make),
+            ("camera/model", frame.metadata.model),
+            ("algorithm", "bypass".into()),
+            ("backend", "cpu".into()),
+            ("raw-bayer", format!("{mode:?}").to_lowercase()),
+            ("channels", "Y=Bayer sensor samples".into()),
+            (
+                "cfa-pattern",
+                frame.mosaic.pattern.shifted(crop.x, crop.y).name().into(),
+            ),
+            ("output-transfer", "linear".into()),
+            ("demosaic-transfer", "bypass".into()),
+            ("white-balance", "bypass".into()),
+            ("highlight", "bypass".into()),
+            ("gamut", "bypass".into()),
+            ("sensor-clipping", format!("{:?}", frame.clipping)),
+            ("source-orientation", frame.orientation.0.to_string()),
+            ("source-crop", format!("{:?}", frame.crop)),
+            ("source-active-area", format!("{:?}", frame.active_area)),
+            ("output-crop-mode", options.crop.name().into()),
+            ("output-crop", format!("{crop:?}")),
+            (
+                "raw-linearization",
+                "rawler decoder; applied in both sample modes".into(),
+            ),
+        ] {
+            metadata.insert(key.into(), value);
+        }
+        return Ok(DevelopedFrame {
+            pixels: DevelopedPixels::Bayer {
+                plane: frame.mosaic.plane,
+                mode,
+            },
+            crop,
+            orientation: Orientation(1),
+            metadata,
+            demosaic_time: Duration::ZERO,
+            color_time: Duration::ZERO,
+        });
+    }
+    anyhow::ensure!(
+        frame.sample_mode == RawSampleMode::Normalized,
+        "RGB development requires normalized raw samples"
+    );
     let (gains, matrix) = camera::compile(
         &frame.metadata,
         &options.white_balance,
@@ -137,7 +194,7 @@ pub fn develop(
         metadata.insert("gamut-primaries".into(), format!("{:?}", gamut.primaries));
     }
     Ok(DevelopedFrame {
-        rgb,
+        pixels: DevelopedPixels::Rgb(rgb),
         crop,
         orientation: frame.orientation,
         metadata,
