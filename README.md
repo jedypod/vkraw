@@ -119,3 +119,26 @@ recorded in `/work/dev/image/vkdemosaic/ai/`. Draft branches remain unmerged for
 
 Future export work adds selectable output transfers and 10-bit log JPEG XL.
 Demosaic transfers remain independently selectable from output encoding.
+
+## Vulkan acceleration
+
+The default build includes a separate `vkdemosaic-vulkan` package. Select
+`--backend auto` (default), `cpu`, or `vulkan`. Automatic mode chooses a Vulkan
+compute adapter, falls back when none is available, and retries a frame on CPU
+if GPU execution or buffer limits fail. After a runtime failure it keeps using
+CPU for the batch. Explicit `vulkan` reports failures instead of falling back.
+A CPU-only CLI build is available with
+`cargo build --release -p vkdemosaic --no-default-features --locked`.
+
+Vulkan executes GDWI's green, diagonal chroma, and axial chroma passes on planar
+f32 buffers. The same core transfer wrapper surrounds either backend. Transfer
+encoding/inversion, white balance, highlights, gamut conversion and EXR encoding
+currently run on CPU. Pipeline reservations also cover device buffers and readback.
+Driver memory and shader compilation remain external allocation overhead.
+
+Linux and Windows require a Vulkan-capable driver. macOS requires a Vulkan
+loader and MoltenVK; otherwise automatic mode selects CPU. CI checks software
+Vulkan on Linux; hardware parity was exercised on an NVIDIA RTX 3060. GPU
+interpolated values allow normal f32 rounding differences, while measured
+photosites retain the same transfer round-trip tolerance. Set
+`VKDEMOSAIC_REQUIRE_VULKAN=1` to make missing adapters fail parity tests.

@@ -23,9 +23,9 @@ pub struct VulkanBackend {
 }
 impl VulkanBackend {
     pub fn new() -> Result<Self> {
-        pollster::block_on(Self::initialize())
+        pollster::block_on(Self::initialize(None))
     }
-    async fn initialize() -> Result<Self> {
+    async fn initialize(binding_limit: Option<u32>) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..Default::default()
@@ -39,7 +39,10 @@ impl VulkanBackend {
             .await
             .context("no Vulkan adapter")?;
         let info = adapter.get_info();
-        let limits = adapter.limits();
+        let mut limits = adapter.limits();
+        if let Some(limit) = binding_limit {
+            limits.max_storage_buffer_binding_size = limit;
+        }
         ensure!(
             limits.max_storage_buffers_per_shader_stage >= 6,
             "Vulkan adapter needs six storage bindings"
@@ -341,7 +344,11 @@ impl ComputeBackend for AutoBackend {
         true
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
-        if let Some(gpu) = &self.gpu {
+        if let Some(gpu) = &self.gpu
+            && !self.disabled.load(Ordering::Relaxed)
+            && gpu.supports(algorithm)
+            && gpu.validate_size(size).is_ok()
+        {
             gpu.working_bytes(size, algorithm)
         } else {
             CpuBackend.working_bytes(size, algorithm)
@@ -364,6 +371,46 @@ impl ComputeBackend for AutoBackend {
                 }
             }
         }
+        self.disabled.store(true, Ordering::Relaxed);
         CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vkdemosaic_core::{algorithms::GDWI, image::BayerPattern};
+    #[test]
+    fn gpu_limit_failure_retries_and_disables_vulkan() {
+        let gpu = match pollster::block_on(VulkanBackend::initialize(Some(64))) {
+            Ok(g) => g,
+            Err(e) => {
+                if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+                    panic!("{e:#}");
+                }
+                return;
+            }
+        };
+        let auto = AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        let size = Size::new(5, 5).unwrap();
+        let input = BayerImage::new(
+            Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),
+            BayerPattern::Rggb,
+        )
+        .unwrap();
+        assert_eq!(auto.name(), "vulkan");
+        assert_eq!(
+            auto.working_bytes(size, &GDWI).unwrap(),
+            CpuBackend.working_bytes(size, &GDWI).unwrap()
+        );
+        let actual = auto.demosaic(&GDWI, &input).unwrap();
+        let expected = CpuBackend.demosaic(&GDWI, &input).unwrap();
+        assert_eq!(auto.name(), "cpu");
+        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+            assert_eq!(a.data(), b.data());
+        }
     }
 }
