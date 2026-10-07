@@ -5,6 +5,7 @@ use crate::{
     develop::{self, DevelopOptions},
     encoding::{self, ExrSettings},
     image::Size,
+    memory::MemoryPolicy,
     raw,
     tiling::MemoryLimitedBackend,
 };
@@ -26,7 +27,9 @@ pub struct Job {
     pub output: PathBuf,
 }
 pub struct ScheduleOptions {
+    /// Resolved initial ceiling. Explicit values remain a hard cap.
     pub memory_limit: usize,
+    pub memory_policy: MemoryPolicy,
     pub max_inflight: usize,
     pub threads: usize,
     pub fail_fast: bool,
@@ -35,7 +38,8 @@ pub struct ScheduleOptions {
 impl Default for ScheduleOptions {
     fn default() -> Self {
         Self {
-            memory_limit: 4usize * 1024 * 1024 * 1024,
+            memory_limit: MemoryPolicy::Auto.host_limit(),
+            memory_policy: MemoryPolicy::Auto,
             max_inflight: 8,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
             fail_fast: false,
@@ -69,21 +73,53 @@ struct State {
     exclusive: bool,
     peak_bytes: usize,
     peak_count: usize,
+    workspaces: std::collections::BTreeMap<usize, usize>,
+    cache_bytes: usize,
 }
 struct Budget {
     state: Mutex<State>,
     changed: Condvar,
     limit: usize,
     inflight: usize,
+    policy: MemoryPolicy,
+    available: fn() -> Option<usize>,
     cancel: Arc<AtomicBool>,
 }
 struct Lease {
     budget: Arc<Budget>,
     bytes: usize,
     exclusive: bool,
+    workspace: usize,
 }
 impl Budget {
+    fn set_cache(&self, bytes: usize) {
+        let mut s = self.state.lock().unwrap();
+        let active = s.workspaces.last_key_value().map_or(0, |(n, _)| *n);
+        let previous = active.max(s.cache_bytes);
+        s.cache_bytes = bytes;
+        let current = active.max(bytes);
+        s.bytes = s.bytes - previous + current;
+        s.peak_bytes = s.peak_bytes.max(s.bytes);
+        self.changed.notify_all();
+    }
+    fn idle_cache_overcommit(&self, bytes: usize, workspace: usize) -> bool {
+        let s = self.state.lock().unwrap();
+        s.count == 0
+            && s.cache_bytes > 0
+            && bytes - workspace + workspace.max(s.cache_bytes)
+                > self.limit.min(self.policy.host_limit())
+    }
+    #[cfg(test)]
     fn acquire(self: &Arc<Self>, bytes: usize, exclusive: bool) -> Result<Lease> {
+        self.acquire_workspace(bytes, 0, exclusive)
+    }
+    fn acquire_workspace(
+        self: &Arc<Self>,
+        bytes: usize,
+        workspace: usize,
+        exclusive: bool,
+    ) -> Result<Lease> {
+        ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         ensure!(
             bytes <= self.limit,
             "frame requires {bytes} bytes, exceeding memory limit {}",
@@ -92,10 +128,29 @@ impl Budget {
         let mut s = self.state.lock().unwrap();
         loop {
             ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
+            let retained = s
+                .workspaces
+                .last_key_value()
+                .map_or(0, |(n, _)| *n)
+                .max(s.cache_bytes);
+            let additional = bytes - workspace + workspace.saturating_sub(retained);
+            // Refresh before commitments. All pending reservations remain charged
+            // against this ceiling, so two decoder admissions cannot spend it twice.
+            let available_limit = self.limit.min(match self.policy {
+                MemoryPolicy::Fixed(n) => n,
+                MemoryPolicy::Auto => (self.available)()
+                    .map_or(crate::memory::FALLBACK_BYTES, |n| {
+                        crate::memory::headroom(n, 20)
+                    }),
+            });
+            ensure!(
+                s.count > 0 || bytes <= available_limit,
+                "frame requires {bytes} bytes, available memory budget is {available_limit}"
+            );
             if !s.exclusive
                 && (!exclusive || s.count == 0)
                 && s.count < self.inflight
-                && bytes <= self.limit - s.bytes
+                && additional <= available_limit.saturating_sub(s.bytes)
             {
                 break;
             }
@@ -105,22 +160,40 @@ impl Budget {
                 .unwrap()
                 .0;
         }
-        s.bytes += bytes;
+        let retained = s
+            .workspaces
+            .last_key_value()
+            .map_or(0, |(n, _)| *n)
+            .max(s.cache_bytes);
+        s.bytes += bytes - workspace + workspace.saturating_sub(retained);
+        *s.workspaces.entry(workspace).or_default() += 1;
         s.count += 1;
         s.exclusive = exclusive;
         s.peak_bytes = s.peak_bytes.max(s.bytes);
         s.peak_count = s.peak_count.max(s.count);
         Ok(Lease {
             budget: self.clone(),
-            bytes,
+            bytes: bytes - workspace,
             exclusive,
+            workspace,
         })
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut s = self.budget.state.lock().unwrap();
-        s.bytes -= self.bytes;
+        let previous = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
+        let count = s.workspaces.get_mut(&self.workspace).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            s.workspaces.remove(&self.workspace);
+        }
+        let retained = s
+            .workspaces
+            .last_key_value()
+            .map_or(0, |(n, _)| *n)
+            .max(s.cache_bytes);
+        s.bytes -= self.bytes + previous - retained;
         s.count -= 1;
         if self.exclusive {
             s.exclusive = false;
@@ -214,10 +287,19 @@ fn resolve_frame_settings(
     } else {
         let block_bytes = settings.compression.allowance(size, 1)? - 2 * 1024 * 1024;
         let base = minimum - block_bytes;
+        let shared = if options.raw_bayer.is_some() {
+            0
+        } else {
+            backend
+                .resources(size, options.algorithm)?
+                .workspace_bytes
+                .min(base)
+        };
         (1..=overlap.clamp(1, 3))
             .rev()
             .find_map(|frames| {
-                let available = (schedule.memory_limit / frames).checked_sub(base)?;
+                let available = (schedule.memory_limit.saturating_sub(shared) / frames)
+                    .checked_sub(base - shared)?;
                 let fit = (available / block_bytes).min(limit);
                 (fit > 0).then_some(fit)
             })
@@ -277,6 +359,8 @@ pub fn run_with_progress(
         changed: Condvar::new(),
         limit: schedule.memory_limit,
         inflight: schedule.max_inflight,
+        policy: schedule.memory_policy,
+        available: crate::memory::host_available,
         cancel: schedule.cancellation.clone(),
     });
     let (decoded_tx, decoded_rx) = mpsc::sync_channel(schedule.max_inflight);
@@ -295,7 +379,7 @@ pub fn run_with_progress(
     };
     let mut frames = std::thread::scope(|scope| {
         let tx = report_tx.clone();
-        let budget = budget.clone();
+        let decode_budget = budget.clone();
         let pool = &pool;
         let failure = &record_failure;
         scope.spawn(move || {
@@ -316,7 +400,33 @@ pub fn run_with_progress(
                         )?,
                         None => (settings.clone(), schedule.memory_limit),
                     };
-                    let lease = budget.acquire(bytes, size.is_none())?;
+                    let shared =
+                        if options.raw_bayer.is_some() {
+                            0
+                        } else if let Some(size) = size {
+                            let minimum_codec = ExrSettings {
+                                parallel_blocks: Some(1),
+                                ..frame_settings.clone()
+                            };
+                            let limited =
+                                MemoryLimitedBackend {
+                                    inner: backend,
+                                    workspace_limit: schedule.memory_limit.saturating_sub(
+                                        overhead(size, file_bytes, options, &minimum_codec)?,
+                                    ),
+                                };
+                            limited
+                                .resources(size, options.algorithm)?
+                                .workspace_bytes
+                                .min(bytes)
+                        } else {
+                            0
+                        };
+                    if decode_budget.idle_cache_overcommit(bytes, shared) {
+                        backend.release_workspace();
+                        decode_budget.set_cache(0);
+                    }
+                    let lease = decode_budget.acquire_workspace(bytes, shared, size.is_none())?;
                     let start = Instant::now();
                     let frame = pool.install(|| {
                         raw::load_with_mode(&job.input, options.raw_bayer.unwrap_or_default())
@@ -331,20 +441,19 @@ pub fn run_with_progress(
                         backend,
                     )?;
                     ensure!(
-                        actual <= lease.bytes,
+                        actual <= lease.bytes + lease.workspace,
                         "decoded frame requires {actual} bytes; admitted estimate was {}",
                         lease.bytes
                     );
-                    let workspace_limit =
-                        schedule
-                            .memory_limit
-                            .min(lease.bytes)
-                            .saturating_sub(overhead(
-                                frame.mosaic.size(),
-                                file_bytes,
-                                options,
-                                &frame_settings,
-                            )?);
+                    let workspace_limit = schedule
+                        .memory_limit
+                        .min(lease.bytes + lease.workspace)
+                        .saturating_sub(overhead(
+                            frame.mosaic.size(),
+                            file_bytes,
+                            options,
+                            &frame_settings,
+                        )?);
                     Ok((
                         frame,
                         lease,
@@ -376,17 +485,22 @@ pub fn run_with_progress(
         });
         let tx = report_tx.clone();
         let failure = &record_failure;
+        let budget = budget.clone();
         scope.spawn(move || {
             for (index, job, frame, lease, decode_time, frame_settings, workspace_limit) in
                 decoded_rx
             {
                 let developed = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
+                    backend.trim_workspace(workspace_limit, frame.mosaic.size());
+                    budget.set_cache(backend.cached_workspace_bytes());
                     let limited = MemoryLimitedBackend {
                         inner: backend,
                         workspace_limit,
                     };
-                    pool.install(|| develop::develop(frame, options, &limited))
+                    let developed = pool.install(|| develop::develop(frame, options, &limited));
+                    budget.set_cache(backend.cached_workspace_bytes());
+                    developed
                 });
                 match developed {
                     Ok(frame) => {
@@ -496,6 +610,8 @@ mod tests {
             changed: Condvar::new(),
             limit,
             inflight: count,
+            policy: MemoryPolicy::Fixed(limit),
+            available: crate::memory::host_available,
             cancel: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -505,6 +621,8 @@ mod tests {
         let options = DevelopOptions::default();
         let settings = ExrSettings::default();
         let mut schedule = ScheduleOptions {
+            memory_limit: 4 * 1024 * 1024 * 1024,
+            memory_policy: MemoryPolicy::Fixed(4 * 1024 * 1024 * 1024),
             threads: 32,
             ..Default::default()
         };
@@ -528,10 +646,26 @@ mod tests {
             })
             .unwrap();
         assert_eq!(resolved.parallel_blocks, Some(32));
-        assert!(bytes * 3 <= schedule.memory_limit);
+        assert!(
+            (bytes
+                - CpuBackend
+                    .resources(size, options.algorithm)
+                    .unwrap()
+                    .workspace_bytes)
+                * 3
+                + CpuBackend
+                    .resources(size, options.algorithm)
+                    .unwrap()
+                    .workspace_bytes
+                <= schedule.memory_limit
+        );
         let block_bytes = settings.compression.allowance(size, 1).unwrap() - 2 * 1024 * 1024;
         let base = bytes - settings.compression.allowance(size, 32).unwrap() + 2 * 1024 * 1024;
-        schedule.memory_limit = (base + 7 * block_bytes) * 3;
+        let shared = CpuBackend
+            .resources(size, options.algorithm)
+            .unwrap()
+            .workspace_bytes;
+        schedule.memory_limit = (base - shared + 7 * block_bytes) * 3 + shared;
         let (resolved, bytes) = resolve_frame_settings(
             size,
             24 * 1024 * 1024,
@@ -543,7 +677,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.parallel_blocks, Some(7));
-        assert_eq!(bytes * 3, schedule.memory_limit);
+        assert_eq!((bytes - shared) * 3 + shared, schedule.memory_limit);
         let (resolved, _) = resolve_frame_settings(
             size,
             24 * 1024 * 1024,
@@ -636,6 +770,81 @@ mod tests {
         assert!(settings.block_limit(size, 32).is_err());
         settings.parallel_blocks = None;
         assert!(settings.block_limit(size, 0).is_err());
+    }
+    #[test]
+    fn automatic_admission_refreshes_pressure_and_fails_when_empty() {
+        use std::sync::atomic::AtomicUsize;
+        static FREE: AtomicUsize = AtomicUsize::new(200);
+        let b = Arc::new(Budget {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            limit: 100,
+            inflight: 3,
+            cancel: Arc::new(AtomicBool::new(false)),
+            policy: MemoryPolicy::Auto,
+            available: || Some(FREE.load(Ordering::SeqCst)),
+        });
+        let a = b.acquire(80, false).unwrap();
+        FREE.store(80, Ordering::SeqCst);
+        let shared = b.clone();
+        let (tx, rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let lease = shared.acquire(30, false).unwrap();
+            tx.send(()).unwrap();
+            lease
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        drop(a);
+        rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(t.join().unwrap());
+        FREE.store(10, Ordering::SeqCst);
+        assert!(b.acquire(30, false).is_err());
+    }
+    #[test]
+    fn retained_cache_is_charged_after_output_completion() {
+        let b = budget(120, 4);
+        let a = b.acquire_workspace(100, 80, false).unwrap();
+        b.set_cache(80);
+        drop(a);
+        assert_eq!(b.state.lock().unwrap().bytes, 80);
+        let c = b.acquire_workspace(60, 40, false).unwrap();
+        assert_eq!(b.state.lock().unwrap().bytes, 100);
+        drop(c);
+        b.set_cache(0);
+        assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    #[test]
+    fn idle_cache_can_be_evicted_without_waiting_for_a_processor() {
+        let b = budget(120, 4);
+        b.set_cache(100);
+        assert!(b.idle_cache_overcommit(80, 40));
+        b.set_cache(0);
+        assert!(!b.idle_cache_overcommit(80, 40));
+        let a = b.acquire_workspace(80, 40, false).unwrap();
+        b.set_cache(100);
+        assert!(!b.idle_cache_overcommit(80, 40));
+        drop(a);
+        assert!(b.idle_cache_overcommit(80, 40));
+        b.set_cache(0);
+        assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    #[test]
+    fn queued_frames_share_one_processing_workspace() {
+        let b = budget(120, 4);
+        let a = b.acquire_workspace(100, 80, false).unwrap();
+        let c = b.acquire_workspace(100, 80, false).unwrap();
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        drop(a);
+        assert_eq!(b.state.lock().unwrap().bytes, 100);
+        drop(c);
+        assert_eq!(b.state.lock().unwrap().bytes, 0);
+        let a = b.acquire_workspace(70, 50, false).unwrap();
+        let c = b.acquire_workspace(100, 80, false).unwrap();
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        drop(c);
+        assert_eq!(b.state.lock().unwrap().bytes, 70);
+        drop(a);
+        assert!(b.acquire_workspace(121, 100, false).is_err());
     }
     #[test]
     fn limits_exclusivity_and_backpressure() {

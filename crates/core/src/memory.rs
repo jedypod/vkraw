@@ -1,0 +1,192 @@
+//! Automatic admission leaves headroom; numeric policies are immutable hard caps.
+use std::sync::{Mutex, OnceLock};
+use sysinfo::System;
+
+pub const FALLBACK_BYTES: usize = 4 * 1024 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryPolicy {
+    #[default]
+    Auto,
+    Fixed(usize),
+}
+impl MemoryPolicy {
+    pub fn host_limit(self) -> usize {
+        match self {
+            Self::Fixed(bytes) => bytes,
+            Self::Auto => host_available().map_or(FALLBACK_BYTES, |bytes| headroom(bytes, 20)),
+        }
+    }
+    pub fn is_auto(self) -> bool {
+        self == Self::Auto
+    }
+}
+pub fn headroom(bytes: usize, percent: usize) -> usize {
+    bytes.saturating_sub(bytes / 100 * percent + bytes % 100 * percent / 100)
+}
+pub fn host_available() -> Option<usize> {
+    static SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
+    let mut system = SYSTEM
+        .get_or_init(|| Mutex::new(System::new()))
+        .lock()
+        .ok()?;
+    system.refresh_memory();
+    let mut cgroup = system.cgroup_limits().map(|c| c.free_memory);
+    // sysinfo handles the mount root; also inspect the current process's nested
+    // group and its ancestors, including delegated and namespaced mounts.
+    #[cfg(target_os = "linux")]
+    if let Some(nested) = linux_cgroup_available() {
+        cgroup = Some(cgroup.map_or(nested, |n| n.min(nested)));
+    }
+    available_with_cgroup(system.available_memory(), cgroup)
+}
+fn available_with_cgroup(available: u64, cgroup_free: Option<u64>) -> Option<usize> {
+    if available == 0 {
+        return None;
+    }
+    usize::try_from(cgroup_free.map_or(available, |c| c.min(available))).ok()
+}
+#[cfg(target_os = "linux")]
+fn linux_cgroup_available() -> Option<u64> {
+    cgroup_available(
+        &std::fs::read_to_string("/proc/self/cgroup").ok()?,
+        &std::fs::read_to_string("/proc/self/mountinfo").ok()?,
+        |p| std::fs::read_to_string(p).ok(),
+    )
+}
+#[cfg(any(target_os = "linux", test))]
+fn cgroup_available(
+    groups: &str,
+    mounts: &str,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<u64> {
+    use std::path::{Path, PathBuf};
+    let mut free: Option<u64> = None;
+    for group in groups.lines() {
+        let parts: Vec<_> = group.splitn(3, ':').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let v2 = parts[1].is_empty();
+        if !v2 && !parts[1].split(',').any(|s| s == "memory") {
+            continue;
+        }
+        for mount in mounts.lines() {
+            let Some((left, right)) = mount.split_once(" - ") else {
+                continue;
+            };
+            let fields: Vec<_> = left.split_whitespace().collect();
+            let kind: Vec<_> = right.split_whitespace().collect();
+            if fields.len() < 5
+                || kind.len() < 3
+                || (v2 && kind[0] != "cgroup2")
+                || (!v2 && (kind[0] != "cgroup" || !kind[2].split(',').any(|s| s == "memory")))
+            {
+                continue;
+            }
+            let unescape = |s: &str| {
+                s.replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\")
+            };
+            let root = PathBuf::from(unescape(fields[3]));
+            let point = PathBuf::from(unescape(fields[4]));
+            let group_path = Path::new(parts[2]);
+            // A cgroup namespace reports paths relative to its own root.
+            let Ok(relative) = group_path
+                .strip_prefix(&root)
+                .or_else(|_| group_path.strip_prefix("/"))
+            else {
+                continue;
+            };
+            let mut path: PathBuf = point.join(relative);
+            let (limit, usage) = if v2 {
+                ("memory.max", "memory.current")
+            } else {
+                ("memory.limit_in_bytes", "memory.usage_in_bytes")
+            };
+            loop {
+                if let (Some(limit), Some(used)) = (
+                    read(&path.join(limit)).and_then(|s| s.trim().parse::<u64>().ok()),
+                    read(&path.join(usage)).and_then(|s| s.trim().parse::<u64>().ok()),
+                ) {
+                    let n = limit.saturating_sub(used);
+                    free = Some(free.map_or(n, |old| old.min(n)));
+                }
+                if path == point || !path.pop() || !path.starts_with(&point) {
+                    break;
+                }
+            }
+        }
+    }
+    free
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_cgroup_limits_include_parents_and_v1() {
+        let groups = "0::/parent/child";
+        let mounts = "29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
+        let values = [
+            ("/sys/fs/cgroup/memory.max", "max"),
+            ("/sys/fs/cgroup/parent/memory.max", "100"),
+            ("/sys/fs/cgroup/parent/memory.current", "90"),
+            ("/sys/fs/cgroup/parent/child/memory.max", "80"),
+            ("/sys/fs/cgroup/parent/child/memory.current", "20"),
+        ];
+        let read = |p: &std::path::Path| {
+            values
+                .iter()
+                .find(|(k, _)| p == std::path::Path::new(k))
+                .map(|(_, v)| v.to_string())
+        };
+        assert_eq!(cgroup_available(groups, mounts, read), Some(10));
+        assert_eq!(cgroup_available("0::/missing", mounts, read), None);
+        assert_eq!(
+            cgroup_available(
+                "0::/",
+                "29 23 0:26 /parent /sys/fs/cgroup\\040delegated rw - cgroup2 cgroup rw",
+                |p| if p == std::path::Path::new("/sys/fs/cgroup delegated/memory.max") {
+                    Some("100".into())
+                } else if p == std::path::Path::new("/sys/fs/cgroup delegated/memory.current") {
+                    Some("40".into())
+                } else {
+                    None
+                }
+            ),
+            Some(60)
+        );
+        let mounts = "29 23 0:26 /parent /sys/fs/cgroup rw - cgroup2 cgroup rw";
+        assert_eq!(
+            cgroup_available(groups, mounts, |p| if p.ends_with("memory.max") {
+                Some("10".into())
+            } else {
+                Some("20".into())
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            cgroup_available(
+                "5:cpu,memory:/child",
+                "29 23 0:26 / /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory",
+                |p| if p.ends_with("memory.limit_in_bytes") {
+                    Some("100".into())
+                } else {
+                    Some("50".into())
+                }
+            ),
+            Some(50)
+        );
+    }
+    #[test]
+    fn caps_cgroups_and_headroom() {
+        assert_eq!(MemoryPolicy::Fixed(123).host_limit(), 123);
+        assert_eq!(available_with_cgroup(1000, Some(100)), Some(100));
+        assert_eq!(available_with_cgroup(100, Some(1000)), Some(100));
+        assert_eq!(available_with_cgroup(100, Some(0)), Some(0));
+        assert_eq!(available_with_cgroup(0, None), None);
+        assert_eq!(headroom(101, 20), 81);
+        assert_eq!(headroom(usize::MAX, 20), usize::MAX - usize::MAX / 5);
+    }
+}

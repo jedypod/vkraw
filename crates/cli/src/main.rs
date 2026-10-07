@@ -76,10 +76,10 @@ struct Cli {
         help = "Maximum concurrent EXR blocks; default adapts to CPU workers and memory budget"
     )]
     encode_blocks: Option<usize>,
-    #[arg(long,default_value="4GiB",value_parser=inputs::bytes)]
-    memory_limit: usize,
-    #[arg(long, value_parser=inputs::bytes, conflicts_with="raw_bayer", help="Maximum GPU buffers/readback per tile; default uses frame budget and device limits")]
-    gpu_memory_limit: Option<usize>,
+    #[arg(long,default_value="auto",value_parser=inputs::memory_policy, help="Host/pipeline budget: auto leaves 20% of available memory free, or a fixed byte cap")]
+    memory_limit: vkdemosaic_core::memory::MemoryPolicy,
+    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="raw_bayer", help="GPU budget: auto leaves 10% of VRAM free, or a fixed byte cap")]
+    gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
     #[arg(long, default_value_t = 8)]
     max_inflight: usize,
     #[arg(long, help = "CPU workers; default uses all available logical threads")]
@@ -166,7 +166,8 @@ fn convert(c: Cli) -> Result<()> {
         parallel_blocks: c.encode_blocks,
     };
     let mut schedule = ScheduleOptions {
-        memory_limit: c.memory_limit,
+        memory_limit: c.memory_limit.host_limit(),
+        memory_policy: c.memory_limit,
         max_inflight: c.max_inflight,
         fail_fast: c.fail_fast,
         ..Default::default()
@@ -177,7 +178,8 @@ fn convert(c: Cli) -> Result<()> {
     let cancellation = schedule.cancellation.clone();
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
     ensure!(
-        c.gpu_memory_limit.is_none_or(|limit| limit > 0),
+        c.gpu_memory_limit
+            .is_none_or(|limit| !matches!(limit, vkdemosaic_core::memory::MemoryPolicy::Fixed(0))),
         "GPU memory limit must be positive"
     );
     ensure!(
@@ -193,7 +195,7 @@ fn convert(c: Cli) -> Result<()> {
         c.gpu_memory_limit,
     )?;
     if let Some(limit) = c.gpu_memory_limit {
-        eprintln!("GPU tile budget: {} MiB", limit / 1048576);
+        eprintln!("GPU memory policy: {limit:?}");
     }
     eprintln!(
         "{} frames, {skipped} skipped; {}, {} threads, {} MiB budget, {} in flight; encoder blocks {}",
@@ -254,7 +256,7 @@ fn print_frame(frame: &scheduling::FrameReport) {
 }
 fn select_backend(
     name: &str,
-    gpu_memory_limit: Option<usize>,
+    gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
 ) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
     if name == "cpu" {
         return Ok(Box::new(vkdemosaic_core::backend::CpuBackend));
@@ -264,16 +266,19 @@ fn select_backend(
         if name == "vulkan" {
             let mut gpu = vkdemosaic_vulkan::VulkanBackend::new()?;
             if let Some(limit) = gpu_memory_limit {
-                gpu = gpu.with_memory_limit(limit)?;
+                gpu = gpu.with_memory_policy(limit)?;
             }
             eprintln!("Vulkan adapter: {}", gpu.adapter_name());
             return Ok(Box::new(gpu));
         }
         let mut auto = vkdemosaic_vulkan::AutoBackend::new();
+        if let Some(gpu) = auto.gpu.take() {
+            auto.gpu = Some(gpu);
+        }
         if let Some(limit) = gpu_memory_limit
             && let Some(gpu) = auto.gpu.take()
         {
-            auto.gpu = Some(gpu.with_memory_limit(limit)?);
+            auto.gpu = Some(gpu.with_memory_policy(limit)?);
         }
         if let Some(gpu) = &auto.gpu {
             eprintln!("Vulkan adapter: {}", gpu.adapter_name());
@@ -353,7 +358,7 @@ mod tests {
         assert_eq!(defaults.gpu_memory_limit, None);
         assert_eq!(
             defaults.memory_limit,
-            ScheduleOptions::default().memory_limit
+            vkdemosaic_core::memory::MemoryPolicy::Auto
         );
         assert_eq!(defaults.max_inflight, 8);
         assert_eq!(defaults.threads, None);
@@ -373,10 +378,18 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(explicit.encode_blocks, Some(16));
-        assert_eq!(explicit.memory_limit, 1024 * 1024 * 1024);
+        assert_eq!(
+            explicit.memory_limit,
+            vkdemosaic_core::memory::MemoryPolicy::Fixed(1024 * 1024 * 1024)
+        );
         assert_eq!(explicit.max_inflight, 12);
         assert_eq!(explicit.threads, Some(8));
-        assert_eq!(explicit.gpu_memory_limit, Some(512 * 1024 * 1024));
+        assert_eq!(
+            explicit.gpu_memory_limit,
+            Some(vkdemosaic_core::memory::MemoryPolicy::Fixed(
+                512 * 1024 * 1024
+            ))
+        );
     }
     #[test]
     fn help_lists_registered_choices_without_subcommands() {

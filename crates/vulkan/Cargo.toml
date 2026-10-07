@@ -10,5 +10,6 @@ anyhow.workspace = true
 wgpu = { version = "=27.0.1", default-features = false, features = ["std", "vulkan", "vulkan-portability", "wgsl"] }
 pollster = "=0.4.0"
 bytemuck = "=1.25.2"
+nvml-wrapper.workspace = true
 [lints]
 workspace = true

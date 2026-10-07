@@ -1,11 +1,23 @@
 //! Sequential, phase-correct halo tiles shared by all compute backends.
 use crate::{
-    backend::{ComputeBackend, DemosaicAlgorithm},
+    backend::{ComputeBackend, DemosaicAlgorithm, ResourceEstimate},
     image::{BayerImage, Interpolation, Plane, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
 
-const MAX_INTERIOR: usize = 2048;
+fn processed_axis(length: usize, interior: usize, halo: usize) -> usize {
+    (0..length)
+        .step_by(interior)
+        .map(|start| {
+            start
+                .saturating_add(interior)
+                .min(length)
+                .saturating_add(halo)
+                .min(length)
+                - start.saturating_sub(halo)
+        })
+        .sum()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct TileLayout {
@@ -44,6 +56,14 @@ impl TileLayout {
                 .context("tile height overflow")?
                 .min(self.image_size.height),
         )
+    }
+    pub fn processed_pixels(self) -> usize {
+        processed_axis(self.image_size.width, self.interior.width, self.halo)
+            * processed_axis(self.image_size.height, self.interior.height, self.halo)
+    }
+    pub fn tile_count(self) -> usize {
+        self.image_size.width.div_ceil(self.interior.width)
+            * self.image_size.height.div_ceil(self.interior.height)
     }
     pub fn render(
         self,
@@ -125,7 +145,12 @@ impl MemoryLimitedBackend<'_> {
         if full <= self.workspace_limit && self.inner.validate_frame(size, algorithm).is_ok() {
             return Ok(Plan::Full(full));
         }
-        match self.tile_plan(size, algorithm, self.workspace_limit, MAX_INTERIOR) {
+        match self.tile_plan(
+            size,
+            algorithm,
+            self.workspace_limit,
+            size.width.max(size.height),
+        ) {
             Ok(plan) => Ok(plan),
             // Preserve ordinary admission errors when even the smallest halo
             // and full-size host images cannot fit the pipeline budget.
@@ -147,31 +172,60 @@ impl MemoryLimitedBackend<'_> {
             .pixels()
             .checked_mul(16)
             .context("tiled host workspace overflow")?;
-        let mut width = size.width.min(max_side);
-        let mut height = size.height.min(max_side);
-        loop {
+        let fits = |width, height| -> Result<Option<Plan>> {
             let layout = TileLayout::new(size, Size::new(width, height)?, halo)?;
             let source = layout.maximum_source_size()?;
             let bytes = host
                 .checked_add(self.inner.working_bytes(source, algorithm)?)
                 .context("tiled workspace overflow")?;
-            if source.pixels() < size.pixels()
+            Ok((source.pixels() < size.pixels()
                 && bytes <= limit
-                && self.inner.validate_frame(source, algorithm).is_ok()
-            {
-                return Ok(Plan::Tiles(layout, bytes));
+                && self.inner.validate_frame(source, algorithm).is_ok())
+            .then_some(Plan::Tiles(layout, bytes)))
+        };
+        let mut best = None;
+        let mut score = usize::MAX;
+        // Search column counts, then find the tallest admitted strip. Balanced
+        // row partitions avoid a tiny final tile. Include powers of two for very
+        // small interiors, without a fixed 2048-pixel performance ceiling.
+        let mut widths: Vec<_> = (1..=64.min(size.width))
+            .map(|n| size.width.div_ceil(n).min(max_side))
+            .collect();
+        let mut narrow = size.width.min(max_side);
+        while narrow > 1 {
+            widths.push(narrow);
+            narrow = narrow.div_ceil(2);
+        }
+        widths.push(1);
+        widths.sort_unstable();
+        widths.dedup();
+        for width in widths {
+            let (mut lo, mut hi) = (1, size.height.min(max_side));
+            let mut admitted = 0;
+            while lo <= hi {
+                let height = lo + (hi - lo) / 2;
+                if fits(width, height)?.is_some() {
+                    admitted = height;
+                    lo = height + 1;
+                } else {
+                    hi = height - 1;
+                }
             }
-            ensure!(
-                width > 1 || height > 1,
-                "{} cannot fit full host images and its {halo}-pixel halo within workspace limit {limit}",
-                algorithm.name()
-            );
-            if width >= height && width > 1 {
-                width = width.div_ceil(2);
-            } else {
-                height = height.div_ceil(2);
+            if admitted == 0 {
+                continue;
+            }
+            let height = size.height.div_ceil(size.height.div_ceil(admitted));
+            if let Some(plan) = fits(width, height)? {
+                let work = processed_axis(size.width, width, halo)
+                    .checked_mul(processed_axis(size.height, height, halo))
+                    .context("tile work overflow")?;
+                if work < score {
+                    best = Some(plan);
+                    score = work;
+                }
             }
         }
+        best.with_context(|| format!("{} cannot fit full host images and its {halo}-pixel halo within workspace limit {limit}", algorithm.name()))
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
@@ -183,6 +237,23 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         Ok(self.plan(size, algorithm)?.working_bytes())
+    }
+    fn resources(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<ResourceEstimate> {
+        match self.plan(size, algorithm)? {
+            Plan::Full(_) => self.inner.resources(size, algorithm),
+            Plan::Tiles(layout, _) => {
+                let source = layout.maximum_source_size()?;
+                let inner = self.inner.resources(source, algorithm)?;
+                Ok(ResourceEstimate {
+                    host_bytes: size.pixels() * 16,
+                    workspace_bytes: inner.host_bytes + inner.workspace_bytes,
+                    device_bytes: inner.device_bytes,
+                })
+            }
+        }
+    }
+    fn release_workspace(&self) {
+        self.inner.release_workspace();
     }
     fn demosaic(
         &self,
@@ -212,7 +283,12 @@ impl MemoryLimitedBackend<'_> {
         let limit = self
             .workspace_limit
             .min(self.inner.working_bytes(input.size(), algorithm)?);
-        let plan = self.tile_plan(input.size(), algorithm, limit, MAX_INTERIOR)?;
+        let plan = self.tile_plan(
+            input.size(),
+            algorithm,
+            limit,
+            input.size().width.max(input.size().height).div_ceil(2),
+        )?;
         self.run_plan(algorithm, input, plan)
     }
     fn run_plan(
@@ -222,7 +298,7 @@ impl MemoryLimitedBackend<'_> {
         plan: Plan,
     ) -> Result<RgbImage<Interpolation>> {
         let limit = plan.working_bytes().min(self.workspace_limit);
-        let mut next_side = MAX_INTERIOR;
+        let mut next_side = input.size().width.max(input.size().height).div_ceil(2);
         let mut current = plan;
         loop {
             let previous_pixels = match &current {
@@ -233,12 +309,16 @@ impl MemoryLimitedBackend<'_> {
                 Plan::Full(_) => self.inner.demosaic(algorithm, input),
                 Plan::Tiles(layout, _) => {
                     eprintln!(
-                        "{} {} tiling: {}x{} interiors, {} pixel halo",
+                        "{} {} tiling: {}x{} interiors, {} pixel halo; {} tiles, {:.1}% extra pixels",
                         self.inner.name(),
                         algorithm.name(),
                         layout.interior.width,
                         layout.interior.height,
-                        layout.halo
+                        layout.halo,
+                        layout.tile_count(),
+                        100.0
+                            * (layout.processed_pixels() as f64 / input.size().pixels() as f64
+                                - 1.0)
                     );
                     next_side = layout
                         .interior
@@ -254,6 +334,7 @@ impl MemoryLimitedBackend<'_> {
                     if self.inner.is_memory_error(&error)
                         && algorithm.tiling_radius().is_some() =>
                 {
+                    self.inner.release_workspace();
                     let Ok(smaller) = self.tile_plan(input.size(), algorithm, limit, next_side)
                     else {
                         return Err(error);
@@ -270,5 +351,55 @@ impl MemoryLimitedBackend<'_> {
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+    use crate::algorithms::ARI2;
+    struct DeviceLimit;
+    impl ComputeBackend for DeviceLimit {
+        fn name(&self) -> &'static str {
+            "geometry-test"
+        }
+        fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+            true
+        }
+        fn working_bytes(&self, size: Size, _: &dyn DemosaicAlgorithm) -> Result<usize> {
+            Ok(size.pixels() * 236)
+        }
+        fn validate_frame(&self, size: Size, _: &dyn DemosaicAlgorithm) -> Result<()> {
+            ensure!(size.pixels() <= 12_000_000, "device cap");
+            Ok(())
+        }
+        fn demosaic(
+            &self,
+            _: &dyn DemosaicAlgorithm,
+            _: &BayerImage<Interpolation>,
+        ) -> Result<RgbImage<Interpolation>> {
+            unreachable!("geometry only")
+        }
+    }
+    #[test]
+    fn constrained_tiles_exceed_2048_and_reduce_halo_work() {
+        let size = Size::new(6064, 4042).unwrap();
+        let limited = MemoryLimitedBackend {
+            inner: &DeviceLimit,
+            workspace_limit: 4 * 1024 * 1024 * 1024,
+        };
+        let Plan::Tiles(layout, _) = limited.plan(size, &ARI2).unwrap() else {
+            panic!("device cap requires tiles")
+        };
+        assert!(layout.interior.width > 2048 || layout.interior.height > 2048);
+        assert!(layout.maximum_source_size().unwrap().pixels() <= 12_000_000);
+        let old = TileLayout::new(
+            size,
+            Size::new(2048, 2048).unwrap(),
+            ARI2.tiling_radius().unwrap(),
+        )
+        .unwrap();
+        assert!(layout.processed_pixels() < old.processed_pixels());
+        assert_eq!(old.tile_count(), 6);
     }
 }

@@ -1,10 +1,12 @@
 //! Vulkan MHC, DWI/GDWI, RI, MLRI, ARI and ARI2. Color and transfer remain in core.
 mod ari;
 mod ari2;
+mod memory;
 mod mhc;
 mod mlri;
 mod profile;
 mod residual;
+mod workspace;
 use anyhow::{Context, Result, ensure};
 pub use profile::{BenchmarkProfile, StageTiming};
 use std::{
@@ -19,7 +21,6 @@ use vkdemosaic_core::{
     image::{BayerImage, Interpolation, Plane, RgbImage, Size},
     tiling::MemoryLimitedBackend,
 };
-use wgpu::util::DeviceExt;
 
 pub struct VulkanBackend {
     device: wgpu::Device,
@@ -36,6 +37,9 @@ pub struct VulkanBackend {
     serial: Mutex<()>,
     profiling: bool,
     memory_limit: Option<usize>,
+    memory_policy: vkdemosaic_core::memory::MemoryPolicy,
+    memory: memory::DeviceMemory,
+    workspace: Mutex<workspace::Workspace>,
     profile_frame: Mutex<Option<profile::Frame>>,
     last_profile: Mutex<Option<BenchmarkProfile>>,
 }
@@ -45,8 +49,21 @@ impl VulkanBackend {
     pub fn with_memory_limit(mut self, bytes: usize) -> Result<Self> {
         ensure!(bytes > 0, "GPU memory limit must be positive");
         self.memory_limit = Some(bytes);
+        self.memory_policy = vkdemosaic_core::memory::MemoryPolicy::Fixed(bytes);
         Ok(self)
     }
+    pub fn with_memory_policy(
+        mut self,
+        policy: vkdemosaic_core::memory::MemoryPolicy,
+    ) -> Result<Self> {
+        if let vkdemosaic_core::memory::MemoryPolicy::Fixed(bytes) = policy {
+            return self.with_memory_limit(bytes);
+        }
+        self.memory_policy = policy;
+        self.memory_limit = None;
+        Ok(self)
+    }
+
     pub fn new() -> Result<Self> {
         pollster::block_on(Self::initialize(None, true))
     }
@@ -65,9 +82,13 @@ impl VulkanBackend {
     ) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+                for_resource_creation: None,
+                for_device_loss: None,
+            },
             ..Default::default()
         });
-        let adapter = instance
+        let mut adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
@@ -76,6 +97,31 @@ impl VulkanBackend {
             .await
             .context("no Vulkan adapter")?;
         let info = adapter.get_info();
+        // wgpu 27 rejects a creation if ANY eligible heap exceeds its budget.
+        // On discrete cards that includes the small device-local BAR heap, even
+        // when the allocation belongs to the large VRAM heap. Use its guard on
+        // integrated/software adapters; discrete admission uses safe telemetry.
+        if matches!(
+            info.device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+        ) {
+            let guarded = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+                    for_resource_creation: Some(90),
+                    for_device_loss: None,
+                },
+                ..Default::default()
+            });
+            adapter = guarded
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                })
+                .await
+                .context("no guarded Vulkan adapter")?;
+        }
         let mut limits = adapter.limits();
         if let Some(limit) = binding_limit {
             limits.max_storage_buffer_binding_size = limit;
@@ -164,6 +210,9 @@ impl VulkanBackend {
             shader_f64,
             mhc,
             mhc_workspace: Mutex::new(None),
+            memory: memory::DeviceMemory::new(&info),
+            memory_policy: Default::default(),
+            workspace: Mutex::new(workspace::Workspace::default()),
             adapter_name: info.name,
             serial: Mutex::new(()),
             profiling,
@@ -223,29 +272,40 @@ impl VulkanBackend {
             }
         }
     }
-    fn workspace_buffer(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage,
-            mapped_at_creation: false,
-        })
+    fn workspace_buffer(&self, label: &str, bytes: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.workspace
+            .lock()
+            .expect("workspace lock")
+            .buffer(&self.device, label, bytes, usage)
     }
     fn workspace_upload(
         &self,
         label: &str,
-        contents: &[u8],
+        data: &[u8],
         usage: wgpu::BufferUsages,
     ) -> wgpu::Buffer {
-        self.device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage,
-            })
+        let buffer = self.workspace_buffer(
+            label,
+            data.len() as u64,
+            usage | wgpu::BufferUsages::COPY_DST,
+        );
+        self.queue.write_buffer(&buffer, 0, data);
+        buffer
     }
     fn workspace_group(&self, descriptor: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
-        self.device.create_bind_group(descriptor)
+        self.workspace
+            .lock()
+            .expect("workspace lock")
+            .group(&self.device, descriptor)
+    }
+    fn discard_workspace(&self) {
+        self.release_mhc_workspace();
+        *self.workspace.lock().expect("workspace lock") = Default::default();
+        // Completed submissions can leave resource destruction deferred.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+    fn retained_bytes(&self) -> usize {
+        self.workspace.lock().expect("workspace lock").reserved
     }
     fn validate_size(&self, size: Size) -> Result<u64> {
         let bytes = u64::try_from(size.pixels())?
@@ -309,11 +369,29 @@ impl VulkanBackend {
             self.release_mhc_workspace();
         }
         let bytes = self.validate_algorithm_size(size, algorithm)?;
+        let retained = self.retained_bytes();
+        let required = device_working_bytes(size, algorithm, self.profiling)?;
+        let limit = self
+            .memory_limit
+            .unwrap_or_else(|| self.memory.limit(self.memory_policy, retained, true));
+        if required > limit {
+            return Err(memory::AdmissionError(required, limit).into());
+        }
+        if retained > limit {
+            self.discard_workspace();
+        }
+        let key = algorithm.name();
+        let reused =
+            self.workspace
+                .lock()
+                .expect("workspace lock")
+                .begin(key, size.pixels(), required);
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
             let mut frame = profile::Frame::new(&self.device);
             frame.profile.processed_pixels = size.pixels();
             frame.profile.precision = "reference";
+            frame.profile.workspace_reused = reused;
             *self.profile_frame.lock().expect("profile lock") = Some(frame);
         }
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -339,20 +417,17 @@ impl VulkanBackend {
                     algorithm.name() == "ari2",
                 );
             }
-            let input_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("Bayer"),
-                    contents: bytemuck::cast_slice(input.samples()),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
+            let input_buffer = self.workspace_upload(
+                "Bayer",
+                bytemuck::cast_slice(input.samples()),
+                wgpu::BufferUsages::STORAGE,
+            );
             let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
-                self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("GDWI plane"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                    mapped_at_creation: false,
-                })
+                self.workspace_buffer(
+                    "GDWI plane",
+                    bytes,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                )
             });
             let red_origin = (0..2)
                 .flat_map(|y| (0..2).map(move |x| (x, y)))
@@ -364,13 +439,11 @@ impl VulkanBackend {
                 red_origin.0 as u32,
                 red_origin.1 as u32,
             ];
-            let uniform = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("dimensions and CFA"),
-                    contents: bytemuck::cast_slice(&parameters),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
+            let uniform = self.workspace_upload(
+                "dimensions and CFA",
+                bytemuck::cast_slice(&parameters),
+                wgpu::BufferUsages::UNIFORM,
+            );
             let buffers = [
                 &input_buffer,
                 &planes[0],
@@ -388,7 +461,7 @@ impl VulkanBackend {
                     resource: b.as_entire_binding(),
                 })
                 .collect();
-            let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bindings = self.workspace_group(&wgpu::BindGroupDescriptor {
                 label: Some("GDWI frame"),
                 layout: &self.layout,
                 entries: &entries,
@@ -427,16 +500,20 @@ impl VulkanBackend {
             && let Some(mut frame) = self.profile_frame.lock().expect("profile lock").take()
         {
             frame.profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
+            let workspace = self.workspace.lock().expect("workspace lock");
+            frame.profile.allocations = workspace.allocations;
+            frame.profile.reuses = workspace.reuses;
+            frame.profile.cached_bytes = workspace.reserved;
             *self.last_profile.lock().expect("profile lock") = Some(frame.profile);
         }
         // Failed allocations can also invalidate downstream bindings. Keep
         // the typed memory error so tiling can reduce the failed workspace.
         if let Some(e) = memory.or(validation) {
-            self.release_mhc_workspace();
+            self.discard_workspace();
             return Err(anyhow::Error::new(e).context("Vulkan execution failed"));
         }
         if operation.is_err() {
-            self.release_mhc_workspace();
+            self.discard_workspace();
         }
         operation
     }
@@ -459,12 +536,11 @@ impl VulkanBackend {
     ) -> Result<RgbImage<Interpolation>> {
         let allocation = Instant::now();
         let owned = cached.is_none().then(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("RGB readback"),
-                size: bytes * 3,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            })
+            self.workspace_buffer(
+                "RGB readback",
+                bytes * 3,
+                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            )
         });
         let readback = cached.unwrap_or_else(|| owned.as_ref().unwrap());
         let allocation_ms = allocation.elapsed().as_secs_f64() * 1000.;
@@ -510,9 +586,11 @@ impl VulkanBackend {
             }
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
+        readback
+            .slice(..bytes * 3)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
         self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(Duration::from_secs(60)),
@@ -544,7 +622,7 @@ impl VulkanBackend {
             }
         }
         let copying = Instant::now();
-        let mapped = readback.slice(..).get_mapped_range();
+        let mapped = readback.slice(..bytes * 3).get_mapped_range();
         let mut output = Vec::with_capacity(3);
         for plane in mapped.chunks_exact(bytes as usize) {
             // Mapped storage is four-byte aligned. A bulk copy avoids scalar
@@ -585,16 +663,37 @@ impl ComputeBackend for VulkanBackend {
             || (matches!(algorithm.name(), "ri" | "ari" | "ari2") && self.shader_f64)
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
-        {
-            let mut cache = self
-                .mhc_workspace
-                .lock()
-                .map_err(|_| anyhow::anyhow!("MHC cache lock poisoned"))?;
-            if algorithm.name() != "mhc" || cache.as_ref().is_some_and(|f| f.size != size) {
-                cache.take();
-            }
-        }
         frame_working_bytes(size, algorithm, self.profiling)
+    }
+
+    fn resources(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> Result<vkdemosaic_core::backend::ResourceEstimate> {
+        let device_bytes = device_working_bytes(size, algorithm, self.profiling)?;
+        let total = self.working_bytes(size, algorithm)?;
+        Ok(vkdemosaic_core::backend::ResourceEstimate {
+            host_bytes: frame_working_bytes(size, algorithm, self.profiling)? - device_bytes,
+            workspace_bytes: total
+                - (frame_working_bytes(size, algorithm, self.profiling)? - device_bytes),
+            device_bytes,
+        })
+    }
+    fn cached_workspace_bytes(&self) -> usize {
+        self.retained_bytes()
+    }
+    fn trim_workspace(&self, limit: usize, size: Size) {
+        if self.retained_bytes() > limit.saturating_sub(size.pixels() * 16) {
+            self.release_workspace();
+        }
+    }
+    fn release_workspace(&self) {
+        let _serial = self
+            .serial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.discard_workspace();
     }
     fn validate_frame(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<()> {
         ensure!(
@@ -603,12 +702,15 @@ impl ComputeBackend for VulkanBackend {
             algorithm.name()
         );
         self.validate_algorithm_size(size, algorithm)?;
-        if let Some(limit) = self.memory_limit {
+        {
+            let limit = self.memory_limit.unwrap_or_else(|| {
+                self.memory
+                    .limit(self.memory_policy, self.retained_bytes(), false)
+            });
             let bytes = device_working_bytes(size, algorithm, self.profiling)?;
-            ensure!(
-                bytes <= limit,
-                "GPU frame requires {bytes} bytes, exceeding GPU memory limit {limit}"
-            );
+            if bytes > limit {
+                return Err(memory::AdmissionError(bytes, limit).into());
+            }
         }
         Ok(())
     }
@@ -632,10 +734,11 @@ impl ComputeBackend for VulkanBackend {
 }
 
 fn is_gpu_memory_error(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<wgpu::Error>(),
-        Some(wgpu::Error::OutOfMemory { .. })
-    )
+    error.downcast_ref::<memory::AdmissionError>().is_some()
+        || matches!(
+            error.downcast_ref::<wgpu::Error>(),
+            Some(wgpu::Error::OutOfMemory { .. })
+        )
 }
 
 fn frame_working_bytes(
@@ -644,20 +747,11 @@ fn frame_working_bytes(
     profiling: bool,
 ) -> Result<usize> {
     let gpu = device_working_bytes(size, algorithm, profiling)?;
-    if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
-        // Explicit Vulkan has no CPU fallback. The common tiling layer also
-        // counts full-image host storage when this workspace is used per tile.
-        let host = size
-            .pixels()
-            .checked_mul(16)
-            .context("GPU host estimate overflow")?;
-        gpu.checked_add(host).context("GPU workspace overflow")
-    } else {
-        CpuBackend
-            .working_bytes(size, algorithm)?
-            .checked_add(gpu)
-            .context("GPU workspace overflow")
-    }
+    let host = size
+        .pixels()
+        .checked_mul(16)
+        .context("GPU host estimate overflow")?;
+    gpu.checked_add(host).context("GPU workspace overflow")
 }
 
 fn device_working_bytes(
@@ -672,6 +766,7 @@ fn device_working_bytes(
             "ri" => 132,
             "ari" => 212,
             "ari2" => 236,
+            "mhc" => 28,
             _ => 36,
         })
         .context("GPU storage estimate overflow")?;
@@ -694,13 +789,12 @@ fn device_working_bytes(
             .and_then(|n| n.checked_mul(6))
             .and_then(|n| n.checked_add(36))
             .and_then(|n| n.checked_mul(64))
-            .context("ARI2 padded row overflow")?
+            .context("ARI2 halo storage overflow")?
     } else {
         0
     };
     gpu.checked_add(padding)
-        .context("GPU padded storage overflow")?
-        .checked_add(fixed + profile_bytes)
+        .and_then(|n| n.checked_add(fixed + profile_bytes))
         .context("GPU workspace overflow")
 }
 /// Automatic fallback also handles device loss and oversized GPU bindings.
@@ -782,10 +876,40 @@ impl ComputeBackend for AutoBackend {
             // scratch that explicit Vulkan processing cannot use.
             fallback_working_bytes(size, algorithm, gpu.working_bytes(size, algorithm)?)
         } else {
-            if let Some(gpu) = &self.gpu {
-                gpu.release_mhc_workspace();
-            }
             CpuBackend.working_bytes(size, algorithm)
+        }
+    }
+    fn resources(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> Result<vkdemosaic_core::backend::ResourceEstimate> {
+        let cpu = CpuBackend.resources(size, algorithm)?;
+        if let Some(gpu) = &self.gpu
+            && !self.disabled.load(Ordering::Relaxed)
+            && gpu.supports(algorithm)
+        {
+            let g = gpu.resources(size, algorithm)?;
+            Ok(vkdemosaic_core::backend::ResourceEstimate {
+                host_bytes: g.host_bytes.max(cpu.host_bytes),
+                workspace_bytes: g.workspace_bytes.max(cpu.workspace_bytes),
+                device_bytes: g.device_bytes,
+            })
+        } else {
+            Ok(cpu)
+        }
+    }
+    fn cached_workspace_bytes(&self) -> usize {
+        self.gpu.as_ref().map_or(0, |g| g.cached_workspace_bytes())
+    }
+    fn trim_workspace(&self, limit: usize, size: Size) {
+        if let Some(gpu) = &self.gpu {
+            gpu.trim_workspace(limit, size);
+        }
+    }
+    fn release_workspace(&self) {
+        if let Some(gpu) = &self.gpu {
+            gpu.release_workspace();
         }
     }
     fn demosaic(
@@ -801,6 +925,7 @@ impl ComputeBackend for AutoBackend {
                 Ok(out) => return Ok(out),
                 Err(e) => {
                     if gpu.is_memory_error(&e) && algorithm.tiling_radius().is_some() {
+                        gpu.release_workspace();
                         let tiled = gpu.working_bytes(input.size(), algorithm).and_then(
                             |workspace_limit| {
                                 MemoryLimitedBackend {
@@ -821,7 +946,7 @@ impl ComputeBackend for AutoBackend {
         }
         self.disabled.store(true, Ordering::Relaxed);
         if let Some(gpu) = &self.gpu {
-            gpu.release_mhc_workspace();
+            gpu.release_workspace();
         }
         CpuBackend.demosaic(algorithm, input)
     }
@@ -871,7 +996,7 @@ mod tests {
             parallel_blocks: Some(1),
             ..Default::default()
         };
-        let limit = scheduling::ScheduleOptions::default().memory_limit;
+        let limit = vkdemosaic_core::memory::FALLBACK_BYTES;
         for algorithm in [
             &MHC as &dyn DemosaicAlgorithm,
             &DWI,
@@ -1070,7 +1195,7 @@ mod tests {
             )
             .unwrap()
         };
-        let limit = scheduling::ScheduleOptions::default().memory_limit;
+        let limit = vkdemosaic_core::memory::FALLBACK_BYTES;
         let explicit = estimate(size, 38_723_482, false);
         assert_eq!(explicit, 3_850_822_708);
         assert!(explicit <= limit);
@@ -1186,13 +1311,72 @@ mod tests {
         }
         gpu.working_bytes(size, &MHC).unwrap();
         assert!(gpu.mhc_workspace.lock().unwrap().is_some());
-        gpu.working_bytes(Size::new(3, 5).unwrap(), &MHC).unwrap();
+        gpu.release_workspace();
         assert!(gpu.mhc_workspace.lock().unwrap().is_none());
         let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.4), BayerPattern::Rggb).unwrap();
         gpu.demosaic(&MHC, &input).unwrap();
-        gpu.working_bytes(size, &GDWI).unwrap();
+        gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.mhc_workspace.lock().unwrap().is_none());
     }
+    #[test]
+    fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {
+        let gpu = match VulkanBackend::new_profiled() {
+            Ok(g) => g,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                return;
+            }
+        };
+        for algorithm in [
+            &ARI2 as &dyn DemosaicAlgorithm,
+            &ARI,
+            &RI,
+            &MLRI,
+            &GDWI,
+            &DWI,
+            &MHC,
+        ] {
+            if !gpu.supports(algorithm) {
+                continue;
+            }
+            for (w, h) in [(37, 29), (37, 29), (21, 19), (3, 5), (39, 31)] {
+                for pattern in [BayerPattern::Rggb, BayerPattern::Bggr] {
+                    let size = Size::new(w, h).unwrap();
+                    let input = BayerImage::new(
+                        Plane::from_fn(size, |x, y| ((x * 13 + y * 7) % 29) as f32 / 31. - 0.1),
+                        pattern,
+                    )
+                    .unwrap();
+                    let actual = gpu.demosaic(algorithm, &input).unwrap();
+                    let expected = CpuBackend.demosaic(algorithm, &input).unwrap();
+                    for (a, b) in actual
+                        .planes()
+                        .iter()
+                        .flat_map(|p| p.data())
+                        .zip(expected.planes().iter().flat_map(|p| p.data()))
+                    {
+                        assert!(
+                            (a - b).abs() < 3e-4 * b.abs().max(1.),
+                            "{} reference {w}x{h}",
+                            algorithm.name()
+                        );
+                    }
+                    let profile = gpu.last_benchmark_profile().unwrap();
+                    if profile.workspace_reused {
+                        assert_eq!(profile.allocations, 0);
+                        assert!(profile.reuses > 0);
+                    }
+                }
+            }
+            assert!(gpu.cached_workspace_bytes() > 0);
+            gpu.trim_workspace(0, Size::new(2, 2).unwrap());
+            assert_eq!(gpu.cached_workspace_bytes(), 0);
+        }
+    }
+
     #[test]
     fn ari2_profiling_covers_all_stages_without_changing_output() {
         let gpu = match VulkanBackend::new_profiled() {
@@ -1206,6 +1390,10 @@ mod tests {
             }
         };
         if !gpu.supports(&ARI2) {
+            assert!(
+                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                "required ARI2 f64 unavailable"
+            );
             return;
         }
         let size = Size::new(17, 19).unwrap();
@@ -1274,11 +1462,12 @@ mod tests {
                 .mhc_workspace
                 .lock()
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         let expected = CpuBackend.demosaic(&ARI, &input).unwrap();
         let actual = auto.demosaic(&ARI, &input).unwrap();
         assert_eq!(auto.name(), "cpu");
+        assert!(auto.gpu.as_ref().unwrap().mhc_workspace.lock().unwrap().is_none());
         for (a, b) in actual.planes().iter().zip(expected.planes()) {
             assert_eq!(a.data(), b.data());
         }

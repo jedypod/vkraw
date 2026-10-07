@@ -2,7 +2,6 @@
 use crate::VulkanBackend;
 use anyhow::{Context, Result, ensure};
 use vkdemosaic_core::image::{BayerImage, Interpolation, RgbImage};
-use wgpu::util::DeviceExt;
 pub(crate) struct MlriPipelines {
     filter_layout: wgpu::BindGroupLayout,
     finish_layout: wgpu::BindGroupLayout,
@@ -60,7 +59,7 @@ pub(super) fn pipelines<const N: usize>(
     })
 }
 fn group(
-    device: &wgpu::Device,
+    backend: &VulkanBackend,
     layout: &wgpu::BindGroupLayout,
     buffers: &[&wgpu::Buffer],
 ) -> wgpu::BindGroup {
@@ -72,7 +71,7 @@ fn group(
             resource: buffer.as_entire_binding(),
         })
         .collect();
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+    backend.workspace_group(&wgpu::BindGroupDescriptor {
         label: Some("MLRI stage"),
         layout,
         entries: &entries,
@@ -142,22 +141,22 @@ impl MlriPipelines {
         input: &BayerImage<Interpolation>,
         bytes: u64,
     ) -> Result<RgbImage<Interpolation>> {
-        let device = &backend.device;
         let size = input.size();
         let width = size.width as u32;
         let height = size.height as u32;
-        let mosaic = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("MLRI Bayer"),
-            contents: bytemuck::cast_slice(input.samples()),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let mosaic = backend.workspace_upload(
+            "MLRI Bayer",
+            bytemuck::cast_slice(input.samples()),
+            wgpu::BufferUsages::STORAGE,
+        );
         let buffer = |multiple| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("MLRI scratch"),
-                size: bytes * multiple,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
+            backend.workspace_buffer(
+                "MLRI scratch",
+                bytes * multiple,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            )
         };
         // 128 B/pixel of device buffers, plus 12 B/pixel readback. Reused for all
         // ten filters; largest binding is 16 B/pixel (including Sigma fp frames).
@@ -173,9 +172,9 @@ impl MlriPipelines {
             .find(|&(x, y)| input.pattern.channel(x, y) == 0)
             .unwrap();
         let uniform = |direction, color, sample_green, radius| {
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("MLRI parameters"),
-                contents: bytemuck::cast_slice(&[
+            backend.workspace_upload(
+                "MLRI parameters",
+                bytemuck::cast_slice(&[
                     width,
                     height,
                     origin.0 as u32,
@@ -185,12 +184,14 @@ impl MlriPipelines {
                     sample_green,
                     radius,
                 ]),
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
+                wgpu::BufferUsages::UNIFORM,
+            )
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("MLRI stages"),
-        });
+        let mut encoder = backend
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("MLRI stages"),
+            });
         backend.begin_profiled_encoder(&mut encoder);
         let filter = |encoder: &mut wgpu::CommandEncoder,
                       direction,
@@ -201,7 +202,7 @@ impl MlriPipelines {
             let allocating = backend.profile_allocation_started();
             let uniform = uniform(direction, color, sample_green, radius);
             let bindings = group(
-                device,
+                backend,
                 &self.filter_layout,
                 &[
                     &mosaic,
@@ -236,7 +237,7 @@ impl MlriPipelines {
             let allocating = backend.profile_allocation_started();
             let uniform = uniform(direction, 0, 0, 3);
             let bindings = group(
-                device,
+                backend,
                 &self.finish_layout,
                 &[
                     &mosaic,
@@ -254,7 +255,7 @@ impl MlriPipelines {
         let allocating = backend.profile_allocation_started();
         let parameters = uniform(0, 0, 0, 3);
         let bindings = group(
-            device,
+            backend,
             &self.finish_layout,
             &[
                 &mosaic,
@@ -274,7 +275,7 @@ impl MlriPipelines {
             let allocating = backend.profile_allocation_started();
             let uniform = uniform(2, color, 0, 5);
             let bindings = group(
-                device,
+                backend,
                 &self.finish_layout,
                 &[
                     &mosaic,

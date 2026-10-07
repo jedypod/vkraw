@@ -12,18 +12,31 @@ vkdemosaic --backend vulkan --algorithm ri --gamut egamut2 \
   -o renders /path/to/raw-dataset
 ```
 
-Omit `--gpu-memory-limit` to use the pipeline budget and device binding/dispatch
-limits. This flag caps the estimated device buffers, readback and fixed
-allocations for each GPU operation. It does not query free VRAM; other programs
-and driver allocations remain external overhead. CPU-only builds reject the
-flag. `--backend auto` preserves CPU fallback when the GPU or the minimum useful
-halo is unavailable. Runtime GPU allocation failures first retry smaller tiles;
-other device errors follow the existing automatic CPU fallback policy.
+Both budgets default to `auto`. Host sizing leaves 20% of available memory as
+headroom and observes Linux cgroup v1/v2 limits, including ancestor limits.
+Admissions recheck pressure before committing another frame. NVIDIA VRAM sizing
+uses optional, safely loaded NVML telemetry for the matching adapter and leaves
+10% of total VRAM as headroom. When telemetry is unavailable the conservative
+4 GiB fallback applies. Explicit numeric limits remain hard caps; estimates cannot
+account for every allocation made by drivers or other programs.
+
+The GPU cap covers device buffers, readback and fixed allocations. CPU-only builds
+reject it. `--backend auto` preserves CPU fallback when the GPU or minimum useful
+halo is unavailable. Runtime allocation failures release retained storage and retry
+smaller tiles before CPU fallback. GPU processing remains serialized.
+
+wgpu's native 90% allocation guard is enabled for integrated/software adapters.
+The pinned Vulkan implementation checks every eligible heap: on this RTX 3060,
+its small PCI BAR heap rejected allocations despite ample device-local VRAM.
+Discrete adapters therefore use telemetry admission and bounded allocation retries
+instead of that guard.
 
 ## Halo geometry and support
 
-Tiles begin with at most 2048×2048 interior pixels and shrink along their larger
-axis until their complete source halo fits the limits. The source rectangle is
+Full frames are preferred. When constrained, candidate column counts and strip
+heights are evaluated against the limits, selecting geometry with the least
+repeated halo work. There is no fixed 2048-pixel ceiling. Allocation retries
+strictly shrink the padded source area. The source rectangle is
 clipped only at the true image boundary. Each tile uses the Bayer pattern shifted
 to its source origin, including odd offsets. Algorithms apply their existing
 reflections at true borders; internal tile borders are outside the dependency
@@ -61,6 +74,13 @@ workspace. The latter includes transient tile input/output, device buffers,
 readback and fixed allocations. Automatic mode covers both GPU execution and
 sequential CPU fallback. Raw storage, compressed-source allowances, transfer and
 highlight scratch, codec blocks and metadata are reserved separately.
+
+Host storage for each queued frame is charged separately; the single processing
+workspace is charged once at the maximum admitted requirement. Idle retained
+storage stays charged after output completion. Compatible GPU frames reuse
+scratch, upload, uniform, bind-group and readback allocations. A larger or
+incompatible workspace releases the old cache before replacement. Accumulators
+and estimates are explicitly initialized; pressure can evict idle storage.
 
 The processing worker uses the allowance left by its own lease, including its
 resolved encoder block count. It never expands a tile beyond that reservation.

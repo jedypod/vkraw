@@ -2,7 +2,7 @@
 use std::time::Instant;
 
 pub(crate) const QUERY_CAPACITY: u32 = 2048;
-pub(crate) const RESERVED_BYTES: usize = QUERY_CAPACITY as usize * 16 + 32768;
+pub(crate) const RESERVED_BYTES: usize = QUERY_CAPACITY as usize * 16 + 229376;
 
 /// Stage names encode phase, filter, direction, iteration and color.
 #[derive(Clone, Debug)]
@@ -25,6 +25,9 @@ pub struct BenchmarkProfile {
     pub stages: Vec<StageTiming>,
     pub processed_pixels: usize,
     pub workspace_reused: bool,
+    pub allocations: usize,
+    pub reuses: usize,
+    pub cached_bytes: usize,
     pub precision: &'static str,
 }
 

@@ -87,8 +87,18 @@ impl VulkanBackend {
             .mhc_workspace
             .lock()
             .map_err(|_| anyhow::anyhow!("MHC cache lock poisoned"))?;
-        if cache.as_ref().is_some_and(|f| f.size != size) {
+        if cache
+            .as_ref()
+            .is_some_and(|f| f.size.pixels() < size.pixels())
+        {
             cache.take();
+        }
+        let reused = cache.is_some();
+        {
+            // Eight buffers and one binding group form the retained MHC frame.
+            let mut workspace = self.workspace.lock().expect("workspace lock");
+            workspace.allocations += if reused { 0 } else { 9 };
+            workspace.reuses += if reused { 9 } else { 0 };
         }
         let frame = cache.get_or_insert_with(|| Frame::new(self, size, bytes));
         self.queue

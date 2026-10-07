@@ -140,16 +140,17 @@ automatic mode selects CPU when that feature is unavailable. Explicit
 `--backend vulkan` requires it. Models/statistics use packed paired-f32 storage
 between passes, with a maximum binding of 16 bytes/pixel. Cooperative window
 caches and cached Laplacians reduce repeated loads and arithmetic. The device
-buffers plus readback cost 132 bytes/pixel for RI, 212 for ARI and 220 for ARI2. CPU scratch
+buffers plus readback cost 132 bytes/pixel for RI, 212 for ARI and 236 for ARI2, plus padded reduction rows. CPU scratch
 bounds are 224 and 384 bytes/pixel; ARI shares reciprocal regression moments and both Laplacian slope statistics,
 and uses separable f64 Gaussian smoothing. Explicit `--backend vulkan` admission
 reserves the GPU route including host Bayer/RGB buffers; `--backend auto` reserves
 the larger of the active GPU and sequential CPU-fallback workspaces. Native
-tiling reduces these workspaces when needed. For example, the untiled minimum
-for a 6064×4042 RI frame is about 3.59 GiB with explicit Vulkan and a single encoder
-block, versus 5.69 GiB with automatic CPU fallback; automatic mode tiles that
-frame to fit the default 4 GiB budget. All seven algorithms support halo tiles,
-including conservative bounds for ARI's and ARI2's chained filters.
+tiling reduces these workspaces when needed. Numeric pipeline and GPU caps
+remain available; automatic limits prefer complete frames when available host
+memory, VRAM and device limits permit. Queued host images are charged individually,
+while one retained GPU workspace is shared by the serialized processing stage.
+All seven algorithms support halo tiles, including conservative bounds for ARI's
+and ARI2's chained filters.
 
 Repeated matched 1024×768 benchmarks measured about 20% faster MLRI CPU
 processing, 13–14% faster ARI Vulkan processing and 33–45% faster MHC Vulkan
@@ -204,14 +205,16 @@ are atomically persisted after encoding and file synchronization. Existing files
 are protected without `--overwrite`; failed writes remove temporary files.
 
 Decode, processing, and encoding overlap through bounded queues. A frame's
-reservation lasts until writing completes. Both the 4 GiB default memory budget
-and eight-frame default limit apply together. Estimates cover source storage,
+reservation lasts until writing completes. Automatic memory sizing and the eight-frame default limit apply together.
+`--memory-limit auto` reserves 20% host-memory headroom and observes cgroup
+limits; numeric values such as `4GiB` remain hard caps. Estimates cover source storage,
 decoder samples, planar processing buffers, algorithm scratch, and codec allowances.
 Unknown dimensions reserve the whole budget exclusively. Oversized demosaic
 workspaces automatically use sequential halo tiles on CPU or Vulkan, retaining
 the current precision and measured photosites. Binding/dispatch limits also
-trigger GPU tiling. `--gpu-memory-limit 1GiB` optionally caps device buffers and
-readback separately; it does not include host images or driver overhead. Allocation
+trigger GPU tiling. NVIDIA auto sizing uses available VRAM with 10% of total
+VRAM reserved as headroom; unavailable telemetry uses a conservative 4 GiB cap.
+`--gpu-memory-limit 1GiB` caps device buffers and readback separately; it does not include host images or driver overhead. Allocation
 failures retry smaller GPU tiles before automatic CPU fallback. Frames whose
 full host images, minimum halo and codec allowance cannot fit are still rejected.
 See [tiling and memory limits](docs/TILING.md). The budget measures reserved pipeline storage, not a strict RSS
@@ -265,7 +268,6 @@ Demosaic transfers remain independently selectable from output encoding.
 
 ## Vulkan acceleration
 
-The default build includes a separate `vkdemosaic-vulkan` package. Select
 `--backend auto` (default), `cpu`, or `vulkan`. Automatic mode chooses a Vulkan
 compute adapter, falls back when none is available, and retries a frame on CPU
 if GPU execution or buffer limits fail. After a runtime failure it keeps using

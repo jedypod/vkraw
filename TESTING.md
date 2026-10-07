@@ -212,3 +212,18 @@ pushes and draft PRs do not trigger Actions; run local checks before pushing.
 The workflow enables automatic `main` checks and manual dispatch once present on
 the default branch. Keep optional remote runs to essential validation, without
 repeated duplicate push/PR runs.
+
+## Automatic budgets and retained workspaces
+
+`--memory-limit auto` is the default: the initial host/pipeline ceiling leaves
+20% available-memory headroom and admissions recheck pressure. Linux fixtures
+cover nested v1/v2 cgroups, namespace roots and ancestor limits. Numeric values
+remain hard caps. Optional NVML telemetry sizes NVIDIA device admission with
+10% total-VRAM headroom; missing telemetry uses the 4 GiB fallback.
+
+The scheduler tests shared pending workspaces, idle cache charges/eviction,
+backpressure and changing availability. GPU tests alternate shapes, CFA patterns
+and algorithms, verify allocation-free compatible reuse and explicit eviction,
+and preserve constrained tile/CPU-fallback checks. MHC reuses compatible capacity
+across shapes. The geometry test rejects the former 2048-pixel interior ceiling.
+Profiling reports actual frame allocations/reuses and retained bytes.
