@@ -1,5 +1,5 @@
 use vkdemosaic_core::{
-    algorithms::{DWI, GDWI, MLRI},
+    algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, SRGB},
@@ -25,7 +25,26 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
     };
     eprintln!("Testing {}", gpu.adapter_name());
     let mut max = 0f32;
-    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI] {
+    for algorithm in [
+        &DWI as &dyn DemosaicAlgorithm,
+        &GDWI,
+        &MLRI,
+        &MHC,
+        &RI,
+        &ARI,
+    ] {
+        if !gpu.supports(algorithm) {
+            assert!(
+                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                "required {} GPU precision unavailable",
+                algorithm.name()
+            );
+            eprintln!(
+                "Skipping {} GPU parity: shader f64 unavailable",
+                algorithm.name()
+            );
+            continue;
+        }
         for pattern in BayerPattern::ALL {
             for (w, h) in [(2, 2), (3, 5), (27, 25), (128, 97)] {
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
@@ -51,12 +70,13 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
                                 max = max.max((a - b).abs());
                                 assert!(
                                     (a - b).abs()
-                                        < (if algorithm.name() == "mlri" {
+                                        < (if matches!(algorithm.name(), "mlri" | "ari") {
                                             3e-4
                                         } else {
                                             1e-5
                                         }) * b.abs().max(1.),
-                                    "{pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
+                                    "{} {pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
+                                    algorithm.name(),
                                     curve.name()
                                 );
                             }
@@ -75,7 +95,7 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
 }
 
 #[test]
-fn mlri_gpu_handles_flat_ramp_and_near_singular_windows() {
+fn guided_gpu_handles_flat_ramp_and_near_singular_windows() {
     let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
@@ -86,33 +106,53 @@ fn mlri_gpu_handles_flat_ramp_and_near_singular_windows() {
         }
     };
     let size = Size::new(43, 39).unwrap();
-    for pattern in BayerPattern::ALL {
-        for kind in 0..3 {
-            let input = BayerImage::new(
-                Plane::from_fn(size, |x, y| {
-                    if kind == 0 {
-                        [-0.1, 0.6, 1.3][pattern.channel(x, y)]
-                    } else if kind == 1 {
-                        0.2 + 0.01 * x as f32 + 0.005 * y as f32
-                    } else {
-                        0.5 + ((x * 17 + y * 31) % 7) as f32 * 1e-7
-                    }
-                }),
-                pattern,
-            )
-            .unwrap();
-            let expected = CpuBackend.demosaic(&MLRI, &input).unwrap();
-            let output = gpu.demosaic(&MLRI, &input).unwrap();
-            for (a, b) in output
-                .planes()
-                .iter()
-                .flat_map(|p| p.data())
-                .zip(expected.planes().iter().flat_map(|p| p.data()))
-            {
-                assert!(
-                    (a - b).abs() < 1e-4 * b.abs().max(1.),
-                    "{pattern:?} case {kind}: {a} vs {b}"
-                );
+    for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &MHC, &RI, &ARI] {
+        if !gpu.supports(algorithm) {
+            assert!(
+                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                "required {} GPU precision unavailable",
+                algorithm.name()
+            );
+            continue;
+        }
+        for pattern in BayerPattern::ALL {
+            for kind in 0..7 {
+                let input = BayerImage::new(
+                    Plane::from_fn(size, |x, y| {
+                        if kind == 0 {
+                            [-0.1, 0.6, 1.3][pattern.channel(x, y)]
+                        } else if kind == 1 {
+                            0.2 + 0.01 * x as f32 + 0.005 * y as f32
+                        } else if kind == 2 {
+                            0.5 + ((x * 17 + y * 31) % 7) as f32 * 1e-7
+                        } else if kind == 3 {
+                            if x > y { 1.2 } else { -0.05 }
+                        } else if kind == 4 {
+                            if (x / 3 + y / 3) % 2 == 0 { 0. } else { 1. }
+                        } else if kind == 5 {
+                            0.002 + ((x * 17 + y * 31) % 97) as f32 * 1e-5
+                        } else {
+                            let v = 0.2 + 0.03 * x as f32 + 0.02 * y as f32;
+                            (v * ([1.8, 1., 0.7][pattern.channel(x, y)])).min(1.)
+                        }
+                    }),
+                    pattern,
+                )
+                .unwrap();
+                let expected = CpuBackend.demosaic(algorithm, &input).unwrap();
+                let output = gpu.demosaic(algorithm, &input).unwrap();
+                for (a, b) in output
+                    .planes()
+                    .iter()
+                    .flat_map(|p| p.data())
+                    .zip(expected.planes().iter().flat_map(|p| p.data()))
+                {
+                    assert!(
+                        (a - b).abs() < 1e-4 * b.abs().max(1.),
+                        "{} {pattern:?} case {kind}: {a} vs {b}",
+                        algorithm.name()
+                    );
+                }
             }
         }
     }
