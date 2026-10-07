@@ -319,6 +319,7 @@ impl ResidualPipelines {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("RI/ARI stages"),
         });
+        backend.begin_profiled_encoder(&mut encoder);
         for stage in stages {
             let (pipeline, bindings) = if stage.filter {
                 (

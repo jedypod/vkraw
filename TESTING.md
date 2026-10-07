@@ -88,6 +88,27 @@ half/float channel types through the native reader as well as the Rust reader.
 Setting `VKDEMOSAIC_OPENEXR_PYTHON` to an invalid Python installation fails these
 checks instead of silently skipping them.
 
+## Opt-in performance profiling
+
+```sh
+cargo run --release -p vkdemosaic-vulkan --example benchmark -- mhc,mlri synthetic 5 --profile
+cargo run --release -p vkdemosaic-vulkan --example benchmark -- ari,ari2 /path/to/frame.DNG 5 --profile
+```
+
+The first frame is reported separately from warm repetitions. CSV includes CPU
+and GPU wall time, maximum scene-linear RGB error and admitted workspace bytes.
+Profiling prints host allocation/upload preparation, encoding/submission,
+mapping/wait, and copying intervals. Mapping/wait includes waiting for GPU
+completion, so do not add it to the GPU timestamp intervals. Frame preparation
+includes parameter and binding construction; MLRI's per-filter bindings are
+constructed during encoding. Cold residual initialization includes shader
+compilation. Optional timestamps separate GPU execution and output copies.
+`None` explicitly means the adapter lacks the relevant timestamp capability.
+Basic timestamp-only adapters report execution and leave copy time unavailable.
+Normal processing requests no timestamp features and creates no query buffers.
+Use an external RSS monitor for observed peak memory; admission is a bound,
+not a measurement. Keep camera frames and benchmark outputs outside Git.
+
 On Windows, use the environment's `Scripts/python.exe` and PowerShell settings:
 
 ```powershell

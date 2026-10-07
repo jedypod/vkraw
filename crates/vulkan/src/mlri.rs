@@ -191,6 +191,7 @@ impl MlriPipelines {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("MLRI stages"),
         });
+        backend.begin_profiled_encoder(&mut encoder);
         let filter = |encoder: &mut wgpu::CommandEncoder,
                       direction,
                       color,

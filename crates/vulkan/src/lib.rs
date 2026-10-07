@@ -1,13 +1,15 @@
 //! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Color and transfer remain in core.
 mod mlri;
+mod profile;
 mod residual;
 use anyhow::{Context, Result, ensure};
+pub use profile::BenchmarkProfile;
 use std::{
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use vkdemosaic_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
@@ -27,12 +29,27 @@ pub struct VulkanBackend {
     mhc: wgpu::ComputePipeline,
     adapter_name: String,
     serial: Mutex<()>,
+    profiling: bool,
+    profile_frame: Mutex<Option<profile::Frame>>,
+    last_profile: Mutex<Option<BenchmarkProfile>>,
 }
 impl VulkanBackend {
     pub fn new() -> Result<Self> {
         pollster::block_on(Self::initialize(None, true))
     }
+    /// Request available timestamp features and collect per-frame benchmark
+    /// intervals. Unsupported GPU measurements remain `None`.
+    pub fn new_profiled() -> Result<Self> {
+        pollster::block_on(Self::initialize_profiled(None, true, true))
+    }
     async fn initialize(binding_limit: Option<u32>, allow_f64: bool) -> Result<Self> {
+        Self::initialize_profiled(binding_limit, allow_f64, false).await
+    }
+    async fn initialize_profiled(
+        binding_limit: Option<u32>,
+        allow_f64: bool,
+        profiling: bool,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..Default::default()
@@ -54,11 +71,16 @@ impl VulkanBackend {
             limits.max_storage_buffers_per_shader_stage >= 8,
             "Vulkan adapter needs eight storage bindings"
         );
-        let required_features = if allow_f64 {
+        let mut required_features = if allow_f64 {
             adapter.features() & wgpu::Features::SHADER_F64
         } else {
             wgpu::Features::empty()
         };
+        if profiling {
+            required_features |= adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vkdemosaic"),
@@ -130,10 +152,26 @@ impl VulkanBackend {
             mhc,
             adapter_name: info.name,
             serial: Mutex::new(()),
+            profiling,
+            profile_frame: Mutex::new(None),
+            last_profile: Mutex::new(None),
         })
     }
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+    pub fn last_benchmark_profile(&self) -> Option<BenchmarkProfile> {
+        self.last_profile.lock().ok()?.clone()
+    }
+    fn begin_profiled_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.profiling {
+            return;
+        }
+        if let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut() {
+            frame.profile.host_allocation_upload_ms = frame.start.elapsed().as_secs_f64() * 1000.;
+            frame.encode = Some(Instant::now());
+            frame.stamp(encoder, 0);
+        }
     }
     fn validate_size(&self, size: Size) -> Result<u64> {
         let bytes = u64::try_from(size.pixels())?
@@ -186,6 +224,11 @@ impl VulkanBackend {
             .map_err(|_| anyhow::anyhow!("Vulkan backend lock poisoned"))?;
         let size = input.size();
         let bytes = self.validate_algorithm_size(size, algorithm)?;
+        if self.profiling {
+            *self.last_profile.lock().expect("profile lock") = None;
+            *self.profile_frame.lock().expect("profile lock") =
+                Some(profile::Frame::new(&self.device));
+        }
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<RgbImage<Interpolation>> {
@@ -263,6 +306,7 @@ impl VulkanBackend {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("GDWI stages"),
                 });
+            self.begin_profiled_encoder(&mut encoder);
             let pipelines = if algorithm.name() == "dwi" {
                 &self.dwi_pipelines
             } else {
@@ -292,6 +336,12 @@ impl VulkanBackend {
         // the error; auto mode can reuse the untouched encoded Bayer on CPU.
         let validation = pollster::block_on(self.device.pop_error_scope());
         let memory = pollster::block_on(self.device.pop_error_scope());
+        if self.profiling
+            && let Some(mut frame) = self.profile_frame.lock().expect("profile lock").take()
+        {
+            frame.profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
+            *self.last_profile.lock().expect("profile lock") = Some(frame.profile);
+        }
         if let Some(e) = validation.or(memory) {
             anyhow::bail!("Vulkan execution failed: {e}");
         }
@@ -304,16 +354,58 @@ impl VulkanBackend {
         size: Size,
         bytes: u64,
     ) -> Result<RgbImage<Interpolation>> {
+        let allocation = Instant::now();
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("RGB readback"),
             size: bytes * 3,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
+        let allocation_ms = allocation.elapsed().as_secs_f64() * 1000.;
+        if self.profiling
+            && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
+        {
+            frame.profile.host_allocation_upload_ms += allocation_ms;
+            frame.stamp(&mut encoder, 1);
+            if frame.encoder_timestamps {
+                frame.stamp(&mut encoder, 2);
+            }
+        }
         for (i, p) in planes.into_iter().enumerate() {
             encoder.copy_buffer_to_buffer(p, 0, &readback, bytes * i as u64, bytes);
         }
+        if self.profiling
+            && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
+        {
+            if frame.encoder_timestamps {
+                frame.stamp(&mut encoder, 3);
+            }
+            if let Some((queries, resolved, mapped)) = &frame.timestamps {
+                let count = if frame.encoder_timestamps { 4 } else { 2 };
+                encoder.resolve_query_set(queries, 0..count, resolved, 0);
+                encoder.copy_buffer_to_buffer(resolved, 0, mapped, 0, 32);
+            }
+        }
         let submission = self.queue.submit([encoder.finish()]);
+        let mapping = Instant::now();
+        let mut timestamp_rx = None;
+        if self.profiling
+            && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
+        {
+            frame.profile.host_encode_submit_ms = frame
+                .encode
+                .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.)
+                - allocation_ms;
+            if let Some((_, _, mapped)) = &frame.timestamps {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                mapped
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = tx.send(result);
+                    });
+                timestamp_rx = Some(rx);
+            }
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -323,6 +415,28 @@ impl VulkanBackend {
             timeout: Some(Duration::from_secs(60)),
         })?;
         rx.recv_timeout(Duration::from_secs(1))??;
+        if let Some(rx) = timestamp_rx {
+            rx.recv_timeout(Duration::from_secs(1))??;
+        }
+        if self.profiling
+            && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
+        {
+            frame.profile.mapping_wait_ms = mapping.elapsed().as_secs_f64() * 1000.;
+            if let Some((_, _, readback)) = &frame.timestamps {
+                let mapped = readback.slice(..).get_mapped_range();
+                let ticks = bytemuck::cast_slice::<u8, u64>(&mapped);
+                let period = self.queue.get_timestamp_period() as f64 / 1e6;
+                frame.profile.gpu_execution_ms =
+                    Some(ticks[1].wrapping_sub(ticks[0]) as f64 * period);
+                if frame.encoder_timestamps {
+                    frame.profile.gpu_copies_ms =
+                        Some(ticks[3].wrapping_sub(ticks[2]) as f64 * period);
+                }
+                drop(mapped);
+                readback.unmap();
+            }
+        }
+        let copying = Instant::now();
         let mapped = readback.slice(..).get_mapped_range();
         let mut output = Vec::with_capacity(3);
         for plane in mapped.chunks_exact(bytes as usize) {
@@ -341,6 +455,11 @@ impl VulkanBackend {
         }
         drop(mapped);
         readback.unmap();
+        if self.profiling
+            && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
+        {
+            frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
+        }
         let image = RgbImage::from_planes(
             output
                 .try_into()
