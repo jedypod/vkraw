@@ -18,7 +18,7 @@ The workspace suite includes CPU processing, CLI integration, and Vulkan tests.
 A missing Vulkan adapter normally skips hardware checks; the optional native
 OpenEXR checks require the Python setting below. Run with `-- --nocapture` to see
 skip messages. A passing default suite alone does not certify either external
-check. The latest full Linux run passed 75 tests with both checks enabled.
+check. The MHC/RI/ARI revision passed 82 local release tests with both checks enabled.
 
 For a machine where only CPU support is needed:
 
@@ -32,6 +32,7 @@ For a focused test, select its package and integration-test filename. For exampl
 ```sh
 cargo test -p vkdemosaic-core --test dwi_reference --locked
 cargo test -p vkdemosaic-core --test mlri_reference --locked
+cargo test -p vkdemosaic-core --test residual_reference --release --locked
 cargo test -p vkdemosaic-core --test raw_export --locked
 cargo test -p vkdemosaic --test cli --locked
 ```
@@ -41,25 +42,29 @@ cargo test -p vkdemosaic --test cli --locked
 Linux and Windows need a working Vulkan driver. macOS needs a Vulkan loader and
 MoltenVK. The suite exercises all four Bayer patterns, both interpolation curves,
 small/odd images, borders, measured photosites, flat/ramp images and nearly
-singular MLRI windows. A unit test also forces GPU storage-limit failure and
-checks exact CPU retry, including MLRI's larger packed bindings.
+singular guided-filter windows, diagonal edges, checkerboards, dark detail and
+clipped channels. Unit tests force storage-limit failure for each new method
+and disable shader f64 to check RI/ARI CPU fallback while MHC stays supported.
 
 ```sh
 VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --locked -- --nocapture
 ```
 
-Setting `VKDEMOSAIC_REQUIRE_VULKAN` makes unavailable adapters fail rather than
-skip. Hardware validation has used an NVIDIA RTX 3060; CI's Linux job also
-requires a software Vulkan adapter. This latest Vulkan MLRI revision has been
+Setting `VKDEMOSAIC_REQUIRE_VULKAN` makes unavailable adapters or required
+RI/ARI shader-f64 support fail rather than skip. Hardware validation has used an
+NVIDIA RTX 3060; CI's Linux job also
+requires a software Vulkan adapter. This Vulkan algorithm revision has been
 validated locally on the RTX 3060; its remote cross-platform run is deferred to
 conserve Actions usage.
 
 Interpolated-value tolerances, after inverse transfer, are
-`1e-5 * max(1, |reference|)` for DWI/GDWI and `3e-4 * max(1, |reference|)` for MLRI.
-The additional MLRI flat/ramp/near-singular test uses `1e-4`. Measured samples
+`1e-5 * max(1, |reference|)` for MHC/DWI/GDWI/RI and `3e-4 * max(1, |reference|)`
+for MLRI/ARI.
+The additional guided-filter numerical stress test uses `1e-4`. Measured samples
 must survive the transfer round trip within `1e-6 * max(1, |sample|)`.
 CPU MLRI uses f64 moment statistics; GPU MLRI uses paired-f32 statistics and
-explicit rounding boundaries, so interpolated values are not bit-identical.
+explicit rounding boundaries. RI/ARI use native f64 fitting and packed paired-f32
+intermediates. Interpolated values are not guaranteed bit-identical.
 
 ## Independent OpenEXR validation
 
@@ -96,6 +101,7 @@ cargo test --workspace --locked -- --nocapture
 | --- | --- |
 | `crates/core/tests/{gdwi,dwi,mlri}_reference.rs` | Independent supplied interpolation results, ramps, CFA patterns, borders, signed headroom, measured samples |
 | `crates/core/tests/data/{gdwi,dwi,mlri}-linear.csv` | Checked-in golden interpolation values; sRGB bypassed for upstream parity |
+| `crates/core/tests/residual_reference.rs`, `data/{mhc,ri,ari}-linear.csv` | Independent MHC/RI/ARI defaults, cache-band boundaries, affine ramps, flat fields, measured samples and signed headroom |
 | `crates/core/tests/art_reference.rs`, `data/art-blend.csv` | ART Blend golden results and degenerate behavior |
 | `crates/core/tests/color_reference.rs` | Independent NumPy-derived DNG matrix result, WB metadata and custom gamut behavior |
 | `crates/core/tests/raw_dng.rs`, `tests/support/dng.rs` | Generated tiny DNG, linearization, black levels, full sensor/active crop and orientation metadata |
@@ -104,7 +110,7 @@ cargo test --workspace --locked -- --nocapture
 | `crates/core/tests/progress.rs` | Prompt completion callbacks, arrival order and exactly-once success/failure reporting |
 | `crates/cli/tests/cli.rs` | Help/defaults/removed switches, synthetic-DNG conversions, source-tree output and raw modes |
 | `crates/cli/src/inputs/{discovery,output}_tests.rs` | Globs/literal paths, mixed-case recursive inputs, natural sorting, overlap deduplication, collisions and output inference |
-| `crates/vulkan/tests/parity.rs`, `crates/vulkan/src/lib.rs` | CPU/GPU parity, near-singular MLRI, CPU fallback and forced binding failures |
+| `crates/vulkan/tests/parity.rs`, `crates/vulkan/src/lib.rs` | CPU/GPU parity for all six algorithms, guided-filter numerical stress, missing-f64 fallback and forced binding failures |
 | `#[cfg(test)]` modules beside production code | Transfers, gamut/WB/highlights, resource admission/backpressure/cancellation, timing boundaries, encoding concurrency |
 
 Golden DWI/MLRI values come from the supplied demosaic-rs implementation,
@@ -115,6 +121,13 @@ The DWI/MLRI input is `((x*17 + y*31) % 97)/63 - 0.3`, in f32, for 5x5 and
 and chroma radius 5. GDWI fixtures cover the supplied equations. ART fixtures
 come from the original Blend implementation, not the Rust port. Attribution and
 upstream revision information are in [THIRD_PARTY.md](THIRD_PARTY.md).
+MHC/RI/ARI fixtures use the same deterministic input at 5x5, 33x31 and 137x133
+for all patterns; the last shape crosses CPU row-cache bands. They come from
+supplied demosaic-rs revision `00cf31927529735d9f27b23fac46b3bfc892580b`, with
+fixed MHC gains; RI sigma/radii 1/5/5; ARI 11 iterations, quirk off,
+epsilon 1e-4 (in 0..255 units), and chroma radius 5. CPU reference tolerance is
+`2e-5` absolute. No generator, local upstream checkout, or camera dataset is
+required to run these tests.
 These checked-in values remain runnable without those upstream repositories.
 
 ## Performance measurements and CI

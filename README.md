@@ -1,6 +1,6 @@
 # vkdemosaic
 
-Rust camera-raw development utility with CPU and Vulkan DWI/GDWI/MLRI processing for
+Rust camera-raw development utility with CPU and Vulkan MHC/DWI/GDWI/RI/MLRI/ARI processing for
 Linux, Windows, and macOS. Log JPEG XL is a subsequent milestone.
 
 Processing: decode/normalize -> interpolation transfer -> demosaic -> inverse
@@ -113,6 +113,52 @@ port uses banded f64 moment sums and reference epsilon/floors without clamping.
 The larger scratch requirement is included in frame admission. MLRI runs on
 CPU or Vulkan, with automatic CPU fallback on device/resource failure. Parameters
 are declared in the library registry; this milestone fixes them to the reference defaults.
+
+Three additional algorithms cover the speed/quality range:
+
+| CLI selection | Method | Implementation |
+| --- | --- | --- |
+| `--algorithm mhc` | Malvar–He–Cutler, 2004 | Fixed 5x5 filters with gains 1/2, 5/8 and 3/4; fused CPU loop and one Vulkan pass. Fastest CPU option; fine edges can show zipper/false-colour artifacts. |
+| `--algorithm ri` | Residual interpolation, ICIP 2013 | 1x11 directional filters, 11x11 chroma filters and Gaussian GBTF combination. CPU f64 running sums; separable Vulkan filters. |
+| `--algorithm ari` | Adaptive residual interpolation, ICIP 2015 | Eleven growing-window RI/MLRI refinements in each axis; per-pixel iteration selection, adaptive blend and cubic chroma residuals. Slowest option. |
+
+ARI corrects the reference's asymmetric vertical red mask and uses float-raw
+slope epsilon `1e-4/255²`. It implements the original 2015 variant; the Sensors
+2017 ARI2 chroma refinement is a separate method. None of these algorithms clamp
+signed values or headroom, and all preserve measured photosites. The existing
+transfer selector applies to every algorithm; DWI remains the default.
+
+RI and ARI keep their intermediates on the GPU, using one Bayer upload and one
+RGB readback. Their sensitive covariance/RMS fitting uses native shader f64;
+automatic mode selects CPU when that feature is unavailable. Explicit
+`--backend vulkan` requires it. Models/statistics use packed paired-f32 storage
+between passes, with a maximum binding of 16 bytes/pixel. Cooperative window
+caches and cached Laplacians reduce repeated loads and arithmetic. The device
+buffers plus readback cost 132 bytes/pixel for RI and 172 for ARI. CPU scratch
+bounds are 224 and 384 bytes/pixel; ARI shares reciprocal regression moments and
+uses separable f64 Gaussian smoothing. Admission reserves the larger of the
+active GPU and sequential CPU-fallback workspaces. ARI is marked nonlocal; its
+chained filters are evaluated over the complete image.
+
+Local release measurements on an AMD EPYC 7302P (32 workers) and RTX 3060,
+using one 3464x2304 raw frame, sRGB interpolation, no WB/highlights and float
+PIZ output:
+
+| Algorithm | CPU demosaic | Vulkan demosaic | Maximum linear-RGB difference |
+| --- | ---: | ---: | ---: |
+| MHC | 89 ms | 267 ms | 1.19e-7 |
+| RI | 2.18 s | 1.16 s | 3.58e-7 |
+| ARI | 45.1 s | 11.9 s | 1.79e-7 |
+
+These single-frame stage timings include forward/inverse transfer, upload,
+readback and lazy RI/ARI shader compilation. Process startup, decode and encoding
+are outside this stage. A separate warmed 1024x768 interpolation benchmark
+(median of three) measured RI at 223 ms CPU versus MLRI at 721 ms. MHC's small
+kernel is faster on CPU here because GPU transfer/readback costs dominate.
+GPU relative performance depends on hardware and precision support; these
+measurements are examples, not throughput guarantees. Commands, wall times,
+peak RSS and independent float-EXR comparisons are retained under
+`ai/benchmarks/mhc-ri-ari-*`.
 
 White balance follows the inverse transfer. Choose `--white-balance as-shot`
 (default), `none`, `gains --gains R G B`, or `kelvin --kelvin 6500 --tint 0.005`.
@@ -231,11 +277,12 @@ Linux and Windows require a Vulkan-capable driver. macOS requires a Vulkan
 loader and MoltenVK; otherwise automatic mode selects CPU. CI checks software
 Vulkan on Linux; hardware parity was exercised on an NVIDIA RTX 3060. GPU
 interpolated values allow normal rounding differences: parity tests require
-`1e-5 * max(1, abs(reference))` for DWI/GDWI and `3e-4 * max(1, abs(reference))`
-for MLRI, measured after inverse transfer. MLRI uses paired-f32 statistics
+`1e-5 * max(1, abs(reference))` for MHC/DWI/GDWI/RI and `3e-4 * max(1, abs(reference))`
+for MLRI/ARI, measured after inverse transfer. MLRI uses paired-f32 statistics
 instead of CPU f64 sums, direct squared residual costs, and materialized
 subtractions/products to preserve CPU rounding in nearly singular models.
-Additional flat/ramp/near-singular tests require `1e-4`; measured photosites
+Additional flat/ramp/near-singular, diagonal-edge, checkerboard, dark-detail and
+clipped-channel tests require `1e-4`; measured photosites
 retain the same `1e-6` transfer round-trip tolerance. Set
 `VKDEMOSAIC_REQUIRE_VULKAN=1` to make missing adapters fail parity tests.
 
