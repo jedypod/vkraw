@@ -91,6 +91,7 @@ var<workgroup> horizontal_moments:array<array<f64,7>,176>;
 @compute @workgroup_size(16,4) fn moments_horizontal(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local_index:u32,@builtin(local_invocation_id) local:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>) {
     let origin=vec2<i32>(group.xy)*vec2(16,4)-vec2(i32(params.rx),0);
     for(var k=local_index;k<176;k+=64) {
+        if(k%44>=16+2*params.rx) {continue;}
         let q=origin+vec2(i32(k%44),i32(k/44));let v=source(q);let m=f64(v.z);let g=f64(v.x);let t=f64(v.y);
         var moments=array<f64,7>(g*m,t*m,g*g*m,g*t*m,t*t*m,0.0lf,0.0lf);
         if(params.lap==1) {let d=model_lo[index(q)].xy;let f=f64(sample_mask(q));moments[5]=f64(d.x)*f64(d.y)*f;moments[6]=f64(d.x)*f64(d.x)*f;}
@@ -111,6 +112,7 @@ var<workgroup> vertical_moments:array<array<f64,7>,176>;
 @compute @workgroup_size(4,16) fn fit_models(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local_index:u32,@builtin(local_invocation_id) local:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>) {
     let tile_origin=vec2<i32>(group.xy)*vec2(4,16)-vec2(0,i32(params.ry));
     for(var k=local_index;k<176;k+=64) {
+        if(k/4>=16+2*params.ry) {continue;}
         let j=index(tile_origin+vec2(i32(k%4),i32(k/4)));
         vertical_moments[k]=array<f64,7>(unpack(row0[j].xy),unpack(row0[j].zw),unpack(row1[j].xy),unpack(row1[j].zw),unpack(row2[j].xy),unpack(row2[j].zw),unpack(row3[j].xy));
     }
@@ -149,6 +151,7 @@ var<workgroup> horizontal_models:array<array<f64,3>,176>;
 @compute @workgroup_size(16,4) fn models_horizontal(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local_index:u32,@builtin(local_invocation_id) local:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>) {
     let origin=vec2<i32>(group.xy)*vec2(16,4)-vec2(i32(params.rx),0);
     for(var k=local_index;k<176;k+=64) {
+        if(k%44>=16+2*params.rx) {continue;}
         let j=index(origin+vec2(i32(k%44),i32(k/44)));let hi=model_hi[j];let lo=model_lo[j];
         horizontal_models[k]=array<f64,3>(f64(hi.x)+f64(lo.x),f64(hi.y)+f64(lo.y),f64(hi.z)+f64(lo.z));
     }
@@ -166,6 +169,7 @@ var<workgroup> vertical_models:array<array<f64,3>,176>;
 @compute @workgroup_size(4,16) fn evaluate(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local_index:u32,@builtin(local_invocation_id) local:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>) {
     let origin=vec2<i32>(group.xy)*vec2(4,16)-vec2(0,i32(params.ry));
     for(var k=local_index;k<176;k+=64) {
+        if(k/4>=16+2*params.ry) {continue;}
         let j=index(origin+vec2(i32(k%4),i32(k/4)));let hi=row0[j];let lo=row1[j];
         vertical_models[k]=array<f64,3>(f64(hi.x)+f64(lo.x),f64(hi.y)+f64(lo.y),f64(hi.z)+f64(lo.z));
     }
