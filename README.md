@@ -146,25 +146,19 @@ and uses separable f64 Gaussian smoothing. Admission reserves the larger of the
 active GPU and sequential CPU-fallback workspaces. ARI and ARI2 are marked nonlocal; their
 chained filters are evaluated over the complete image.
 
-Local release measurements on an AMD EPYC 7302P (32 workers) and RTX 3060,
-using one 3464x2304 raw frame, sRGB interpolation, no WB/highlights and float
-PIZ output:
+Repeated matched 1024×768 benchmarks measured about 20% faster MLRI CPU
+processing, 13–14% faster ARI Vulkan processing and 33–45% faster MHC Vulkan
+processing with retained frame storage. The original MHC GPU stencil was kept:
+direct-indexing and cooperative-halo variants did not establish an improvement.
 
-| Algorithm | CPU demosaic | Vulkan demosaic | Maximum linear-RGB difference |
-| --- | ---: | ---: | ---: |
-| MHC | 89 ms | 267 ms | 1.19e-7 |
-| RI | 2.18 s | 1.16 s | 3.58e-7 |
-| ARI | 45.1 s | 11.9 s | 1.79e-7 |
-
-These single-frame stage timings include forward/inverse transfer, upload,
-readback and lazy RI/ARI shader compilation. Process startup, decode and encoding
-are outside this stage. A separate warmed 1024x768 interpolation benchmark
-(median of three) measured RI at 223 ms CPU versus MLRI at 721 ms. MHC's small
-kernel is faster on CPU here because GPU transfer/readback costs dominate.
-GPU relative performance depends on hardware and precision support; these
-measurements are examples, not throughput guarantees. Commands, wall times,
-peak RSS and independent float-EXR comparisons are retained under
-`ai/benchmarks/mhc-ri-ari-*`.
+On one 3464×2304 camera frame, warm medians were 45.5 s CPU / 10.1 s Vulkan for
+ARI and 56.9 s CPU / 12.6 s Vulkan for ARI2. MHC remained faster on CPU: about
+40 ms versus 161 ms end to end, although its GPU stencil took only 0.48 ms.
+Upload/readback, mapping and host RGB copying dominate this small kernel.
+Measurements depend on hardware, allocation and host activity; see the
+[cold/warm timings, memory, profiling and ARI/ARI2 quality comparison](docs/PERFORMANCE.md).
+ARI2 improved four of six photographic crops on average, but ARI was better on
+two crops and several synthetic edge/checkerboard cases.
 
 White balance follows the inverse transfer. Choose `--white-balance as-shot`
 (default), `none`, `gains --gains R G B`, or `kelvin --kelvin 6500 --tint 0.005`.
