@@ -1,9 +1,10 @@
-//! Vulkan DWI/GDWI and MLRI. Transfer encoding and linear color remain in the core pipeline.
+//! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Color and transfer remain in core.
 mod mlri;
+mod residual;
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -21,14 +22,17 @@ pub struct VulkanBackend {
     pipelines: [wgpu::ComputePipeline; 3],
     dwi_pipelines: [wgpu::ComputePipeline; 3],
     mlri: mlri::MlriPipelines,
+    residual: OnceLock<residual::ResidualPipelines>,
+    shader_f64: bool,
+    mhc: wgpu::ComputePipeline,
     adapter_name: String,
     serial: Mutex<()>,
 }
 impl VulkanBackend {
     pub fn new() -> Result<Self> {
-        pollster::block_on(Self::initialize(None))
+        pollster::block_on(Self::initialize(None, true))
     }
-    async fn initialize(binding_limit: Option<u32>) -> Result<Self> {
+    async fn initialize(binding_limit: Option<u32>, allow_f64: bool) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             ..Default::default()
@@ -50,10 +54,16 @@ impl VulkanBackend {
             limits.max_storage_buffers_per_shader_stage >= 8,
             "Vulkan adapter needs eight storage bindings"
         );
+        let required_features = if allow_f64 {
+            adapter.features() & wgpu::Features::SHADER_F64
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vkdemosaic"),
                 required_limits: limits,
+                required_features,
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             })
@@ -102,7 +112,9 @@ impl VulkanBackend {
         };
         let pipelines = ["green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
         let dwi_pipelines = ["dwi_green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
+        let mhc = pipeline("mhc_pass");
         let mlri = mlri::MlriPipelines::new(&device);
+        let shader_f64 = required_features.contains(wgpu::Features::SHADER_F64);
         if let Some(e) = device.pop_error_scope().await {
             anyhow::bail!("Vulkan shader initialization failed: {e}");
         }
@@ -113,6 +125,9 @@ impl VulkanBackend {
             pipelines,
             dwi_pipelines,
             mlri,
+            residual: OnceLock::new(),
+            shader_f64,
+            mhc,
             adapter_name: info.name,
             serial: Mutex::new(()),
         })
@@ -148,8 +163,15 @@ impl VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
     ) -> Result<u64> {
         let bytes = self.validate_size(size)?;
-        if algorithm.name() == "mlri" {
+        if matches!(algorithm.name(), "mlri" | "ri" | "ari") {
             mlri::MlriPipelines::validate_size(&self.device, bytes)?;
+            if matches!(algorithm.name(), "ri" | "ari") {
+                let maximum = self.device.limits().max_compute_workgroups_per_dimension as usize;
+                ensure!(
+                    size.width.div_ceil(4) <= maximum && size.height.div_ceil(4) <= maximum,
+                    "frame exceeds Vulkan guided-filter dispatch limits"
+                );
+            }
         }
         Ok(bytes)
     }
@@ -170,6 +192,14 @@ impl VulkanBackend {
             if algorithm.name() == "mlri" {
                 return self.mlri.execute(self, input, bytes);
             }
+            if matches!(algorithm.name(), "ri" | "ari") {
+                ensure!(self.shader_f64, "RI/ARI Vulkan requires shader f64");
+                // Keep fast methods free of ARI shader compilation at startup.
+                let pipelines = self
+                    .residual
+                    .get_or_init(|| residual::ResidualPipelines::new(&self.device));
+                return pipelines.execute(self, input, bytes, algorithm.name() == "ari");
+            }
             let input_buffer = self
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -177,10 +207,14 @@ impl VulkanBackend {
                     contents: bytemuck::cast_slice(input.samples()),
                     usage: wgpu::BufferUsages::STORAGE,
                 });
-            let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
+            let planes: [wgpu::Buffer; 5] = std::array::from_fn(|i| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("GDWI plane"),
-                    size: bytes,
+                    size: if algorithm.name() == "mhc" && (i == 1 || i == 2) {
+                        4
+                    } else {
+                        bytes
+                    },
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 })
@@ -234,7 +268,12 @@ impl VulkanBackend {
             } else {
                 &self.pipelines
             };
-            for pipeline in pipelines {
+            let selected_pipelines = if algorithm.name() == "mhc" {
+                std::slice::from_ref(&self.mhc)
+            } else {
+                pipelines.as_slice()
+            };
+            for pipeline in selected_pipelines {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("GDWI"),
                     timestamp_writes: None,
@@ -287,6 +326,11 @@ impl VulkanBackend {
         let mapped = readback.slice(..).get_mapped_range();
         let mut output = Vec::with_capacity(3);
         for plane in mapped.chunks_exact(bytes as usize) {
+            // Mapped storage is four-byte aligned. A bulk copy avoids scalar
+            // loads across the mapped PCIe allocation on little-endian hosts.
+            #[cfg(target_endian = "little")]
+            let data = bytemuck::cast_slice::<u8, f32>(plane).to_vec();
+            #[cfg(target_endian = "big")]
             let data = plane
                 .as_chunks::<4>()
                 .0
@@ -311,20 +355,34 @@ impl ComputeBackend for VulkanBackend {
         "vulkan"
     }
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        matches!(algorithm.name(), "dwi" | "gdwi" | "mlri")
+        matches!(algorithm.name(), "dwi" | "gdwi" | "mlri" | "mhc")
+            || (matches!(algorithm.name(), "ri" | "ari") && self.shader_f64)
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
-        // Device buffers and readback, plus conservative CPU fallback workspace
-        // and host output. Driver allocations are external overhead.
-        CpuBackend
-            .working_bytes(size, algorithm)?
-            .checked_add(
-                size.pixels()
-                    .checked_mul(if algorithm.name() == "mlri" { 140 } else { 36 })
-                    .context("GPU storage estimate overflow")?,
-            )
-            .context("GPU workspace overflow")
+        let cpu = CpuBackend.working_bytes(size, algorithm)?;
+        let gpu = size
+            .pixels()
+            .checked_mul(match algorithm.name() {
+                "mlri" => 140,
+                "ri" => 164,
+                "ari" => 172,
+                _ => 36,
+            })
+            .context("GPU storage estimate overflow")?;
+        if matches!(algorithm.name(), "ri" | "ari") {
+            // Residual frame buffers are dropped before CPU retry. Reserve the
+            // larger of the GPU route (including host Bayer/RGB) and fallback,
+            // so ARI's disjoint scratch sets do not block ordinary 8MP frames.
+            let host = size
+                .pixels()
+                .checked_mul(16)
+                .context("GPU host estimate overflow")?;
+            Ok(cpu.max(gpu.checked_add(host).context("GPU workspace overflow")?))
+        } else {
+            cpu.checked_add(gpu).context("GPU workspace overflow")
+        }
     }
+
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -420,14 +478,56 @@ impl ComputeBackend for AutoBackend {
 mod tests {
     use super::*;
     use vkdemosaic_core::{
-        algorithms::{GDWI, MLRI},
+        algorithms::{ARI, GDWI, MHC, MLRI, RI},
         image::BayerPattern,
     };
     #[test]
+    fn missing_shader_f64_keeps_mhc_on_gpu_and_falls_back_for_ri_ari() {
+        let gpu = match pollster::block_on(VulkanBackend::initialize(None, false)) {
+            Ok(g) => g,
+            Err(e) => {
+                if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+                    panic!("{e:#}");
+                }
+                return;
+            }
+        };
+        assert!(gpu.supports(&MHC));
+        assert!(!gpu.supports(&RI));
+        assert!(!gpu.supports(&ARI));
+        let size = Size::new(5, 5).unwrap();
+        let input = BayerImage::new(
+            Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),
+            BayerPattern::Rggb,
+        )
+        .unwrap();
+        assert!(gpu.demosaic(&RI, &input).is_err());
+        let auto = AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        assert_eq!(
+            auto.working_bytes(size, &ARI).unwrap(),
+            CpuBackend.working_bytes(size, &ARI).unwrap()
+        );
+        let expected = CpuBackend.demosaic(&ARI, &input).unwrap();
+        let actual = auto.demosaic(&ARI, &input).unwrap();
+        assert_eq!(auto.name(), "cpu");
+        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+            assert_eq!(a.data(), b.data());
+        }
+    }
+    #[test]
     fn gpu_limit_failure_retries_and_disables_vulkan() {
         // MLRI's packed binding can fail even when a single f32 plane fits.
-        for (algorithm, limit) in [(&GDWI as &dyn DemosaicAlgorithm, 64), (&MLRI, 128)] {
-            let gpu = match pollster::block_on(VulkanBackend::initialize(Some(limit))) {
+        for (algorithm, limit) in [
+            (&GDWI as &dyn DemosaicAlgorithm, 64),
+            (&MLRI, 128),
+            (&MHC, 64),
+            (&RI, 128),
+            (&ARI, 128),
+        ] {
+            let gpu = match pollster::block_on(VulkanBackend::initialize(Some(limit), true)) {
                 Ok(g) => g,
                 Err(e) => {
                     if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {

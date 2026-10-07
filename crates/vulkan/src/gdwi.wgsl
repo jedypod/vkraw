@@ -164,3 +164,25 @@ const TAPS:array<f32,8>=array<f32,8>(-1.0,4.0,-11.0,40.0,40.0,-11.0,4.0,-1.0);
     }
     green[idx]=sum/total;
 }
+// Malvar, He & Cutler 2004, Fig. 2. Fused 5x5 fixed linear filters.
+@compute @workgroup_size(16,16) fn mhc_pass(@builtin(global_invocation_id) id:vec3<u32>) {
+    if(id.x>=params.width || id.y>=params.height) { return; }
+    let p=vec2<i32>(id.xy); let i=index(p); let here=mosaic[i];
+    let h=mosaic[index(p-vec2(1,0))]+mosaic[index(p+vec2(1,0))];
+    let v=mosaic[index(p-vec2(0,1))]+mosaic[index(p+vec2(0,1))];
+    let diagonal=mosaic[index(p-vec2(1,1))]+mosaic[index(p+vec2(1,-1))]+mosaic[index(p+vec2(-1,1))]+mosaic[index(p+vec2(1,1))];
+    let fh=mosaic[index(p-vec2(2,0))]+mosaic[index(p+vec2(2,0))];
+    let fv=mosaic[index(p-vec2(0,2))]+mosaic[index(p+vec2(0,2))];
+    let c=channel(id.xy);
+    if(c==1) {
+        let green_sum=5.0*here-diagonal;
+        let row=(green_sum-fh+0.5*fv+4.0*h)*0.125;
+        let column=(green_sum-fv+0.5*fh+4.0*v)*0.125;
+        let red_row=channel(id.xy+vec2(1u,0u))==0;
+        red[i]=select(column,row,red_row); green[i]=here; blue[i]=select(row,column,red_row);
+    } else {
+        let delta=here-(fh+fv)*0.25;
+        let g=(h+v)*0.25+0.5*delta; let other=diagonal*0.25+0.75*delta;
+        red[i]=select(other,here,c==0); green[i]=g; blue[i]=select(here,other,c==0);
+    }
+}

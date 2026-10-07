@@ -33,7 +33,7 @@ fn layout(device: &wgpu::Device, storage: u32) -> wgpu::BindGroupLayout {
         entries: &entries,
     })
 }
-fn pipelines<const N: usize>(
+pub(super) fn pipelines<const N: usize>(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     source: &str,
@@ -128,11 +128,11 @@ impl MlriPipelines {
     pub(crate) fn validate_size(device: &wgpu::Device, bytes: u64) -> Result<()> {
         let packed = bytes
             .checked_mul(4)
-            .context("MLRI packed buffer overflow")?;
+            .context("guided-filter packed buffer overflow")?;
         ensure!(
             packed <= u64::from(device.limits().max_storage_buffer_binding_size)
                 && packed <= device.limits().max_buffer_size,
-            "MLRI frame exceeds Vulkan packed storage limit"
+            "guided-filter frame exceeds Vulkan packed storage limit"
         );
         Ok(())
     }
