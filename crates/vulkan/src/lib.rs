@@ -281,14 +281,10 @@ impl VulkanBackend {
                     contents: bytemuck::cast_slice(input.samples()),
                     usage: wgpu::BufferUsages::STORAGE,
                 });
-            let planes: [wgpu::Buffer; 5] = std::array::from_fn(|i| {
+            let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
                 self.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("GDWI plane"),
-                    size: if algorithm.name() == "mhc" && (i == 1 || i == 2) {
-                        4
-                    } else {
-                        bytes
-                    },
+                    size: bytes,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 })
@@ -343,12 +339,7 @@ impl VulkanBackend {
             } else {
                 &self.pipelines
             };
-            let selected_pipelines = if algorithm.name() == "mhc" {
-                std::slice::from_ref(&self.mhc)
-            } else {
-                pipelines.as_slice()
-            };
-            for pipeline in selected_pipelines {
+            for pipeline in pipelines {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("GDWI"),
                     timestamp_writes: None,
@@ -547,6 +538,7 @@ impl ComputeBackend for VulkanBackend {
                 _ => 36,
             })
             .context("GPU storage estimate overflow")?;
+        let profile_bytes = if self.profiling { 128 } else { 0 };
         if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
             // Residual frame buffers are dropped before CPU retry. Reserve the
             // larger of the GPU route (including host Bayer/RGB) and fallback,
@@ -562,11 +554,18 @@ impl ComputeBackend for VulkanBackend {
             };
             Ok(cpu.max(
                 gpu.checked_add(host)
-                    .and_then(|v| v.checked_add(fixed))
+                    .and_then(|v| v.checked_add(fixed + profile_bytes))
                     .context("GPU workspace overflow")?,
             ))
         } else {
-            cpu.checked_add(gpu).context("GPU workspace overflow")
+            let fixed = match algorithm.name() {
+                "mlri" => 2048,
+                "mhc" => 24, // CFA uniform and two four-byte dummy bindings.
+                _ => 16,
+            };
+            cpu.checked_add(gpu)
+                .and_then(|v| v.checked_add(fixed + profile_bytes))
+                .context("GPU workspace overflow")
         }
     }
 
@@ -686,6 +685,12 @@ mod tests {
                 return;
             }
         };
+        for (w, h) in [(1, 1), (1, 2), (2, 1), (3, 5)] {
+            let tiny = Size::new(w, h).unwrap();
+            // Retained raw/RGB/readback plus fixed uniforms/dummy bindings,
+            // host raw/RGB and optional timestamp buffers fit admission.
+            assert!(gpu.working_bytes(tiny, &MHC).unwrap() >= 44 * tiny.pixels() + 24 + 64);
+        }
         let size = Size::new(27, 25).unwrap();
         for pattern in BayerPattern::ALL {
             let input = BayerImage::new(
