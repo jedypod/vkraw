@@ -5,15 +5,20 @@ use wgpu::{BindGroup, BindGroupLayout, Buffer, ComputePipeline, Device};
 
 pub(crate) struct GreenFilters {
     layouts: [BindGroupLayout; 5],
-    pub pipelines: [ComputePipeline; 5],
+    pub pipelines: [[ComputePipeline; 5]; 2],
 }
 pub(crate) fn layout(device: &Device, count: u32) -> BindGroupLayout {
-    let mut entries: Vec<_> = (0..count)
+    stage_layout(device, &vec![false; count as usize])
+}
+pub(crate) fn stage_layout(device: &Device, read_only: &[bool]) -> BindGroupLayout {
+    let mut entries: Vec<_> = (0..read_only.len() as u32)
         .map(|binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
             ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                ty: wgpu::BufferBindingType::Storage {
+                    read_only: read_only[binding as usize],
+                },
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
@@ -36,7 +41,7 @@ pub(crate) fn layout(device: &Device, count: u32) -> BindGroupLayout {
     })
 }
 pub(crate) fn group(
-    device: &Device,
+    backend: &crate::VulkanBackend,
     layout: &BindGroupLayout,
     uniform: &Buffer,
     buffers: &[&Buffer],
@@ -57,7 +62,7 @@ pub(crate) fn group(
             size: NonZeroU64::new(48),
         }),
     });
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
+    backend.workspace_group(&wgpu::BindGroupDescriptor {
         label: Some("ARI stage"),
         layout,
         entries: &entries,
@@ -65,7 +70,14 @@ pub(crate) fn group(
 }
 impl GreenFilters {
     pub fn new(device: &Device) -> Self {
-        let layouts = [7, 8, 6, 5, 2].map(|n| layout(device, n));
+        let layouts = [
+            &[true, true, false, false, false, false, false][..],
+            &[true, true, true, true, true, false, false, false][..],
+            &[true, true, true, false, false, false][..],
+            &[true, true, true, true, false, false][..],
+            &[true, false][..],
+        ]
+        .map(|reads| stage_layout(device, reads));
         let bodies = [
             include_str!("ari_moments.wgsl"),
             include_str!("ari_fit.wgsl"),
@@ -73,16 +85,47 @@ impl GreenFilters {
             include_str!("ari_evaluate.wgsl"),
             include_str!("ari_laplacians.wgsl"),
         ];
-        let pipelines = std::array::from_fn(|i| {
-            let source = format!("{}\n{}", include_str!("ari_shared.wgsl"), bodies[i]);
-            let [p] = super::mlri::pipelines(device, &layouts[i], &source, ["main"]);
-            p
+        let pipelines = std::array::from_fn(|lap| {
+            std::array::from_fn(|i| {
+                // RI needs only five moments. Specialize at shader construction so
+                // shared storage and the reduction loops exclude the slope fields.
+                let body = if lap == 0 && i < 2 {
+                    bodies[i]
+                        .replace("const FIELDS:u32=9;", "const FIELDS:u32=5;")
+                        .replace("if(params.lap==1)", "if(false)")
+                } else {
+                    bodies[i].replace("if(params.lap==1)", "if(true)")
+                };
+                let source = format!("{}\n{}", include_str!("ari_shared.wgsl"), body);
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("ARI green"),
+                        bind_group_layouts: &[&layouts[i]],
+                        push_constant_ranges: &[],
+                    });
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("ARI green"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("ARI green"),
+                    layout: Some(&pipeline_layout),
+                    module: &shader,
+                    entry_point: Some("main"),
+                    // Every consumed tile entry is explicitly loaded before the barrier.
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: false,
+                        ..Default::default()
+                    },
+                    cache: None,
+                })
+            })
         });
         Self { layouts, pipelines }
     }
     pub fn groups(
         &self,
-        device: &Device,
+        backend: &crate::VulkanBackend,
         uniform: &Buffer,
         state: &Buffer,
         lap: &Buffer,
@@ -117,9 +160,16 @@ impl GreenFilters {
                 &scratch[1],
                 &scratch[2],
             ],
-            vec![&scratch[0], &scratch[1], &scratch[2], state, estimates],
+            vec![
+                &scratch[0],
+                &scratch[1],
+                &scratch[2],
+                state,
+                estimates,
+                &scratch[4],
+            ],
             vec![state, lap],
         ];
-        std::array::from_fn(|i| group(device, &self.layouts[i], uniform, &buffers[i]))
+        std::array::from_fn(|i| group(backend, &self.layouts[i], uniform, &buffers[i]))
     }
 }

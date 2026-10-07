@@ -67,6 +67,11 @@ must survive the transfer round trip within `1e-6 * max(1, |sample|)`.
 CPU MLRI uses f64 moment statistics; GPU MLRI uses paired-f32 statistics and
 explicit rounding boundaries. RI/ARI/ARI2 use native f64 fitting and packed paired-f32
 intermediates. Interpolated values are not guaranteed bit-identical.
+ARI green reductions slide across four adjacent outputs and specialize RI to five
+moment fields. ARI2 chroma uses reflected-source separable reductions with padded
+intermediate centers; required-device tests retain the same numerical gates and
+check constrained full/tile equivalence. Evaluation generates green errors after
+both color planes have reached their f32 materialization boundary.
 
 ## Independent OpenEXR validation
 

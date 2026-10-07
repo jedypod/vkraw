@@ -45,10 +45,10 @@ fn refined(p:vec2<i32>,green:bool)->f32 {
     if((channel(q)==1)==green) { return mosaic[i]; }
     let c=select(1u,0u,green); let s=step();
     let left=index(q-s); let right=index(q+s);
-    let l=f32(f64(mosaic[left])-f64(estimates[left][c]));
-    let r=f32(f64(mosaic[right])-f64(estimates[right][c]));
-    let sum=f32(f64(l)+f64(r));
-    return f32(f64(estimates[i][c])+f64(sum)*0.5lf);
+    let l=mosaic[left]-estimates[left][c];
+    let r=mosaic[right]-estimates[right][c];
+    let sum=l+r;
+    return fma(sum,0.5,estimates[i][c]);
 }
 @compute @workgroup_size(16,16) fn initialize(@builtin(global_invocation_id) id:vec3<u32>) {
     if(id.x>=params.width || id.y>=params.height) { return; }

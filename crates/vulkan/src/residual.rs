@@ -6,7 +6,6 @@ use anyhow::Result;
 use std::num::NonZeroU64;
 use std::sync::OnceLock;
 use vkdemosaic_core::image::{BayerImage, Interpolation, RgbImage};
-use wgpu::util::DeviceExt;
 
 pub(crate) struct ResidualPipelines {
     green: OnceLock<super::ari::GreenFilters>,
@@ -75,10 +74,11 @@ impl ResidualPipelines {
                 "evaluate",
             ],
         );
+        let source = include_str!("residual_finish.wgsl");
         let finish = super::mlri::pipelines(
             device,
             &layout,
-            include_str!("residual_finish.wgsl"),
+            source,
             [
                 "initialize",
                 "errors",
@@ -208,7 +208,7 @@ impl ResidualPipelines {
                                 });
                             }
                         }
-                        for pipeline in [1, 2, 3] {
+                        for pipeline in [2, 3] {
                             finish(&mut stages, pipeline, common, 1);
                         }
                     }
@@ -252,36 +252,43 @@ impl ResidualPipelines {
             }
             finish(&mut stages, 11, common, output);
         }
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("RI/ARI uniform arena"),
-            contents: bytemuck::cast_slice(&parameters),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let mosaic = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("RI/ARI Bayer"),
-            contents: bytemuck::cast_slice(input.samples()),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let uniform = backend.workspace_upload(
+            "RI/ARI uniform arena",
+            bytemuck::cast_slice(&parameters),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let mosaic = backend.workspace_upload(
+            "RI/ARI Bayer",
+            bytemuck::cast_slice(input.samples()),
+            wgpu::BufferUsages::STORAGE,
+        );
         let buffer = |label, length| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: length,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
+            backend.workspace_buffer(
+                label,
+                length,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            )
         };
         let state = buffer("RI/ARI state", bytes * 2);
-        let estimates = buffer("RI/ARI estimates", bytes * 4);
+        let padded = (size.width as u64 + 6) * (size.height as u64 + 6) * 16;
+        let estimates = buffer("RI/ARI estimates", if ari2 { padded } else { bytes * 4 });
         let scratch: [wgpu::Buffer; 8] = std::array::from_fn(|i| {
             buffer(
                 "RI/ARI reusable scratch",
                 if !ari && (i == 2 || i == 3 || i >= 6) {
                     16
                 } else {
-                    bytes * 4
+                    if ari2 && (3..=4).contains(&i) {
+                        (size.width as u64 + 6) * (size.height as u64 + 6) * 16
+                    } else {
+                        bytes * 4
+                    }
                 },
             )
         });
+        let chroma_rows = ari2.then(|| buffer("ARI2 extended reduction rows", padded));
         let laps = ari.then(|| buffer("shared ARI Laplacians", bytes * if ari2 { 4 } else { 2 }));
         let ri_differences = (!ari).then(|| buffer("RI persistent differences", bytes * 4));
         let selected = buffer("ARI best iteration", if ari { bytes * 2 } else { 16 });
@@ -304,7 +311,7 @@ impl ResidualPipelines {
                     size: NonZeroU64::new(48),
                 }),
             });
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
+            backend.workspace_group(&wgpu::BindGroupDescriptor {
                 label: Some("RI/ARI frame"),
                 layout: &self.layout,
                 entries: &entries,
@@ -345,6 +352,26 @@ impl ResidualPipelines {
                 ])
             })
             .collect();
+        // Evaluation reuses scratch[4] for errors after the second color. The
+        // old chroma filters still use scratch[2], so their bindings stay distinct.
+        let green_finishes: Vec<_> = if ari {
+            rgb.iter()
+                .map(|out| {
+                    group([
+                        &mosaic,
+                        &state,
+                        &estimates,
+                        &scratch[4],
+                        &scratch[3],
+                        &selected,
+                        &accumulation,
+                        out,
+                    ])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("RI/ARI stages"),
         });
@@ -354,7 +381,7 @@ impl ResidualPipelines {
         });
         let paired_groups = paired.map(|p| {
             p.groups(
-                device,
+                backend,
                 &uniform,
                 &state,
                 laps.as_ref().unwrap(),
@@ -363,6 +390,11 @@ impl ResidualPipelines {
             )
         });
         backend.begin_profiled_encoder(&mut encoder);
+        if ari {
+            encoder.clear_buffer(&accumulation, 0, Some(bytes * 4));
+        }
+        // Off-line estimates are read before every site has been evaluated.
+        encoder.clear_buffer(&estimates, 0, Some(bytes * 4));
         let mut iteration = 0;
         for stage in stages {
             let p = parameters[stage.parameters as usize / 256];
@@ -399,7 +431,7 @@ impl ResidualPipelines {
             });
             let (pipeline, bindings) = if stage.paired {
                 (
-                    &paired.unwrap().pipelines[stage.pipeline],
+                    &paired.unwrap().pipelines[p[11] as usize][stage.pipeline],
                     &paired_groups.as_ref().unwrap()[stage.pipeline],
                 )
             } else if stage.filter {
@@ -416,7 +448,14 @@ impl ResidualPipelines {
                     },
                 )
             } else {
-                (&self.finish[stage.pipeline], &finishes[stage.output])
+                (
+                    &self.finish[stage.pipeline],
+                    if ari && p[5] == 0 {
+                        &green_finishes[stage.output]
+                    } else {
+                        &finishes[stage.output]
+                    },
+                )
             };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("RI/ARI"),
@@ -424,7 +463,13 @@ impl ResidualPipelines {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bindings, &[stage.parameters]);
-            let (wx, wy) = if stage.filter {
+            let (wx, wy) = if stage.paired {
+                match stage.pipeline {
+                    0 | 2 => (64, 2),
+                    1 | 3 => (2, 64),
+                    _ => (16, 16),
+                }
+            } else if stage.filter {
                 match stage.pipeline {
                     0 | 2 => (16, 4),
                     1 | 3 => (4, 16),
@@ -457,6 +502,7 @@ impl ResidualPipelines {
                     state: &scratch[7],
                     estimates: &estimates,
                     scratch: &scratch,
+                    rows: chroma_rows.as_ref().unwrap(),
                     laps: laps.as_ref().unwrap(),
                     accumulation: &accumulation,
                     red: &rgb[0],

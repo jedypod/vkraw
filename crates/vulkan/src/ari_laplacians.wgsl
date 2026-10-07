@@ -1,4 +1,4 @@
-@group(0) @binding(0) var<storage,read_write> state:array<vec2<f32>>;
+@group(0) @binding(0) var<storage,read> state:array<vec2<f32>>;
 @group(0) @binding(1) var<storage,read_write> cached:array<vec2<f32>>;
 @compute @workgroup_size(16,16) fn main(@builtin(global_invocation_id) id:vec3<u32>) {
     if(id.x>=params.width || id.y>=params.height) {return;}

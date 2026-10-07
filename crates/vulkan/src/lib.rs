@@ -223,6 +223,30 @@ impl VulkanBackend {
             }
         }
     }
+    fn workspace_buffer(&self, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
+        self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size,
+            usage,
+            mapped_at_creation: false,
+        })
+    }
+    fn workspace_upload(
+        &self,
+        label: &str,
+        contents: &[u8],
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        self.device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage,
+            })
+    }
+    fn workspace_group(&self, descriptor: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
+        self.device.create_bind_group(descriptor)
+    }
     fn validate_size(&self, size: Size) -> Result<u64> {
         let bytes = u64::try_from(size.pixels())?
             .checked_mul(4)
@@ -253,10 +277,18 @@ impl VulkanBackend {
         let bytes = self.validate_size(size)?;
         if matches!(algorithm.name(), "mlri" | "ri" | "ari" | "ari2") {
             mlri::MlriPipelines::validate_size(&self.device, bytes)?;
+            if algorithm.name() == "ari2" {
+                let padded = (size.width as u64 + 6) * (size.height as u64 + 6) * 16;
+                ensure!(
+                    padded <= u64::from(self.device.limits().max_storage_buffer_binding_size)
+                        && padded <= self.device.limits().max_buffer_size,
+                    "ARI2 extended rows exceed Vulkan storage limit"
+                );
+            }
             if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
                 let maximum = self.device.limits().max_compute_workgroups_per_dimension as usize;
                 ensure!(
-                    size.width.div_ceil(4) <= maximum && size.height.div_ceil(4) <= maximum,
+                    size.width.div_ceil(2) <= maximum && size.height.div_ceil(2) <= maximum,
                     "frame exceeds Vulkan guided-filter dispatch limits"
                 );
             }
@@ -639,7 +671,7 @@ fn device_working_bytes(
             "mlri" => 140,
             "ri" => 132,
             "ari" => 212,
-            "ari2" => 220,
+            "ari2" => 236,
             _ => 36,
         })
         .context("GPU storage estimate overflow")?;
@@ -651,12 +683,24 @@ fn device_working_bytes(
     let fixed = match algorithm.name() {
         "ri" => 8192,
         "ari" => 32768,
-        "ari2" => 40960,
+        "ari2" => 65536,
         "mlri" => 2048,
         "mhc" => 24, // CFA uniform and two four-byte dummy bindings.
         _ => 16,
     };
-    gpu.checked_add(fixed + profile_bytes)
+    let padding = if algorithm.name() == "ari2" {
+        size.width
+            .checked_add(size.height)
+            .and_then(|n| n.checked_mul(6))
+            .and_then(|n| n.checked_add(36))
+            .and_then(|n| n.checked_mul(64))
+            .context("ARI2 padded row overflow")?
+    } else {
+        0
+    };
+    gpu.checked_add(padding)
+        .context("GPU padded storage overflow")?
+        .checked_add(fixed + profile_bytes)
         .context("GPU workspace overflow")
 }
 /// Automatic fallback also handles device loss and oversized GPU bindings.
@@ -906,7 +950,7 @@ mod tests {
             };
             let cap = match algorithm.name() {
                 "ari" => 1_700_000,
-                "ari2" => 1_850_000,
+                "ari2" => 2_250_000,
                 _ => 1024 * 1024,
             };
             for pattern in BayerPattern::ALL {
@@ -1181,7 +1225,7 @@ mod tests {
             assert!((a - b).abs() < 1e-4 * b.abs().max(1.));
         }
         let profile = gpu.last_benchmark_profile().unwrap();
-        assert_eq!(profile.stages.len(), 622);
+        assert_eq!(profile.stages.len(), 642);
         assert_eq!(profile.processed_pixels, size.pixels());
         for phase in ["green/ri", "green/mlri", "diagonal/ri", "cardinal/mlri"] {
             assert!(profile.stages.iter().any(|s| s.name.starts_with(phase)));

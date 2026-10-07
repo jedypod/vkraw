@@ -2,15 +2,15 @@
 //! intermediates reuse green scratch; no host image transfers between stages.
 use crate::{
     VulkanBackend,
-    ari::{group, layout},
+    ari::{group, layout, stage_layout},
 };
-use wgpu::util::DeviceExt;
 use wgpu::{BindGroupLayout, Buffer, CommandEncoder, ComputePipeline, Device};
 
 pub(crate) struct ChromaPipelines {
-    layouts: [BindGroupLayout; 4],
+    layouts: [BindGroupLayout; 5],
     filter: [ComputePipeline; 2],
-    evaluate: ComputePipeline,
+    evaluate: [ComputePipeline; 2],
+    reduce_fit: ComputePipeline,
     finish: [ComputePipeline; 6],
     output: ComputePipeline,
 }
@@ -21,6 +21,7 @@ pub(crate) struct Frame<'a> {
     pub state: &'a Buffer,
     pub estimates: &'a Buffer,
     pub scratch: &'a [Buffer; 8],
+    pub rows: &'a Buffer,
     pub laps: &'a Buffer,
     pub accumulation: &'a Buffer,
     pub red: &'a Buffer,
@@ -28,19 +29,31 @@ pub(crate) struct Frame<'a> {
 }
 impl ChromaPipelines {
     pub fn new(device: &Device) -> Self {
-        let layouts = [6, 5, 8, 4].map(|n| layout(device, n));
+        let layouts = [
+            stage_layout(device, &[true, true, false, false, false, false, false]),
+            layout(device, 8),
+            layout(device, 8),
+            layout(device, 4),
+            stage_layout(device, &[true, true, true, true, false, false, false]),
+        ];
         let source = |body: &str| format!("{}\n{body}", include_str!("ari2_shared.wgsl"));
         let filter = super::mlri::pipelines(
             device,
             &layouts[0],
             &source(include_str!("ari2_fit.wgsl")),
-            ["fit", "cache"],
+            ["moments", "cache"],
         );
-        let [evaluate] = super::mlri::pipelines(
+        let evaluate = super::mlri::pipelines(
             device,
             &layouts[1],
             &source(include_str!("ari2_evaluate.wgsl")),
-            ["evaluate"],
+            ["models", "evaluate"],
+        );
+        let [reduce_fit] = super::mlri::pipelines(
+            device,
+            &layouts[4],
+            &source(include_str!("ari2_reduce_fit.wgsl")),
+            ["fit"],
         );
         let finish = super::mlri::pipelines(
             device,
@@ -65,6 +78,7 @@ impl ChromaPipelines {
             layouts,
             filter,
             evaluate,
+            reduce_fit,
             finish,
             output,
         }
@@ -77,7 +91,6 @@ impl ChromaPipelines {
         base: [u32; 12],
     ) {
         let allocating = backend.profile_allocation_started();
-        let device = &backend.device;
         let mut parameters = Vec::<[u32; 64]>::new();
         let mut add = |p: [u32; 12]| {
             let offset = parameters.len() as u32 * 256;
@@ -106,8 +119,15 @@ impl ChromaPipelines {
                         if lap == 1 {
                             stages.push((0, 1, iteration));
                         }
-                        stages.push((0, 0, iteration));
+                        for color in [0, 2] {
+                            let mut fit = p;
+                            fit[7] = color;
+                            let offset = add(fit);
+                            stages.push((0, 0, offset));
+                            stages.push((5, 0, offset));
+                        }
                         stages.push((1, 0, iteration));
+                        stages.push((1, 1, iteration));
                         for pipeline in [1, 2, 3] {
                             stages.push((2, pipeline, common));
                         }
@@ -121,26 +141,41 @@ impl ChromaPipelines {
             stages.push((3, 5, last));
         }
         stages.push((4, 0, last));
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ARI2 uniform arena"),
-            contents: bytemuck::cast_slice(&parameters),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform = backend.workspace_upload(
+            "ARI2 uniform arena",
+            bytemuck::cast_slice(&parameters),
+            wgpu::BufferUsages::UNIFORM,
+        );
         let filter = group(
-            device,
+            backend,
             &self.layouts[0],
             &uniform,
             &[
                 frame.green,
                 frame.state,
                 frame.laps,
+                &frame.scratch[3],
+                &frame.scratch[4],
+                frame.estimates,
+                frame.rows,
+            ],
+        );
+        let fit = group(
+            backend,
+            &self.layouts[4],
+            &uniform,
+            &[
+                &frame.scratch[3],
+                &frame.scratch[4],
+                frame.estimates,
+                frame.rows,
                 &frame.scratch[0],
                 &frame.scratch[1],
                 &frame.scratch[2],
             ],
         );
         let evaluation = group(
-            device,
+            backend,
             &self.layouts[1],
             &uniform,
             &[
@@ -149,11 +184,14 @@ impl ChromaPipelines {
                 &frame.scratch[1],
                 &frame.scratch[2],
                 frame.estimates,
+                &frame.scratch[3],
+                &frame.scratch[4],
+                frame.rows,
             ],
         );
         let finishes = [
             group(
-                device,
+                backend,
                 &self.layouts[2],
                 &uniform,
                 &[
@@ -168,7 +206,7 @@ impl ChromaPipelines {
                 ],
             ),
             group(
-                device,
+                backend,
                 &self.layouts[2],
                 &uniform,
                 &[
@@ -184,7 +222,7 @@ impl ChromaPipelines {
             ),
         ];
         let output = group(
-            device,
+            backend,
             &self.layouts[3],
             &uniform,
             &[frame.base, frame.raw, frame.red, frame.blue],
@@ -193,13 +231,14 @@ impl ChromaPipelines {
         let mut iteration = 0;
         for (kind, pipeline, offset) in stages {
             let p = parameters[offset as usize / 256];
-            if kind == 0 {
+            if kind == 0 || kind == 5 {
                 iteration = p[9].min(p[10]) - if p[11] == 0 { 2 } else { 0 };
             }
             let stamp = backend.profile_stage_started(encoder, || {
                 let name = match kind {
-                    0 => ["fit", "laplacians"][pipeline],
-                    1 => "evaluate",
+                    0 => ["moments", "laplacians"][pipeline],
+                    5 => "fit",
+                    1 => ["models", "evaluate"][pipeline],
                     4 => "output",
                     _ => [
                         "initialize",
@@ -219,7 +258,8 @@ impl ChromaPipelines {
             });
             let (shader, bindings) = match kind {
                 0 => (&self.filter[pipeline], &filter),
-                1 => (&self.evaluate, &evaluation),
+                1 => (&self.evaluate[pipeline], &evaluation),
+                5 => (&self.reduce_fit, &fit),
                 2 => (&self.finish[pipeline], &finishes[0]),
                 3 => (&self.finish[pipeline], &finishes[1]),
                 _ => (&self.output, &output),
@@ -230,7 +270,16 @@ impl ChromaPipelines {
             });
             pass.set_pipeline(shader);
             pass.set_bind_group(0, bindings, &[offset]);
-            pass.dispatch_workgroups(base[0].div_ceil(16), base[1].div_ceil(16), 1);
+            let extra = if (kind == 0 && pipeline == 0) || (kind == 1 && pipeline == 0) {
+                6
+            } else {
+                0
+            };
+            pass.dispatch_workgroups(
+                (base[0] + extra).div_ceil(16),
+                (base[1] + extra).div_ceil(16),
+                1,
+            );
             drop(pass);
             backend.profile_stage_finished(encoder, stamp);
         }

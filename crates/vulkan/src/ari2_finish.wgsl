@@ -47,7 +47,9 @@ fn residual(p:vec2<i32>)->vec2<f32> {
     let p=vec2<i32>(id.xy);let j=id.y*params.width+id.x;var m=0.0lf;var d=0.0lf;
     for(var k=0u;k<5;k+=1) {let q=rows[index(p+vec2(0,i32(k)-2))];m+=GAUSS[k]*unpack(q.xy);d+=GAUSS[k]*unpack(q.zw);}
     if(params.chroma==2) {
-        var count=0.0lf;for(var y=0u;y<5;y+=1) {for(var x=0u;x<5;x+=1) {count+=GAUSS[x]*GAUSS[y]*value_mask(p+vec2(i32(x)-2,i32(y)-2));}}
+        // Reflection preserves Bayer phase. The 5x5 Gaussian mask sum at
+        // R/B sites is constant; green sites are masked out after smoothing.
+        let count=0.5063433010932233lf;
         m=m/max(count,1e-30lf)*value_mask(p);d=d/max(count,1e-30lf)*value_mask(p);
     }
     let criterion=f32(m*m*d);let s=chroma_step();let l=residual(p-s);let r=residual(p+s);let q=estimates[j].xy;
