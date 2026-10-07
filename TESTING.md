@@ -108,7 +108,7 @@ Basic timestamp-only adapters report execution and leave copy time unavailable.
 Normal processing requests no timestamp features and creates no query buffers.
 Use an external RSS monitor for observed peak memory; admission is a bound,
 not a measurement. Fixed uniforms, tiny dummy bindings and profiling buffers
-are also reserved, including on singleton images. Keep camera frames and
+are also reserved, including on tiny images. Keep camera frames and
 benchmark outputs outside Git. See [local measurements](docs/PERFORMANCE.md).
 
 On Windows, use the environment's `Scripts/python.exe` and PowerShell settings:

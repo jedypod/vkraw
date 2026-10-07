@@ -235,13 +235,13 @@ impl<'a> Stage<'a> {
         let size = self.input.size();
         // Both RI directions have identical radii; retain only the six guide
         // fields that they actually reuse. MLRI moments live for one iteration.
-        let ri_cache = [2, 3].map(|r| {
+        let mut ri_cache = Some([2, 3].map(|r| {
             self.value_moments(Window {
                 rx: r,
                 ry: r,
                 diagonal: self.diagonal,
             })
-        });
+        }));
         let steps = if self.diagonal {
             [(1, 1), (1, -1)]
         } else {
@@ -249,6 +249,11 @@ impl<'a> Stage<'a> {
         };
         let mut runs = Vec::with_capacity(4);
         for mlri in [false, true] {
+            if mlri {
+                // The two RI directions are complete. Their cached statistics
+                // must not overlap the larger MLRI fit workspace.
+                ri_cache.take();
+            }
             for (direction, step) in steps.into_iter().enumerate() {
                 let mut state: [Plane; 2] = std::array::from_fn(|c| {
                     Plane::from_fn(size, |x, y| {
@@ -263,7 +268,7 @@ impl<'a> Stage<'a> {
                 let mut selected = state.clone();
                 let mut best = vec![f32::INFINITY; size.pixels()];
                 let lg = mlri.then(|| Self::lap(&self.guide, step));
-                for (k, ri_values) in ri_cache.iter().enumerate() {
+                for k in 0..2 {
                     let (a, b) = if mlri { (2 + k, k) } else { (2 + k, 2 + k) };
                     let (rx, ry) = if direction == 0 { (a, b) } else { (b, a) };
                     let window = Window {
@@ -272,7 +277,9 @@ impl<'a> Stage<'a> {
                         diagonal: self.diagonal,
                     };
                     let mlri_values = mlri.then(|| self.value_moments(window));
-                    let values = mlri_values.as_deref().unwrap_or(ri_values);
+                    let values = mlri_values
+                        .as_deref()
+                        .unwrap_or_else(|| ri_cache.as_ref().unwrap()[k].as_slice());
                     let lp = mlri.then(|| state.each_ref().map(|p| Self::lap(p, step)));
                     let laps = lg.as_ref().zip(lp.as_ref());
                     let estimates = self.estimates(&state, window, values, laps);

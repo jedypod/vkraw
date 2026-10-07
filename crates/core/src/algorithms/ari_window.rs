@@ -20,6 +20,28 @@ impl Window {
         if !self.diagonal {
             return window_reduce(size, self.rx, self.ry, products, fit);
         }
+        if size.width < 32 || size.height < 32 {
+            // A halo can exceed the source on tiny/narrow images. Direct
+            // stencils retain bounded per-pixel output without a halo cache.
+            let mut out = vec![T::default(); size.pixels()];
+            out.par_iter_mut().enumerate().for_each(|(i, dst)| {
+                let (x, y) = ((i % size.width) as isize, (i / size.width) as isize);
+                let mut sums = [0.; N];
+                for v in -(self.ry as isize)..=self.ry as isize {
+                    for u in -(self.rx as isize)..=self.rx as isize {
+                        let p = products(
+                            reflect(x + u + v, size.width),
+                            reflect(y + u - v, size.height),
+                        );
+                        for n in 0..N {
+                            sums[n] += p[n];
+                        }
+                    }
+                }
+                *dst = fit(sums, i % size.width, i / size.width);
+            });
+            return out;
+        }
         // Sum along (1,1), then (1,-1). Extend the intermediate centres outside
         // the image: reflecting intermediate sums changes the border stencil.
         // Each independent 128-row band retains only its small diagonal halo.
@@ -100,7 +122,7 @@ mod tests {
     use super::*;
     #[test]
     fn rotated_sums_match_direct_reflected_windows_across_bands() {
-        for (w, h) in [(2, 2), (3, 5), (19, 137), (137, 133)] {
+        for (w, h) in [(2, 2), (3, 5), (19, 137), (31, 33), (32, 33), (137, 133)] {
             let size = Size::new(w, h).unwrap();
             for (a, b) in [(2, 0), (0, 2), (3, 1), (1, 3), (3, 3)] {
                 let value = |x, y| [(x * 17 + y * 31) as f64, ((x + y) % 2) as f64];

@@ -44,7 +44,10 @@ Rectangular and rotated-diagonal window sums use independent 128-row bands.
 Diagonal recurrences rebase every 64 columns. RI guide value moments for the
 two radii are shared between both directions and both chroma channels. MLRI
 guide statistics and both slope-mask energies live for one iteration and are
-shared by red and blue. The stages execute sequentially; their workspace stays
+shared by red and blue. Release the RI cache before MLRI processing. Images
+with either dimension below 32 use direct diagonal stencils, avoiding a halo
+cache larger than the source. Rust Bayer inputs require at least 2×2 pixels;
+the Nuke ToolSet independently handles 1×1 images. The stages execute sequentially; their workspace stays
 below the existing green-stage scratch admission of 384 bytes/pixel.
 
 Regenerate fixtures with `python3 crates/core/tests/reference/ari2.py
