@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 pub(crate) struct ResidualPipelines {
     layout: wgpu::BindGroupLayout,
     filter: [wgpu::ComputePipeline; 5],
+    ri_filter: [wgpu::ComputePipeline; 4],
     finish: [wgpu::ComputePipeline; 12],
 }
 #[derive(Clone, Copy)]
@@ -59,6 +60,17 @@ impl ResidualPipelines {
                 "cache_laplacians",
             ],
         );
+        let ri_filter = super::mlri::pipelines(
+            device,
+            &layout,
+            include_str!("ri_filter.wgsl"),
+            [
+                "moments_horizontal",
+                "fit_models",
+                "models_horizontal",
+                "evaluate",
+            ],
+        );
         let finish = super::mlri::pipelines(
             device,
             &layout,
@@ -81,6 +93,7 @@ impl ResidualPipelines {
         Self {
             layout,
             filter,
+            ri_filter,
             finish,
         }
     }
@@ -231,8 +244,16 @@ impl ResidualPipelines {
         };
         let state = buffer("RI/ARI state", bytes * 2);
         let estimates = buffer("RI/ARI estimates", bytes * 4);
-        let scratch: [wgpu::Buffer; 6] =
-            std::array::from_fn(|_| buffer("RI/ARI reusable scratch", bytes * 4));
+        let scratch: [wgpu::Buffer; 6] = std::array::from_fn(|i| {
+            buffer(
+                "RI/ARI reusable scratch",
+                if !ari && (i == 2 || i == 3) {
+                    16
+                } else {
+                    bytes * 4
+                },
+            )
+        });
         let ri_differences = (!ari).then(|| buffer("RI persistent differences", bytes * 4));
         let selected = buffer("ARI best iteration", if ari { bytes * 2 } else { 16 });
         let accumulation = buffer("ARI weighted green", if ari { bytes * 4 } else { 16 });
@@ -288,7 +309,7 @@ impl ResidualPipelines {
                     &state,
                     &estimates,
                     ri_differences.as_ref().unwrap_or(&scratch[2]),
-                    &scratch[3],
+                    if ari { &scratch[3] } else { &scratch[4] },
                     &selected,
                     &accumulation,
                     out,
@@ -301,7 +322,11 @@ impl ResidualPipelines {
         for stage in stages {
             let (pipeline, bindings) = if stage.filter {
                 (
-                    &self.filter[stage.pipeline],
+                    if ari {
+                        &self.filter[stage.pipeline]
+                    } else {
+                        &self.ri_filter[stage.pipeline]
+                    },
                     if stage.pipeline == 3 {
                         &evaluation
                     } else {

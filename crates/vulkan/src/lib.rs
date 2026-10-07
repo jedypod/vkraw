@@ -364,7 +364,7 @@ impl ComputeBackend for VulkanBackend {
             .pixels()
             .checked_mul(match algorithm.name() {
                 "mlri" => 140,
-                "ri" => 164,
+                "ri" => 132,
                 "ari" => 172,
                 _ => 36,
             })
