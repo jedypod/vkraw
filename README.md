@@ -151,8 +151,9 @@ processing, 13–14% faster ARI Vulkan processing and 33–45% faster MHC Vulkan
 processing with retained frame storage. The original MHC GPU stencil was kept:
 direct-indexing and cooperative-halo variants did not establish an improvement.
 
-On one 3464×2304 camera frame, warm medians were 45.5 s CPU / 10.1 s Vulkan for
-ARI and 56.9 s CPU / 12.6 s Vulkan for ARI2. MHC remained faster on CPU: about
+On one 3464×2304 camera frame, warm ARI medians were 45.5 s CPU / 10.1 s Vulkan.
+ARI2 CPU runs varied from about 57 to 73 s, with Vulkan around 12 s. The final
+ARI2 cache-lifetime fix reduced peak benchmark RSS by about 370 MiB. MHC remained faster on CPU: about
 40 ms versus 161 ms end to end, although its GPU stencil took only 0.48 ms.
 Upload/readback, mapping and host RGB copying dominate this small kernel.
 Measurements depend on hardware, allocation and host activity; see the

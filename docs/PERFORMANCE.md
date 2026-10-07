@@ -40,6 +40,12 @@ intervals.
 | ARI | 47.68 s | 45.47 s | 10.62 s | 10.09 s | 2955 MiB |
 | ARI2 | 67.99 s | 56.92 s | 12.81 s | 12.61 s | 3786 MiB |
 
+The table precedes the final CPU cache-lifetime fix. Releasing the RI statistics
+before MLRI lowered a fresh ARI2 process's peak RSS to **3416 MiB**, about
+370 MiB less. That follow-up used one cold and one warm frame: CPU times were
+72.8 / 72.6 s and Vulkan times 12.10 / 11.97 s. Runtime varied across runs;
+this cache change establishes a storage reduction, not a CPU latency gain.
+
 RSS is measured with `wait4` for the complete benchmark process, which runs both
 CPU and GPU routes. It includes driver/compiler and retained allocator memory;
 it is not the live image workspace admission or a GPU memory measurement.
