@@ -185,3 +185,35 @@ fn raw_modes_default_to_half_and_accept_an_explicit_float_override() {
         });
     }
 }
+
+#[test]
+fn every_new_algorithm_converts_a_dng_and_records_its_name() {
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let source = d.path().join("frame.DNG");
+    for algorithm in ["mhc", "ri", "ari"] {
+        let output = d.path().join(format!("{algorithm}.exr"));
+        let result = run(&[
+            source.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "--algorithm".as_ref(),
+            algorithm.as_ref(),
+            "--backend".as_ref(),
+            "cpu".as_ref(),
+            "--compression".as_ref(),
+            "piz".as_ref(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let image = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
+        assert_eq!(image.layer_data.channel_data.list.len(), 3);
+        assert!(format!("{:?}", image.layer_data.attributes).contains(algorithm));
+        for channel in &image.layer_data.channel_data.list {
+            assert!(channel.sample_data.values_as_f32().all(|v| v.is_finite()));
+        }
+    }
+}
