@@ -114,17 +114,19 @@ The larger scratch requirement is included in frame admission. MLRI runs on
 CPU or Vulkan, with automatic CPU fallback on device/resource failure. Parameters
 are declared in the library registry; this milestone fixes them to the reference defaults.
 
-Three additional algorithms cover the speed/quality range:
+Additional algorithms cover the speed/quality range:
 
 | CLI selection | Method | Implementation |
 | --- | --- | --- |
 | `--algorithm mhc` | Malvar–He–Cutler, 2004 | Fixed 5x5 filters with gains 1/2, 5/8 and 3/4; fused CPU loop and one Vulkan pass. Fastest CPU option; fine edges can show zipper/false-colour artifacts. |
 | `--algorithm ri` | Residual interpolation, ICIP 2013 | 1x11 directional filters, 11x11 chroma filters and Gaussian GBTF combination. CPU f64 running sums; separable Vulkan filters. |
-| `--algorithm ari` | Adaptive residual interpolation, ICIP 2015 | Eleven growing-window RI/MLRI refinements in each axis; per-pixel iteration selection, adaptive blend and cubic chroma residuals. Slowest option. |
+| `--algorithm ari` | Adaptive residual interpolation, ICIP 2015 | Eleven growing-window RI/MLRI refinements in each axis; per-pixel iteration selection, adaptive blend and cubic chroma residuals. |
+| `--algorithm ari2` | Extended adaptive residual interpolation, Sensors 2017 | The same corrected green stage, then two adaptive diagonal chroma iterations and two horizontal/vertical iterations. CPU implementation; Vulkan support is being added. |
 
 ARI corrects the reference's asymmetric vertical red mask and uses float-raw
 slope epsilon `1e-4/255²`. It implements the original 2015 variant; the Sensors
-2017 ARI2 chroma refinement is a separate method. None of these algorithms clamp
+2017 ARI2 chroma refinement is registered separately as `ari2` (see
+[implementation conventions](docs/ARI2.md)). None of these algorithms clamp
 signed values or headroom, and all preserve measured photosites. The existing
 transfer selector applies to every algorithm; DWI remains the default.
 

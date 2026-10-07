@@ -407,7 +407,7 @@ fn estimates(
 }
 
 /// fspecial('gaussian', [5 5], 2): the smoothing of the criterion.
-fn gaussian_5x5() -> [[f64; 5]; 5] {
+pub(super) fn gaussian_5x5() -> [[f64; 5]; 5] {
     let mut g = [[0.0; 5]; 5];
     let mut total = 0.0;
     for (j, row) in g.iter_mut().enumerate() {
@@ -420,7 +420,7 @@ fn gaussian_5x5() -> [[f64; 5]; 5] {
     g.map(|row| row.map(|v| v / total))
 }
 
-fn smooth(plane: &Plane, g: &[[f64; 5]; 5]) -> Vec<f64> {
+pub(super) fn smooth(plane: &Plane, g: &[[f64; 5]; 5]) -> Vec<f64> {
     let size = plane.size();
     // The 2-D Gaussian factors exactly. Retain f64 through both passes.
     let taps: [f64; 5] = std::array::from_fn(|i| g.iter().map(|row| row[i]).sum());
@@ -522,7 +522,7 @@ fn process(
 }
 
 /// Steps (i)–(iii): the full green plane.
-fn green(mosaic: &BayerImage<Interpolation>, itnum: usize, eps: f64) -> Plane {
+pub(super) fn green(mosaic: &BayerImage<Interpolation>, itnum: usize, eps: f64) -> Plane {
     let runs: Vec<(Plane, Vec<f32>)> = [
         (Filter::Ri, (1, 0)),
         (Filter::Ri, (0, 1)),

@@ -33,6 +33,7 @@ For a focused test, select its package and integration-test filename. For exampl
 cargo test -p vkdemosaic-core --test dwi_reference --locked
 cargo test -p vkdemosaic-core --test mlri_reference --locked
 cargo test -p vkdemosaic-core --test residual_reference --release --locked
+cargo test -p vkdemosaic-core --test ari2_reference --release --locked
 cargo test -p vkdemosaic-core --test raw_export --locked
 cargo test -p vkdemosaic --test cli --locked
 ```
@@ -102,6 +103,7 @@ cargo test --workspace --locked -- --nocapture
 | `crates/core/tests/{gdwi,dwi,mlri}_reference.rs` | Independent supplied interpolation results, ramps, CFA patterns, borders, signed headroom, measured samples |
 | `crates/core/tests/data/{gdwi,dwi,mlri}-linear.csv` | Checked-in golden interpolation values; sRGB bypassed for upstream parity |
 | `crates/core/tests/residual_reference.rs`, `data/{mhc,ri,ari}-linear.csv` | Independent MHC/RI/ARI defaults, cache-band boundaries, affine ramps, flat fields, measured samples and signed headroom |
+| `crates/core/tests/ari2_reference.rs`, `data/ari2-linear.csv`, `reference/ari2.py` | Independent adapted MATLAB/IPOL Extended ARI, all patterns, tiny/odd, band boundaries, flat/near-flat, ramps, diagonal/checker, signed/HDR, exact photosites; CPU absolute error 2e-5 |
 | `crates/core/tests/art_reference.rs`, `data/art-blend.csv` | ART Blend golden results and degenerate behavior |
 | `crates/core/tests/color_reference.rs` | Independent NumPy-derived DNG matrix result, WB metadata and custom gamut behavior |
 | `crates/core/tests/raw_dng.rs`, `tests/support/dng.rs` | Generated tiny DNG, linearization, black levels, full sensor/active crop and orientation metadata |

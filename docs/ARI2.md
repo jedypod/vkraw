@@ -1,0 +1,55 @@
+# Extended ARI 2017
+
+`ari2` implements Monno, Kiku, Tanaka and Okutomi's extended adaptive residual
+interpolation (Sensors 2017, 17(12), 2787). `ari` retains the original ICIP 2015
+chroma reconstruction. DWI remains the default. ARI2 uses the corrected
+eleven-iteration ARI green stage, two iterations along both diagonals to recover
+red at blue sites and blue at red sites, then two iterations along both cardinal
+axes to recover chroma at green sites. Each stage selects the minimum-criterion
+iteration per pixel and blends RI and MLRI estimates in both directions.
+
+References: [Sensors paper](https://doi.org/10.3390/s17122787),
+[Jin, Guo and Morel, IPOL 2021](https://www.ipol.im/pub/art/2021/358/), Algorithms
+7–10; the supplied MATLAB `Benchmark/algorithms/ARI2` and official IPOL Python
+implementation. The independent NumPy oracle in `crates/core/tests/reference`
+uses direct stencil sums and independently implements the complete reconstruction.
+
+## Documented corrections and floating-raw conventions
+
+- Preserve the existing ARI correction to the vertical red-line mask.
+- Sum the original red and blue absolute errors (and gradients) symmetrically.
+  The supplied chroma code updates the red sum before adding it to blue,
+  inadvertently computing red + 2×blue for the blue criterion. Algorithms
+  9/10's shared directional criterion is used for both chroma channels.
+- Store selected estimates separately from the evolving iteration states. The
+  supplied MATLAB variables holding selected estimates are overwritten with the
+  next iteration before the criterion comparison. The paper's per-pixel minimum
+  criterion selection is retained across both iterations.
+- Keep signed values and highlight headroom; omit the original 0–255 clipping.
+  Every measured sample is restored exactly.
+- Use `eps = 1e-4/255²` for floating raw, as in existing ARI, rather than the
+  reference's `1e-10` in the 0–255 domain. Weight models by inverse RMS, with
+  RMS floor `1e-3/255`, weight-sum guard `1e-4×255`, criterion guard
+  `1e-10/255³`, and blend guard `1e-32×255³`.
+- Reflect about the outermost photosite without repeating that site, preserving
+  Bayer parity. MATLAB's replicated borders and IPOL's truncated box windows
+  have different edge behavior. Diagonal sums reflect the original source at
+  each composite offset, rather than reflecting an intermediate window sum.
+- Keep image states and tentative estimates in f32, regression and model
+  averaging in f64. The oracle materializes the same image arithmetic boundaries.
+
+## CPU storage and verification
+
+Rectangular and rotated-diagonal window sums use independent 128-row bands.
+Diagonal recurrences rebase every 64 columns. RI guide value moments for the
+two radii are shared between both directions and both chroma channels. MLRI
+guide statistics and both slope-mask energies live for one iteration and are
+shared by red and blue. The stages execute sequentially; their workspace stays
+below the existing green-stage scratch admission of 384 bytes/pixel.
+
+Regenerate fixtures with `python3 crates/core/tests/reference/ari2.py
+crates/core/tests/data/ari2-linear.csv` (NumPy required). Run `cargo test -p
+vkdemosaic-core --test ari2_reference`. Fixtures cover all patterns, tiny and odd
+images, band/cache boundaries, constant and nearly constant guides, ramps,
+diagonal edges, checkerboards and signed/HDR values. The absolute CPU error gate
+is `2e-5`; measured samples must match exactly.

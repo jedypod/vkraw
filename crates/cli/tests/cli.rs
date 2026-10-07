@@ -191,7 +191,7 @@ fn every_new_algorithm_converts_a_dng_and_records_its_name() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
     let source = d.path().join("frame.DNG");
-    for algorithm in ["mhc", "ri", "ari"] {
+    for algorithm in ["mhc", "ri", "ari", "ari2"] {
         let output = d.path().join(format!("{algorithm}.exr"));
         let result = run(&[
             source.as_os_str(),
