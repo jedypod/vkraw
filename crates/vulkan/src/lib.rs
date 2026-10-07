@@ -1,5 +1,6 @@
-//! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Color and transfer remain in core.
+//! Vulkan MHC, DWI/GDWI, RI, MLRI, ARI and ARI2. Color and transfer remain in core.
 mod ari;
+mod ari2;
 mod mhc;
 mod mlri;
 mod profile;
@@ -219,9 +220,9 @@ impl VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
     ) -> Result<u64> {
         let bytes = self.validate_size(size)?;
-        if matches!(algorithm.name(), "mlri" | "ri" | "ari") {
+        if matches!(algorithm.name(), "mlri" | "ri" | "ari" | "ari2") {
             mlri::MlriPipelines::validate_size(&self.device, bytes)?;
-            if matches!(algorithm.name(), "ri" | "ari") {
+            if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
                 let maximum = self.device.limits().max_compute_workgroups_per_dimension as usize;
                 ensure!(
                     size.width.div_ceil(4) <= maximum && size.height.div_ceil(4) <= maximum,
@@ -259,13 +260,19 @@ impl VulkanBackend {
             if algorithm.name() == "mlri" {
                 return self.mlri.execute(self, input, bytes);
             }
-            if matches!(algorithm.name(), "ri" | "ari") {
-                ensure!(self.shader_f64, "RI/ARI Vulkan requires shader f64");
+            if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
+                ensure!(self.shader_f64, "RI/ARI/ARI2 Vulkan requires shader f64");
                 // Keep fast methods free of ARI shader compilation at startup.
                 let pipelines = self
                     .residual
                     .get_or_init(|| residual::ResidualPipelines::new(&self.device));
-                return pipelines.execute(self, input, bytes, algorithm.name() == "ari");
+                return pipelines.execute(
+                    self,
+                    input,
+                    bytes,
+                    algorithm.name() != "ri",
+                    algorithm.name() == "ari2",
+                );
             }
             let input_buffer = self
                 .device
@@ -517,7 +524,7 @@ impl ComputeBackend for VulkanBackend {
     }
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
         matches!(algorithm.name(), "dwi" | "gdwi" | "mlri" | "mhc")
-            || (matches!(algorithm.name(), "ri" | "ari") && self.shader_f64)
+            || (matches!(algorithm.name(), "ri" | "ari" | "ari2") && self.shader_f64)
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         {
@@ -536,10 +543,11 @@ impl ComputeBackend for VulkanBackend {
                 "mlri" => 140,
                 "ri" => 132,
                 "ari" => 212,
+                "ari2" => 220,
                 _ => 36,
             })
             .context("GPU storage estimate overflow")?;
-        if matches!(algorithm.name(), "ri" | "ari") {
+        if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
             // Residual frame buffers are dropped before CPU retry. Reserve the
             // larger of the GPU route (including host Bayer/RGB) and fallback,
             // so ARI's disjoint scratch sets do not block ordinary 8MP frames.
@@ -549,6 +557,7 @@ impl ComputeBackend for VulkanBackend {
                 .context("GPU host estimate overflow")?;
             let fixed = match algorithm.name() {
                 "ri" => 8192,
+                "ari2" => 40960,
                 _ => 32768,
             };
             Ok(cpu.max(
@@ -662,7 +671,7 @@ impl ComputeBackend for AutoBackend {
 mod tests {
     use super::*;
     use vkdemosaic_core::{
-        algorithms::{ARI, GDWI, MHC, MLRI, RI},
+        algorithms::{ARI, ARI2, GDWI, MHC, MLRI, RI},
         image::BayerPattern,
     };
     #[test]
@@ -733,6 +742,7 @@ mod tests {
         assert!(gpu.supports(&MHC));
         assert!(!gpu.supports(&RI));
         assert!(!gpu.supports(&ARI));
+        assert!(!gpu.supports(&ARI2));
         let size = Size::new(5, 5).unwrap();
         let input = BayerImage::new(
             Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),
@@ -775,6 +785,7 @@ mod tests {
             (&MHC, 64),
             (&RI, 128),
             (&ARI, 128),
+            (&ARI2, 128),
         ] {
             let gpu = match pollster::block_on(VulkanBackend::initialize(Some(limit), true)) {
                 Ok(g) => g,

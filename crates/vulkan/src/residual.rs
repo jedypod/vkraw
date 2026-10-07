@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 
 pub(crate) struct ResidualPipelines {
     green: OnceLock<super::ari::GreenFilters>,
+    chroma: OnceLock<super::ari2::ChromaPipelines>,
     layout: wgpu::BindGroupLayout,
     filter: [wgpu::ComputePipeline; 5],
     ri_filter: [wgpu::ComputePipeline; 4],
@@ -95,6 +96,7 @@ impl ResidualPipelines {
         );
         Self {
             green: OnceLock::new(),
+            chroma: OnceLock::new(),
             layout,
             filter,
             ri_filter,
@@ -107,6 +109,7 @@ impl ResidualPipelines {
         input: &BayerImage<Interpolation>,
         bytes: u64,
         ari: bool,
+        ari2: bool,
     ) -> Result<RgbImage<Interpolation>> {
         let device = &backend.device;
         let size = input.size();
@@ -234,7 +237,10 @@ impl ResidualPipelines {
                 finish(&mut stages, pipeline, common, 1);
             }
         }
-        for (output, color) in [(0, 0), (2, 2)] {
+        for (output, color) in (if ari2 { &[][..] } else { &[(0, 0), (2, 2)][..] })
+            .iter()
+            .copied()
+        {
             let mut p = base;
             p[5] = 1;
             p[7] = color;
@@ -276,7 +282,7 @@ impl ResidualPipelines {
                 },
             )
         });
-        let laps = ari.then(|| buffer("shared ARI Laplacians", bytes * 2));
+        let laps = ari.then(|| buffer("shared ARI Laplacians", bytes * if ari2 { 4 } else { 2 }));
         let ri_differences = (!ari).then(|| buffer("RI persistent differences", bytes * 4));
         let selected = buffer("ARI best iteration", if ari { bytes * 2 } else { 16 });
         let accumulation = buffer("ARI weighted green", if ari { bytes * 4 } else { 16 });
@@ -398,6 +404,30 @@ impl ResidualPipelines {
                 (size.width as u32).div_ceil(wx),
                 (size.height as u32).div_ceil(wy),
                 1,
+            );
+        }
+        if ari2 {
+            let allocating = backend.profile_allocation_started();
+            let chroma = self
+                .chroma
+                .get_or_init(|| super::ari2::ChromaPipelines::new(device));
+            backend.record_profile_allocation(allocating);
+            chroma.encode(
+                backend,
+                &mut encoder,
+                super::ari2::Frame {
+                    raw: &mosaic,
+                    green: &rgb[1],
+                    base: &state,
+                    state: &scratch[7],
+                    estimates: &estimates,
+                    scratch: &scratch,
+                    laps: laps.as_ref().unwrap(),
+                    accumulation: &accumulation,
+                    red: &rgb[0],
+                    blue: &rgb[2],
+                },
+                base,
             );
         }
         backend.read_rgb(encoder, [&rgb[0], &rgb[1], &rgb[2]], size, bytes)

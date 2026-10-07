@@ -1,6 +1,6 @@
 # vkdemosaic
 
-Rust camera-raw development utility with CPU and Vulkan MHC/DWI/GDWI/RI/MLRI/ARI processing for
+Rust camera-raw development utility with CPU and Vulkan MHC/DWI/GDWI/RI/MLRI/ARI/ARI2 processing for
 Linux, Windows, and macOS. Log JPEG XL is a subsequent milestone.
 
 Processing: decode/normalize -> interpolation transfer -> demosaic -> inverse
@@ -125,7 +125,7 @@ Additional algorithms cover the speed/quality range:
 | `--algorithm mhc` | Malvar–He–Cutler, 2004 | Fixed 5x5 filters with gains 1/2, 5/8 and 3/4; fused CPU loop and one Vulkan pass. Fastest CPU option; fine edges can show zipper/false-colour artifacts. |
 | `--algorithm ri` | Residual interpolation, ICIP 2013 | 1x11 directional filters, 11x11 chroma filters and Gaussian GBTF combination. CPU f64 running sums; separable Vulkan filters. |
 | `--algorithm ari` | Adaptive residual interpolation, ICIP 2015 | Eleven growing-window RI/MLRI refinements in each axis; per-pixel iteration selection, adaptive blend and cubic chroma residuals. |
-| `--algorithm ari2` | Extended adaptive residual interpolation, Sensors 2017 | The same corrected green stage, then two adaptive diagonal chroma iterations and two horizontal/vertical iterations. CPU implementation; Vulkan support is being added. |
+| `--algorithm ari2` | Extended adaptive residual interpolation, Sensors 2017 | The same corrected green stage, then two adaptive diagonal chroma iterations and two horizontal/vertical iterations. CPU and device-resident native-f64 Vulkan implementation. |
 
 ARI corrects the reference's asymmetric vertical red mask and uses float-raw
 slope epsilon `1e-4/255²`. It implements the original 2015 variant; the Sensors
@@ -134,16 +134,16 @@ slope epsilon `1e-4/255²`. It implements the original 2015 variant; the Sensors
 signed values or headroom, and all preserve measured photosites. The existing
 transfer selector applies to every algorithm; DWI remains the default.
 
-RI and ARI keep their intermediates on the GPU, using one Bayer upload and one
+RI, ARI and ARI2 keep their intermediates on the GPU, using one Bayer upload and one
 RGB readback. Their sensitive covariance/RMS fitting uses native shader f64;
 automatic mode selects CPU when that feature is unavailable. Explicit
 `--backend vulkan` requires it. Models/statistics use packed paired-f32 storage
 between passes, with a maximum binding of 16 bytes/pixel. Cooperative window
 caches and cached Laplacians reduce repeated loads and arithmetic. The device
-buffers plus readback cost 132 bytes/pixel for RI and 172 for ARI. CPU scratch
-bounds are 224 and 384 bytes/pixel; ARI shares reciprocal regression moments and
-uses separable f64 Gaussian smoothing. Admission reserves the larger of the
-active GPU and sequential CPU-fallback workspaces. ARI is marked nonlocal; its
+buffers plus readback cost 132 bytes/pixel for RI, 212 for ARI and 220 for ARI2. CPU scratch
+bounds are 224 and 384 bytes/pixel; ARI shares reciprocal regression moments and both Laplacian slope statistics,
+and uses separable f64 Gaussian smoothing. Admission reserves the larger of the
+active GPU and sequential CPU-fallback workspaces. ARI and ARI2 are marked nonlocal; their
 chained filters are evaluated over the complete image.
 
 Local release measurements on an AMD EPYC 7302P (32 workers) and RTX 3060,

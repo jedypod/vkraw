@@ -1,5 +1,5 @@
 use vkdemosaic_core::{
-    algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
+    algorithms::{ARI, ARI2, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, SRGB},
@@ -32,6 +32,7 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
         &MHC,
         &RI,
         &ARI,
+        &ARI2,
     ] {
         if !gpu.supports(algorithm) {
             assert!(
@@ -70,7 +71,7 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
                                 max = max.max((a - b).abs());
                                 assert!(
                                     (a - b).abs()
-                                        < (if matches!(algorithm.name(), "mlri" | "ari") {
+                                        < (if matches!(algorithm.name(), "mlri" | "ari" | "ari2") {
                                             3e-4
                                         } else {
                                             1e-5
@@ -106,7 +107,7 @@ fn guided_gpu_handles_flat_ramp_and_near_singular_windows() {
         }
     };
     let size = Size::new(43, 39).unwrap();
-    for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &MHC, &RI, &ARI] {
+    for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &MHC, &RI, &ARI, &ARI2] {
         if !gpu.supports(algorithm) {
             assert!(
                 std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),

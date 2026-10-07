@@ -18,7 +18,7 @@ The workspace suite includes CPU processing, CLI integration, and Vulkan tests.
 A missing Vulkan adapter normally skips hardware checks; the optional native
 OpenEXR checks require the Python setting below. Run with `-- --nocapture` to see
 skip messages. A passing default suite alone does not certify either external
-check. The MHC/RI/ARI revision passed 82 local release tests with both checks enabled.
+check. The Extended ARI revision passed 85 local release tests with both checks enabled.
 
 For a machine where only CPU support is needed:
 
@@ -45,14 +45,14 @@ MoltenVK. The suite exercises all four Bayer patterns, both interpolation curves
 small/odd images, borders, measured photosites, flat/ramp images and nearly
 singular guided-filter windows, diagonal edges, checkerboards, dark detail and
 clipped channels. Unit tests force storage-limit failure for each new method
-and disable shader f64 to check RI/ARI CPU fallback while MHC stays supported.
+and disable shader f64 to check RI/ARI/ARI2 CPU fallback while MHC stays supported.
 
 ```sh
 VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --locked -- --nocapture
 ```
 
 Setting `VKDEMOSAIC_REQUIRE_VULKAN` makes unavailable adapters or required
-RI/ARI shader-f64 support fail rather than skip. Hardware validation has used an
+RI/ARI/ARI2 shader-f64 support fail rather than skip. Hardware validation has used an
 NVIDIA RTX 3060; CI's Linux job also
 requires a software Vulkan adapter. This Vulkan algorithm revision has been
 validated locally on the RTX 3060; its remote cross-platform run is deferred to
@@ -60,11 +60,11 @@ conserve Actions usage.
 
 Interpolated-value tolerances, after inverse transfer, are
 `1e-5 * max(1, |reference|)` for MHC/DWI/GDWI/RI and `3e-4 * max(1, |reference|)`
-for MLRI/ARI.
+for MLRI/ARI/ARI2.
 The additional guided-filter numerical stress test uses `1e-4`. Measured samples
 must survive the transfer round trip within `1e-6 * max(1, |sample|)`.
 CPU MLRI uses f64 moment statistics; GPU MLRI uses paired-f32 statistics and
-explicit rounding boundaries. RI/ARI use native f64 fitting and packed paired-f32
+explicit rounding boundaries. RI/ARI/ARI2 use native f64 fitting and packed paired-f32
 intermediates. Interpolated values are not guaranteed bit-identical.
 
 ## Independent OpenEXR validation
@@ -101,7 +101,7 @@ Profiling prints host allocation/upload preparation, encoding/submission,
 mapping/wait, and copying intervals. Mapping/wait includes waiting for GPU
 completion, so do not add it to the GPU timestamp intervals. Frame preparation
 includes parameter and binding construction; MLRI's per-filter bindings are
-constructed during encoding. Cold residual initialization includes shader
+constructed during encoding and charged to allocation/preparation. Cold residual initialization includes shader
 compilation. Optional timestamps separate GPU execution and output copies.
 `None` explicitly means the adapter lacks the relevant timestamp capability.
 Basic timestamp-only adapters report execution and leave copy time unavailable.

@@ -53,3 +53,26 @@ vkdemosaic-core --test ari2_reference`. Fixtures cover all patterns, tiny and od
 images, band/cache boundaries, constant and nearly constant guides, ramps,
 diagonal edges, checkerboards and signed/HDR values. The absolute CPU error gate
 is `2e-5`; measured samples must match exactly.
+
+## Vulkan storage and fallback
+
+ARI2 appends both chroma stages to the corrected green command stream. All
+intermediates remain on device, with one Bayer upload and one RGB readback.
+Reciprocal green fits share nine regression moments, including both masked
+Laplacian slope statistics. Chroma fits share fixed-green value statistics
+between red and blue in each window. Tiny chroma windows use direct sums; the
+larger green windows use cooperative separable caches. Fitting and weighted
+model averaging use native shader f64, with paired-f32 storage between passes.
+
+Stage-specific layouts use at most eight storage bindings. Every binding stays
+within sixteen bytes per pixel. ARI2 reuses the green scratch buffers; its frame
+buffers and readback total 220 bytes/pixel (ARI: 212, RI: 132). Admission includes
+uniform arenas, host Bayer/RGB storage and the larger sequential CPU fallback
+workspace. The retained MHC frame is released before incompatible admission or
+fallback. No shader-f64 support, a binding/dispatch limit, or runtime failure
+selects CPU automatically; explicit Vulkan requests report an error.
+
+Run `VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan`. ARI2's full
+parity gate is `3e-4 * max(1, |reference|)`; stress cases use `1e-4` absolute.
+The existing algorithms retain their stricter tolerances. GPU timestamps are
+available through the opt-in benchmark example documented in `TESTING.md`.
