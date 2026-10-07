@@ -103,7 +103,12 @@ mapping/wait, and copying intervals. Mapping/wait includes waiting for GPU
 completion, so do not add it to the GPU timestamp intervals. Frame preparation
 includes parameter and binding construction; MLRI's per-filter bindings are
 constructed during encoding and charged to allocation/preparation. Cold residual initialization includes shader
-compilation. Optional timestamps separate GPU execution and output copies.
+compilation. Optional timestamps separate GPU execution and output copies, and report each ARI/ARI2
+pass by reconstruction phase, filter kind, direction, iteration and color.
+For full-size GPU experiments, add `--gpu-only` to avoid CPU renders and
+`--dump /external/path/rgb.f32` to retain the cold scene-linear planar RGB result.
+In this mode the reported error compares warm output against the cold GPU output;
+it does not certify CPU parity. Run the required-device tests separately.
 `None` explicitly means the adapter lacks the relevant timestamp capability.
 Basic timestamp-only adapters report execution and leave copy time unavailable.
 Normal processing requests no timestamp features and creates no query buffers.

@@ -190,7 +190,33 @@ impl ChromaPipelines {
             &[frame.base, frame.raw, frame.red, frame.blue],
         );
         backend.record_profile_allocation(allocating);
+        let mut iteration = 0;
         for (kind, pipeline, offset) in stages {
+            let p = parameters[offset as usize / 256];
+            if kind == 0 {
+                iteration = p[9].min(p[10]) - if p[11] == 0 { 2 } else { 0 };
+            }
+            let stamp = backend.profile_stage_started(encoder, || {
+                let name = match kind {
+                    0 => ["fit", "laplacians"][pipeline],
+                    1 => "evaluate",
+                    4 => "output",
+                    _ => [
+                        "initialize",
+                        "errors",
+                        "criterion_horizontal",
+                        "select_refine",
+                        "accumulate",
+                        "blend",
+                    ][pipeline],
+                };
+                format!(
+                    "{}/{}/{}/k{iteration}/rb/{name}",
+                    if p[5] == 2 { "diagonal" } else { "cardinal" },
+                    if p[11] == 0 { "ri" } else { "mlri" },
+                    p[6]
+                )
+            });
             let (shader, bindings) = match kind {
                 0 => (&self.filter[pipeline], &filter),
                 1 => (&self.evaluate, &evaluation),
@@ -205,6 +231,8 @@ impl ChromaPipelines {
             pass.set_pipeline(shader);
             pass.set_bind_group(0, bindings, &[offset]);
             pass.dispatch_workgroups(base[0].div_ceil(16), base[1].div_ceil(16), 1);
+            drop(pass);
+            backend.profile_stage_finished(encoder, stamp);
         }
     }
 }

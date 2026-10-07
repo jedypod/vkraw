@@ -363,7 +363,40 @@ impl ResidualPipelines {
             )
         });
         backend.begin_profiled_encoder(&mut encoder);
+        let mut iteration = 0;
         for stage in stages {
+            let p = parameters[stage.parameters as usize / 256];
+            if stage.paired {
+                iteration = p[9].min(p[10]) - u32::from(p[11] == 0);
+            }
+            let stamp = backend.profile_stage_started(&mut encoder, || {
+                let names = if stage.filter {
+                    &["moments", "fit", "models", "evaluate", "laplacians"][..]
+                } else {
+                    &[
+                        "initialize",
+                        "errors",
+                        "criterion_horizontal",
+                        "select_refine",
+                        "accumulate",
+                        "combine",
+                        "differences",
+                        "gradients_horizontal",
+                        "gradients_vertical",
+                        "combine_ri",
+                        "chroma_horizontal",
+                        "chroma_finish",
+                    ][..]
+                };
+                format!(
+                    "{}/{}/{}/k{iteration}/{}/{}",
+                    if p[5] == 0 { "green" } else { "chroma" },
+                    if p[11] == 0 { "ri" } else { "mlri" },
+                    p[6],
+                    p[7],
+                    names[stage.pipeline]
+                )
+            });
             let (pipeline, bindings) = if stage.paired {
                 (
                     &paired.unwrap().pipelines[stage.pipeline],
@@ -405,6 +438,8 @@ impl ResidualPipelines {
                 (size.height as u32).div_ceil(wy),
                 1,
             );
+            drop(pass);
+            backend.profile_stage_finished(&mut encoder, stamp);
         }
         if ari2 {
             let allocating = backend.profile_allocation_started();

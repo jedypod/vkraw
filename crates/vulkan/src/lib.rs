@@ -6,7 +6,7 @@ mod mlri;
 mod profile;
 mod residual;
 use anyhow::{Context, Result, ensure};
-pub use profile::BenchmarkProfile;
+pub use profile::{BenchmarkProfile, StageTiming};
 use std::{
     sync::{
         Mutex, OnceLock,
@@ -191,6 +191,27 @@ impl VulkanBackend {
     fn profile_allocation_started(&self) -> Option<Instant> {
         self.profiling.then(Instant::now)
     }
+    fn profile_stage_started(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        name: impl FnOnce() -> String,
+    ) -> Option<u32> {
+        if !self.profiling {
+            return None;
+        }
+        self.profile_frame
+            .lock()
+            .expect("profile lock")
+            .as_mut()?
+            .stage(encoder, name())
+    }
+    fn profile_stage_finished(&self, encoder: &mut wgpu::CommandEncoder, end: Option<u32>) {
+        if let Some(end) = end
+            && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_ref()
+        {
+            frame.stamp(encoder, end);
+        }
+    }
     fn record_profile_allocation(&self, start: Option<Instant>) {
         if let Some(start) = start {
             let ms = start.elapsed().as_secs_f64() * 1000.;
@@ -258,8 +279,10 @@ impl VulkanBackend {
         let bytes = self.validate_algorithm_size(size, algorithm)?;
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
-            *self.profile_frame.lock().expect("profile lock") =
-                Some(profile::Frame::new(&self.device));
+            let mut frame = profile::Frame::new(&self.device);
+            frame.profile.processed_pixels = size.pixels();
+            frame.profile.precision = "reference";
+            *self.profile_frame.lock().expect("profile lock") = Some(frame);
         }
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -418,9 +441,7 @@ impl VulkanBackend {
         {
             frame.profile.host_allocation_upload_ms += allocation_ms;
             frame.stamp(&mut encoder, 1);
-            if frame.encoder_timestamps {
-                frame.stamp(&mut encoder, 2);
-            }
+            frame.stamp(&mut encoder, 2);
         }
         for (i, p) in planes.into_iter().enumerate() {
             encoder.copy_buffer_to_buffer(p, 0, readback, bytes * i as u64, bytes);
@@ -428,13 +449,11 @@ impl VulkanBackend {
         if self.profiling
             && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
         {
-            if frame.encoder_timestamps {
-                frame.stamp(&mut encoder, 3);
-            }
+            frame.stamp(&mut encoder, 3);
             if let Some((queries, resolved, mapped)) = &frame.timestamps {
-                let count = if frame.encoder_timestamps { 4 } else { 2 };
+                let count = frame.query_count();
                 encoder.resolve_query_set(queries, 0..count, resolved, 0);
-                encoder.copy_buffer_to_buffer(resolved, 0, mapped, 0, 32);
+                encoder.copy_buffer_to_buffer(resolved, 0, mapped, 0, u64::from(count) * 8);
             }
         }
         let submission = self.queue.submit([encoder.finish()]);
@@ -480,6 +499,10 @@ impl VulkanBackend {
                 let period = self.queue.get_timestamp_period() as f64 / 1e6;
                 frame.profile.gpu_execution_ms =
                     Some(ticks[1].wrapping_sub(ticks[0]) as f64 * period);
+                for (i, stage) in frame.profile.stages.iter_mut().enumerate() {
+                    stage.gpu_ms =
+                        Some(ticks[5 + 2 * i].wrapping_sub(ticks[4 + 2 * i]) as f64 * period);
+                }
                 if frame.encoder_timestamps {
                     frame.profile.gpu_copies_ms =
                         Some(ticks[3].wrapping_sub(ticks[2]) as f64 * period);
@@ -620,7 +643,11 @@ fn device_working_bytes(
             _ => 36,
         })
         .context("GPU storage estimate overflow")?;
-    let profile_bytes = if profiling { 128 } else { 0 };
+    let profile_bytes = if profiling {
+        profile::RESERVED_BYTES
+    } else {
+        0
+    };
     let fixed = match algorithm.name() {
         "ri" => 8192,
         "ari" => 32768,
@@ -1020,7 +1047,7 @@ mod tests {
                 assert!(gpu >= 16 * size.pixels() + 8192);
                 assert_eq!(
                     frame_working_bytes(size, algorithm, true).unwrap(),
-                    gpu + 128
+                    gpu + profile::RESERVED_BYTES
                 );
                 if size.pixels() == 1 {
                     assert_eq!(auto, gpu); // Fixed allocations dominate tiny frames.
@@ -1121,6 +1148,48 @@ mod tests {
         gpu.demosaic(&MHC, &input).unwrap();
         gpu.working_bytes(size, &GDWI).unwrap();
         assert!(gpu.mhc_workspace.lock().unwrap().is_none());
+    }
+    #[test]
+    fn ari2_profiling_covers_all_stages_without_changing_output() {
+        let gpu = match VulkanBackend::new_profiled() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{error:#}"
+                );
+                return;
+            }
+        };
+        if !gpu.supports(&ARI2) {
+            return;
+        }
+        let size = Size::new(17, 19).unwrap();
+        let input = BayerImage::new(
+            Plane::from_fn(size, |x, y| 0.1 + ((x * 7 + y * 3) % 23) as f32 * 0.02),
+            BayerPattern::Grbg,
+        )
+        .unwrap();
+        let expected = CpuBackend.demosaic(&ARI2, &input).unwrap();
+        let actual = gpu.demosaic(&ARI2, &input).unwrap();
+        for (a, b) in actual
+            .planes()
+            .iter()
+            .flat_map(|p| p.data())
+            .zip(expected.planes().iter().flat_map(|p| p.data()))
+        {
+            assert!((a - b).abs() < 1e-4 * b.abs().max(1.));
+        }
+        let profile = gpu.last_benchmark_profile().unwrap();
+        assert_eq!(profile.stages.len(), 622);
+        assert_eq!(profile.processed_pixels, size.pixels());
+        for phase in ["green/ri", "green/mlri", "diagonal/ri", "cardinal/mlri"] {
+            assert!(profile.stages.iter().any(|s| s.name.starts_with(phase)));
+        }
+        if let Some(total) = profile.gpu_execution_ms {
+            let sum: f64 = profile.stages.iter().map(|s| s.gpu_ms.unwrap()).sum();
+            assert!(sum >= 0. && sum <= total * 1.01);
+        }
     }
     #[test]
     fn missing_shader_f64_keeps_mhc_on_gpu_and_falls_back_for_ri_ari() {
