@@ -22,6 +22,12 @@ pub trait DemosaicAlgorithm: Send + Sync {
         &[]
     }
     fn requirements(&self) -> Requirements;
+    /// Complete dependency radius, including chained passes and iteration
+    /// selection. Algorithms without a proven finite bound remain untiled.
+    fn tiling_radius(&self) -> Option<usize> {
+        let requirements = self.requirements();
+        requirements.local.then_some(requirements.radius)
+    }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>>;
 }
 
@@ -29,6 +35,15 @@ pub trait ComputeBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool;
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize>;
+    /// Binding, dispatch and optional device-memory limits. Core tiling uses
+    /// this independently of the complete pipeline's host-memory reservation.
+    fn validate_frame(&self, _: Size, _: &dyn DemosaicAlgorithm) -> Result<()> {
+        Ok(())
+    }
+    /// Only resource failures may be retried using smaller tiles.
+    fn is_memory_error(&self, _: &anyhow::Error) -> bool {
+        false
+    }
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,

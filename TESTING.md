@@ -34,6 +34,7 @@ cargo test -p vkdemosaic-core --test dwi_reference --locked
 cargo test -p vkdemosaic-core --test mlri_reference --locked
 cargo test -p vkdemosaic-core --test residual_reference --release --locked
 cargo test -p vkdemosaic-core --test ari2_reference --release --locked
+cargo test -p vkdemosaic-core --test tiling --release --locked
 cargo test -p vkdemosaic-core --test raw_export --locked
 cargo test -p vkdemosaic --test cli --locked
 ```
@@ -111,6 +112,20 @@ not a measurement. Fixed uniforms, tiny dummy bindings and profiling buffers
 are also reserved, including on tiny images. Keep camera frames and
 benchmark outputs outside Git. See [local measurements](docs/PERFORMANCE.md).
 
+The Vulkan arithmetic regressions reproduce the original 6064×4042 RI frame
+estimate and admit a 46 MP frame under 4 GiB for every algorithm using native
+tiling, including CPU fallback. They also cover fixed buffers on tiny residual
+frames. The required-device suite compares full versus tiled Vulkan output and
+forces the GPU cap while checking that automatic mode stays on GPU. Run
+`VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --lib tiling --release --locked -- --nocapture`.
+See [tiling validation and bounds](docs/TILING.md).
+
+Core tiling parity covers every algorithm in both transfer domains, odd phases,
+image borders, adaptive-filter chains, signed/HDR and near-flat data, exact
+photosites, workspace bounds and bounded allocation retries. The CLI test uses
+an internally generated 201×199 DNG to compare full-frame and memory-constrained
+float/PIZ EXRs, including orientation, and rejects an impossible host budget.
+
 On Windows, use the environment's `Scripts/python.exe` and PowerShell settings:
 
 ```powershell
@@ -127,6 +142,7 @@ cargo test --workspace --locked -- --nocapture
 | `crates/core/tests/data/{gdwi,dwi,mlri}-linear.csv` | Checked-in golden interpolation values; sRGB bypassed for upstream parity |
 | `crates/core/tests/residual_reference.rs`, `data/{mhc,ri,ari}-linear.csv` | Independent MHC/RI/ARI defaults, cache-band boundaries, affine ramps, flat fields, measured samples and signed headroom |
 | `crates/core/tests/ari2_reference.rs`, `data/ari2-linear.csv`, `reference/ari2.py` | Independent adapted MATLAB/IPOL Extended ARI, all patterns, tiny/odd, band boundaries, flat/near-flat, ramps, diagonal/checker, signed/HDR, exact photosites; CPU absolute error 2e-5 |
+| `crates/core/tests/tiling.rs`, `crates/cli/tests/cli.rs` | All-algorithm halo/seam parity, CFA phases, both transfer domains, bounded memory/retries and whole-CLI EXR equivalence |
 | `crates/core/tests/art_reference.rs`, `data/art-blend.csv` | ART Blend golden results and degenerate behavior |
 | `crates/core/tests/color_reference.rs` | Independent NumPy-derived DNG matrix result, WB metadata and custom gamut behavior |
 | `crates/core/tests/raw_dng.rs`, `tests/support/dng.rs` | Generated tiny DNG, linearization, black levels, full sensor/active crop and orientation metadata |

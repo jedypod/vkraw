@@ -57,6 +57,13 @@ impl DemosaicAlgorithm for Ari {
         let blue = red_blue(input, &green, 2, 5, eps);
         RgbImage::from_planes([red, green, blue])
     }
+    fn tiling_radius(&self) -> Option<usize> {
+        // Eleven MLRI refinements: 1 + sum(2*(4+k)+2+1) = 232.
+        // Last criterion reaches 234; chroma adds 2+2*5+3 = 15.
+        // All selection and blending is per-pixel; 256 conservatively covers
+        // the complete dependency chain despite the historical nonlocal flag.
+        Some(256)
+    }
 }
 struct State {
     green: Plane,

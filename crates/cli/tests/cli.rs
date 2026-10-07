@@ -18,6 +18,80 @@ fn raw(root: &Path, name: &str) {
     fs::write(path, dng::fixture()).unwrap();
 }
 #[test]
+fn memory_constrained_ri_batch_tiles_and_matches_the_full_frame_exr() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("frame.DNG");
+    fs::write(&input, dng::fixture_with_size(201, 199)).unwrap();
+    let baseline = root.path().join("full.exr");
+    let tiled = root.path().join("tiled.exr");
+    for (output, budget) in [(&baseline, "4GiB"), (&tiled, "16MiB")] {
+        let result = run(&[
+            input.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "--backend".as_ref(),
+            "cpu".as_ref(),
+            "--algorithm".as_ref(),
+            "ri".as_ref(),
+            "--memory-limit".as_ref(),
+            budget.as_ref(),
+            "--encode-blocks".as_ref(),
+            "1".as_ref(),
+            "--compression".as_ref(),
+            "piz".as_ref(),
+            "--sample-type".as_ref(),
+            "float".as_ref(),
+            "--demosaic-transfer".as_ref(),
+            "linear".as_ref(),
+            "--white-balance".as_ref(),
+            "none".as_ref(),
+            "--highlight".as_ref(),
+            "off".as_ref(),
+            "--threads".as_ref(),
+            "2".as_ref(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(log.contains("cpu ri tiling:"), budget == "16MiB", "{log}");
+    }
+    let read = |path: &Path| {
+        exr::prelude::read_first_rgba_layer_from_file(
+            path,
+            |size, _| (size.width(), vec![[0f32; 4]; size.width() * size.height()]),
+            |pixels, position, rgb: (f32, f32, f32, f32)| {
+                pixels.1[position.y() * pixels.0 + position.x()] = [rgb.0, rgb.1, rgb.2, rgb.3]
+            },
+        )
+        .unwrap()
+        .layer_data
+        .channel_data
+        .pixels
+        .1
+    };
+    for (a, b) in read(&baseline).iter().zip(read(&tiled)) {
+        for (a, b) in a.iter().zip(b) {
+            assert!((a - b).abs() < 1e-5);
+        }
+    }
+    let impossible = run(&[
+        input.as_os_str(),
+        "-o".as_ref(),
+        root.path().join("impossible.exr").as_os_str(),
+        "--backend".as_ref(),
+        "cpu".as_ref(),
+        "--algorithm".as_ref(),
+        "ri".as_ref(),
+        "--memory-limit".as_ref(),
+        "1MiB".as_ref(),
+    ]);
+    assert!(!impossible.status.success());
+    assert!(!root.path().join("impossible.exr").exists());
+}
+#[test]
 fn default_invocation_converts_a_recursive_tree_to_readable_half_exr() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("2026");

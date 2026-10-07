@@ -135,16 +135,21 @@ signed values or headroom, and all preserve measured photosites. The existing
 transfer selector applies to every algorithm; DWI remains the default.
 
 RI, ARI and ARI2 keep their intermediates on the GPU, using one Bayer upload and one
-RGB readback. Their sensitive covariance/RMS fitting uses native shader f64;
+RGB readback per full frame or halo tile. Their sensitive covariance/RMS fitting uses native shader f64;
 automatic mode selects CPU when that feature is unavailable. Explicit
 `--backend vulkan` requires it. Models/statistics use packed paired-f32 storage
 between passes, with a maximum binding of 16 bytes/pixel. Cooperative window
 caches and cached Laplacians reduce repeated loads and arithmetic. The device
 buffers plus readback cost 132 bytes/pixel for RI, 212 for ARI and 220 for ARI2. CPU scratch
 bounds are 224 and 384 bytes/pixel; ARI shares reciprocal regression moments and both Laplacian slope statistics,
-and uses separable f64 Gaussian smoothing. Admission reserves the larger of the
-active GPU and sequential CPU-fallback workspaces. ARI and ARI2 are marked nonlocal; their
-chained filters are evaluated over the complete image.
+and uses separable f64 Gaussian smoothing. Explicit `--backend vulkan` admission
+reserves the GPU route including host Bayer/RGB buffers; `--backend auto` reserves
+the larger of the active GPU and sequential CPU-fallback workspaces. Native
+tiling reduces these workspaces when needed. For example, the untiled minimum
+for a 6064×4042 RI frame is about 3.59 GiB with explicit Vulkan and a single encoder
+block, versus 5.69 GiB with automatic CPU fallback; automatic mode tiles that
+frame to fit the default 4 GiB budget. All seven algorithms support halo tiles,
+including conservative bounds for ARI's and ARI2's chained filters.
 
 Repeated matched 1024×768 benchmarks measured about 20% faster MLRI CPU
 processing, 13–14% faster ARI Vulkan processing and 33–45% faster MHC Vulkan
@@ -202,8 +207,14 @@ Decode, processing, and encoding overlap through bounded queues. A frame's
 reservation lasts until writing completes. Both the 4 GiB default memory budget
 and eight-frame default limit apply together. Estimates cover source storage,
 decoder samples, planar processing buffers, algorithm scratch, and codec allowances.
-Unknown dimensions reserve the whole budget exclusively; oversized processing
-sets are rejected. The budget measures reserved pipeline storage, not a strict RSS
+Unknown dimensions reserve the whole budget exclusively. Oversized demosaic
+workspaces automatically use sequential halo tiles on CPU or Vulkan, retaining
+the current precision and measured photosites. Binding/dispatch limits also
+trigger GPU tiling. `--gpu-memory-limit 1GiB` optionally caps device buffers and
+readback separately; it does not include host images or driver overhead. Allocation
+failures retry smaller GPU tiles before automatic CPU fallback. Frames whose
+full host images, minimum halo and codec allowance cannot fit are still rejected.
+See [tiling and memory limits](docs/TILING.md). The budget measures reserved pipeline storage, not a strict RSS
 cap: rawler's parser/decoder temporaries, memory mappings, allocator behavior,
 Rayon stacks, runtime libraries, and operating-system caches can add overhead.
 Decode probing also allocates third-party metadata before frame admission.

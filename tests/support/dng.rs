@@ -12,10 +12,24 @@ fn rationals(values: &[(i32, i32)]) -> Vec<u8> {
         .collect()
 }
 pub fn fixture() -> Vec<u8> {
+    fixture_with_size(5, 5)
+}
+pub fn fixture_with_size(width: u32, height: u32) -> Vec<u8> {
+    assert!(width > 1 && height > 1);
+    let delta_h = if width == 5 {
+        rationals(&[(0, 4), (1, 4), (-1, 4), (2, 4)])
+    } else {
+        rationals(&vec![(0, 1); width as usize - 1])
+    };
+    let delta_v = if height == 5 {
+        rationals(&[(0, 1), (1, 1), (0, 1), (2, 1)])
+    } else {
+        rationals(&vec![(0, 1); height as usize - 1])
+    };
     let mut tags = vec![
         (254, 4, 1, longs(&[0])),
-        (256, 4, 1, longs(&[5])),
-        (257, 4, 1, longs(&[5])),
+        (256, 4, 1, longs(&[width])),
+        (257, 4, 1, longs(&[height])),
         (258, 3, 1, words(&[16])),
         (259, 3, 1, words(&[1])),
         (262, 3, 1, words(&[32803])),
@@ -24,8 +38,8 @@ pub fn fixture() -> Vec<u8> {
         (273, 4, 1, longs(&[0])),
         (274, 3, 1, words(&[6])),
         (277, 3, 1, words(&[1])),
-        (278, 4, 1, longs(&[5])),
-        (279, 4, 1, longs(&[50])),
+        (278, 4, 1, longs(&[height])),
+        (279, 4, 1, longs(&[2 * width * height])),
         (33421, 3, 2, words(&[2, 2])),
         (33422, 1, 4, vec![0, 1, 1, 2]),
         (50706, 1, 4, vec![1, 4, 0, 0]),
@@ -45,11 +59,11 @@ pub fn fixture() -> Vec<u8> {
             4,
             rationals(&[(64, 1), (65, 1), (66, 1), (67, 1)]),
         ),
-        (50715, 10, 4, rationals(&[(0, 4), (1, 4), (-1, 4), (2, 4)])),
-        (50716, 10, 4, rationals(&[(0, 1), (1, 1), (0, 1), (2, 1)])),
+        (50715, 10, width - 1, delta_h),
+        (50716, 10, height - 1, delta_v),
         (50717, 4, 1, longs(&[8191])),
         (50719, 4, 2, longs(&[0, 0])),
-        (50720, 4, 2, longs(&[4, 4])),
+        (50720, 4, 2, longs(&[width - 1, height - 1])),
         (
             50721,
             10,
@@ -68,7 +82,7 @@ pub fn fixture() -> Vec<u8> {
         ),
         (50728, 5, 3, rationals(&[(1, 2), (1, 1), (2, 3)])),
         (50778, 3, 1, words(&[21])),
-        (50829, 4, 4, longs(&[1, 1, 5, 5])),
+        (50829, 4, 4, longs(&[1, 1, height, width])),
     ];
     tags.sort_by_key(|t| t.0);
     let count = tags.len();
@@ -80,7 +94,7 @@ pub fn fixture() -> Vec<u8> {
         let slot = 10 + i * 12;
         file[slot..slot + 2].copy_from_slice(&(tag as u16).to_le_bytes());
         file[slot + 2..slot + 4].copy_from_slice(&(kind as u16).to_le_bytes());
-        file[slot + 4..slot + 8].copy_from_slice(&(count as u32).to_le_bytes());
+        file[slot + 4..slot + 8].copy_from_slice(&count.to_le_bytes());
         if tag == 273 {
             strip_slot = slot + 8;
         }
@@ -97,6 +111,10 @@ pub fn fixture() -> Vec<u8> {
     }
     let strip_offset = file.len() as u32;
     file[strip_slot..strip_slot + 4].copy_from_slice(&strip_offset.to_le_bytes());
-    file.extend(words(&(0..25u16).map(|i| 16 + i * 211).collect::<Vec<_>>()));
+    file.extend(words(
+        &(0..width * height)
+            .map(|i| 16 + (i % 25) as u16 * 211)
+            .collect::<Vec<_>>(),
+    ));
     file
 }

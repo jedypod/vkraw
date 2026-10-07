@@ -78,6 +78,8 @@ struct Cli {
     encode_blocks: Option<usize>,
     #[arg(long,default_value="4GiB",value_parser=inputs::bytes)]
     memory_limit: usize,
+    #[arg(long, value_parser=inputs::bytes, conflicts_with="raw_bayer", help="Maximum GPU buffers/readback per tile; default uses frame budget and device limits")]
+    gpu_memory_limit: Option<usize>,
     #[arg(long, default_value_t = 8)]
     max_inflight: usize,
     #[arg(long, help = "CPU workers; default uses all available logical threads")]
@@ -174,11 +176,25 @@ fn convert(c: Cli) -> Result<()> {
     }
     let cancellation = schedule.cancellation.clone();
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
-    let backend = select_backend(if raw_bayer.is_some() {
-        "cpu"
-    } else {
-        &c.backend
-    })?;
+    ensure!(
+        c.gpu_memory_limit.is_none_or(|limit| limit > 0),
+        "GPU memory limit must be positive"
+    );
+    ensure!(
+        c.gpu_memory_limit.is_none() || c.backend != "cpu",
+        "--gpu-memory-limit requires auto or vulkan backend"
+    );
+    let backend = select_backend(
+        if raw_bayer.is_some() {
+            "cpu"
+        } else {
+            &c.backend
+        },
+        c.gpu_memory_limit,
+    )?;
+    if let Some(limit) = c.gpu_memory_limit {
+        eprintln!("GPU tile budget: {} MiB", limit / 1048576);
+    }
     eprintln!(
         "{} frames, {skipped} skipped; {}, {} threads, {} MiB budget, {} in flight; encoder blocks {}",
         jobs.len(),
@@ -236,18 +252,29 @@ fn print_frame(frame: &scheduling::FrameReport) {
         Err(e) => eprintln!("{}: {e:#}", frame.job.input.display()),
     }
 }
-fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
+fn select_backend(
+    name: &str,
+    gpu_memory_limit: Option<usize>,
+) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
     if name == "cpu" {
         return Ok(Box::new(vkdemosaic_core::backend::CpuBackend));
     }
     #[cfg(feature = "vulkan")]
     {
         if name == "vulkan" {
-            let gpu = vkdemosaic_vulkan::VulkanBackend::new()?;
+            let mut gpu = vkdemosaic_vulkan::VulkanBackend::new()?;
+            if let Some(limit) = gpu_memory_limit {
+                gpu = gpu.with_memory_limit(limit)?;
+            }
             eprintln!("Vulkan adapter: {}", gpu.adapter_name());
             return Ok(Box::new(gpu));
         }
-        let auto = vkdemosaic_vulkan::AutoBackend::new();
+        let mut auto = vkdemosaic_vulkan::AutoBackend::new();
+        if let Some(limit) = gpu_memory_limit
+            && let Some(gpu) = auto.gpu.take()
+        {
+            auto.gpu = Some(gpu.with_memory_limit(limit)?);
+        }
         if let Some(gpu) = &auto.gpu {
             eprintln!("Vulkan adapter: {}", gpu.adapter_name());
         }
@@ -255,6 +282,10 @@ fn select_backend(name: &str) -> Result<Box<dyn vkdemosaic_core::backend::Comput
     }
     #[cfg(not(feature = "vulkan"))]
     {
+        ensure!(
+            gpu_memory_limit.is_none(),
+            "this binary was built without Vulkan support"
+        );
         ensure!(
             name != "vulkan",
             "this binary was built without Vulkan support"
@@ -319,6 +350,7 @@ mod tests {
         let defaults = Cli::try_parse_from(["vkdemosaic", "frame.DNG"]).unwrap();
         assert_eq!(defaults.algorithm, "dwi");
         assert_eq!(defaults.encode_blocks, None);
+        assert_eq!(defaults.gpu_memory_limit, None);
         assert_eq!(
             defaults.memory_limit,
             ScheduleOptions::default().memory_limit
@@ -336,12 +368,15 @@ mod tests {
             "1GiB",
             "--max-inflight",
             "12",
+            "--gpu-memory-limit",
+            "512MiB",
         ])
         .unwrap();
         assert_eq!(explicit.encode_blocks, Some(16));
         assert_eq!(explicit.memory_limit, 1024 * 1024 * 1024);
         assert_eq!(explicit.max_inflight, 12);
         assert_eq!(explicit.threads, Some(8));
+        assert_eq!(explicit.gpu_memory_limit, Some(512 * 1024 * 1024));
     }
     #[test]
     fn help_lists_registered_choices_without_subcommands() {

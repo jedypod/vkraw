@@ -6,6 +6,7 @@ use crate::{
     encoding::{self, ExrSettings},
     image::Size,
     raw,
+    tiling::MemoryLimitedBackend,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -134,8 +135,6 @@ pub fn estimate(
     settings: &ExrSettings,
     backend: &dyn ComputeBackend,
 ) -> Result<usize> {
-    // Raw decoder storage, normalized mosaic + output + algorithm scratch,
-    // source map / compressed input allowance, and codec / metadata allowances.
     let working = if options.raw_bayer.is_some() {
         size.pixels()
             .checked_mul(4)
@@ -143,6 +142,19 @@ pub fn estimate(
     } else {
         backend.working_bytes(size, options.algorithm)?
     };
+    overhead(size, file_bytes, options, settings)?
+        .checked_add(working)
+        .context("resource estimate overflows")
+}
+
+fn overhead(
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+) -> Result<usize> {
+    // Decoder storage, transfer/highlight scratch, compressed source, codec
+    // and metadata allowances. Mosaic/RGB/algorithm workspace is separate.
     let extra = if options.raw_bayer.is_some() {
         0
     } else {
@@ -163,7 +175,6 @@ pub fn estimate(
         .allowance(size, settings.block_limit(size, threads)?)?;
     size.pixels()
         .checked_mul(per_pixel)
-        .and_then(|n| n.checked_add(working))
         .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
         .and_then(|n| n.checked_add(codec_bytes))
         .and_then(|n| n.checked_add(8 * 1024 * 1024))
@@ -184,7 +195,20 @@ fn resolve_frame_settings(
     let limit = settings.block_limit(size, schedule.threads)?;
     let mut resolved = settings.clone();
     resolved.parallel_blocks = Some(1);
-    let minimum = estimate(size, file_bytes, options, &resolved, backend)?;
+    let mut workspace_settings = resolved.clone();
+    if settings.parallel_blocks.is_some() {
+        workspace_settings.parallel_blocks = Some(limit);
+    }
+    let backend = MemoryLimitedBackend {
+        inner: backend,
+        workspace_limit: schedule.memory_limit.saturating_sub(overhead(
+            size,
+            file_bytes,
+            options,
+            &workspace_settings,
+        )?),
+    };
+    let minimum = estimate(size, file_bytes, options, &resolved, &backend)?;
     let blocks = if settings.parallel_blocks.is_some() {
         limit
     } else {
@@ -311,12 +335,36 @@ pub fn run_with_progress(
                         "decoded frame requires {actual} bytes; admitted estimate was {}",
                         lease.bytes
                     );
-                    Ok((frame, lease, start.elapsed(), frame_settings))
+                    let workspace_limit =
+                        schedule
+                            .memory_limit
+                            .min(lease.bytes)
+                            .saturating_sub(overhead(
+                                frame.mosaic.size(),
+                                file_bytes,
+                                options,
+                                &frame_settings,
+                            )?);
+                    Ok((
+                        frame,
+                        lease,
+                        start.elapsed(),
+                        frame_settings,
+                        workspace_limit,
+                    ))
                 });
                 match decoded {
-                    Ok((frame, lease, decode_time, frame_settings)) => {
+                    Ok((frame, lease, decode_time, frame_settings, workspace_limit)) => {
                         if decoded_tx
-                            .send((index, job, frame, lease, decode_time, frame_settings))
+                            .send((
+                                index,
+                                job,
+                                frame,
+                                lease,
+                                decode_time,
+                                frame_settings,
+                                workspace_limit,
+                            ))
                             .is_err()
                         {
                             break;
@@ -329,10 +377,16 @@ pub fn run_with_progress(
         let tx = report_tx.clone();
         let failure = &record_failure;
         scope.spawn(move || {
-            for (index, job, frame, lease, decode_time, frame_settings) in decoded_rx {
+            for (index, job, frame, lease, decode_time, frame_settings, workspace_limit) in
+                decoded_rx
+            {
                 let developed = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
-                    pool.install(|| develop::develop(frame, options, backend))
+                    let limited = MemoryLimitedBackend {
+                        inner: backend,
+                        workspace_limit,
+                    };
+                    pool.install(|| develop::develop(frame, options, &limited))
                 });
                 match developed {
                     Ok(frame) => {
@@ -515,6 +569,21 @@ mod tests {
         assert_eq!(resolved.parallel_blocks, Some(1));
         assert_eq!(bytes, schedule.memory_limit);
         schedule.memory_limit -= 1;
+        let (_, bytes) = resolve_frame_settings(
+            size,
+            24 * 1024 * 1024,
+            &options,
+            &settings,
+            &schedule,
+            4,
+            &CpuBackend,
+        )
+        .unwrap();
+        // A budget just below the full-frame minimum now tiles demosaic
+        // scratch instead of rejecting a frame that can fit smaller work.
+        assert!(bytes <= schedule.memory_limit);
+        schedule.memory_limit =
+            overhead(size, 24 * 1024 * 1024, &options, &resolved).unwrap() + size.pixels() * 16;
         let (_, bytes) = resolve_frame_settings(
             size,
             24 * 1024 * 1024,

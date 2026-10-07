@@ -9,4 +9,5 @@ pub mod highlight;
 pub mod image;
 pub mod raw;
 pub mod scheduling;
+pub mod tiling;
 pub mod transfer;

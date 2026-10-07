@@ -63,6 +63,14 @@ impl DemosaicAlgorithm for Ari2 {
         let [red, blue] = Stage::new(input, &green, false).run(&diagonal);
         RgbImage::from_planes([red, green, blue])
     }
+    fn tiling_radius(&self) -> Option<usize> {
+        // ARI green reaches 234. Each chroma stage has two refinements;
+        // diagonal windows reach rx+ry, with two window reductions, a
+        // two-pixel Laplacian, residual neighbours and criterion smoothing.
+        // Conservative composition: green 234 + diagonal 26 + axial 19 = 279.
+        // 320 leaves additional headroom; no stage performs global reduction.
+        Some(320)
+    }
 }
 
 struct Stage<'a> {

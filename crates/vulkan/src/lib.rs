@@ -17,6 +17,7 @@ use std::{
 use vkdemosaic_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, Interpolation, Plane, RgbImage, Size},
+    tiling::MemoryLimitedBackend,
 };
 use wgpu::util::DeviceExt;
 
@@ -34,10 +35,18 @@ pub struct VulkanBackend {
     adapter_name: String,
     serial: Mutex<()>,
     profiling: bool,
+    memory_limit: Option<usize>,
     profile_frame: Mutex<Option<profile::Frame>>,
     last_profile: Mutex<Option<BenchmarkProfile>>,
 }
 impl VulkanBackend {
+    /// Cap device buffers/readback separately from full-frame host storage.
+    /// The scheduler's common tiling layer adapts frames to this limit.
+    pub fn with_memory_limit(mut self, bytes: usize) -> Result<Self> {
+        ensure!(bytes > 0, "GPU memory limit must be positive");
+        self.memory_limit = Some(bytes);
+        Ok(self)
+    }
     pub fn new() -> Result<Self> {
         pollster::block_on(Self::initialize(None, true))
     }
@@ -158,6 +167,7 @@ impl VulkanBackend {
             adapter_name: info.name,
             serial: Mutex::new(()),
             profiling,
+            memory_limit: None,
             profile_frame: Mutex::new(None),
             last_profile: Mutex::new(None),
         })
@@ -364,9 +374,11 @@ impl VulkanBackend {
             frame.profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
             *self.last_profile.lock().expect("profile lock") = Some(frame.profile);
         }
-        if let Some(e) = validation.or(memory) {
+        // Failed allocations can also invalidate downstream bindings. Keep
+        // the typed memory error so tiling can reduce the failed workspace.
+        if let Some(e) = memory.or(validation) {
             self.release_mhc_workspace();
-            anyhow::bail!("Vulkan execution failed: {e}");
+            return Err(anyhow::Error::new(e).context("Vulkan execution failed"));
         }
         if operation.is_err() {
             self.release_mhc_workspace();
@@ -527,46 +539,26 @@ impl ComputeBackend for VulkanBackend {
                 cache.take();
             }
         }
-        let cpu = CpuBackend.working_bytes(size, algorithm)?;
-        let gpu = size
-            .pixels()
-            .checked_mul(match algorithm.name() {
-                "mlri" => 140,
-                "ri" => 132,
-                "ari" => 212,
-                "ari2" => 220,
-                _ => 36,
-            })
-            .context("GPU storage estimate overflow")?;
-        let profile_bytes = if self.profiling { 128 } else { 0 };
-        if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
-            // Residual frame buffers are dropped before CPU retry. Reserve the
-            // larger of the GPU route (including host Bayer/RGB) and fallback,
-            // so ARI's disjoint scratch sets do not block ordinary 8MP frames.
-            let host = size
-                .pixels()
-                .checked_mul(16)
-                .context("GPU host estimate overflow")?;
-            let fixed = match algorithm.name() {
-                "ri" => 8192,
-                "ari2" => 40960,
-                _ => 32768,
-            };
-            Ok(cpu.max(
-                gpu.checked_add(host)
-                    .and_then(|v| v.checked_add(fixed + profile_bytes))
-                    .context("GPU workspace overflow")?,
-            ))
-        } else {
-            let fixed = match algorithm.name() {
-                "mlri" => 2048,
-                "mhc" => 24, // CFA uniform and two four-byte dummy bindings.
-                _ => 16,
-            };
-            cpu.checked_add(gpu)
-                .and_then(|v| v.checked_add(fixed + profile_bytes))
-                .context("GPU workspace overflow")
+        frame_working_bytes(size, algorithm, self.profiling)
+    }
+    fn validate_frame(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<()> {
+        ensure!(
+            self.supports(algorithm),
+            "Vulkan does not support {}",
+            algorithm.name()
+        );
+        self.validate_algorithm_size(size, algorithm)?;
+        if let Some(limit) = self.memory_limit {
+            let bytes = device_working_bytes(size, algorithm, self.profiling)?;
+            ensure!(
+                bytes <= limit,
+                "GPU frame requires {bytes} bytes, exceeding GPU memory limit {limit}"
+            );
         }
+        Ok(())
+    }
+    fn is_memory_error(&self, error: &anyhow::Error) -> bool {
+        is_gpu_memory_error(error)
     }
 
     fn demosaic(
@@ -579,8 +571,66 @@ impl ComputeBackend for VulkanBackend {
             "Vulkan does not support {}",
             algorithm.name()
         );
+        self.validate_frame(input.size(), algorithm)?;
         self.execute(algorithm, input)
     }
+}
+
+fn is_gpu_memory_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<wgpu::Error>(),
+        Some(wgpu::Error::OutOfMemory { .. })
+    )
+}
+
+fn frame_working_bytes(
+    size: Size,
+    algorithm: &dyn DemosaicAlgorithm,
+    profiling: bool,
+) -> Result<usize> {
+    let gpu = device_working_bytes(size, algorithm, profiling)?;
+    if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
+        // Explicit Vulkan has no CPU fallback. The common tiling layer also
+        // counts full-image host storage when this workspace is used per tile.
+        let host = size
+            .pixels()
+            .checked_mul(16)
+            .context("GPU host estimate overflow")?;
+        gpu.checked_add(host).context("GPU workspace overflow")
+    } else {
+        CpuBackend
+            .working_bytes(size, algorithm)?
+            .checked_add(gpu)
+            .context("GPU workspace overflow")
+    }
+}
+
+fn device_working_bytes(
+    size: Size,
+    algorithm: &dyn DemosaicAlgorithm,
+    profiling: bool,
+) -> Result<usize> {
+    let gpu = size
+        .pixels()
+        .checked_mul(match algorithm.name() {
+            "mlri" => 140,
+            "ri" => 132,
+            "ari" => 212,
+            "ari2" => 220,
+            _ => 36,
+        })
+        .context("GPU storage estimate overflow")?;
+    let profile_bytes = if profiling { 128 } else { 0 };
+    let fixed = match algorithm.name() {
+        "ri" => 8192,
+        "ari" => 32768,
+        "ari2" => 40960,
+        "mlri" => 2048,
+        "mhc" => 24, // CFA uniform and two four-byte dummy bindings.
+        _ => 16,
+    };
+    gpu.checked_add(fixed + profile_bytes)
+        .context("GPU workspace overflow")
 }
 /// Automatic fallback also handles device loss and oversized GPU bindings.
 /// After a runtime failure this process uses CPU for the remaining frames.
@@ -627,13 +677,39 @@ impl ComputeBackend for AutoBackend {
     fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
         true
     }
+    fn validate_frame(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<()> {
+        if let Some(gpu) = &self.gpu
+            && !self.disabled.load(Ordering::Relaxed)
+            && gpu.supports(algorithm)
+        {
+            match gpu.validate_frame(size, algorithm) {
+                Ok(()) => Ok(()),
+                // Let the minimum useful source tile take the ordinary CPU
+                // fallback path if even its halo cannot fit this device.
+                Err(_)
+                    if algorithm.tiling_radius().is_some_and(|radius| {
+                        size.width <= radius.saturating_mul(2).saturating_add(1)
+                            && size.height <= radius.saturating_mul(2).saturating_add(1)
+                    }) =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        }
+    }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         if let Some(gpu) = &self.gpu
             && !self.disabled.load(Ordering::Relaxed)
             && gpu.supports(algorithm)
             && gpu.validate_algorithm_size(size, algorithm).is_ok()
         {
-            gpu.working_bytes(size, algorithm)
+            // Device frame buffers are dropped before a CPU retry, so the
+            // larger sequential workspace covers both routes without adding
+            // scratch that explicit Vulkan processing cannot use.
+            fallback_working_bytes(size, algorithm, gpu.working_bytes(size, algorithm)?)
         } else {
             if let Some(gpu) = &self.gpu {
                 gpu.release_mhc_workspace();
@@ -653,6 +729,20 @@ impl ComputeBackend for AutoBackend {
             match gpu.demosaic(algorithm, input) {
                 Ok(out) => return Ok(out),
                 Err(e) => {
+                    if gpu.is_memory_error(&e) && algorithm.tiling_radius().is_some() {
+                        let tiled = gpu.working_bytes(input.size(), algorithm).and_then(
+                            |workspace_limit| {
+                                MemoryLimitedBackend {
+                                    inner: gpu,
+                                    workspace_limit,
+                                }
+                                .retry_tiled(algorithm, input)
+                            },
+                        );
+                        if let Ok(out) = tiled {
+                            return Ok(out);
+                        }
+                    }
                     self.disabled.store(true, Ordering::Relaxed);
                     eprintln!("Vulkan failed ({e:#}); retrying on CPU");
                 }
@@ -666,13 +756,312 @@ impl ComputeBackend for AutoBackend {
     }
 }
 
+fn fallback_working_bytes(
+    size: Size,
+    algorithm: &dyn DemosaicAlgorithm,
+    gpu_bytes: usize,
+) -> Result<usize> {
+    Ok(gpu_bytes.max(CpuBackend.working_bytes(size, algorithm)?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use vkdemosaic_core::{
-        algorithms::{ARI, ARI2, GDWI, MHC, MLRI, RI},
+        algorithms::{ARI, ARI2, DWI, GDWI, MHC, MLRI, RI},
+        develop::DevelopOptions,
+        encoding::ExrSettings,
         image::BayerPattern,
+        scheduling,
+        transfer::{self, DemosaicTransfer, LINEAR, SRGB},
     };
+    struct ResidualAdmission {
+        fallback: bool,
+    }
+    #[test]
+    fn allocation_error_classification_preserves_context_without_matching_messages() {
+        let memory = anyhow::Error::new(wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("device allocation failed")),
+        })
+        .context("Vulkan execution failed")
+        .context("tile interior (10, 20)");
+        assert!(is_gpu_memory_error(&memory));
+        let validation = anyhow::Error::new(wgpu::Error::Validation {
+            source: Box::new(std::io::Error::other("invalid binding")),
+            description: "out of memory mentioned in a validation message".into(),
+        });
+        assert!(!is_gpu_memory_error(&validation));
+        assert!(!is_gpu_memory_error(&anyhow::anyhow!("out of memory")));
+    }
+    #[test]
+    fn all_algorithms_admit_large_frames_with_tiling_and_cpu_fallback_under_4gib() {
+        let size = Size::new(8352, 5586).unwrap();
+        let settings = ExrSettings {
+            parallel_blocks: Some(1),
+            ..Default::default()
+        };
+        let limit = scheduling::ScheduleOptions::default().memory_limit;
+        for algorithm in [
+            &MHC as &dyn DemosaicAlgorithm,
+            &DWI,
+            &GDWI,
+            &MLRI,
+            &RI,
+            &ARI,
+            &ARI2,
+        ] {
+            for fallback in [false, true] {
+                let backend = ResidualAdmission { fallback };
+                let options = DevelopOptions {
+                    algorithm: crate_algorithm(algorithm),
+                    ..Default::default()
+                };
+                let full =
+                    scheduling::estimate(size, 59_213_910, &options, &settings, &backend).unwrap();
+                let overhead = full - backend.working_bytes(size, algorithm).unwrap();
+                let tiled = MemoryLimitedBackend {
+                    inner: &backend,
+                    workspace_limit: limit - overhead,
+                };
+                let reserved =
+                    scheduling::estimate(size, 59_213_910, &options, &settings, &tiled).unwrap();
+                assert!(
+                    reserved <= limit,
+                    "{} fallback={fallback}: {reserved}",
+                    algorithm.name()
+                );
+                assert!(reserved <= full);
+            }
+        }
+    }
+    fn crate_algorithm(algorithm: &dyn DemosaicAlgorithm) -> &'static dyn DemosaicAlgorithm {
+        vkdemosaic_core::algorithms::lookup(algorithm.name()).unwrap()
+    }
+    #[test]
+    fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
+        let gpu = match VulkanBackend::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{error:#}"
+                );
+                eprintln!("Vulkan tiling test skipped: {error:#}");
+                return;
+            }
+        };
+        let mut auto = AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        for algorithm in [
+            &MHC as &dyn DemosaicAlgorithm,
+            &DWI,
+            &GDWI,
+            &MLRI,
+            &RI,
+            &ARI,
+            &ARI2,
+        ] {
+            if !auto.gpu.as_ref().unwrap().supports(algorithm) {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "required {} GPU precision unavailable",
+                    algorithm.name()
+                );
+                continue;
+            }
+            let adaptive = matches!(algorithm.name(), "ari" | "ari2");
+            let size = if adaptive {
+                Size::new(773, 11).unwrap()
+            } else {
+                Size::new(241, 233).unwrap()
+            };
+            let cap = match algorithm.name() {
+                "ari" => 1_700_000,
+                "ari2" => 1_850_000,
+                _ => 1024 * 1024,
+            };
+            for pattern in BayerPattern::ALL {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                    let input = transfer::encode_bayer(
+                        BayerImage::new(
+                            Plane::from_fn(size, |x, y| {
+                                if curve.name() == "srgb" {
+                                    0.5 + ((x * 17 + y * 31) % 7) as f32 * 1e-7
+                                } else {
+                                    ((x * 17 + y * 31) % 97) as f32 / 37. - 0.2
+                                }
+                            }),
+                            pattern,
+                        )
+                        .unwrap(),
+                        curve,
+                    );
+                    auto.gpu.as_mut().unwrap().memory_limit = None;
+                    let expected = auto
+                        .gpu
+                        .as_ref()
+                        .unwrap()
+                        .demosaic(algorithm, &input)
+                        .unwrap();
+                    auto.gpu.as_mut().unwrap().memory_limit = Some(cap);
+                    assert!(
+                        auto.gpu
+                            .as_ref()
+                            .unwrap()
+                            .validate_frame(size, algorithm)
+                            .is_err()
+                    );
+                    let tiled = MemoryLimitedBackend {
+                        inner: &auto,
+                        workspace_limit: 16 * 1024 * 1024,
+                    };
+                    let actual = tiled.demosaic(algorithm, &input).unwrap();
+                    assert_eq!(auto.name(), "vulkan");
+                    let (actual, expected) = (
+                        transfer::decode_rgb(actual, curve),
+                        transfer::decode_rgb(expected, curve),
+                    );
+                    let tolerance = if matches!(algorithm.name(), "mlri" | "ari" | "ari2") {
+                        3e-4
+                    } else {
+                        1e-5
+                    };
+                    for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                        for (a, b) in a.data().iter().zip(b.data()) {
+                            assert!(
+                                (a - b).abs() <= tolerance * b.abs().max(1.),
+                                "{} {pattern:?} {}: {a} vs {b}",
+                                algorithm.name(),
+                                curve.name()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // A cap below even a useful halo still permits bounded CPU fallback.
+        auto.gpu.as_mut().unwrap().memory_limit = Some(1);
+        let size = Size::new(5, 5).unwrap();
+        let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
+        let limited = MemoryLimitedBackend {
+            inner: &auto,
+            workspace_limit: 1024 * 1024,
+        };
+        let actual = limited.demosaic(&RI, &input).unwrap();
+        assert_eq!(auto.name(), "cpu");
+        assert_eq!(actual.get(2, 2), [0.5; 3]);
+    }
+    impl ComputeBackend for ResidualAdmission {
+        fn name(&self) -> &'static str {
+            "admission-test"
+        }
+        fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+            true
+        }
+        fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
+            let gpu = frame_working_bytes(size, algorithm, false)?;
+            if self.fallback {
+                fallback_working_bytes(size, algorithm, gpu)
+            } else {
+                Ok(gpu)
+            }
+        }
+        fn demosaic(
+            &self,
+            _: &dyn DemosaicAlgorithm,
+            _: &BayerImage<Interpolation>,
+        ) -> Result<RgbImage<Interpolation>> {
+            unreachable!("admission tests must not allocate full-size frames")
+        }
+    }
+    #[test]
+    fn ri_24mp_admission_fits_explicit_vulkan_but_preserves_auto_fallback_budget() {
+        // The reported alley-east-van.dng failure, including its exact source
+        // size and the minimum one-block encoder reservation.
+        let size = Size::new(6064, 4042).unwrap();
+        let options = DevelopOptions {
+            algorithm: &RI,
+            ..Default::default()
+        };
+        let settings = ExrSettings {
+            parallel_blocks: Some(1),
+            ..Default::default()
+        };
+        let estimate = |size, file_bytes, fallback| {
+            scheduling::estimate(
+                size,
+                file_bytes,
+                &options,
+                &settings,
+                &ResidualAdmission { fallback },
+            )
+            .unwrap()
+        };
+        let limit = scheduling::ScheduleOptions::default().memory_limit;
+        let explicit = estimate(size, 38_723_482, false);
+        assert_eq!(explicit, 3_850_822_708);
+        assert!(explicit <= limit);
+        let auto = estimate(size, 38_723_482, true);
+        assert_eq!(auto, 6_105_797_812);
+        assert!(auto > limit);
+        // Larger frames still require a larger budget, even without fallback.
+        assert!(estimate(Size::new(7128, 4732).unwrap(), 37_874_522, false) > limit);
+    }
+    #[test]
+    fn residual_admission_covers_fixed_buffers_and_each_sequential_fallback() {
+        for algorithm in [&RI as &dyn DemosaicAlgorithm, &ARI, &ARI2] {
+            for size in [Size::new(1, 1).unwrap(), Size::new(6064, 4042).unwrap()] {
+                let gpu = frame_working_bytes(size, algorithm, false).unwrap();
+                let cpu = CpuBackend.working_bytes(size, algorithm).unwrap();
+                let auto = fallback_working_bytes(size, algorithm, gpu).unwrap();
+                assert!(auto >= gpu && auto >= cpu);
+                assert!(gpu >= 16 * size.pixels() + 8192);
+                assert_eq!(
+                    frame_working_bytes(size, algorithm, true).unwrap(),
+                    gpu + 128
+                );
+                if size.pixels() == 1 {
+                    assert_eq!(auto, gpu); // Fixed allocations dominate tiny frames.
+                } else {
+                    assert!(gpu < cpu);
+                    assert_eq!(auto, cpu);
+                }
+            }
+        }
+    }
+    #[test]
+    fn residual_backend_admission_selects_explicit_and_automatic_workspaces() {
+        let gpu = match VulkanBackend::new() {
+            Ok(g) => g,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                return;
+            }
+        };
+        let auto = AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        let size = Size::new(6064, 4042).unwrap();
+        for algorithm in [&RI as &dyn DemosaicAlgorithm, &ARI, &ARI2] {
+            let gpu = auto.gpu.as_ref().unwrap();
+            let explicit = gpu.working_bytes(size, algorithm).unwrap();
+            assert_eq!(
+                explicit,
+                frame_working_bytes(size, algorithm, false).unwrap()
+            );
+            assert!(explicit < CpuBackend.working_bytes(size, algorithm).unwrap());
+            assert_eq!(
+                auto.working_bytes(size, algorithm).unwrap(),
+                CpuBackend.working_bytes(size, algorithm).unwrap()
+            );
+        }
+    }
     #[test]
     fn mhc_workspace_is_reused_and_released_before_incompatible_admission() {
         let gpu = match VulkanBackend::new_profiled() {
