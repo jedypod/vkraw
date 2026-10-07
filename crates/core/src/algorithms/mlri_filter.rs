@@ -1,5 +1,5 @@
 //! Weighted minimized-Laplacian filter, ported from Jed Smith's demosaic-rs guided_filter.rs.
-//! Kiku et al., TIP 2016, equations 6–10. Direct separable f64 moment sums,
+//! Kiku et al., TIP 2016, equations 6–10. Rebased f64 running moment sums,
 //! banded storage and f32 model averaging match the supplied reference.
 use crate::image::{Plane, Size, reflect};
 use rayon::prelude::*;
@@ -17,7 +17,7 @@ use rayon::prelude::*;
 /// with Δ the `kind` Laplacian of the masked guide and input and the sums over
 /// the windows containing the pixel. The code works in 0..255 with `eps`
 /// 1e-32 and both floors 0.01; in 0..1 that is `eps` 1e-32/255², `min_cost`
-/// 0.01/255² and `min_weight_sum` 0.01·255². Window sums are direct sums, so
+/// 0.01/255² and `min_weight_sum` 0.01·255². Uncertain windows use direct sums, so
 /// a window whose guide has no texture at any sample gets exactly
 /// `mean(ΔI²) = 0` and `a = 0` (running or cumulative sums leave rounding
 /// residues there, and `a` becomes the ratio of two of them).
@@ -126,6 +126,11 @@ fn weighted_filter(
     const BAND: usize = 64;
     let r = radius as isize;
     let add = |a: &mut [f64; 8], b: &[f64; 8]| a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+    struct Row {
+        sums: Vec<[f64; 8]>,
+        error: [f64; 8],
+        maximum: [f64; 8],
+    }
     let models: Vec<[f32; 3]> = (0..height.div_ceil(BAND))
         .into_par_iter()
         .flat_map_iter(|band| {
@@ -141,25 +146,99 @@ fn weighted_filter(
             for &y in &rows {
                 cache.entry(y).or_insert_with(|| {
                     let row: Vec<[f64; 8]> = (0..width).map(|x| products(x, y)).collect();
-                    (0..width as isize)
-                        .map(|x| {
-                            let mut sum = [0.; 8];
+                    let maximum: [f64; 8] =
+                        std::array::from_fn(|k| row.iter().map(|p| p[k].abs()).fold(0., f64::max));
+                    let mut sum = [0.; 8];
+                    let mut sums = Vec::with_capacity(width);
+                    for x in 0..width as isize {
+                        if x % 64 == 0 {
+                            sum = [0.; 8];
                             (-r..=r).for_each(|d| add(&mut sum, &row[reflect(x + d, width)]));
-                            sum
-                        })
-                        .collect::<Vec<_>>()
+                        } else {
+                            let enter = row[reflect(x + r, width)];
+                            let leave = row[reflect(x - r - 1, width)];
+                            for k in 0..8 {
+                                sum[k] += enter[k];
+                                sum[k] -= leave[k];
+                            }
+                        }
+                        sums.push(sum);
+                    }
+                    // Conservative absolute roundoff bound between rebases.
+                    let error =
+                        maximum.map(|m| m * ((2 * radius + 1 + 128) as f64) * f64::EPSILON * 8.);
+                    let maximum =
+                        std::array::from_fn(|k| sums.iter().map(|p| p[k].abs()).fold(0., f64::max));
+                    Row {
+                        sums,
+                        error,
+                        maximum,
+                    }
                 });
             }
+            let error: [f64; 8] = std::array::from_fn(|k| {
+                let horizontal = cache.values().map(|row| row.error[k]).fold(0., f64::max);
+                let maximum = cache.values().map(|row| row.maximum[k]).fold(0., f64::max);
+                horizontal * (2 * radius + 1) as f64
+                    + maximum * (2 * radius + 1 + 128) as f64 * f64::EPSILON * 8.
+            });
+            let mut sums = vec![[0.; 8]; width];
             let mut out = Vec::with_capacity((y1 - y0) * width);
             for y in y0..y1 {
                 let window_rows = &rows[y - y0..=y - y0 + 2 * radius];
-                out.extend((0..width).map(|x| {
-                    let mut sum = [0.0; 8];
-                    window_rows
-                        .iter()
-                        .for_each(|row| add(&mut sum, &cache[row][x]));
-                    model(&sum)
-                }));
+                if (y - y0) % 64 == 0 {
+                    sums.fill([0.; 8]);
+                    for row in window_rows {
+                        for (sum, p) in sums.iter_mut().zip(&cache[row].sums) {
+                            add(sum, p);
+                        }
+                    }
+                } else {
+                    let enter = &cache[window_rows.last().unwrap()].sums;
+                    let leave = &cache[&rows[y - y0 - 1]].sums;
+                    for x in 0..width {
+                        for k in 0..8 {
+                            sums[x][k] += enter[x][k];
+                            sums[x][k] -= leave[x][k];
+                        }
+                    }
+                }
+                for (x, sum) in sums.iter().enumerate() {
+                    let fitted = model(sum);
+                    let (a, b) = (fitted[0] as f64, fitted[1] as f64);
+                    let cost_error = (error[5]
+                        + 2. * a.abs() * error[4]
+                        + 2. * b.abs() * error[2]
+                        + a * a * error[3]
+                        + 2. * (a * b).abs() * error[1]
+                        + b * b * error[0])
+                        / sum[0].max(1.);
+                    let cost = if fitted[2] > 0. {
+                        1. / fitted[2] as f64
+                    } else {
+                        min_cost
+                    };
+                    let uncertain = laplacian_kind.is_some()
+                        && (sum[7] <= 16. * error[7] || sum[6].abs() <= 16. * error[6]);
+                    if uncertain || cost_error > cost.max(min_cost) * 1e-6 {
+                        // Preserve exact zero texture and the reference's cost
+                        // floor. Recompute both separable sums in source order.
+                        let mut direct = [0.; 8];
+                        for row in window_rows {
+                            let mut horizontal = [0.; 8];
+                            for dx in -r..=r {
+                                add(
+                                    &mut horizontal,
+                                    &products(reflect(x as isize + dx, width), *row),
+                                );
+                            }
+                            add(&mut direct, &horizontal);
+                        }
+                        out.push(model(&direct));
+                    } else {
+                        out.push(fitted);
+                    }
+                }
             }
             out
         })

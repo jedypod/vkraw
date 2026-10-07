@@ -114,6 +114,10 @@ The larger scratch requirement is included in frame admission. MLRI runs on
 CPU or Vulkan, with automatic CPU fallback on device/resource failure. Parameters
 are declared in the library registry; this milestone fixes them to the reference defaults.
 
+MLRI CPU window statistics use f64 running sums rebased every 64 pixels.
+Conservative roundoff bounds trigger direct recomputation for uncertain
+Laplacian or residual-cost windows, preserving zero-texture behavior and floors.
+
 Additional algorithms cover the speed/quality range:
 
 | CLI selection | Method | Implementation |
