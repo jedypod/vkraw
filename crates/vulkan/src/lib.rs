@@ -1,4 +1,5 @@
 //! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Color and transfer remain in core.
+mod ari;
 mod mhc;
 mod mlri;
 mod profile;
@@ -534,7 +535,7 @@ impl ComputeBackend for VulkanBackend {
             .checked_mul(match algorithm.name() {
                 "mlri" => 140,
                 "ri" => 132,
-                "ari" => 172,
+                "ari" => 212,
                 _ => 36,
             })
             .context("GPU storage estimate overflow")?;
