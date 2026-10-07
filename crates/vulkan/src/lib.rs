@@ -1,4 +1,5 @@
 //! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Color and transfer remain in core.
+mod mhc;
 mod mlri;
 mod profile;
 mod residual;
@@ -27,6 +28,7 @@ pub struct VulkanBackend {
     residual: OnceLock<residual::ResidualPipelines>,
     shader_f64: bool,
     mhc: wgpu::ComputePipeline,
+    mhc_workspace: Mutex<Option<mhc::Frame>>,
     adapter_name: String,
     serial: Mutex<()>,
     profiling: bool,
@@ -150,6 +152,7 @@ impl VulkanBackend {
             residual: OnceLock::new(),
             shader_f64,
             mhc,
+            mhc_workspace: Mutex::new(None),
             adapter_name: info.name,
             serial: Mutex::new(()),
             profiling,
@@ -171,6 +174,20 @@ impl VulkanBackend {
             frame.profile.host_allocation_upload_ms = frame.start.elapsed().as_secs_f64() * 1000.;
             frame.encode = Some(Instant::now());
             frame.stamp(encoder, 0);
+        }
+    }
+    fn profile_allocation_started(&self) -> Option<Instant> {
+        self.profiling.then(Instant::now)
+    }
+    fn record_profile_allocation(&self, start: Option<Instant>) {
+        if let Some(start) = start {
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            if let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut() {
+                frame.profile.host_allocation_upload_ms += ms;
+                if frame.encode.is_some() {
+                    frame.encoded_allocation_ms += ms;
+                }
+            }
         }
     }
     fn validate_size(&self, size: Size) -> Result<u64> {
@@ -223,6 +240,9 @@ impl VulkanBackend {
             .lock()
             .map_err(|_| anyhow::anyhow!("Vulkan backend lock poisoned"))?;
         let size = input.size();
+        if algorithm.name() != "mhc" {
+            self.release_mhc_workspace();
+        }
         let bytes = self.validate_algorithm_size(size, algorithm)?;
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
@@ -232,6 +252,9 @@ impl VulkanBackend {
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<RgbImage<Interpolation>> {
+            if algorithm.name() == "mhc" {
+                return self.execute_mhc(input, bytes);
+            }
             if algorithm.name() == "mlri" {
                 return self.mlri.execute(self, input, bytes);
             }
@@ -343,24 +366,41 @@ impl VulkanBackend {
             *self.last_profile.lock().expect("profile lock") = Some(frame.profile);
         }
         if let Some(e) = validation.or(memory) {
+            self.release_mhc_workspace();
             anyhow::bail!("Vulkan execution failed: {e}");
+        }
+        if operation.is_err() {
+            self.release_mhc_workspace();
         }
         operation
     }
     fn read_rgb(
         &self,
-        mut encoder: wgpu::CommandEncoder,
+        encoder: wgpu::CommandEncoder,
         planes: [&wgpu::Buffer; 3],
         size: Size,
         bytes: u64,
     ) -> Result<RgbImage<Interpolation>> {
+        self.read_rgb_buffer(encoder, planes, size, bytes, None)
+    }
+    fn read_rgb_buffer(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+        planes: [&wgpu::Buffer; 3],
+        size: Size,
+        bytes: u64,
+        cached: Option<&wgpu::Buffer>,
+    ) -> Result<RgbImage<Interpolation>> {
         let allocation = Instant::now();
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("RGB readback"),
-            size: bytes * 3,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
+        let owned = cached.is_none().then(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("RGB readback"),
+                size: bytes * 3,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
         });
+        let readback = cached.unwrap_or_else(|| owned.as_ref().unwrap());
         let allocation_ms = allocation.elapsed().as_secs_f64() * 1000.;
         if self.profiling
             && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
@@ -372,7 +412,7 @@ impl VulkanBackend {
             }
         }
         for (i, p) in planes.into_iter().enumerate() {
-            encoder.copy_buffer_to_buffer(p, 0, &readback, bytes * i as u64, bytes);
+            encoder.copy_buffer_to_buffer(p, 0, readback, bytes * i as u64, bytes);
         }
         if self.profiling
             && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
@@ -395,7 +435,8 @@ impl VulkanBackend {
             frame.profile.host_encode_submit_ms = frame
                 .encode
                 .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.)
-                - allocation_ms;
+                - allocation_ms
+                - frame.encoded_allocation_ms;
             if let Some((_, _, mapped)) = &frame.timestamps {
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
                 mapped
@@ -478,6 +519,15 @@ impl ComputeBackend for VulkanBackend {
             || (matches!(algorithm.name(), "ri" | "ari") && self.shader_f64)
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
+        {
+            let mut cache = self
+                .mhc_workspace
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MHC cache lock poisoned"))?;
+            if algorithm.name() != "mhc" || cache.as_ref().is_some_and(|f| f.size != size) {
+                cache.take();
+            }
+        }
         let cpu = CpuBackend.working_bytes(size, algorithm)?;
         let gpu = size
             .pixels()
@@ -496,7 +546,15 @@ impl ComputeBackend for VulkanBackend {
                 .pixels()
                 .checked_mul(16)
                 .context("GPU host estimate overflow")?;
-            Ok(cpu.max(gpu.checked_add(host).context("GPU workspace overflow")?))
+            let fixed = match algorithm.name() {
+                "ri" => 8192,
+                _ => 32768,
+            };
+            Ok(cpu.max(
+                gpu.checked_add(host)
+                    .and_then(|v| v.checked_add(fixed))
+                    .context("GPU workspace overflow")?,
+            ))
         } else {
             cpu.checked_add(gpu).context("GPU workspace overflow")
         }
@@ -568,6 +626,9 @@ impl ComputeBackend for AutoBackend {
         {
             gpu.working_bytes(size, algorithm)
         } else {
+            if let Some(gpu) = &self.gpu {
+                gpu.release_mhc_workspace();
+            }
             CpuBackend.working_bytes(size, algorithm)
         }
     }
@@ -589,6 +650,9 @@ impl ComputeBackend for AutoBackend {
             }
         }
         self.disabled.store(true, Ordering::Relaxed);
+        if let Some(gpu) = &self.gpu {
+            gpu.release_mhc_workspace();
+        }
         CpuBackend.demosaic(algorithm, input)
     }
 }
@@ -600,6 +664,60 @@ mod tests {
         algorithms::{ARI, GDWI, MHC, MLRI, RI},
         image::BayerPattern,
     };
+    #[test]
+    fn mhc_workspace_is_reused_and_released_before_incompatible_admission() {
+        let gpu = match VulkanBackend::new_profiled() {
+            Ok(g) => g,
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                return;
+            }
+        };
+        let size = Size::new(27, 25).unwrap();
+        for pattern in BayerPattern::ALL {
+            let input = BayerImage::new(
+                Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37. - 0.2),
+                pattern,
+            )
+            .unwrap();
+            let expected = CpuBackend.demosaic(&MHC, &input).unwrap();
+            let actual = gpu.demosaic(&MHC, &input).unwrap();
+            assert!(gpu.mhc_workspace.lock().unwrap().is_some());
+            for (a, b) in actual
+                .planes()
+                .iter()
+                .flat_map(|p| p.data())
+                .zip(expected.planes().iter().flat_map(|p| p.data()))
+            {
+                assert!((a - b).abs() < 1e-6);
+            }
+            let p = gpu.last_benchmark_profile().unwrap();
+            assert!(p.total_ms > 0. && p.host_encode_submit_ms >= 0. && p.mapping_wait_ms >= 0.);
+            assert_eq!(
+                p.gpu_execution_ms.is_some(),
+                gpu.device
+                    .features()
+                    .contains(wgpu::Features::TIMESTAMP_QUERY)
+            );
+            assert_eq!(
+                p.gpu_copies_ms.is_some(),
+                gpu.device
+                    .features()
+                    .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+            );
+        }
+        gpu.working_bytes(size, &MHC).unwrap();
+        assert!(gpu.mhc_workspace.lock().unwrap().is_some());
+        gpu.working_bytes(Size::new(3, 5).unwrap(), &MHC).unwrap();
+        assert!(gpu.mhc_workspace.lock().unwrap().is_none());
+        let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.4), BayerPattern::Rggb).unwrap();
+        gpu.demosaic(&MHC, &input).unwrap();
+        gpu.working_bytes(size, &GDWI).unwrap();
+        assert!(gpu.mhc_workspace.lock().unwrap().is_none());
+    }
     #[test]
     fn missing_shader_f64_keeps_mhc_on_gpu_and_falls_back_for_ri_ari() {
         let gpu = match pollster::block_on(VulkanBackend::initialize(None, false)) {
@@ -621,6 +739,8 @@ mod tests {
         )
         .unwrap();
         assert!(gpu.demosaic(&RI, &input).is_err());
+        gpu.demosaic(&MHC, &input).unwrap();
+        assert!(gpu.mhc_workspace.lock().unwrap().is_some());
         let auto = AutoBackend {
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
@@ -628,6 +748,15 @@ mod tests {
         assert_eq!(
             auto.working_bytes(size, &ARI).unwrap(),
             CpuBackend.working_bytes(size, &ARI).unwrap()
+        );
+        assert!(
+            auto.gpu
+                .as_ref()
+                .unwrap()
+                .mhc_workspace
+                .lock()
+                .unwrap()
+                .is_none()
         );
         let expected = CpuBackend.demosaic(&ARI, &input).unwrap();
         let actual = auto.demosaic(&ARI, &input).unwrap();

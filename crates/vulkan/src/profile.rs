@@ -17,6 +17,7 @@ pub struct BenchmarkProfile {
 pub(crate) struct Frame {
     pub start: Instant,
     pub encode: Option<Instant>,
+    pub encoded_allocation_ms: f64,
     pub profile: BenchmarkProfile,
     pub timestamps: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)>,
     pub encoder_timestamps: bool,
@@ -53,6 +54,7 @@ impl Frame {
         Self {
             start,
             encode: None,
+            encoded_allocation_ms: 0.,
             profile: BenchmarkProfile::default(),
             timestamps,
             encoder_timestamps,

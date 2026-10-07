@@ -198,6 +198,7 @@ impl MlriPipelines {
                       sample_green,
                       radius,
                       output: &wgpu::Buffer| {
+            let allocating = backend.profile_allocation_started();
             let uniform = uniform(direction, color, sample_green, radius);
             let bindings = group(
                 device,
@@ -214,6 +215,7 @@ impl MlriPipelines {
                     &uniform,
                 ],
             );
+            backend.record_profile_allocation(allocating);
             for pipeline in &self.filter {
                 dispatch(encoder, pipeline, &bindings, width, height);
             }
@@ -231,6 +233,7 @@ impl MlriPipelines {
                     &tentative[slot],
                 );
             }
+            let allocating = backend.profile_allocation_started();
             let uniform = uniform(direction, 0, 0, 3);
             let bindings = group(
                 device,
@@ -245,8 +248,10 @@ impl MlriPipelines {
                     &uniform,
                 ],
             );
+            backend.record_profile_allocation(allocating);
             dispatch(&mut encoder, &self.finish[0], &bindings, width, height);
         }
+        let allocating = backend.profile_allocation_started();
         let parameters = uniform(0, 0, 0, 3);
         let bindings = group(
             device,
@@ -261,10 +266,12 @@ impl MlriPipelines {
                 &parameters,
             ],
         );
+        backend.record_profile_allocation(allocating);
         dispatch(&mut encoder, &self.finish[1], &bindings, width, height);
         dispatch(&mut encoder, &self.finish[2], &bindings, width, height);
         for (color, output) in [(0, &red), (2, &blue)] {
             filter(&mut encoder, 2, color, 0, 5, &tentative[0]);
+            let allocating = backend.profile_allocation_started();
             let uniform = uniform(2, color, 0, 5);
             let bindings = group(
                 device,
@@ -279,6 +286,7 @@ impl MlriPipelines {
                     &uniform,
                 ],
             );
+            backend.record_profile_allocation(allocating);
             dispatch(&mut encoder, &self.finish[3], &bindings, width, height);
         }
         backend.read_rgb(encoder, [&red, &green, &blue], size, bytes)
