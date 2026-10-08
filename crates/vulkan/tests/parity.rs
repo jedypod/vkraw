@@ -6,6 +6,267 @@ use vkdemosaic_core::{
 };
 use vkdemosaic_vulkan::{AutoBackend, GpuPrecision, VulkanBackend};
 #[test]
+fn cpu_fallback_without_adapter() {
+    let auto = AutoBackend::cpu_only();
+    assert!(auto.supports(&GDWI));
+    assert_eq!(auto.name(), "cpu");
+}
+
+#[test]
+fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
+    let base = match VulkanBackend::new() {
+        Ok(g) => g,
+        Err(e) => {
+            assert!(
+                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                "{e:#}"
+            );
+            return;
+        }
+    };
+    eprintln!("MHC device transfer on {}", base.adapter_name());
+    for precision in [
+        GpuPrecision::Float32,
+        GpuPrecision::Half,
+        GpuPrecision::Float64,
+    ] {
+        let gpu = VulkanBackend::new().unwrap().with_precision(precision);
+        assert!(gpu.supports(&MHC));
+        for pattern in BayerPattern::ALL {
+            for (w, h) in [(2, 2), (5, 7), (137, 133)] {
+                let size = Size::new(w, h).unwrap();
+                let samples: Vec<_> = (0..size.pixels())
+                    .map(|i| match i % 13 {
+                        0 => -0.,
+                        1 => 0.0031308,
+                        2 => -0.0031308,
+                        3 => f32::from_bits(0.0031308f32.to_bits() + 1),
+                        4 => f32::from_bits(0.0031308f32.to_bits() - 1),
+                        _ => ((i * 17 + i / w * 31) % 97) as f32 / 4. - 12.,
+                    })
+                    .collect();
+                let input =
+                    BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                    let encoded = transfer::encode_bayer_precision(
+                        BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
+                            .unwrap(),
+                        curve,
+                        precision,
+                    );
+                    let expected = transfer::decode_rgb_precision(
+                        CpuBackend.demosaic(&MHC, &encoded).unwrap(),
+                        curve,
+                        precision,
+                    );
+                    let actual = gpu
+                        .try_demosaic_with_transfer(&MHC, &input, curve)
+                        .unwrap()
+                        .unwrap();
+                    for y in 0..h {
+                        for x in 0..w {
+                            for (a, b) in actual.get(x, y).into_iter().zip(expected.get(x, y)) {
+                                assert!(
+                                    (a - b).abs()
+                                        < if precision == GpuPrecision::Half {
+                                            0.04
+                                        } else {
+                                            2e-5
+                                        } * b.abs().max(1.),
+                                    "{precision:?} {pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
+                                    curve.name()
+                                );
+                            }
+                            let a = actual.get(x, y)[pattern.channel(x, y)];
+                            let b = samples[y * w + x];
+                            assert!(
+                                (a - b).abs() < 1e-6 * b.abs().max(1.),
+                                "sample {precision:?} {a} vs {b}"
+                            );
+                            if b == 0. {
+                                assert_eq!(a.to_bits(), b.to_bits());
+                            }
+                        }
+                    }
+                    if w == 137 {
+                        let limited = VulkanBackend::new()
+                            .unwrap()
+                            .with_precision(precision)
+                            .with_memory_limit(30000)
+                            .unwrap();
+                        let limited = vkdemosaic_core::tiling::MemoryLimitedBackend {
+                            inner: &limited,
+                            workspace_limit: gpu.working_bytes(size, &MHC).unwrap(),
+                        };
+                        let tiled = limited
+                            .try_demosaic_with_transfer(&MHC, &input, curve)
+                            .unwrap()
+                            .unwrap();
+                        for (a, b) in actual
+                            .planes()
+                            .iter()
+                            .flat_map(|p| p.data())
+                            .zip(tiled.planes().iter().flat_map(|p| p.data()))
+                        {
+                            assert!((a - b).abs() < 1e-6 * b.abs().max(1.));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
+fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
+    let gpu = match VulkanBackend::new() {
+        Ok(g) => g,
+        Err(e) => {
+            assert!(
+                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                "{e:#}"
+            );
+            return;
+        }
+    };
+    struct Custom;
+    impl DemosaicTransfer for Custom {
+        fn name(&self) -> &'static str {
+            "custom-test"
+        }
+        fn revision(&self) -> u32 {
+            1
+        }
+        fn forward(&self, s: &mut [f32]) {
+            for v in s {
+                *v *= 2.;
+            }
+        }
+        fn inverse(&self, s: &mut [f32]) {
+            for v in s {
+                *v *= 0.5;
+            }
+        }
+    }
+    for algorithm in [
+        &MHC as &dyn DemosaicAlgorithm,
+        &DWI,
+        &GDWI,
+        &MLRI,
+        &RI,
+        &ARI,
+        &ARI2,
+    ] {
+        assert!(gpu.supports_transfer(algorithm, &SRGB));
+        for pattern in BayerPattern::ALL {
+            let size = Size::new(35, 31).unwrap();
+            let samples: Vec<_> = (0..size.pixels())
+                .map(|i| ((i * 17 + i / size.width * 31) % 97) as f32 / 40. - 0.2)
+                .collect();
+            let input =
+                BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
+            for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                let encoded = transfer::encode_bayer(
+                    BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
+                    curve,
+                );
+                let expected =
+                    transfer::decode_rgb(gpu.demosaic(algorithm, &encoded).unwrap(), curve);
+                let actual = gpu
+                    .try_demosaic_with_transfer(algorithm, &input, curve)
+                    .unwrap()
+                    .unwrap();
+                let mut squared = 0f64;
+                let mut maximum = 0f32;
+                for (a, b) in actual
+                    .planes()
+                    .iter()
+                    .flat_map(|p| p.data())
+                    .zip(expected.planes().iter().flat_map(|p| p.data()))
+                {
+                    let error = (a - b).abs() / b.abs().max(1.);
+                    maximum = maximum.max(error);
+                    squared += f64::from(error).powi(2);
+                }
+                let rms = (squared / (size.pixels() * 3) as f64).sqrt();
+                eprintln!(
+                    "transfer {} {pattern:?} {} max={maximum} RMS={rms}",
+                    algorithm.name(),
+                    curve.name()
+                );
+                assert!(
+                    rms < 3e-4 && maximum < 0.02,
+                    "{} RMS={rms}",
+                    algorithm.name()
+                );
+                for y in 0..size.height {
+                    for x in 0..size.width {
+                        let sample = samples[y * size.width + x];
+                        assert!(
+                            (actual.get(x, y)[pattern.channel(x, y)] - sample).abs()
+                                < 1e-6 * sample.abs().max(1.)
+                        );
+                    }
+                }
+                if pattern == BayerPattern::Rggb {
+                    let adaptive = matches!(algorithm.name(), "ari" | "ari2");
+                    let size = if adaptive {
+                        Size::new(773, 11).unwrap()
+                    } else {
+                        Size::new(157, 151).unwrap()
+                    };
+                    let input = BayerImage::new(
+                        Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 40. - 0.2),
+                        pattern,
+                    )
+                    .unwrap();
+                    let full = gpu
+                        .try_demosaic_with_transfer(algorithm, &input, curve)
+                        .unwrap()
+                        .unwrap();
+                    let layout = vkdemosaic_core::tiling::TileLayout::new(
+                        size,
+                        if adaptive {
+                            Size::new(387, 7).unwrap()
+                        } else {
+                            Size::new(79, 77).unwrap()
+                        },
+                        algorithm.tiling_radius().unwrap(),
+                    )
+                    .unwrap();
+                    let tiled = layout
+                        .render(&input, |tile| {
+                            Ok(gpu
+                                .try_demosaic_with_transfer(algorithm, tile, curve)?
+                                .unwrap())
+                        })
+                        .unwrap();
+                    for (a, b) in tiled
+                        .planes()
+                        .iter()
+                        .flat_map(|p| p.data())
+                        .zip(full.planes().iter().flat_map(|p| p.data()))
+                    {
+                        assert!(
+                            (a - b).abs() < 1e-5 * b.abs().max(1.),
+                            "{} {} tile {a} != {b}",
+                            algorithm.name(),
+                            curve.name()
+                        );
+                    }
+                }
+            }
+            assert!(!gpu.supports_transfer(algorithm, &Custom));
+            assert!(
+                gpu.try_demosaic_with_transfer(algorithm, &input, &Custom)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(input.samples(), samples);
+        }
+    }
+}
+
+#[test]
 fn mhc_large_download_preserves_pixels_across_worker_counts() {
     let gpu = match VulkanBackend::new() {
         Ok(g) => g,
@@ -60,12 +321,6 @@ fn mhc_large_download_preserves_pixels_across_worker_counts() {
             }
         }
     }
-}
-#[test]
-fn cpu_fallback_without_adapter() {
-    let auto = AutoBackend::cpu_only();
-    assert!(auto.supports(&GDWI));
-    assert_eq!(auto.name(), "cpu");
 }
 #[test]
 fn vulkan_cpu_parity_all_patterns_domains_and_borders() {

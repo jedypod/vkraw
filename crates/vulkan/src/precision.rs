@@ -308,7 +308,7 @@ fn replace_accesses(mut source: String, name: &str, load: &str, store: &str) -> 
 
 // Abstract literals inside select/constructors otherwise default to FP32 before
 // the surrounding expression can supply its double type.
-fn wide_literals(source: &str) -> String {
+pub(crate) fn wide_literals(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = String::new();
     let mut i = 0;

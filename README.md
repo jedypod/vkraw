@@ -314,9 +314,12 @@ Its 86 passes reuse scratch buffers: 128 bytes/pixel of device storage plus
 12 bytes/pixel readback, in addition to the conservative host/fallback estimate.
 The largest MLRI binding is 16 bytes/pixel; oversized frames fall back to CPU
 in automatic mode. Workgroup neighborhoods and separable moment/model sums
-limit repeated global-memory reads. The same core transfer wrapper surrounds either backend. Transfer
-encoding/inversion, white balance, highlights, gamut conversion and EXR encoding
-currently run on CPU. Pipeline reservations also cover device buffers and readback.
+limit repeated global-memory reads. The signed demosaic transfer and its inverse run on Vulkan around
+interpolation in the same upload/submission/readback for every algorithm. CPU
+processing uses the same curve definitions. Transfer defaults to FP32, including
+half mode; explicit float64 selects FP64 transfer on CPU or during fallback.
+White balance, highlights, gamut conversion and EXR encoding run on CPU. See
+[transfer implementation](docs/DEMOSAIC_TRANSFER.md). Pipeline reservations also cover device buffers and readback.
 Driver memory and shader compilation remain external allocation overhead.
 
 Linux and Windows require a Vulkan-capable driver. macOS requires a Vulkan

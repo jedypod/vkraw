@@ -1,5 +1,10 @@
 # Extended ARI and performance validation
 
+The latest [MHC stage audit](MHC_PERFORMANCE.md) separates the CLI transfer and
+GPU readback costs, records the shared device transfer/FP32 default and CPU
+interior/parallel-download changes, and
+supersedes the historical MHC timings below.
+
 The current FP32-default, selectable FP64/half implementation is measured in
 [ARI2 performance and precision validation](ARI2_PERFORMANCE.md). Its matched
 24.5 MP warm ARI2 runs take 8.5–8.7 seconds in FP32 and 21.3–21.6 seconds in
@@ -22,7 +27,7 @@ same 1024×768 synthetic Bayer input and signed sRGB wrapper:
 | Shared reciprocal ARI GPU moments | 1428 / 1457 ms | 1237 / 1259 ms | 13% / 14% |
 | Retained MHC GPU workspace | 12.33 / 11.17 ms | 6.83 / 7.52 ms | 45% / 33% |
 
-CPU MHC remains the existing fused loop with direct interior indexing and
+At the time, CPU MHC used a fused loop with direct interior indexing and
 reflected borders. Its GPU stencil was retained after two seven-repetition 8MP
 rounds per candidate. Direct-addressing and cooperative-halo variants did not
 establish an improvement: GPU stencil medians were about 0.501 ms for the

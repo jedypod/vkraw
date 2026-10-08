@@ -152,11 +152,12 @@ impl MlriPipelines {
         );
         Ok(())
     }
-    pub(crate) fn execute(
+    pub(crate) fn execute<D>(
         &self,
         backend: &VulkanBackend,
-        input: &BayerImage<Interpolation>,
+        input: &BayerImage<D>,
         bytes: u64,
+        transfer: Option<&super::transfer::Frame>,
     ) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
         let width = size.width as u32;
@@ -210,6 +211,7 @@ impl MlriPipelines {
                 label: Some("MLRI stages"),
             });
         backend.begin_profiled_encoder(&mut encoder);
+        backend.forward_transfer(&mut encoder, &mosaic, size, transfer);
         let filter = |encoder: &mut wgpu::CommandEncoder,
                       direction,
                       color,
@@ -307,6 +309,6 @@ impl MlriPipelines {
             backend.record_profile_allocation(allocating);
             dispatch(&mut encoder, &self.finish[3], &bindings, width, height);
         }
-        backend.read_rgb(encoder, [&red, &green, &blue], size, bytes)
+        backend.read_rgb(encoder, [&red, &green, &blue], size, bytes, transfer)
     }
 }

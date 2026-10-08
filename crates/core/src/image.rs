@@ -180,6 +180,9 @@ pub struct RgbImage<D> {
     domain: PhantomData<D>,
 }
 impl<D> RgbImage<D> {
+    pub fn into_planes(self) -> [Plane; 3] {
+        self.planes
+    }
     pub fn from_planes(planes: [Plane; 3]) -> Result<Self> {
         ensure!(
             planes.iter().all(|p| p.size() == planes[0].size()),

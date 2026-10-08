@@ -1,7 +1,7 @@
 //! Sequential, phase-correct halo tiles shared by all compute backends.
 use crate::{
     backend::{ComputeBackend, DemosaicAlgorithm, ResourceEstimate},
-    image::{BayerImage, Interpolation, Plane, RgbImage, Size},
+    image::{BayerImage, Interpolation, Linear, Plane, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
 
@@ -65,11 +65,11 @@ impl TileLayout {
         self.image_size.width.div_ceil(self.interior.width)
             * self.image_size.height.div_ceil(self.interior.height)
     }
-    pub fn render(
+    pub fn render<I: Sync, O>(
         self,
-        input: &BayerImage<Interpolation>,
-        mut render: impl FnMut(&BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>>,
-    ) -> Result<RgbImage<Interpolation>> {
+        input: &BayerImage<I>,
+        mut render: impl FnMut(&BayerImage<I>) -> Result<RgbImage<O>>,
+    ) -> Result<RgbImage<O>> {
         let layout = Self::new(self.image_size, self.interior, self.halo)?;
         ensure!(
             input.size() == self.image_size,
@@ -229,6 +229,42 @@ impl MemoryLimitedBackend<'_> {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
+    fn transfer_precision(&self) -> crate::backend::GpuPrecision {
+        self.inner.transfer_precision()
+    }
+    fn supports_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn crate::transfer::DemosaicTransfer,
+    ) -> bool {
+        self.inner.supports_transfer(algorithm, curve)
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn crate::transfer::DemosaicTransfer,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        if !self.inner.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        let plan = self.plan(input.size(), algorithm)?;
+        ensure!(
+            plan.working_bytes() <= self.workspace_limit,
+            "frame workspace {} exceeds workspace limit {}",
+            plan.working_bytes(),
+            self.workspace_limit
+        );
+        match self.run_plan(algorithm, input, plan, |tile| {
+            self.inner
+                .try_demosaic_with_transfer(algorithm, tile, curve)?
+                .ok_or_else(|| TransferUnavailable.into())
+        }) {
+            Ok(rgb) => Ok(Some(rgb)),
+            Err(error) if error.downcast_ref::<TransferUnavailable>().is_some() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
     fn name(&self) -> &'static str {
         self.inner.name()
     }
@@ -267,7 +303,9 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
             plan.working_bytes(),
             self.workspace_limit
         );
-        self.run_plan(algorithm, input, plan)
+        self.run_plan(algorithm, input, plan, |tile| {
+            self.inner.demosaic(algorithm, tile)
+        })
     }
 }
 
@@ -275,6 +313,27 @@ impl MemoryLimitedBackend<'_> {
     /// Force a reduced GPU attempt after an allocation failure. Automatic
     /// backends call this before disabling the GPU and retrying the same input
     /// on CPU, without enlarging the original frame's reservation.
+    pub fn retry_tiled_with_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn crate::transfer::DemosaicTransfer,
+    ) -> Result<RgbImage<Linear>> {
+        let limit = self
+            .workspace_limit
+            .min(self.inner.working_bytes(input.size(), algorithm)?);
+        let plan = self.tile_plan(
+            input.size(),
+            algorithm,
+            limit,
+            input.size().width.max(input.size().height).div_ceil(2),
+        )?;
+        self.run_plan(algorithm, input, plan, |tile| {
+            self.inner
+                .try_demosaic_with_transfer(algorithm, tile, curve)?
+                .ok_or_else(|| TransferUnavailable.into())
+        })
+    }
     pub fn retry_tiled(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -289,14 +348,17 @@ impl MemoryLimitedBackend<'_> {
             limit,
             input.size().width.max(input.size().height).div_ceil(2),
         )?;
-        self.run_plan(algorithm, input, plan)
+        self.run_plan(algorithm, input, plan, |tile| {
+            self.inner.demosaic(algorithm, tile)
+        })
     }
-    fn run_plan(
+    fn run_plan<I: Sync, O>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &BayerImage<I>,
         plan: Plan,
-    ) -> Result<RgbImage<Interpolation>> {
+        mut render: impl FnMut(&BayerImage<I>) -> Result<RgbImage<O>>,
+    ) -> Result<RgbImage<O>> {
         let limit = plan.working_bytes().min(self.workspace_limit);
         let mut next_side = input.size().width.max(input.size().height).div_ceil(2);
         let mut current = plan;
@@ -306,7 +368,7 @@ impl MemoryLimitedBackend<'_> {
                 Plan::Tiles(layout, _) => layout.maximum_source_size()?.pixels(),
             };
             let result = match current {
-                Plan::Full(_) => self.inner.demosaic(algorithm, input),
+                Plan::Full(_) => render(input),
                 Plan::Tiles(layout, _) => {
                     eprintln!(
                         "{} {} tiling: {}x{} interiors, {} pixel halo; {} tiles, {:.1}% extra pixels",
@@ -325,7 +387,7 @@ impl MemoryLimitedBackend<'_> {
                         .width
                         .max(layout.interior.height)
                         .div_ceil(2);
-                    layout.render(input, |tile| self.inner.demosaic(algorithm, tile))
+                    layout.render(input, &mut render)
                 }
             };
             match result {
@@ -353,6 +415,15 @@ impl MemoryLimitedBackend<'_> {
         }
     }
 }
+
+#[derive(Debug)]
+struct TransferUnavailable;
+impl std::fmt::Display for TransferUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("backend requested host transfer fallback")
+    }
+}
+impl std::error::Error for TransferUnavailable {}
 
 #[cfg(test)]
 mod geometry_tests {

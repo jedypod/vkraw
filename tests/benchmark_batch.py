@@ -1,8 +1,9 @@
-"""Compare retained/candidate Vulkan batches and identical EXR pixels on Linux.
+"""Compare retained/candidate CPU or Vulkan batches and EXR pixel errors on Linux.
 
 Defaults to lossless float PIZ. Requires Python OpenEXR and numpy; writes all
-reports/images to --output-dir.
-Inputs, executables and outputs stay outside Git. No CPU fallback is allowed.
+reports/images to --output-dir. Error limits default to exact equality; specify
+all three limits when intentionally changing arithmetic precision.
+Inputs, executables and outputs stay outside Git. Vulkan CPU fallback is rejected.
 """
 import argparse
 import hashlib
@@ -30,12 +31,19 @@ def main():
     parser.add_argument("--algorithms", nargs="+", default=["gdwi", "ari2"])
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--threads", type=int, default=32)
+    parser.add_argument("--backend", choices=["cpu", "vulkan"], default="vulkan")
     parser.add_argument("--timeout", type=float, default=300, help="Seconds allowed per batch")
     parser.add_argument("--memory-limit", default="16GiB")
     parser.add_argument("--compression", choices=["piz", "dwaa", "zip", "zips"], default="piz")
     parser.add_argument("--sample-type", choices=["float", "half"], default="float")
+    parser.add_argument("--max-absolute-error", type=float, default=0.)
+    parser.add_argument("--max-scaled-error", type=float, default=0., help="Maximum |delta| / max(1, |reference|)")
+    parser.add_argument("--max-rms-error", type=float, default=0.)
+    parser.add_argument("--gpu-precision", choices=["float32", "float64", "half"], default="float32")
     parser.add_argument("inputs", type=Path, nargs="+")
     args = parser.parse_args()
+    if min(args.max_absolute_error, args.max_scaled_error, args.max_rms_error) < 0:
+        parser.error("error tolerances must be nonnegative")
     if args.repeats < 1 or len(args.inputs) < 2:
         parser.error("use positive repeats and at least two input frames")
     if len({path.stem for path in args.inputs}) != len(args.inputs):
@@ -46,6 +54,7 @@ def main():
     report = {
         "binaries": {name: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()} for name, path in binaries.items()},
         "inputs": [str(path.resolve()) for path in args.inputs],
+        "error_limits": {"absolute": args.max_absolute_error, "scaled": args.max_scaled_error, "rms": args.max_rms_error},
         "records": [], "comparisons": [], "medians": {},
     }
 
@@ -65,8 +74,8 @@ def main():
                 folder.mkdir(exist_ok=True)
                 log = output / f"{algorithm}-{variant}-round{repeat + 1}.log"
                 command = [str(binaries[binary]), *map(lambda path: str(path.resolve()), args.inputs), "-o", str(folder),
-                           "--backend", "vulkan", "--algorithm", algorithm, "--gamut", "egamut2",
-                           "--gpu-precision", "float32", "--memory-limit", args.memory_limit,
+                           "--backend", args.backend, "--algorithm", algorithm, "--gamut", "egamut2",
+                           "--gpu-precision", args.gpu_precision, "--memory-limit", args.memory_limit,
                            "--max-inflight", str(inflight), "--threads", str(args.threads),
                            "--compression", args.compression, "--sample-type", args.sample_type, "--overwrite"]
                 start = time.monotonic()
@@ -91,10 +100,13 @@ def main():
                 peak = re.search(r"peak reserved ([\d.]+) MiB / (\d+) frames", text)
                 budget = re.search(r"(\d+) MiB budget", text)
                 timings = re.findall(r": decode ([\d.]+(?:ms|s)), demosaic ([\d.]+(?:ms|s)), color ([\d.]+(?:ms|s)), encode ([\d.]+(?:ms|s))", text)
-                if not adapter or not peak or not budget or len(timings) != len(args.inputs):
-                    raise RuntimeError(f"missing Vulkan/batch evidence: {log}")
+                if (args.backend == "vulkan" and not adapter) or not peak or not budget or len(timings) != len(args.inputs):
+                    raise RuntimeError(f"missing backend/batch evidence: {log}")
+                if args.backend == "cpu" and "; cpu," not in text:
+                    raise RuntimeError(f"missing CPU execution evidence: {log}")
                 record = {"algorithm": algorithm, "variant": variant, "round": repeat + 1,
-                          "command": command, "log": str(log), "adapter": adapter[1],
+                          "command": command, "log": str(log), "backend": args.backend,
+                          "adapter": adapter[1] if adapter else None,
                           "wall_seconds": wall, "peak_rss_mib": usage.ru_maxrss / 1024,
                           "peak_reserved_mib": float(peak[1]), "peak_inflight": int(peak[2]),
                           "stage_seconds": dict(zip(["decode", "demosaic", "color", "encode"], map(sum, zip(*[[seconds(v) for v in row] for row in timings]))))}
@@ -118,19 +130,21 @@ def main():
                 b = actual.channels()["RGB"].pixels
                 if b.shape != a.shape or b.dtype != expected_type or not np.isfinite(b).all():
                     raise AssertionError(f"invalid candidate pixels: {name}")
-                maximum, squared = 0.0, 0.0
+                maximum, scaled, squared = 0.0, 0.0, 0.0
                 for row in range(0, len(a), 128):
                     delta = np.subtract(a[row:row + 128], b[row:row + 128], dtype=np.float64)
                     maximum = max(maximum, float(np.abs(delta).max()))
+                    scaled = max(scaled, float((np.abs(delta) / np.maximum(1., np.abs(a[row:row + 128].astype(np.float64)))).max()))
                     squared += float(np.sum(delta * delta))
                 for key in ["vkdemosaic/algorithm", "vkdemosaic/backend", "vkdemosaic/gamut", "vkdemosaic/output-transfer"]:
                     if reference.header()[key] != actual.header()[key]:
                         raise AssertionError(f"processing metadata mismatch: {name} {key}")
                 report["comparisons"].append({"algorithm": algorithm, "variant": variant, "file": name,
-                                              "shape": list(a.shape), "max_absolute": maximum, "rms": (squared / a.size) ** 0.5})
+                                              "shape": list(a.shape), "max_absolute": maximum, "max_scaled": scaled, "rms": (squared / a.size) ** 0.5})
                 save()
-                if maximum != 0:
-                    raise AssertionError(f"pixels changed: {name}, max error {maximum}")
+                rms = (squared / a.size) ** 0.5
+                if maximum > args.max_absolute_error or scaled > args.max_scaled_error or rms > args.max_rms_error:
+                    raise AssertionError(f"pixel limits exceeded: {name}, max={maximum}, scaled={scaled}, RMS={rms}")
         report["medians"][algorithm] = {variant: statistics.median(record["wall_seconds"] for record in report["records"]
                                        if record["algorithm"] == algorithm and record["variant"] == variant) for variant, _, _ in variants}
         save()

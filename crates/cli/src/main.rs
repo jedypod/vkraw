@@ -82,7 +82,7 @@ struct Cli {
         long,
         default_value = "float32",
         conflicts_with = "raw_bayer",
-        help = "GPU arithmetic: float32 (default), float64 (reference), half (16-bit image storage with FP32 arithmetic)"
+        help = "GPU arithmetic: float32 (default), float64 (reference), half; transfer uses FP32 except with explicit float64 (also on CPU)"
     )]
     gpu_precision: vkdemosaic_core::backend::GpuPrecision,
     #[arg(long, value_parser=inputs::memory_policy, conflicts_with="raw_bayer", help="GPU budget: auto leaves 10% of VRAM free, or a fixed byte cap")]
@@ -272,7 +272,9 @@ fn select_backend(
     gpu_precision: vkdemosaic_core::backend::GpuPrecision,
 ) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
     if name == "cpu" {
-        return Ok(Box::new(vkdemosaic_core::backend::CpuBackend));
+        return Ok(Box::new(vkdemosaic_core::backend::CpuTransferBackend(
+            gpu_precision,
+        )));
     }
     #[cfg(feature = "vulkan")]
     {
@@ -284,10 +286,7 @@ fn select_backend(
             eprintln!("Vulkan adapter: {}", gpu.adapter_name());
             return Ok(Box::new(gpu));
         }
-        let mut auto = vkdemosaic_vulkan::AutoBackend::new();
-        if let Some(gpu) = auto.gpu.take() {
-            auto.gpu = Some(gpu.with_precision(gpu_precision));
-        }
+        let mut auto = vkdemosaic_vulkan::AutoBackend::new().with_precision(gpu_precision);
         if let Some(limit) = gpu_memory_limit
             && let Some(gpu) = auto.gpu.take()
         {
@@ -300,7 +299,6 @@ fn select_backend(
     }
     #[cfg(not(feature = "vulkan"))]
     {
-        let _ = gpu_precision;
         ensure!(
             gpu_memory_limit.is_none(),
             "this binary was built without Vulkan support"
@@ -309,7 +307,9 @@ fn select_backend(
             name != "vulkan",
             "this binary was built without Vulkan support"
         );
-        Ok(Box::new(vkdemosaic_core::backend::CpuBackend))
+        Ok(Box::new(vkdemosaic_core::backend::CpuTransferBackend(
+            gpu_precision,
+        )))
     }
 }
 // Optional raw mode accepts both `--raw-bayer sensor` and `--raw-bayer=sensor`.

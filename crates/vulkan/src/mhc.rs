@@ -77,11 +77,12 @@ impl VulkanBackend {
             cache.take();
         }
     }
-    pub(crate) fn execute_mhc(
+    pub(crate) fn execute_mhc<D>(
         &self,
-        input: &BayerImage<Interpolation>,
+        input: &BayerImage<D>,
         bytes: u64,
         precision: crate::GpuPrecision,
+        transfer: Option<&super::transfer::Frame>,
     ) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
         let mut cache = self
@@ -117,6 +118,8 @@ impl VulkanBackend {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("MHC") });
         self.begin_profiled_encoder(&mut encoder);
+        self.forward_transfer(&mut encoder, &frame.mosaic, size, transfer);
+        let stage = self.profile_stage_started(&mut encoder, || "mhc/stencil".into());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("MHC"),
@@ -133,12 +136,14 @@ impl VulkanBackend {
                 1,
             );
         }
+        self.profile_stage_finished(&mut encoder, stage);
         self.read_rgb_buffer(
             encoder,
             [&frame.planes[3], &frame.planes[0], &frame.planes[4]],
             size,
             bytes,
             Some(&frame.readback),
+            transfer,
         )
     }
 }

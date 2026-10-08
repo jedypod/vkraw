@@ -1,4 +1,4 @@
-//! Vulkan MHC, DWI/GDWI, RI, MLRI, ARI and ARI2. Color and transfer remain in core.
+//! Vulkan MHC, DWI/GDWI, RI, MLRI, ARI and ARI2. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari2;
 mod memory;
@@ -8,13 +8,15 @@ mod precision;
 mod profile;
 mod readback;
 mod residual;
+mod transfer;
 mod workspace;
 use anyhow::{Context, Result, ensure};
 pub use profile::{BenchmarkProfile, StageTiming};
 use rayon::prelude::*;
 use std::{
+    collections::HashMap,
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -22,7 +24,7 @@ use std::{
 pub use vkdemosaic_core::backend::GpuPrecision;
 use vkdemosaic_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
-    image::{BayerImage, Interpolation, Plane, RgbImage, Size},
+    image::{BayerImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::MemoryLimitedBackend,
 };
 
@@ -31,6 +33,7 @@ pub struct VulkanBackend {
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     basic: [OnceLock<precision::BasicPipelines>; 3],
+    transfer: Mutex<HashMap<vkdemosaic_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: [OnceLock<mlri::MlriPipelines>; 3],
     residual: [OnceLock<residual::ResidualPipelines>; 3],
     shader_f64: bool,
@@ -201,6 +204,7 @@ impl VulkanBackend {
             queue,
             layout,
             basic,
+            transfer: Mutex::new(HashMap::new()),
             mlri,
             residual: std::array::from_fn(|_| OnceLock::new()),
             shader_f64,
@@ -351,10 +355,11 @@ impl VulkanBackend {
         }
         Ok(bytes)
     }
-    fn execute(
+    fn execute<D>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &BayerImage<D>,
+        curve: Option<vkdemosaic_core::transfer::BuiltinTransfer>,
     ) -> Result<RgbImage<Interpolation>> {
         let _serial = self
             .serial
@@ -382,15 +387,20 @@ impl VulkanBackend {
         if retained > limit {
             self.discard_workspace();
         }
+        let input_limit = curve.map_or(32., |curve| curve.linear_input_limit(32.));
+        // ARI2's tiny-frame direct diagonal path amplifies half rounding after
+        // FP32 transfer; use FP32 on the same sub-32-pixel path.
+        let tiny_ari2 = algorithm.name() == "ari2" && (size.width < 32 || size.height < 32);
         let precision = if self.precision == GpuPrecision::Half
-            && (!self.device.features().contains(wgpu::Features::SHADER_F16)
-                || input.samples().iter().any(|v| v.abs() > 32.))
+            && (tiny_ari2
+                || !self.device.features().contains(wgpu::Features::SHADER_F16)
+                || input.samples().iter().any(|v| v.abs() > input_limit))
         {
             GpuPrecision::Float32
         } else {
             self.precision
         };
-        let key = format!("{}:{}", algorithm.name(), precision.name());
+        let key = format!("{}:{}:{curve:?}", algorithm.name(), precision.name());
         let extended_pixels = if algorithm.name() == "ari2" {
             (size.width + 6) * (size.height + 6)
         } else {
@@ -402,6 +412,9 @@ impl VulkanBackend {
             extended_pixels,
             required,
         );
+        if !reused && algorithm.name() == "mhc" {
+            self.release_mhc_workspace();
+        }
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
             let mut frame = profile::Frame::new(&self.device);
@@ -413,13 +426,22 @@ impl VulkanBackend {
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<RgbImage<Interpolation>> {
+            let transfer = curve.map(|curve| transfer::Frame {
+                curve,
+                parameters: self.workspace_upload(
+                    "demosaic transfer dimensions",
+                    bytemuck::cast_slice(&[size.width as u32, size.height as u32, 0u32, 0u32]),
+                    wgpu::BufferUsages::UNIFORM,
+                ),
+            });
+            let transfer = transfer.as_ref();
             if algorithm.name() == "mhc" {
-                return self.execute_mhc(input, bytes, precision);
+                return self.execute_mhc(input, bytes, precision, transfer);
             }
             if algorithm.name() == "mlri" {
                 return self.mlri[precision as usize]
                     .get_or_init(|| mlri::MlriPipelines::new(&self.device, precision))
-                    .execute(self, input, bytes);
+                    .execute(self, input, bytes, transfer);
             }
             if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
                 ensure!(
@@ -435,6 +457,7 @@ impl VulkanBackend {
                     bytes,
                     algorithm.name() != "ri",
                     algorithm.name() == "ari2",
+                    transfer,
                 );
             }
             let input_buffer = self.workspace_upload(
@@ -496,6 +519,7 @@ impl VulkanBackend {
                     label: Some("GDWI stages"),
                 });
             self.begin_profiled_encoder(&mut encoder);
+            self.forward_transfer(&mut encoder, &input_buffer, size, transfer);
             let basic = self.basic[precision as usize].get_or_init(|| {
                 precision::BasicPipelines::new(&self.device, &self.layout, precision)
             });
@@ -517,7 +541,13 @@ impl VulkanBackend {
                     1,
                 );
             }
-            self.read_rgb(encoder, [&planes[3], &planes[0], &planes[4]], size, bytes)
+            self.read_rgb(
+                encoder,
+                [&planes[3], &planes[0], &planes[4]],
+                size,
+                bytes,
+                transfer,
+            )
         })();
         // Always balance scopes, including map/device errors. Explicit Vulkan returns
         // the error; auto mode can reuse the untouched encoded Bayer on CPU.
@@ -550,8 +580,9 @@ impl VulkanBackend {
         planes: [&wgpu::Buffer; 3],
         size: Size,
         bytes: u64,
+        transfer: Option<&transfer::Frame>,
     ) -> Result<RgbImage<Interpolation>> {
-        self.read_rgb_buffer(encoder, planes, size, bytes, None)
+        self.read_rgb_buffer(encoder, planes, size, bytes, None, transfer)
     }
     fn read_rgb_buffer(
         &self,
@@ -560,7 +591,13 @@ impl VulkanBackend {
         size: Size,
         bytes: u64,
         cached: Option<&wgpu::Buffer>,
+        transfer: Option<&transfer::Frame>,
     ) -> Result<RgbImage<Interpolation>> {
+        if let Some(parameters) = transfer {
+            for plane in planes {
+                self.dispatch_transfer(&mut encoder, plane, parameters, size, true);
+            }
+        }
         let allocation = Instant::now();
         let owned = cached.is_none().then(|| {
             self.workspace_buffer(
@@ -671,6 +708,32 @@ impl VulkanBackend {
     }
 }
 impl ComputeBackend for VulkanBackend {
+    fn transfer_precision(&self) -> GpuPrecision {
+        self.precision
+    }
+    fn supports_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+    ) -> bool {
+        self.supports(algorithm) && curve.builtin().is_some()
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        self.validate_frame(input.size(), algorithm)?;
+        let program = curve
+            .builtin()
+            .filter(|curve| *curve != vkdemosaic_core::transfer::BuiltinTransfer::Linear);
+        let output = self.execute(algorithm, input, program)?;
+        Ok(Some(RgbImage::from_planes(output.into_planes())?))
+    }
     fn name(&self) -> &'static str {
         "vulkan"
     }
@@ -747,7 +810,7 @@ impl ComputeBackend for VulkanBackend {
             algorithm.name()
         );
         self.validate_frame(input.size(), algorithm)?;
-        self.execute(algorithm, input)
+        self.execute(algorithm, input, None)
     }
 }
 
@@ -812,18 +875,25 @@ fn device_working_bytes(
         0
     };
     gpu.checked_add(padding)
-        .and_then(|n| n.checked_add(fixed + profile_bytes))
+        .and_then(|n| n.checked_add(fixed + 16 + profile_bytes))
         .context("GPU workspace overflow")
 }
 /// Automatic fallback also handles device loss and oversized GPU bindings.
 /// After a runtime failure this process uses CPU for the remaining frames.
 pub struct AutoBackend {
+    requested_precision: GpuPrecision,
     pub gpu: Option<VulkanBackend>,
     disabled: AtomicBool,
 }
 impl AutoBackend {
+    pub fn with_precision(mut self, precision: GpuPrecision) -> Self {
+        self.requested_precision = precision;
+        self.gpu = self.gpu.map(|gpu| gpu.with_precision(precision));
+        self
+    }
     pub fn cpu_only() -> Self {
         Self {
+            requested_precision: GpuPrecision::Float32,
             gpu: None,
             disabled: AtomicBool::new(true),
         }
@@ -831,12 +901,14 @@ impl AutoBackend {
     pub fn new() -> Self {
         match VulkanBackend::new() {
             Ok(gpu) => Self {
+                requested_precision: GpuPrecision::Float32,
                 gpu: Some(gpu),
                 disabled: AtomicBool::new(false),
             },
             Err(e) => {
                 eprintln!("Vulkan unavailable ({e:#}); using CPU");
                 Self {
+                    requested_precision: GpuPrecision::Float32,
                     gpu: None,
                     disabled: AtomicBool::new(true),
                 }
@@ -850,6 +922,57 @@ impl Default for AutoBackend {
     }
 }
 impl ComputeBackend for AutoBackend {
+    fn transfer_precision(&self) -> GpuPrecision {
+        self.gpu
+            .as_ref()
+            .map_or(self.requested_precision, |gpu| gpu.precision)
+    }
+    fn supports_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+    ) -> bool {
+        !self.disabled.load(Ordering::Relaxed)
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.supports_transfer(algorithm, curve))
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        let gpu = self.gpu.as_ref().unwrap();
+        match gpu.try_demosaic_with_transfer(algorithm, input, curve) {
+            Ok(output) => Ok(output),
+            Err(error) => {
+                if gpu.is_memory_error(&error) && algorithm.tiling_radius().is_some() {
+                    gpu.release_workspace();
+                    let tiled =
+                        gpu.working_bytes(input.size(), algorithm)
+                            .and_then(|workspace_limit| {
+                                MemoryLimitedBackend {
+                                    inner: gpu,
+                                    workspace_limit,
+                                }
+                                .retry_tiled_with_transfer(algorithm, input, curve)
+                            });
+                    if let Ok(output) = tiled {
+                        return Ok(Some(output));
+                    }
+                }
+                self.disabled.store(true, Ordering::Relaxed);
+                gpu.release_workspace();
+                eprintln!("Vulkan transfer failed ({error:#}); retrying with CPU transfer");
+                Ok(None)
+            }
+        }
+    }
     fn name(&self) -> &'static str {
         if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
             "vulkan"
@@ -989,6 +1112,87 @@ mod tests {
         scheduling,
         transfer::{self, DemosaicTransfer, LINEAR, SRGB},
     };
+    #[test]
+    fn tiny_ari2_half_keeps_gpu_execution_with_float32_arithmetic() {
+        let gpu = match VulkanBackend::new_profiled() {
+            Ok(gpu) => gpu.with_precision(GpuPrecision::Half),
+            Err(error) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{error:#}"
+                );
+                return;
+            }
+        };
+        let size = Size::new(3, 5).unwrap();
+        let input = BayerImage::new(
+            Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 40. - 0.2),
+            BayerPattern::Grbg,
+        )
+        .unwrap();
+        for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+            assert!(
+                gpu.try_demosaic_with_transfer(&ARI2, &input, curve)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(gpu.last_benchmark_profile().unwrap().precision, "float32");
+        }
+    }
+    #[test]
+    fn transfer_admission_failure_keeps_original_input_and_requested_precision() {
+        let gpu = match VulkanBackend::new() {
+            Ok(g) => g
+                .with_precision(GpuPrecision::Float64)
+                .with_memory_limit(1)
+                .unwrap(),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                return;
+            }
+        };
+        let auto = AutoBackend {
+            requested_precision: GpuPrecision::Float32,
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        let size = Size::new(35, 31).unwrap();
+        let input = BayerImage::new(
+            Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 10. - 0.2),
+            BayerPattern::Bggr,
+        )
+        .unwrap();
+        let original: Vec<_> = input.samples().iter().map(|v| v.to_bits()).collect();
+        assert!(
+            auto.try_demosaic_with_transfer(&MHC, &input, &SRGB)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(auto.name(), "cpu");
+        assert_eq!(auto.transfer_precision(), GpuPrecision::Float64);
+        assert_eq!(
+            input
+                .samples()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            original
+        );
+        let encoded = transfer::encode_bayer_precision(input, &SRGB, auto.transfer_precision());
+        let expected = CpuBackend.demosaic(&MHC, &encoded).unwrap();
+        let actual = auto.demosaic(&MHC, &encoded).unwrap();
+        for (a, b) in actual
+            .planes()
+            .iter()
+            .flat_map(|p| p.data())
+            .zip(expected.planes().iter().flat_map(|p| p.data()))
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
     struct ResidualAdmission {
         fallback: bool,
     }
@@ -1065,6 +1269,7 @@ mod tests {
             }
         };
         let mut auto = AutoBackend {
+            requested_precision: GpuPrecision::Float32,
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
         };
@@ -1215,7 +1420,7 @@ mod tests {
         };
         let limit = vkdemosaic_core::memory::FALLBACK_BYTES;
         let explicit = estimate(size, 38_723_482, false);
-        assert_eq!(explicit, 3_850_822_708);
+        assert_eq!(explicit, 3_850_822_724);
         assert!(explicit <= limit);
         let auto = estimate(size, 38_723_482, true);
         assert_eq!(auto, 6_105_797_812);
@@ -1258,6 +1463,7 @@ mod tests {
             }
         };
         let auto = AutoBackend {
+            requested_precision: GpuPrecision::Float32,
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
         };
@@ -1656,6 +1862,7 @@ mod tests {
         assert!(!gpu.supports(&MHC));
         assert!(!gpu.supports(&ARI));
         let auto = AutoBackend {
+            requested_precision: GpuPrecision::Float32,
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
         };
@@ -1709,6 +1916,7 @@ mod tests {
                 }
             };
             let auto = AutoBackend {
+                requested_precision: GpuPrecision::Float32,
                 gpu: Some(gpu),
                 disabled: AtomicBool::new(false),
             };

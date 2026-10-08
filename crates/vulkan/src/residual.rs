@@ -145,13 +145,14 @@ impl ResidualPipelines {
             finish_full,
         }
     }
-    pub(crate) fn execute(
+    pub(crate) fn execute<D>(
         &self,
         backend: &VulkanBackend,
-        input: &BayerImage<Interpolation>,
+        input: &BayerImage<D>,
         bytes: u64,
         ari: bool,
         ari2: bool,
+        transfer: Option<&super::transfer::Frame>,
     ) -> Result<RgbImage<Interpolation>> {
         let device = &backend.device;
         let size = input.size();
@@ -432,6 +433,7 @@ impl ResidualPipelines {
             )
         });
         backend.begin_profiled_encoder(&mut encoder);
+        backend.forward_transfer(&mut encoder, &mosaic, size, transfer);
         if ari {
             encoder.clear_buffer(&accumulation, 0, Some(bytes * 4));
         }
@@ -557,6 +559,6 @@ impl ResidualPipelines {
                 base,
             );
         }
-        backend.read_rgb(encoder, [&rgb[0], &rgb[1], &rgb[2]], size, bytes)
+        backend.read_rgb(encoder, [&rgb[0], &rgb[1], &rgb[2]], size, bytes, transfer)
     }
 }

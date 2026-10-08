@@ -1,5 +1,5 @@
 //! Backend contracts: algorithms declare their working set before admission.
-use crate::image::{BayerImage, BayerPattern, Interpolation, RgbImage, Size};
+use crate::image::{BayerImage, BayerPattern, Interpolation, Linear, RgbImage, Size};
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +72,26 @@ pub struct ResourceEstimate {
     pub device_bytes: usize,
 }
 pub trait ComputeBackend: Send + Sync {
+    fn transfer_precision(&self) -> GpuPrecision {
+        GpuPrecision::Float32
+    }
+    fn supports_transfer(
+        &self,
+        _: &dyn DemosaicAlgorithm,
+        _: &dyn crate::transfer::DemosaicTransfer,
+    ) -> bool {
+        false
+    }
+    /// Linear Bayer to linear RGB without modifying the original host input.
+    /// None requests the ordinary CPU transfer wrapper, also after auto fallback.
+    fn try_demosaic_with_transfer(
+        &self,
+        _: &dyn DemosaicAlgorithm,
+        _: &BayerImage<Linear>,
+        _: &dyn crate::transfer::DemosaicTransfer,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        Ok(None)
+    }
     fn name(&self) -> &'static str;
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool;
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize>;
@@ -145,6 +165,33 @@ impl ComputeBackend for CpuBackend {
         let out = algorithm.run_cpu(input)?;
         out.ensure_finite()?;
         Ok(out)
+    }
+}
+
+/// CPU algorithms retain their established arithmetic; select transfer arithmetic independently.
+pub struct CpuTransferBackend(pub GpuPrecision);
+impl ComputeBackend for CpuTransferBackend {
+    fn transfer_precision(&self) -> GpuPrecision {
+        self.0
+    }
+    fn name(&self) -> &'static str {
+        CpuBackend.name()
+    }
+    fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
+        CpuBackend.supports(algorithm)
+    }
+    fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn resources(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<ResourceEstimate> {
+        CpuBackend.resources(size, algorithm)
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Interpolation>,
+    ) -> Result<RgbImage<Interpolation>> {
+        CpuBackend.demosaic(algorithm, input)
     }
 }
 

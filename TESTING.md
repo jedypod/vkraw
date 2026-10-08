@@ -110,6 +110,37 @@ checks instead of silently skipping them.
 
 ## Opt-in performance profiling
 
+For MHC's full CLI demosaic interval, including transfer conversion:
+
+```sh
+cargo run --release --locked -p vkdemosaic-vulkan --example mhc_stages -- cpu /path/to/frame.DNG 5 32 srgb
+cargo run --release --locked -p vkdemosaic-vulkan --example mhc_stages -- vulkan /path/to/frame.DNG 5 32 srgb
+```
+
+This prints cold and warm forward/backend/inverse timings and GPU timestamp,
+mapping and copy measurements. Vulkan defaults to device transfer in the same
+submission as demosaic; append `host float32` or `device float64` to compare
+transfer execution or explicit precision. GPU timestamps separate forward,
+stencil and inverse passes. The CPU mode requires no Vulkan adapter.
+See the [MHC audit](docs/MHC_PERFORMANCE.md) for timing boundaries and measured
+results. Large-copy regression checks run with
+`cargo test -p vkdemosaic-vulkan --release --locked downloads_preserve_sample_bits`
+and `VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --test parity --release --locked mhc_large_download`.
+`tests/benchmark_batch.py --backend cpu` enables matched CPU batches; its default
+remains explicit Vulkan. Error limits default to exact equality; when changing
+precision, set all of `--max-absolute-error`, `--max-scaled-error` and
+`--max-rms-error` and retain the reported errors. Run measurements sequentially.
+
+Shared GPU transfer checks (including all algorithms, actual halo seams, custom
+curve fallback, dense signed/boundary values and explicit FP64) run with:
+
+```sh
+VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --release --locked transfer -- --nocapture --test-threads=1
+```
+
+See [demosaic transfer](docs/DEMOSAIC_TRANSFER.md) for the single curve definition
+and the one-upload/one-readback execution path.
+
 ```sh
 cargo run --release -p vkdemosaic-vulkan --example benchmark -- mhc,mlri synthetic 5 --profile
 cargo run --release -p vkdemosaic-vulkan --example benchmark -- ari,ari2 /path/to/frame.DNG 5 --profile
