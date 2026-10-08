@@ -15,6 +15,14 @@ pub fn fixture() -> Vec<u8> {
     fixture_with_size(5, 5)
 }
 pub fn fixture_with_size(width: u32, height: u32) -> Vec<u8> {
+    fixture_with_crop(width, height, [0, 0], [width - 1, height - 1])
+}
+pub fn fixture_with_crop(
+    width: u32,
+    height: u32,
+    origin: [u32; 2],
+    crop_size: [u32; 2],
+) -> Vec<u8> {
     assert!(width > 1 && height > 1);
     let delta_h = if width == 5 {
         rationals(&[(0, 4), (1, 4), (-1, 4), (2, 4)])
@@ -37,11 +45,15 @@ pub fn fixture_with_size(width: u32, height: u32) -> Vec<u8> {
         (272, 2, 6, b"Bayer\0".to_vec()),
         (273, 4, 1, longs(&[0])),
         (274, 3, 1, words(&[6])),
+        (315, 2, 12, b"Test Artist\0".to_vec()),
         (277, 3, 1, words(&[1])),
         (278, 4, 1, longs(&[height])),
         (279, 4, 1, longs(&[2 * width * height])),
         (33421, 3, 2, words(&[2, 2])),
         (33422, 1, 4, vec![0, 1, 1, 2]),
+        (33434, 5, 1, rationals(&[(1, 200)])),
+        (33437, 5, 1, rationals(&[(28, 10)])),
+        (34855, 3, 1, words(&[400])),
         (50706, 1, 4, vec![1, 4, 0, 0]),
         (50707, 1, 4, vec![1, 3, 0, 0]),
         (
@@ -62,8 +74,8 @@ pub fn fixture_with_size(width: u32, height: u32) -> Vec<u8> {
         (50715, 10, width - 1, delta_h),
         (50716, 10, height - 1, delta_v),
         (50717, 4, 1, longs(&[8191])),
-        (50719, 4, 2, longs(&[0, 0])),
-        (50720, 4, 2, longs(&[width - 1, height - 1])),
+        (50719, 4, 2, longs(&origin)),
+        (50720, 4, 2, longs(&crop_size)),
         (
             50721,
             10,

@@ -7,7 +7,7 @@ frame path. Processing precision, transfer curves, colour processing and output
 sample type are unchanged.
 
 ```sh
-vkdemosaic --backend vulkan --algorithm ri --gamut egamut2 \
+vkdemosaic --backend gpu --algorithm ri --gamut egamut2 \
   --memory-limit 4GiB --gpu-memory-limit 1GiB \
   -o renders /path/to/raw-dataset
 ```
@@ -49,22 +49,18 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 | GDWI | 7 | Green, chroma and median chain |
 | MLRI | 27 | Guided filters, residuals and GBTF/chroma reconstruction |
 | RI | 28 | Guided filters, residuals and GBTF/chroma reconstruction |
-| ARI | 256 | Eleven refinements, criterion selection and cubic chroma |
-| ARI2 | 320 | ARI green followed by diagonal and axial chroma refinement |
+| ARI | 320 | Adaptive green followed by diagonal and axial chroma refinement |
 
-ARI and ARI2 retain their historical `Requirements::local = false` classification,
-but explicitly declare their proven finite `tiling_radius`. Their selections and
+ARI retains its historical `Requirements::local = false` classification,
+but explicitly declare their proven finite `tiling_radius`. Its selections and
 blending are per-pixel rather than whole-image reductions. New algorithms default
 to their local declared radius; an algorithm without a proven bound remains
 untiled. Do not assume a single-pass window radius covers chained filters.
 
-ARI green starts at radius 1. An MLRI iteration at index `k` adds at most
-`2*(4+k) + 2 + 1`: two window reductions, a two-pixel Laplacian and residual
-neighbours. Eleven iterations reach radius 232. The final criterion's gradient
-and Gaussian smoothing reach 234; chroma adds at most `2 + 2*5 + 3 = 15`.
-The 256-pixel halo covers this 249-pixel bound. ARI2's diagonal and axial chroma
-stages conservatively add 26 and 19 to the green bound, reaching 279; its
-320-pixel halo leaves further margin.
+ARI green starts at radius 1. Eleven MLRI refinements reach radius 232;
+criterion gradients and Gaussian smoothing reach 234. The diagonal and axial
+chroma stages conservatively add 26 and 19 pixels, reaching 279. The 320-pixel
+halo leaves further margin.
 
 ## Reservation and limitations
 
@@ -88,7 +84,7 @@ to the resolved host/codec bytes and shared workspace, allowing following
 known-size frames to overlap processing and encoding. Its frame count remains
 charged until output completes. Another unknown-size decode still waits for all
 active frames, since its allocation cannot be predicted safely.
-ARI2 compatibility checks both image-pixel and extended-row capacities. Changing
+ARI compatibility checks both image-pixel and extended-row capacities. Changing
 from a square frame to a wider, shorter frame can increase `(width+6)*(height+6)`
 even when pixel count and total reserved bytes decrease. Such a change releases
 the old workspace before allocating the larger row buffers.
@@ -112,7 +108,7 @@ target GPU and camera frames.
 
 `crates/core/tests/tiling.rs` compares full versus tiled CPU results for every
 algorithm and Bayer pattern, linear/sRGB transfer, odd tile phases, true borders,
-near-flat windows, signed/HDR input and diagonal detail. ARI/ARI2 seam tests use
+near-flat windows, signed/HDR input and diagonal detail. ARI seam tests use
 wide and tall frames exceeding their halos. Encoded photosites must be exact;
 scene-linear RGB must agree within `1e-5 * max(1, abs(reference))`.
 

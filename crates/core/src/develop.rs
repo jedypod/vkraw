@@ -9,7 +9,7 @@ use crate::{
     encoding::Metadata,
     highlight,
     image::{Linear, Orientation, Plane, Rect, RgbImage},
-    raw::{RawFrame, RawSampleMode},
+    raw::RawFrame,
     transfer::{self, DemosaicTransfer},
 };
 use anyhow::Result;
@@ -17,21 +17,23 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub enum CropMode {
-    #[default]
     Full,
+    #[default]
     ActiveArea,
+    Default,
 }
 impl CropMode {
     fn name(self) -> &'static str {
         match self {
-            Self::Full => "full",
-            Self::ActiveArea => "active-area",
+            Self::Full => "none",
+            Self::ActiveArea => "active",
+            Self::Default => "default",
         }
     }
 }
 
 pub struct DevelopOptions {
-    pub raw_bayer: Option<RawSampleMode>,
+    pub bayer: bool,
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
@@ -42,19 +44,19 @@ pub struct DevelopOptions {
 impl Default for DevelopOptions {
     fn default() -> Self {
         Self {
-            raw_bayer: None,
+            bayer: false,
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
             highlight: &highlight::BLEND,
             gamut: None,
-            crop: CropMode::Full,
+            crop: CropMode::ActiveArea,
         }
     }
 }
 pub enum DevelopedPixels {
     Rgb(RgbImage<Linear>),
-    Bayer { plane: Plane, mode: RawSampleMode },
+    Bayer { plane: Plane },
 }
 pub struct DevelopedFrame {
     pub pixels: DevelopedPixels,
@@ -72,19 +74,26 @@ pub fn develop(
     let crop = match options.crop {
         CropMode::Full => Rect::full(frame.mosaic.size()),
         CropMode::ActiveArea => frame.active_area,
+        CropMode::Default => frame.crop,
     };
-    if let Some(mode) = options.raw_bayer {
+    crop.validate(frame.mosaic.size())?;
+    if matches!(options.crop, CropMode::Default) {
         anyhow::ensure!(
-            frame.sample_mode == mode,
-            "raw sample mode does not match development options"
+            crop.x >= frame.active_area.x
+                && crop.y >= frame.active_area.y
+                && crop.x + crop.width <= frame.active_area.x + frame.active_area.width
+                && crop.y + crop.height <= frame.active_area.y + frame.active_area.height,
+            "camera default crop is outside active area"
         );
+    }
+    if options.bayer {
         let mut metadata = Metadata::new();
         for (key, value) in [
             ("camera/make", frame.metadata.make),
             ("camera/model", frame.metadata.model),
             ("algorithm", "bypass".into()),
             ("backend", "cpu".into()),
-            ("raw-bayer", format!("{mode:?}").to_lowercase()),
+            ("bayer", "normalized".into()),
             ("channels", "Y=Bayer sensor samples".into()),
             (
                 "cfa-pattern",
@@ -103,7 +112,7 @@ pub fn develop(
             ("output-crop", format!("{crop:?}")),
             (
                 "raw-linearization",
-                "rawler decoder; applied in both sample modes".into(),
+                "rawler decoder; black-subtracted and normalized".into(),
             ),
         ] {
             metadata.insert(key.into(), value);
@@ -111,7 +120,6 @@ pub fn develop(
         return Ok(DevelopedFrame {
             pixels: DevelopedPixels::Bayer {
                 plane: frame.mosaic.plane,
-                mode,
             },
             crop,
             orientation: Orientation(1),
@@ -120,10 +128,6 @@ pub fn develop(
             color_time: Duration::ZERO,
         });
     }
-    anyhow::ensure!(
-        frame.sample_mode == RawSampleMode::Normalized,
-        "RGB development requires normalized raw samples"
-    );
     let (gains, matrix) = camera::compile(
         &frame.metadata,
         &options.white_balance,
@@ -174,7 +178,7 @@ pub fn develop(
             options
                 .gamut
                 .as_ref()
-                .map_or("camera", |g| g.name.as_str())
+                .map_or("native", |g| g.name.as_str())
                 .into(),
         ),
         ("camera-to-output-matrix", format!("{matrix:?}")),
@@ -194,6 +198,12 @@ pub fn develop(
         ("output-crop", format!("{crop:?}")),
     ] {
         metadata.insert(key.into(), value);
+    }
+    if options.algorithm.name() == "ari" {
+        metadata.insert(
+            "algorithm-variant".into(),
+            "extended ARI (Sensors 2017; formerly ARI2)".into(),
+        );
     }
     if let Some(gamut) = &options.gamut {
         metadata.insert(

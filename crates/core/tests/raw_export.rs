@@ -6,7 +6,7 @@ use vkdemosaic_core::{
     develop::{self, CropMode, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
     image::{BayerImage, Interpolation, Plane, Rect, RgbImage, Size},
-    raw::{self, RawSampleMode},
+    raw,
 };
 struct UnusedBackend;
 impl ComputeBackend for UnusedBackend {
@@ -32,15 +32,15 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("fixture.DNG");
     std::fs::write(&source, dng::fixture()).unwrap();
-    for mode in [RawSampleMode::Normalized, RawSampleMode::Sensor] {
+    {
         for crop in [CropMode::Full, CropMode::ActiveArea] {
-            let mut raw = raw::load_with_mode(&source, mode).unwrap();
+            let mut raw = raw::load(&source).unwrap();
             let expected = raw.mosaic.samples().to_vec();
             // Default as-shot processing would fail without these gains.
             raw.metadata.as_shot_gains = None;
             raw.metadata.tags.clear();
             let options = DevelopOptions {
-                raw_bayer: Some(mode),
+                bayer: true,
                 crop,
                 ..Default::default()
             };
@@ -116,14 +116,10 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
     }
 }
 #[test]
-fn sensor_mode_retains_linearized_counts_and_half_requires_finite_range() {
+fn half_storage_requires_finite_range() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.DNG");
     std::fs::write(&path, dng::fixture()).unwrap();
-    let sensor = raw::load_with_mode(&path, RawSampleMode::Sensor).unwrap();
-    for (i, &sample) in sensor.mosaic.samples().iter().enumerate() {
-        assert_eq!(sample, ((16 + i * 211) / 100 * 200) as f32);
-    }
     let plane = Plane::new(Size::new(2, 2).unwrap(), vec![0., 65535., 65504., -1.]).unwrap();
     let output = dir.path().join("counts.exr");
     assert!(

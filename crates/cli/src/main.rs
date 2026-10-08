@@ -2,7 +2,6 @@ mod inputs;
 use anyhow::{Result, ensure};
 use clap::{CommandFactory, Parser, builder::PossibleValuesParser};
 use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
-use vkdemosaic_core::raw::RawSampleMode;
 use vkdemosaic_core::{
     algorithms,
     color::{camera::WhiteBalance, gamut::Gamut},
@@ -26,10 +25,9 @@ struct Cli {
         help = "Raw files, recursive directories, or quoted shell-style globs"
     )]
     paths: Vec<PathBuf>,
-    #[arg(long, num_args=0..=1, require_equals=true, default_missing_value="normalized", value_parser=["normalized","sensor"],
-        conflicts_with_all=["algorithm","demosaic_transfer","white_balance","gains","kelvin","tint","highlight","gamut","gamut_file"],
-        help="Export a single Bayer channel, bypassing RGB processing; sensor skips black subtraction and normalization")]
-    raw_bayer: Option<String>,
+    #[arg(long, conflicts_with_all=["algorithm","demosaic_transfer","white_balance","gains","kelvin","tint","highlight","gamut","gamut_file"],
+        help="Export black-subtracted, normalized Bayer samples in one Y channel; bypass RGB processing and retain sensor orientation")]
+    bayer: bool,
     #[arg(
         short = 'o',
         long,
@@ -37,12 +35,10 @@ struct Cli {
         help = "Destination file or directory; default is the current directory"
     )]
     output: Option<PathBuf>,
-    #[arg(
-        long,
-        help = "Crop to the DNG active area; default includes all decoded sensor pixels"
-    )]
-    crop_active_area: bool,
-    #[arg(long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()), help="ari is extended ARI (Sensors 2017, formerly ARI2)")]
+    #[arg(long, default_value="active", value_parser=["none","active","default"],
+        help="Crop after demosaic: none includes all decoded pixels; active uses ActiveArea only; default uses DefaultCropOrigin/DefaultCropSize within ActiveArea")]
+    crop: String,
+    #[arg(long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()), help="Demosaic algorithm; ari is extended ARI (Sensors 2017, formerly ARI2)")]
     algorithm: String,
     #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
     demosaic_transfer: String,
@@ -61,13 +57,23 @@ struct Cli {
     tint: f64,
     #[arg(long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()))]
     highlight: String,
-    #[arg(long, default_value = "camera", value_parser = PossibleValuesParser::new(std::iter::once("camera").chain(Gamut::BUILTIN_NAMES.iter().copied()).collect::<Vec<_>>()))]
+    #[arg(
+        long,
+        default_value = "native",
+        allow_hyphen_values = true,
+        help = "Output gamut: native (camera native RGB), egamut2, acescg, rec2020, awg3, awg4, xyz-d65"
+    )]
     gamut: String,
-    #[arg(long, conflicts_with = "gamut")]
+    #[arg(
+        long,
+        conflicts_with = "gamut",
+        value_name = "TOML",
+        help = "Custom output gamut TOML: name = \"custom\", white_point = [0.3127, 0.329], and exactly one of primaries = [[0.64,0.33],[0.30,0.60],[0.15,0.06]] or rgb_to_xyz = [9 row-major numbers]. Matrix must map RGB white to declared XYZ white with Y=1"
+    )]
     gamut_file: Option<PathBuf>,
     #[arg(long, value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())), help="EXR compression; default dwaa (raw Bayer: piz)")]
     compression: Option<String>,
-    #[arg(long, default_value="half", value_parser=["half","float"], help="EXR sample precision, for RGB and both raw Bayer modes")]
+    #[arg(long, default_value="half", value_parser=["half","float"], help="EXR channel storage, for RGB and normalized Bayer export")]
     sample_type: String,
     #[arg(long, default_value_t = 45.)]
     dwa_level: f32,
@@ -76,28 +82,35 @@ struct Cli {
         help = "Maximum concurrent EXR blocks; default adapts to CPU workers and memory budget"
     )]
     encode_blocks: Option<usize>,
-    #[arg(long,default_value="auto",value_parser=inputs::memory_policy, help="Host/pipeline budget: auto leaves 20% of available memory free, or a fixed byte cap")]
+    #[arg(long,default_value="auto",value_parser=inputs::memory_policy, help="Host/pipeline budget: auto leaves 20% of available memory free, or integer bytes with K/M/G/T (1024) or KB/MB/GB/TB (1000) suffixes, e.g. 2G")]
     memory_limit: vkdemosaic_core::memory::MemoryPolicy,
-    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="raw_bayer", help="GPU budget: auto leaves 10% of VRAM free, or a fixed byte cap")]
+    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="bayer",
+        help="GPU memory cap: auto reserves 10% of total VRAM as headroom, or integer bytes with K/M/G/T suffixes (powers of 1024), e.g. 512M or 2G. KiB/MiB/GiB/TiB are equivalent; KB/MB/GB/TB use powers of 1000")]
     gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
     #[arg(
+        short = 'p',
         long,
-        default_value_t = 8,
-        help = "Maximum admitted frames across decode, processing, encoding and queues; also bounded by memory"
+        default_value_t = 4,
+        help = "Maximum parallel frames across decode, processing, encoding and queues; also bounded by memory"
     )]
-    max_inflight: usize,
+    parallel: usize,
     #[arg(long, help = "CPU workers; default uses all available logical threads")]
     threads: Option<usize>,
-    #[arg(long, conflicts_with = "skip_existing")]
+    #[arg(
+        short = 'O',
+        long,
+        help = "Overwrite existing EXRs; default behavior is skip-existing"
+    )]
     overwrite: bool,
-    #[arg(long)]
-    skip_existing: bool,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Stop admitting new frames after the first error; finish or cancel frames already admitted. Default continues other frames and exits with failure if any fail"
+    )]
     fail_fast: bool,
 }
 fn convert(c: Cli) -> Result<()> {
     let paths = inputs::discover(&c.paths)?;
-    let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite, c.skip_existing)?;
+    let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
     ensure!(
         c.gains.is_none() || c.white_balance == "gains",
         "--gains requires --white-balance gains"
@@ -129,29 +142,23 @@ fn convert(c: Cli) -> Result<()> {
     };
     let gamut = if let Some(p) = c.gamut_file {
         Some(Gamut::load(&p)?)
-    } else if c.gamut == "camera" {
+    } else if c.gamut == "native" {
         None
     } else {
         Some(Gamut::builtin(&c.gamut)?)
     };
-    let raw_bayer = c.raw_bayer.as_deref().map(|v| {
-        if v == "sensor" {
-            RawSampleMode::Sensor
-        } else {
-            RawSampleMode::Normalized
-        }
-    });
     let options = DevelopOptions {
-        raw_bayer,
+        bayer: c.bayer,
         algorithm: algorithms::lookup(&c.algorithm)?,
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
         highlight: highlight::lookup(&c.highlight)?,
         gamut,
-        crop: if c.crop_active_area {
-            CropMode::ActiveArea
-        } else {
-            CropMode::Full
+        crop: match c.crop.as_str() {
+            "none" => CropMode::Full,
+            "active" => CropMode::ActiveArea,
+            "default" => CropMode::Default,
+            _ => unreachable!(),
         },
     };
     let settings = ExrSettings {
@@ -160,11 +167,11 @@ fn convert(c: Cli) -> Result<()> {
         } else {
             ExrSampleType::Half
         },
-        compression: ExrCompression::parse(
-            c.compression
-                .as_deref()
-                .unwrap_or(if raw_bayer.is_some() { "piz" } else { "dwaa" }),
-        )?,
+        compression: ExrCompression::parse(c.compression.as_deref().unwrap_or(if c.bayer {
+            "piz"
+        } else {
+            "dwaa"
+        }))?,
         dwa_level: c.dwa_level,
         overwrite: c.overwrite,
         parallel_blocks: c.encode_blocks,
@@ -172,7 +179,7 @@ fn convert(c: Cli) -> Result<()> {
     let mut schedule = ScheduleOptions {
         memory_limit: c.memory_limit.host_limit(),
         memory_policy: c.memory_limit,
-        max_inflight: c.max_inflight,
+        max_inflight: c.parallel,
         fail_fast: c.fail_fast,
         ..Default::default()
     };
@@ -190,14 +197,7 @@ fn convert(c: Cli) -> Result<()> {
         c.gpu_memory_limit.is_none() || c.backend != "cpu",
         "--gpu-memory-limit requires auto or gpu backend"
     );
-    let backend = select_backend(
-        if raw_bayer.is_some() {
-            "cpu"
-        } else {
-            &c.backend
-        },
-        c.gpu_memory_limit,
-    )?;
+    let backend = select_backend(if c.bayer { "cpu" } else { &c.backend }, c.gpu_memory_limit)?;
     if let Some(limit) = c.gpu_memory_limit {
         eprintln!("GPU memory policy: {limit:?}");
     }
@@ -247,7 +247,7 @@ fn format_duration(duration: Duration) -> String {
 fn print_frame(frame: &scheduling::FrameReport) {
     match &frame.result {
         Ok(t) => eprintln!(
-            "{} -> {}: decode {}, demosaic {}, color {}, encode {}",
+            "{} -> {}\n\tdecode {}\tdemosaic {}\tcolor {}\tencode {}",
             frame.job.input.display(),
             frame.job.output.display(),
             format_duration(t.decode),
@@ -299,33 +299,8 @@ fn select_backend(
         Ok(Box::new(vkdemosaic_core::backend::CpuBackend))
     }
 }
-// Optional raw mode accepts both `--raw-bayer sensor` and `--raw-bayer=sensor`.
-// Leave a following positional filename untouched when the mode is omitted.
-fn normalized_cli_args(
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-) -> Vec<std::ffi::OsString> {
-    let mut args = args.into_iter().peekable();
-    let mut out = Vec::new();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            out.push(arg);
-            out.extend(args);
-            break;
-        }
-        if arg == "--raw-bayer"
-            && args
-                .peek()
-                .is_some_and(|v| v == "normalized" || v == "sensor")
-        {
-            out.push(format!("--raw-bayer={}", args.next().unwrap().to_string_lossy()).into());
-        } else {
-            out.push(arg);
-        }
-    }
-    out
-}
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
+    let cli = Cli::parse();
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
@@ -355,13 +330,17 @@ mod tests {
     fn scheduling_defaults_and_overrides_parse() {
         let defaults = Cli::try_parse_from(["vkdemosaic", "frame.DNG"]).unwrap();
         assert_eq!(defaults.algorithm, "dwi");
+        assert_eq!(defaults.crop, "active");
+        assert_eq!(defaults.gamut, "native");
+        assert_eq!(defaults.sample_type, "half");
+        assert!(!defaults.overwrite && !defaults.bayer);
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
         assert_eq!(
             defaults.memory_limit,
             vkdemosaic_core::memory::MemoryPolicy::Auto
         );
-        assert_eq!(defaults.max_inflight, 8);
+        assert_eq!(defaults.parallel, 4);
         assert_eq!(defaults.threads, None);
         let explicit = Cli::try_parse_from([
             "vkdemosaic",
@@ -372,7 +351,7 @@ mod tests {
             "8",
             "--memory-limit",
             "1GiB",
-            "--max-inflight",
+            "--parallel",
             "12",
             "--gpu-memory-limit",
             "512MiB",
@@ -383,7 +362,7 @@ mod tests {
             explicit.memory_limit,
             vkdemosaic_core::memory::MemoryPolicy::Fixed(1024 * 1024 * 1024)
         );
-        assert_eq!(explicit.max_inflight, 12);
+        assert_eq!(explicit.parallel, 12);
         assert_eq!(explicit.threads, Some(8));
         assert_eq!(
             explicit.gpu_memory_limit,

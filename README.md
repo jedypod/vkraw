@@ -1,25 +1,135 @@
 # vkdemosaic
 
-Rust RAW-to-linear-EXR development with CPU and Vulkan GPU backends.
+Scene-linear camera RAW development for Linux, Windows and macOS, with Rust CPU
+and Vulkan GPU implementations. Requires Rust 1.89 or newer.
 
 ```sh
 cargo build --release --locked
-vkdemosaic frame.DNG --backend gpu --algorithm ari --gamut egamut2 -o frame.exr
+vkdemosaic frame.DNG -o frame.exr
+vkdemosaic 'sequence/*.DNG' -o renders --backend gpu --parallel 4
+vkdemosaic /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
+vkdemosaic frame.DNG -o comparison.exr --crop none --demosaic-transfer linear \
+  --highlight off --compression piz --sample-type float
 ```
 
-Calculation uses fixed float32 pixel buffers, GPU arithmetic and demosaic
-transfer evaluation. Guided-filter CPU statistics retain wider reductions,
-and colour matrix preparation uses f64. EXR storage remains half-float by
-default; `--sample-type float` selects float32 channels independently.
+## Inputs and output
 
-Algorithms are `dwi` (default), `gdwi`, `mhc`, `ri`, `mlri`, and `ari`.
-`ari` is the extended Sensors 2017 algorithm previously named ARI2;
-the legacy 2015 chroma path has been removed. See [ARI notes](docs/ARI.md),
-[transfer notes](docs/DEMOSAIC_TRANSFER.md), and [attribution](THIRD_PARTY.md).
+Inputs are positional files, recursive directories or quoted shell globs.
+Files are canonicalized, deduplicated and naturally sorted. Directory symlinks
+are not followed. Supported extensions come from rawler; camera/sensor support
+still depends on the decoder. Directory inputs and quoted globs retain their
+source folder name and relative tree in the destination. Shell-expanded files
+use their basenames. Default output names replace the source extension with `.exr`.
 
-`--backend auto` uses GPU when available with CPU fallback. Explicit `gpu`
-requires Vulkan; `cpu` uses host processing. Memory admission and halo tiling
-remain enabled. Run `vkdemosaic --help` for current CLI choices.
+`-o`/`--output` accepts a file or directory; omitted output uses the current
+directory. Existing directories, trailing separators and new extensionless
+paths select directory output. Several inputs require a directory. Source files
+are protected, and file/directory collisions are rejected before creating folders.
 
-See [TESTING.md](TESTING.md) for reference, CPU/GPU parity and OpenEXR checks.
-Development uses retained draft PRs and owner review before merging.
+Existing EXRs are **skipped by default**. `-O`/`--overwrite` replaces them. When
+several individual inputs map to the same output with overwrite enabled, the
+last naturally sorted input wins and that destination is written once. Otherwise
+colliding new outputs are an error. Distinct source folders with the same root
+name require separate runs or distinct names.
+
+Each completion prints source and destination on one line, then tab-separated
+processing times on the next. Errors normally allow other frames to continue;
+the batch exits with failure if any frame fails. `--fail-fast` stops admitting
+new frames after the first failure; already admitted work finishes or cancels
+at a stage boundary. Ctrl-C cancels between stages.
+
+## Processing
+
+Decode and linearization → black subtraction and normalization → interpolation
+transfer → demosaic → inverse transfer → white balance → highlights → output gamut.
+Pixel buffers, GPU arithmetic and transfer evaluation use float32. CPU guided
+filters retain wider statistics/model reductions where cancellation requires
+it; colour matrices and white-balance preparation also use f64. There is no
+selectable calculation precision. [Transfer implementation](docs/DEMOSAIC_TRANSFER.md)
+explains the shared CPU/GPU curve definitions.
+
+Only one-component 2×2 RGB Bayer sensors are supported. Signed values and
+headroom are preserved without clamping. Demosaic uses every decoded sensor
+pixel; the selected crop is applied afterwards, before EXIF orientation:
+
+| `--crop` | Output rectangle |
+| --- | --- |
+| `none` | All available decoded pixels |
+| `active` (default) | ActiveArea only; ignores DefaultCropOrigin/DefaultCropSize |
+| `default` | Metadata default crop relative to ActiveArea; falls back to active when absent |
+
+The default signed extended sRGB interpolation transfer is inverted before all
+linear colour processing. `--demosaic-transfer linear` bypasses it for algorithm
+reference comparisons. All algorithms preserve measured photosites.
+
+| `--algorithm` | Method |
+| --- | --- |
+| `dwi` (default) | Lu–Tan directional interpolation, without median post-processing |
+| `gdwi` | Wang–Jeon gradient directional interpolation |
+| `mhc` | Malvar–He–Cutler fixed 5×5 stencil |
+| `ri` | Residual interpolation, ICIP 2013 |
+| `mlri` | Weighted minimized-Laplacian residual interpolation, TIP 2016 MLRI2 |
+| `ari` | Extended adaptive residual interpolation, Sensors 2017, previously named ARI2 |
+
+`ari` uses eleven adaptive green iterations followed by two diagonal and two
+axial chroma refinements. Its [implementation notes](docs/ARI.md) document the
+floating-RAW adaptations and upstream attribution.
+
+`--backend auto` selects GPU when available and falls back to CPU after device
+or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
+uses CPU. All six algorithms support bounded halo tiling. GPU processing uses
+one Bayer upload and one RGB readback per frame or tile. GPU transfers share
+that submission. White balance, highlights, gamut conversion and EXR encoding
+run on CPU. [Tiling](docs/TILING.md) describes memory accounting and limitations.
+
+White balance defaults to `as-shot`. Alternatives are `none`, `gains --gains R G B`
+and `kelvin --kelvin 6500 --tint 0.005`. Gains normalize green to one. Kelvin
+accepts 2000–50000; positive CIE 1960 Delta uv tint shifts toward green.
+ART Blend highlight reconstruction defaults on; `--highlight off` disables it.
+
+## Gamuts and metadata
+
+`--gamut native` (default) exports camera native RGB. Built-in output gamuts are
+`egamut2`, `acescg`, `rec2020`, `awg3`, `awg4` and `xyz-d65`. XYZ output stores
+X/Y/Z in R/G/B. Non-native output requires a supported camera calibration.
+DNG dual-illuminant interpolation, analog balance, calibration/forward matrices
+and Bradford adaptation are applied; rendering LUTs and profile looks are excluded.
+
+Custom TOML gamut files require `name`, `white_point`, and exactly one of
+`primaries` or `rgb_to_xyz`. See `--gamut-file` in the CLI help for the format.
+
+## Bayer export and EXR settings
+
+`--bayer` exports linearized, black-subtracted, normalized Bayer samples in one
+`Y` channel. It bypasses RGB processing, retains sensor orientation and records
+the cropped CFA phase. Crop modes also apply to Bayer output. Explicit RGB
+processing switches conflict with `--bayer`, and no GPU is initialized.
+
+EXR output defaults to **half-float storage**, independently of float32 processing.
+`--sample-type float` selects float32 channels. Nonfinite samples and half-float
+overflow are rejected. RGB compression defaults to DWAA level 45; Bayer defaults
+to lossless PIZ. `--compression piz|zip|zips` selects lossless alternatives.
+DWAA can change grain and fine detail. Files are published atomically from
+adjacent temporary files, with normal creation permissions respecting umask.
+
+## Resources and validation
+
+`-p`/`--parallel` defaults to four admitted frames across decode, processing,
+encoding and queues, also bounded by memory. It enables pipeline overlap; GPU
+demosaic remains serialized behind one shared workspace. `--threads` controls
+the shared Rayon pool. `--encode-blocks` limits simultaneous EXR blocks;
+otherwise the scheduler adapts to workers and the memory budget.
+
+Memory caps accept integer bytes or `K`, `M`, `G`, `T` binary suffixes, as in
+`512M`, `2G` or `16G`. `KiB/MiB/GiB/TiB` are equivalent; `KB/MB/GB/TB` are decimal.
+`--memory-limit auto` leaves 20% host-memory headroom and observes Linux cgroups.
+`--gpu-memory-limit auto` reserves 10% of total VRAM when telemetry is available.
+GPU caps cover buffers/readback, excluding host storage and driver overhead.
+Host reservations cover pipeline buffers and codec allowances rather than strict
+RSS. Very small budgets can still reject full host buffers or minimum halos.
+
+See [TESTING.md](TESTING.md) for committed reference tests, regression tests,
+required hardware checks and independent OpenEXR validation. Linux/Windows need
+a Vulkan driver; macOS needs a Vulkan loader and MoltenVK. Development uses
+local checks and retained draft PRs; merging remains with the owner. Packages
+have publishing disabled. Attribution is retained in [THIRD_PARTY.md](THIRD_PARTY.md).

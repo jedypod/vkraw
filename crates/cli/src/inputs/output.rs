@@ -64,13 +64,8 @@ pub fn jobs(
     inputs: &[DiscoveredInput],
     output: Option<&Path>,
     overwrite: bool,
-    skip: bool,
 ) -> Result<(Vec<Job>, usize)> {
     ensure!(!inputs.is_empty(), "no discovered inputs");
-    ensure!(
-        !(overwrite && skip),
-        "overwrite and skip-existing are mutually exclusive"
-    );
     let cwd = std::env::current_dir()?;
     let destination = output.unwrap_or(&cwd);
     let directory = output.is_none() || directory_output(destination, inputs.len())?;
@@ -94,6 +89,7 @@ pub fn jobs(
     let mut names = HashSet::new();
     let mut jobs = Vec::new();
     let mut skipped = 0;
+    let mut planned = HashMap::<PathBuf, usize>::new();
     for input in inputs {
         let output = if directory {
             destination.join(&input.relative_output)
@@ -107,7 +103,7 @@ pub fn jobs(
             output.display()
         );
         ensure!(
-            names.insert(absolute.clone()),
+            names.insert(absolute.clone()) || overwrite || (!overwrite && output.is_file()),
             "output collision: {}",
             output.display()
         );
@@ -126,25 +122,28 @@ pub fn jobs(
                     "output is not a regular file: {}",
                     output.display()
                 );
-                if skip {
+                if !overwrite {
                     skipped += 1;
                     continue;
                 }
-                ensure!(
-                    overwrite,
-                    "output already exists: {} (use --overwrite or --skip-existing)",
-                    output.display()
-                );
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             Err(e) => {
                 return Err(e).with_context(|| format!("inspect output {}", output.display()));
             }
         }
-        jobs.push(Job {
+        let job = Job {
             input: input.path.clone(),
             output,
-        });
+        };
+        if let Some(&index) = planned.get(&absolute) {
+            // Input discovery is naturally sorted; the last input wins once,
+            // avoiding concurrent publication to the same destination.
+            jobs[index] = job;
+        } else {
+            planned.insert(absolute, jobs.len());
+            jobs.push(job);
+        }
     }
     for job in &jobs {
         if let Some(parent) = job.output.parent().filter(|p| !p.as_os_str().is_empty()) {

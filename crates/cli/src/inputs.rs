@@ -49,13 +49,15 @@ pub fn bytes(s: &str) -> Result<usize> {
     let unit = s[i..].trim().to_ascii_lowercase();
     let m = match unit.as_str() {
         "" | "b" => 1,
-        "kib" => 1024,
-        "mib" => 1024usize.pow(2),
-        "gib" => 1024usize.pow(3),
+        "k" | "kib" => 1024,
+        "m" | "mib" => 1024usize.pow(2),
+        "g" | "gib" => 1024usize.pow(3),
+        "t" | "tib" => 1024usize.pow(4),
+        "tb" => 1000usize.pow(4),
         "kb" => 1000,
         "mb" => 1000usize.pow(2),
         "gb" => 1000usize.pow(3),
-        _ => anyhow::bail!("use B, KiB, MiB, GiB, KB, MB or GB"),
+        _ => anyhow::bail!("use B, K/M/G/T or KiB/MiB/GiB/TiB (1024), or KB/MB/GB/TB (1000)"),
     };
     value.checked_mul(m).context("memory limit overflows")
 }
@@ -68,6 +70,10 @@ mod tests {
         a.sort_by(|a, b| natural(a, b));
         assert_eq!(a, ["f1", "f01", "f001", "f2", "f10"]);
         assert_eq!(bytes("2GiB").unwrap(), 2147483648);
+        assert_eq!(bytes("2G").unwrap(), 2147483648);
+        assert_eq!(bytes("1M").unwrap(), 1048576);
+        assert_eq!(bytes("2GB").unwrap(), 2000000000);
+        assert!(bytes("18446744073709551615T").is_err());
         assert!(bytes("2.5GiB").is_err());
     }
     #[test]
@@ -78,7 +84,7 @@ mod tests {
         assert_eq!(discover(&[a.clone(), a.clone()]).unwrap().len(), 1);
         let b = d.path().join("one.NEF");
         std::fs::write(&b, []).unwrap();
-        assert!(jobs(&discover(&[a, b]).unwrap(), None, false, false).is_err());
+        assert!(jobs(&discover(&[a, b]).unwrap(), None, false).is_err());
     }
 }
 

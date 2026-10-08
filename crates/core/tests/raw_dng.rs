@@ -62,7 +62,7 @@ fn decode_dng_preserves_linear_samples_and_metadata() {
 }
 
 #[test]
-fn export_coverage_is_full_by_default_and_active_area_is_optional() {
+fn export_coverage_supports_full_and_active_area_after_demosaic() {
     use vkdemosaic_core::{
         develop::{self, CropMode, DevelopOptions},
         encoding::{self, ExrCompression, ExrSettings},
@@ -72,7 +72,10 @@ fn export_coverage_is_full_by_default_and_active_area_is_optional() {
     let path = dir.path().join("synthetic.DNG");
     std::fs::write(&path, fixture()).unwrap();
     for orientation in 1..=8 {
-        let mut options = DevelopOptions::default();
+        let mut options = DevelopOptions {
+            crop: CropMode::Full,
+            ..Default::default()
+        };
         let mut full_frame = raw::load(&path).unwrap();
         full_frame.orientation = Orientation(orientation);
         let full = develop::develop_cpu(full_frame, &options).unwrap();
@@ -126,9 +129,9 @@ fn export_coverage_is_full_by_default_and_active_area_is_optional() {
                 decoded.layer_data.attributes.other
                     [&exr::prelude::Text::from("vkdemosaic/output-crop-mode")],
                 exr::prelude::AttributeValue::Text(exr::prelude::Text::from(if name == "full" {
-                    "full"
+                    "none"
                 } else {
-                    "active-area"
+                    "active"
                 }))
             );
         }

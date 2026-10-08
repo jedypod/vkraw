@@ -28,15 +28,7 @@ pub struct CameraMetadata {
     pub camera_signature: String,
     pub profile_signature: String,
 }
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RawSampleMode {
-    #[default]
-    Normalized,
-    /// rawler-decoded values, retaining decoder linearization but no black subtraction or scaling.
-    Sensor,
-}
 pub struct RawFrame {
-    pub sample_mode: RawSampleMode,
     pub mosaic: BayerImage<Linear>,
     /// Camera default crop, retained as source metadata.
     pub crop: Rect,
@@ -76,9 +68,6 @@ const TAGS: &[u16] = &[
     50715, 50716, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50778, 50779, 50964, 50965,
 ];
 pub fn load(path: &Path) -> Result<RawFrame> {
-    load_with_mode(path, RawSampleMode::Normalized)
-}
-pub fn load_with_mode(path: &Path, mode: RawSampleMode) -> Result<RawFrame> {
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
     let raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
@@ -108,14 +97,6 @@ pub fn load_with_mode(path: &Path, mode: RawSampleMode) -> Result<RawFrame> {
     let active = raw.active_area.map(rect).unwrap_or(Rect::full(size));
     active.validate(size)?;
     let crop = raw.crop_area.map(rect).unwrap_or(active);
-    crop.validate(size)?;
-    ensure!(
-        crop.x >= active.x
-            && crop.y >= active.y
-            && crop.x + crop.width <= active.x + active.width
-            && crop.y + crop.height <= active.y + active.height,
-        "camera crop is outside active area"
-    );
     let wb = raw.wb_coeffs;
     let mut metadata = CameraMetadata {
         make: raw.clean_make.clone(),
@@ -210,37 +191,17 @@ pub fn load_with_mode(path: &Path, mode: RawSampleMode) -> Result<RawFrame> {
     // Compute black extrema and clipping margins together, before allocating
     // the mosaic. Repeating levels need only one joint black/CFA period when
     // there are no per-row/per-column deltas.
-    let (plane, clipping) = match mode {
-        RawSampleMode::Normalized => {
-            let statistics = normalization.statistics()?;
-            let scale =
-                raw.whitelevel.0.iter().copied().max().unwrap() as f32 - statistics.max_black;
-            ensure!(
-                scale.is_finite() && scale > 0.,
-                "invalid normalization scale"
-            );
-            let plane = match &raw.data {
-                RawImageData::Integer(v) => normalization.apply(size, v, scale),
-                RawImageData::Float(v) => normalization.apply(size, v, scale),
-            };
-            (plane, statistics.margins.map(|v| v / scale))
-        }
-        RawSampleMode::Sensor => {
-            let data = match &raw.data {
-                RawImageData::Integer(v) => v.par_iter().map(|&v| v as f32).collect(),
-                RawImageData::Float(v) => v.clone(),
-            };
-            (
-                Plane::new(size, data)?,
-                std::array::from_fn(|c| {
-                    (0..4)
-                        .filter(|&i| pattern.channel(i % 2, i / 2) == c)
-                        .map(|i| normalization.white[i])
-                        .fold(f32::INFINITY, f32::min)
-                }),
-            )
-        }
+    let statistics = normalization.statistics()?;
+    let scale = raw.whitelevel.0.iter().copied().max().unwrap() as f32 - statistics.max_black;
+    ensure!(
+        scale.is_finite() && scale > 0.,
+        "invalid normalization scale"
+    );
+    let plane = match &raw.data {
+        RawImageData::Integer(v) => normalization.apply(size, v, scale),
+        RawImageData::Float(v) => normalization.apply(size, v, scale),
     };
+    let clipping = statistics.margins.map(|v| v / scale);
     let mut orientation = raw.orientation.to_u16();
     if (orientation == 0 || orientation == 1)
         && let Ok(m) = decoder.raw_metadata(&source, &RawDecodeParams::default())
@@ -249,7 +210,6 @@ pub fn load_with_mode(path: &Path, mode: RawSampleMode) -> Result<RawFrame> {
     }
     ensure!(orientation <= 8, "invalid camera orientation");
     Ok(RawFrame {
-        sample_mode: mode,
         mosaic: BayerImage::new(plane, pattern)?,
         crop,
         active_area: active,

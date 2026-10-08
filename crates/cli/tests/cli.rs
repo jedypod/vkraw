@@ -117,7 +117,7 @@ fn default_invocation_converts_a_recursive_tree_to_readable_half_exr() {
             out.join(relative),
             |resolution, _| vec![[0f32; 4]; resolution.width() * resolution.height()],
             |pixels, position, rgba: (f32, f32, f32, f32)| {
-                pixels[position.y() * 5 + position.x()] = [rgba.0, rgba.1, rgba.2, rgba.3];
+                pixels[position.y() * 4 + position.x()] = [rgba.0, rgba.1, rgba.2, rgba.3];
             },
         )
         .unwrap();
@@ -126,7 +126,7 @@ fn default_invocation_converts_a_recursive_tree_to_readable_half_exr() {
                 image.layer_data.size.width(),
                 image.layer_data.size.height()
             ),
-            (5, 5)
+            (4, 4)
         );
         assert!(
             image
@@ -141,7 +141,6 @@ fn default_invocation_converts_a_recursive_tree_to_readable_half_exr() {
         root.as_os_str(),
         "-o".as_ref(),
         out.as_os_str(),
-        "--skip-existing".as_ref(),
         "--backend".as_ref(),
         "cpu".as_ref(),
     ]);
@@ -191,7 +190,17 @@ fn no_inputs_show_help_and_removed_options_fail() {
     let only_options = run(&["--threads".as_ref(), "2".as_ref()]);
     assert!(only_options.status.success());
     assert!(String::from_utf8_lossy(&only_options.stdout).contains("--compression"));
-    for option in ["--glob", "--out-dir", "--files-from"] {
+    for option in [
+        "--glob",
+        "--out-dir",
+        "--files-from",
+        "--gpu-precision",
+        "--crop-active-area",
+        "--max-inflight",
+        "--raw-bayer",
+        "--skip-existing",
+        "--keep-existing",
+    ] {
         assert!(!run(&[option.as_ref(), "raw".as_ref()]).status.success());
     }
 }
@@ -216,20 +225,13 @@ fn prefixless_globs_keep_relative_subdirectories_without_a_root_name() {
 }
 
 #[test]
-fn raw_modes_default_to_half_and_accept_an_explicit_float_override() {
+fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
-    for (mode, precision) in [
-        ("normalized", "half"),
-        ("sensor", "half"),
-        ("sensor", "float"),
-    ] {
-        let output = d.path().join(format!("{mode}-{precision}.exr"));
+    for precision in ["half", "float"] {
+        let output = d.path().join(format!("normalized-{precision}.exr"));
         let source = d.path().join("frame.DNG");
-        let mut args: Vec<&std::ffi::OsStr> = vec!["--raw-bayer".as_ref()];
-        if mode == "sensor" {
-            args.push("sensor".as_ref());
-        }
+        let mut args: Vec<&std::ffi::OsStr> = vec!["--bayer".as_ref()];
         args.extend([
             source.as_os_str(),
             "-o".as_ref(),
@@ -248,7 +250,7 @@ fn raw_modes_default_to_half_and_accept_an_explicit_float_override() {
             String::from_utf8_lossy(&result.stderr)
         );
         let log = String::from_utf8_lossy(&result.stderr);
-        assert!(log.contains("8 in flight") && log.contains("demosaic 0.000ms"));
+        assert!(log.contains("4 in flight") && log.contains("demosaic 0.000ms"));
         assert!(!log.contains("Vulkan adapter"));
         let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
         assert_eq!(decoded.layer_data.channel_data.list.len(), 1);
@@ -290,6 +292,46 @@ fn every_new_algorithm_converts_a_dng_and_records_its_name() {
             assert!(channel.sample_data.values_as_f32().all(|v| v.is_finite()));
         }
     }
+}
+
+#[test]
+fn individual_file_mode_skips_by_default_and_overwrites_with_short_option() {
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let source = d.path().join("frame.DNG");
+    let output = d.path().join("frame.exr");
+    fs::write(&output, b"existing").unwrap();
+    let common = [
+        source.as_os_str(),
+        "-o".as_ref(),
+        output.as_os_str(),
+        "--backend".as_ref(),
+        "cpu".as_ref(),
+    ];
+    let skipped = run(&common);
+    assert!(
+        skipped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"existing");
+    assert!(String::from_utf8_lossy(&skipped.stderr).contains("1 skipped"));
+    let mut args = common.to_vec();
+    args.push("-O".as_ref());
+    let overwritten = run(&args);
+    assert!(
+        overwritten.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overwritten.stderr)
+    );
+    exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
+    let log = String::from_utf8_lossy(&overwritten.stderr);
+    assert!(
+        log.contains(".exr\n\tdecode ")
+            && log.contains("\tdemosaic ")
+            && log.contains("\tcolor ")
+            && log.contains("\tencode ")
+    );
 }
 
 #[cfg(unix)]

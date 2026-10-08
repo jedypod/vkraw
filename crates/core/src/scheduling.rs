@@ -44,7 +44,7 @@ impl Default for ScheduleOptions {
         Self {
             memory_limit: MemoryPolicy::Auto.host_limit(),
             memory_policy: MemoryPolicy::Auto,
-            max_inflight: 8,
+            max_inflight: 4,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
             fail_fast: false,
             cancellation: Arc::new(AtomicBool::new(false)),
@@ -264,7 +264,7 @@ pub fn estimate(
     settings: &ExrSettings,
     backend: &dyn ComputeBackend,
 ) -> Result<usize> {
-    let working = if options.raw_bayer.is_some() {
+    let working = if options.bayer {
         size.pixels()
             .checked_mul(4)
             .context("raw workspace overflow")?
@@ -284,7 +284,7 @@ fn overhead(
 ) -> Result<usize> {
     // Decoder storage, transfer/highlight scratch, compressed source, codec
     // and metadata allowances. Mosaic/RGB/algorithm workspace is separate.
-    let extra = if options.raw_bayer.is_some() {
+    let extra = if options.bayer {
         0
     } else {
         options
@@ -343,7 +343,7 @@ fn resolve_frame_settings(
     } else {
         let block_bytes = settings.compression.allowance(size, 1)? - 2 * 1024 * 1024;
         let base = minimum - block_bytes;
-        let shared = if options.raw_bayer.is_some() {
+        let shared = if options.bayer {
             0
         } else {
             backend
@@ -476,7 +476,7 @@ fn run_with_progress_and_probe(
                         None => (settings.clone(), schedule.memory_limit),
                     };
                     let shared =
-                        if options.raw_bayer.is_some() {
+                        if options.bayer {
                             0
                         } else if let Some(size) = size {
                             let minimum_codec = ExrSettings {
@@ -506,9 +506,7 @@ fn run_with_progress_and_probe(
                         || backend.release_workspace(),
                     )?;
                     let start = Instant::now();
-                    let frame = pool.install(|| {
-                        raw::load_with_mode(&job.input, options.raw_bayer.unwrap_or_default())
-                    })?;
+                    let frame = pool.install(|| raw::load(&job.input))?;
                     let (frame_settings, actual) = resolve_frame_settings(
                         frame.mosaic.size(),
                         file_bytes,
@@ -530,7 +528,7 @@ fn run_with_progress_and_probe(
                             inner: backend,
                             workspace_limit: actual.saturating_sub(overhead),
                         };
-                        let shared = if options.raw_bayer.is_some() {
+                        let shared = if options.bayer {
                             0
                         } else {
                             limited
