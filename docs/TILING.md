@@ -81,6 +81,9 @@ storage stays charged after output completion. Compatible GPU frames reuse
 scratch, upload, uniform, bind-group and readback allocations. A larger or
 incompatible workspace releases the old cache before replacement. Accumulators
 and estimates are explicitly initialized; pressure can evict idle storage.
+Admission rechecks idle-cache eviction after waiting for active frames to finish.
+Unknown-size frames release the previous idle cache before reserving the whole
+budget exclusively; that reservation also covers cache created by the frame.
 ARI2 compatibility checks both image-pixel and extended-row capacities. Changing
 from a square frame to a wider, shorter frame can increase `(width+6)*(height+6)`
 even when pixel count and total reserved bytes decrease. Such a change releases

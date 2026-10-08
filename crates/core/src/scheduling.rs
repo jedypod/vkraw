@@ -102,22 +102,25 @@ impl Budget {
         s.peak_bytes = s.peak_bytes.max(s.bytes);
         self.changed.notify_all();
     }
-    fn idle_cache_overcommit(&self, bytes: usize, workspace: usize) -> bool {
-        let s = self.state.lock().unwrap();
-        s.count == 0
-            && s.cache_bytes > 0
-            && bytes - workspace + workspace.max(s.cache_bytes)
-                > self.limit.min(self.policy.host_limit())
-    }
     #[cfg(test)]
     fn acquire(self: &Arc<Self>, bytes: usize, exclusive: bool) -> Result<Lease> {
         self.acquire_workspace(bytes, 0, exclusive)
     }
+    #[cfg(test)]
     fn acquire_workspace(
         self: &Arc<Self>,
         bytes: usize,
         workspace: usize,
         exclusive: bool,
+    ) -> Result<Lease> {
+        self.acquire_workspace_with_cache(bytes, workspace, exclusive, || {})
+    }
+    fn acquire_workspace_with_cache(
+        self: &Arc<Self>,
+        bytes: usize,
+        workspace: usize,
+        exclusive: bool,
+        release_cache: impl Fn(),
     ) -> Result<Lease> {
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         ensure!(
@@ -147,6 +150,21 @@ impl Budget {
                 s.count > 0 || bytes <= available_limit,
                 "frame requires {bytes} bytes, available memory budget is {available_limit}"
             );
+            if s.count == 0
+                && s.cache_bytes > 0
+                && (exclusive || additional > available_limit.saturating_sub(s.bytes))
+            {
+                // The last output can finish while admission is waiting. No
+                // processing worker remains to trim a cache that blocks the
+                // next frame, so recheck eviction on every admission attempt.
+                // The decoder is the sole admission producer: with no leases,
+                // releasing idle backend storage cannot race a new processor.
+                drop(s);
+                release_cache();
+                self.set_cache(0);
+                s = self.state.lock().unwrap();
+                continue;
+            }
             if !s.exclusive
                 && (!exclusive || s.count == 0)
                 && s.count < self.inflight
@@ -420,13 +438,17 @@ pub fn run_with_progress(
                                 .workspace_bytes
                                 .min(bytes)
                         } else {
-                            0
+                            // Unknown-size frames hold the entire budget
+                            // exclusively. That ceiling already covers any
+                            // compute cache created while developing them.
+                            schedule.memory_limit
                         };
-                    if decode_budget.idle_cache_overcommit(bytes, shared) {
-                        backend.release_workspace();
-                        decode_budget.set_cache(0);
-                    }
-                    let lease = decode_budget.acquire_workspace(bytes, shared, size.is_none())?;
+                    let lease = decode_budget.acquire_workspace_with_cache(
+                        bytes,
+                        shared,
+                        size.is_none(),
+                        || backend.release_workspace(),
+                    )?;
                     let start = Instant::now();
                     let frame = pool.install(|| {
                         raw::load_with_mode(&job.input, options.raw_bayer.unwrap_or_default())
@@ -814,19 +836,88 @@ mod tests {
         assert_eq!(b.state.lock().unwrap().bytes, 0);
     }
     #[test]
-    fn idle_cache_can_be_evicted_without_waiting_for_a_processor() {
+    fn idle_cache_is_evicted_before_admission_without_active_frames() {
         let b = budget(120, 4);
         b.set_cache(100);
-        assert!(b.idle_cache_overcommit(80, 40));
-        b.set_cache(0);
-        assert!(!b.idle_cache_overcommit(80, 40));
-        let a = b.acquire_workspace(80, 40, false).unwrap();
-        b.set_cache(100);
-        assert!(!b.idle_cache_overcommit(80, 40));
-        drop(a);
-        assert!(b.idle_cache_overcommit(80, 40));
-        b.set_cache(0);
+        let released = std::sync::atomic::AtomicUsize::new(0);
+        let lease = b
+            .acquire_workspace_with_cache(80, 40, false, || {
+                assert_eq!(b.state.lock().unwrap().count, 0);
+                released.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        assert_eq!(released.load(Ordering::Relaxed), 1);
+        assert_eq!(b.state.lock().unwrap().bytes, 80);
+        drop(lease);
         assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    #[test]
+    fn admission_evicts_cache_when_last_active_frame_finishes_during_wait() {
+        use std::sync::atomic::AtomicUsize;
+        static CHECKED: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+
+        // Cover both a smaller known frame and an exclusive unknown-size frame.
+        for (bytes, workspace, exclusive) in [(80, 40, false), (120, 0, true), (120, 120, true)] {
+            let b = Arc::new(Budget {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+                limit: 120,
+                inflight: 4,
+                policy: MemoryPolicy::Auto,
+                available: || {
+                    if let Some(tx) = &*CHECKED.lock().unwrap() {
+                        let _ = tx.send(());
+                    }
+                    Some(150) // 20% headroom gives the same 120-byte ceiling.
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            let active = b.acquire_workspace(100, 80, false).unwrap();
+            b.set_cache(100);
+            let evictions = Arc::new(AtomicUsize::new(0));
+            let shared = b.clone();
+            let released = evictions.clone();
+            let (checked_tx, checked_rx) = mpsc::channel();
+            *CHECKED.lock().unwrap() = Some(checked_tx);
+            let (done_tx, done_rx) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let result =
+                    shared.acquire_workspace_with_cache(bytes, workspace, exclusive, || {
+                        assert_eq!(shared.state.lock().unwrap().count, 0);
+                        released.fetch_add(1, Ordering::Relaxed);
+                    });
+                let _ = done_tx.send(result);
+            });
+            checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            // The admission loop signalled while holding the budget lock.
+            // Dropping this lease cannot proceed until the waiter releases it.
+            drop(active);
+            let admitted = done_rx.recv_timeout(Duration::from_secs(1));
+            // A regression must fail promptly without leaving a hung thread.
+            b.cancel.store(true, Ordering::Relaxed);
+            b.changed.notify_all();
+            waiter.join().unwrap();
+            *CHECKED.lock().unwrap() = None;
+            let lease = admitted
+                .expect("admission stalled behind an idle cache after the last frame finished")
+                .unwrap();
+            assert_eq!(evictions.load(Ordering::Relaxed), 1);
+            assert_eq!(b.state.lock().unwrap().bytes, bytes);
+            assert_eq!(b.state.lock().unwrap().cache_bytes, 0);
+            drop(lease);
+            assert_eq!(b.state.lock().unwrap().bytes, 0);
+        }
+    }
+    #[test]
+    fn exclusive_unknown_frame_reservation_covers_newly_retained_cache() {
+        let b = budget(120, 4);
+        let frame = b.acquire_workspace(120, 120, true).unwrap();
+        b.set_cache(100);
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        assert_eq!(b.state.lock().unwrap().peak_bytes, 120);
+        drop(frame);
+        assert_eq!(b.state.lock().unwrap().bytes, 100);
+        assert_eq!(b.state.lock().unwrap().count, 0);
     }
     #[test]
     fn queued_frames_share_one_processing_workspace() {

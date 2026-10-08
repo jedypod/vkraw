@@ -244,7 +244,13 @@ remain hard caps. Optional NVML telemetry sizes NVIDIA device admission with
 10% total-VRAM headroom; missing telemetry uses the 4 GiB fallback.
 
 The scheduler tests shared pending workspaces, idle cache charges/eviction,
-backpressure and changing availability. GPU tests alternate shapes, CFA patterns
+backpressure and changing availability. Regression checks cover a decoder waiting
+when the last active frame finishes: the idle cache must be released and both
+known-size and exclusive unknown-size admissions must resume. Exclusive unknown
+reservations also cover newly retained cache without exceeding the ceiling.
+Run these checks with
+`cargo test -p vkdemosaic-core --lib scheduling --release --locked`.
+GPU tests alternate shapes, CFA patterns
 and algorithms, verify allocation-free compatible reuse and explicit eviction,
 and preserve constrained tile/CPU-fallback checks. MHC reuses compatible capacity
 across shapes. The geometry test rejects the former 2048-pixel interior ceiling.
