@@ -21,11 +21,82 @@ struct Custom {
 impl Gamut {
     pub const BUILTIN_NAMES: &'static [&'static str] =
         &["egamut2", "acescg", "rec2020", "awg3", "awg4", "xyz-d65"];
+    /// A built-in name, eight xy values, or nine row-major RGB-to-XYZ values.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let spec = spec.trim();
+        if Self::BUILTIN_NAMES.contains(&spec) {
+            return Self::builtin(spec);
+        }
+        let values: Vec<f64> = spec
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()
+            .context(
+                "gamut must be a built-in name, 8 xy values, or 9 row-major RGB-to-XYZ values",
+            )?;
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "nonfinite gamut value"
+        );
+        match values.as_slice() {
+            &[rx, ry, gx, gy, bx, by, wx, wy] => {
+                Self::from_primaries("custom", [wx, wy], [[rx, ry], [gx, gy], [bx, by]])
+            }
+            values if values.len() == 9 => {
+                let matrix = std::array::from_fn(|i| std::array::from_fn(|j| values[3 * i + j]));
+                let gamut = Self::from_matrix("custom", matrix)?;
+                ensure!(
+                    (vector(matrix, [1.; 3])[1] - 1.).abs() < 1e-4,
+                    "matrix must map RGB white to XYZ with Y=1"
+                );
+                Ok(gamut)
+            }
+            _ => bail!(
+                "custom gamut requires 8 xy values (rx ry gx gy bx by wx wy) or 9 row-major RGB-to-XYZ values"
+            ),
+        }
+    }
+    /// Extract primaries from columns and white from the sum of columns.
+    /// Imaginary primaries and negative primary scales are valid for camera RGB.
+    pub fn from_matrix(name: &str, matrix: Matrix) -> Result<Self> {
+        inverse(matrix)?;
+        let white_point = xy(vector(matrix, [1.; 3]))?;
+        validate_white(white_point)?;
+        let primaries: Option<Vec<_>> = (0..3)
+            .map(|j| {
+                let sum = (0..3).map(|i| matrix[i][j]).sum::<f64>();
+                (sum.abs() > 1e-12).then_some([matrix[0][j] / sum, matrix[1][j] / sum])
+            })
+            .collect();
+        Ok(Self {
+            name: name.into(),
+            white_point,
+            primaries: primaries.map(|v| v.try_into().expect("three primaries")),
+            rgb_to_xyz: matrix,
+            xyz: false,
+        })
+    }
+    pub fn chromaticities(&self) -> Option<[f64; 8]> {
+        self.primaries.map(|[r, g, b]| {
+            [
+                r[0],
+                r[1],
+                g[0],
+                g[1],
+                b[0],
+                b[1],
+                self.white_point[0],
+                self.white_point[1],
+            ]
+        })
+    }
     pub fn from_primaries(
         name: &str,
         white_point: [f64; 2],
         primaries: [[f64; 2]; 3],
     ) -> Result<Self> {
+        validate_white(white_point)?;
         let cols = primaries.map(xyz);
         let cols = [
             cols[0]
@@ -78,12 +149,7 @@ impl Gamut {
         let c: Custom =
             toml::from_str(&std::fs::read_to_string(path)?).context("invalid custom gamut TOML")?;
         ensure!(!c.name.trim().is_empty(), "custom gamut needs a name");
-        ensure!(
-            c.white_point[0] > 0.
-                && c.white_point[1] > 0.
-                && c.white_point.iter().sum::<f64>() < 1.,
-            "invalid white point"
-        );
+        validate_white(c.white_point)?;
         match (c.primaries, c.rgb_to_xyz) {
             (Some(p), None) => Self::from_primaries(&c.name, c.white_point, p),
             (None, Some(m)) => {
@@ -98,27 +164,86 @@ impl Gamut {
                         .all(|(a, b)| (a - b).abs() < 1e-4),
                     "matrix must map RGB white to declared XYZ white with Y=1"
                 );
-                let chromaticities: Option<Vec<_>> = (0..3)
-                    .map(|j| {
-                        let sum = (0..3).map(|i| m[i][j]).sum::<f64>();
-                        (sum.abs() > 1e-12).then_some([m[0][j] / sum, m[1][j] / sum])
-                    })
-                    .collect();
-                Ok(Self {
-                    name: c.name,
-                    white_point: c.white_point,
-                    primaries: chromaticities.map(|v| v.try_into().expect("three primaries")),
-                    rgb_to_xyz: m,
-                    xyz: false,
-                })
+                Self::from_matrix(&c.name, m)
             }
             _ => bail!("specify exactly one of primaries or row-major rgb_to_xyz"),
         }
     }
 }
+fn validate_white(white: [f64; 2]) -> Result<()> {
+    ensure!(
+        white.iter().all(|v| v.is_finite())
+            && white[0] > 0.
+            && white[1] > 0.
+            && white.iter().sum::<f64>() < 1.,
+        "invalid white point"
+    );
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_gamuts_match_primaries_and_recover_matrix_chromaticities() {
+        let values = "0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329";
+        let p = Gamut::parse(values).unwrap();
+        let commas = Gamut::parse(&values.replace(' ', ",")).unwrap();
+        assert_eq!(p.rgb_to_xyz, commas.rgb_to_xyz);
+        assert!((p.rgb_to_xyz[0][0] - 0.4123907993).abs() < 1e-9);
+        let matrix = p
+            .rgb_to_xyz
+            .iter()
+            .flatten()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let m = Gamut::parse(&matrix).unwrap();
+        for (a, b) in m
+            .chromaticities()
+            .unwrap()
+            .into_iter()
+            .zip(p.chromaticities().unwrap())
+        {
+            assert!((a - b).abs() < 1e-12);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gamut.toml");
+        let common = "name = 'Rec.709'\nwhite_point = [0.3127, 0.329]\n";
+        let primaries = "primaries = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06]]\n";
+        let matrix = format!("rgb_to_xyz = [{matrix}]\n");
+        for definition in [format!("{common}{primaries}"), format!("{common}{matrix}")] {
+            std::fs::write(&file, definition).unwrap();
+            let loaded = Gamut::load(&file).unwrap();
+            assert_eq!(loaded.name, "Rec.709");
+            for (a, b) in loaded
+                .chromaticities()
+                .unwrap()
+                .into_iter()
+                .zip(p.chromaticities().unwrap())
+            {
+                assert!((a - b).abs() < 1e-12);
+            }
+        }
+        for definition in [
+            common.to_owned(),
+            format!("{common}{primaries}{matrix}"),
+            format!("{}{matrix}", common.replace("0.3127", "0.34")),
+            format!("{common}{primaries}unsupported = true\n"),
+        ] {
+            std::fs::write(&file, definition).unwrap();
+            assert!(Gamut::load(&file).is_err());
+        }
+        for spec in [
+            "unknown",
+            "1 2 3",
+            "NaN 1 1 1 1 1 1 1",
+            "1 1 1 1 1 1 1 1 1",
+            "0.64 0.33 0.3 0.6 0.15 0.06 0.7 0.7",
+            "2 0 0 0 2 0 0 0 2",
+        ] {
+            assert!(Gamut::parse(spec).is_err(), "{spec}");
+        }
+    }
     #[test]
     fn published_matrices_and_neutrals() {
         let rec = Gamut::builtin("rec2020").unwrap();

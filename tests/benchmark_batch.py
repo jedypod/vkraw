@@ -2,7 +2,8 @@
 
 Defaults to lossless float PIZ. Requires Python OpenEXR and numpy; writes all
 reports/images to --output-dir. Error limits default to exact equality; specify
-all three limits when intentionally changing arithmetic precision.
+all three limits when comparing implementations with numerical differences.
+Both executables must support the current CLI and metadata schema.
 Inputs, executables and outputs stay outside Git. Vulkan CPU fallback is rejected.
 """
 import argparse
@@ -28,10 +29,10 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--algorithms", nargs="+", default=["gdwi", "ari2"])
+    parser.add_argument("--algorithms", nargs="+", default=["gdwi", "ari"])
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--threads", type=int, default=32)
-    parser.add_argument("--backend", choices=["cpu", "vulkan"], default="vulkan")
+    parser.add_argument("--backend", choices=["cpu", "gpu"], default="gpu")
     parser.add_argument("--timeout", type=float, default=300, help="Seconds allowed per batch")
     parser.add_argument("--memory-limit", default="16GiB")
     parser.add_argument("--compression", choices=["piz", "dwaa", "zip", "zips"], default="piz")
@@ -39,7 +40,6 @@ def main():
     parser.add_argument("--max-absolute-error", type=float, default=0.)
     parser.add_argument("--max-scaled-error", type=float, default=0., help="Maximum |delta| / max(1, |reference|)")
     parser.add_argument("--max-rms-error", type=float, default=0.)
-    parser.add_argument("--gpu-precision", choices=["float32", "float64", "half"], default="float32")
     parser.add_argument("inputs", type=Path, nargs="+")
     args = parser.parse_args()
     if min(args.max_absolute_error, args.max_scaled_error, args.max_rms_error) < 0:
@@ -75,8 +75,8 @@ def main():
                 log = output / f"{algorithm}-{variant}-round{repeat + 1}.log"
                 command = [str(binaries[binary]), *map(lambda path: str(path.resolve()), args.inputs), "-o", str(folder),
                            "--backend", args.backend, "--algorithm", algorithm, "--gamut", "egamut2",
-                           "--gpu-precision", args.gpu_precision, "--memory-limit", args.memory_limit,
-                           "--max-inflight", str(inflight), "--threads", str(args.threads),
+                           "--memory-limit", args.memory_limit,
+                           "--parallel", str(inflight), "--threads", str(args.threads),
                            "--compression", args.compression, "--sample-type", args.sample_type, "--overwrite"]
                 start = time.monotonic()
                 with log.open("w") as stream:
@@ -99,8 +99,8 @@ def main():
                 adapter = re.search(r"Vulkan adapter: (.+)", text)
                 peak = re.search(r"peak reserved ([\d.]+) MiB / (\d+) frames", text)
                 budget = re.search(r"(\d+) MiB budget", text)
-                timings = re.findall(r": decode ([\d.]+(?:ms|s)), demosaic ([\d.]+(?:ms|s)), color ([\d.]+(?:ms|s)), encode ([\d.]+(?:ms|s))", text)
-                if (args.backend == "vulkan" and not adapter) or not peak or not budget or len(timings) != len(args.inputs):
+                timings = re.findall(r"\tdecode ([\d.]+(?:ms|s))\tdemosaic ([\d.]+(?:ms|s))\tcolor ([\d.]+(?:ms|s))\tencode ([\d.]+(?:ms|s))", text)
+                if (args.backend == "gpu" and not adapter) or not peak or not budget or len(timings) != len(args.inputs):
                     raise RuntimeError(f"missing backend/batch evidence: {log}")
                 if args.backend == "cpu" and "; cpu," not in text:
                     raise RuntimeError(f"missing CPU execution evidence: {log}")
@@ -136,7 +136,7 @@ def main():
                     maximum = max(maximum, float(np.abs(delta).max()))
                     scaled = max(scaled, float((np.abs(delta) / np.maximum(1., np.abs(a[row:row + 128].astype(np.float64)))).max()))
                     squared += float(np.sum(delta * delta))
-                for key in ["vkdemosaic/algorithm", "vkdemosaic/backend", "vkdemosaic/gamut", "vkdemosaic/output-transfer"]:
+                for key in ["vkdemosaic/algorithm", "vkdemosaic/backend", "vkdemosaic/output-gamut_name", "vkdemosaic/output-transfer"]:
                     if reference.header()[key] != actual.header()[key]:
                         raise AssertionError(f"processing metadata mismatch: {name} {key}")
                 report["comparisons"].append({"algorithm": algorithm, "variant": variant, "file": name,

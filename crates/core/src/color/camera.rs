@@ -214,11 +214,24 @@ pub fn normalize_gains(g: [f64; 3]) -> Result<[f64; 3]> {
 }
 /// Resolve once per frame. Native export needs no color profile unless Kelvin is
 /// requested; it still receives the selected white balance.
+pub struct ColorTransform {
+    pub gains: [f32; 3],
+    pub camera_to_output: Matrix,
+    pub camera_gamut: Option<Gamut>,
+}
 pub fn compile(
     meta: &CameraMetadata,
     wb: &WhiteBalance,
     gamut: Option<&Gamut>,
 ) -> Result<([f32; 3], Matrix)> {
+    let result = compile_with_camera(meta, wb, gamut)?;
+    Ok((result.gains, result.camera_to_output))
+}
+pub fn compile_with_camera(
+    meta: &CameraMetadata,
+    wb: &WhiteBalance,
+    gamut: Option<&Gamut>,
+) -> Result<ColorTransform> {
     let shot_xy = matches!(wb, WhiteBalance::AsShot)
         && !meta.tags.contains_key(&50728)
         && meta.tags.contains_key(&50729);
@@ -259,21 +272,45 @@ pub fn compile(
             .unwrap()
             .gains_for_white(requested.unwrap())?,
     };
+    // Native output remains available when a camera has no usable calibration.
+    // A requested conversion requires calibration and propagates its errors.
+    let native_profile = match profile {
+        Some(p) => Some(p),
+        None => CameraProfile::from_metadata(meta).ok(),
+    };
+    let camera_gamut = native_profile
+        .as_ref()
+        .map(|p| -> Result<Gamut> {
+            let white = match requested {
+                Some(w) => w,
+                None => p.white_for_gains(gains)?,
+            };
+            Gamut::from_matrix("native", p.camera_to_xyz_d50(gains, white)?)
+        })
+        .transpose();
+    let camera_gamut = if gamut.is_some() {
+        camera_gamut?
+    } else {
+        camera_gamut.ok().flatten()
+    };
     let m = if let Some(gamut) = gamut {
-        let p = profile.as_ref().unwrap();
-        let white = requested.unwrap_or(p.white_for_gains(gains)?);
+        let native = camera_gamut
+            .as_ref()
+            .context("camera has no supported color calibration")?;
         multiply(
             inverse(gamut.rgb_to_xyz)?,
-            multiply(
-                bradford(D50, gamut.white_point)?,
-                p.camera_to_xyz_d50(gains, white)?,
-            ),
+            multiply(bradford(D50, gamut.white_point)?, native.rgb_to_xyz),
         )
     } else {
         IDENTITY
     };
-    Ok((gains.map(|v| v as f32), m))
+    Ok(ColorTransform {
+        gains: gains.map(|v| v as f32),
+        camera_to_output: m,
+        camera_gamut,
+    })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -95,8 +95,44 @@ X/Y/Z in R/G/B. Non-native output requires a supported camera calibration.
 DNG dual-illuminant interpolation, analog balance, calibration/forward matrices
 and Bradford adaptation are applied; rendering LUTs and profile looks are excluded.
 
-Custom TOML gamut files require `name`, `white_point`, and exactly one of
-`primaries` or `rgb_to_xyz`. See `--gamut-file` in the CLI help for the format.
+Custom gamut definitions accept eight xy values in `rx ry gx gy bx by wx wy`
+order, or nine row-major RGB-to-XYZ matrix values. Spaces and commas are accepted.
+A matrix must be finite, invertible and map RGB white `[1,1,1]` to XYZ with Y=1;
+its white point is derived from that result. Imaginary primaries are supported.
+
+```sh
+vkdemosaic frame.DNG --gamut '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
+vkdemosaic frame.DNG --gamut '0.64,0.33,0.3,0.6,0.15,0.06,0.3127,0.329'
+vkdemosaic frame.DNG --gamut 0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329
+vkdemosaic frame.DNG --gamut-file custom.toml
+```
+
+A gamut TOML file requires `name`, `white_point`, and exactly one of `primaries`
+or `rgb_to_xyz` (nine row-major numbers). Matrix definitions must map RGB white
+to the declared XYZ white with Y=1. For example:
+
+```toml
+name = "Rec.709"
+white_point = [0.3127, 0.329]
+primaries = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06]]
+```
+
+EXR attributes use the `vkdemosaic/` prefix. Decoded source EXIF fields are saved
+under `exif/`, including exposure, ISO, dates, lens information and GPS when the
+decoder provides them. This retains the decoded fields, not opaque MakerNote
+blobs. Failure to decode optional EXIF is recorded as `exif/decode-error`.
+
+Output colour metadata uses `output-gamut_name`, `output-gamut_primaries` and
+`output-rgb_to_xyz`. Camera metadata uses `camera-gamut_name`,
+`camera-gamut_primaries` and `camera-rgb_to_xyz`. Chromaticities are eight plain
+space-separated values, including white. Matrices are nine row-major values;
+`camera-to-output` is the actual conversion applied after white balance.
+Camera RGB-to-XYZ maps the selected white-balanced native RGB to D50 XYZ;
+primaries come from its columns and white from their sum. The selected calibration
+and white balance can therefore change the reported native chromaticities.
+When camera calibration is unavailable, native export still works and those
+unavailable attributes are omitted. RGB output with known primaries also carries
+standard EXR chromaticities.
 
 ## Bayer export and EXR settings
 

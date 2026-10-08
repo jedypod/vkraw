@@ -1,5 +1,10 @@
 # Color-stage investigation, 2026-10-07
 
+Historical measurements: ARI here refers to the retired 2015 implementation.
+The current `ari` is the extended Sensors 2017 algorithm. The color optimization
+remains shared by every algorithm. Device-resident transfer has since been added;
+the discussion of a separate GPU pass records the pipeline at measurement time.
+
 The `color` timer covers white balance, ART Blend highlight reconstruction,
 gamut transformation, finite-value validation and metadata construction. It does
 not measure just the 3×3 transform. Matrix construction/inversion/composition

@@ -1,5 +1,9 @@
 # RAW pipeline overlap validation
 
+Historical measurements from before the CLI and algorithm simplification.
+The ARI timings below refer to the retired 2015 implementation. Current `ari`
+uses the extended Sensors 2017 algorithm, so these timings do not describe it.
+
 Measured on 2026-10-08 using the actual NVIDIA GeForce RTX 3060, 32 CPU workers,
 FP32 Vulkan demosaicing, signed sRGB transfer, as-shot white balance, ART Blend
 and EGamut 2. These are whole-process batch times, including initialization,
@@ -23,9 +27,9 @@ repetitions rotate the order of the baseline and both candidate variants.
 
 | GDWI variant | Median batch time | Peak admitted frames | Peak reserved MiB |
 | --- | ---: | ---: | ---: |
-| Previous, max-inflight 8 | 8.644 s | 1 | 16384.0 |
-| New, max-inflight 1 | 8.604 s | 1 | 2491.4 |
-| New, max-inflight 8 | 6.699 s | 8 | 11106.4 |
+| Previous, admission cap 8 | 8.644 s | 1 | 16384.0 |
+| New, admission cap 1 | 8.604 s | 1 | 2491.4 |
+| New, admission cap 8 | 6.699 s | 8 | 11106.4 |
 
 The new overlapping batch reduced median wall time by **22.5%** versus the
 previous executable. Maximum observed process RSS across the three repetitions
@@ -41,18 +45,18 @@ Four inputs, one of each format: `bird-branch.cr3`, `bridge-morning.arw`,
 `moire-portraight-2.nef` and `morning-wire-city-vista.cr2`. Each variant runs three
 times with rotated ordering and the same 16 GiB cap.
 
-| Algorithm | Previous, max-inflight 8 | New, max-inflight 1 | New, max-inflight 8 | Wall-time reduction vs previous |
+| Algorithm | Previous, admission cap 8 | New, admission cap 1 | New, admission cap 8 | Wall-time reduction vs previous |
 | --- | ---: | ---: | ---: | ---: |
 | GDWI | 7.508 s | 6.902 s | 4.597 s | 38.8% |
-| ARI2 | 28.875 s | 28.588 s | 25.923 s | 10.2% |
+| ARI | 28.875 s | 28.588 s | 25.923 s | 10.2% |
 
 Both algorithms reach four admitted frames with the new eight-frame setting;
 both single-frame controls and the previous executable remain at one. New peak
-reservations are 5821.5 MiB for GDWI and 10467.2 MiB for ARI2. Maximum observed
+reservations are 5821.5 MiB for GDWI and 10467.2 MiB for ARI. Maximum observed
 process RSS across the three repetitions is 1728.8 MiB and 1659.8 MiB respectively.
 Reservations cover planned host, codec and shared device storage and are not RSS.
 More queueing uses additional host storage to hide decode and encoding time;
-benefits are smaller when demosaicing dominates, as in ARI2.
+benefits are smaller when demosaicing dominates, as in ARI.
 
 All 16 float EXR comparisons have exactly matching pixels, zero nonfinite values
 and matching processing metadata. The shaders, precision and processing formulas
@@ -60,12 +64,14 @@ are unchanged. No parallel GPU-frame speedup is claimed.
 
 ## Reproduction and checks
 
-The committed [batch benchmark helper](../tests/benchmark_batch.py) records
+The committed [batch benchmark helper](../tests/benchmark_batch.py) now requires
+both compared binaries to support the current CLI. It records
 executable SHA256 hashes, complete commands, actual adapters, per-frame stage
 timings, raw repetitions, medians, peak reservations/in-flight counts, process RSS
 and native OpenEXR comparisons. See [TESTING.md](../TESTING.md) for invocation.
 Add `--algorithms gdwi --compression dwaa --sample-type half --repeats 3` before
-the input paths to reproduce the normal-output comparison.
+the input paths for a normal-output comparison. Original commands and binaries
+remain with the archived evidence below.
 
 Local evidence is retained outside Git at
 `ai/review/pipeline-overlap-{benchmark,defaults}/results.json`, their per-run logs

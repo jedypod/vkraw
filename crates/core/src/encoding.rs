@@ -1,4 +1,4 @@
-//! Half-float EXR adapter with adjacent temporary files and atomic publication.
+//! EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
     color::gamut::Gamut,
     image::{Linear, Orientation, Plane, Rect, RgbImage, Size},
@@ -230,7 +230,7 @@ fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttrib
     };
     for (key, value) in metadata {
         let key = Text::new_or_none(format!("vkdemosaic/{key}")).context("invalid metadata key")?;
-        let value = Text::new_or_none(value).context("invalid metadata text")?;
+        let value = Text::from_slice_unchecked(value.as_bytes());
         attributes.other.insert(key, AttributeValue::Text(value));
     }
     attributes.other.insert(

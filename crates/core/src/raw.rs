@@ -27,6 +27,8 @@ pub struct CameraMetadata {
     pub tags: BTreeMap<u16, Vec<f64>>,
     pub camera_signature: String,
     pub profile_signature: String,
+    /// Decoded source EXIF, including rational values and GPS fields.
+    pub exif: crate::encoding::Metadata,
 }
 pub struct RawFrame {
     pub mosaic: BayerImage<Linear>,
@@ -203,10 +205,18 @@ pub fn load(path: &Path) -> Result<RawFrame> {
     };
     let clipping = statistics.margins.map(|v| v / scale);
     let mut orientation = raw.orientation.to_u16();
-    if (orientation == 0 || orientation == 1)
-        && let Ok(m) = decoder.raw_metadata(&source, &RawDecodeParams::default())
-    {
-        orientation = m.exif.orientation.unwrap_or(orientation);
+    match decoder.raw_metadata(&source, &RawDecodeParams::default()) {
+        Ok(m) => {
+            if orientation == 0 || orientation == 1 {
+                orientation = m.exif.orientation.unwrap_or(orientation);
+            }
+            flatten_exif("exif", toml::Value::try_from(&m.exif)?, &mut metadata.exif);
+        }
+        Err(error) => {
+            metadata
+                .exif
+                .insert("exif/decode-error".into(), format!("{error}"));
+        }
     }
     ensure!(orientation <= 8, "invalid camera orientation");
     Ok(RawFrame {
@@ -221,6 +231,26 @@ pub fn load(path: &Path) -> Result<RawFrame> {
         clipping,
         metadata,
     })
+}
+fn flatten_exif(prefix: &str, value: toml::Value, output: &mut crate::encoding::Metadata) {
+    match value {
+        toml::Value::Table(table)
+            if table.len() == 2 && table.contains_key("n") && table.contains_key("d") =>
+        {
+            output.insert(prefix.into(), format!("{}/{}", table["n"], table["d"]));
+        }
+        toml::Value::Table(table) => {
+            for (key, value) in table {
+                flatten_exif(&format!("{prefix}/{key}"), value, output);
+            }
+        }
+        toml::Value::String(value) => {
+            output.insert(prefix.into(), value);
+        }
+        other => {
+            output.insert(prefix.into(), other.to_string());
+        }
+    }
 }
 /// Black levels are anchored at the active-area origin, while white levels
 /// and channel identities are anchored at the sensor's CFA origin.

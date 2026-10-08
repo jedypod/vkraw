@@ -639,7 +639,7 @@ fn run_with_progress_and_probe(
                             frame.orientation,
                             &frame_settings,
                             &frame.metadata,
-                            options.gamut.as_ref(),
+                            frame.output_gamut.as_ref(),
                         ),
                         develop::DevelopedPixels::Bayer { plane, .. } => encoding::write_bayer(
                             &job.output,

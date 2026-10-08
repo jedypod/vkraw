@@ -61,7 +61,7 @@ struct Cli {
         long,
         default_value = "native",
         allow_hyphen_values = true,
-        help = "Output gamut: native (camera native RGB), egamut2, acescg, rec2020, awg3, awg4, xyz-d65"
+        help = "Output gamut: native (camera native RGB), egamut2, acescg, rec2020, awg3, awg4, xyz-d65; or 8 xy values rx ry gx gy bx by wx wy; or 9 row-major RGB-to-XYZ matrix values (RGB white must have Y=1). Use spaces or commas, quoting a complete numeric list"
     )]
     gamut: String,
     #[arg(
@@ -145,7 +145,7 @@ fn convert(c: Cli) -> Result<()> {
     } else if c.gamut == "native" {
         None
     } else {
-        Some(Gamut::builtin(&c.gamut)?)
+        Some(Gamut::parse(&c.gamut)?)
     };
     let options = DevelopOptions {
         bayer: c.bayer,
@@ -299,8 +299,42 @@ fn select_backend(
         Ok(Box::new(vkdemosaic_core::backend::CpuBackend))
     }
 }
+// Accept unquoted numeric lists without consuming a following positional input
+// after a named gamut. Quoted/comma-separated definitions are already one value.
+fn normalized_cli_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut args = args.into_iter().peekable();
+    let mut out = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            out.push(arg);
+            out.extend(args);
+            break;
+        }
+        if arg == "--gamut"
+            && args
+                .peek()
+                .is_some_and(|v| v.to_str().is_some_and(|v| v.parse::<f64>().is_ok()))
+        {
+            out.push(arg);
+            let mut values = Vec::new();
+            while values.len() < 9
+                && args
+                    .peek()
+                    .is_some_and(|v| v.to_str().is_some_and(|v| v.parse::<f64>().is_ok()))
+            {
+                values.push(args.next().unwrap().to_string_lossy().into_owned());
+            }
+            out.push(values.join(" ").into());
+        } else {
+            out.push(arg);
+        }
+    }
+    out
+}
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
@@ -420,5 +454,35 @@ mod tests {
         assert!(!help.contains("--out-dir"));
         assert!(!help.contains("--files-from"));
         assert!(help.contains("-o, --output"));
+    }
+    #[test]
+    fn numeric_list_normalization_preserves_input_and_named_gamut_arguments() {
+        let numeric = [
+            "vkdemosaic",
+            "--gamut",
+            "0.64",
+            "0.33",
+            "0.3",
+            "0.6",
+            "0.15",
+            "0.06",
+            "0.3127",
+            "0.329",
+            "frame.DNG",
+            "-p",
+            "2",
+            "-O",
+        ];
+        let cli = Cli::try_parse_from(normalized_cli_args(numeric.map(std::ffi::OsString::from)))
+            .unwrap();
+        assert_eq!(cli.paths, [PathBuf::from("frame.DNG")]);
+        assert_eq!(cli.parallel, 2);
+        assert!(cli.overwrite);
+        Gamut::parse(&cli.gamut).unwrap();
+        let named = ["vkdemosaic", "--gamut", "egamut2", "frame.DNG"];
+        let cli =
+            Cli::try_parse_from(normalized_cli_args(named.map(std::ffi::OsString::from))).unwrap();
+        assert_eq!(cli.gamut, "egamut2");
+        assert_eq!(cli.paths, [PathBuf::from("frame.DNG")]);
     }
 }

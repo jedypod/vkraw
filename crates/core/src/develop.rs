@@ -63,6 +63,7 @@ pub struct DevelopedFrame {
     pub crop: Rect,
     pub orientation: Orientation,
     pub metadata: Metadata,
+    pub output_gamut: Option<Gamut>,
     pub demosaic_time: Duration,
     pub color_time: Duration,
 }
@@ -87,7 +88,13 @@ pub fn develop(
         );
     }
     if options.bayer {
-        let mut metadata = Metadata::new();
+        let native = camera::compile_with_camera(&frame.metadata, &WhiteBalance::AsShot, None)
+            .ok()
+            .and_then(|color| color.camera_gamut);
+        let mut metadata = frame.metadata.exif;
+        if let Some(native) = &native {
+            camera_metadata(&mut metadata, native);
+        }
         for (key, value) in [
             ("camera/make", frame.metadata.make),
             ("camera/model", frame.metadata.model),
@@ -103,7 +110,7 @@ pub fn develop(
             ("demosaic-transfer", "bypass".into()),
             ("white-balance", "bypass".into()),
             ("highlight", "bypass".into()),
-            ("gamut", "bypass".into()),
+            ("output-gamut_name", "bypass".into()),
             ("sensor-clipping", format!("{:?}", frame.clipping)),
             ("source-orientation", frame.orientation.0.to_string()),
             ("source-crop", format!("{:?}", frame.crop)),
@@ -124,15 +131,18 @@ pub fn develop(
             crop,
             orientation: Orientation(1),
             metadata,
+            output_gamut: None,
             demosaic_time: Duration::ZERO,
             color_time: Duration::ZERO,
         });
     }
-    let (gains, matrix) = camera::compile(
+    let color = camera::compile_with_camera(
         &frame.metadata,
         &options.white_balance,
         options.gamut.as_ref(),
     )?;
+    let gains = color.gains;
+    let matrix = color.camera_to_output;
     let start = Instant::now();
     let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
         options.algorithm,
@@ -156,7 +166,7 @@ pub fn develop(
         options.highlight,
         matrix,
     )?;
-    let mut metadata = Metadata::new();
+    let mut metadata = frame.metadata.exif;
     for (key, value) in [
         ("camera/make", frame.metadata.make),
         ("camera/model", frame.metadata.model),
@@ -174,14 +184,14 @@ pub fn develop(
         ("sensor-clipping", format!("{:?}", frame.clipping)),
         ("highlight", options.highlight.name().into()),
         (
-            "gamut",
+            "output-gamut_name",
             options
                 .gamut
                 .as_ref()
                 .map_or("native", |g| g.name.as_str())
                 .into(),
         ),
-        ("camera-to-output-matrix", format!("{matrix:?}")),
+        ("camera-to-output", numbers(matrix.into_iter().flatten())),
         (
             "channels",
             if options.gamut.as_ref().is_some_and(|g| g.xyz) {
@@ -205,23 +215,47 @@ pub fn develop(
             "extended ARI (Sensors 2017; formerly ARI2)".into(),
         );
     }
-    if let Some(gamut) = &options.gamut {
+    if let Some(gamut) = &color.camera_gamut {
+        camera_metadata(&mut metadata, gamut);
+    }
+    if let Some(gamut) = options.gamut.as_ref().or(color.camera_gamut.as_ref()) {
         metadata.insert(
-            "gamut-white-point".into(),
-            format!("{:?}", gamut.white_point),
+            "output-rgb_to_xyz".into(),
+            numbers(gamut.rgb_to_xyz.into_iter().flatten()),
         );
-        metadata.insert("gamut-rgb-to-xyz".into(), format!("{:?}", gamut.rgb_to_xyz));
-        metadata.insert("gamut-primaries".into(), format!("{:?}", gamut.primaries));
+        if let Some(primaries) = gamut.chromaticities() {
+            metadata.insert("output-gamut_primaries".into(), numbers(primaries));
+        }
     }
     Ok(DevelopedFrame {
         pixels: DevelopedPixels::Rgb(rgb),
         crop,
         orientation: frame.orientation,
         metadata,
+        output_gamut: options.gamut.clone().or(color.camera_gamut),
         demosaic_time,
         color_time: start.elapsed(),
     })
 }
 pub fn develop_cpu(frame: RawFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {
     develop(frame, options, &CpuBackend)
+}
+
+fn numbers(values: impl IntoIterator<Item = f64>) -> String {
+    values
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
+    metadata.insert("camera-gamut_name".into(), "native".into());
+    metadata.insert(
+        "camera-rgb_to_xyz".into(),
+        numbers(gamut.rgb_to_xyz.into_iter().flatten()),
+    );
+    if let Some(primaries) = gamut.chromaticities() {
+        metadata.insert("camera-gamut_primaries".into(), numbers(primaries));
+    }
 }

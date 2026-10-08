@@ -295,6 +295,30 @@ fn every_new_algorithm_converts_a_dng_and_records_its_name() {
 }
 
 #[test]
+fn numeric_gamuts_and_all_crop_modes_reach_the_saved_exr() {
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("crop.DNG");
+    fs::write(&source, dng::fixture_with_crop(9, 7, [1, 1], [6, 4])).unwrap();
+    for (index, (spec, crop, expected)) in [
+        (vec!["0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329"], "none", (7,9)),
+        (vec!["0.64,0.33,0.3,0.6,0.15,0.06,0.3127,0.329"], "active", (6,8)),
+        (vec!["0.64","0.33","0.3","0.6","0.15","0.06","0.3127","0.329"], "default", (4,6)),
+        (vec!["0.4123907993 0.3575843394 0.1804807884 0.2126390059 0.7151686788 0.0721923154 0.0193308187 0.1191947798 0.9505321522"], "active", (6,8)),
+    ].into_iter().enumerate() {
+        let output = d.path().join(format!("custom-{index}.exr"));
+        let mut args = vec![source.as_os_str(), "--backend".as_ref(), "cpu".as_ref(), "-o".as_ref(), output.as_os_str(), "--crop".as_ref(), crop.as_ref(), "--gamut".as_ref()];
+        args.extend(spec.iter().map(std::ffi::OsStr::new));
+        let result = run(&args);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let image = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
+        assert_eq!((image.layer_data.size.width(), image.layer_data.size.height()), expected);
+        assert!(image.attributes.chromaticities.is_some());
+        let text = format!("{:?}", image.layer_data.attributes);
+        assert!(text.contains("output-gamut_primaries") && text.contains("camera-gamut_primaries"));
+    }
+}
+
+#[test]
 fn individual_file_mode_skips_by_default_and_overwrites_with_short_option() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
