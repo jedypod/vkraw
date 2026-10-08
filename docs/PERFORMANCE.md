@@ -1,7 +1,12 @@
 # Extended ARI and performance validation
 
-Local measurements: AMD EPYC 7302P, 32 Rayon workers, NVIDIA RTX 3060, Vulkan
-native-f64 shaders. These are examples from this machine; a separate interactive
+The current FP32-default, selectable FP64/half implementation is measured in
+[ARI2 performance and precision validation](ARI2_PERFORMANCE.md). Its matched
+24.5 MP warm ARI2 runs take 8.5–8.7 seconds in FP32 and 21.3–21.6 seconds in
+FP64. Those measurements supersede the historical Vulkan timings below.
+
+Earlier local measurements: AMD EPYC 7302P, 32 Rayon workers, NVIDIA RTX 3060,
+Vulkan native-f64 shaders. These are examples from this machine; a separate interactive
 Nuke session remained active. No claim of an otherwise idle machine is made.
 Camera data, raw measurements, profiling logs, RSS records and comparison images
 are retained under `../ai/benchmarks/ari2-*` rather than committed to Git.
