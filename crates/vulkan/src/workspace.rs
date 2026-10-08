@@ -5,6 +5,7 @@ use wgpu::{Buffer, BufferUsages};
 pub(crate) struct Workspace {
     pub algorithm: String,
     pub pixels: usize,
+    pub extended_pixels: usize,
     pub reserved: usize,
     pub buffers: Vec<Buffer>,
     pub groups: Vec<wgpu::BindGroup>,
@@ -14,13 +15,24 @@ pub(crate) struct Workspace {
     pub reuses: usize,
 }
 impl Workspace {
-    pub fn begin(&mut self, algorithm: &str, pixels: usize, reserved: usize) -> bool {
-        let reuse =
-            self.algorithm == algorithm && self.pixels >= pixels && self.reserved >= reserved;
+    pub fn begin(
+        &mut self,
+        algorithm: &str,
+        pixels: usize,
+        extended_pixels: usize,
+        reserved: usize,
+    ) -> bool {
+        // ARI2's extended row arrays depend on aspect ratio too. A smaller
+        // frame can have larger padded rows despite a lower total reservation.
+        let reuse = self.algorithm == algorithm
+            && self.pixels >= pixels
+            && self.extended_pixels >= extended_pixels
+            && self.reserved >= reserved;
         if !reuse {
             *self = Self {
                 algorithm: algorithm.to_owned(),
                 pixels,
+                extended_pixels,
                 reserved,
                 ..Default::default()
             };

@@ -81,6 +81,10 @@ storage stays charged after output completion. Compatible GPU frames reuse
 scratch, upload, uniform, bind-group and readback allocations. A larger or
 incompatible workspace releases the old cache before replacement. Accumulators
 and estimates are explicitly initialized; pressure can evict idle storage.
+ARI2 compatibility checks both image-pixel and extended-row capacities. Changing
+from a square frame to a wider, shorter frame can increase `(width+6)*(height+6)`
+even when pixel count and total reserved bytes decrease. Such a change releases
+the old workspace before allocating the larger row buffers.
 
 The processing worker uses the allowance left by its own lease, including its
 resolved encoder block count. It never expands a tile beyond that reservation.

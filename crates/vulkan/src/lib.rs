@@ -389,11 +389,17 @@ impl VulkanBackend {
             self.precision
         };
         let key = format!("{}:{}", algorithm.name(), precision.name());
-        let reused =
-            self.workspace
-                .lock()
-                .expect("workspace lock")
-                .begin(&key, size.pixels(), required);
+        let extended_pixels = if algorithm.name() == "ari2" {
+            (size.width + 6) * (size.height + 6)
+        } else {
+            0
+        };
+        let reused = self.workspace.lock().expect("workspace lock").begin(
+            &key,
+            size.pixels(),
+            extended_pixels,
+            required,
+        );
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
             let mut frame = profile::Frame::new(&self.device);
@@ -1368,7 +1374,15 @@ mod tests {
                 if !gpu.supports(algorithm) {
                     continue;
                 }
-                for (w, h) in [(37, 29), (37, 29), (21, 19), (3, 5), (39, 31)] {
+                for (w, h) in [
+                    (37, 29),
+                    (37, 29),
+                    (21, 19),
+                    (3, 5),
+                    (39, 31),
+                    (128, 128),
+                    (512, 30),
+                ] {
                     for pattern in [BayerPattern::Rggb, BayerPattern::Bggr] {
                         let size = Size::new(w, h).unwrap();
                         let input = BayerImage::new(
