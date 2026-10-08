@@ -136,13 +136,13 @@ pub fn develop(
     let mut rgb = transfer::decode_rgb(encoded_rgb, options.demosaic_transfer);
     let demosaic_time = start.elapsed();
     let start = Instant::now();
-    rgb.apply_gains(gains);
-    options.highlight.apply(
+    crate::color::processing::apply(
         &mut rgb,
+        gains,
         std::array::from_fn(|i| frame.clipping[i] * gains[i]),
+        options.highlight,
+        matrix,
     )?;
-    rgb.transform(matrix);
-    rgb.ensure_finite()?;
     let mut metadata = Metadata::new();
     for (key, value) in [
         ("camera/make", frame.metadata.make),

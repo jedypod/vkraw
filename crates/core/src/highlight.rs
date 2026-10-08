@@ -18,6 +18,20 @@ pub trait HighlightReconstruction: Send + Sync {
         }
     }
     fn apply(&self, image: &mut RgbImage<Linear>, clipping: [f32; 3]) -> Result<()>;
+    /// Optional pointwise form for fused color processing. Image-wide or custom
+    /// methods keep their ordinary apply path unless they explicitly opt in.
+    fn compile_pixel(&self, _: [f32; 3]) -> Result<Option<PixelHighlight>> {
+        Ok(None)
+    }
+}
+#[derive(Clone, Copy)]
+pub struct PixelHighlight {
+    thresholds: Option<Thresholds>,
+}
+impl PixelHighlight {
+    pub fn apply(self, pixel: [f32; 3]) -> [f32; 3] {
+        self.thresholds.map_or(pixel, |t| t.pixel(pixel))
+    }
 }
 pub struct Blend;
 pub struct Off;
@@ -37,6 +51,9 @@ impl HighlightReconstruction for Off {
     }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
         Ok(())
+    }
+    fn compile_pixel(&self, _: [f32; 3]) -> Result<Option<PixelHighlight>> {
+        Ok(Some(PixelHighlight { thresholds: None }))
     }
 }
 #[cfg(test)]

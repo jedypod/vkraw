@@ -37,6 +37,7 @@ cargo test -p vkdemosaic-core --test residual_reference --release --locked
 cargo test -p vkdemosaic-core --test ari2_reference --release --locked
 cargo test -p vkdemosaic-core --test tiling --release --locked
 cargo test -p vkdemosaic-core --test raw_export --locked
+cargo test -p vkdemosaic-core --test color_processing --test color_reference --test art_reference --release --locked
 cargo test -p vkdemosaic --test cli --locked
 ```
 
@@ -175,6 +176,7 @@ cargo test --workspace --locked -- --nocapture
 | `crates/core/tests/tiling.rs`, `crates/cli/tests/cli.rs` | All-algorithm halo/seam parity, CFA phases, both transfer domains, bounded memory/retries and whole-CLI EXR equivalence |
 | `crates/core/tests/art_reference.rs`, `data/art-blend.csv` | ART Blend golden results and degenerate behavior |
 | `crates/core/tests/color_reference.rs` | Independent NumPy-derived DNG matrix result, WB metadata and custom gamut behavior |
+| `crates/core/tests/color_processing.rs` | Fused/materialized color bit parity, clipping transitions, signed/HDR pixels, custom image-wide highlight fallback, parallel/fused nonfinite detection in every plane |
 | `crates/core/tests/raw_dng.rs`, `tests/support/dng.rs` | Generated tiny DNG, linearization, black levels, full sensor/active crop and orientation metadata |
 | `crates/core/tests/raw_export.rs` | RGB-stage bypass without calibration/GPU, sensor versus normalized samples, CFA crop origin, precision, half overflow |
 | `crates/core/tests/openexr.rs`, `tests/openexr_reference.py` | Lossless half bits, native DWAA decode, crop/orientation and atomic output behavior |

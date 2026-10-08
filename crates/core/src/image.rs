@@ -202,8 +202,8 @@ impl<D> RgbImage<D> {
     pub fn ensure_finite(&self) -> Result<()> {
         ensure!(
             self.planes
-                .iter()
-                .all(|p| p.data().iter().all(|v| v.is_finite())),
+                .par_iter()
+                .all(|p| p.data().par_iter().all(|v| v.is_finite())),
             "processing produced nonfinite RGB"
         );
         Ok(())

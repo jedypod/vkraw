@@ -2,4 +2,5 @@
 pub mod camera;
 pub mod gamut;
 pub mod matrix;
+pub mod processing;
 pub mod temperature;

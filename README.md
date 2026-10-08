@@ -185,6 +185,13 @@ and pixels transform in f32. Missing calibration rejects non-native export.
 Rendering LUTs and profile looks are deferred. XYZ export uses R=X, G=Y, B=Z and
 records this explicitly; camera-native and XYZ exports do not claim RGB primaries.
 
+The CPU color stage fuses white balance, builtin highlight reconstruction, the
+FP32 gamut transform and finite checks into one traversal. FP64 matrix
+construction is retained. The 24.5 MP EGamut 2 audit measured about 23–25 ms,
+versus 106–114 ms previously, with byte-identical output. Custom image-wide
+highlight methods retain their full-image processing contract. See
+[color-stage timings and GPU placement](docs/COLOR_PERFORMANCE.md).
+
 Custom gamut files specify exactly one of `primaries` or a nine-element,
 row-major `rgb_to_xyz` matrix. The latter must map RGB white to the declared XYZ
 white with Y=1. Virtual primaries are allowed.
