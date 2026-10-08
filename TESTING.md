@@ -57,7 +57,7 @@ No remote Actions run is required for local development.
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes and orientation |
 | Core `raw_export`, `openexr`, encoding unit tests | Bayer bypass, independent half/float storage, codec recovery, crop/orientation, atomic writes and overflow rejection |
 | Core `tiling`, scheduling/progress tests | Odd tile phase, finite halos, full/tiled pixel agreement, admission/cache eviction, exclusive decode resolution, cancellation and completion reporting |
-| CLI tests and input-planning tests | Defaults, custom gamut forms, all crops, discovery/output trees, default skip, `-O`, deterministic overwrite collisions, tabbed statistics and Unix umask |
+| CLI tests and input-planning tests | Short switches, camera/none/gains/Kelvin white balance and tint, saved gain/temperature pixels, common RGB/Bayer ZIPS default and overrides, standalone algorithm guide, warning-and-continue failures, removed options, custom gamut forms, all crops, discovery/output trees, default skip, `-O`, deterministic overwrite collisions, tabbed statistics and Unix umask |
 | Vulkan `parity` | All-algorithm float32 image tests, measured-sample bounds, GPU transfer and custom-curve fallback, large readback and worker-count determinism |
 | Vulkan `paired_flat_guide_statistics`, `float32_ari_fine_lines` | Compensated covariance cancellation and neutral detail under host/device transfers |
 | Vulkan library tests | Full/tiled GPU pixels, constrained admission, automatic fallback, retained buffer reuse/eviction, wide HDR and profiling |

@@ -200,6 +200,10 @@ fn no_inputs_show_help_and_removed_options_fail() {
         "--raw-bayer",
         "--skip-existing",
         "--keep-existing",
+        "--gains",
+        "--kelvin",
+        "--gamut-file",
+        "--fail-fast",
     ] {
         assert!(!run(&[option.as_ref(), "raw".as_ref()]).status.success());
     }
@@ -392,5 +396,221 @@ fn atomic_exr_creation_respects_umask_for_new_and_overwritten_files() {
                 expected
             );
         }
+    }
+}
+
+#[test]
+fn algorithms_info_is_standalone_and_does_not_start_conversion() {
+    for args in [
+        vec!["--algorithms-info".as_ref()],
+        vec![
+            "missing.DNG".as_ref(),
+            "--algorithms-info".as_ref(),
+            "--backend".as_ref(),
+            "gpu".as_ref(),
+        ],
+    ] {
+        let result = run(&args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stderr.is_empty());
+        let guide = String::from_utf8(result.stdout).unwrap();
+        for algorithm in vkdemosaic_core::algorithms::REGISTRY {
+            assert!(guide.contains(&format!("## {} —", algorithm.name())));
+        }
+        for term in [
+            "Bayer",
+            "Advantages:",
+            "Limitations:",
+            "Lu",
+            "Tan",
+            "Wang",
+            "Jeon",
+            "Malvar",
+            "He",
+            "Cutler",
+            "Kiku",
+            "Monno",
+            "Tanaka",
+            "Okutomi",
+            "https://",
+            "--demosaic-transfer linear",
+        ] {
+            assert!(guide.contains(term), "missing {term}");
+        }
+    }
+}
+
+#[test]
+fn compression_defaults_to_zips_for_rgb_and_bayer_with_explicit_overrides() {
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let source = d.path().join("frame.DNG");
+    for bayer in [false, true] {
+        for (compression, expected) in [
+            (None, exr::prelude::Compression::ZIP1),
+            (Some("piz"), exr::prelude::Compression::PIZ),
+            (Some("zip"), exr::prelude::Compression::ZIP16),
+        ] {
+            let output = d
+                .path()
+                .join(format!("{bayer}-{}.exr", compression.unwrap_or("default")));
+            let mut args = vec![
+                source.as_os_str(),
+                "-o".as_ref(),
+                output.as_os_str(),
+                "--backend".as_ref(),
+                "cpu".as_ref(),
+                "--threads".as_ref(),
+                "2".as_ref(),
+            ];
+            if bayer {
+                args.push("--bayer".as_ref());
+            }
+            if let Some(compression) = compression {
+                args.extend(["--compression", compression].map(std::ffi::OsStr::new));
+            }
+            let result = run(&args);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let image = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
+            assert_eq!(image.layer_data.encoding.compression, expected);
+        }
+    }
+}
+
+fn rgb_channels(path: &Path) -> Vec<(String, Vec<f32>)> {
+    let image = exr::prelude::read_first_flat_layer_from_file(path).unwrap();
+    image
+        .layer_data
+        .channel_data
+        .list
+        .iter()
+        .map(|channel| {
+            (
+                channel.name.to_string(),
+                channel.sample_data.values_as_f32().collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn white_balance_forms_apply_equivalent_gains_and_temperature_to_saved_pixels() {
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let source = d.path().join("frame.DNG");
+    let convert = |index: usize, wb: Option<&str>, tint: Option<&str>| {
+        let output = d.path().join(format!("wb-{index}.exr"));
+        let mut args = vec![
+            source.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "--backend".as_ref(),
+            "cpu".as_ref(),
+            "-a".as_ref(),
+            "mhc".as_ref(),
+            "-c".as_ref(),
+            "none".as_ref(),
+            "-g".as_ref(),
+            "native".as_ref(),
+            "--highlight".as_ref(),
+            "off".as_ref(),
+            "--sample-type".as_ref(),
+            "float".as_ref(),
+            "--threads".as_ref(),
+            "2".as_ref(),
+        ];
+        if let Some(wb) = wb {
+            args.extend(["-w", wb].map(std::ffi::OsStr::new));
+        }
+        if let Some(tint) = tint {
+            args.extend(["-t", tint].map(std::ffi::OsStr::new));
+        }
+        let result = run(&args);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        rgb_channels(&output)
+    };
+    assert_eq!(convert(0, None, None), convert(1, Some("camera"), None));
+    let none = convert(2, Some("none"), None);
+    let gains = convert(3, Some("2 1 1.5"), None);
+    assert_eq!(gains, convert(4, Some("2,1,1.5"), None));
+    assert_eq!(gains, convert(5, Some("4,2,3"), None));
+    for ((name, baseline), (gain_name, applied)) in none.iter().zip(&gains) {
+        assert_eq!(name, gain_name);
+        let gain = match name.as_str() {
+            "R" => 2.,
+            "G" => 1.,
+            "B" => 1.5,
+            _ => panic!("unexpected channel {name}"),
+        };
+        for (&a, &b) in baseline.iter().zip(applied) {
+            assert!((b - a * gain).abs() <= 1e-6 * b.abs().max(1.));
+        }
+    }
+    let temperature = convert(6, Some("5600k"), Some("-0.005"));
+    for (index, spec) in [(7, "5600"), (8, "5600.0"), (9, "5600.0K")] {
+        assert_eq!(temperature, convert(index, Some(spec), Some("-0.005")));
+    }
+    assert_ne!(temperature, convert(10, Some("5600k"), Some("0.005")));
+
+    for (wb, tint, expected) in [
+        ("as-shot", "0", "white balance must be"),
+        ("1999k", "0", "2000–50000"),
+        ("2,NaN,1", "0", "finite and positive"),
+        ("camera", "0.005", "--tint requires"),
+        ("5600k", "NaN", "--tint must be finite"),
+    ] {
+        let result = run(&[
+            source.as_os_str(),
+            "-w".as_ref(),
+            wb.as_ref(),
+            "-t".as_ref(),
+            tint.as_ref(),
+        ]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+    }
+}
+
+#[test]
+fn failed_frames_warn_and_a_serial_batch_continues_to_later_valid_frames() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("raw");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("frame1.DNG"), b"invalid raw data").unwrap();
+    raw(&root, "frame2.DNG");
+    raw(&root, "frame3.DNG");
+    let output = d.path().join("renders");
+    let result = run(&[
+        root.as_os_str(),
+        "-o".as_ref(),
+        output.as_os_str(),
+        "--backend".as_ref(),
+        "cpu".as_ref(),
+        "-p".as_ref(),
+        "1".as_ref(),
+        "--threads".as_ref(),
+        "2".as_ref(),
+    ]);
+    assert!(!result.status.success());
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        log.contains("warning:") && log.contains("frame1.DNG") && log.contains("1 frame errors"),
+        "{log}"
+    );
+    assert!(!output.join("raw/frame1.exr").exists());
+    for frame in ["frame2.exr", "frame3.exr"] {
+        exr::prelude::read_first_flat_layer_from_file(output.join("raw").join(frame)).unwrap();
     }
 }

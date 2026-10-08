@@ -1,4 +1,5 @@
 mod inputs;
+mod white_balance;
 use anyhow::{Result, ensure};
 use clap::{CommandFactory, Parser, builder::PossibleValuesParser};
 use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
@@ -25,7 +26,7 @@ struct Cli {
         help = "Raw files, recursive directories, or quoted shell-style globs"
     )]
     paths: Vec<PathBuf>,
-    #[arg(long, conflicts_with_all=["algorithm","demosaic_transfer","white_balance","gains","kelvin","tint","highlight","gamut","gamut_file"],
+    #[arg(long, conflicts_with_all=["algorithm","demosaic_transfer","white_balance","tint","highlight","gamut"],
         help="Export black-subtracted, normalized Bayer samples in one Y channel; bypass RGB processing and retain sensor orientation")]
     bayer: bool,
     #[arg(
@@ -35,20 +36,23 @@ struct Cli {
         help = "Destination file or directory; default is the current directory"
     )]
     output: Option<PathBuf>,
-    #[arg(long, default_value="active", value_parser=["none","active","default"],
+    #[arg(short = 'c', long, default_value="active", value_parser=["none","active","default"],
         help="Crop after demosaic: none includes all decoded pixels; active uses ActiveArea only; default uses DefaultCropOrigin/DefaultCropSize within ActiveArea")]
     crop: String,
-    #[arg(long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()), help="Demosaic algorithm; ari is extended ARI (Sensors 2017, formerly ARI2)")]
+    #[arg(short = 'a', long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()), help="Demosaic algorithm; see --algorithms-info for a guide")]
     algorithm: String,
+    #[arg(
+        long,
+        help = "Print an educational guide to demosaic algorithms and exit"
+    )]
+    algorithms_info: bool,
     #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
     demosaic_transfer: String,
-    #[arg(long,default_value="as-shot",value_parser=["as-shot","none","gains","kelvin"])]
-    white_balance: String,
-    #[arg(long,num_args=3,value_names=["R","G","B"],allow_hyphen_values=true)]
-    gains: Option<Vec<f64>>,
-    #[arg(long)]
-    kelvin: Option<f64>,
+    #[arg(short = 'w', long, default_value = "camera", value_name = "WB", value_parser = white_balance::parse,
+        help = "White balance: camera (recorded camera setting), none, RGB gains as \"R G B\" or R,G,B, or 2000–50000 Kelvin as 5600k or 5600; gains normalize green to one")]
+    white_balance: WhiteBalance,
     #[arg(
+        short = 't',
         long,
         default_value_t = 0.,
         allow_hyphen_values = true,
@@ -58,21 +62,15 @@ struct Cli {
     #[arg(long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()))]
     highlight: String,
     #[arg(
+        short = 'g',
         long,
         default_value = "native",
         allow_hyphen_values = true,
         help = "Output gamut: native (camera native RGB), egamut2, acescg, rec2020, awg3, awg4, xyz-d65; or 8 xy values rx ry gx gy bx by wx wy; or 9 row-major RGB-to-XYZ matrix values (RGB white must have Y=1). Use spaces or commas, quoting a complete numeric list"
     )]
     gamut: String,
-    #[arg(
-        long,
-        conflicts_with = "gamut",
-        value_name = "TOML",
-        help = "Custom output gamut TOML: name = \"custom\", white_point = [0.3127, 0.329], and exactly one of primaries = [[0.64,0.33],[0.30,0.60],[0.15,0.06]] or rgb_to_xyz = [9 row-major numbers]. Matrix must map RGB white to declared XYZ white with Y=1"
-    )]
-    gamut_file: Option<PathBuf>,
-    #[arg(long, value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())), help="EXR compression; default dwaa (raw Bayer: piz)")]
-    compression: Option<String>,
+    #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())), help="EXR compression for RGB and Bayer output")]
+    compression: String,
     #[arg(long, default_value="half", value_parser=["half","float"], help="EXR channel storage, for RGB and normalized Bayer export")]
     sample_type: String,
     #[arg(long, default_value_t = 45.)]
@@ -102,51 +100,16 @@ struct Cli {
         help = "Overwrite existing EXRs; default behavior is skip-existing"
     )]
     overwrite: bool,
-    #[arg(
-        long,
-        help = "Stop admitting new frames after the first error; finish or cancel frames already admitted. Default continues other frames and exits with failure if any fail"
-    )]
-    fail_fast: bool,
 }
 fn convert(c: Cli) -> Result<()> {
-    let paths = inputs::discover(&c.paths)?;
-    let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
-    ensure!(
-        c.gains.is_none() || c.white_balance == "gains",
-        "--gains requires --white-balance gains"
-    );
-    ensure!(
-        c.kelvin.is_none() || c.white_balance == "kelvin",
-        "--kelvin requires --white-balance kelvin"
-    );
-    ensure!(
-        c.tint == 0. || c.white_balance == "kelvin",
-        "--tint requires --white-balance kelvin"
-    );
-    let white_balance = match c.white_balance.as_str() {
-        "as-shot" => WhiteBalance::AsShot,
-        "none" => WhiteBalance::None,
-        "gains" => {
-            let v = c
-                .gains
-                .ok_or_else(|| anyhow::anyhow!("--white-balance gains requires --gains R G B"))?;
-            WhiteBalance::Gains([v[0], v[1], v[2]])
-        }
-        "kelvin" => WhiteBalance::Temperature {
-            kelvin: c
-                .kelvin
-                .ok_or_else(|| anyhow::anyhow!("--white-balance kelvin requires --kelvin"))?,
-            tint: c.tint,
-        },
-        _ => unreachable!(),
-    };
-    let gamut = if let Some(p) = c.gamut_file {
-        Some(Gamut::load(&p)?)
-    } else if c.gamut == "native" {
+    let white_balance = white_balance::with_tint(c.white_balance, c.tint)?;
+    let gamut = if c.gamut == "native" {
         None
     } else {
         Some(Gamut::parse(&c.gamut)?)
     };
+    let paths = inputs::discover(&c.paths)?;
+    let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
     let options = DevelopOptions {
         bayer: c.bayer,
         algorithm: algorithms::lookup(&c.algorithm)?,
@@ -167,11 +130,7 @@ fn convert(c: Cli) -> Result<()> {
         } else {
             ExrSampleType::Half
         },
-        compression: ExrCompression::parse(c.compression.as_deref().unwrap_or(if c.bayer {
-            "piz"
-        } else {
-            "dwaa"
-        }))?,
+        compression: ExrCompression::parse(&c.compression)?,
         dwa_level: c.dwa_level,
         overwrite: c.overwrite,
         parallel_blocks: c.encode_blocks,
@@ -180,7 +139,6 @@ fn convert(c: Cli) -> Result<()> {
         memory_limit: c.memory_limit.host_limit(),
         memory_policy: c.memory_limit,
         max_inflight: c.parallel,
-        fail_fast: c.fail_fast,
         ..Default::default()
     };
     if let Some(n) = c.threads {
@@ -255,7 +213,7 @@ fn print_frame(frame: &scheduling::FrameReport) {
             format_duration(t.color),
             format_duration(t.encode)
         ),
-        Err(e) => eprintln!("{}: {e:#}", frame.job.input.display()),
+        Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input.display()),
     }
 }
 fn select_backend(
@@ -312,7 +270,7 @@ fn normalized_cli_args(
             out.extend(args);
             break;
         }
-        if arg == "--gamut"
+        if (arg == "--gamut" || arg == "-g")
             && args
                 .peek()
                 .is_some_and(|v| v.to_str().is_some_and(|v| v.parse::<f64>().is_ok()))
@@ -335,6 +293,10 @@ fn normalized_cli_args(
 }
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
+    if cli.algorithms_info {
+        print!("{}", include_str!("../../../docs/ALGORITHMS.md"));
+        return std::process::ExitCode::SUCCESS;
+    }
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
@@ -367,6 +329,8 @@ mod tests {
         assert_eq!(defaults.crop, "active");
         assert_eq!(defaults.gamut, "native");
         assert_eq!(defaults.sample_type, "half");
+        assert_eq!(defaults.compression, "zips");
+        assert!(matches!(defaults.white_balance, WhiteBalance::AsShot));
         assert!(!defaults.overwrite && !defaults.bayer);
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
@@ -423,6 +387,26 @@ mod tests {
         for name in Gamut::BUILTIN_NAMES {
             Gamut::builtin(name).unwrap();
         }
+        for option in [
+            "-a, --algorithm",
+            "-c, --crop",
+            "-w, --white-balance",
+            "-g, --gamut",
+            "-t, --tint",
+            "--algorithms-info",
+        ] {
+            assert!(help.contains(option), "missing option {option}");
+        }
+        for removed in [
+            "formerly ARI2",
+            "as-shot",
+            "--gains",
+            "--kelvin",
+            "--gamut-file",
+            "--fail-fast",
+        ] {
+            assert!(!help.contains(removed), "help contains {removed}");
+        }
         assert!(
             Cli::try_parse_from(["vkdemosaic", "frame.DNG", "--algorithm", "invalid"]).is_err()
         );
@@ -438,7 +422,15 @@ mod tests {
             [PathBuf::from("one.DNG"), PathBuf::from("two.DNG")]
         );
         assert_eq!(cli.output, Some(PathBuf::from("renders")));
-        for option in ["--glob", "--out-dir", "--files-from"] {
+        for option in [
+            "--glob",
+            "--out-dir",
+            "--files-from",
+            "--gains",
+            "--kelvin",
+            "--gamut-file",
+            "--fail-fast",
+        ] {
             assert!(Cli::try_parse_from(["vkdemosaic", option, "raw"]).is_err());
         }
         for old_command in ["convert", "list"] {
@@ -484,5 +476,58 @@ mod tests {
             Cli::try_parse_from(normalized_cli_args(named.map(std::ffi::OsString::from))).unwrap();
         assert_eq!(cli.gamut, "egamut2");
         assert_eq!(cli.paths, [PathBuf::from("frame.DNG")]);
+        let short = numeric.map(|arg| if arg == "--gamut" { "-g" } else { arg });
+        let cli =
+            Cli::try_parse_from(normalized_cli_args(short.map(std::ffi::OsString::from))).unwrap();
+        Gamut::parse(&cli.gamut).unwrap();
+        assert_eq!(cli.paths, [PathBuf::from("frame.DNG")]);
+    }
+
+    #[test]
+    fn short_processing_options_and_bayer_conflicts_parse() {
+        let cli = Cli::try_parse_from([
+            "vkdemosaic",
+            "-a",
+            "ri",
+            "-c",
+            "none",
+            "-w",
+            "5600k",
+            "-t",
+            "-0.005",
+            "-g",
+            "rec2020",
+            "frame.DNG",
+        ])
+        .unwrap();
+        assert_eq!(
+            (
+                cli.algorithm.as_str(),
+                cli.crop.as_str(),
+                cli.gamut.as_str()
+            ),
+            ("ri", "none", "rec2020")
+        );
+        assert!(matches!(
+            cli.white_balance,
+            WhiteBalance::Temperature { kelvin: 5600., .. }
+        ));
+        assert_eq!(cli.tint, -0.005);
+        for (option, value) in [
+            ("-a", "ri"),
+            ("-w", "camera"),
+            ("-w", "2,1,1.5"),
+            ("-w", "5600k"),
+            ("-g", "rec2020"),
+            ("-t", "0.005"),
+        ] {
+            assert!(
+                Cli::try_parse_from(["vkdemosaic", "--bayer", option, value, "frame.DNG"]).is_err()
+            );
+        }
+        let bayer =
+            Cli::try_parse_from(["vkdemosaic", "--bayer", "-c", "default", "frame.DNG"]).unwrap();
+        assert_eq!(bayer.compression, "zips");
+        assert_eq!(bayer.crop, "default");
     }
 }

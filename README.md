@@ -33,10 +33,9 @@ colliding new outputs are an error. Distinct source folders with the same root
 name require separate runs or distinct names.
 
 Each completion prints source and destination on one line, then tab-separated
-processing times on the next. Errors normally allow other frames to continue;
-the batch exits with failure if any frame fails. `--fail-fast` stops admitting
-new frames after the first failure; already admitted work finishes or cancels
-at a stage boundary. Ctrl-C cancels between stages.
+processing times on the next. Failed frames print warnings and other frames
+continue; the batch exits with failure if any frame fails. Ctrl-C cancels
+between stages.
 
 ## Processing
 
@@ -52,7 +51,7 @@ Only one-component 2×2 RGB Bayer sensors are supported. Signed values and
 headroom are preserved without clamping. Demosaic uses every decoded sensor
 pixel; the selected crop is applied afterwards, before EXIF orientation:
 
-| `--crop` | Output rectangle |
+| `-c` / `--crop` | Output rectangle |
 | --- | --- |
 | `none` | All available decoded pixels |
 | `active` (default) | ActiveArea only; ignores DefaultCropOrigin/DefaultCropSize |
@@ -62,7 +61,7 @@ The default signed extended sRGB interpolation transfer is inverted before all
 linear colour processing. `--demosaic-transfer linear` bypasses it for algorithm
 reference comparisons. All algorithms preserve measured photosites.
 
-| `--algorithm` | Method |
+| `-a` / `--algorithm` | Method |
 | --- | --- |
 | `dwi` (default) | Lu–Tan directional interpolation, without median post-processing |
 | `gdwi` | Wang–Jeon gradient directional interpolation |
@@ -75,6 +74,10 @@ reference comparisons. All algorithms preserve measured photosites.
 axial chroma refinements. Its [implementation notes](docs/ARI.md) document the
 floating-RAW adaptations and upstream attribution.
 
+`vkdemosaic --algorithms-info` prints a [beginner's guide](docs/ALGORITHMS.md)
+with approaches, advantages, limitations, paper authors and source links.
+It needs no input files and exits without converting frames.
+
 `--backend auto` selects GPU when available and falls back to CPU after device
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
 uses CPU. All six algorithms support bounded halo tiling. GPU processing uses
@@ -82,14 +85,18 @@ one Bayer upload and one RGB readback per frame or tile. GPU transfers share
 that submission. White balance, highlights, gamut conversion and EXR encoding
 run on CPU. [Tiling](docs/TILING.md) describes memory accounting and limitations.
 
-White balance defaults to `as-shot`. Alternatives are `none`, `gains --gains R G B`
-and `kelvin --kelvin 6500 --tint 0.005`. Gains normalize green to one. Kelvin
-accepts 2000–50000; positive CIE 1960 Delta uv tint shifts toward green.
+`-w` / `--white-balance` defaults to `camera`, using the recorded camera setting.
+Use `-w none` to disable it, `-w '2 1 1.5'` or `-w 2,1,1.5` for RGB gains,
+or `-w 5600k` / `-w 5600` for Kelvin. A single integer or float always means
+Kelvin; temperature accepts 2000–50000 K, and `k` or `K` is optional. Explicit
+gains must be finite and positive and normalize green to one. Quote gains
+separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
+white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
 ART Blend highlight reconstruction defaults on; `--highlight off` disables it.
 
 ## Gamuts and metadata
 
-`--gamut native` (default) exports camera native RGB. Built-in output gamuts are
+`-g` / `--gamut native` (default) exports camera native RGB. Built-in output gamuts are
 `egamut2`, `acescg`, `rec2020`, `awg3`, `awg4` and `xyz-d65`. XYZ output stores
 X/Y/Z in R/G/B. Non-native output requires a supported camera calibration.
 DNG dual-illuminant interpolation, analog balance, calibration/forward matrices
@@ -104,17 +111,7 @@ its white point is derived from that result. Imaginary primaries are supported.
 vkdemosaic frame.DNG --gamut '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
 vkdemosaic frame.DNG --gamut '0.64,0.33,0.3,0.6,0.15,0.06,0.3127,0.329'
 vkdemosaic frame.DNG --gamut 0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329
-vkdemosaic frame.DNG --gamut-file custom.toml
-```
-
-A gamut TOML file requires `name`, `white_point`, and exactly one of `primaries`
-or `rgb_to_xyz` (nine row-major numbers). Matrix definitions must map RGB white
-to the declared XYZ white with Y=1. For example:
-
-```toml
-name = "Rec.709"
-white_point = [0.3127, 0.329]
-primaries = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06]]
+vkdemosaic frame.DNG -g '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
 ```
 
 EXR attributes use the `vkdemosaic/` prefix. Decoded source EXIF fields are saved
@@ -143,8 +140,9 @@ processing switches conflict with `--bayer`, and no GPU is initialized.
 
 EXR output defaults to **half-float storage**, independently of float32 processing.
 `--sample-type float` selects float32 channels. Nonfinite samples and half-float
-overflow are rejected. RGB compression defaults to DWAA level 45; Bayer defaults
-to lossless PIZ. `--compression piz|zip|zips` selects lossless alternatives.
+overflow are rejected. Compression defaults to lossless **ZIPS** for RGB and
+Bayer output. `--compression piz|zip` selects other lossless codecs;
+`--compression dwaa` selects lossy DWAA with `--dwa-level` defaulting to 45.
 DWAA can change grain and fine detail. Files are published atomically from
 adjacent temporary files, with normal creation permissions respecting umask.
 
