@@ -535,3 +535,98 @@ fn stress(precision: GpuPrecision) {
         }
     }
 }
+
+#[test]
+fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
+    let gpu = match VulkanBackend::new_profiled() {
+        Ok(gpu) => gpu.with_precision(GpuPrecision::Float32),
+        Err(error) => {
+            assert!(
+                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                "{error:#}"
+            );
+            return;
+        }
+    };
+    eprintln!("Fine-line regression on {}", gpu.adapter_name());
+    for (w, h) in [(128, 96), (129, 97)] {
+        let size = Size::new(w, h).unwrap();
+        for pattern in BayerPattern::ALL {
+            for shallow in [false, true] {
+                let samples: Vec<_> = (0..size.pixels())
+                    .map(|i| {
+                        let (x, y) = ((i % w) as f64, (i / w) as f64);
+                        let coverage = if shallow {
+                            (1.2 - (y - (30. + 0.13 * x)).abs()).clamp(0., 1.)
+                        } else {
+                            (1.3 - (x - (35. + 0.31 * y)).abs()).clamp(0., 1.)
+                        };
+                        (0.03 + 0.77 * coverage) as f32
+                    })
+                    .collect();
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                    let input =
+                        BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
+                            .unwrap();
+                    let encoded = transfer::encode_bayer_precision(
+                        BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
+                            .unwrap(),
+                        curve,
+                        GpuPrecision::Float32,
+                    );
+                    for algorithm in [&ARI as &dyn DemosaicAlgorithm, &ARI2] {
+                        let expected = transfer::decode_rgb_precision(
+                            CpuBackend.demosaic(algorithm, &encoded).unwrap(),
+                            curve,
+                            GpuPrecision::Float32,
+                        );
+                        let host = transfer::decode_rgb_precision(
+                            gpu.demosaic(algorithm, &encoded).unwrap(),
+                            curve,
+                            GpuPrecision::Float32,
+                        );
+                        let device = gpu
+                            .try_demosaic_with_transfer(algorithm, &input, curve)
+                            .unwrap()
+                            .unwrap();
+                        for (path, output) in [("host", host), ("device", device)] {
+                            let mut maximum = 0_f32;
+                            let mut squared = 0_f64;
+                            for y in 0..h {
+                                for x in 0..w {
+                                    for (a, b) in
+                                        output.get(x, y).into_iter().zip(expected.get(x, y))
+                                    {
+                                        assert!(a.is_finite());
+                                        maximum = maximum.max((a - b).abs());
+                                        squared += f64::from(a - b).powi(2);
+                                    }
+                                    let measured = samples[y * w + x];
+                                    assert!(
+                                        (output.get(x, y)[pattern.channel(x, y)] - measured).abs()
+                                            < 1e-6
+                                    );
+                                }
+                            }
+                            let rms = (squared / (size.pixels() * 3) as f64).sqrt();
+                            eprintln!(
+                                "{} {pattern:?} {w}x{h} shallow={shallow} {} {path}: max={maximum}, RMS={rms}",
+                                algorithm.name(),
+                                curve.name()
+                            );
+                            // The previous scalar/contracted paths reached 0.038
+                            // despite passing the broad whole-image RMS gates.
+                            assert!(
+                                maximum < 1e-5 && rms < 1e-6,
+                                "{} {pattern:?} {} {path}: max={maximum}, RMS={rms}",
+                                algorithm.name(),
+                                curve.name()
+                            );
+                        }
+                        assert_eq!(gpu.last_benchmark_profile().unwrap().precision, "float32");
+                    }
+                }
+            }
+        }
+    }
+}

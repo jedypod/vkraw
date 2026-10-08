@@ -13,10 +13,7 @@ struct Params { width:u32,height:u32,red_x:u32,red_y:u32,
 @group(0) @binding(8) var<uniform> params:Params;
 fn pack(v:f64)->vec2<f32> {let hi=f32(v);return vec2(hi,f32(v-f64(hi)));}
 fn unpack(v:vec2<f32>)->f64 {return f64(v.x)+f64(v.y);}
-fn pair_product(a:f32,b:f32)->vec2<f32> {return pack(f64(a)*f64(b));}
-fn pair_add(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {return pack(unpack(a)+unpack(b));}
-fn pair_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {return pack(unpack(a)*unpack(b));}
-fn pair_div(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {return pack(unpack(a)/unpack(b));}
+// PAIRED_ARITHMETIC
 fn reflect(i:i32,n:u32)->i32 {
     let period=2*(i32(n)-1);
     let k=abs(i)%period;

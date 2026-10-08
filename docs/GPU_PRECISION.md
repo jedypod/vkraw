@@ -18,7 +18,13 @@ formats and has a computation cost. Float64 also uses FP32 image materialization
 boundaries and paired FP32 storage between stages; it is not a wholly double
 image pipeline. All modes retain iteration counts and reflected Bayer borders.
 
-FP32 does not meet the original per-pixel FP64 reference gates. Small changes to
+The compensated arithmetic uses explicit FP32 rounding barriers and retains
+low components through residual refinement. The 2026-10-08 fine-line regressions
+require maximum CPU error below 1e-5 for ARI/ARI2 across Bayer phases and transfer
+paths; see the [paper audit and float32 correction](ARI2_AUDIT.md).
+
+FP32 is not guaranteed to meet the original per-pixel FP64 reference gates on
+every scene. Small changes to
 nearly tied criteria can select a different directional estimate, giving larger
 isolated errors than the whole-image RMS suggests. Half can increase these
 differences. The reduced-mode tests require finite output, preserved measured

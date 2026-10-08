@@ -1,5 +1,9 @@
 # ARI2 performance and precision
 
+The historical reduced-precision measurements below predate the 2026-10-08
+[float32 compensation correction](ARI2_AUDIT.md). That audit records the corrected
+quality gates and matched timing cost; use it for the current FP32 behavior.
+
 The FP32 GPU default reduces warm 24.5 MP ARI2 processing from about 37 seconds
 to 8.6 seconds on the tested RTX 3060. Optimized FP64 takes about 21.5 seconds.
 Selective half is available for every algorithm, but adds little ARI2 speed on

@@ -41,6 +41,23 @@ cargo test -p vkdemosaic-core --test color_processing --test color_reference --t
 cargo test -p vkdemosaic --test cli --locked
 ```
 
+## ARI/ARI2 float32 fine-line regressions
+
+These focused required-device checks catch cancellation and iterative divergence
+that broad scene-RMS gates can miss. They generate steep/shallow neutral lines
+for all Bayer phases, odd/even sizes and both host/device linear/sRGB transfer
+paths, checking maximum CPU error <1e-5 and RMS <1e-6. The constant-guide
+arithmetic test requests a device without shader-f64 and also covers signed/HDR
+values. They are included in the complete Vulkan suite below.
+
+```sh
+VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --lib --release --locked paired_flat_guide_statistics -- --nocapture
+VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --test parity --release --locked float32_ari_fine_lines -- --nocapture
+```
+
+See [ARI2 audit](docs/ARI2_AUDIT.md) for before/after measurements and the exact
+bright-window crop procedure.
+
 ## Required Vulkan validation
 
 Linux and Windows need a working Vulkan driver. macOS needs a Vulkan loader and

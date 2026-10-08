@@ -2,9 +2,21 @@
 use crate::GpuPrecision;
 
 pub(crate) fn shader(source: &str, precision: GpuPrecision) -> String {
+    // Refinement must keep low components too; scalar narrowing of the native
+    // helpers loses the compensation used by criteria and inverse weights.
+    let paired = if precision == GpuPrecision::Float64 {
+        include_str!("paired_float64.wgsl").to_owned()
+    } else {
+        format!(
+            "{}\nfn compensating_one()->f32 {{return bitcast<f32>(0x3f800000u | (params.width>>31));}}",
+            include_str!("paired.wgsl")
+        )
+    };
+    let source = source.replace("// PAIRED_ARITHMETIC", &paired);
     if precision == GpuPrecision::Float64 {
-        return source.to_owned();
+        return source;
     }
+    let source = source.replace("// PAIRED_FP32", include_str!("paired.wgsl"));
     // WGSL has no generic scalar aliases for these shaders. The only double
     // literals use the `lf` suffix; identifiers do not contain that substring.
     let source = source

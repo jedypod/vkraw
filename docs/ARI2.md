@@ -28,9 +28,11 @@ uses direct stencil sums and independently implements the complete reconstructio
 - Keep signed values and highlight headroom; omit the original 0–255 clipping.
   Every measured sample is restored exactly.
 - Use `eps = 1e-4/255²` for floating raw, as in existing ARI, rather than the
-  reference's `1e-10` in the 0–255 domain. Weight models by inverse RMS, with
+  reference's `1e-10` in the 0–255 domain. This is one million times the
+  rescaled source regularization. Weight models by inverse RMS, with
   RMS floor `1e-3/255`, weight-sum guard `1e-4×255`, criterion guard
-  `1e-10/255³`, and blend guard `1e-32×255³`.
+  `1e-10/255³`, and blend guard `1e-32×255³`. The paper Eq. (61)/Algorithm
+  11 prints inverse MSE; inverse RMS follows the official executable sources.
 - Reflect about the outermost photosite without repeating that site, preserving
   Bayer parity. MATLAB's replicated borders and IPOL's truncated box windows
   have different edge behavior. Diagonal sums reflect the original source at
@@ -79,3 +81,6 @@ Run `VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan`. ARI2's full
 parity gate is `3e-4 * max(1, |reference|)`; stress cases use `1e-4` absolute.
 The existing algorithms retain their stricter tolerances. GPU timestamps are
 available through the opt-in benchmark example documented in `TESTING.md`.
+
+The [2026-10-08 audit](ARI2_AUDIT.md) records the paper/source distinctions,
+shared transfer verification, float32 correction and bright-window comparison.

@@ -16,30 +16,7 @@ struct Params { width:u32,height:u32,red_x:u32,red_y:u32,
 // Pack statistics into two f32 components between passes (about 48 bits).
 fn pack(v:f64)->vec2<f32> { let hi=f32(v); return vec2(hi,f32(v-f64(hi))); }
 fn unpack(v:vec2<f32>)->f64 { return f64(v.x)+f64(v.y); }
-// Compensated FP32 image reductions. Reductions and fitting use only FP32 instructions.
-fn pair_product(a:f32,b:f32)->vec2<f32> {
-    let hi=a*b;
-    return vec2(hi,fma(a,b,-hi));
-}
-// The runtime unit prevents reassociation from collapsing error-free sums.
-// Its exact value is one for every admitted frame (width < 2^31).
-fn pair_add(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {
-    let h=two_sum(a.x,b.x);return two_sum(h.x,h.y+a.y+b.y);
-}
-fn pair_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {
-    return pair_add(pair_product(a.x,b.x),vec2(a.x*b.y+a.y*b.x,0.0));
-}
-fn pair_div(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {
-    let hi=a.x/b.x;
-    let remainder=pair_add(a,-pair_mul(b,vec2(hi,0.0)));
-    return pair_add(vec2(hi,0.0),vec2((remainder.x+remainder.y)/b.x,0.0));
-}
-
-fn two_sum(a:f32,b:f32)->vec2<f32> {
-    let swap=abs(b)>abs(a);let x=select(a,b,swap);let y=select(b,a,swap);
-    let s=x+y;let e=fma(-compensating_one(),s,x)+y;
-    return vec2(s,e);
-}
+// PAIRED_FP32
 
 // Paired FP32 retains low components through covariance cancellation. No f64.
 fn centered_statistics(si:vec2<f32>,sp:vec2<f32>,sii:vec2<f32>,sip:vec2<f32>,spp:vec2<f32>,n:f32)->array<vec2<f32>,5> {

@@ -1700,9 +1700,6 @@ mod tests {
                 return;
             }
         };
-        if !gpu.shader_f64 {
-            return;
-        }
         let input = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("compensation inputs"),
             size: 16,
@@ -1720,7 +1717,8 @@ mod tests {
         });
         let source = format!(
             "{}\n@group(0) @binding(0) var<storage,read> inputs:array<vec2<f32>>;\n@group(0) @binding(1) var<storage,read_write> output:array<vec4<f32>>;\nfn compensating_one()->f32 {{return inputs[1].x;}}\n@compute @workgroup_size(1) fn main() {{let v=inputs[0];let p=pair_product(v.x,v.y);var s=vec2(0.0);for(var i=0u;i<600;i+=1) {{s=pair_add(s,p);}}output[0]=vec4(p,s);}}",
-            include_str!("paired.wgsl")
+            // Supply the identity mask through the otherwise unused input slot.
+            include_str!("paired.wgsl").replace("params.width>>31", "bitcast<u32>(inputs[1].y)")
         );
         let module = gpu
             .device
@@ -1940,3 +1938,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod paired_tests;
