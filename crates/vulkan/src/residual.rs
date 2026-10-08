@@ -8,14 +8,11 @@ use std::sync::OnceLock;
 use vkdemosaic_core::image::{BayerImage, Interpolation, RgbImage};
 
 pub(crate) struct ResidualPipelines {
-    precision: crate::GpuPrecision,
-    green: OnceLock<super::ari::GreenFilters>,
-    chroma: OnceLock<super::ari2::ChromaPipelines>,
+    green: OnceLock<super::ari_green::GreenFilters>,
+    chroma: OnceLock<super::ari::ChromaPipelines>,
     layout: wgpu::BindGroupLayout,
-    filter: [wgpu::ComputePipeline; 5],
     ri_filter: [wgpu::ComputePipeline; 4],
-    finish: [wgpu::ComputePipeline; 12],
-    finish_full: Option<[wgpu::ComputePipeline; 12]>,
+    finish: [wgpu::ComputePipeline; 11],
 }
 #[derive(Clone, Copy)]
 struct Stage {
@@ -26,7 +23,7 @@ struct Stage {
     output: usize,
 }
 impl ResidualPipelines {
-    pub(crate) fn new(device: &wgpu::Device, precision: crate::GpuPrecision) -> Self {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         let entries: Vec<_> = (0..=8)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -53,36 +50,10 @@ impl ResidualPipelines {
             label: Some("RI/ARI buffers"),
             entries: &entries,
         });
-        let filter = super::mlri::pipelines(
-            device,
-            &layout,
-            &super::precision::shader(
-                if precision == crate::GpuPrecision::Float64 {
-                    include_str!("residual_filter.wgsl")
-                } else {
-                    include_str!("residual_filter_float32.wgsl")
-                },
-                precision,
-            ),
-            [
-                "moments_horizontal",
-                "fit_models",
-                "models_horizontal",
-                "evaluate",
-                "cache_laplacians",
-            ],
-        );
         let ri_filter = super::mlri::pipelines(
             device,
             &layout,
-            &super::precision::shader(
-                if precision == crate::GpuPrecision::Float64 {
-                    include_str!("ri_filter.wgsl")
-                } else {
-                    include_str!("ri_filter_float32.wgsl")
-                },
-                precision,
-            ),
+            &super::shader::source(include_str!("ri_filter.wgsl")),
             [
                 "moments_horizontal",
                 "fit_models",
@@ -90,7 +61,7 @@ impl ResidualPipelines {
                 "evaluate",
             ],
         );
-        let source = super::precision::shader(include_str!("residual_finish.wgsl"), precision);
+        let source = super::shader::source(include_str!("residual_finish.wgsl"));
         let finish = super::mlri::pipelines(
             device,
             &layout,
@@ -106,43 +77,15 @@ impl ResidualPipelines {
                 "gradients_horizontal",
                 "gradients_vertical",
                 "combine_ri",
-                "chroma_horizontal",
                 "chroma_finish",
             ],
         );
-        let finish_full = (precision == crate::GpuPrecision::Half).then(|| {
-            super::mlri::pipelines(
-                device,
-                &layout,
-                &super::precision::shader(
-                    include_str!("residual_finish.wgsl"),
-                    crate::GpuPrecision::Float32,
-                ),
-                [
-                    "initialize",
-                    "errors",
-                    "criterion_horizontal",
-                    "select_and_refine",
-                    "accumulate",
-                    "combine_ari",
-                    "differences",
-                    "gradients_horizontal",
-                    "gradients_vertical",
-                    "combine_ri",
-                    "chroma_horizontal",
-                    "chroma_finish",
-                ],
-            )
-        });
         Self {
-            precision,
             green: OnceLock::new(),
             chroma: OnceLock::new(),
             layout,
-            filter,
             ri_filter,
             finish,
-            finish_full,
         }
     }
     pub(crate) fn execute<D>(
@@ -151,7 +94,6 @@ impl ResidualPipelines {
         input: &BayerImage<D>,
         bytes: u64,
         ari: bool,
-        ari2: bool,
         transfer: Option<&super::transfer::Frame>,
     ) -> Result<RgbImage<Interpolation>> {
         let device = &backend.device;
@@ -192,16 +134,7 @@ impl ResidualPipelines {
                 output,
             })
         };
-        let filter = |stages: &mut Vec<Stage>, parameters, lap| {
-            if lap {
-                stages.push(Stage {
-                    paired: false,
-                    filter: true,
-                    pipeline: 4,
-                    parameters,
-                    output: 0,
-                });
-            }
+        let filter = |stages: &mut Vec<Stage>, parameters| {
             for pipeline in 0..4 {
                 stages.push(Stage {
                     paired: false,
@@ -270,7 +203,7 @@ impl ResidualPipelines {
                     for target in [0, 1] {
                         p[7] = color;
                         p[8] = target;
-                        filter(&mut stages, add(p), p[11] == 1);
+                        filter(&mut stages, add(p));
                     }
                 }
                 finish(&mut stages, 6, common, 1);
@@ -280,20 +213,15 @@ impl ResidualPipelines {
                 finish(&mut stages, pipeline, common, 1);
             }
         }
-        for (output, color) in (if ari2 { &[][..] } else { &[(0, 0), (2, 2)][..] })
-            .iter()
-            .copied()
-        {
-            let mut p = base;
-            p[5] = 1;
-            p[7] = color;
-            p[11] = ari as u32;
-            let common = add(p);
-            filter(&mut stages, common, ari);
-            if ari {
+        if !ari {
+            for (output, color) in [(0, 0), (2, 2)] {
+                let mut p = base;
+                p[5] = 1;
+                p[7] = color;
+                let common = add(p);
+                filter(&mut stages, common);
                 finish(&mut stages, 10, common, output);
             }
-            finish(&mut stages, 11, common, output);
         }
         let uniform = backend.workspace_upload(
             "RI/ARI uniform arena",
@@ -316,14 +244,14 @@ impl ResidualPipelines {
         };
         let state = buffer("RI/ARI state", bytes * 2);
         let padded = (size.width as u64 + 6) * (size.height as u64 + 6) * 16;
-        let estimates = buffer("RI/ARI estimates", if ari2 { padded } else { bytes * 4 });
+        let estimates = buffer("RI/ARI estimates", if ari { padded } else { bytes * 4 });
         let scratch: [wgpu::Buffer; 8] = std::array::from_fn(|i| {
             buffer(
                 "RI/ARI reusable scratch",
                 if !ari && (i == 2 || i == 3 || i >= 6) {
                     16
                 } else {
-                    if ari2 && (3..=4).contains(&i) {
+                    if ari && (3..=4).contains(&i) {
                         (size.width as u64 + 6) * (size.height as u64 + 6) * 16
                     } else {
                         bytes * 4
@@ -331,8 +259,8 @@ impl ResidualPipelines {
                 },
             )
         });
-        let chroma_rows = ari2.then(|| buffer("ARI2 extended reduction rows", padded));
-        let laps = ari.then(|| buffer("shared ARI Laplacians", bytes * if ari2 { 4 } else { 2 }));
+        let chroma_rows = ari.then(|| buffer("ARI extended reduction rows", padded));
+        let laps = ari.then(|| buffer("shared ARI Laplacians", bytes * 4));
         let ri_differences = (!ari).then(|| buffer("RI persistent differences", bytes * 4));
         let selected = buffer("ARI best iteration", if ari { bytes * 2 } else { 16 });
         let accumulation = buffer("ARI weighted green", if ari { bytes * 4 } else { 16 });
@@ -420,7 +348,7 @@ impl ResidualPipelines {
         });
         let paired = ari.then(|| {
             self.green
-                .get_or_init(|| super::ari::GreenFilters::new(device, self.precision))
+                .get_or_init(|| super::ari_green::GreenFilters::new(device))
         });
         let paired_groups = paired.map(|p| {
             p.groups(
@@ -460,7 +388,6 @@ impl ResidualPipelines {
                         "gradients_horizontal",
                         "gradients_vertical",
                         "combine_ri",
-                        "chroma_horizontal",
                         "chroma_finish",
                     ][..]
                 };
@@ -480,11 +407,7 @@ impl ResidualPipelines {
                 )
             } else if stage.filter {
                 (
-                    if ari {
-                        &self.filter[stage.pipeline]
-                    } else {
-                        &self.ri_filter[stage.pipeline]
-                    },
+                    &self.ri_filter[stage.pipeline],
                     if stage.pipeline == 3 {
                         &evaluation
                     } else {
@@ -493,11 +416,7 @@ impl ResidualPipelines {
                 )
             } else {
                 (
-                    &if !ari || p[5] != 0 {
-                        self.finish_full.as_ref().unwrap_or(&self.finish)
-                    } else {
-                        &self.finish
-                    }[stage.pipeline],
+                    &self.finish[stage.pipeline],
                     if ari && p[5] == 0 {
                         &green_finishes[stage.output]
                     } else {
@@ -534,16 +453,16 @@ impl ResidualPipelines {
             drop(pass);
             backend.profile_stage_finished(&mut encoder, stamp);
         }
-        if ari2 {
+        if ari {
             let allocating = backend.profile_allocation_started();
             let chroma = self
                 .chroma
-                .get_or_init(|| super::ari2::ChromaPipelines::new(device, self.precision));
+                .get_or_init(|| super::ari::ChromaPipelines::new(device));
             backend.record_profile_allocation(allocating);
             chroma.encode(
                 backend,
                 &mut encoder,
-                super::ari2::Frame {
+                super::ari::Frame {
                     raw: &mosaic,
                     green: &rgb[1],
                     base: &state,

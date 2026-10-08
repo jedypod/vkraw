@@ -47,10 +47,7 @@ fn mhc_matches_independent_reference() {
 fn ri_matches_independent_reference() {
     matches_reference(&RI, include_str!("data/ri-linear.csv"));
 }
-#[test]
-fn ari_matches_independent_reference() {
-    matches_reference(&ARI, include_str!("data/ari-linear.csv"));
-}
+
 #[test]
 fn mhc_reproduces_independent_colour_affine_ramps_in_the_interior() {
     let size = Size::new(39, 37).unwrap();

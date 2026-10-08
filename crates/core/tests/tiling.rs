@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 use vkdemosaic_core::{
-    algorithms::{ARI, ARI2, DWI, GDWI, MHC, MLRI, RI},
+    algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, TileLayout},
@@ -101,7 +101,7 @@ fn adaptive_algorithms_cover_chained_dependencies_across_horizontal_and_vertical
         .build()
         .unwrap();
     pool.install(|| {
-        for algorithm in [&ARI as &dyn DemosaicAlgorithm, &ARI2] {
+        for algorithm in [&ARI as &dyn DemosaicAlgorithm] {
             for pattern in BayerPattern::ALL {
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
                     for (size, interior) in [

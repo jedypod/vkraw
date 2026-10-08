@@ -7,13 +7,13 @@ already uses FP64 in `color::camera` and `color::matrix`, before demosaic timing
 Final matrix coefficients are converted once to FP32 for pixel calculations.
 White balance, ART Blend and gamut pixels already use FP32 on the CPU; this
 optimization changes neither arithmetic precision nor the constructed matrices.
-The signed sRGB transfer uses FP64 transcendental evaluation in core and is
+These historical timings predate the fixed float32 transfer; transfer work is
 charged to `demosaic`, not `color`.
 
 ## Measured cost and retained changes
 
 AMD EPYC 7302P, 32 Rayon workers, release mode, the same retained scene-linear
-ARI2 outputs used in the demosaic audit. Camera metadata supplies as-shot gains
+ARI outputs used in the demosaic audit. Camera metadata supplies as-shot gains
 and clipping, with EGamut 2 output and the default ART Blend. Matrix preparation,
 input/reset copying, metadata and EXR encoding are outside this isolated timer.
 Each value below is the median of five warm repetitions, in two rounds.
@@ -50,7 +50,7 @@ combinations and clipping transitions. They also cover custom image-wide
 highlight fallback and nonfinite values late in every plane. Existing independent
 ART C++ golden pixels and FP64 NumPy matrix fixtures pass unchanged.
 
-A separate end-to-end CLI check on `alley-east-van.dng` (24.5 MP, Vulkan ARI2,
+A separate end-to-end CLI check on `alley-east-van.dng` (24.5 MP, Vulkan ARI,
 32 workers, 16 GiB host limit, EGamut 2, default WB/Blend, float PIZ EXR) measured
 **111.128 ms before and 20.326 ms after** for the reported color stage. Native
 OpenEXR comparison confirmed bit-identical FP32 pixels, identical metadata and

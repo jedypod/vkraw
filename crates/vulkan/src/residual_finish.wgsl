@@ -11,8 +11,8 @@ struct Params { width:u32,height:u32,red_x:u32,red_y:u32,
 @group(0) @binding(6) var<storage,read_write> accumulation:array<vec4<f32>>;
 @group(0) @binding(7) var<storage,read_write> output:array<f32>;
 @group(0) @binding(8) var<uniform> params:Params;
-fn pack(v:f64)->vec2<f32> {let hi=f32(v);return vec2(hi,f32(v-f64(hi)));}
-fn unpack(v:vec2<f32>)->f64 {return f64(v.x)+f64(v.y);}
+fn pack(v:f32)->vec2<f32> {return vec2(v,0.0);}
+fn unpack(v:vec2<f32>)->f32 {return f32(v.x)+f32(v.y);}
 // PAIRED_ARITHMETIC
 fn reflect(i:i32,n:u32)->i32 {
     let period=2*(i32(n)-1);
@@ -60,7 +60,7 @@ fn refined(p:vec2<i32>,green:bool)->f32 {
     let d=state[i]-estimates[i].xy;
     auxiliary[i]=vec4(d,abs(d.x)+abs(d.y),0.0);
 }
-const GAUSS:array<f64,5>=array<f64,5>(0.15246914402033734lf,0.22184129554377693lf,0.25137912087177144lf,0.22184129554377693lf,0.15246914402033734lf);
+const GAUSS:array<f32,5>=array<f32,5>(0.15246914402033734,0.22184129554377693,0.25137912087177144,0.22184129554377693,0.15246914402033734);
 fn gradient(p:vec2<i32>)->f32 {
     let s=step(); let d=auxiliary[index(p+s)].xy-auxiliary[index(p-s)].xy;
     return abs(d.x)+abs(d.y);
@@ -71,9 +71,9 @@ fn gradient(p:vec2<i32>)->f32 {
     var m=vec2(0.0); var d=vec2(0.0);
     for(var k=0u;k<5;k+=1) {
         let q=p+vec2(i32(k)-2,0);
-        m=pair_add(m,pack(GAUSS[k]*f64(auxiliary[index(q)].z)));
+        m=pair_add(m,pack(GAUSS[k]*f32(auxiliary[index(q)].z)));
         // Reflect the gradient's coordinate before taking its neighbors.
-        d=pair_add(d,pack(GAUSS[k]*f64(gradient(coord(q)))));
+        d=pair_add(d,pack(GAUSS[k]*f32(gradient(coord(q)))));
     }
     scratch[i]=vec4(m,d);
 }
@@ -155,27 +155,17 @@ fn residual(p:vec2<i32>)->f32 {
     let q=coord(p); let i=index(q);
     return select(0.0,mosaic[i]-estimates[i].y,channel(q)==params.color);
 }
-const CUBIC:array<f32,7>=array<f32,7>(-0.0625,0.0,0.5625,1.0,0.5625,0.0,-0.0625);
-@compute @workgroup_size(16,16) fn chroma_horizontal(@builtin(global_invocation_id) id:vec3<u32>) {
-    if(id.x>=params.width || id.y>=params.height) { return; }
-    let p=vec2<i32>(id.xy); let i=index(p);
-    var sum=vec2(0.0);
-    for(var k=0u;k<7;k+=1) { sum=pair_add(sum,pair_product(CUBIC[k],residual(p+vec2(i32(k)-3,0)))); }
-    scratch[i]=vec4(sum,0.0,0.0);
-}
 @compute @workgroup_size(16,16) fn chroma_finish(@builtin(global_invocation_id) id:vec3<u32>) {
     if(id.x>=params.width || id.y>=params.height) { return; }
     let p=vec2<i32>(id.xy); let i=index(p);
     var v=mosaic[i];
     if(channel(p)!=params.color) {
         var sum=vec2(0.0);
-        if(params.ari==1) {
-            for(var k=0u;k<7;k+=1) { sum=pair_add(sum,pair_mul(vec2(CUBIC[k],0.0),scratch[index(p+vec2(0,i32(k)-3))].xy)); }
-        } else {
+
             let axial=residual(p-vec2(1,0))+residual(p+vec2(1,0))+residual(p-vec2(0,1))+residual(p+vec2(0,1));
             let diagonal=residual(p-vec2(1,1))+residual(p+vec2(1,-1))+residual(p+vec2(-1,1))+residual(p+vec2(1,1));
             sum=vec2(axial/2.0+diagonal/4.0,0.0);
-        }
+
         v=pair_add(vec2(estimates[i].y,0.0),sum).x;
     }
     output[i]=v;

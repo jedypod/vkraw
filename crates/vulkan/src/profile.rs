@@ -28,7 +28,6 @@ pub struct BenchmarkProfile {
     pub allocations: usize,
     pub reuses: usize,
     pub cached_bytes: usize,
-    pub precision: &'static str,
 }
 
 pub(crate) struct Frame {

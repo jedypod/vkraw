@@ -1,4 +1,4 @@
-// Kiku et al. TIP 2016 MLRI2; see core/mlri_filter.rs for the CPU f64 reference.
+// Kiku et al. TIP 2016 MLRI2; see core/mlri_filter.rs for the CPU guided-filter reference.
 // Eight storage bindings; no buffer exceeds 16 bytes per pixel.
 struct Params {
     width:u32,height:u32,red_x:u32,red_y:u32,direction:u32,color:u32,sample_green:u32,radius:u32

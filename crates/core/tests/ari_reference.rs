@@ -1,15 +1,15 @@
-//! Independent adapted MATLAB/IPOL oracle. Regenerate with tests/reference/ari2.py.
+//! Independent adapted MATLAB/IPOL oracle. Regenerate with tests/reference/ari.py.
 use std::collections::HashMap;
 use vkdemosaic_core::{
-    algorithms::{ARI2, lookup},
+    algorithms::{ARI, lookup},
     backend::DemosaicAlgorithm,
     image::{BayerImage, BayerPattern, Plane, Size},
 };
 
 #[test]
-fn ari2_matches_independent_oracle_and_preserves_photosites() {
+fn ari_matches_independent_oracle_and_preserves_photosites() {
     let mut images = HashMap::new();
-    for line in include_str!("data/ari2-linear.csv")
+    for line in include_str!("data/ari-linear.csv")
         .lines()
         .filter(|s| !s.starts_with('#'))
     {
@@ -26,7 +26,7 @@ fn ari2_matches_independent_oracle_and_preserves_photosites() {
                 pattern,
             )
             .unwrap();
-            let output = ARI2.run_cpu(&input).unwrap();
+            let output = ARI.run_cpu(&input).unwrap();
             output.ensure_finite().unwrap();
             for y in 0..h {
                 for x in 0..w {
@@ -44,7 +44,7 @@ fn ari2_matches_independent_oracle_and_preserves_photosites() {
         }
     }
     assert_eq!(images.len(), 40);
-    assert_eq!(lookup("ari2").unwrap().name(), "ari2");
+    assert_eq!(lookup("ari").unwrap().name(), "ari");
 }
 
 fn sample(pattern: BayerPattern, k: usize, x: usize, y: usize) -> f32 {

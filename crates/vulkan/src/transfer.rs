@@ -1,6 +1,5 @@
 //! In-place transfer passes share every demosaicer's buffers and queue submission.
-use crate::GpuPrecision;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use vkdemosaic_core::transfer::BuiltinTransfer;
 pub(crate) struct Frame {
     pub curve: BuiltinTransfer,
@@ -9,9 +8,7 @@ pub(crate) struct Frame {
 
 pub(crate) struct Pipelines {
     pub layout: wgpu::BindGroupLayout,
-    curve: BuiltinTransfer,
     fp32: [wgpu::ComputePipeline; 2],
-    fp64: OnceLock<[wgpu::ComputePipeline; 2]>,
 }
 impl Pipelines {
     pub fn new(device: &wgpu::Device, curve: BuiltinTransfer) -> Self {
@@ -35,31 +32,9 @@ impl Pipelines {
             label: Some("demosaic transfer"),
             entries: &entries,
         });
-        let source = curve
-            .wgsl(GpuPrecision::Float32)
-            .expect("identity requires no pipeline");
+        let source = curve.wgsl().expect("identity requires no pipeline");
         let fp32 = super::mlri::pipelines(device, &layout, &source, ["forward", "inverse"]);
-        Self {
-            curve,
-            layout,
-            fp32,
-            fp64: OnceLock::new(),
-        }
-    }
-    pub fn get(
-        &self,
-        device: &wgpu::Device,
-        precision: GpuPrecision,
-    ) -> &[wgpu::ComputePipeline; 2] {
-        if precision == GpuPrecision::Float64 {
-            self.fp64.get_or_init(|| {
-                let source = self.curve.wgsl(GpuPrecision::Float64).unwrap();
-                let source = super::precision::wide_literals(&source);
-                super::mlri::pipelines(device, &self.layout, &source, ["forward", "inverse"])
-            })
-        } else {
-            &self.fp32
-        }
+        Self { layout, fp32 }
     }
 }
 
@@ -118,7 +93,7 @@ impl super::VulkanBackend {
                 label: Some("demosaic transfer"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&pipelines.get(&self.device, self.precision)[usize::from(inverse)]);
+            pass.set_pipeline(&pipelines.fp32[usize::from(inverse)]);
             pass.set_bind_group(0, &bindings, &[]);
             pass.dispatch_workgroups(
                 size.width.div_ceil(16) as u32,
@@ -202,17 +177,13 @@ mod tests {
                 },
             ],
         });
-        for precision in [
-            GpuPrecision::Float32,
-            GpuPrecision::Half,
-            GpuPrecision::Float64,
-        ] {
+        {
             for inverse in [false, true] {
                 let mut expected = samples.clone();
                 if inverse {
-                    SRGB.inverse_precision(&mut expected, precision);
+                    SRGB.inverse(&mut expected);
                 } else {
-                    SRGB.forward_precision(&mut expected, precision);
+                    SRGB.forward(&mut expected);
                 }
                 gpu.queue
                     .write_buffer(&data, 0, bytemuck::cast_slice(&samples));
@@ -224,7 +195,7 @@ mod tests {
                         label: None,
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&pipelines.get(&gpu.device, precision)[usize::from(inverse)]);
+                    pass.set_pipeline(&pipelines.fp32[usize::from(inverse)]);
                     pass.set_bind_group(0, &bindings, &[]);
                     pass.dispatch_workgroups(
                         size.width.div_ceil(16) as u32,
@@ -251,17 +222,12 @@ mod tests {
                 for ((a, b), x) in actual.iter().zip(&expected).zip(&samples) {
                     let scaled = (a - b).abs() / b.abs().max(1.);
                     maximum = maximum.max(scaled);
-                    assert!(
-                        scaled < 1e-6,
-                        "{precision:?} inverse={inverse} x={x}: {a} != {b}"
-                    );
+                    assert!(scaled < 1e-6, "inverse={inverse} x={x}: {a} != {b}");
                     if *x == 0. {
                         assert_eq!(a.to_bits(), b.to_bits());
                     }
                 }
-                eprintln!(
-                    "transfer {precision:?} inverse={inverse}: maximum scaled error={maximum}"
-                );
+                eprintln!("transfer inverse={inverse}: maximum scaled error={maximum}");
                 drop(mapped);
                 readback.unmap();
             }

@@ -81,7 +81,6 @@ impl VulkanBackend {
         &self,
         input: &BayerImage<D>,
         bytes: u64,
-        precision: crate::GpuPrecision,
         transfer: Option<&super::transfer::Frame>,
     ) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
@@ -125,9 +124,9 @@ impl VulkanBackend {
                 label: Some("MHC"),
                 timestamp_writes: None,
             });
-            let basic = self.basic[precision as usize].get_or_init(|| {
-                super::precision::BasicPipelines::new(&self.device, &self.layout, precision)
-            });
+            let basic = self
+                .basic
+                .get_or_init(|| super::shader::BasicPipelines::new(&self.device, &self.layout));
             pass.set_pipeline(&basic.mhc);
             pass.set_bind_group(0, &frame.bindings, &[]);
             pass.dispatch_workgroups(

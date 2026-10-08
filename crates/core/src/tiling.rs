@@ -229,9 +229,6 @@ impl MemoryLimitedBackend<'_> {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
-    fn transfer_precision(&self) -> crate::backend::GpuPrecision {
-        self.inner.transfer_precision()
-    }
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -428,7 +425,7 @@ impl std::error::Error for TransferUnavailable {}
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
-    use crate::algorithms::ARI2;
+    use crate::algorithms::ARI;
     struct DeviceLimit;
     impl ComputeBackend for DeviceLimit {
         fn name(&self) -> &'static str {
@@ -459,7 +456,7 @@ mod geometry_tests {
             inner: &DeviceLimit,
             workspace_limit: 4 * 1024 * 1024 * 1024,
         };
-        let Plan::Tiles(layout, _) = limited.plan(size, &ARI2).unwrap() else {
+        let Plan::Tiles(layout, _) = limited.plan(size, &ARI).unwrap() else {
             panic!("device cap requires tiles")
         };
         assert!(layout.interior.width > 2048 || layout.interior.height > 2048);
@@ -467,7 +464,7 @@ mod geometry_tests {
         let old = TileLayout::new(
             size,
             Size::new(2048, 2048).unwrap(),
-            ARI2.tiling_radius().unwrap(),
+            ARI.tiling_radius().unwrap(),
         )
         .unwrap();
         assert!(layout.processed_pixels() < old.processed_pixels());

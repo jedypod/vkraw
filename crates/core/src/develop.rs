@@ -138,12 +138,10 @@ pub fn develop(
         drop(frame.mosaic);
         rgb
     } else {
-        let precision = backend.transfer_precision();
-        let encoded =
-            transfer::encode_bayer_precision(frame.mosaic, options.demosaic_transfer, precision);
+        let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
         let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
         drop(encoded);
-        transfer::decode_rgb_precision(encoded_rgb, options.demosaic_transfer, precision)
+        transfer::decode_rgb(encoded_rgb, options.demosaic_transfer)
     };
     let demosaic_time = start.elapsed();
     let start = Instant::now();
@@ -165,15 +163,7 @@ pub fn develop(
             "demosaic-transfer-revision",
             options.demosaic_transfer.revision().to_string(),
         ),
-        (
-            "demosaic-transfer-precision",
-            if backend.transfer_precision() == crate::backend::GpuPrecision::Float64 {
-                "float64"
-            } else {
-                "float32"
-            }
-            .into(),
-        ),
+        ("demosaic-transfer-precision", "float32".into()),
         ("output-transfer", "linear".into()),
         ("white-balance", format!("{:?}", options.white_balance)),
         ("rgb-gains", format!("{gains:?}")),

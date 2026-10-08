@@ -4,6 +4,6 @@
     if(id.x>=params.width || id.y>=params.height) {return;}
     let p=vec2<i32>(id.xy);let j=id.y*params.width+id.x;let s=step()*2;
     let v=state[j];let l=state[index(p-s)];let r=state[index(p+s)];
-    let h=vec2(f32(2.0lf*f64(v.x)-f64(l.x)),f32(2.0lf*f64(v.y)-f64(l.y)));
-    cached[j]=vec2(f32(f64(h.x)-f64(r.x)),f32(f64(h.y)-f64(r.y)));
+    let h=vec2(fma(-1.0,l.x,2.0*v.x),fma(-1.0,l.y,2.0*v.y));
+    cached[j]=vec2(fma(-compensating_one(),r.x,h.x),fma(-compensating_one(),r.y,h.y));
 }

@@ -1,5 +1,5 @@
 //! Split MHC's CLI demosaic interval into forward, backend and inverse work.
-//! Usage: mhc_stages cpu|vulkan frame.DNG [repeats=5] [threads=32] [srgb|linear] [device|host] [float32|float64|half]
+//! Usage: mhc_stages cpu|gpu frame.DNG [repeats=5] [threads=32] [srgb|linear] [device|host]
 use std::{hint::black_box, path::Path, time::Instant};
 use vkdemosaic_core::{algorithms::MHC, backend::ComputeBackend, raw, transfer};
 use vkdemosaic_vulkan::VulkanBackend;
@@ -8,7 +8,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     anyhow::ensure!(
         args.len() >= 2,
-        "usage: cpu|vulkan frame.DNG [repeats] [threads] [srgb|linear] [device|host] [float32|float64|half]"
+        "usage: cpu|gpu frame.DNG [repeats] [threads] [srgb|linear] [device|host]"
     );
     let repeats = args.get(2).map_or(Ok(5), |v| v.parse::<usize>())?;
     let threads = args.get(3).map_or(Ok(32), |v| v.parse::<usize>())?;
@@ -22,18 +22,10 @@ fn main() -> anyhow::Result<()> {
     let curve = transfer::lookup(args.get(4).map_or("srgb", String::as_str))?;
     let gpu = match args[0].as_str() {
         "cpu" => None,
-        "vulkan" => Some(
-            VulkanBackend::new_profiled()?.with_precision(
-                args.get(6)
-                    .map_or(Ok(vkdemosaic_vulkan::GpuPrecision::Float32), |v| v.parse())?,
-            ),
-        ),
-        _ => anyhow::bail!("backend must be cpu or vulkan"),
+        "gpu" => Some(VulkanBackend::new_profiled()?),
+        _ => anyhow::bail!("backend must be cpu or gpu"),
     };
-    let precision = args
-        .get(6)
-        .map_or(Ok(vkdemosaic_vulkan::GpuPrecision::Float32), |v| v.parse())?;
-    let cpu = vkdemosaic_core::backend::CpuTransferBackend(precision);
+    let cpu = vkdemosaic_core::backend::CpuBackend;
     let backend: &dyn ComputeBackend = gpu.as_ref().map_or(&cpu, |v| v);
     let device_transfer = args.get(5).map_or("device", String::as_str);
     anyhow::ensure!(
@@ -76,16 +68,14 @@ fn main() -> anyhow::Result<()> {
                 dropping.elapsed().as_secs_f64() * 1000.,
             )
         } else {
-            let encoded =
-                transfer::encode_bayer_precision(input, curve, backend.transfer_precision());
+            let encoded = transfer::encode_bayer(input, curve);
             let forward = start.elapsed().as_secs_f64() * 1000.;
             let start = Instant::now();
             let output = backend.demosaic(&MHC, &encoded)?;
             let algorithm = start.elapsed().as_secs_f64() * 1000.;
             let start = Instant::now();
             drop(encoded);
-            let output =
-                transfer::decode_rgb_precision(output, curve, backend.transfer_precision());
+            let output = transfer::decode_rgb(output, curve);
             (
                 output,
                 forward,

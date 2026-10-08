@@ -22,12 +22,13 @@ has its own GPL-3.0-or-later notice; the assembled program includes that code.
   MHC follows [Malvar, He & Cutler (2004)](https://www.microsoft.com/en-us/research/publication/high-quality-linear-interpolation-for-demosaicing-of-bayer-patterned-color-images/),
   DOI 10.1109/ICASSP.2004.1326587, Fig. 2.
   RI follows Kiku et al. (ICIP 2013), DOI 10.1109/ICIP.2013.6738475.
-  ARI follows Monno et al. (ICIP 2015), DOI 10.1109/ICIP.2015.7351528;
-  this is the original green-adaptive/cubic-chroma variant, distinct from
-  [Sensors 2017 ARI2](https://pmc.ncbi.nlm.nih.gov/articles/PMC5751666/).
-  Preserve the supplied symmetric vertical red-mask correction, unclamped
-  values, and epsilon `1e-4/255²` for floating raw data. Independent fixtures
-  use the supplied defaults with linear transfer, not the production port.
+  The retained ARI green reconstruction follows Monno et al. (ICIP 2015),
+  DOI 10.1109/ICIP.2015.7351528, preserving the symmetric vertical red-mask
+  correction, unclamped values and epsilon `1e-4/255²` for floating RAW data.
+  The registered `ari` uses extended [Sensors 2017 ARI](https://pmc.ncbi.nlm.nih.gov/articles/PMC5751666/)
+  chroma, following Jin, Guo & Morel, IPOL 2021 Algorithms 9/10 and the supplied
+  MATLAB implementation. Its independent adapted oracle is retained as
+  `crates/core/tests/reference/ari.py` with source notices intact.
 - Highlight Blend is adapted from ART commit
   `d00e12ff8e873939cfa14885294d75bf5f681bda`, `rtengine/rawimagesource.cc`,
   `HLRecovery_blend`, derived from dcraw. The source copyright and GPL notice are

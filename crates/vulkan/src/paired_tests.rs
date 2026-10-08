@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn paired_flat_guide_statistics() {
     // This path must work on devices with no shader-f64 support.
-    let gpu = match pollster::block_on(VulkanBackend::initialize(None, false)) {
+    let gpu = match pollster::block_on(VulkanBackend::initialize(None)) {
         Ok(gpu) => gpu,
         Err(error) => {
             assert!(
@@ -14,6 +14,7 @@ fn paired_flat_guide_statistics() {
             return;
         }
     };
+    assert_eq!(gpu.device.features(), wgpu::Features::empty());
     let guides = [0.03_f32, 0.3, -0.13, 0.5, 4.0];
     let mut expected = Vec::new();
     let mut values = Vec::new();
@@ -49,7 +50,7 @@ fn paired_flat_guide_statistics() {
     let source = format!(
         "{}\n{}\n{}",
         include_str!("paired.wgsl"),
-        include_str!("statistics_float32.wgsl"),
+        include_str!("statistics.wgsl"),
         r#"
 struct Params {width:u32}
 @group(0) @binding(0) var<storage,read> input:array<vec2<f32>>;

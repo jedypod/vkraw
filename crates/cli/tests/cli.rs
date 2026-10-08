@@ -235,7 +235,7 @@ fn raw_modes_default_to_half_and_accept_an_explicit_float_override() {
             "-o".as_ref(),
             output.as_os_str(),
             "--backend".as_ref(),
-            "vulkan".as_ref(),
+            "gpu".as_ref(),
         ]);
         if precision == "float" {
             args.push("--sample-type".as_ref());
@@ -265,7 +265,7 @@ fn every_new_algorithm_converts_a_dng_and_records_its_name() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
     let source = d.path().join("frame.DNG");
-    for algorithm in ["mhc", "ri", "ari", "ari2"] {
+    for algorithm in ["mhc", "ri", "ari"] {
         let output = d.path().join(format!("{algorithm}.exr"));
         let result = run(&[
             source.as_os_str(),

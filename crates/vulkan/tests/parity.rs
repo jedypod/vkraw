@@ -1,10 +1,10 @@
 use vkdemosaic_core::{
-    algorithms::{ARI, ARI2, DWI, GDWI, MHC, MLRI, RI},
+    algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, SRGB},
 };
-use vkdemosaic_vulkan::{AutoBackend, GpuPrecision, VulkanBackend};
+use vkdemosaic_vulkan::{AutoBackend, VulkanBackend};
 #[test]
 fn cpu_fallback_without_adapter() {
     let auto = AutoBackend::cpu_only();
@@ -25,12 +25,8 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
         }
     };
     eprintln!("MHC device transfer on {}", base.adapter_name());
-    for precision in [
-        GpuPrecision::Float32,
-        GpuPrecision::Half,
-        GpuPrecision::Float64,
-    ] {
-        let gpu = VulkanBackend::new().unwrap().with_precision(precision);
+    {
+        let gpu = VulkanBackend::new().unwrap();
         assert!(gpu.supports(&MHC));
         for pattern in BayerPattern::ALL {
             for (w, h) in [(2, 2), (5, 7), (137, 133)] {
@@ -48,17 +44,13 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                 let input =
                     BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
-                    let encoded = transfer::encode_bayer_precision(
+                    let encoded = transfer::encode_bayer(
                         BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
                             .unwrap(),
                         curve,
-                        precision,
                     );
-                    let expected = transfer::decode_rgb_precision(
-                        CpuBackend.demosaic(&MHC, &encoded).unwrap(),
-                        curve,
-                        precision,
-                    );
+                    let expected =
+                        transfer::decode_rgb(CpuBackend.demosaic(&MHC, &encoded).unwrap(), curve);
                     let actual = gpu
                         .try_demosaic_with_transfer(&MHC, &input, curve)
                         .unwrap()
@@ -67,22 +59,14 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                         for x in 0..w {
                             for (a, b) in actual.get(x, y).into_iter().zip(expected.get(x, y)) {
                                 assert!(
-                                    (a - b).abs()
-                                        < if precision == GpuPrecision::Half {
-                                            0.04
-                                        } else {
-                                            2e-5
-                                        } * b.abs().max(1.),
-                                    "{precision:?} {pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
+                                    (a - b).abs() < 2e-5 * b.abs().max(1.),
+                                    "{pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
                                     curve.name()
                                 );
                             }
                             let a = actual.get(x, y)[pattern.channel(x, y)];
                             let b = samples[y * w + x];
-                            assert!(
-                                (a - b).abs() < 1e-6 * b.abs().max(1.),
-                                "sample {precision:?} {a} vs {b}"
-                            );
+                            assert!((a - b).abs() < 1e-6 * b.abs().max(1.), "sample {a} vs {b}");
                             if b == 0. {
                                 assert_eq!(a.to_bits(), b.to_bits());
                             }
@@ -91,7 +75,6 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                     if w == 137 {
                         let limited = VulkanBackend::new()
                             .unwrap()
-                            .with_precision(precision)
                             .with_memory_limit(30000)
                             .unwrap();
                         let limited = vkdemosaic_core::tiling::MemoryLimitedBackend {
@@ -154,7 +137,6 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
         &MLRI,
         &RI,
         &ARI,
-        &ARI2,
     ] {
         assert!(gpu.supports_transfer(algorithm, &SRGB));
         for pattern in BayerPattern::ALL {
@@ -208,7 +190,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                     }
                 }
                 if pattern == BayerPattern::Rggb {
-                    let adaptive = matches!(algorithm.name(), "ari" | "ari2");
+                    let adaptive = matches!(algorithm.name(), "ari");
                     let size = if adaptive {
                         Size::new(773, 11).unwrap()
                     } else {
@@ -322,21 +304,15 @@ fn mhc_large_download_preserves_pixels_across_worker_counts() {
         }
     }
 }
-#[test]
-fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
-    parity(GpuPrecision::Float64);
-}
+
 #[test]
 fn float32_precision_preserves_samples_and_bounds_rms_all_patterns() {
-    parity(GpuPrecision::Float32);
+    parity();
 }
-#[test]
-fn half_precision_preserves_samples_and_bounds_rms_all_patterns() {
-    parity(GpuPrecision::Half);
-}
-fn parity(precision: GpuPrecision) {
+
+fn parity() {
     let gpu = match VulkanBackend::new() {
-        Ok(g) => g.with_precision(precision),
+        Ok(g) => g,
         Err(e) => {
             if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
                 panic!("required Vulkan adapter: {e:#}");
@@ -354,18 +330,14 @@ fn parity(precision: GpuPrecision) {
         &MHC,
         &RI,
         &ARI,
-        &ARI2,
     ] {
         if !gpu.supports(algorithm) {
             assert!(
                 std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                "required {} GPU precision unavailable",
+                "required GPU algorithm {} unavailable",
                 algorithm.name()
             );
-            eprintln!(
-                "Skipping {} GPU parity: shader f64 unavailable",
-                algorithm.name()
-            );
+            eprintln!("Skipping unsupported GPU algorithm {}", algorithm.name());
             continue;
         }
         for pattern in BayerPattern::ALL {
@@ -394,20 +366,6 @@ fn parity(precision: GpuPrecision) {
                                 max = max.max((a - b).abs());
                                 let scaled = (a - b).abs() / b.abs().max(1.);
                                 squared += f64::from(scaled).powi(2);
-                                if precision == GpuPrecision::Float64 {
-                                    assert!(
-                                        scaled
-                                            < if matches!(algorithm.name(), "mlri" | "ari" | "ari2")
-                                            {
-                                                3e-4
-                                            } else {
-                                                1e-5
-                                            },
-                                        "{} {pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
-                                        algorithm.name(),
-                                        curve.name()
-                                    );
-                                }
                             }
                             let measured = samples[y * w + x];
                             assert!(
@@ -416,15 +374,14 @@ fn parity(precision: GpuPrecision) {
                             );
                         }
                     }
-                    if precision != GpuPrecision::Float64 {
-                        let rms = (squared / (w * h * 3) as f64).sqrt();
-                        assert!(
-                            rms < 0.03,
-                            "{} {precision:?} {pattern:?} {w}x{h} {} RMS={rms}",
-                            algorithm.name(),
-                            curve.name()
-                        );
-                    }
+
+                    let rms = (squared / (w * h * 3) as f64).sqrt();
+                    assert!(
+                        rms < 0.03,
+                        "{} {pattern:?} {w}x{h} {} RMS={rms}",
+                        algorithm.name(),
+                        curve.name()
+                    );
                 }
             }
         }
@@ -433,20 +390,13 @@ fn parity(precision: GpuPrecision) {
 }
 
 #[test]
-fn guided_gpu_handles_flat_ramp_and_near_singular_windows() {
-    stress(GpuPrecision::Float64);
-}
-#[test]
 fn float32_precision_handles_flat_ramp_and_near_singular_windows() {
-    stress(GpuPrecision::Float32);
+    stress();
 }
-#[test]
-fn half_precision_flat_ramp_and_near_singular_windows() {
-    stress(GpuPrecision::Half);
-}
-fn stress(precision: GpuPrecision) {
+
+fn stress() {
     let gpu = match VulkanBackend::new() {
-        Ok(g) => g.with_precision(precision),
+        Ok(g) => g,
         Err(e) => {
             if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
                 panic!("{e:#}");
@@ -455,11 +405,11 @@ fn stress(precision: GpuPrecision) {
         }
     };
     let size = Size::new(43, 39).unwrap();
-    for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &MHC, &RI, &ARI, &ARI2] {
+    for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &MHC, &RI, &ARI] {
         if !gpu.supports(algorithm) {
             assert!(
                 std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                "required {} GPU precision unavailable",
+                "required GPU algorithm {} unavailable",
                 algorithm.name()
             );
             continue;
@@ -501,35 +451,20 @@ fn stress(precision: GpuPrecision) {
                     let scaled = (a - b).abs() / b.abs().max(1.);
                     squared += f64::from(scaled).powi(2);
                     max_scaled = max_scaled.max(scaled);
-                    if precision == GpuPrecision::Float64 {
-                        assert!(
-                            scaled < 1e-4,
-                            "{} {pattern:?} case {kind}: {a} vs {b}",
-                            algorithm.name()
-                        );
-                    }
                 }
                 let rms = (squared / (size.pixels() * 3) as f64).sqrt();
                 eprintln!(
-                    "{} {precision:?} {pattern:?} case {kind}: max={max_scaled}, RMS={rms}",
+                    "{} {pattern:?} case {kind}: max={max_scaled}, RMS={rms}",
                     algorithm.name()
                 );
-                if precision != GpuPrecision::Float64 {
-                    assert!(
-                        rms < 0.03,
-                        "{} {precision:?} {pattern:?} case {kind}: RMS={rms}",
-                        algorithm.name()
-                    );
-                    if kind == 0 || kind == 2 {
-                        assert!(
-                            max_scaled
-                                < if precision == GpuPrecision::Half {
-                                    0.03
-                                } else {
-                                    0.003
-                                }
-                        );
-                    }
+
+                assert!(
+                    rms < 0.03,
+                    "{} {pattern:?} case {kind}: RMS={rms}",
+                    algorithm.name()
+                );
+                if kind == 0 || kind == 2 {
+                    assert!(max_scaled < 0.003);
                 }
             }
         }
@@ -539,7 +474,7 @@ fn stress(precision: GpuPrecision) {
 #[test]
 fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
     let gpu = match VulkanBackend::new_profiled() {
-        Ok(gpu) => gpu.with_precision(GpuPrecision::Float32),
+        Ok(gpu) => gpu,
         Err(error) => {
             assert!(
                 std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
@@ -568,23 +503,18 @@ fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
                     let input =
                         BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
                             .unwrap();
-                    let encoded = transfer::encode_bayer_precision(
+                    let encoded = transfer::encode_bayer(
                         BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
                             .unwrap(),
                         curve,
-                        GpuPrecision::Float32,
                     );
-                    for algorithm in [&ARI as &dyn DemosaicAlgorithm, &ARI2] {
-                        let expected = transfer::decode_rgb_precision(
+                    for algorithm in [&ARI as &dyn DemosaicAlgorithm] {
+                        let expected = transfer::decode_rgb(
                             CpuBackend.demosaic(algorithm, &encoded).unwrap(),
                             curve,
-                            GpuPrecision::Float32,
                         );
-                        let host = transfer::decode_rgb_precision(
-                            gpu.demosaic(algorithm, &encoded).unwrap(),
-                            curve,
-                            GpuPrecision::Float32,
-                        );
+                        let host =
+                            transfer::decode_rgb(gpu.demosaic(algorithm, &encoded).unwrap(), curve);
                         let device = gpu
                             .try_demosaic_with_transfer(algorithm, &input, curve)
                             .unwrap()
@@ -623,7 +553,6 @@ fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
                                 curve.name()
                             );
                         }
-                        assert_eq!(gpu.last_benchmark_profile().unwrap().precision, "float32");
                     }
                 }
             }

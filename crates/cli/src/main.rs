@@ -19,7 +19,7 @@ use vkdemosaic_core::{
     arg_required_else_help = true
 )]
 struct Cli {
-    #[arg(long,default_value="auto",value_parser=["auto","cpu","vulkan"])]
+    #[arg(long,default_value="auto",value_parser=["auto","cpu","gpu"])]
     backend: String,
     #[arg(
         value_name = "INPUT",
@@ -42,7 +42,7 @@ struct Cli {
         help = "Crop to the DNG active area; default includes all decoded sensor pixels"
     )]
     crop_active_area: bool,
-    #[arg(long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()))]
+    #[arg(long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()), help="ari is extended ARI (Sensors 2017, formerly ARI2)")]
     algorithm: String,
     #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
     demosaic_transfer: String,
@@ -78,13 +78,6 @@ struct Cli {
     encode_blocks: Option<usize>,
     #[arg(long,default_value="auto",value_parser=inputs::memory_policy, help="Host/pipeline budget: auto leaves 20% of available memory free, or a fixed byte cap")]
     memory_limit: vkdemosaic_core::memory::MemoryPolicy,
-    #[arg(
-        long,
-        default_value = "float32",
-        conflicts_with = "raw_bayer",
-        help = "GPU arithmetic: float32 (default), float64 (reference), half; transfer uses FP32 except with explicit float64 (also on CPU)"
-    )]
-    gpu_precision: vkdemosaic_core::backend::GpuPrecision,
     #[arg(long, value_parser=inputs::memory_policy, conflicts_with="raw_bayer", help="GPU budget: auto leaves 10% of VRAM free, or a fixed byte cap")]
     gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
     #[arg(
@@ -195,7 +188,7 @@ fn convert(c: Cli) -> Result<()> {
     );
     ensure!(
         c.gpu_memory_limit.is_none() || c.backend != "cpu",
-        "--gpu-memory-limit requires auto or vulkan backend"
+        "--gpu-memory-limit requires auto or gpu backend"
     );
     let backend = select_backend(
         if raw_bayer.is_some() {
@@ -204,7 +197,6 @@ fn convert(c: Cli) -> Result<()> {
             &c.backend
         },
         c.gpu_memory_limit,
-        c.gpu_precision,
     )?;
     if let Some(limit) = c.gpu_memory_limit {
         eprintln!("GPU memory policy: {limit:?}");
@@ -269,24 +261,21 @@ fn print_frame(frame: &scheduling::FrameReport) {
 fn select_backend(
     name: &str,
     gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
-    gpu_precision: vkdemosaic_core::backend::GpuPrecision,
 ) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
     if name == "cpu" {
-        return Ok(Box::new(vkdemosaic_core::backend::CpuTransferBackend(
-            gpu_precision,
-        )));
+        return Ok(Box::new(vkdemosaic_core::backend::CpuBackend));
     }
     #[cfg(feature = "vulkan")]
     {
-        if name == "vulkan" {
-            let mut gpu = vkdemosaic_vulkan::VulkanBackend::new()?.with_precision(gpu_precision);
+        if name == "gpu" {
+            let mut gpu = vkdemosaic_vulkan::VulkanBackend::new()?;
             if let Some(limit) = gpu_memory_limit {
                 gpu = gpu.with_memory_policy(limit)?;
             }
             eprintln!("Vulkan adapter: {}", gpu.adapter_name());
             return Ok(Box::new(gpu));
         }
-        let mut auto = vkdemosaic_vulkan::AutoBackend::new().with_precision(gpu_precision);
+        let mut auto = vkdemosaic_vulkan::AutoBackend::new();
         if let Some(limit) = gpu_memory_limit
             && let Some(gpu) = auto.gpu.take()
         {
@@ -304,12 +293,10 @@ fn select_backend(
             "this binary was built without Vulkan support"
         );
         ensure!(
-            name != "vulkan",
+            name != "gpu",
             "this binary was built without Vulkan support"
         );
-        Ok(Box::new(vkdemosaic_core::backend::CpuTransferBackend(
-            gpu_precision,
-        )))
+        Ok(Box::new(vkdemosaic_core::backend::CpuBackend))
     }
 }
 // Optional raw mode accepts both `--raw-bayer sensor` and `--raw-bayer=sensor`.
@@ -370,16 +357,6 @@ mod tests {
         assert_eq!(defaults.algorithm, "dwi");
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
-        assert_eq!(
-            defaults.gpu_precision,
-            vkdemosaic_core::backend::GpuPrecision::Float32
-        );
-        for mode in vkdemosaic_core::backend::GpuPrecision::ALL {
-            let args =
-                Cli::try_parse_from(["vkdemosaic", "frame.DNG", "--gpu-precision", mode.name()])
-                    .unwrap();
-            assert_eq!(args.gpu_precision, mode);
-        }
         assert_eq!(
             defaults.memory_limit,
             vkdemosaic_core::memory::MemoryPolicy::Auto

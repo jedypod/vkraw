@@ -5,7 +5,7 @@ use crate::{
 };
 mod formula;
 use anyhow::Result;
-use formula::{decode, decode_f64, encode, encode_f64};
+use formula::{decode, encode};
 use rayon::prelude::*;
 
 pub trait DemosaicTransfer: Send + Sync {
@@ -31,12 +31,6 @@ pub trait DemosaicTransfer: Send + Sync {
     }
     fn forward(&self, samples: &mut [f32]);
     fn inverse(&self, samples: &mut [f32]);
-    fn forward_precision(&self, samples: &mut [f32], _: crate::backend::GpuPrecision) {
-        self.forward(samples);
-    }
-    fn inverse_precision(&self, samples: &mut [f32], _: crate::backend::GpuPrecision) {
-        self.inverse(samples);
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinTransfer {
@@ -44,35 +38,16 @@ pub enum BuiltinTransfer {
     Srgb,
 }
 impl BuiltinTransfer {
-    /// Convert an interpolation-domain half safeguard to the linear input domain.
-    pub fn linear_input_limit(self, limit: f32) -> f32 {
-        match self {
-            Self::Linear => limit,
-            Self::Srgb => decode(limit),
-        }
-    }
-
-    /// GPU program generated from the same scalar expressions as the CPU evaluator.
-    /// Identity needs no dispatch. Storage stays FP32 at either calculation precision.
-    pub fn wgsl(self, precision: crate::backend::GpuPrecision) -> Option<String> {
+    /// GPU program generated from the same float32 scalar expressions as the CPU evaluator.
+    /// Identity needs no dispatch.
+    pub fn wgsl(self) -> Option<String> {
         match self {
             Self::Linear => None,
-            Self::Srgb => {
-                let source = formula::srgb_wgsl();
-                Some(if precision == crate::backend::GpuPrecision::Float64 {
-                    source
-                        .replace("alias Calc = f32", "alias Calc = f64")
-                        .replace(
-                            "fn transfer_pow(a:Calc, b:Calc)->Calc { return pow(a,b); }",
-                            include_str!("transfer/pow64.wgsl"),
-                        )
-                } else {
-                    source
-                })
-            }
+            Self::Srgb => Some(formula::srgb_wgsl()),
         }
     }
 }
+
 pub struct LinearTransfer;
 pub struct SrgbTransfer;
 pub static LINEAR: LinearTransfer = LinearTransfer;
@@ -114,48 +89,20 @@ impl DemosaicTransfer for SrgbTransfer {
     fn inverse(&self, s: &mut [f32]) {
         s.par_iter_mut().for_each(|v| *v = decode(*v));
     }
-    fn forward_precision(&self, s: &mut [f32], precision: crate::backend::GpuPrecision) {
-        if precision == crate::backend::GpuPrecision::Float64 {
-            s.par_iter_mut().for_each(|v| *v = encode_f64(*v));
-        } else {
-            self.forward(s);
-        }
-    }
-    fn inverse_precision(&self, s: &mut [f32], precision: crate::backend::GpuPrecision) {
-        if precision == crate::backend::GpuPrecision::Float64 {
-            s.par_iter_mut().for_each(|v| *v = decode_f64(*v));
-        } else {
-            self.inverse(s);
-        }
-    }
 }
 pub fn encode_bayer(
-    image: BayerImage<Linear>,
-    curve: &dyn DemosaicTransfer,
-) -> BayerImage<Interpolation> {
-    encode_bayer_precision(image, curve, crate::backend::GpuPrecision::Float32)
-}
-pub fn encode_bayer_precision(
     mut image: BayerImage<Linear>,
     curve: &dyn DemosaicTransfer,
-    precision: crate::backend::GpuPrecision,
 ) -> BayerImage<Interpolation> {
-    curve.forward_precision(image.plane.data_mut(), precision);
+    curve.forward(image.plane.data_mut());
     image.into_domain()
 }
 pub fn decode_rgb(
-    image: RgbImage<Interpolation>,
-    curve: &dyn DemosaicTransfer,
-) -> RgbImage<Linear> {
-    decode_rgb_precision(image, curve, crate::backend::GpuPrecision::Float32)
-}
-pub fn decode_rgb_precision(
     mut image: RgbImage<Interpolation>,
     curve: &dyn DemosaicTransfer,
-    precision: crate::backend::GpuPrecision,
 ) -> RgbImage<Linear> {
     for plane in &mut image.planes {
-        curve.inverse_precision(plane.data_mut(), precision);
+        curve.inverse(plane.data_mut());
     }
     image.into_domain()
 }
@@ -170,33 +117,7 @@ mod tests {
     fn near(a: f32, b: f32) {
         assert!((a - b).abs() <= 1e-6 * b.abs().max(1.), "{a} != {b}");
     }
-    #[test]
-    fn precision_selection_uses_fp32_by_default_and_fp64_only_when_requested() {
-        use crate::backend::GpuPrecision;
-        let samples: Vec<_> = (0..10001).map(|i| -16. + 32. * i as f32 / 10000.).collect();
-        let mut fp32 = samples.clone();
-        let mut half = samples.clone();
-        let mut fp64 = samples.clone();
-        SRGB.forward(&mut fp32);
-        SRGB.forward_precision(&mut half, GpuPrecision::Half);
-        SRGB.forward_precision(&mut fp64, GpuPrecision::Float64);
-        assert_eq!(fp32, half);
-        assert!(
-            fp32.iter()
-                .zip(&fp64)
-                .any(|(a, b)| a.to_bits() != b.to_bits())
-        );
-        for (&actual, &sample) in fp32.iter().zip(&samples) {
-            assert_eq!(actual.to_bits(), encode(sample).to_bits());
-            near(actual, encode_f64(sample));
-        }
-        SRGB.inverse(&mut fp32);
-        SRGB.inverse_precision(&mut fp64, GpuPrecision::Float64);
-        for ((a, b), sample) in fp32.into_iter().zip(fp64).zip(samples) {
-            near(a, sample);
-            near(b, sample);
-        }
-    }
+
     #[test]
     fn reference_values_and_boundaries() {
         for (x, y) in [

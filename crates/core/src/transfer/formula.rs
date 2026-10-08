@@ -1,7 +1,7 @@
 //! One scalar formula for CPU evaluation and GPU source generation.
 //! A future built-in curve adds its paired expressions here and a registry entry.
 trait Scalar: Sized {
-    fn constant(value: f64) -> Self;
+    fn constant(value: f32) -> Self;
     fn add(self, rhs: Self) -> Self;
     fn sub(self, rhs: Self) -> Self;
     fn mul(self, rhs: Self) -> Self;
@@ -9,56 +9,50 @@ trait Scalar: Sized {
     fn pow(self, rhs: Self) -> Self;
     fn piecewise(
         self,
-        threshold: f64,
+        threshold: f32,
         low: impl FnOnce(Self) -> Self,
         high: impl FnOnce(Self) -> Self,
     ) -> Self;
 }
-macro_rules! cpu_scalar {
-    ($ty:ty) => {
-        impl Scalar for $ty {
-            #[inline]
-            fn constant(value: f64) -> Self {
-                value as Self
-            }
-            #[inline]
-            fn add(self, rhs: Self) -> Self {
-                self + rhs
-            }
-            #[inline]
-            fn sub(self, rhs: Self) -> Self {
-                self - rhs
-            }
-            #[inline]
-            fn mul(self, rhs: Self) -> Self {
-                self * rhs
-            }
-            #[inline]
-            fn div(self, rhs: Self) -> Self {
-                self / rhs
-            }
-            #[inline]
-            fn pow(self, rhs: Self) -> Self {
-                self.powf(rhs)
-            }
-            #[inline]
-            fn piecewise(
-                self,
-                threshold: f64,
-                low: impl FnOnce(Self) -> Self,
-                high: impl FnOnce(Self) -> Self,
-            ) -> Self {
-                if self <= threshold as Self {
-                    low(self)
-                } else {
-                    high(self)
-                }
-            }
+impl Scalar for f32 {
+    #[inline]
+    fn constant(value: f32) -> Self {
+        value
+    }
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        self + rhs
+    }
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        self - rhs
+    }
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        self * rhs
+    }
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        self / rhs
+    }
+    #[inline]
+    fn pow(self, rhs: Self) -> Self {
+        self.powf(rhs)
+    }
+    #[inline]
+    fn piecewise(
+        self,
+        threshold: f32,
+        low: impl FnOnce(Self) -> Self,
+        high: impl FnOnce(Self) -> Self,
+    ) -> Self {
+        if self <= threshold {
+            low(self)
+        } else {
+            high(self)
         }
-    };
+    }
 }
-cpu_scalar!(f32);
-cpu_scalar!(f64);
 #[inline]
 fn srgb_forward<S: Scalar>(a: S) -> S {
     a.piecewise(
@@ -91,18 +85,9 @@ pub(super) fn encode(x: f32) -> f32 {
 pub(super) fn decode(x: f32) -> f32 {
     srgb_inverse(x.abs()).copysign(x)
 }
-#[inline]
-pub(super) fn encode_f64(x: f32) -> f32 {
-    srgb_forward(f64::from(x).abs()).copysign(f64::from(x)) as f32
-}
-#[inline]
-pub(super) fn decode_f64(x: f32) -> f32 {
-    srgb_inverse(f64::from(x).abs()).copysign(f64::from(x)) as f32
-}
-
 struct Wgsl(String);
 impl Scalar for Wgsl {
-    fn constant(v: f64) -> Self {
+    fn constant(v: f32) -> Self {
         Self(format!("Calc({v:?})"))
     }
     fn add(self, rhs: Self) -> Self {
@@ -122,7 +107,7 @@ impl Scalar for Wgsl {
     }
     fn piecewise(
         self,
-        threshold: f64,
+        threshold: f32,
         low: impl FnOnce(Self) -> Self,
         high: impl FnOnce(Self) -> Self,
     ) -> Self {
