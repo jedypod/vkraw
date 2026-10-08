@@ -6,6 +6,21 @@ use vkdemosaic_core::{image::BayerPattern, raw};
 mod dng;
 use dng::fixture;
 #[test]
+fn dimension_probe_uses_dng_contents_without_decoding_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metadata-only.NEF");
+    let mut bytes = fixture();
+    // Keep every metadata tag but omit the entire sample strip. The filename
+    // deliberately claims another format; decoder selection follows contents.
+    bytes.truncate(bytes.len() - 5 * 5 * 2);
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(
+        raw::probe(&path).unwrap(),
+        Some(vkdemosaic_core::image::Size::new(5, 5).unwrap())
+    );
+    assert!(raw::load(&path).is_err());
+}
+#[test]
 fn decode_dng_preserves_linear_samples_and_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("synthetic.DNG");

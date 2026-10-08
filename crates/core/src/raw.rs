@@ -1,4 +1,6 @@
 //! rawler adapter. No white balance, clipping, or implicit exposure scaling.
+mod dimensions;
+
 use crate::image::{BayerImage, BayerPattern, Linear, Orientation, Plane, Rect, Size};
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
@@ -43,20 +45,20 @@ pub struct RawFrame {
     pub clipping: [f32; 3],
     pub metadata: CameraMetadata,
 }
-/// Probe dimensions without asking rawler to decode a dummy frame (DNG's dummy
-/// path still decodes). Non-TIFF layouts remain unknown and are admitted alone.
+/// Probe sensor dimensions using metadata only. Unhandled layouts remain unknown
+/// and require exclusive decode admission; rawler's dummy path is not used.
 pub fn probe(path: &Path) -> Result<Option<Size>> {
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
-    let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? else {
-        return Ok(None);
-    };
-    match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
-        (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
-            Ok(Some(Size::new(w.force_usize(0), h.force_usize(0))?))
+    if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? {
+        match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
+            (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
+                return Ok(Some(Size::new(w.force_usize(0), h.force_usize(0))?));
+            }
+            _ => {}
         }
-        _ => Ok(None),
     }
+    dimensions::probe(&source, decoder.format_hint())
 }
 fn numbers(v: &Value) -> Option<Vec<f64>> {
     Some(match v {
