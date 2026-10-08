@@ -78,6 +78,13 @@ struct Cli {
     encode_blocks: Option<usize>,
     #[arg(long,default_value="auto",value_parser=inputs::memory_policy, help="Host/pipeline budget: auto leaves 20% of available memory free, or a fixed byte cap")]
     memory_limit: vkdemosaic_core::memory::MemoryPolicy,
+    #[arg(
+        long,
+        default_value = "float32",
+        conflicts_with = "raw_bayer",
+        help = "GPU arithmetic: float32 (default), float64 (reference), half (16-bit image storage with FP32 arithmetic)"
+    )]
+    gpu_precision: vkdemosaic_core::backend::GpuPrecision,
     #[arg(long, value_parser=inputs::memory_policy, conflicts_with="raw_bayer", help="GPU budget: auto leaves 10% of VRAM free, or a fixed byte cap")]
     gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
     #[arg(long, default_value_t = 8)]
@@ -193,6 +200,7 @@ fn convert(c: Cli) -> Result<()> {
             &c.backend
         },
         c.gpu_memory_limit,
+        c.gpu_precision,
     )?;
     if let Some(limit) = c.gpu_memory_limit {
         eprintln!("GPU memory policy: {limit:?}");
@@ -257,6 +265,7 @@ fn print_frame(frame: &scheduling::FrameReport) {
 fn select_backend(
     name: &str,
     gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
+    gpu_precision: vkdemosaic_core::backend::GpuPrecision,
 ) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
     if name == "cpu" {
         return Ok(Box::new(vkdemosaic_core::backend::CpuBackend));
@@ -264,7 +273,7 @@ fn select_backend(
     #[cfg(feature = "vulkan")]
     {
         if name == "vulkan" {
-            let mut gpu = vkdemosaic_vulkan::VulkanBackend::new()?;
+            let mut gpu = vkdemosaic_vulkan::VulkanBackend::new()?.with_precision(gpu_precision);
             if let Some(limit) = gpu_memory_limit {
                 gpu = gpu.with_memory_policy(limit)?;
             }
@@ -273,7 +282,7 @@ fn select_backend(
         }
         let mut auto = vkdemosaic_vulkan::AutoBackend::new();
         if let Some(gpu) = auto.gpu.take() {
-            auto.gpu = Some(gpu);
+            auto.gpu = Some(gpu.with_precision(gpu_precision));
         }
         if let Some(limit) = gpu_memory_limit
             && let Some(gpu) = auto.gpu.take()
@@ -287,6 +296,7 @@ fn select_backend(
     }
     #[cfg(not(feature = "vulkan"))]
     {
+        let _ = gpu_precision;
         ensure!(
             gpu_memory_limit.is_none(),
             "this binary was built without Vulkan support"
@@ -356,6 +366,16 @@ mod tests {
         assert_eq!(defaults.algorithm, "dwi");
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
+        assert_eq!(
+            defaults.gpu_precision,
+            vkdemosaic_core::backend::GpuPrecision::Float32
+        );
+        for mode in vkdemosaic_core::backend::GpuPrecision::ALL {
+            let args =
+                Cli::try_parse_from(["vkdemosaic", "frame.DNG", "--gpu-precision", mode.name()])
+                    .unwrap();
+            assert_eq!(args.gpu_precision, mode);
+        }
         assert_eq!(
             defaults.memory_limit,
             vkdemosaic_core::memory::MemoryPolicy::Auto

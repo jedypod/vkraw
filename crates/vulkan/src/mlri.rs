@@ -93,13 +93,13 @@ fn dispatch(
     pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
 }
 impl MlriPipelines {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, precision: crate::GpuPrecision) -> Self {
         let filter_layout = layout(device, 8);
         let finish_layout = layout(device, 6);
-        let filter = pipelines(
+        let mut filter = pipelines(
             device,
             &filter_layout,
-            include_str!("mlri_filter.wgsl"),
+            &super::precision::mlri_shader(include_str!("mlri_filter.wgsl"), precision, false),
             [
                 "prepare",
                 "laplacians",
@@ -111,10 +111,27 @@ impl MlriPipelines {
                 "finalize",
             ],
         );
+        if precision == crate::GpuPrecision::Half {
+            let guide = pipelines(
+                device,
+                &filter_layout,
+                &super::precision::mlri_shader(include_str!("mlri_filter.wgsl"), precision, true),
+                [
+                    "prepare",
+                    "laplacians",
+                    "laplacian_products",
+                    "moments_horizontal",
+                    "fit_models",
+                ],
+            );
+            for (slot, pipeline) in filter.iter_mut().zip(guide) {
+                *slot = pipeline;
+            }
+        }
         let finish = pipelines(
             device,
             &finish_layout,
-            include_str!("mlri_finish.wgsl"),
+            &super::precision::mlri_shader(include_str!("mlri_finish.wgsl"), precision, false),
             ["differences", "gradient_sums", "green_pass", "chroma_pass"],
         );
         Self {

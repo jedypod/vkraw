@@ -125,7 +125,7 @@ Additional algorithms cover the speed/quality range:
 | `--algorithm mhc` | Malvar–He–Cutler, 2004 | Fixed 5x5 filters with gains 1/2, 5/8 and 3/4; fused CPU loop and one Vulkan pass. Fastest CPU option; fine edges can show zipper/false-colour artifacts. |
 | `--algorithm ri` | Residual interpolation, ICIP 2013 | 1x11 directional filters, 11x11 chroma filters and Gaussian GBTF combination. CPU f64 running sums; separable Vulkan filters. |
 | `--algorithm ari` | Adaptive residual interpolation, ICIP 2015 | Eleven growing-window RI/MLRI refinements in each axis; per-pixel iteration selection, adaptive blend and cubic chroma residuals. |
-| `--algorithm ari2` | Extended adaptive residual interpolation, Sensors 2017 | The same corrected green stage, then two adaptive diagonal chroma iterations and two horizontal/vertical iterations. CPU and device-resident native-f64 Vulkan implementation. |
+| `--algorithm ari2` | Extended adaptive residual interpolation, Sensors 2017 | The same corrected green stage, then two adaptive diagonal chroma iterations and two horizontal/vertical iterations. CPU and device-resident Vulkan precision modes. |
 
 ARI corrects the reference's asymmetric vertical red mask and uses float-raw
 slope epsilon `1e-4/255²`. It implements the original 2015 variant; the Sensors
@@ -135,14 +135,17 @@ signed values or headroom, and all preserve measured photosites. The existing
 transfer selector applies to every algorithm; DWI remains the default.
 
 RI, ARI and ARI2 keep their intermediates on the GPU, using one Bayer upload and one
-RGB readback per full frame or halo tile. Their sensitive covariance/RMS fitting uses native shader f64;
-automatic mode selects CPU when that feature is unavailable. Explicit
-`--backend vulkan` requires it. Models/statistics use packed paired-f32 storage
+RGB readback per full frame or halo tile. GPU arithmetic defaults to compensated
+FP32. Select `--gpu-precision float64` for native double arithmetic or
+`--gpu-precision half` for selected half image fields with FP32 guided filtering.
+The selection applies to all seven algorithms. Native double requires shader-f64
+support; automatic backend selection falls back to CPU when unavailable.
+Models/statistics use packed paired-f32 storage
 between passes, with a maximum binding of 16 bytes/pixel. Cooperative window
 caches and cached Laplacians reduce repeated loads and arithmetic. The device
 buffers plus readback cost 132 bytes/pixel for RI, 212 for ARI and 236 for ARI2, plus padded reduction rows. CPU scratch
 bounds are 224 and 384 bytes/pixel; ARI shares reciprocal regression moments and both Laplacian slope statistics,
-and uses separable f64 Gaussian smoothing. Explicit `--backend vulkan` admission
+and uses separable Gaussian smoothing. Explicit `--backend vulkan` admission
 reserves the GPU route including host Bayer/RGB buffers; `--backend auto` reserves
 the larger of the active GPU and sequential CPU-fallback workspaces. Native
 tiling reduces these workspaces when needed. Numeric pipeline and GPU caps
@@ -152,18 +155,18 @@ while one retained GPU workspace is shared by the serialized processing stage.
 All seven algorithms support halo tiles, including conservative bounds for ARI's
 and ARI2's chained filters.
 
-Repeated matched 1024×768 benchmarks measured about 20% faster MLRI CPU
+Earlier matched 1024×768 benchmarks measured about 20% faster MLRI CPU
 processing, 13–14% faster ARI Vulkan processing and 33–45% faster MHC Vulkan
 processing with retained frame storage. The original MHC GPU stencil was kept:
 direct-indexing and cooperative-halo variants did not establish an improvement.
 
-On one 3464×2304 camera frame, warm ARI medians were 45.5 s CPU / 10.1 s Vulkan.
-ARI2 CPU runs varied from about 57 to 73 s, with Vulkan around 12 s. The final
-ARI2 cache-lifetime fix reduced peak benchmark RSS by about 370 MiB. MHC remained faster on CPU: about
-40 ms versus 161 ms end to end, although its GPU stencil took only 0.48 ms.
-Upload/readback, mapping and host RGB copying dominate this small kernel.
-Measurements depend on hardware, allocation and host activity; see the
-[cold/warm timings, memory, profiling and ARI/ARI2 quality comparison](docs/PERFORMANCE.md).
+The 2026-10-07 RTX 3060 audit measured warm 24.5 MP ARI2 at 8.5–8.7 seconds
+with the FP32 default, versus 36.8–37.2 seconds before optimization. Optimized
+FP64 takes 21.3–21.6 seconds; selective half takes 8.5–8.6 seconds. Half adds
+little ARI2 speed on this GPU. Reduced modes can produce larger local errors,
+especially on synthetic high-contrast detail; measured photosites remain FP32.
+See [timings, accuracy and limits](docs/ARI2_PERFORMANCE.md) and the
+[earlier CPU/GPU and quality comparisons](docs/PERFORMANCE.md).
 ARI2 improved four of six photographic crops on average, but ARI was better on
 two crops and several synthetic edge/checkerboard cases.
 
@@ -268,6 +271,18 @@ Demosaic transfers remain independently selectable from output encoding.
 
 ## Vulkan acceleration
 
+`--gpu-precision float32` is the default for every Vulkan algorithm. Use
+`--gpu-precision float64` for the accurate reference route or `--gpu-precision half`
+for lower-precision interpolation estimates. Statistics, fitted models, criteria, weights and
+small safeguards remain FP32 in half mode; MHC uses a native half fixed stencil.
+Measured photosites and RGB readback remain FP32. Half uses FP32 when native half
+support is unavailable or an input magnitude exceeds 32. CPU processing retains
+its existing arithmetic. See [GPU precision](docs/GPU_PRECISION.md) for the exact
+per-algorithm formats, measured differences and timings.
+EXR `--sample-type half` controls output storage independently of GPU arithmetic.
+See [performance and precision validation](docs/PERFORMANCE.md).
+
+The default build includes a separate `vkdemosaic-vulkan` package. Select
 `--backend auto` (default), `cpu`, or `vulkan`. Automatic mode chooses a Vulkan
 compute adapter, falls back when none is available, and retries a frame on CPU
 if GPU execution or buffer limits fail. After a runtime failure it keeps using

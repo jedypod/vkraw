@@ -23,3 +23,5 @@ fn chroma_step()->vec2<i32> {
 }
 fn window_offset(u:i32,v:i32)->vec2<i32> {return select(vec2(u,v),vec2(u+v,u-v),params.chroma==2);}
 fn value_mask(p:vec2<i32>)->f64 {return select(1.0lf,0.0lf,params.chroma==2 && channel(p)==1);}
+
+fn compensating_one()->f32 {return bitcast<f32>(0x3f800000u | (params.width>>31));}

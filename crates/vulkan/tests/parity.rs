@@ -4,7 +4,7 @@ use vkdemosaic_core::{
     image::{BayerImage, BayerPattern, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, SRGB},
 };
-use vkdemosaic_vulkan::{AutoBackend, VulkanBackend};
+use vkdemosaic_vulkan::{AutoBackend, GpuPrecision, VulkanBackend};
 #[test]
 fn cpu_fallback_without_adapter() {
     let auto = AutoBackend::cpu_only();
@@ -13,8 +13,19 @@ fn cpu_fallback_without_adapter() {
 }
 #[test]
 fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
+    parity(GpuPrecision::Float64);
+}
+#[test]
+fn float32_precision_preserves_samples_and_bounds_rms_all_patterns() {
+    parity(GpuPrecision::Float32);
+}
+#[test]
+fn half_precision_preserves_samples_and_bounds_rms_all_patterns() {
+    parity(GpuPrecision::Half);
+}
+fn parity(precision: GpuPrecision) {
     let gpu = match VulkanBackend::new() {
-        Ok(g) => g,
+        Ok(g) => g.with_precision(precision),
         Err(e) => {
             if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
                 panic!("required Vulkan adapter: {e:#}");
@@ -64,22 +75,28 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
                     );
                     let output =
                         transfer::decode_rgb(gpu.demosaic(algorithm, &input).unwrap(), curve);
+                    let mut squared = 0_f64;
                     for y in 0..h {
                         for x in 0..w {
                             let pixel = output.get(x, y);
                             for (a, b) in pixel.into_iter().zip(expected.get(x, y)) {
                                 max = max.max((a - b).abs());
-                                assert!(
-                                    (a - b).abs()
-                                        < (if matches!(algorithm.name(), "mlri" | "ari" | "ari2") {
-                                            3e-4
-                                        } else {
-                                            1e-5
-                                        }) * b.abs().max(1.),
-                                    "{} {pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
-                                    algorithm.name(),
-                                    curve.name()
-                                );
+                                let scaled = (a - b).abs() / b.abs().max(1.);
+                                squared += f64::from(scaled).powi(2);
+                                if precision == GpuPrecision::Float64 {
+                                    assert!(
+                                        scaled
+                                            < if matches!(algorithm.name(), "mlri" | "ari" | "ari2")
+                                            {
+                                                3e-4
+                                            } else {
+                                                1e-5
+                                            },
+                                        "{} {pattern:?} {w}x{h} {} ({x},{y}): {a} vs {b}",
+                                        algorithm.name(),
+                                        curve.name()
+                                    );
+                                }
                             }
                             let measured = samples[y * w + x];
                             assert!(
@@ -87,6 +104,15 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
                                     < 1e-6 * measured.abs().max(1.)
                             );
                         }
+                    }
+                    if precision != GpuPrecision::Float64 {
+                        let rms = (squared / (w * h * 3) as f64).sqrt();
+                        assert!(
+                            rms < 0.03,
+                            "{} {precision:?} {pattern:?} {w}x{h} {} RMS={rms}",
+                            algorithm.name(),
+                            curve.name()
+                        );
                     }
                 }
             }
@@ -97,8 +123,19 @@ fn vulkan_cpu_parity_all_patterns_domains_and_borders() {
 
 #[test]
 fn guided_gpu_handles_flat_ramp_and_near_singular_windows() {
+    stress(GpuPrecision::Float64);
+}
+#[test]
+fn float32_precision_handles_flat_ramp_and_near_singular_windows() {
+    stress(GpuPrecision::Float32);
+}
+#[test]
+fn half_precision_flat_ramp_and_near_singular_windows() {
+    stress(GpuPrecision::Half);
+}
+fn stress(precision: GpuPrecision) {
     let gpu = match VulkanBackend::new() {
-        Ok(g) => g,
+        Ok(g) => g.with_precision(precision),
         Err(e) => {
             if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
                 panic!("{e:#}");
@@ -142,17 +179,46 @@ fn guided_gpu_handles_flat_ramp_and_near_singular_windows() {
                 .unwrap();
                 let expected = CpuBackend.demosaic(algorithm, &input).unwrap();
                 let output = gpu.demosaic(algorithm, &input).unwrap();
+                let mut squared = 0_f64;
+                let mut max_scaled = 0_f32;
                 for (a, b) in output
                     .planes()
                     .iter()
                     .flat_map(|p| p.data())
                     .zip(expected.planes().iter().flat_map(|p| p.data()))
                 {
+                    let scaled = (a - b).abs() / b.abs().max(1.);
+                    squared += f64::from(scaled).powi(2);
+                    max_scaled = max_scaled.max(scaled);
+                    if precision == GpuPrecision::Float64 {
+                        assert!(
+                            scaled < 1e-4,
+                            "{} {pattern:?} case {kind}: {a} vs {b}",
+                            algorithm.name()
+                        );
+                    }
+                }
+                let rms = (squared / (size.pixels() * 3) as f64).sqrt();
+                eprintln!(
+                    "{} {precision:?} {pattern:?} case {kind}: max={max_scaled}, RMS={rms}",
+                    algorithm.name()
+                );
+                if precision != GpuPrecision::Float64 {
                     assert!(
-                        (a - b).abs() < 1e-4 * b.abs().max(1.),
-                        "{} {pattern:?} case {kind}: {a} vs {b}",
+                        rms < 0.03,
+                        "{} {precision:?} {pattern:?} case {kind}: RMS={rms}",
                         algorithm.name()
                     );
+                    if kind == 0 || kind == 2 {
+                        assert!(
+                            max_scaled
+                                < if precision == GpuPrecision::Half {
+                                    0.03
+                                } else {
+                                    0.003
+                                }
+                        );
+                    }
                 }
             }
         }

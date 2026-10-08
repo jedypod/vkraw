@@ -69,7 +69,7 @@ pub(crate) fn group(
     })
 }
 impl GreenFilters {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(device: &Device, precision: crate::GpuPrecision) -> Self {
         let layouts = [
             &[true, true, false, false, false, false, false][..],
             &[true, true, true, true, true, false, false, false][..],
@@ -78,13 +78,23 @@ impl GreenFilters {
             &[true, false][..],
         ]
         .map(|reads| stage_layout(device, reads));
-        let bodies = [
-            include_str!("ari_moments.wgsl"),
-            include_str!("ari_fit.wgsl"),
-            include_str!("ari_models.wgsl"),
-            include_str!("ari_evaluate.wgsl"),
-            include_str!("ari_laplacians.wgsl"),
-        ];
+        let bodies = if precision != crate::GpuPrecision::Float64 {
+            [
+                include_str!("ari_moments_float32.wgsl"),
+                include_str!("ari_fit_float32.wgsl"),
+                include_str!("ari_models_float32.wgsl"),
+                include_str!("ari_evaluate_float32.wgsl"),
+                include_str!("ari_laplacians.wgsl"),
+            ]
+        } else {
+            [
+                include_str!("ari_moments.wgsl"),
+                include_str!("ari_fit.wgsl"),
+                include_str!("ari_models.wgsl"),
+                include_str!("ari_evaluate.wgsl"),
+                include_str!("ari_laplacians.wgsl"),
+            ]
+        };
         let pipelines = std::array::from_fn(|lap| {
             std::array::from_fn(|i| {
                 // RI needs only five moments. Specialize at shader construction so
@@ -96,7 +106,23 @@ impl GreenFilters {
                 } else {
                     bodies[i].replace("if(params.lap==1)", "if(true)")
                 };
-                let source = format!("{}\n{}", include_str!("ari_shared.wgsl"), body);
+                let source = super::precision::shader(
+                    &format!(
+                        "{}\n{}\n{}\n{body}",
+                        include_str!("ari_shared.wgsl"),
+                        if precision != crate::GpuPrecision::Float64 {
+                            include_str!("paired.wgsl")
+                        } else {
+                            ""
+                        },
+                        if precision != crate::GpuPrecision::Float64 {
+                            include_str!("statistics_float32.wgsl")
+                        } else {
+                            ""
+                        }
+                    ),
+                    precision,
+                );
                 let pipeline_layout =
                     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                         label: Some("ARI green"),

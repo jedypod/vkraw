@@ -81,6 +81,7 @@ impl VulkanBackend {
         &self,
         input: &BayerImage<Interpolation>,
         bytes: u64,
+        precision: crate::GpuPrecision,
     ) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
         let mut cache = self
@@ -121,7 +122,10 @@ impl VulkanBackend {
                 label: Some("MHC"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.mhc);
+            let basic = self.basic[precision as usize].get_or_init(|| {
+                super::precision::BasicPipelines::new(&self.device, &self.layout, precision)
+            });
+            pass.set_pipeline(&basic.mhc);
             pass.set_bind_group(0, &frame.bindings, &[]);
             pass.dispatch_workgroups(
                 (size.width as u32).div_ceil(16),

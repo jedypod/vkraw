@@ -18,7 +18,8 @@ The workspace suite includes CPU processing, CLI integration, and Vulkan tests.
 A missing Vulkan adapter normally skips hardware checks; the optional native
 OpenEXR checks require the Python setting below. Run with `-- --nocapture` to see
 skip messages. A passing default suite alone does not certify either external
-check. The Extended ARI revision passed 85 local release tests with both checks enabled.
+check. This precision revision passed the full release suite with both checks enabled,
+plus the final all-algorithm half/HDR fallback library regression.
 
 For a machine where only CPU support is needed:
 
@@ -46,14 +47,14 @@ MoltenVK. The suite exercises all four Bayer patterns, both interpolation curves
 small/odd images, borders, measured photosites, flat/ramp images and nearly
 singular guided-filter windows, diagonal edges, checkerboards, dark detail and
 clipped channels. Unit tests force storage-limit failure for each new method
-and disable shader f64 to check RI/ARI/ARI2 CPU fallback while MHC stays supported.
+and disable shader f64 to check FP32 GPU support and CPU fallback when FP64 is requested.
 
 ```sh
-VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --locked -- --nocapture
+VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --release --locked -- --nocapture --test-threads=1
 ```
 
 Setting `VKDEMOSAIC_REQUIRE_VULKAN` makes unavailable adapters or required
-RI/ARI/ARI2 shader-f64 support fail rather than skip. Hardware validation has used an
+reference-mode shader-f64 support fail rather than skip. Hardware validation has used an
 NVIDIA RTX 3060; CI's Linux job also
 requires a software Vulkan adapter. This Vulkan algorithm revision has been
 validated locally on the RTX 3060; its remote cross-platform run is deferred to
@@ -64,14 +65,26 @@ Interpolated-value tolerances, after inverse transfer, are
 for MLRI/ARI/ARI2.
 The additional guided-filter numerical stress test uses `1e-4`. Measured samples
 must survive the transfer round trip within `1e-6 * max(1, |sample|)`.
-CPU MLRI uses f64 moment statistics; GPU MLRI uses paired-f32 statistics and
-explicit rounding boundaries. RI/ARI/ARI2 use native f64 fitting and packed paired-f32
-intermediates. Interpolated values are not guaranteed bit-identical.
-ARI green reductions slide across four adjacent outputs and specialize RI to five
-moment fields. ARI2 chroma uses reflected-source separable reductions with padded
-intermediate centers; required-device tests retain the same numerical gates and
-check constrained full/tile equivalence. Evaluation generates green errors after
-both color planes have reached their f32 materialization boundary.
+CPU guided filters retain their existing f64 reference statistics. GPU float64
+retains the original RI/ARI/ARI2 numerical gates above and the stress gate
+`1e-4 * max(1, |reference|)`. Its MHC/DWI/GDWI/MLRI calculations also use native
+FP64 while retaining FP32 image stage boundaries. FP32 is now the GPU default.
+
+Reduced modes are tested across every algorithm, CFA phase, tiny/odd dimensions,
+borders, linear and signed sRGB processing. They must preserve measured samples
+within `1e-6 * max(1, |sample|)` and produce finite output. Scene/stress scaled RMS
+limits are 0.03 for both reduced modes; constant/near-flat stress cases also
+have scaled maximum limits 0.003 and 0.01 respectively. These are separate
+reduced-mode gates, not the former reference pixel-error gates. Local differences
+can exceed the RMS bound. Photographic MSE and maximum differences are reported
+in [GPU precision](docs/GPU_PRECISION.md) and [ARI2 performance](docs/ARI2_PERFORMANCE.md).
+
+An independent GPU product/600-term sum checks compensated rounding residuals.
+Reuse tests compare retained buffers with fresh allocations in the same precision
+mode across shape, CFA and algorithm changes, then test eviction under pressure.
+Wide HDR FP32 tests retain the requested arithmetic and measured samples; half
+inputs above magnitude 32 use FP32. Required-device tests also check missing-f64
+CPU fallback and failed allocation admission.
 
 ## Independent OpenEXR validation
 
@@ -117,6 +130,13 @@ it does not certify CPU parity. Run the required-device tests separately.
 `None` explicitly means the adapter lacks the relevant timestamp capability.
 Basic timestamp-only adapters report execution and leave copy time unavailable.
 Normal processing requests no timestamp features and creates no query buffers.
+The benchmark accepts `--gpu-precision float32|float64|half`, `--gpu-only` and
+`--dump /outside/repo/output.f32`. GPU-only errors measure repeatability against
+the cold GPU output; compare dumps against an independent reference for accuracy.
+Dumps are planar scene-linear RGB f32, before colour development. Stage profiles
+include effective precision, processed pixels and workspace allocation/reuse
+counts. Run GPU benchmarks sequentially, outside any required-device tests.
+
 Use an external RSS monitor for observed peak memory; admission is a bound,
 not a measurement. Fixed uniforms, tiny dummy bindings and profiling buffers
 are also reserved, including on tiny images. Keep camera frames and
@@ -161,7 +181,7 @@ cargo test --workspace --locked -- --nocapture
 | `crates/core/tests/progress.rs` | Prompt completion callbacks, arrival order and exactly-once success/failure reporting |
 | `crates/cli/tests/cli.rs` | Help/defaults/removed switches, synthetic-DNG conversions, source-tree output and raw modes |
 | `crates/cli/src/inputs/{discovery,output}_tests.rs` | Globs/literal paths, mixed-case recursive inputs, natural sorting, overlap deduplication, collisions and output inference |
-| `crates/vulkan/tests/parity.rs`, `crates/vulkan/src/lib.rs` | CPU/GPU parity for all six algorithms, guided-filter numerical stress, missing-f64 fallback and forced binding failures |
+| `crates/vulkan/tests/parity.rs`, `crates/vulkan/src/lib.rs` | CPU/GPU parity for all seven algorithms, guided-filter numerical stress, missing-f64 fallback and forced binding failures |
 | `#[cfg(test)]` modules beside production code | Transfers, gamut/WB/highlights, resource admission/backpressure/cancellation, timing boundaries, encoding concurrency |
 
 Golden DWI/MLRI values come from the supplied demosaic-rs implementation,

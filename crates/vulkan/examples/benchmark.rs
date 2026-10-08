@@ -21,12 +21,19 @@ fn main() -> anyhow::Result<()> {
         .windows(2)
         .find(|v| v[0] == "--dump")
         .map(|v| Path::new(&v[1]));
+    let precision = args
+        .windows(2)
+        .find(|v| v[0] == "--gpu-precision")
+        .map_or(Ok(vkdemosaic_vulkan::GpuPrecision::default()), |v| {
+            v[1].parse()
+        })?;
     let mut reference = None;
     let gpu = if profiling {
         VulkanBackend::new_profiled()?
     } else {
         VulkanBackend::new()?
-    };
+    }
+    .with_precision(precision);
     let input = if source == "synthetic" {
         let pattern = BayerPattern::Rggb;
         BayerImage::new(

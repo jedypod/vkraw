@@ -4,6 +4,7 @@ mod ari2;
 mod memory;
 mod mhc;
 mod mlri;
+mod precision;
 mod profile;
 mod residual;
 mod workspace;
@@ -16,6 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use vkdemosaic_core::backend::GpuPrecision;
 use vkdemosaic_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, Interpolation, Plane, RgbImage, Size},
@@ -26,16 +28,15 @@ pub struct VulkanBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
-    pipelines: [wgpu::ComputePipeline; 3],
-    dwi_pipelines: [wgpu::ComputePipeline; 3],
-    mlri: mlri::MlriPipelines,
-    residual: OnceLock<residual::ResidualPipelines>,
+    basic: [OnceLock<precision::BasicPipelines>; 3],
+    mlri: [OnceLock<mlri::MlriPipelines>; 3],
+    residual: [OnceLock<residual::ResidualPipelines>; 3],
     shader_f64: bool,
-    mhc: wgpu::ComputePipeline,
     mhc_workspace: Mutex<Option<mhc::Frame>>,
     adapter_name: String,
     serial: Mutex<()>,
     profiling: bool,
+    precision: GpuPrecision,
     memory_limit: Option<usize>,
     memory_policy: vkdemosaic_core::memory::MemoryPolicy,
     memory: memory::DeviceMemory,
@@ -63,7 +64,14 @@ impl VulkanBackend {
         self.memory_limit = None;
         Ok(self)
     }
-
+    pub fn with_precision(mut self, precision: GpuPrecision) -> Self {
+        self.release_workspace();
+        for pipeline in &mut self.residual {
+            pipeline.take();
+        }
+        self.precision = precision;
+        self
+    }
     pub fn new() -> Result<Self> {
         pollster::block_on(Self::initialize(None, true))
     }
@@ -135,6 +143,7 @@ impl VulkanBackend {
         } else {
             wgpu::Features::empty()
         };
+        required_features |= adapter.features() & wgpu::Features::SHADER_F16;
         if profiling {
             required_features |= adapter.features()
                 & (wgpu::Features::TIMESTAMP_QUERY
@@ -172,29 +181,15 @@ impl VulkanBackend {
             label: Some("GDWI buffers"),
             entries: &entries,
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("GDWI"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("GDWI"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("gdwi.wgsl").into()),
-        });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let pipelines = ["green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
-        let dwi_pipelines = ["dwi_green_pass", "diagonal_pass", "axial_pass"].map(pipeline);
-        let mhc = pipeline("mhc_pass");
-        let mlri = mlri::MlriPipelines::new(&device);
+        let basic = std::array::from_fn(|_| OnceLock::new());
+        let _ = basic[GpuPrecision::Float32 as usize].set(precision::BasicPipelines::new(
+            &device,
+            &layout,
+            GpuPrecision::Float32,
+        ));
+        let mlri = std::array::from_fn(|_| OnceLock::new());
+        let _ = mlri[GpuPrecision::Float32 as usize]
+            .set(mlri::MlriPipelines::new(&device, GpuPrecision::Float32));
         let shader_f64 = required_features.contains(wgpu::Features::SHADER_F64);
         if let Some(e) = device.pop_error_scope().await {
             anyhow::bail!("Vulkan shader initialization failed: {e}");
@@ -203,12 +198,10 @@ impl VulkanBackend {
             device,
             queue,
             layout,
-            pipelines,
-            dwi_pipelines,
+            basic,
             mlri,
-            residual: OnceLock::new(),
+            residual: std::array::from_fn(|_| OnceLock::new()),
             shader_f64,
-            mhc,
             mhc_workspace: Mutex::new(None),
             memory: memory::DeviceMemory::new(&info),
             memory_policy: Default::default(),
@@ -216,6 +209,7 @@ impl VulkanBackend {
             adapter_name: info.name,
             serial: Mutex::new(()),
             profiling,
+            precision: GpuPrecision::default(),
             memory_limit: None,
             profile_frame: Mutex::new(None),
             last_profile: Mutex::new(None),
@@ -364,6 +358,12 @@ impl VulkanBackend {
             .serial
             .lock()
             .map_err(|_| anyhow::anyhow!("Vulkan backend lock poisoned"))?;
+        ensure!(
+            self.supports(algorithm),
+            "requested {} GPU precision is unavailable for {}",
+            self.precision.name(),
+            algorithm.name()
+        );
         let size = input.size();
         if algorithm.name() != "mhc" {
             self.release_mhc_workspace();
@@ -380,17 +380,25 @@ impl VulkanBackend {
         if retained > limit {
             self.discard_workspace();
         }
-        let key = algorithm.name();
+        let precision = if self.precision == GpuPrecision::Half
+            && (!self.device.features().contains(wgpu::Features::SHADER_F16)
+                || input.samples().iter().any(|v| v.abs() > 32.))
+        {
+            GpuPrecision::Float32
+        } else {
+            self.precision
+        };
+        let key = format!("{}:{}", algorithm.name(), precision.name());
         let reused =
             self.workspace
                 .lock()
                 .expect("workspace lock")
-                .begin(key, size.pixels(), required);
+                .begin(&key, size.pixels(), required);
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
             let mut frame = profile::Frame::new(&self.device);
             frame.profile.processed_pixels = size.pixels();
-            frame.profile.precision = "reference";
+            frame.profile.precision = precision.name();
             frame.profile.workspace_reused = reused;
             *self.profile_frame.lock().expect("profile lock") = Some(frame);
         }
@@ -398,17 +406,21 @@ impl VulkanBackend {
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<RgbImage<Interpolation>> {
             if algorithm.name() == "mhc" {
-                return self.execute_mhc(input, bytes);
+                return self.execute_mhc(input, bytes, precision);
             }
             if algorithm.name() == "mlri" {
-                return self.mlri.execute(self, input, bytes);
+                return self.mlri[precision as usize]
+                    .get_or_init(|| mlri::MlriPipelines::new(&self.device, precision))
+                    .execute(self, input, bytes);
             }
             if matches!(algorithm.name(), "ri" | "ari" | "ari2") {
-                ensure!(self.shader_f64, "RI/ARI/ARI2 Vulkan requires shader f64");
+                ensure!(
+                    precision != GpuPrecision::Float64 || self.shader_f64,
+                    "float64 Vulkan requires shader f64"
+                );
                 // Keep fast methods free of ARI shader compilation at startup.
-                let pipelines = self
-                    .residual
-                    .get_or_init(|| residual::ResidualPipelines::new(&self.device));
+                let pipelines = self.residual[precision as usize]
+                    .get_or_init(|| residual::ResidualPipelines::new(&self.device, precision));
                 return pipelines.execute(
                     self,
                     input,
@@ -422,10 +434,14 @@ impl VulkanBackend {
                 bytemuck::cast_slice(input.samples()),
                 wgpu::BufferUsages::STORAGE,
             );
-            let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
+            let planes: [wgpu::Buffer; 5] = std::array::from_fn(|i| {
                 self.workspace_buffer(
                     "GDWI plane",
-                    bytes,
+                    if precision == GpuPrecision::Half && (i == 1 || i == 2) {
+                        (bytes / 2).next_multiple_of(4)
+                    } else {
+                        bytes
+                    },
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 )
             });
@@ -472,10 +488,13 @@ impl VulkanBackend {
                     label: Some("GDWI stages"),
                 });
             self.begin_profiled_encoder(&mut encoder);
+            let basic = self.basic[precision as usize].get_or_init(|| {
+                precision::BasicPipelines::new(&self.device, &self.layout, precision)
+            });
             let pipelines = if algorithm.name() == "dwi" {
-                &self.dwi_pipelines
+                &basic.dwi
             } else {
-                &self.pipelines
+                &basic.gdwi
             };
             for pipeline in pipelines {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -659,8 +678,10 @@ impl ComputeBackend for VulkanBackend {
         "vulkan"
     }
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        matches!(algorithm.name(), "dwi" | "gdwi" | "mlri" | "mhc")
-            || (matches!(algorithm.name(), "ri" | "ari" | "ari2") && self.shader_f64)
+        matches!(
+            algorithm.name(),
+            "dwi" | "gdwi" | "mlri" | "mhc" | "ri" | "ari" | "ari2"
+        ) && (self.precision != GpuPrecision::Float64 || self.shader_f64)
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         frame_working_bytes(size, algorithm, self.profiling)
@@ -1036,7 +1057,7 @@ mod tests {
     #[test]
     fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
         let gpu = match VulkanBackend::new() {
-            Ok(gpu) => gpu,
+            Ok(gpu) => gpu.with_precision(GpuPrecision::Float64),
             Err(error) => {
                 assert!(
                     std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
@@ -1320,7 +1341,145 @@ mod tests {
     }
     #[test]
     fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {
+        for precision in [
+            GpuPrecision::Float64,
+            GpuPrecision::Float32,
+            GpuPrecision::Half,
+        ] {
+            let gpu = match VulkanBackend::new_profiled() {
+                Ok(g) => g.with_precision(precision),
+                Err(e) => {
+                    assert!(
+                        std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                        "{e:#}"
+                    );
+                    return;
+                }
+            };
+            for algorithm in [
+                &ARI2 as &dyn DemosaicAlgorithm,
+                &ARI,
+                &RI,
+                &MLRI,
+                &GDWI,
+                &DWI,
+                &MHC,
+            ] {
+                if !gpu.supports(algorithm) {
+                    continue;
+                }
+                for (w, h) in [(37, 29), (37, 29), (21, 19), (3, 5), (39, 31)] {
+                    for pattern in [BayerPattern::Rggb, BayerPattern::Bggr] {
+                        let size = Size::new(w, h).unwrap();
+                        let input = BayerImage::new(
+                            Plane::from_fn(size, |x, y| ((x * 13 + y * 7) % 29) as f32 / 31. - 0.1),
+                            pattern,
+                        )
+                        .unwrap();
+                        let actual = gpu.demosaic(algorithm, &input).unwrap();
+                        // Compare reused buffers with a fresh allocation in the
+                        // same arithmetic mode; precision quality has separate tests.
+                        let profile = gpu.last_benchmark_profile().unwrap();
+                        gpu.release_workspace();
+                        let expected = gpu.demosaic(algorithm, &input).unwrap();
+                        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                            assert_eq!(
+                                a.data(),
+                                b.data(),
+                                "{} {precision:?} {w}x{h}",
+                                algorithm.name()
+                            );
+                        }
+                        if profile.workspace_reused {
+                            assert_eq!(profile.allocations, 0);
+                            assert!(profile.reuses > 0);
+                        }
+                    }
+                }
+                assert!(gpu.cached_workspace_bytes() > 0);
+                gpu.trim_workspace(0, Size::new(2, 2).unwrap());
+                assert_eq!(gpu.cached_workspace_bytes(), 0);
+            }
+        }
+    }
+    #[test]
+    fn float32_wide_hdr_keeps_requested_arithmetic_and_workspace() {
         let gpu = match VulkanBackend::new_profiled() {
+            Ok(g) => g.with_precision(GpuPrecision::Float32),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                return;
+            }
+        };
+        if !gpu.supports(&ARI2) {
+            return;
+        }
+        let size = Size::new(7, 9).unwrap();
+        for magnitude in [0.4, 2e4, 0.3] {
+            let input = BayerImage::new(
+                Plane::from_fn(size, |x, y| magnitude * (0.5 + ((x + y) % 3) as f32 * 0.01)),
+                BayerPattern::Gbrg,
+            )
+            .unwrap();
+            let actual = gpu.demosaic(&ARI2, &input).unwrap();
+            let expected = CpuBackend.demosaic(&ARI2, &input).unwrap();
+            for (a, b) in actual
+                .planes()
+                .iter()
+                .flat_map(|p| p.data())
+                .zip(expected.planes().iter().flat_map(|p| p.data()))
+            {
+                assert!((a - b).abs() < 3e-3 * b.abs().max(1.));
+            }
+            let profile = gpu.last_benchmark_profile().unwrap();
+            assert_eq!(profile.precision, "float32");
+            assert_eq!(profile.workspace_reused, magnitude != 0.4);
+        }
+    }
+    #[test]
+    fn half_wide_hdr_uses_float32_for_every_algorithm() {
+        let gpu = match VulkanBackend::new_profiled() {
+            Ok(g) => g.with_precision(GpuPrecision::Half),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                return;
+            }
+        };
+        let reference = VulkanBackend::new()
+            .unwrap()
+            .with_precision(GpuPrecision::Float32);
+        let size = Size::new(7, 9).unwrap();
+        let input = BayerImage::new(
+            Plane::from_fn(size, |x, y| 64. * (0.5 + ((x + y) % 3) as f32 * 0.01)),
+            BayerPattern::Gbrg,
+        )
+        .unwrap();
+        for algorithm in [
+            &MHC as &dyn DemosaicAlgorithm,
+            &DWI,
+            &GDWI,
+            &MLRI,
+            &RI,
+            &ARI,
+            &ARI2,
+        ] {
+            let actual = gpu.demosaic(algorithm, &input).unwrap();
+            let expected = reference.demosaic(algorithm, &input).unwrap();
+            for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                assert_eq!(a.data(), b.data(), "{} HDR fallback", algorithm.name());
+            }
+            assert_eq!(gpu.last_benchmark_profile().unwrap().precision, "float32");
+        }
+    }
+    #[test]
+    fn compensated_products_keep_the_rounding_residual_on_device() {
+        let gpu = match VulkanBackend::new() {
             Ok(g) => g,
             Err(e) => {
                 assert!(
@@ -1330,57 +1489,97 @@ mod tests {
                 return;
             }
         };
-        for algorithm in [
-            &ARI2 as &dyn DemosaicAlgorithm,
-            &ARI,
-            &RI,
-            &MLRI,
-            &GDWI,
-            &DWI,
-            &MHC,
-        ] {
-            if !gpu.supports(algorithm) {
-                continue;
-            }
-            for (w, h) in [(37, 29), (37, 29), (21, 19), (3, 5), (39, 31)] {
-                for pattern in [BayerPattern::Rggb, BayerPattern::Bggr] {
-                    let size = Size::new(w, h).unwrap();
-                    let input = BayerImage::new(
-                        Plane::from_fn(size, |x, y| ((x * 13 + y * 7) % 29) as f32 / 31. - 0.1),
-                        pattern,
-                    )
-                    .unwrap();
-                    let actual = gpu.demosaic(algorithm, &input).unwrap();
-                    let expected = CpuBackend.demosaic(algorithm, &input).unwrap();
-                    for (a, b) in actual
-                        .planes()
-                        .iter()
-                        .flat_map(|p| p.data())
-                        .zip(expected.planes().iter().flat_map(|p| p.data()))
-                    {
-                        assert!(
-                            (a - b).abs() < 3e-4 * b.abs().max(1.),
-                            "{} reference {w}x{h}",
-                            algorithm.name()
-                        );
-                    }
-                    let profile = gpu.last_benchmark_profile().unwrap();
-                    if profile.workspace_reused {
-                        assert_eq!(profile.allocations, 0);
-                        assert!(profile.reuses > 0);
-                    }
-                }
-            }
-            assert!(gpu.cached_workspace_bytes() > 0);
-            gpu.trim_workspace(0, Size::new(2, 2).unwrap());
-            assert_eq!(gpu.cached_workspace_bytes(), 0);
+        if !gpu.shader_f64 {
+            return;
         }
+        let input = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compensation inputs"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let values = [0.12345679f32, 0.9876543f32, 1.0, 0.0];
+        gpu.queue
+            .write_buffer(&input, 0, bytemuck::cast_slice(&values));
+        let output = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compensation output"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let source = format!(
+            "{}\n@group(0) @binding(0) var<storage,read> inputs:array<vec2<f32>>;\n@group(0) @binding(1) var<storage,read_write> output:array<vec4<f32>>;\nfn compensating_one()->f32 {{return inputs[1].x;}}\n@compute @workgroup_size(1) fn main() {{let v=inputs[0];let p=pair_product(v.x,v.y);var s=vec2(0.0);for(var i=0u;i<600;i+=1) {{s=pair_add(s,p);}}output[0]=vec4(p,s);}}",
+            include_str!("paired.wgsl")
+        );
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("compensation"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("compensation"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("compensation"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: input.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: output.as_entire_binding(),
+                },
+            ],
+        });
+        let mapped = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("compensation readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &mapped, 0, 16);
+        gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        mapped.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            tx.send(r).unwrap();
+        });
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let data = mapped.slice(..).get_mapped_range();
+        let out = bytemuck::cast_slice::<u8, f32>(&data);
+        let expected = f64::from(values[0]) * f64::from(values[1]);
+        assert!(
+            (f64::from(out[0]) + f64::from(out[1]) - expected).abs() < 1e-14,
+            "product residual: {out:?}"
+        );
+        assert!(
+            (f64::from(out[2]) + f64::from(out[3]) - expected * 600.0).abs() < 1e-11,
+            "compensated sum: {out:?}"
+        );
     }
-
     #[test]
     fn ari2_profiling_covers_all_stages_without_changing_output() {
         let gpu = match VulkanBackend::new_profiled() {
-            Ok(gpu) => gpu,
+            Ok(gpu) => gpu.with_precision(GpuPrecision::Float64),
             Err(error) => {
                 assert!(
                     std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
@@ -1424,29 +1623,33 @@ mod tests {
         }
     }
     #[test]
-    fn missing_shader_f64_keeps_mhc_on_gpu_and_falls_back_for_ri_ari() {
-        let gpu = match pollster::block_on(VulkanBackend::initialize(None, false)) {
+    fn missing_shader_f64_runs_fp32_and_falls_back_when_double_is_requested() {
+        let mut gpu = match pollster::block_on(VulkanBackend::initialize(None, false)) {
             Ok(g) => g,
             Err(e) => {
-                if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
-                    panic!("{e:#}");
-                }
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
                 return;
             }
         };
-        assert!(gpu.supports(&MHC));
-        assert!(!gpu.supports(&RI));
-        assert!(!gpu.supports(&ARI));
-        assert!(!gpu.supports(&ARI2));
         let size = Size::new(5, 5).unwrap();
         let input = BayerImage::new(
             Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),
             BayerPattern::Rggb,
         )
         .unwrap();
-        assert!(gpu.demosaic(&RI, &input).is_err());
+        for algorithm in [&MHC as &dyn DemosaicAlgorithm, &RI, &ARI, &ARI2] {
+            assert!(gpu.supports(algorithm));
+            gpu.demosaic(algorithm, &input).unwrap();
+        }
         gpu.demosaic(&MHC, &input).unwrap();
-        assert!(gpu.mhc_workspace.lock().unwrap().is_some());
+        // Test the read-only admission query with an existing incompatible cache.
+        // The public setter itself releases the cache before changing mode.
+        gpu.precision = GpuPrecision::Float64;
+        assert!(!gpu.supports(&MHC));
+        assert!(!gpu.supports(&ARI));
         let auto = AutoBackend {
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
@@ -1467,7 +1670,15 @@ mod tests {
         let expected = CpuBackend.demosaic(&ARI, &input).unwrap();
         let actual = auto.demosaic(&ARI, &input).unwrap();
         assert_eq!(auto.name(), "cpu");
-        assert!(auto.gpu.as_ref().unwrap().mhc_workspace.lock().unwrap().is_none());
+        assert!(
+            auto.gpu
+                .as_ref()
+                .unwrap()
+                .mhc_workspace
+                .lock()
+                .unwrap()
+                .is_none()
+        );
         for (a, b) in actual.planes().iter().zip(expected.planes()) {
             assert_eq!(a.data(), b.data());
         }

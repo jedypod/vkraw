@@ -28,7 +28,7 @@ pub(crate) struct Frame<'a> {
     pub blue: &'a Buffer,
 }
 impl ChromaPipelines {
-    pub fn new(device: &Device) -> Self {
+    pub fn new(device: &Device, precision: crate::GpuPrecision) -> Self {
         let layouts = [
             stage_layout(device, &[true, true, false, false, false, false, false]),
             layout(device, 8),
@@ -36,11 +36,33 @@ impl ChromaPipelines {
             layout(device, 4),
             stage_layout(device, &[true, true, true, true, false, false, false]),
         ];
-        let source = |body: &str| format!("{}\n{body}", include_str!("ari2_shared.wgsl"));
+        let source = |body: &str| {
+            super::precision::shader(
+                &format!(
+                    "{}\n{}\n{}\n{body}",
+                    include_str!("ari2_shared.wgsl"),
+                    if precision != crate::GpuPrecision::Float64 {
+                        include_str!("paired.wgsl")
+                    } else {
+                        ""
+                    },
+                    if precision != crate::GpuPrecision::Float64 {
+                        include_str!("statistics_float32.wgsl")
+                    } else {
+                        ""
+                    }
+                ),
+                precision,
+            )
+        };
         let filter = super::mlri::pipelines(
             device,
             &layouts[0],
-            &source(include_str!("ari2_fit.wgsl")),
+            &source(if precision == crate::GpuPrecision::Float64 {
+                include_str!("ari2_fit.wgsl")
+            } else {
+                include_str!("ari2_fit_float32.wgsl")
+            }),
             ["moments", "cache"],
         );
         let evaluate = super::mlri::pipelines(
@@ -52,7 +74,11 @@ impl ChromaPipelines {
         let [reduce_fit] = super::mlri::pipelines(
             device,
             &layouts[4],
-            &source(include_str!("ari2_reduce_fit.wgsl")),
+            &source(if precision == crate::GpuPrecision::Float64 {
+                include_str!("ari2_reduce_fit.wgsl")
+            } else {
+                include_str!("ari2_reduce_fit_float32.wgsl")
+            }),
             ["fit"],
         );
         let finish = super::mlri::pipelines(

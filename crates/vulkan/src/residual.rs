@@ -8,12 +8,14 @@ use std::sync::OnceLock;
 use vkdemosaic_core::image::{BayerImage, Interpolation, RgbImage};
 
 pub(crate) struct ResidualPipelines {
+    precision: crate::GpuPrecision,
     green: OnceLock<super::ari::GreenFilters>,
     chroma: OnceLock<super::ari2::ChromaPipelines>,
     layout: wgpu::BindGroupLayout,
     filter: [wgpu::ComputePipeline; 5],
     ri_filter: [wgpu::ComputePipeline; 4],
     finish: [wgpu::ComputePipeline; 12],
+    finish_full: Option<[wgpu::ComputePipeline; 12]>,
 }
 #[derive(Clone, Copy)]
 struct Stage {
@@ -24,7 +26,7 @@ struct Stage {
     output: usize,
 }
 impl ResidualPipelines {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, precision: crate::GpuPrecision) -> Self {
         let entries: Vec<_> = (0..=8)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -54,7 +56,14 @@ impl ResidualPipelines {
         let filter = super::mlri::pipelines(
             device,
             &layout,
-            include_str!("residual_filter.wgsl"),
+            &super::precision::shader(
+                if precision == crate::GpuPrecision::Float64 {
+                    include_str!("residual_filter.wgsl")
+                } else {
+                    include_str!("residual_filter_float32.wgsl")
+                },
+                precision,
+            ),
             [
                 "moments_horizontal",
                 "fit_models",
@@ -66,7 +75,14 @@ impl ResidualPipelines {
         let ri_filter = super::mlri::pipelines(
             device,
             &layout,
-            include_str!("ri_filter.wgsl"),
+            &super::precision::shader(
+                if precision == crate::GpuPrecision::Float64 {
+                    include_str!("ri_filter.wgsl")
+                } else {
+                    include_str!("ri_filter_float32.wgsl")
+                },
+                precision,
+            ),
             [
                 "moments_horizontal",
                 "fit_models",
@@ -74,11 +90,11 @@ impl ResidualPipelines {
                 "evaluate",
             ],
         );
-        let source = include_str!("residual_finish.wgsl");
+        let source = super::precision::shader(include_str!("residual_finish.wgsl"), precision);
         let finish = super::mlri::pipelines(
             device,
             &layout,
-            source,
+            &source,
             [
                 "initialize",
                 "errors",
@@ -94,13 +110,39 @@ impl ResidualPipelines {
                 "chroma_finish",
             ],
         );
+        let finish_full = (precision == crate::GpuPrecision::Half).then(|| {
+            super::mlri::pipelines(
+                device,
+                &layout,
+                &super::precision::shader(
+                    include_str!("residual_finish.wgsl"),
+                    crate::GpuPrecision::Float32,
+                ),
+                [
+                    "initialize",
+                    "errors",
+                    "criterion_horizontal",
+                    "select_and_refine",
+                    "accumulate",
+                    "combine_ari",
+                    "differences",
+                    "gradients_horizontal",
+                    "gradients_vertical",
+                    "combine_ri",
+                    "chroma_horizontal",
+                    "chroma_finish",
+                ],
+            )
+        });
         Self {
+            precision,
             green: OnceLock::new(),
             chroma: OnceLock::new(),
             layout,
             filter,
             ri_filter,
             finish,
+            finish_full,
         }
     }
     pub(crate) fn execute(
@@ -377,7 +419,7 @@ impl ResidualPipelines {
         });
         let paired = ari.then(|| {
             self.green
-                .get_or_init(|| super::ari::GreenFilters::new(device))
+                .get_or_init(|| super::ari::GreenFilters::new(device, self.precision))
         });
         let paired_groups = paired.map(|p| {
             p.groups(
@@ -449,7 +491,11 @@ impl ResidualPipelines {
                 )
             } else {
                 (
-                    &self.finish[stage.pipeline],
+                    &if !ari || p[5] != 0 {
+                        self.finish_full.as_ref().unwrap_or(&self.finish)
+                    } else {
+                        &self.finish
+                    }[stage.pipeline],
                     if ari && p[5] == 0 {
                         &green_finishes[stage.output]
                     } else {
@@ -490,7 +536,7 @@ impl ResidualPipelines {
             let allocating = backend.profile_allocation_started();
             let chroma = self
                 .chroma
-                .get_or_init(|| super::ari2::ChromaPipelines::new(device));
+                .get_or_init(|| super::ari2::ChromaPipelines::new(device, self.precision));
             backend.record_profile_allocation(allocating);
             chroma.encode(
                 backend,

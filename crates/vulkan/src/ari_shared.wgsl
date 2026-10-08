@@ -15,3 +15,7 @@ fn channel(p:vec2<i32>)->u32 {
 }
 fn step()->vec2<i32> {return select(vec2(1,0),vec2(0,1),params.direction==1);}
 fn on_line(p:vec2<i32>)->bool {let c=channel(p);return select(c==params.color,channel(p+step())==params.color,c==1);}
+
+// Vulkan dispatch admission proves width < 2^31. Keep this runtime value in
+// compensated arithmetic so WGSL reassociation cannot erase rounding errors.
+fn compensating_one()->f32 {return bitcast<f32>(0x3f800000u | (params.width>>31));}
