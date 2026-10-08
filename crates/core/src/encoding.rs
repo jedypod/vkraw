@@ -264,10 +264,14 @@ fn write_image<'a, C: WritableChannels<'a>>(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".vkdemosaic-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".vkdemosaic-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temporary = builder.tempfile_in(parent)?;
     {
         let mut buffered = BufWriter::with_capacity(1024 * 1024, temporary.as_file_mut());
         let headers = output.write().infer_meta_data();

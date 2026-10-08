@@ -291,3 +291,40 @@ fn every_new_algorithm_converts_a_dng_and_records_its_name() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn atomic_exr_creation_respects_umask_for_new_and_overwritten_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let source = d.path().join("frame.DNG");
+    for (mask, expected) in [("022", 0o644), ("027", 0o640)] {
+        let output = d.path().join(format!("{mask}.exr"));
+        for overwrite in [false, true] {
+            let mut command = Command::new("sh");
+            command
+                .arg("-c")
+                .arg(format!("umask {mask}\nexec \"$@\""))
+                .arg("vkdemosaic")
+                .arg(env!("CARGO_BIN_EXE_vkdemosaic"))
+                .arg(&source)
+                .arg("-o")
+                .arg(&output)
+                .args(["--backend", "cpu", "--compression", "piz"]);
+            if overwrite {
+                command.arg("--overwrite");
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                expected
+            );
+        }
+    }
+}
