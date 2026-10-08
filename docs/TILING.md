@@ -83,7 +83,11 @@ incompatible workspace releases the old cache before replacement. Accumulators
 and estimates are explicitly initialized; pressure can evict idle storage.
 Admission rechecks idle-cache eviction after waiting for active frames to finish.
 Unknown-size frames release the previous idle cache before reserving the whole
-budget exclusively; that reservation also covers cache created by the frame.
+budget exclusively for decoding. After decode the lease is atomically reduced
+to the resolved host/codec bytes and shared workspace, allowing following
+known-size frames to overlap processing and encoding. Its frame count remains
+charged until output completes. Another unknown-size decode still waits for all
+active frames, since its allocation cannot be predicted safely.
 ARI2 compatibility checks both image-pixel and extended-row capacities. Changing
 from a square frame to a wider, shorter frame can increase `(width+6)*(height+6)`
 even when pixel count and total reserved bytes decrease. Such a change releases
@@ -97,7 +101,9 @@ the final EXR still uses the existing atomic publication path.
 
 Tiling does not stream raw decode, colour processing or EXR output: full-size host
 mosaic/RGB planes remain necessary. Extremely large images or very small budgets
-can still fail admission. Unknown raw dimensions still reserve the entire budget
+can still fail admission. DNG/CR3/CR2/NEF/ARW sensor dimensions are probed from
+metadata, including decoder row-layout corrections, without dummy decoding or
+preview estimates. Legacy/unhandled raw layouts still reserve the entire budget
 exclusively during decode. Larger adaptive halos repeat more work; small tile
 budgets can cost substantial throughput. These costs require measurement on the
 target GPU and camera frames.

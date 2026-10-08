@@ -216,10 +216,20 @@ are protected without `--overwrite`; failed writes remove temporary files.
 
 Decode, processing, and encoding overlap through bounded queues. A frame's
 reservation lasts until writing completes. Automatic memory sizing and the eight-frame default limit apply together.
+`--max-inflight` counts frames across all three stages and their queues. Decoded
+frames can wait in RAM while one frame uses the shared demosaic workspace and
+another is encoded; it does not request simultaneous GPU demosaics. Frame status
+lines report completed writes; the final peak frame count shows actual admission.
+See [measured pipeline overlap](docs/PIPELINE_PERFORMANCE.md) for repeated
+mixed-format Vulkan batches, memory figures and output parity checks.
 `--memory-limit auto` reserves 20% host-memory headroom and observes cgroup
 limits; numeric values such as `4GiB` remain hard caps. Estimates cover source storage,
 decoder samples, planar processing buffers, algorithm scratch, and codec allowances.
-Unknown dimensions reserve the whole budget exclusively. Oversized demosaic
+Sensor dimensions are probed from DNG, CR3, CR2, NEF and ARW metadata without
+decoding pixel data. Unhandled layouts reserve the whole budget exclusively for
+decode, then release unused bytes and exclusivity once their actual size is known.
+Consecutive unhandled layouts can still drain the pipeline before each decode.
+Oversized demosaic
 workspaces automatically use sequential halo tiles on CPU or Vulkan, retaining
 the current precision and measured photosites. Binding/dispatch limits also
 trigger GPU tiling. NVIDIA auto sizing uses available VRAM with 10% of total

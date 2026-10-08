@@ -12,7 +12,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -20,6 +20,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[cfg(test)]
+#[path = "../../../tests/support/dng.rs"]
+mod test_dng;
 
 #[derive(Debug, Clone)]
 pub struct Job {
@@ -90,6 +94,40 @@ struct Lease {
     bytes: usize,
     exclusive: bool,
     workspace: usize,
+}
+impl Lease {
+    /// End unknown-size decode exclusivity without dropping frame admission.
+    /// The decoder still owns the sole lease, so storage can be reclassified
+    /// from a full-budget reservation to host bytes and one shared workspace.
+    fn resolve_exclusive(&mut self, bytes: usize, workspace: usize) -> Result<()> {
+        ensure!(self.exclusive, "frame reservation is not exclusive");
+        ensure!(workspace <= bytes, "workspace exceeds frame reservation");
+        ensure!(
+            bytes <= self.bytes + self.workspace,
+            "resolved frame exceeds its decode reservation"
+        );
+        let mut s = self.budget.state.lock().unwrap();
+        let host = bytes - workspace;
+        ensure!(
+            host <= s.bytes.saturating_sub(workspace.max(s.cache_bytes)),
+            "resolved frame and retained cache exceed the decode reservation"
+        );
+        let previous = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
+        let count = s.workspaces.get_mut(&self.workspace).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            s.workspaces.remove(&self.workspace);
+        }
+        *s.workspaces.entry(workspace).or_default() += 1;
+        let retained = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
+        s.bytes = s.bytes - self.bytes - previous + host + retained;
+        s.exclusive = false;
+        self.bytes = host;
+        self.workspace = workspace;
+        self.exclusive = false;
+        self.budget.changed.notify_all();
+        Ok(())
+    }
 }
 impl Budget {
     fn set_cache(&self, bytes: usize) {
@@ -358,7 +396,26 @@ pub fn run_with_progress(
     settings: &ExrSettings,
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
+    on_frame: impl FnMut(&FrameReport),
+) -> Result<BatchReport> {
+    run_with_progress_and_probe(
+        jobs,
+        options,
+        settings,
+        schedule,
+        backend,
+        on_frame,
+        raw::probe,
+    )
+}
+fn run_with_progress_and_probe(
+    jobs: &[Job],
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
     mut on_frame: impl FnMut(&FrameReport),
+    probe: impl Fn(&Path) -> Result<Option<Size>> + Send,
 ) -> Result<BatchReport> {
     ensure!(
         settings.parallel_blocks != Some(0),
@@ -405,7 +462,7 @@ pub fn run_with_progress(
                 let decoded = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     let file_bytes = usize::try_from(std::fs::metadata(&job.input)?.len())?;
-                    let size = raw::probe(&job.input)?;
+                    let size = probe(&job.input)?;
                     let (frame_settings, bytes) = match size {
                         Some(size) => resolve_frame_settings(
                             size,
@@ -438,12 +495,11 @@ pub fn run_with_progress(
                                 .workspace_bytes
                                 .min(bytes)
                         } else {
-                            // Unknown-size frames hold the entire budget
-                            // exclusively. That ceiling already covers any
-                            // compute cache created while developing them.
+                            // Unknown-size decode reserves the whole ceiling,
+                            // then resolves its lease before entering processing.
                             schedule.memory_limit
                         };
-                    let lease = decode_budget.acquire_workspace_with_cache(
+                    let mut lease = decode_budget.acquire_workspace_with_cache(
                         bytes,
                         shared,
                         size.is_none(),
@@ -459,14 +515,30 @@ pub fn run_with_progress(
                         options,
                         &frame_settings,
                         schedule,
-                        1,
+                        jobs.len().min(schedule.max_inflight),
                         backend,
                     )?;
                     ensure!(
                         actual <= lease.bytes + lease.workspace,
                         "decoded frame requires {actual} bytes; admitted estimate was {}",
-                        lease.bytes
+                        lease.bytes + lease.workspace
                     );
+                    if size.is_none() {
+                        let overhead =
+                            overhead(frame.mosaic.size(), file_bytes, options, &frame_settings)?;
+                        let limited = MemoryLimitedBackend {
+                            inner: backend,
+                            workspace_limit: actual.saturating_sub(overhead),
+                        };
+                        let shared = if options.raw_bayer.is_some() {
+                            0
+                        } else {
+                            limited
+                                .resources(frame.mosaic.size(), options.algorithm)?
+                                .workspace_bytes
+                        };
+                        lease.resolve_exclusive(actual, shared)?;
+                    }
                     let workspace_limit = schedule
                         .memory_limit
                         .min(lease.bytes + lease.workspace)
@@ -918,6 +990,164 @@ mod tests {
         drop(frame);
         assert_eq!(b.state.lock().unwrap().bytes, 100);
         assert_eq!(b.state.lock().unwrap().count, 0);
+    }
+    #[test]
+    fn resolving_exclusive_decode_allows_known_frames_to_overlap() {
+        // RGB unknown frames initially classify the whole ceiling as workspace;
+        // raw Bayer frames reserve it as host storage. Both must release it.
+        for initial_workspace in [0, 120] {
+            let b = budget(120, 8);
+            let mut unknown = b.acquire_workspace(120, initial_workspace, true).unwrap();
+            unknown.resolve_exclusive(70, 50).unwrap();
+            let known = b.acquire_workspace(100, 80, false).unwrap();
+            let s = b.state.lock().unwrap();
+            assert_eq!((s.bytes, s.count, s.exclusive), (120, 2, false));
+            drop(s);
+            drop(known);
+            assert_eq!(b.state.lock().unwrap().bytes, 70);
+            b.set_cache(50);
+            drop(unknown);
+            assert_eq!(b.state.lock().unwrap().bytes, 50);
+            b.set_cache(0);
+            assert_eq!(b.state.lock().unwrap().bytes, 0);
+        }
+    }
+    #[test]
+    fn resolving_exclusive_decode_preserves_caps_and_releases_waiters() {
+        let b = budget(120, 8);
+        let mut unknown = b.acquire_workspace(120, 120, true).unwrap();
+        assert!(unknown.resolve_exclusive(121, 50).is_err());
+        assert!(unknown.resolve_exclusive(70, 71).is_err());
+        assert!(b.state.lock().unwrap().exclusive);
+        let shared = b.clone();
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let lease = shared.acquire_workspace(100, 80, false).unwrap();
+            tx.send(()).unwrap();
+            lease
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        unknown.resolve_exclusive(70, 50).unwrap();
+        let admitted = rx.recv_timeout(Duration::from_secs(1));
+        // Ensure a failed regression does not leave a hung thread.
+        b.cancel.store(true, Ordering::Relaxed);
+        b.changed.notify_all();
+        let joined = waiter.join();
+        admitted.expect("resolved decode kept later admission blocked");
+        drop(joined.unwrap());
+        assert!(unknown.resolve_exclusive(70, 50).is_err());
+        drop(unknown);
+        assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    #[test]
+    fn resolving_exclusive_decode_keeps_retained_cache_charged() {
+        let b = budget(120, 8);
+        let mut unknown = b.acquire_workspace(120, 120, true).unwrap();
+        b.set_cache(100);
+        assert!(unknown.resolve_exclusive(80, 20).is_err());
+        assert!(b.state.lock().unwrap().exclusive);
+        unknown.resolve_exclusive(70, 50).unwrap();
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        drop(unknown);
+        assert_eq!(b.state.lock().unwrap().bytes, 100);
+        b.set_cache(0);
+        assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    #[test]
+    fn unknown_decode_resolves_before_later_known_frames_are_processed() {
+        struct GatedBackend {
+            reached: Mutex<bool>,
+            changed: Condvar,
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl ComputeBackend for GatedBackend {
+            fn name(&self) -> &'static str {
+                "gated-cpu"
+            }
+            fn supports(&self, _: &dyn crate::backend::DemosaicAlgorithm) -> bool {
+                true
+            }
+            fn working_bytes(
+                &self,
+                size: Size,
+                algorithm: &dyn crate::backend::DemosaicAlgorithm,
+            ) -> Result<usize> {
+                CpuBackend.working_bytes(size, algorithm)
+            }
+            fn demosaic(
+                &self,
+                algorithm: &dyn crate::backend::DemosaicAlgorithm,
+                input: &crate::image::BayerImage<crate::image::Interpolation>,
+            ) -> Result<crate::image::RgbImage<crate::image::Interpolation>> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    // Reaching the third probe proves frame 2 was already
+                    // decoded/admitted while frame 1 remained in processing.
+                    let (reached, _) = self
+                        .changed
+                        .wait_timeout_while(
+                            self.reached.lock().unwrap(),
+                            Duration::from_secs(5),
+                            |reached| !*reached,
+                        )
+                        .unwrap();
+                    ensure!(
+                        *reached,
+                        "unknown-size lease serialized the batch through output"
+                    );
+                }
+                CpuBackend.demosaic(algorithm, input)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let jobs: Vec<_> = (0..3)
+            .map(|index| {
+                let input = dir.path().join(format!("{index}.DNG"));
+                std::fs::write(&input, test_dng::fixture()).unwrap();
+                Job {
+                    input,
+                    output: dir.path().join(format!("{index}.exr")),
+                }
+            })
+            .collect();
+        let backend = GatedBackend {
+            reached: Mutex::new(false),
+            changed: Condvar::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let limit = 64 * 1024 * 1024;
+        let batch = run_with_progress_and_probe(
+            &jobs,
+            &DevelopOptions::default(),
+            &ExrSettings::default(),
+            &ScheduleOptions {
+                memory_limit: limit,
+                memory_policy: MemoryPolicy::Fixed(limit),
+                max_inflight: 3,
+                threads: 2,
+                ..Default::default()
+            },
+            &backend,
+            |_| {},
+            |path| {
+                if path == jobs[0].input {
+                    return Ok(None);
+                }
+                if path == jobs[2].input {
+                    *backend.reached.lock().unwrap() = true;
+                    backend.changed.notify_all();
+                }
+                raw::probe(path)
+            },
+        )
+        .unwrap();
+        assert!(
+            batch.frames.iter().all(|frame| frame.result.is_ok()),
+            "{:?}",
+            batch.frames
+        );
+        assert!(batch.peak_inflight >= 2 && batch.peak_inflight <= 3);
+        assert!(batch.peak_reserved_bytes <= limit);
+        assert!(jobs.iter().all(|job| job.output.is_file()));
     }
     #[test]
     fn queued_frames_share_one_processing_workspace() {

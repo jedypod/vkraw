@@ -87,7 +87,11 @@ struct Cli {
     gpu_precision: vkdemosaic_core::backend::GpuPrecision,
     #[arg(long, value_parser=inputs::memory_policy, conflicts_with="raw_bayer", help="GPU budget: auto leaves 10% of VRAM free, or a fixed byte cap")]
     gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
-    #[arg(long, default_value_t = 8)]
+    #[arg(
+        long,
+        default_value_t = 8,
+        help = "Maximum admitted frames across decode, processing, encoding and queues; also bounded by memory"
+    )]
     max_inflight: usize,
     #[arg(long, help = "CPU workers; default uses all available logical threads")]
     threads: Option<usize>,

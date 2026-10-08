@@ -248,8 +248,48 @@ backpressure and changing availability. Regression checks cover a decoder waitin
 when the last active frame finishes: the idle cache must be released and both
 known-size and exclusive unknown-size admissions must resume. Exclusive unknown
 reservations also cover newly retained cache without exceeding the ceiling.
+Metadata regressions distinguish preview/sensor IFDs, CR3 raw-track selection,
+CR2 JPEG headers and double-line layouts, NEF D100 rows and ARW1's extra rows.
+They do not need camera data or allocate full sensor samples. A metadata-only DNG
+with its pixel strip removed also verifies content-based decoder selection.
+Unknown decode leases must release unused bytes/exclusivity, retain cache charges,
+wake blocked admissions and preserve frame/memory caps. A gated pipeline test
+requires later frames to decode while an initially unknown frame is processing.
 Run these checks with
 `cargo test -p vkdemosaic-core --lib scheduling --release --locked`.
+Run metadata fixtures with
+`cargo test -p vkdemosaic-core --lib raw::dimensions --release --locked`
+and `cargo test -p vkdemosaic-core --test raw_dng --release --locked`.
+Optionally audit an external camera directory against full decoded dimensions:
+
+```sh
+VKDEMOSAIC_RAW_DATASET=/path/to/raw-dataset \
+  cargo test -p vkdemosaic-core --test raw_dimensions --release --locked -- --nocapture
+```
+
+The camera audit is opt-in and fails for missing data, decode errors or probe
+mismatches. Camera inputs and benchmark EXRs remain outside Git. For throughput
+checks, compare repeated identical Vulkan batches with `--max-inflight 1` and `8`
+under the same numeric budget, algorithm, worker count and EXR settings. Require
+an actual Vulkan adapter, compare lossless float EXR pixels, and record wall time,
+peak RSS and the final reserved bytes/frame count; completion lines alone do not
+establish overlap or GPU throughput.
+`tests/benchmark_batch.py` automates three rotated-order repetitions of a retained
+baseline at eight in flight, the candidate at one, and the candidate at eight.
+It requires Linux `wait4`, native Python OpenEXR/numpy, explicit Vulkan execution
+and identical pixels/processing metadata (float PIZ by default). Optional
+`--compression dwaa --sample-type half` uses the normal CLI output settings.
+It records executable hashes,
+commands, stage timings, wall-time medians, peak RSS and reservations in its output
+directory, which must be outside Git. Example:
+
+```sh
+python tests/benchmark_batch.py \
+  --baseline /path/to/previous-vkdemosaic --candidate /path/to/new-vkdemosaic \
+  --output-dir /path/to/benchmark-output \
+  /path/to/raw1.cr3 /path/to/raw2.nef /path/to/raw3.arw /path/to/raw4.cr2
+```
+
 GPU tests alternate shapes, CFA patterns
 and algorithms, verify allocation-free compatible reuse and explicit eviction,
 and preserve constrained tile/CPU-fallback checks. MHC reuses compatible capacity
