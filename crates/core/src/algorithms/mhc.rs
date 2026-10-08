@@ -32,47 +32,89 @@ impl DemosaicAlgorithm for Mhc {
             .zip(blue.data_mut().par_chunks_mut(width))
             .enumerate()
             .for_each(|(y, ((r, g), b))| {
-                for x in 0..width {
-                    let center = y * width + x;
-                    // Interior taps use direct offsets; only the two-pixel border reflects.
-                    let interior = x >= 2 && x + 2 < width && y >= 2 && y + 2 < size.height;
+                let colors = [input.pattern.channel(0, y), input.pattern.channel(1, y)];
+                let reflected = |x| {
                     let w = input.plane.window(x, y);
-                    let at = |dx: isize, dy: isize| {
-                        if interior {
-                            input.samples()[(center as isize + dy * width as isize + dx) as usize]
-                        } else {
-                            w.at(dx, dy)
-                        }
-                    };
-                    let here = at(0, 0);
-                    let h = at(-1, 0) + at(1, 0);
-                    let v = at(0, -1) + at(0, 1);
-                    let diagonal = at(-1, -1) + at(1, -1) + at(-1, 1) + at(1, 1);
-                    let far_h = at(-2, 0) + at(2, 0);
-                    let far_v = at(0, -2) + at(0, 2);
-                    let color = input.pattern.channel(x, y);
-                    let rgb = if color == 1 {
-                        let common = 5. * here - diagonal;
-                        let row = (common - far_h + 0.5 * far_v + 4. * h) * 0.125;
-                        let column = (common - far_v + 0.5 * far_h + 4. * v) * 0.125;
-                        if input.pattern.channel(x + 1, y) == 0 {
-                            [row, here, column]
-                        } else {
-                            [column, here, row]
-                        }
-                    } else {
-                        let delta = here - (far_h + far_v) * 0.25;
-                        let green = (h + v) * 0.25 + 0.5 * delta;
-                        let other = diagonal * 0.25 + 0.75 * delta;
-                        if color == 0 {
-                            [here, green, other]
-                        } else {
-                            [other, green, here]
-                        }
-                    };
-                    [r[x], g[x], b[x]] = rgb;
+                    reconstruct(
+                        [
+                            w.at(0, 0),
+                            w.at(-1, 0) + w.at(1, 0),
+                            w.at(0, -1) + w.at(0, 1),
+                            w.at(-1, -1) + w.at(1, -1) + w.at(-1, 1) + w.at(1, 1),
+                            w.at(-2, 0) + w.at(2, 0),
+                            w.at(0, -2) + w.at(0, 2),
+                        ],
+                        colors[x & 1],
+                        colors[(x + 1) & 1] == 0,
+                    )
+                };
+                if width < 5 || y < 2 || y + 2 >= size.height {
+                    for x in 0..width {
+                        [r[x], g[x], b[x]] = reflected(x);
+                    }
+                    return;
                 }
+                for x in [0, 1, width - 2, width - 1] {
+                    [r[x], g[x], b[x]] = reflected(x);
+                }
+                // Fixed-width windows remove per-tap signed offsets, bounds
+                // checks and border dispatch from every interior pixel.
+                let rows = std::array::from_fn::<_, 5, _>(|i| {
+                    let start = (y + i - 2) * width;
+                    input.samples()[start..start + width].windows(5)
+                });
+                let [top, up, middle, down, bottom] = rows;
+                let taps = top.zip(up).zip(middle).zip(down).zip(bottom);
+                r[2..width - 2]
+                    .iter_mut()
+                    .zip(&mut g[2..width - 2])
+                    .zip(&mut b[2..width - 2])
+                    .zip(taps)
+                    .enumerate()
+                    .for_each(
+                        |(x, (((r, g), b), ((((top, up), middle), down), bottom)))| {
+                            [*r, *g, *b] = reconstruct(
+                                [
+                                    middle[2],
+                                    middle[1] + middle[3],
+                                    up[2] + down[2],
+                                    up[1] + up[3] + down[1] + down[3],
+                                    middle[0] + middle[4],
+                                    top[2] + bottom[2],
+                                ],
+                                colors[x & 1],
+                                colors[(x + 1) & 1] == 0,
+                            );
+                        },
+                    );
             });
         RgbImage::from_planes([red, green, blue])
+    }
+}
+
+#[inline]
+fn reconstruct(
+    [here, h, v, diagonal, far_h, far_v]: [f32; 6],
+    color: usize,
+    red_row: bool,
+) -> [f32; 3] {
+    if color == 1 {
+        let common = 5. * here - diagonal;
+        let row = (common - far_h + 0.5 * far_v + 4. * h) * 0.125;
+        let column = (common - far_v + 0.5 * far_h + 4. * v) * 0.125;
+        if red_row {
+            [row, here, column]
+        } else {
+            [column, here, row]
+        }
+    } else {
+        let delta = here - (far_h + far_v) * 0.25;
+        let green = (h + v) * 0.25 + 0.5 * delta;
+        let other = diagonal * 0.25 + 0.75 * delta;
+        if color == 0 {
+            [here, green, other]
+        } else {
+            [other, green, here]
+        }
     }
 }
