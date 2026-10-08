@@ -6,6 +6,62 @@ use vkdemosaic_core::{
 };
 use vkdemosaic_vulkan::{AutoBackend, GpuPrecision, VulkanBackend};
 #[test]
+fn mhc_large_download_preserves_pixels_across_worker_counts() {
+    let gpu = match VulkanBackend::new() {
+        Ok(g) => g,
+        Err(e) => {
+            assert!(
+                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                "{e:#}"
+            );
+            eprintln!("Vulkan test skipped: {e:#}");
+            return;
+        }
+    };
+    // Both frames exceed the parallel-copy threshold; odd shapes and changing
+    // CFA exercise retained capacity and the final partial copy chunk.
+    for (size, pattern) in [
+        (Size::new(1025, 513).unwrap(), BayerPattern::Grbg),
+        (Size::new(1031, 509).unwrap(), BayerPattern::Gbrg),
+    ] {
+        let input = transfer::encode_bayer(
+            BayerImage::new(
+                Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37. - 0.2),
+                pattern,
+            )
+            .unwrap(),
+            &SRGB,
+        );
+        let cpu = CpuBackend.demosaic(&MHC, &input).unwrap();
+        let mut reference = None;
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let actual = pool.install(|| gpu.demosaic(&MHC, &input)).unwrap();
+            for ((actual, expected), channel) in actual.planes().iter().zip(cpu.planes()).zip(0..) {
+                for (i, (&a, &b)) in actual.data().iter().zip(expected.data()).enumerate() {
+                    assert!((a - b).abs() < 1e-5 * b.abs().max(1.));
+                    if pattern.channel(i % size.width, i / size.width) == channel {
+                        assert_eq!(a.to_bits(), input.samples()[i].to_bits());
+                    }
+                }
+            }
+            let bits: Vec<_> = actual
+                .planes()
+                .iter()
+                .flat_map(|p| p.data().iter().map(|v| v.to_bits()))
+                .collect();
+            if let Some(expected) = &reference {
+                assert_eq!(&bits, expected);
+            } else {
+                reference = Some(bits);
+            }
+        }
+    }
+}
+#[test]
 fn cpu_fallback_without_adapter() {
     let auto = AutoBackend::cpu_only();
     assert!(auto.supports(&GDWI));

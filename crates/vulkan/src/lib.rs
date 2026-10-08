@@ -6,10 +6,12 @@ mod mhc;
 mod mlri;
 mod precision;
 mod profile;
+mod readback;
 mod residual;
 mod workspace;
 use anyhow::{Context, Result, ensure};
 pub use profile::{BenchmarkProfile, StageTiming};
+use rayon::prelude::*;
 use std::{
     sync::{
         Mutex, OnceLock,
@@ -648,21 +650,10 @@ impl VulkanBackend {
         }
         let copying = Instant::now();
         let mapped = readback.slice(..bytes * 3).get_mapped_range();
-        let mut output = Vec::with_capacity(3);
-        for plane in mapped.chunks_exact(bytes as usize) {
-            // Mapped storage is four-byte aligned. A bulk copy avoids scalar
-            // loads across the mapped PCIe allocation on little-endian hosts.
-            #[cfg(target_endian = "little")]
-            let data = bytemuck::cast_slice::<u8, f32>(plane).to_vec();
-            #[cfg(target_endian = "big")]
-            let data = plane
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|v| f32::from_le_bytes(*v))
-                .collect();
-            output.push(Plane::new(size, data)?);
-        }
+        let output: Result<Vec<_>> = mapped
+            .par_chunks_exact(bytes as usize)
+            .map(|plane| Plane::new(size, readback::copy_plane(plane)))
+            .collect();
         drop(mapped);
         readback.unmap();
         if self.profiling
@@ -671,7 +662,7 @@ impl VulkanBackend {
             frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
         }
         let image = RgbImage::from_planes(
-            output
+            output?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("GPU plane count mismatch"))?,
         )?;
