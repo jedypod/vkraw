@@ -641,13 +641,16 @@ fn run_with_progress_and_probe(
                             &frame.metadata,
                             frame.output_gamut.as_ref(),
                         ),
-                        develop::DevelopedPixels::Bayer { plane, .. } => encoding::write_bayer(
-                            &job.output,
-                            plane,
-                            frame.crop,
-                            &frame_settings,
-                            &frame.metadata,
-                        ),
+                        develop::DevelopedPixels::Bayer { plane, pattern } => {
+                            encoding::write_bayer(
+                                &job.output,
+                                plane,
+                                *pattern,
+                                frame.crop,
+                                &frame_settings,
+                                &frame.metadata,
+                            )
+                        }
                     })
                 });
                 match result {

@@ -257,13 +257,41 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
         assert!(log.contains("4 in flight") && log.contains("demosaic 0.000ms"));
         assert!(!log.contains("Vulkan adapter"));
         let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
-        assert_eq!(decoded.layer_data.channel_data.list.len(), 1);
+        assert_eq!(decoded.layer_data.channel_data.list.len(), 3);
         assert!(match &decoded.layer_data.channel_data.list[0].sample_data {
             exr::prelude::FlatSamples::F16(_) => precision == "half",
             exr::prelude::FlatSamples::F32(_) => precision == "float",
             _ => false,
         });
+        let attributes = &decoded.layer_data.attributes.other;
+        assert_eq!(
+            attributes[&exr::prelude::Text::from("vkdemosaic/white-balance")],
+            exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from("bypass"))
+        );
     }
+    let source = d.path().join("frame.DNG");
+    let output = d.path().join("balanced.exr");
+    let result = run(&[
+        "--bayer".as_ref(),
+        "-w".as_ref(),
+        "2 1 1.5".as_ref(),
+        source.as_os_str(),
+        "-o".as_ref(),
+        output.as_os_str(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
+    let attributes = &decoded.layer_data.attributes.other;
+    assert_eq!(
+        attributes[&exr::prelude::Text::from("vkdemosaic/white-balance")],
+        exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from(
+            "Gains([2.0, 1.0, 1.5])"
+        ))
+    );
 }
 
 #[test]

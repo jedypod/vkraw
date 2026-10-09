@@ -3,9 +3,10 @@
 mod dng;
 use vkdemosaic_core::{
     backend::{ComputeBackend, DemosaicAlgorithm},
+    color::camera::WhiteBalance,
     develop::{self, CropMode, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
-    image::{BayerImage, Interpolation, Plane, Rect, RgbImage, Size},
+    image::{BayerImage, BayerPattern, Interpolation, Plane, Rect, RgbImage, Size},
     raw,
 };
 struct UnusedBackend;
@@ -36,11 +37,12 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
         for crop in [CropMode::Full, CropMode::ActiveArea] {
             let mut raw = raw::load(&source).unwrap();
             let expected = raw.mosaic.samples().to_vec();
-            // Default as-shot processing would fail without these gains.
+            // As-shot balancing would fail without these gains; None bypasses it.
             raw.metadata.as_shot_gains = None;
             raw.metadata.tags.clear();
             let options = DevelopOptions {
                 bayer: true,
+                white_balance: WhiteBalance::None,
                 crop,
                 ..Default::default()
             };
@@ -56,7 +58,7 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                 }
             );
             assert!(frame.demosaic_time.is_zero() && frame.color_time.is_zero());
-            let DevelopedPixels::Bayer { plane, .. } = frame.pixels else {
+            let DevelopedPixels::Bayer { plane, pattern } = frame.pixels else {
                 panic!("expected Bayer")
             };
             assert_eq!(plane.data(), expected);
@@ -75,43 +77,92 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                 )
                 .unwrap();
                 let path = dir.path().join("raw.exr");
-                encoding::write_bayer(&path, &plane, frame.crop, &settings, &frame.metadata)
-                    .unwrap();
+                encoding::write_bayer(
+                    &path,
+                    &plane,
+                    pattern,
+                    frame.crop,
+                    &settings,
+                    &frame.metadata,
+                )
+                .unwrap();
                 let decoded = exr::prelude::read_first_flat_layer_from_file(&path).unwrap();
-                assert_eq!(decoded.layer_data.channel_data.list.len(), 1);
-                let channel = &decoded.layer_data.channel_data.list[0];
-                assert_eq!(channel.name.to_string(), "Y");
-                let values: Vec<f32> = match &channel.sample_data {
-                    exr::prelude::FlatSamples::F16(v) => {
-                        assert_eq!(sample_type, ExrSampleType::Half);
-                        v.iter().map(|v| v.to_f32()).collect()
-                    }
-                    exr::prelude::FlatSamples::F32(v) => {
-                        assert_eq!(sample_type, ExrSampleType::Float);
-                        v.clone()
-                    }
-                    _ => panic!("unexpected channel type"),
-                };
+                let list = &decoded.layer_data.channel_data.list;
+                assert_eq!(list.len(), 3);
+                let values: Vec<Vec<f32>> = list
+                    .iter()
+                    .zip(["B", "G", "R"])
+                    .map(|(channel, name)| {
+                        assert_eq!(channel.name.to_string(), name);
+                        match &channel.sample_data {
+                            exr::prelude::FlatSamples::F16(v) => {
+                                assert_eq!(sample_type, ExrSampleType::Half);
+                                v.iter().map(|v| v.to_f32()).collect()
+                            }
+                            exr::prelude::FlatSamples::F32(v) => {
+                                assert_eq!(sample_type, ExrSampleType::Float);
+                                v.clone()
+                            }
+                            _ => panic!("unexpected channel type"),
+                        }
+                    })
+                    .collect();
                 for y in 0..frame.crop.height {
                     for x in 0..frame.crop.width {
                         let v = plane.get(x + frame.crop.x, y + frame.crop.y);
-                        assert_eq!(
-                            values[y * frame.crop.width + x],
-                            if sample_type == ExrSampleType::Half {
+                        let site = pattern.channel(x + frame.crop.x, y + frame.crop.y);
+                        for (slot, channel) in [(2, 0), (1, 1), (0, 2)] {
+                            // Channels are stored alphabetically: B, G, R.
+                            let got = values[slot][y * frame.crop.width + x];
+                            let expected = if channel != site {
+                                0.
+                            } else if sample_type == ExrSampleType::Half {
                                 exr::prelude::f16::from_f32(v).to_f32()
                             } else {
                                 v
-                            }
-                        );
+                            };
+                            assert_eq!(got, expected);
+                        }
                     }
                 }
                 if let Some(python) = std::env::var_os("VKDEMOSAIC_OPENEXR_PYTHON") {
-                    let status = std::process::Command::new(python).args(["-c", "import OpenEXR,numpy as np,sys; f=OpenEXR.File(sys.argv[1]); p=f.channels()['Y'].pixels; assert p.dtype==np.dtype(sys.argv[2]); assert p.size==int(sys.argv[3])"])
-                        .arg(&path).arg(if sample_type == ExrSampleType::Half { "float16" } else { "float32" }).arg(values.len().to_string()).status().unwrap();
+                    let status = std::process::Command::new(python).args(["-c", "import OpenEXR,numpy as np,sys; f=OpenEXR.File(sys.argv[1]); p=f.channels()['G'].pixels; assert p.dtype==np.dtype(sys.argv[2]); assert p.size==int(sys.argv[3])"])
+                        .arg(&path).arg(if sample_type == ExrSampleType::Half { "float16" } else { "float32" }).arg(values[0].len().to_string()).status().unwrap();
                     assert!(status.success());
                 }
                 std::fs::remove_file(path).unwrap();
             }
+        }
+    }
+}
+#[test]
+fn bayer_export_applies_white_balance_only_when_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("fixture.DNG");
+    std::fs::write(&source, dng::fixture()).unwrap();
+    let raw = raw::load(&source).unwrap();
+    let expected = raw.mosaic.samples().to_vec();
+    let pattern = raw.mosaic.pattern;
+    let size = raw.mosaic.size();
+    let gains = [2., 1., 1.5];
+    let options = DevelopOptions {
+        bayer: true,
+        crop: CropMode::Full,
+        white_balance: WhiteBalance::Gains(gains),
+        ..Default::default()
+    };
+    let frame = develop::develop(raw, &options, &UnusedBackend).unwrap();
+    assert_eq!(
+        frame.metadata["rgb-gains"],
+        format!("{:?}", [2f32, 1., 1.5])
+    );
+    let DevelopedPixels::Bayer { plane, .. } = frame.pixels else {
+        panic!("expected Bayer")
+    };
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let gain = gains[pattern.channel(x, y)] as f32;
+            assert_eq!(plane.get(x, y), expected[y * size.width + x] * gain);
         }
     }
 }
@@ -126,6 +177,7 @@ fn half_storage_requires_finite_range() {
         encoding::write_bayer(
             &output,
             &plane,
+            BayerPattern::Rggb,
             Rect::full(plane.size()),
             &ExrSettings::default(),
             &Metadata::new()
@@ -136,6 +188,7 @@ fn half_storage_requires_finite_range() {
     encoding::write_bayer(
         &output,
         &plane,
+        BayerPattern::Rggb,
         Rect::full(plane.size()),
         &ExrSettings {
             sample_type: ExrSampleType::Float,

@@ -97,9 +97,15 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
                 frame.output_gamut.as_ref(),
             )
             .unwrap(),
-            DevelopedPixels::Bayer { plane } => {
-                encoding::write_bayer(&path, plane, frame.crop, &settings, &frame.metadata).unwrap()
-            }
+            DevelopedPixels::Bayer { plane, pattern } => encoding::write_bayer(
+                &path,
+                plane,
+                *pattern,
+                frame.crop,
+                &settings,
+                &frame.metadata,
+            )
+            .unwrap(),
         }
         let decoded = exr::prelude::read_first_flat_layer_from_file(&path).unwrap();
         let attributes = &decoded.layer_data.attributes.other;

@@ -215,7 +215,7 @@ Kelvin; temperature accepts 2000–50000 K, and `k` or `K` is optional. Explicit
 gains must be finite and positive and normalize green to one. Quote gains
 separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
 white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
-ART Blend highlight reconstruction defaults on; `--highlight off` disables it.
+ART Blend highlight reconstruction defaults on; `-h off` (`--highlight off`) disables it.
 Use `--highlight opposed` for darktable's **inpaint opposed** method on linear
 Bayer data before demosaicing. It estimates clipped samples from opposing color
 channels and nearby unclipped chrominance, using the selected white balance for
@@ -270,10 +270,14 @@ standard EXR chromaticities.
 
 ## Bayer export and EXR settings
 
-`--bayer` exports linearized, black-subtracted, normalized Bayer samples in one
-`Y` channel. It bypasses RGB processing, retains sensor orientation and records
-the cropped CFA phase. Crop modes also apply to Bayer output. Explicit RGB
-processing switches conflict with `--bayer`, and no GPU is initialized.
+`--bayer` exports linearized, black-subtracted, normalized Bayer samples as an
+RGB EXR: each sensor site is written to its CFA color channel (for RGGB, the
+R, G and B grids) and the other channels are zero there. It bypasses demosaic,
+retains sensor orientation and records the cropped CFA phase. Crop modes also
+apply to Bayer output. No white balance is applied unless `-w` / `--white-balance`
+is given (`camera`, gains or Kelvin with `--tint`); the selected gains then scale
+each site by its channel. Algorithm, demosaic transfer, highlight and gamut
+switches conflict with `--bayer`, and no GPU is initialized.
 
 EXR output defaults to **half-float storage**, independently of float32 processing.
 `--sample-type float` selects float32 channels. Nonfinite samples and half-float

@@ -8,11 +8,12 @@ use crate::{
     },
     encoding::Metadata,
     highlight,
-    image::{Linear, Orientation, Plane, Rect, RgbImage},
+    image::{BayerPattern, Linear, Orientation, Plane, Rect, RgbImage},
     raw::RawFrame,
     transfer::{self, DemosaicTransfer},
 };
 use anyhow::Result;
+use rayon::prelude::*;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -56,7 +57,11 @@ impl Default for DevelopOptions {
 }
 pub enum DevelopedPixels {
     Rgb(RgbImage<Linear>),
-    Bayer { plane: Plane },
+    /// Sensor-coordinate samples; `pattern` maps plane coordinates to colors.
+    Bayer {
+        plane: Plane,
+        pattern: BayerPattern,
+    },
 }
 pub struct DevelopedFrame {
     pub pixels: DevelopedPixels,
@@ -88,9 +93,28 @@ pub fn develop(
         );
     }
     if options.bayer {
-        let native = camera::compile_with_camera(&frame.metadata, &WhiteBalance::AsShot, None)
-            .ok()
-            .and_then(|color| color.camera_gamut);
+        // WhiteBalance::None leaves samples untouched; anything else scales each
+        // CFA site by its channel gain, and failures are reported.
+        let balanced = !matches!(options.white_balance, WhiteBalance::None);
+        let color = camera::compile_with_camera(&frame.metadata, &options.white_balance, None);
+        let color = if balanced { Some(color?) } else { color.ok() };
+        let gains = color.as_ref().map_or([1.; 3], |color| color.gains);
+        let native = color.and_then(|color| color.camera_gamut);
+        if balanced {
+            let pattern = frame.mosaic.pattern;
+            let width = frame.mosaic.plane.size().width;
+            frame
+                .mosaic
+                .plane
+                .data_mut()
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(y, row)| {
+                    for (x, v) in row.iter_mut().enumerate() {
+                        *v *= gains[pattern.channel(x, y)];
+                    }
+                });
+        }
         let mut metadata = frame.metadata.exif;
         if let Some(native) = &native {
             camera_metadata(&mut metadata, native);
@@ -101,14 +125,25 @@ pub fn develop(
             ("algorithm", "bypass".into()),
             ("backend", "cpu".into()),
             ("bayer", "normalized".into()),
-            ("channels", "Y=Bayer sensor samples".into()),
+            (
+                "channels",
+                "RGB=Bayer sensor samples at their CFA sites, zero elsewhere".into(),
+            ),
             (
                 "cfa-pattern",
                 frame.mosaic.pattern.shifted(crop.x, crop.y).name().into(),
             ),
             ("output-transfer", "linear".into()),
             ("demosaic-transfer", "bypass".into()),
-            ("white-balance", "bypass".into()),
+            (
+                "white-balance",
+                if balanced {
+                    format!("{:?}", options.white_balance)
+                } else {
+                    "bypass".into()
+                },
+            ),
+            ("rgb-gains", format!("{gains:?}")),
             ("highlight", "bypass".into()),
             ("output-gamut_name", "bypass".into()),
             ("sensor-clipping", format!("{:?}", frame.clipping)),
@@ -126,6 +161,7 @@ pub fn develop(
         }
         return Ok(DevelopedFrame {
             pixels: DevelopedPixels::Bayer {
+                pattern: frame.mosaic.pattern,
                 plane: frame.mosaic.plane,
             },
             crop,

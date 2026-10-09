@@ -1,7 +1,7 @@
 //! EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
     color::gamut::Gamut,
-    image::{Linear, Orientation, Plane, Rect, RgbImage, Size},
+    image::{BayerPattern, Linear, Orientation, Plane, Rect, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
 use exr::{
@@ -192,10 +192,12 @@ pub fn write(
     }
     write_image(path, &output, size, settings)
 }
-/// Single-channel raw export; precision is selected independently of normalization.
+/// Raw export as RGB: each Bayer site is written to its CFA color channel and
+/// the other two channels are zero. `pattern` is relative to the plane origin.
 pub fn write_bayer(
     path: &Path,
     plane: &Plane,
+    pattern: BayerPattern,
     crop: Rect,
     settings: &ExrSettings,
     metadata: &Metadata,
@@ -209,9 +211,24 @@ pub fn write_bayer(
         "raw sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
     let size = Size::new(crop.width, crop.height)?;
-    let channels = SpecificChannels::build()
-        .with_channel_details::<f32>(ChannelDescription::named("Y", settings.sample_type.exr()))
-        .with_pixel_fn(|p: Vec2<usize>| (plane.get(crop.x + p.x(), crop.y + p.y()),));
+    let channels = SpecificChannels::new(
+        (
+            ChannelDescription::named("R", settings.sample_type.exr()),
+            ChannelDescription::named("G", settings.sample_type.exr()),
+            ChannelDescription::named("B", settings.sample_type.exr()),
+        ),
+        |p: Vec2<usize>| {
+            let (x, y) = (crop.x + p.x(), crop.y + p.y());
+            let mut rgb = (0., 0., 0.);
+            let v = plane.get(x, y);
+            match pattern.channel(x, y) {
+                0 => rgb.0 = v,
+                1 => rgb.1 = v,
+                _ => rgb.2 = v,
+            }
+            rgb
+        },
+    );
     let output = Image::from_layer(Layer::new(
         (size.width, size.height),
         attributes(metadata, settings)?,
