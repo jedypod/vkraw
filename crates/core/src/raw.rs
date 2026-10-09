@@ -1,0 +1,490 @@
+//! rawler adapter. No white balance, clipping, or implicit exposure scaling.
+mod dimensions;
+
+use crate::image::{BayerImage, BayerPattern, Linear, Orientation, Plane, Rect, Size};
+use anyhow::{Context, Result, bail, ensure};
+use rawler::{
+    RawImageData,
+    decoders::{RawDecodeParams, WellKnownIFD},
+    formats::tiff::Value,
+    rawimage::RawPhotometricInterpretation,
+    rawsource::RawSource,
+};
+use rayon::prelude::*;
+use std::{collections::BTreeMap, path::Path};
+
+/// Extensions recognized by rawler (uppercase); callers may match case-insensitively.
+pub fn supported_extensions() -> &'static [&'static str] {
+    rawler::decoders::supported_extensions()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CameraMetadata {
+    pub make: String,
+    pub model: String,
+    pub as_shot_gains: Option<[f64; 3]>,
+    /// Numeric DNG tags retained in f64, independent of decoder ownership.
+    pub tags: BTreeMap<u16, Vec<f64>>,
+    pub camera_signature: String,
+    pub profile_signature: String,
+    /// Decoded source EXIF, including rational values and GPS fields.
+    pub exif: crate::encoding::Metadata,
+}
+pub struct RawFrame {
+    pub mosaic: BayerImage<Linear>,
+    /// Camera default crop, retained as source metadata.
+    pub crop: Rect,
+    pub active_area: Rect,
+    pub orientation: Orientation,
+    pub clipping: [f32; 3],
+    pub metadata: CameraMetadata,
+}
+/// Probe sensor dimensions using metadata only. Unhandled layouts remain unknown
+/// and require exclusive decode admission; rawler's dummy path is not used.
+pub fn probe(path: &Path) -> Result<Option<Size>> {
+    let source = RawSource::new(path)?;
+    let decoder = rawler::get_decoder(&source)?;
+    if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? {
+        match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
+            (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
+                return Ok(Some(Size::new(w.force_usize(0), h.force_usize(0))?));
+            }
+            _ => {}
+        }
+    }
+    dimensions::probe(&source, decoder.format_hint())
+}
+fn numbers(v: &Value) -> Option<Vec<f64>> {
+    Some(match v {
+        Value::Rational(v) => v.iter().map(|r| r.n as f64 / r.d as f64).collect(),
+        Value::SRational(v) => v.iter().map(|r| r.n as f64 / r.d as f64).collect(),
+        Value::Double(v) => v.clone(),
+        Value::Float(v) => v.iter().map(|&v| v as f64).collect(),
+        Value::Short(v) => v.iter().map(|&v| v as f64).collect(),
+        Value::Long(v) => v.iter().map(|&v| v as f64).collect(),
+        Value::Byte(v) => v.iter().map(|&v| v as f64).collect(),
+        _ => return None,
+    })
+}
+const TAGS: &[u16] = &[
+    50715, 50716, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50778, 50779, 50964, 50965,
+];
+pub fn load(path: &Path) -> Result<RawFrame> {
+    let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
+    let decoder = rawler::get_decoder(&source)?;
+    let raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
+    ensure!(
+        raw.cpp == 1 && raw.fuji_rotation_width.is_none(),
+        "unsupported multichannel or rotated sensor"
+    );
+    let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
+        bail!("only RGB Bayer sensors are supported");
+    };
+    ensure!(
+        config.cfa.width == 2 && config.cfa.height == 2 && config.cfa.is_rgb(),
+        "unsupported CFA: {}",
+        config.cfa.name
+    );
+    let pattern = BayerPattern::ALL
+        .into_iter()
+        .find(|p| (0..2).all(|y| (0..2).all(|x| p.channel(x, y) == config.cfa.color_at(y, x))))
+        .context("invalid RGB Bayer pattern")?;
+    let size = Size::new(raw.width, raw.height)?;
+    let rect = |r: rawler::imgop::Rect| Rect {
+        x: r.p.x,
+        y: r.p.y,
+        width: r.d.w,
+        height: r.d.h,
+    };
+    let active = raw.active_area.map(rect).unwrap_or(Rect::full(size));
+    active.validate(size)?;
+    let crop = raw.crop_area.map(rect).unwrap_or(active);
+    let wb = raw.wb_coeffs;
+    let mut metadata = CameraMetadata {
+        make: raw.clean_make.clone(),
+        model: raw.clean_model.clone(),
+        as_shot_gains: None,
+        ..Default::default()
+    };
+    if wb[..3].iter().all(|v| v.is_finite() && *v > 0.) {
+        metadata.as_shot_gains =
+            Some([wb[0] as f64 / wb[1] as f64, 1., wb[2] as f64 / wb[1] as f64]);
+    }
+    for kind in [WellKnownIFD::Root, WellKnownIFD::Raw] {
+        if let Some(ifd) = decoder.ifd(kind)? {
+            for &tag in TAGS {
+                if let Some(entry) = ifd.get_entry(tag)
+                    && let Some(n) = numbers(&entry.value)
+                {
+                    metadata.tags.insert(tag, n);
+                }
+            }
+            for (tag, signature) in [
+                (50931, &mut metadata.camera_signature),
+                (50932, &mut metadata.profile_signature),
+            ] {
+                if let Some(entry) = ifd.get_entry(tag as u16)
+                    && let Value::Ascii(s) = &entry.value
+                {
+                    *signature = s.first().cloned().unwrap_or_default();
+                }
+            }
+        }
+    }
+    if !metadata.tags.contains_key(&50721) {
+        let mut matrices: Vec<_> = raw.color_matrix.iter().collect();
+        matrices.sort_by_key(|(i, _)| u16::from(**i));
+        for (index, (illuminant, matrix)) in matrices
+            .into_iter()
+            .filter(|(_, m)| m.len() == 9)
+            .take(2)
+            .enumerate()
+        {
+            metadata.tags.insert(
+                50721 + index as u16,
+                matrix.iter().map(|&v| v as f64).collect(),
+            );
+            metadata
+                .tags
+                .insert(50778 + index as u16, vec![u16::from(*illuminant) as f64]);
+        }
+    }
+    let black = &raw.blacklevel;
+    ensure!(
+        black.cpp == 1
+            && black.width > 0
+            && black.height > 0
+            && black.levels.len() == black.width * black.height,
+        "invalid black-level pattern"
+    );
+    ensure!(
+        [1, 3, 4].contains(&raw.whitelevel.0.len()),
+        "unsupported white-level count"
+    );
+    let white = |x: usize, y: usize| match raw.whitelevel.0.len() {
+        1 => raw.whitelevel.0[0],
+        3 => raw.whitelevel.0[pattern.channel(x, y)],
+        _ => raw.whitelevel.0[(y % 2) * 2 + x % 2],
+    } as f32;
+    let delta = |tag, length| -> Result<Option<&Vec<f64>>> {
+        if let Some(v) = metadata.tags.get(&tag) {
+            ensure!(v.len() == length, "invalid black-level delta dimensions");
+            ensure!(v.iter().all(|x| x.is_finite()), "invalid black-level delta");
+            Ok(Some(v))
+        } else {
+            Ok(None)
+        }
+    };
+    let dh = delta(50715, active.width)?;
+    let dv = delta(50716, active.height)?;
+    let normalization = Normalization {
+        active,
+        pattern,
+        black,
+        white: std::array::from_fn(|i| white(i % 2, i / 2)),
+        dh: dh.map(Vec::as_slice),
+        dv: dv.map(Vec::as_slice),
+    };
+    let length = match &raw.data {
+        RawImageData::Integer(v) => v.len(),
+        RawImageData::Float(v) => v.len(),
+    };
+    ensure!(length == size.pixels(), "decoded sample count mismatch");
+    // Compute black extrema and clipping margins together, before allocating
+    // the mosaic. Repeating levels need only one joint black/CFA period when
+    // there are no per-row/per-column deltas.
+    let statistics = normalization.statistics()?;
+    let scale = raw.whitelevel.0.iter().copied().max().unwrap() as f32 - statistics.max_black;
+    ensure!(
+        scale.is_finite() && scale > 0.,
+        "invalid normalization scale"
+    );
+    let plane = match &raw.data {
+        RawImageData::Integer(v) => normalization.apply(size, v, scale),
+        RawImageData::Float(v) => normalization.apply(size, v, scale),
+    };
+    let clipping = statistics.margins.map(|v| v / scale);
+    let mut orientation = raw.orientation.to_u16();
+    match decoder.raw_metadata(&source, &RawDecodeParams::default()) {
+        Ok(m) => {
+            if orientation == 0 || orientation == 1 {
+                orientation = m.exif.orientation.unwrap_or(orientation);
+            }
+            flatten_exif("exif", toml::Value::try_from(&m.exif)?, &mut metadata.exif);
+        }
+        Err(error) => {
+            metadata
+                .exif
+                .insert("exif/decode-error".into(), format!("{error}"));
+        }
+    }
+    ensure!(orientation <= 8, "invalid camera orientation");
+    Ok(RawFrame {
+        mosaic: BayerImage::new(plane, pattern)?,
+        crop,
+        active_area: active,
+        orientation: Orientation(if orientation == 0 {
+            1
+        } else {
+            orientation as u8
+        }),
+        clipping,
+        metadata,
+    })
+}
+fn flatten_exif(prefix: &str, value: toml::Value, output: &mut crate::encoding::Metadata) {
+    match value {
+        toml::Value::Table(table)
+            if table.len() == 2 && table.contains_key("n") && table.contains_key("d") =>
+        {
+            output.insert(prefix.into(), format!("{}/{}", table["n"], table["d"]));
+        }
+        toml::Value::Table(table) => {
+            for (key, value) in table {
+                flatten_exif(&format!("{prefix}/{key}"), value, output);
+            }
+        }
+        toml::Value::String(value) => {
+            output.insert(prefix.into(), value);
+        }
+        other => {
+            output.insert(prefix.into(), other.to_string());
+        }
+    }
+}
+/// Black levels are anchored at the active-area origin, while white levels
+/// and channel identities are anchored at the sensor's CFA origin.
+struct Normalization<'a> {
+    active: Rect,
+    pattern: BayerPattern,
+    black: &'a rawler::rawimage::BlackLevel,
+    white: [f32; 4],
+    dh: Option<&'a [f64]>,
+    dv: Option<&'a [f64]>,
+}
+#[derive(Clone, Copy)]
+struct BlackStatistics {
+    max_black: f32,
+    margins: [f32; 3],
+    valid: bool,
+}
+impl BlackStatistics {
+    fn empty() -> Self {
+        Self {
+            max_black: f32::NEG_INFINITY,
+            margins: [f32::INFINITY; 3],
+            valid: true,
+        }
+    }
+    fn include(&mut self, channel: usize, black: f32, white: f32) {
+        self.valid &= white > black;
+        self.max_black = self.max_black.max(black);
+        self.margins[channel] = self.margins[channel].min(white - black);
+    }
+    fn combine(self, other: Self) -> Self {
+        Self {
+            max_black: self.max_black.max(other.max_black),
+            margins: std::array::from_fn(|c| self.margins[c].min(other.margins[c])),
+            valid: self.valid && other.valid,
+        }
+    }
+}
+impl Normalization<'_> {
+    fn black_at(&self, x: usize, y: usize) -> f32 {
+        let bx = (x + self.black.width - self.active.x % self.black.width) % self.black.width;
+        let by = (y + self.black.height - self.active.y % self.black.height) % self.black.height;
+        let mut b = self.black.levels[by * self.black.width + bx].as_f32();
+        if x >= self.active.x && x < self.active.x + self.active.width {
+            b += self.dh.map_or(0., |v| v[x - self.active.x] as f32);
+        }
+        if y >= self.active.y && y < self.active.y + self.active.height {
+            b += self.dv.map_or(0., |v| v[y - self.active.y] as f32);
+        }
+        b
+    }
+    fn statistics(&self) -> Result<BlackStatistics> {
+        let mut width = self.active.width;
+        let mut height = self.active.height;
+        if self.dh.is_none() && self.dv.is_none() {
+            // LCM with the two-pixel CFA period. An odd repeat dimension must
+            // be visited twice to cover both white-level/channel phases.
+            let period = |n: usize| n.checked_mul(if n.is_multiple_of(2) { 1 } else { 2 });
+            width = width.min(period(self.black.width).context("black period overflow")?);
+            height = height.min(period(self.black.height).context("black period overflow")?);
+        }
+        let row = |y: usize| {
+            let mut s = BlackStatistics::empty();
+            for x in self.active.x..self.active.x + width {
+                s.include(
+                    self.pattern.channel(x, y),
+                    self.black_at(x, y),
+                    self.white[(y % 2) * 2 + x % 2],
+                );
+            }
+            s
+        };
+        let rows = self.active.y..self.active.y + height;
+        let stats = if width.saturating_mul(height) < 4096 {
+            rows.map(row)
+                .fold(BlackStatistics::empty(), BlackStatistics::combine)
+        } else {
+            rows.into_par_iter()
+                .map(row)
+                .reduce(BlackStatistics::empty, BlackStatistics::combine)
+        };
+        ensure!(stats.valid, "white level is not above black level");
+        Ok(stats)
+    }
+    fn apply<T: Copy + Into<f32> + Sync>(&self, size: Size, samples: &[T], scale: f32) -> Plane {
+        if self.dh.is_none() && self.dv.is_none() && self.black.width <= 2 && self.black.height <= 2
+        {
+            // Convert rationals and resolve the active-area phase only once.
+            // This covers scalar and ordinary 2x2 Bayer black levels.
+            let levels: [f32; 4] = std::array::from_fn(|i| self.black_at(i % 2, i / 2));
+            Plane::from_fn(size, |x, y| {
+                normalize_sample(
+                    samples[y * size.width + x].into(),
+                    levels[(y & 1) * 2 + (x & 1)],
+                    scale,
+                )
+            })
+        } else {
+            Plane::from_fn(size, |x, y| {
+                normalize_sample(
+                    samples[y * size.width + x].into(),
+                    self.black_at(x, y),
+                    scale,
+                )
+            })
+        }
+    }
+}
+fn normalize_sample(sample: f32, black: f32, scale: f32) -> f32 {
+    (sample - black) / scale
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn optimized_black_statistics_and_samples_match_full_sensor_reference() {
+        use rawler::rawimage::BlackLevel;
+        for pattern in BayerPattern::ALL {
+            for (bw, bh) in [(1, 1), (1, 2), (2, 1), (2, 2), (3, 3), (3, 2), (2, 3)] {
+                let black = BlackLevel::new(
+                    &(0..bw * bh).map(|i| 10u32 + i as u32).collect::<Vec<_>>(),
+                    bw,
+                    bh,
+                    1,
+                );
+                for origin in [0, 1, 2] {
+                    for deltas in [false, true] {
+                        let size = Size::new(13, 11).unwrap();
+                        let active = Rect {
+                            x: origin,
+                            y: origin,
+                            width: 9,
+                            height: 7,
+                        };
+                        let dh: Vec<_> = (0..active.width).map(|i| (i as f64 - 4.) / 4.).collect();
+                        let dv: Vec<_> = (0..active.height).map(|i| (i as f64 - 3.) / 2.).collect();
+                        let n = Normalization {
+                            active,
+                            pattern,
+                            black: &black,
+                            white: [100., 110., 120., 130.],
+                            dh: deltas.then_some(dh.as_slice()),
+                            dv: deltas.then_some(dv.as_slice()),
+                        };
+                        let reference_black = |x: usize, y: usize| {
+                            let bx = (x + bw - active.x % bw) % bw;
+                            let by = (y + bh - active.y % bh) % bh;
+                            let mut value = black.levels[by * bw + bx].as_f32();
+                            if deltas && x >= active.x && x < active.x + active.width {
+                                value += dh[x - active.x] as f32;
+                            }
+                            if deltas && y >= active.y && y < active.y + active.height {
+                                value += dv[y - active.y] as f32;
+                            }
+                            value
+                        };
+                        let mut max_black = f32::NEG_INFINITY;
+                        for y in active.y..active.y + active.height {
+                            for x in active.x..active.x + active.width {
+                                max_black = max_black.max(reference_black(x, y));
+                            }
+                        }
+                        let scale = 130. - max_black;
+                        let mut clipping = [f32::INFINITY; 3];
+                        for y in active.y..active.y + active.height {
+                            for x in active.x..active.x + active.width {
+                                let c = pattern.channel(x, y);
+                                clipping[c] = clipping[c].min(
+                                    (n.white[(y % 2) * 2 + x % 2] - reference_black(x, y)) / scale,
+                                );
+                            }
+                        }
+                        let stats = n.statistics().unwrap();
+                        assert_eq!(stats.max_black, max_black);
+                        assert_eq!(stats.margins.map(|v| v / scale), clipping);
+                        let samples: Vec<u16> =
+                            (0..size.pixels()).map(|i| (i * 2) as u16).collect();
+                        let floats: Vec<f32> = samples.iter().map(|&v| v as f32 + 0.25).collect();
+                        for (plane, offset) in [
+                            (n.apply(size, &samples, scale), 0.),
+                            (n.apply(size, &floats, scale), 0.25),
+                        ] {
+                            for y in 0..size.height {
+                                for x in 0..size.width {
+                                    assert_eq!(
+                                        plane.get(x, y),
+                                        (samples[y * size.width + x] as f32 + offset
+                                            - reference_black(x, y))
+                                            / scale
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn parallel_black_delta_reduction_validates_all_samples() {
+        let black = rawler::rawimage::BlackLevel::new(&[5u32], 1, 1, 1);
+        let active = Rect {
+            x: 1,
+            y: 1,
+            width: 129,
+            height: 97,
+        };
+        let dh = vec![0.; active.width];
+        let mut dv = vec![0.; active.height];
+        dv[active.height - 1] = 50.;
+        let n = Normalization {
+            active,
+            pattern: BayerPattern::Rggb,
+            black: &black,
+            white: [100.; 4],
+            dh: Some(&dh),
+            dv: Some(&dv),
+        };
+        let s = n.statistics().unwrap();
+        assert_eq!(s.max_black, 55.);
+        // The last active row contains green and blue, so red retains the
+        // clipping margin from the other rows.
+        assert_eq!(s.margins, [95., 45., 45.]);
+        let invalid = Normalization {
+            white: [50.; 4],
+            ..n
+        };
+        assert!(invalid.statistics().is_err());
+    }
+    #[test]
+    fn normalization_retains_sign_headroom_and_channel_ratios() {
+        assert_eq!(normalize_sample(9., 10., 100.), -0.01);
+        assert_eq!(normalize_sample(210., 10., 100.), 2.);
+        assert_eq!(normalize_sample(60., 10., 100.), 0.5);
+        assert_eq!(normalize_sample(61., 11., 100.), 0.5);
+    }
+}

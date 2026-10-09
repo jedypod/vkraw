@@ -1,0 +1,14 @@
+//! Camera-native raw development, with file formats isolated in adapters.
+//! Processing contracts and algorithms are independent of command-line parsing.
+pub mod algorithms;
+pub mod backend;
+pub mod color;
+pub mod develop;
+pub mod encoding;
+pub mod highlight;
+pub mod image;
+pub mod memory;
+pub mod raw;
+pub mod scheduling;
+pub mod tiling;
+pub mod transfer;

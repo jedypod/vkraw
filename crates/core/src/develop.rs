@@ -1,0 +1,261 @@
+//! The ordered development pipeline. Only the demosaic stages see encoded data.
+use crate::{
+    algorithms,
+    backend::{ComputeBackend, CpuBackend},
+    color::{
+        camera::{self, WhiteBalance},
+        gamut::Gamut,
+    },
+    encoding::Metadata,
+    highlight,
+    image::{Linear, Orientation, Plane, Rect, RgbImage},
+    raw::RawFrame,
+    transfer::{self, DemosaicTransfer},
+};
+use anyhow::Result;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum CropMode {
+    Full,
+    #[default]
+    ActiveArea,
+    Default,
+}
+impl CropMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "none",
+            Self::ActiveArea => "active",
+            Self::Default => "default",
+        }
+    }
+}
+
+pub struct DevelopOptions {
+    pub bayer: bool,
+    pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
+    pub demosaic_transfer: &'static dyn DemosaicTransfer,
+    pub white_balance: WhiteBalance,
+    pub highlight: &'static dyn highlight::HighlightReconstruction,
+    pub gamut: Option<Gamut>,
+    pub crop: CropMode,
+}
+impl Default for DevelopOptions {
+    fn default() -> Self {
+        Self {
+            bayer: false,
+            algorithm: &algorithms::DWI,
+            demosaic_transfer: &transfer::SRGB,
+            white_balance: WhiteBalance::AsShot,
+            highlight: &highlight::BLEND,
+            gamut: None,
+            crop: CropMode::ActiveArea,
+        }
+    }
+}
+pub enum DevelopedPixels {
+    Rgb(RgbImage<Linear>),
+    Bayer { plane: Plane },
+}
+pub struct DevelopedFrame {
+    pub pixels: DevelopedPixels,
+    pub crop: Rect,
+    pub orientation: Orientation,
+    pub metadata: Metadata,
+    pub output_gamut: Option<Gamut>,
+    pub demosaic_time: Duration,
+    pub color_time: Duration,
+}
+pub fn develop(
+    frame: RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Result<DevelopedFrame> {
+    let crop = match options.crop {
+        CropMode::Full => Rect::full(frame.mosaic.size()),
+        CropMode::ActiveArea => frame.active_area,
+        CropMode::Default => frame.crop,
+    };
+    crop.validate(frame.mosaic.size())?;
+    if matches!(options.crop, CropMode::Default) {
+        anyhow::ensure!(
+            crop.x >= frame.active_area.x
+                && crop.y >= frame.active_area.y
+                && crop.x + crop.width <= frame.active_area.x + frame.active_area.width
+                && crop.y + crop.height <= frame.active_area.y + frame.active_area.height,
+            "camera default crop is outside active area"
+        );
+    }
+    if options.bayer {
+        let native = camera::compile_with_camera(&frame.metadata, &WhiteBalance::AsShot, None)
+            .ok()
+            .and_then(|color| color.camera_gamut);
+        let mut metadata = frame.metadata.exif;
+        if let Some(native) = &native {
+            camera_metadata(&mut metadata, native);
+        }
+        for (key, value) in [
+            ("camera/make", frame.metadata.make),
+            ("camera/model", frame.metadata.model),
+            ("algorithm", "bypass".into()),
+            ("backend", "cpu".into()),
+            ("bayer", "normalized".into()),
+            ("channels", "Y=Bayer sensor samples".into()),
+            (
+                "cfa-pattern",
+                frame.mosaic.pattern.shifted(crop.x, crop.y).name().into(),
+            ),
+            ("output-transfer", "linear".into()),
+            ("demosaic-transfer", "bypass".into()),
+            ("white-balance", "bypass".into()),
+            ("highlight", "bypass".into()),
+            ("output-gamut_name", "bypass".into()),
+            ("sensor-clipping", format!("{:?}", frame.clipping)),
+            ("source-orientation", frame.orientation.0.to_string()),
+            ("source-crop", format!("{:?}", frame.crop)),
+            ("source-active-area", format!("{:?}", frame.active_area)),
+            ("output-crop-mode", options.crop.name().into()),
+            ("output-crop", format!("{crop:?}")),
+            (
+                "raw-linearization",
+                "rawler decoder; black-subtracted and normalized".into(),
+            ),
+        ] {
+            metadata.insert(key.into(), value);
+        }
+        return Ok(DevelopedFrame {
+            pixels: DevelopedPixels::Bayer {
+                plane: frame.mosaic.plane,
+            },
+            crop,
+            orientation: Orientation(1),
+            metadata,
+            output_gamut: None,
+            demosaic_time: Duration::ZERO,
+            color_time: Duration::ZERO,
+        });
+    }
+    let color = camera::compile_with_camera(
+        &frame.metadata,
+        &options.white_balance,
+        options.gamut.as_ref(),
+    )?;
+    let gains = color.gains;
+    let matrix = color.camera_to_output;
+    let start = Instant::now();
+    let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
+        options.algorithm,
+        &frame.mosaic,
+        options.demosaic_transfer,
+    )? {
+        drop(frame.mosaic);
+        rgb
+    } else {
+        let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
+        let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
+        drop(encoded);
+        transfer::decode_rgb(encoded_rgb, options.demosaic_transfer)
+    };
+    let demosaic_time = start.elapsed();
+    let start = Instant::now();
+    crate::color::processing::apply(
+        &mut rgb,
+        gains,
+        std::array::from_fn(|i| frame.clipping[i] * gains[i]),
+        options.highlight,
+        matrix,
+    )?;
+    let mut metadata = frame.metadata.exif;
+    for (key, value) in [
+        ("camera/make", frame.metadata.make),
+        ("camera/model", frame.metadata.model),
+        ("algorithm", options.algorithm.name().into()),
+        ("backend", backend.name().into()),
+        ("demosaic-transfer", options.demosaic_transfer.name().into()),
+        (
+            "demosaic-transfer-revision",
+            options.demosaic_transfer.revision().to_string(),
+        ),
+        ("demosaic-transfer-precision", "float32".into()),
+        ("output-transfer", "linear".into()),
+        ("white-balance", format!("{:?}", options.white_balance)),
+        ("rgb-gains", format!("{gains:?}")),
+        ("sensor-clipping", format!("{:?}", frame.clipping)),
+        ("highlight", options.highlight.name().into()),
+        (
+            "output-gamut_name",
+            options
+                .gamut
+                .as_ref()
+                .map_or("native", |g| g.name.as_str())
+                .into(),
+        ),
+        ("camera-to-output", numbers(matrix.into_iter().flatten())),
+        (
+            "channels",
+            if options.gamut.as_ref().is_some_and(|g| g.xyz) {
+                "R=X G=Y B=Z"
+            } else {
+                "RGB"
+            }
+            .into(),
+        ),
+        ("source-orientation", frame.orientation.0.to_string()),
+        ("source-crop", format!("{:?}", frame.crop)),
+        ("source-active-area", format!("{:?}", frame.active_area)),
+        ("output-crop-mode", options.crop.name().into()),
+        ("output-crop", format!("{crop:?}")),
+    ] {
+        metadata.insert(key.into(), value);
+    }
+    if options.algorithm.name() == "ari" {
+        metadata.insert(
+            "algorithm-variant".into(),
+            "extended ARI (Sensors 2017; formerly ARI2)".into(),
+        );
+    }
+    if let Some(gamut) = &color.camera_gamut {
+        camera_metadata(&mut metadata, gamut);
+    }
+    if let Some(gamut) = options.gamut.as_ref().or(color.camera_gamut.as_ref()) {
+        metadata.insert(
+            "output-rgb_to_xyz".into(),
+            numbers(gamut.rgb_to_xyz.into_iter().flatten()),
+        );
+        if let Some(primaries) = gamut.chromaticities() {
+            metadata.insert("output-gamut_primaries".into(), numbers(primaries));
+        }
+    }
+    Ok(DevelopedFrame {
+        pixels: DevelopedPixels::Rgb(rgb),
+        crop,
+        orientation: frame.orientation,
+        metadata,
+        output_gamut: options.gamut.clone().or(color.camera_gamut),
+        demosaic_time,
+        color_time: start.elapsed(),
+    })
+}
+pub fn develop_cpu(frame: RawFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {
+    develop(frame, options, &CpuBackend)
+}
+
+fn numbers(values: impl IntoIterator<Item = f64>) -> String {
+    values
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
+    metadata.insert("camera-gamut_name".into(), "native".into());
+    metadata.insert(
+        "camera-rgb_to_xyz".into(),
+        numbers(gamut.rgb_to_xyz.into_iter().flatten()),
+    );
+    if let Some(primaries) = gamut.chromaticities() {
+        metadata.insert("camera-gamut_primaries".into(), numbers(primaries));
+    }
+}

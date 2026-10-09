@@ -1,0 +1,302 @@
+# vkdemosaic
+
+Scene-linear camera RAW development for Linux, Windows and macOS, with Rust CPU
+and Vulkan GPU implementations. Requires Rust 1.89 or newer.
+
+```sh
+cargo build --release --locked
+vkdemosaic frame.DNG -o frame.exr
+vkdemosaic 'sequence/*.DNG' -o renders --backend gpu --parallel 4
+vkdemosaic /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
+vkdemosaic frame.DNG -o comparison.exr --crop none --demosaic-transfer linear \
+  --highlight off --compression piz --sample-type float
+```
+
+## Installation
+
+Build with `cargo build --release --locked` and copy `target/release/vkdemosaic`
+onto your `PATH`. The CPU backend needs nothing else. `--backend gpu` needs a
+Vulkan driver: Linux and Windows GPU drivers normally provide one.
+
+### macOS
+
+macOS has no native Vulkan, so `--backend gpu` runs through
+[MoltenVK](https://github.com/KhronosGroup/MoltenVK), which translates Vulkan to
+Metal. vkdemosaic loads Vulkan at runtime by the name `libvulkan.dylib`. Without
+it, GPU mode fails with `no Vulkan adapter: ... vulkan drivers/libraries could
+not be loaded`. Install MoltenVK one of these ways.
+
+#### MacPorts
+
+```sh
+sudo port selfupdate
+sudo port install vulkan-loader MoltenVK-latest
+export DYLD_FALLBACK_LIBRARY_PATH=/opt/local/lib:/usr/local/lib:/usr/lib
+```
+
+`vulkan-loader` provides `/opt/local/lib/libvulkan.dylib`. `MoltenVK-latest`
+provides `/opt/local/lib/libMoltenVK.dylib` and, with its default `+manifest`
+variant, `/opt/local/share/vulkan/icd.d/MoltenVK_icd.json`. Keep that manifest
+installed so the loader can find the driver. The plain `MoltenVK` port selects
+a version appropriate for your macOS release.
+
+If activation reports a manifest conflict, check which port owns the file with
+`port provides /opt/local/share/vulkan/icd.d/MoltenVK_icd.json`. If an existing
+loader or SDK installation already supplies it, install `MoltenVK-latest` with
+`-manifest` to avoid the duplicate. See the
+[MacPorts package definition](https://github.com/macports/macports-ports/blob/master/graphics/MoltenVK/Portfile)
+for the available variants.
+
+`/opt/local/lib` is not on the default library search path. The `export` line
+fixes this for the current terminal only. See
+[Making the library path permanent](#making-the-library-path-permanent) to keep
+it.
+
+If GPU mode still reports `no Vulkan adapter`, check that both ports are active
+and that the library exists:
+
+```sh
+port installed | grep -i 'vulkan\|molten'    # vulkan-loader and MoltenVK-latest: (active)
+ls /opt/local/lib/libMoltenVK.dylib /opt/local/lib/libvulkan.dylib
+```
+
+An installed port that is not marked `(active)` has no files in `/opt/local`.
+Activate it with `sudo port activate <name> @<version>`. When switching from an
+installed `+manifest` variant to `-manifest`, deactivate the old variant first,
+then activate the replacement. Ensure another installed port supplies the
+manifest before using `-manifest`.
+
+#### Homebrew
+
+```sh
+brew install molten-vk vulkan-loader
+export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib:/usr/lib
+```
+
+On Intel Macs Homebrew installs into `/usr/local/lib`, which is already searched,
+so the `export` line is not needed there. On Apple silicon, make it permanent as
+described below.
+
+#### Making the library path permanent
+
+`export` lasts only for the current terminal session. To set it for every new
+session, append it to your login shell's startup file. The default shell is zsh
+on macOS 10.15 and later, which reads `~/.zshrc`. Bash reads `~/.bash_profile`.
+This one-liner picks the right file from `$SHELL` and appends the MacPorts path:
+
+```sh
+case "$SHELL" in */zsh) rc=~/.zshrc ;; *) rc=~/.bash_profile ;; esac; echo 'export DYLD_FALLBACK_LIBRARY_PATH=/opt/local/lib:/usr/local/lib:/usr/lib' >> "$rc" && . "$rc"
+```
+
+For Homebrew, replace `/opt/local/lib` with `/opt/homebrew/lib`. Run it once:
+each run appends another copy. Check the result in a new terminal with
+`echo $DYLD_FALLBACK_LIBRARY_PATH`.
+
+#### Release download
+
+Download a macOS release from the MoltenVK GitHub releases page and move it out of
+`~/Downloads` to a permanent location, for example `~/opt/MoltenVK`. MoltenVK
+exports the Vulkan entry points itself, so it can stand in for the loader under
+the expected name:
+
+```sh
+xattr -dr com.apple.quarantine ~/opt/MoltenVK
+sudo mkdir -p /usr/local/lib
+sudo ln -sf ~/opt/MoltenVK/MoltenVK/dylib/macOS/libMoltenVK.dylib \
+  /usr/local/lib/libvulkan.dylib
+```
+
+Archive layouts vary; older releases may put the library under
+`MoltenVK/dynamic/dylib/macOS/`. Use the path present in your extracted release.
+
+The `xattr` step clears the download quarantine flag. Without it macOS blocks the
+library with "Apple could not verify “libMoltenVK.dylib” is free of malware".
+To avoid `sudo`, link it into a private directory and set
+`DYLD_LIBRARY_PATH` to that directory instead.
+
+#### Notes
+
+- Check the setup with `vkdemosaic --backend gpu frame.DNG -o /tmp/`. It should
+  print `Vulkan adapter: Apple ...`.
+- macOS strips `DYLD_*` variables when it launches system binaries such as
+  `/bin/sh` and `/usr/bin/env`. If GPU mode works in your terminal but fails from
+  a script, export the variable inside the script, or use the `/usr/local/lib`
+  symlink, which needs no variable.
+- MoltenVK's verbose device report is hidden by default. See
+  [MoltenVK logging](#moltenvk-logging) to bring it back.
+
+#### MoltenVK logging
+
+MoltenVK logs hundreds of lines of extension and GPU details at info level.
+On macOS vkdemosaic restarts itself once with `MVK_CONFIG_LOG_LEVEL=1` when a GPU
+or auto backend is requested, so only driver errors appear, as on Linux. A value
+you set yourself is respected: `MVK_CONFIG_LOG_LEVEL=0` silences MoltenVK
+completely and `MVK_CONFIG_LOG_LEVEL=3` restores the full report for bug reports.
+
+## Inputs and output
+
+Inputs are positional files, recursive directories or quoted shell globs.
+Files are canonicalized, deduplicated and naturally sorted. Directory symlinks
+are not followed. Supported extensions come from rawler; camera/sensor support
+still depends on the decoder. Directory inputs and quoted globs retain their
+source folder name and relative tree in the destination. Shell-expanded files
+use their basenames. Default output names replace the source extension with `.exr`.
+
+`-o`/`--output` accepts a file or directory; omitted output uses the current
+directory. Existing directories, trailing separators and new extensionless
+paths select directory output. Several inputs require a directory. Source files
+are protected, and file/directory collisions are rejected before creating folders.
+
+Existing EXRs are **skipped by default**. `-O`/`--overwrite` replaces them. When
+several individual inputs map to the same output with overwrite enabled, the
+last naturally sorted input wins and that destination is written once. Otherwise
+colliding new outputs are an error. Distinct source folders with the same root
+name require separate runs or distinct names.
+
+Each completion prints source and destination on one line, then tab-separated
+processing times on the next. Failed frames print warnings and other frames
+continue; the batch exits with failure if any frame fails. Ctrl-C cancels
+between stages.
+
+## Processing
+
+Decode and linearization → black subtraction and normalization → interpolation
+transfer → demosaic → inverse transfer → white balance → highlights → output gamut.
+Pixel buffers, GPU arithmetic and transfer evaluation use float32. CPU guided
+filters retain wider statistics/model reductions where cancellation requires
+it; colour matrices and white-balance preparation also use f64. There is no
+selectable calculation precision. [Transfer implementation](docs/DEMOSAIC_TRANSFER.md)
+explains the shared CPU/GPU curve definitions.
+
+Only one-component 2×2 RGB Bayer sensors are supported. Signed values and
+headroom are preserved without clamping. Demosaic uses every decoded sensor
+pixel; the selected crop is applied afterwards, before EXIF orientation:
+
+| `-c` / `--crop` | Output rectangle |
+| --- | --- |
+| `none` | All available decoded pixels |
+| `active` (default) | ActiveArea only; ignores DefaultCropOrigin/DefaultCropSize |
+| `default` | Metadata default crop relative to ActiveArea; falls back to active when absent |
+
+The default signed extended sRGB interpolation transfer is inverted before all
+linear colour processing. `--demosaic-transfer linear` bypasses it for algorithm
+reference comparisons. All algorithms preserve measured photosites.
+
+| `-a` / `--algorithm` | Method |
+| --- | --- |
+| `dwi` (default) | Lu–Tan directional interpolation, without median post-processing |
+| `gdwi` | Wang–Jeon gradient directional interpolation |
+| `mhc` | Malvar–He–Cutler fixed 5×5 stencil |
+| `ri` | Residual interpolation, ICIP 2013 |
+| `mlri` | Weighted minimized-Laplacian residual interpolation, TIP 2016 MLRI2 |
+| `ari` | Extended adaptive residual interpolation, Sensors 2017, previously named ARI2 |
+
+`ari` uses eleven adaptive green iterations followed by two diagonal and two
+axial chroma refinements. Its [implementation notes](docs/ARI.md) document the
+floating-RAW adaptations and upstream attribution.
+
+`vkdemosaic --algorithms-info` prints a [beginner's guide](docs/ALGORITHMS.md)
+with approaches, advantages, limitations, paper authors and source links.
+It needs no input files and exits without converting frames.
+
+`--backend auto` selects GPU when available and falls back to CPU after device
+or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
+uses CPU. All six algorithms support bounded halo tiling. GPU processing uses
+one Bayer upload and one RGB readback per frame or tile. GPU transfers share
+that submission. White balance, highlights, gamut conversion and EXR encoding
+run on CPU. [Tiling](docs/TILING.md) describes memory accounting and limitations.
+
+`-w` / `--white-balance` defaults to `camera`, using the recorded camera setting.
+Use `-w none` to disable it, `-w '2 1 1.5'` or `-w 2,1,1.5` for RGB gains,
+or `-w 5600k` / `-w 5600` for Kelvin. A single integer or float always means
+Kelvin; temperature accepts 2000–50000 K, and `k` or `K` is optional. Explicit
+gains must be finite and positive and normalize green to one. Quote gains
+separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
+white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
+ART Blend highlight reconstruction defaults on; `--highlight off` disables it.
+
+## Gamuts and metadata
+
+`-g` / `--gamut native` (default) exports camera native RGB. Built-in output gamuts are
+`egamut2`, `acescg`, `rec2020`, `awg3`, `awg4`, `dwg` (DaVinci Wide Gamut) and
+`xyz-d65`. XYZ output stores
+X/Y/Z in R/G/B. Non-native output requires a supported camera calibration.
+DNG dual-illuminant interpolation, analog balance, calibration/forward matrices
+and Bradford adaptation are applied; rendering LUTs and profile looks are excluded.
+
+`vkdemosaic frame.DNG -g dwg` exports scene-linear DaVinci Wide Gamut RGB,
+using the primaries and D65 white point from
+[Blackmagic's specification](https://documents.blackmagicdesign.com/InformationNotes/DaVinci_Resolve_17_Wide_Gamut_Intermediate.pdf).
+For these EXRs, select DaVinci Wide Gamut with a linear input gamma in your
+color-managed application. DaVinci Intermediate is a separate log encoding.
+
+Custom gamut definitions accept eight xy values in `rx ry gx gy bx by wx wy`
+order, or nine row-major RGB-to-XYZ matrix values. Spaces and commas are accepted.
+A matrix must be finite, invertible and map RGB white `[1,1,1]` to XYZ with Y=1;
+its white point is derived from that result. Imaginary primaries are supported.
+
+```sh
+vkdemosaic frame.DNG --gamut '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
+vkdemosaic frame.DNG --gamut '0.64,0.33,0.3,0.6,0.15,0.06,0.3127,0.329'
+vkdemosaic frame.DNG --gamut 0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329
+vkdemosaic frame.DNG -g '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
+```
+
+EXR attributes use the `vkdemosaic/` prefix. Decoded source EXIF fields are saved
+under `exif/`, including exposure, ISO, dates, lens information and GPS when the
+decoder provides them. This retains the decoded fields, not opaque MakerNote
+blobs. Failure to decode optional EXIF is recorded as `exif/decode-error`.
+
+Output colour metadata uses `output-gamut_name`, `output-gamut_primaries` and
+`output-rgb_to_xyz`. Camera metadata uses `camera-gamut_name`,
+`camera-gamut_primaries` and `camera-rgb_to_xyz`. Chromaticities are eight plain
+space-separated values, including white. Matrices are nine row-major values;
+`camera-to-output` is the actual conversion applied after white balance.
+Camera RGB-to-XYZ maps the selected white-balanced native RGB to D50 XYZ;
+primaries come from its columns and white from their sum. The selected calibration
+and white balance can therefore change the reported native chromaticities.
+When camera calibration is unavailable, native export still works and those
+unavailable attributes are omitted. RGB output with known primaries also carries
+standard EXR chromaticities.
+
+## Bayer export and EXR settings
+
+`--bayer` exports linearized, black-subtracted, normalized Bayer samples in one
+`Y` channel. It bypasses RGB processing, retains sensor orientation and records
+the cropped CFA phase. Crop modes also apply to Bayer output. Explicit RGB
+processing switches conflict with `--bayer`, and no GPU is initialized.
+
+EXR output defaults to **half-float storage**, independently of float32 processing.
+`--sample-type float` selects float32 channels. Nonfinite samples and half-float
+overflow are rejected. Compression defaults to lossless **ZIPS** for RGB and
+Bayer output. `--compression piz|zip` selects other lossless codecs;
+`--compression dwaa` selects lossy DWAA with `--dwa-level` defaulting to 45.
+DWAA can change grain and fine detail. Files are published atomically from
+adjacent temporary files, with normal creation permissions respecting umask.
+
+## Resources and validation
+
+`-p`/`--parallel` defaults to four admitted frames across decode, processing,
+encoding and queues, also bounded by memory. It enables pipeline overlap; GPU
+demosaic remains serialized behind one shared workspace. `--threads` controls
+the shared Rayon pool. `--encode-blocks` limits simultaneous EXR blocks;
+otherwise the scheduler adapts to workers and the memory budget.
+
+Memory caps accept integer bytes or `K`, `M`, `G`, `T` binary suffixes, as in
+`512M`, `2G` or `16G`. `KiB/MiB/GiB/TiB` are equivalent; `KB/MB/GB/TB` are decimal.
+`--memory-limit auto` leaves 20% host-memory headroom and observes Linux cgroups.
+`--gpu-memory-limit auto` reserves 10% of total VRAM when telemetry is available.
+GPU caps cover buffers/readback, excluding host storage and driver overhead.
+Host reservations cover pipeline buffers and codec allowances rather than strict
+RSS. Very small budgets can still reject full host buffers or minimum halos.
+
+See [TESTING.md](TESTING.md) for committed reference tests, regression tests,
+required hardware checks and independent OpenEXR validation. Linux/Windows need
+a Vulkan driver; macOS needs a Vulkan loader and MoltenVK. Packages have
+publishing disabled. Attribution is retained in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Development uses short-lived feature/fix branches from updated `main`, with one
+focused PR against `main` per change. Run local checks before pushing; PR CI
+checks Linux and `main` CI checks Linux, Windows and macOS. Use drafts for
+unfinished work. Merge with owner authorization after checks pass, then delete
+the merged branch.
