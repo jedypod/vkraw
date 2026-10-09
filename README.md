@@ -292,6 +292,11 @@ RSS. Very small budgets can still reject full host buffers or minimum halos.
 
 See [TESTING.md](TESTING.md) for committed reference tests, regression tests,
 required hardware checks and independent OpenEXR validation. Linux/Windows need
-a Vulkan driver; macOS needs a Vulkan loader and MoltenVK. Development uses
-local checks and retained draft PRs; merging remains with the owner. Packages
-have publishing disabled. Attribution is retained in [THIRD_PARTY.md](THIRD_PARTY.md).
+a Vulkan driver; macOS needs a Vulkan loader and MoltenVK. Packages have
+publishing disabled. Attribution is retained in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+Development uses short-lived feature/fix branches from updated `main`, with one
+focused PR against `main` per change. Run local checks before pushing; PR CI
+checks Linux and `main` CI checks Linux, Windows and macOS. Use drafts for
+unfinished work. Merge with owner authorization after checks pass, then delete
+the merged branch.
