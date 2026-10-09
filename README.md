@@ -296,7 +296,8 @@ a Vulkan driver; macOS needs a Vulkan loader and MoltenVK. Packages have
 publishing disabled. Attribution is retained in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 Development uses short-lived feature/fix branches from updated `main`, with one
-focused PR against `main` per change. Run local checks before pushing; PR CI
-checks Linux and `main` CI checks Linux, Windows and macOS. Use drafts for
+focused PR against `main` per change. Run local checks before pushing. GitHub CI
+runs only when manually requested, checking Linux, Windows and macOS; pushes
+and PRs do not start runners. Use drafts for
 unfinished work. Merge with owner authorization after checks pass, then delete
 the merged branch.

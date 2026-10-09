@@ -110,13 +110,15 @@ outside Git. Run measurements sequentially. Admission reservations are not RSS
 measurements; external decoder/driver/allocator overhead remains possible.
 
 Validate feature/fix branches locally, then open a focused PR against `main`.
-PR CI runs Linux formatting, Clippy, a native release build with CPU/Vulkan
-support, CPU tests, independent OpenEXR checks, and CPU-only compilation. Tests
+GitHub CI is manual-only to control runner costs. Pushes, merges and PRs do not
+start it. When requested, it runs Linux/Windows/macOS formatting, Clippy, a native
+release build with CPU/Vulkan support, CPU tests, independent OpenEXR checks,
+and CPU-only compilation. Tests
 use the optimized release profile and run serially. Hosted runners validate
 builds and CPU behavior; required GPU tests above must run on actual hardware.
 The software Vulkan runner reported failures in compensated arithmetic and
 profiling checks, so software rendering is not used as a GPU quality gate.
-Merges to `main` and manual dispatch run the Linux/Windows/macOS matrix.
-Superseded runs are cancelled automatically; feature
-branch pushes have no separate CI run. Merge after owner authorization and
-passing checks, then delete the merged branch.
+Start it explicitly from Actions → Rust → Run workflow, or with
+`gh workflow run ci.yml --ref main`. Only start a hosted run when the owner
+requests it. Superseded manual runs are cancelled automatically. Merge after
+owner authorization and passing local checks, then delete the merged branch.
