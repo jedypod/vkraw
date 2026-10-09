@@ -133,6 +133,16 @@ or auto backend is requested, so only driver errors appear, as on Linux. A value
 you set yourself is respected: `MVK_CONFIG_LOG_LEVEL=0` silences MoltenVK
 completely and `MVK_CONFIG_LOG_LEVEL=3` restores the full report for bug reports.
 
+### Prebuilt releases
+
+The [release workflow](.github/workflows/release.yml) builds Linux x64, Windows
+x64, Intel macOS and Apple silicon macOS binaries when a version tag is pushed.
+Archives include the CPU and Vulkan backends, documentation, license notices
+and build details. A separate source bundle includes the locked dependencies
+for offline builds, and `SHA256SUMS` covers every archive. GPU use still requires
+the driver setup described above; macOS packages do not bundle MoltenVK.
+See [RELEASING.md](RELEASING.md) for supported systems and how to publish a release.
+
 ## Inputs and output
 
 Inputs are positional files, recursive directories or quoted shell globs.
@@ -310,7 +320,8 @@ publishing disabled. Attribution is retained in [THIRD_PARTY.md](THIRD_PARTY.md)
 
 Development uses short-lived feature/fix branches from updated `main`, with one
 focused PR against `main` per change. Run local checks before pushing. GitHub CI
-runs only when manually requested, checking Linux, Windows and macOS; pushes
-and PRs do not start runners. Use drafts for
+runs only when manually requested, checking Linux, Windows and macOS; branch
+pushes and PRs do not start runners. Version tags start only the release workflow.
+Use drafts for
 unfinished work. Merge with owner authorization after checks pass, then delete
 the merged branch.
