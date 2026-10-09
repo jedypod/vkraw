@@ -1,10 +1,6 @@
 name: Rust
-# Check PRs once on Linux; verify all supported platforms after merging.
+# Manual checks only; never start paid runners on pushes or PRs.
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,7 +12,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
