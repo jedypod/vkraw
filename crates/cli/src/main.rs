@@ -17,9 +17,12 @@ use vkdemosaic_core::{
 #[command(
     version,
     about = "Scene-linear camera RAW development",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    disable_help_flag = true
 )]
 struct Cli {
+    #[arg(long, action = clap::ArgAction::HelpLong, help = "Print help")]
+    help: Option<bool>,
     #[arg(long,default_value="auto",value_parser=["auto","cpu","gpu"])]
     backend: String,
     #[arg(
@@ -27,8 +30,8 @@ struct Cli {
         help = "Raw files, recursive directories, or quoted shell-style globs"
     )]
     paths: Vec<PathBuf>,
-    #[arg(long, conflicts_with_all=["algorithm","demosaic_transfer","white_balance","tint","highlight","gamut"],
-        help="Export black-subtracted, normalized Bayer samples in one Y channel; bypass RGB processing and retain sensor orientation")]
+    #[arg(long, conflicts_with_all=["algorithm","demosaic_transfer","highlight","gamut"],
+        help="Export black-subtracted, normalized Bayer samples as an RGB EXR with each CFA site in its own color channel (zero elsewhere); bypass demosaic and retain sensor orientation. White balance is applied only when --white-balance is given")]
     bayer: bool,
     #[arg(
         short = 'o',
@@ -49,9 +52,9 @@ struct Cli {
     algorithms_info: bool,
     #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
     demosaic_transfer: String,
-    #[arg(short = 'w', long, default_value = "camera", value_name = "WB", value_parser = white_balance::parse,
-        help = "White balance: camera (recorded camera setting), none, RGB gains as \"R G B\" or R,G,B, or 2000–50000 Kelvin as 5600k or 5600; gains normalize green to one")]
-    white_balance: WhiteBalance,
+    #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
+        help = "White balance: camera (recorded camera setting; default), none, RGB gains as \"R G B\" or R,G,B, or 2000–50000 Kelvin as 5600k or 5600; gains normalize green to one. With --bayer the default is none")]
+    white_balance: Option<WhiteBalance>,
     #[arg(
         short = 't',
         long,
@@ -60,7 +63,7 @@ struct Cli {
         help = "Signed CIE 1960 delta uv; positive toward green"
     )]
     tint: f64,
-    #[arg(long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
+    #[arg(short = 'h', long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help="Highlight reconstruction: blend (ART RGB), opposed (darktable Bayer before demosaic), or off")]
     highlight: String,
     #[arg(
@@ -68,7 +71,7 @@ struct Cli {
         long,
         default_value = "native",
         allow_hyphen_values = true,
-        help = "Output gamut: native (camera native RGB), egamut2, acescg, rec2020, awg3, awg4, dwg (DaVinci Wide Gamut), xyz-d65; or 8 xy values rx ry gx gy bx by wx wy; or 9 row-major RGB-to-XYZ matrix values (RGB white must have Y=1). Use spaces or commas, quoting a complete numeric list"
+        help = "Output gamut: native, egamut2, acescg, rec2020, awg3, awg4, dwg, xyz-d65; or 8 xy values rx ry gx gy bx by wx wy; or 9 row-major RGB-to-XYZ matrix values (RGB white must have Y=1). Use spaces or commas, quoting a complete numeric list"
     )]
     gamut: String,
     #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())), help="EXR compression for RGB and Bayer output")]
@@ -104,7 +107,15 @@ struct Cli {
     overwrite: bool,
 }
 fn convert(c: Cli) -> Result<()> {
-    let white_balance = white_balance::with_tint(c.white_balance, c.tint)?;
+    // Bayer export is unbalanced unless a white balance is requested.
+    let white_balance = white_balance::with_tint(
+        c.white_balance.unwrap_or(if c.bayer {
+            WhiteBalance::None
+        } else {
+            WhiteBalance::AsShot
+        }),
+        c.tint,
+    )?;
     let gamut = if c.gamut == "native" {
         None
     } else {
@@ -335,7 +346,7 @@ mod tests {
         assert_eq!(defaults.gamut, "native");
         assert_eq!(defaults.sample_type, "half");
         assert_eq!(defaults.compression, "zips");
-        assert!(matches!(defaults.white_balance, WhiteBalance::AsShot));
+        assert!(defaults.white_balance.is_none());
         assert!(!defaults.overwrite && !defaults.bayer);
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
@@ -515,17 +526,10 @@ mod tests {
         );
         assert!(matches!(
             cli.white_balance,
-            WhiteBalance::Temperature { kelvin: 5600., .. }
+            Some(WhiteBalance::Temperature { kelvin: 5600., .. })
         ));
         assert_eq!(cli.tint, -0.005);
-        for (option, value) in [
-            ("-a", "ri"),
-            ("-w", "camera"),
-            ("-w", "2,1,1.5"),
-            ("-w", "5600k"),
-            ("-g", "rec2020"),
-            ("-t", "0.005"),
-        ] {
+        for (option, value) in [("-a", "ri"), ("-h", "opposed"), ("-g", "rec2020")] {
             assert!(
                 Cli::try_parse_from(["vkdemosaic", "--bayer", option, value, "frame.DNG"]).is_err()
             );
@@ -534,5 +538,21 @@ mod tests {
             Cli::try_parse_from(["vkdemosaic", "--bayer", "-c", "default", "frame.DNG"]).unwrap();
         assert_eq!(bayer.compression, "zips");
         assert_eq!(bayer.crop, "default");
+        assert!(bayer.white_balance.is_none());
+        let balanced =
+            Cli::try_parse_from(["vkdemosaic", "--bayer", "-w", "5600k", "frame.DNG"]).unwrap();
+        assert!(balanced.white_balance.is_some());
+    }
+
+    #[test]
+    fn highlight_has_short_h_and_help_is_long_only() {
+        let cli = Cli::try_parse_from(["vkdemosaic", "-h", "opposed", "frame.DNG"]).unwrap();
+        assert_eq!(cli.highlight, "opposed");
+        let help = Cli::try_parse_from(["vkdemosaic", "--help"]).err().unwrap();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = Cli::command().render_long_help().to_string();
+        assert!(text.contains("-h, --highlight") && text.contains("--help"));
+        assert!(!text.contains("-h, --help"));
+        assert!(!text.contains("(camera native RGB)") && !text.contains("(DaVinci"));
     }
 }
