@@ -43,4 +43,5 @@ has its own GPL-3.0-or-later notice; the assembled program includes that code.
 Color references: [DNG specification](https://helpx.adobe.com/camera-raw/desktop/dng-and-file-formats/digital-negative.html),
 [ARRI color documentation](https://www.arri.com/en/learn-help/learn-help-camera-system/image-science/color-faq),
 [ACEScg](https://docs.acescentral.com/encodings/acescg/),
+[DaVinci Wide Gamut](https://documents.blackmagicdesign.com/InformationNotes/DaVinci_Resolve_17_Wide_Gamut_Intermediate.pdf),
 [extended sRGB](https://www.w3.org/TR/css-color-4/#color-conversion-code).

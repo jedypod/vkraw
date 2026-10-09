@@ -54,6 +54,7 @@ No remote Actions run is required for local development.
 | Core `ari_reference`, `data/ari-linear.csv`, `reference/ari.py` | Extended Sensors 2017 ARI, adapted MATLAB/IPOL oracle, all Bayer phases, flat/near-flat/detail/HDR input; CPU maximum error 2e-5 |
 | Core `art_reference`, `color_reference`, `color_processing` | ART C++ goldens, independent DNG matrix references, fused colour pixel equality and nonfinite rejection |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
+| Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes and orientation |
 | Core `raw_export`, `openexr`, encoding unit tests | Bayer bypass, independent half/float storage, codec recovery, crop/orientation, atomic writes and overflow rejection |
 | Core `tiling`, scheduling/progress tests | Odd tile phase, finite halos, full/tiled pixel agreement, admission/cache eviction, exclusive decode resolution, cancellation and completion reporting |

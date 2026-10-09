@@ -97,10 +97,17 @@ ART Blend highlight reconstruction defaults on; `--highlight off` disables it.
 ## Gamuts and metadata
 
 `-g` / `--gamut native` (default) exports camera native RGB. Built-in output gamuts are
-`egamut2`, `acescg`, `rec2020`, `awg3`, `awg4` and `xyz-d65`. XYZ output stores
+`egamut2`, `acescg`, `rec2020`, `awg3`, `awg4`, `dwg` (DaVinci Wide Gamut) and
+`xyz-d65`. XYZ output stores
 X/Y/Z in R/G/B. Non-native output requires a supported camera calibration.
 DNG dual-illuminant interpolation, analog balance, calibration/forward matrices
 and Bradford adaptation are applied; rendering LUTs and profile looks are excluded.
+
+`vkdemosaic frame.DNG -g dwg` exports scene-linear DaVinci Wide Gamut RGB,
+using the primaries and D65 white point from
+[Blackmagic's specification](https://documents.blackmagicdesign.com/InformationNotes/DaVinci_Resolve_17_Wide_Gamut_Intermediate.pdf).
+For these EXRs, select DaVinci Wide Gamut with a linear input gamma in your
+color-managed application. DaVinci Intermediate is a separate log encoding.
 
 Custom gamut definitions accept eight xy values in `rx ry gx gy bx by wx wy`
 order, or nine row-major RGB-to-XYZ matrix values. Spaces and commas are accepted.

@@ -19,8 +19,9 @@ struct Custom {
     rgb_to_xyz: Option<[f64; 9]>,
 }
 impl Gamut {
-    pub const BUILTIN_NAMES: &'static [&'static str] =
-        &["egamut2", "acescg", "rec2020", "awg3", "awg4", "xyz-d65"];
+    pub const BUILTIN_NAMES: &'static [&'static str] = &[
+        "egamut2", "acescg", "rec2020", "awg3", "awg4", "dwg", "xyz-d65",
+    ];
     /// A built-in name, eight xy values, or nine row-major RGB-to-XYZ values.
     pub fn parse(spec: &str) -> Result<Self> {
         let spec = spec.trim();
@@ -132,6 +133,8 @@ impl Gamut {
             "rec2020" => (D65, [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]]),
             "awg3" => (D65, [[0.684, 0.313], [0.221, 0.848], [0.0861, -0.1020]]),
             "awg4" => (D65, [[0.7347, 0.2653], [0.1424, 0.8576], [0.0991, -0.0308]]),
+            // Blackmagic Design, DaVinci Wide Gamut / Intermediate specification.
+            "dwg" => (D65, [[0.8000, 0.3130], [0.1682, 0.9877], [0.0790, -0.1155]]),
             "xyz-d65" => {
                 return Ok(Self {
                     name: name.into(),
@@ -248,7 +251,10 @@ mod tests {
     fn published_matrices_and_neutrals() {
         let rec = Gamut::builtin("rec2020").unwrap();
         assert!((rec.rgb_to_xyz[0][0] - 0.6369580483).abs() < 1e-9);
-        for name in ["acescg", "egamut2", "rec2020", "awg3", "awg4"] {
+        for name in Gamut::BUILTIN_NAMES
+            .iter()
+            .filter(|&&name| name != "xyz-d65")
+        {
             let g = Gamut::builtin(name).unwrap();
             for (a, b) in vector(g.rgb_to_xyz, [1.; 3])
                 .into_iter()
@@ -256,6 +262,40 @@ mod tests {
             {
                 assert!((a - b).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn davinci_wide_gamut_matches_blackmagic_published_matrix() {
+        // Independent coefficients printed in Blackmagic's information note:
+        // https://documents.blackmagicdesign.com/InformationNotes/DaVinci_Resolve_17_Wide_Gamut_Intermediate.pdf
+        let expected = [
+            [0.70062239, 0.14877482, 0.10105872],
+            [0.27411851, 0.87363190, -0.14775041],
+            [-0.09896291, -0.13789533, 1.32591599],
+        ];
+        let gamut = Gamut::parse("dwg").unwrap();
+        assert_eq!(gamut.white_point, D65);
+        for (a, b) in gamut
+            .rgb_to_xyz
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+        {
+            assert!((a - b).abs() < 1e-8, "computed {a}, published {b}");
+        }
+        let inverse_expected = [
+            [1.51667204, -0.28147805, -0.14696363],
+            [-0.46491710, 1.25142378, 0.17488461],
+            [0.06484905, 0.10913934, 0.76141462],
+        ];
+        for (a, b) in inverse(gamut.rgb_to_xyz)
+            .unwrap()
+            .iter()
+            .flatten()
+            .zip(inverse_expected.iter().flatten())
+        {
+            assert!((a - b).abs() < 1e-8, "computed {a}, published {b}");
         }
     }
 }

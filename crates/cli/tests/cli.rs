@@ -614,3 +614,102 @@ fn failed_frames_warn_and_a_serial_batch_continues_to_later_valid_frames() {
         exr::prelude::read_first_flat_layer_from_file(output.join("raw").join(frame)).unwrap();
     }
 }
+
+#[test]
+fn davinci_wide_gamut_matches_custom_primaries_and_records_metadata() {
+    use exr::{meta::attribute::AttributeValue, prelude::Text};
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let source = d.path().join("frame.DNG");
+    let mut reference = None;
+    for (index, gamut) in [
+        "dwg",
+        "0.8000 0.3130 0.1682 0.9877 0.0790 -0.1155 0.3127 0.3290",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = d.path().join(format!("dwg-{index}.exr"));
+        let result = run(&[
+            source.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "-g".as_ref(),
+            gamut.as_ref(),
+            "--backend".as_ref(),
+            "cpu".as_ref(),
+            "--sample-type".as_ref(),
+            "float".as_ref(),
+            "--threads".as_ref(),
+            "2".as_ref(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pixels = rgb_channels(&output);
+        if let Some(reference) = &reference {
+            assert_eq!(&pixels, reference);
+        } else {
+            reference = Some(pixels);
+        }
+        let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
+        let attributes = &image.layer_data.attributes.other;
+        assert_eq!(
+            attributes[&Text::from("vkdemosaic/output-gamut_name")],
+            AttributeValue::Text(Text::from(if index == 0 { "dwg" } else { "custom" }))
+        );
+        let AttributeValue::Text(primaries) =
+            &attributes[&Text::from("vkdemosaic/output-gamut_primaries")]
+        else {
+            panic!("missing output primaries")
+        };
+        let primaries: Vec<f64> = primaries
+            .to_string()
+            .split_whitespace()
+            .map(|v| v.parse().unwrap())
+            .collect();
+        assert_eq!(
+            primaries,
+            [0.8, 0.313, 0.1682, 0.9877, 0.079, -0.1155, 0.3127, 0.329]
+        );
+        let chromaticities = image.attributes.chromaticities.unwrap();
+        for (actual, expected) in [
+            chromaticities.red,
+            chromaticities.green,
+            chromaticities.blue,
+            chromaticities.white,
+        ]
+        .iter()
+        .zip(primaries.as_chunks::<2>().0)
+        {
+            assert!((actual.0 as f64 - expected[0]).abs() < 1e-7);
+            assert!((actual.1 as f64 - expected[1]).abs() < 1e-7);
+        }
+        assert!(attributes.contains_key(&Text::from("vkdemosaic/camera-to-output")));
+        if let Some(python) = std::env::var_os("VKDEMOSAIC_OPENEXR_PYTHON") {
+            let result = Command::new(python)
+                .args([
+                    "-c",
+                    r#"
+import sys, OpenEXR, numpy as np
+h = OpenEXR.File(sys.argv[1]).header()
+assert h['vkdemosaic/output-gamut_name'] in ('dwg', 'custom')
+assert h['vkdemosaic/output-transfer'] == 'linear'
+assert h['compression'] == OpenEXR.ZIPS_COMPRESSION
+np.testing.assert_allclose(np.asarray(h['chromaticities']).reshape(-1),
+    [0.8, 0.313, 0.1682, 0.9877, 0.079, -0.1155, 0.3127, 0.329], rtol=0, atol=1e-7)
+"#,
+                ])
+                .arg(&output)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+}

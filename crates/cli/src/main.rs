@@ -66,7 +66,7 @@ struct Cli {
         long,
         default_value = "native",
         allow_hyphen_values = true,
-        help = "Output gamut: native (camera native RGB), egamut2, acescg, rec2020, awg3, awg4, xyz-d65; or 8 xy values rx ry gx gy bx by wx wy; or 9 row-major RGB-to-XYZ matrix values (RGB white must have Y=1). Use spaces or commas, quoting a complete numeric list"
+        help = "Output gamut: native (camera native RGB), egamut2, acescg, rec2020, awg3, awg4, dwg (DaVinci Wide Gamut), xyz-d65; or 8 xy values rx ry gx gy bx by wx wy; or 9 row-major RGB-to-XYZ matrix values (RGB white must have Y=1). Use spaces or commas, quoting a complete numeric list"
     )]
     gamut: String,
     #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())), help="EXR compression for RGB and Bayer output")]
