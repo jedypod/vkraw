@@ -12,6 +12,127 @@ vkdemosaic frame.DNG -o comparison.exr --crop none --demosaic-transfer linear \
   --highlight off --compression piz --sample-type float
 ```
 
+## Installation
+
+Build with `cargo build --release --locked` and copy `target/release/vkdemosaic`
+onto your `PATH`. The CPU backend needs nothing else. `--backend gpu` needs a
+Vulkan driver: Linux and Windows GPU drivers normally provide one.
+
+### macOS
+
+macOS has no native Vulkan, so `--backend gpu` runs through
+[MoltenVK](https://github.com/KhronosGroup/MoltenVK), which translates Vulkan to
+Metal. vkdemosaic loads Vulkan at runtime by the name `libvulkan.dylib`. Without
+it, GPU mode fails with `no Vulkan adapter: ... vulkan drivers/libraries could
+not be loaded`. Install MoltenVK one of these ways.
+
+#### MacPorts
+
+```sh
+sudo port selfupdate
+sudo port install vulkan-loader MoltenVK-latest
+export DYLD_FALLBACK_LIBRARY_PATH=/opt/local/lib:/usr/local/lib:/usr/lib
+```
+
+`vulkan-loader` provides `/opt/local/lib/libvulkan.dylib`. `MoltenVK-latest`
+provides `/opt/local/lib/libMoltenVK.dylib` and, with its default `+manifest`
+variant, `/opt/local/share/vulkan/icd.d/MoltenVK_icd.json`. Keep that manifest
+installed so the loader can find the driver. The plain `MoltenVK` port selects
+a version appropriate for your macOS release.
+
+If activation reports a manifest conflict, check which port owns the file with
+`port provides /opt/local/share/vulkan/icd.d/MoltenVK_icd.json`. If an existing
+loader or SDK installation already supplies it, install `MoltenVK-latest` with
+`-manifest` to avoid the duplicate. See the
+[MacPorts package definition](https://github.com/macports/macports-ports/blob/master/graphics/MoltenVK/Portfile)
+for the available variants.
+
+`/opt/local/lib` is not on the default library search path. The `export` line
+fixes this for the current terminal only. See
+[Making the library path permanent](#making-the-library-path-permanent) to keep
+it.
+
+If GPU mode still reports `no Vulkan adapter`, check that both ports are active
+and that the library exists:
+
+```sh
+port installed | grep -i 'vulkan\|molten'    # vulkan-loader and MoltenVK-latest: (active)
+ls /opt/local/lib/libMoltenVK.dylib /opt/local/lib/libvulkan.dylib
+```
+
+An installed port that is not marked `(active)` has no files in `/opt/local`.
+Activate it with `sudo port activate <name> @<version>`. When switching from an
+installed `+manifest` variant to `-manifest`, deactivate the old variant first,
+then activate the replacement. Ensure another installed port supplies the
+manifest before using `-manifest`.
+
+#### Homebrew
+
+```sh
+brew install molten-vk vulkan-loader
+export DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib:/usr/local/lib:/usr/lib
+```
+
+On Intel Macs Homebrew installs into `/usr/local/lib`, which is already searched,
+so the `export` line is not needed there. On Apple silicon, make it permanent as
+described below.
+
+#### Making the library path permanent
+
+`export` lasts only for the current terminal session. To set it for every new
+session, append it to your login shell's startup file. The default shell is zsh
+on macOS 10.15 and later, which reads `~/.zshrc`. Bash reads `~/.bash_profile`.
+This one-liner picks the right file from `$SHELL` and appends the MacPorts path:
+
+```sh
+case "$SHELL" in */zsh) rc=~/.zshrc ;; *) rc=~/.bash_profile ;; esac; echo 'export DYLD_FALLBACK_LIBRARY_PATH=/opt/local/lib:/usr/local/lib:/usr/lib' >> "$rc" && . "$rc"
+```
+
+For Homebrew, replace `/opt/local/lib` with `/opt/homebrew/lib`. Run it once:
+each run appends another copy. Check the result in a new terminal with
+`echo $DYLD_FALLBACK_LIBRARY_PATH`.
+
+#### Release download
+
+Download a macOS release from the MoltenVK GitHub releases page and move it out of
+`~/Downloads` to a permanent location, for example `~/opt/MoltenVK`. MoltenVK
+exports the Vulkan entry points itself, so it can stand in for the loader under
+the expected name:
+
+```sh
+xattr -dr com.apple.quarantine ~/opt/MoltenVK
+sudo mkdir -p /usr/local/lib
+sudo ln -sf ~/opt/MoltenVK/MoltenVK/dylib/macOS/libMoltenVK.dylib \
+  /usr/local/lib/libvulkan.dylib
+```
+
+Archive layouts vary; older releases may put the library under
+`MoltenVK/dynamic/dylib/macOS/`. Use the path present in your extracted release.
+
+The `xattr` step clears the download quarantine flag. Without it macOS blocks the
+library with "Apple could not verify “libMoltenVK.dylib” is free of malware".
+To avoid `sudo`, link it into a private directory and set
+`DYLD_LIBRARY_PATH` to that directory instead.
+
+#### Notes
+
+- Check the setup with `vkdemosaic --backend gpu frame.DNG -o /tmp/`. It should
+  print `Vulkan adapter: Apple ...`.
+- macOS strips `DYLD_*` variables when it launches system binaries such as
+  `/bin/sh` and `/usr/bin/env`. If GPU mode works in your terminal but fails from
+  a script, export the variable inside the script, or use the `/usr/local/lib`
+  symlink, which needs no variable.
+- MoltenVK's verbose device report is hidden by default. See
+  [MoltenVK logging](#moltenvk-logging) to bring it back.
+
+#### MoltenVK logging
+
+MoltenVK logs hundreds of lines of extension and GPU details at info level.
+On macOS vkdemosaic restarts itself once with `MVK_CONFIG_LOG_LEVEL=1` when a GPU
+or auto backend is requested, so only driver errors appear, as on Linux. A value
+you set yourself is respected: `MVK_CONFIG_LOG_LEVEL=0` silences MoltenVK
+completely and `MVK_CONFIG_LOG_LEVEL=3` restores the full report for bug reports.
+
 ## Inputs and output
 
 Inputs are positional files, recursive directories or quoted shell globs.

@@ -713,3 +713,36 @@ np.testing.assert_allclose(np.asarray(h['chromaticities']).reshape(-1),
         }
     }
 }
+
+#[test]
+fn gpu_runs_do_not_print_moltenvk_device_reports() {
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let result = Command::new(env!("CARGO_BIN_EXE_vkdemosaic"))
+        .env_remove("MVK_CONFIG_LOG_LEVEL")
+        .args([
+            d.path().join("frame.DNG").as_os_str(),
+            "-o".as_ref(),
+            d.path().join("out.exr").as_os_str(),
+            "--backend".as_ref(),
+            "gpu".as_ref(),
+        ])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&result.stderr);
+    if cfg!(feature = "vulkan") {
+        if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+            assert!(result.status.success(), "{log}");
+            assert!(d.path().join("out.exr").is_file());
+            assert!(log.contains("Vulkan adapter:"), "{log}");
+        } else if !result.status.success() {
+            assert!(log.contains("no Vulkan adapter"), "{log}");
+        }
+    } else {
+        assert!(log.contains("built without Vulkan support"), "{log}");
+    }
+    assert!(
+        !log.contains("[mvk-info]") && !log.contains("VK_KHR_"),
+        "{log}"
+    );
+}

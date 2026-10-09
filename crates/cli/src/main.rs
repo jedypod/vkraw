@@ -1,4 +1,5 @@
 mod inputs;
+mod moltenvk;
 mod white_balance;
 use anyhow::{Result, ensure};
 use clap::{CommandFactory, Parser, builder::PossibleValuesParser};
@@ -300,6 +301,9 @@ fn main() -> std::process::ExitCode {
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
+    }
+    if cli.backend != "cpu" && !cli.bayer {
+        moltenvk::quiet();
     }
     let result = convert(cli);
     match result {

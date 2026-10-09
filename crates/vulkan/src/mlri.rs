@@ -53,7 +53,13 @@ pub(super) fn pipelines<const N: usize>(
             layout: Some(&pipeline_layout),
             module: &shader,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            // Every workgroup tile element we read is loaded before its barrier.
+            // Skip native zero initialisation that some MoltenVK versions cannot
+            // translate; this helper is shared by all demosaic/transfer pipelines.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
             cache: None,
         })
     })
