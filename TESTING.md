@@ -122,3 +122,15 @@ Start it explicitly from Actions → Rust → Run workflow, or with
 `gh workflow run ci.yml --ref main`. Only start a hosted run when the owner
 requests it. Superseded manual runs are cancelled automatically. Merge after
 owner authorization and passing local checks, then delete the merged branch.
+
+The separate [release workflow](.github/workflows/release.yml) is the authorized
+exception: version-tag pushes build and package native binaries, smoke-test their
+version/help output, and publish assets after all platforms succeed. It does not
+replace the CPU, independent-reader or actual-device GPU checks above. Run those
+locally before tagging. See [RELEASING.md](RELEASING.md) for the release procedure.
+
+Release validation/packaging regression tests need Python 3.12+, Git and Rust:
+
+```sh
+python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v
+```
