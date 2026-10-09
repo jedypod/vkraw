@@ -1,7 +1,10 @@
+//! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
 use crate::{
     backend::{Parameter, Requirements},
-    image::{BayerPattern, Linear, RgbImage},
+    image::{BayerImage, BayerPattern, Linear, RgbImage},
 };
+mod opposed;
+pub use opposed::{OPPOSED, Opposed};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 pub trait HighlightReconstruction: Send + Sync {
@@ -18,6 +21,12 @@ pub trait HighlightReconstruction: Send + Sync {
         }
     }
     fn apply(&self, image: &mut RgbImage<Linear>, clipping: [f32; 3]) -> Result<()>;
+    /// Optional linear Bayer stage, before the demosaic transfer. `clipping`
+    /// is in camera space; `gains` are the selected downstream white balance.
+    /// Return true when handled, so the pipeline skips RGB reconstruction.
+    fn apply_bayer(&self, _: &mut BayerImage<Linear>, _: [f32; 3], _: [f32; 3]) -> Result<bool> {
+        Ok(false)
+    }
     /// Optional pointwise form for fused color processing. Image-wide or custom
     /// methods keep their ordinary apply path unless they explicitly opt in.
     fn compile_pixel(&self, _: [f32; 3]) -> Result<Option<PixelHighlight>> {
@@ -37,7 +46,7 @@ pub struct Blend;
 pub struct Off;
 pub static BLEND: Blend = Blend;
 pub static OFF: Off = Off;
-pub static REGISTRY: [&dyn HighlightReconstruction; 2] = [&BLEND, &OFF];
+pub static REGISTRY: [&dyn HighlightReconstruction; 3] = [&BLEND, &OPPOSED, &OFF];
 pub fn lookup(name: &str) -> Result<&'static dyn HighlightReconstruction> {
     REGISTRY
         .iter()
