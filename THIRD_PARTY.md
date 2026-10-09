@@ -33,6 +33,12 @@ has its own GPL-3.0-or-later notice; the assembled program includes that code.
   `d00e12ff8e873939cfa14885294d75bf5f681bda`, `rtengine/rawimagesource.cc`,
   `HLRecovery_blend`, derived from dcraw. The source copyright and GPL notice are
   retained in the module and [license text](licenses/ART-GPL-3.0.txt).
+- Bayer Highlight Opposed is ported from the supplied darktable 5.6.2
+  `src/iop/hlreconstruct/opposed.c` and `segbased.c::_calc_refavg`.
+  Copyright (C) 2022-2026 darktable developers; GPL-3.0-or-later. The Rust port
+  and retained standalone C oracle preserve the copyright and license notices;
+  see [license text](licenses/Darktable-GPL-3.0.txt) and
+  [documented integration changes](docs/HIGHLIGHTS.md).
 - Robertson isotemperature data was cross-checked against
   [Colour's reference](https://colour.readthedocs.io/en/develop/_modules/colour/temperature/robertson1968.html).
   Copyright 2013 Colour Developers, BSD-3-Clause. Data originates in Robertson

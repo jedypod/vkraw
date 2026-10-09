@@ -162,6 +162,8 @@ between stages.
 
 Decode and linearization → black subtraction and normalization → interpolation
 transfer → demosaic → inverse transfer → white balance → highlights → output gamut.
+With `--highlight opposed`, highlight reconstruction runs on normalized linear
+Bayer data before the interpolation transfer, and the RGB highlight stage is bypassed.
 Pixel buffers, GPU arithmetic and transfer evaluation use float32. CPU guided
 filters retain wider statistics/model reductions where cancellation requires
 it; colour matrices and white-balance preparation also use f64. There is no
@@ -214,6 +216,13 @@ gains must be finite and positive and normalize green to one. Quote gains
 separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
 white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
 ART Blend highlight reconstruction defaults on; `--highlight off` disables it.
+Use `--highlight opposed` for darktable's **inpaint opposed** method on linear
+Bayer data before demosaicing. It estimates clipped samples from opposing color
+channels and nearby unclipped chrominance, using the selected white balance for
+the estimate. Demosaicing then receives repaired camera-space samples. This CPU
+stage works with either CPU or Vulkan demosaicing; its time is included in
+`color`. See [highlight reconstruction](docs/HIGHLIGHTS.md) for source parity,
+memory use and limitations.
 
 ## Gamuts and metadata
 

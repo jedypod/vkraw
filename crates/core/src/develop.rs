@@ -68,7 +68,7 @@ pub struct DevelopedFrame {
     pub color_time: Duration,
 }
 pub fn develop(
-    frame: RawFrame,
+    mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
 ) -> Result<DevelopedFrame> {
@@ -144,6 +144,12 @@ pub fn develop(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let start = Instant::now();
+    let bayer_highlights =
+        options
+            .highlight
+            .apply_bayer(&mut frame.mosaic, frame.clipping, gains)?;
+    let bayer_highlight_time = start.elapsed();
+    let start = Instant::now();
     let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
         options.algorithm,
         &frame.mosaic,
@@ -163,7 +169,11 @@ pub fn develop(
         &mut rgb,
         gains,
         std::array::from_fn(|i| frame.clipping[i] * gains[i]),
-        options.highlight,
+        if bayer_highlights {
+            &highlight::OFF
+        } else {
+            options.highlight
+        },
         matrix,
     )?;
     let mut metadata = frame.metadata.exif;
@@ -183,6 +193,15 @@ pub fn develop(
         ("rgb-gains", format!("{gains:?}")),
         ("sensor-clipping", format!("{:?}", frame.clipping)),
         ("highlight", options.highlight.name().into()),
+        (
+            "highlight-stage",
+            if bayer_highlights {
+                "linear-bayer"
+            } else {
+                "white-balanced-rgb"
+            }
+            .into(),
+        ),
         (
             "output-gamut_name",
             options
@@ -234,7 +253,7 @@ pub fn develop(
         metadata,
         output_gamut: options.gamut.clone().or(color.camera_gamut),
         demosaic_time,
-        color_time: start.elapsed(),
+        color_time: start.elapsed() + bayer_highlight_time,
     })
 }
 pub fn develop_cpu(frame: RawFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {

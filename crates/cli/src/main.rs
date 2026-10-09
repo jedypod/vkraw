@@ -60,7 +60,8 @@ struct Cli {
         help = "Signed CIE 1960 delta uv; positive toward green"
     )]
     tint: f64,
-    #[arg(long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()))]
+    #[arg(long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
+        help="Highlight reconstruction: blend (ART RGB), opposed (darktable Bayer before demosaic), or off")]
     highlight: String,
     #[arg(
         short = 'g',

@@ -37,11 +37,16 @@ reduces complete-stage time to 60.32 / 49.39 ms in the screening runs.
 The retained path applies gains, the existing ART pixel function, the FP32 matrix
 and finite checks in one traversal, using bounded parallel chunks and no image
 scratch. It preserves the original FP32 gain/highlight rounding boundaries and
-sum order. Gains are not folded into the matrix. Both builtin highlight modes
+sum order. Gains are not folded into the matrix. The `blend` and `off` modes
 provide an optional pointwise program; custom/image-wide methods retain the
 original complete-image sequence through the trait's default fallback. Names
 are not used to select that capability. Global RGB finite checks are also
 parallel, benefiting CPU/Vulkan readback validation outside the color stage.
+
+The later `opposed` highlight method runs a full-image Bayer estimator before
+demosaicing. Its time is included in `color`; downstream white balance and gamut
+still use the fused `off` program. The measurements here cover `blend`, rather
+than this additional estimator. See [HIGHLIGHTS.md](HIGHLIGHTS.md).
 
 Additional 8 MP thread-count checks also improved: one-worker original/fused
 medians were 188.74 / 188.71 ms versus 177.77 / 178.12 ms; eight-worker medians

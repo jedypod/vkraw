@@ -502,6 +502,103 @@ fn rgb_channels(path: &Path) -> Vec<(String, Vec<f32>)> {
 }
 
 #[test]
+fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
+    use exr::{meta::attribute::AttributeValue, prelude::Text};
+    use vkdemosaic_core::{
+        algorithms,
+        backend::DemosaicAlgorithm,
+        highlight::{HighlightReconstruction, OPPOSED},
+        raw, transfer,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("highlights.DNG");
+    let (w, h) = (31u32, 29u32);
+    let mut file = dng::fixture_with_size(w, h);
+    let start = file.len() - (w * h * 2) as usize;
+    for y in 0..h {
+        for x in 0..w {
+            let sample = if x % 2 == 0 && y % 2 == 0 {
+                4100u16
+            } else {
+                5800u16
+            };
+            let i = start + ((y * w + x) * 2) as usize;
+            file[i..i + 2].copy_from_slice(&sample.to_le_bytes());
+        }
+    }
+    fs::write(&source, file).unwrap();
+    let mut frame = raw::load(&source).unwrap();
+    let size = frame.mosaic.size();
+    let orientation = frame.orientation;
+    let before = frame.mosaic.samples().to_vec();
+    let gains = [2., 1., 1.5];
+    OPPOSED
+        .apply_bayer(&mut frame.mosaic, frame.clipping, gains)
+        .unwrap();
+    assert_ne!(before, frame.mosaic.samples());
+    // Explicit stages establish the CLI contract independently of develop().
+    let encoded = transfer::encode_bayer(frame.mosaic, &transfer::SRGB);
+    let rgb = algorithms::DWI.run_cpu(&encoded).unwrap();
+    let mut expected = transfer::decode_rgb(rgb, &transfer::SRGB);
+    expected.apply_gains(gains);
+    let opposed = root.path().join("opposed.exr");
+    let off = root.path().join("off.exr");
+    for (method, path) in [("opposed", &opposed), ("off", &off)] {
+        let result = run(&[
+            source.as_os_str(),
+            "-o".as_ref(),
+            path.as_os_str(),
+            "--backend".as_ref(),
+            "cpu".as_ref(),
+            "-c".as_ref(),
+            "none".as_ref(),
+            "-w".as_ref(),
+            "2,1,1.5".as_ref(),
+            "--highlight".as_ref(),
+            method.as_ref(),
+            "--sample-type".as_ref(),
+            "float".as_ref(),
+            "--compression".as_ref(),
+            "piz".as_ref(),
+            "--threads".as_ref(),
+            "2".as_ref(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let actual = rgb_channels(&opposed);
+    assert_ne!(actual, rgb_channels(&off));
+    let out_size = orientation.output_size(size);
+    for (channel, pixels) in actual {
+        let c = match channel.as_str() {
+            "R" => 0,
+            "G" => 1,
+            "B" => 2,
+            _ => panic!("RGB channel expected"),
+        };
+        for (i, a) in pixels.into_iter().enumerate() {
+            let (x, y) = orientation.source_pixel(i % out_size.width, i / out_size.width, size);
+            let b = expected.get(x, y)[c];
+            assert_eq!(a, b);
+        }
+    }
+    let image = exr::prelude::read_first_flat_layer_from_file(opposed).unwrap();
+    let attributes = image.layer_data.attributes.other;
+    for (key, value) in [
+        ("highlight", "opposed"),
+        ("highlight-stage", "linear-bayer"),
+    ] {
+        assert_eq!(
+            attributes[&Text::from(format!("vkdemosaic/{key}").as_str())],
+            AttributeValue::Text(Text::from(value))
+        );
+    }
+}
+
+#[test]
 fn white_balance_forms_apply_equivalent_gains_and_temperature_to_saved_pixels() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
