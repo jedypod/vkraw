@@ -91,8 +91,9 @@ impl std::fmt::Display for AdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "GPU frame requires {} bytes, exceeding GPU memory limit {}",
-            self.0, self.1
+            "GPU frame requires {}, exceeding GPU memory limit {}",
+            vkdemosaic_core::memory::format_bytes(self.0),
+            vkdemosaic_core::memory::format_bytes(self.1)
         )
     }
 }

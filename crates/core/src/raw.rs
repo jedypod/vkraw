@@ -5,7 +5,7 @@ use crate::image::{BayerImage, BayerPattern, Linear, Orientation, Plane, Rect, S
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
     RawImageData,
-    decoders::{RawDecodeParams, WellKnownIFD},
+    decoders::{Decoder, FormatHint, RawDecodeParams, WellKnownIFD},
     formats::tiff::Value,
     rawimage::RawPhotometricInterpretation,
     rawsource::RawSource,
@@ -39,11 +39,40 @@ pub struct RawFrame {
     pub clipping: [f32; 3],
     pub metadata: CameraMetadata,
 }
+const XTRANS_UNSUPPORTED: &str = "X-Trans sensors are not supported";
+
+/// Reject sensors we cannot demosaic from camera database metadata, so the
+/// failure is reported before an unknown-size frame reserves the whole memory
+/// budget. RAF is not sized by `dimensions`, so it would otherwise only reach
+/// the CFA check in `load` after exclusive admission.
+fn reject_unsupported_sensor(decoder: &dyn Decoder, source: &RawSource) -> Result<()> {
+    if decoder.format_hint() != FormatHint::RAF {
+        return Ok(());
+    }
+    let meta = decoder.raw_metadata(source, &RawDecodeParams::default())?;
+    let xtrans = rawler::global_loader()
+        .get_cameras()
+        .values()
+        .any(|camera| {
+            camera.clean_make == meta.make
+                && camera.clean_model == meta.model
+                && camera.cfa.width == 6
+                && camera.cfa.height == 6
+        });
+    ensure!(
+        !xtrans,
+        "{XTRANS_UNSUPPORTED} ({} {})",
+        meta.make,
+        meta.model
+    );
+    Ok(())
+}
 /// Probe sensor dimensions using metadata only. Unhandled layouts remain unknown
 /// and require exclusive decode admission; rawler's dummy path is not used.
 pub fn probe(path: &Path) -> Result<Option<Size>> {
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
+    reject_unsupported_sensor(&*decoder, &source)?;
     if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? {
         match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
             (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
@@ -80,6 +109,10 @@ pub fn load(path: &Path) -> Result<RawFrame> {
     let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
         bail!("only RGB Bayer sensors are supported");
     };
+    ensure!(
+        !(config.cfa.width == 6 && config.cfa.height == 6),
+        "{XTRANS_UNSUPPORTED}"
+    );
     ensure!(
         config.cfa.width == 2 && config.cfa.height == 2 && config.cfa.is_rgb(),
         "unsupported CFA: {}",
