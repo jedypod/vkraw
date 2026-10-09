@@ -20,6 +20,24 @@ impl MemoryPolicy {
         self == Self::Auto
     }
 }
+/// Human-readable size in the units `--memory-limit` accepts (powers of 1024),
+/// e.g. `250M` or `1.56G`: at most two decimals, trailing zeros dropped.
+pub fn format_bytes(bytes: usize) -> String {
+    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1023.995 && unit + 1 < UNITS.len() {
+        value /= 1024.;
+        unit += 1;
+    }
+    let text = format!("{value:.2}");
+    let text = if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        &text
+    };
+    format!("{text}{}", UNITS[unit])
+}
 pub fn headroom(bytes: usize, percent: usize) -> usize {
     bytes.saturating_sub(bytes / 100 * percent + bytes % 100 * percent / 100)
 }
@@ -124,6 +142,18 @@ fn cgroup_available(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bytes_format_in_memory_limit_units() {
+        let mib = 1024 * 1024;
+        assert_eq!(format_bytes(0), "0B");
+        assert_eq!(format_bytes(512), "512B");
+        assert_eq!(format_bytes(1536), "1.5K");
+        assert_eq!(format_bytes(250 * mib), "250M");
+        assert_eq!(format_bytes(1024 * mib), "1G");
+        assert_eq!(format_bytes(1597 * mib), "1.56G");
+        assert_eq!(format_bytes(1024 * mib - 1), "1G");
+        assert_eq!(format_bytes(35_299_203_482), "32.87G");
+    }
     #[test]
     fn nested_cgroup_limits_include_parents_and_v1() {
         let groups = "0::/parent/child";

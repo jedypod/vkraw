@@ -5,7 +5,7 @@ use crate::{
     develop::{self, DevelopOptions},
     encoding::{self, ExrSettings},
     image::Size,
-    memory::MemoryPolicy,
+    memory::{MemoryPolicy, format_bytes},
     raw,
     tiling::MemoryLimitedBackend,
 };
@@ -163,8 +163,9 @@ impl Budget {
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         ensure!(
             bytes <= self.limit,
-            "frame requires {bytes} bytes, exceeding memory limit {}",
-            self.limit
+            "frame requires {}, exceeding memory limit {}",
+            format_bytes(bytes),
+            format_bytes(self.limit)
         );
         let mut s = self.state.lock().unwrap();
         loop {
@@ -186,7 +187,9 @@ impl Budget {
             });
             ensure!(
                 s.count > 0 || bytes <= available_limit,
-                "frame requires {bytes} bytes, available memory budget is {available_limit}"
+                "frame requires {}, available memory budget is {}",
+                format_bytes(bytes),
+                format_bytes(available_limit)
             );
             if s.count == 0
                 && s.cache_bytes > 0
@@ -518,8 +521,9 @@ fn run_with_progress_and_probe(
                     )?;
                     ensure!(
                         actual <= lease.bytes + lease.workspace,
-                        "decoded frame requires {actual} bytes; admitted estimate was {}",
-                        lease.bytes + lease.workspace
+                        "decoded frame requires {}; admitted estimate was {}",
+                        format_bytes(actual),
+                        format_bytes(lease.bytes + lease.workspace)
                     );
                     if size.is_none() {
                         let overhead =
