@@ -1,0 +1,288 @@
+//! Frame resource calculations, separate from live admission reservations.
+use super::ScheduleOptions;
+use crate::{
+    backend::ComputeBackend, develop::DevelopOptions, encoding::ExrSettings, image::Size,
+    memory::format_bytes, tiling::MemoryLimitedBackend,
+};
+use anyhow::{Context, Result, ensure};
+
+#[derive(Clone, Copy)]
+pub(super) struct DecodeRequirement {
+    pub total_bytes: usize,
+    pub shared_workspace_bytes: usize,
+    pub exclusive: bool,
+}
+
+pub(super) struct ReservationTarget {
+    pub total_bytes: usize,
+    pub shared_workspace_bytes: usize,
+}
+
+pub(super) struct ProcessingResources {
+    pub settings: ExrSettings,
+    pub reservation_target: Option<ReservationTarget>,
+    pub processing_allowance: usize,
+}
+
+/// Carries pre-decode encoder choices without owning an admission reservation.
+pub(super) struct FrameResourcePlan<'a> {
+    requirement: DecodeRequirement,
+    file_bytes: usize,
+    options: &'a DevelopOptions,
+    settings: ExrSettings,
+    schedule: &'a ScheduleOptions,
+    overlap: usize,
+}
+
+impl<'a> FrameResourcePlan<'a> {
+    pub(super) fn prepare(
+        probed_size: Option<Size>,
+        file_bytes: usize,
+        options: &'a DevelopOptions,
+        settings: &ExrSettings,
+        schedule: &'a ScheduleOptions,
+        frame_count: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Self> {
+        let overlap = frame_count.min(schedule.max_inflight);
+        let Some(size) = probed_size else {
+            return Ok(Self {
+                requirement: DecodeRequirement {
+                    total_bytes: schedule.memory_limit,
+                    shared_workspace_bytes: if options.cfa.is_some() {
+                        0
+                    } else {
+                        schedule.memory_limit
+                    },
+                    exclusive: true,
+                },
+                file_bytes,
+                options,
+                settings: settings.clone(),
+                schedule,
+                overlap,
+            });
+        };
+        let (settings, total_bytes) = resolve_frame_settings(
+            size, file_bytes, options, settings, schedule, overlap, backend,
+        )?;
+        let shared_workspace_bytes = if options.cfa.is_some() {
+            0
+        } else {
+            let minimum_codec = ExrSettings {
+                parallel_blocks: Some(1),
+                ..settings.clone()
+            };
+            let limited = MemoryLimitedBackend {
+                inner: backend,
+                workspace_limit: schedule.memory_limit.saturating_sub(overhead(
+                    size,
+                    file_bytes,
+                    options,
+                    &minimum_codec,
+                )?),
+            };
+            limited
+                .resources(size, options.algorithm)?
+                .workspace_bytes
+                .min(total_bytes)
+        };
+        Ok(Self {
+            requirement: DecodeRequirement {
+                total_bytes,
+                shared_workspace_bytes,
+                exclusive: false,
+            },
+            file_bytes,
+            options,
+            settings,
+            schedule,
+            overlap,
+        })
+    }
+
+    pub(super) fn decode_requirement(&self) -> DecodeRequirement {
+        self.requirement
+    }
+
+    /// Requery the live backend using decoded dimensions. The scheduler must
+    /// apply any reservation target successfully before queueing processing.
+    pub(super) fn after_decode(
+        self,
+        actual_size: Size,
+        admitted_total: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<ProcessingResources> {
+        let (settings, actual) = resolve_frame_settings(
+            actual_size,
+            self.file_bytes,
+            self.options,
+            &self.settings,
+            self.schedule,
+            self.overlap,
+            backend,
+        )?;
+        ensure!(
+            actual <= admitted_total,
+            "decoded frame requires {}; admitted estimate was {}",
+            format_bytes(actual),
+            format_bytes(admitted_total)
+        );
+        let overhead = overhead(actual_size, self.file_bytes, self.options, &settings)?;
+        let reservation_target = if self.requirement.exclusive {
+            let limited = MemoryLimitedBackend {
+                inner: backend,
+                workspace_limit: actual.saturating_sub(overhead),
+            };
+            let shared_workspace_bytes = if self.options.cfa.is_some() {
+                0
+            } else {
+                limited
+                    .resources(actual_size, self.options.algorithm)?
+                    .workspace_bytes
+            };
+            Some(ReservationTarget {
+                total_bytes: actual,
+                shared_workspace_bytes,
+            })
+        } else {
+            None
+        };
+        // Successful exclusive resolution makes the lease's total equal actual.
+        // Known-size leases retain their original admission allowance.
+        let effective_total = if reservation_target.is_some() {
+            actual
+        } else {
+            admitted_total
+        };
+        let processing_allowance = self
+            .schedule
+            .memory_limit
+            .min(effective_total)
+            .saturating_sub(overhead);
+        Ok(ProcessingResources {
+            settings,
+            reservation_target,
+            processing_allowance,
+        })
+    }
+}
+
+pub(super) fn estimate(
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    backend: &dyn ComputeBackend,
+) -> Result<usize> {
+    let working = if options.cfa.is_some() {
+        size.pixels()
+            .checked_mul(4)
+            .context("raw workspace overflow")?
+    } else {
+        backend.working_bytes(size, options.algorithm)?
+    };
+    overhead(size, file_bytes, options, settings)?
+        .checked_add(working)
+        .context("resource estimate overflows")
+}
+
+fn overhead(
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+) -> Result<usize> {
+    // Decoder storage, transfer/highlight scratch, compressed source, codec
+    // and metadata allowances. Mosaic/RGB/algorithm workspace is separate.
+    let extra = if options.cfa.is_some() {
+        0
+    } else {
+        options
+            .demosaic_transfer
+            .scratch_bytes_per_pixel()
+            .checked_add(options.highlight.requirements().scratch_bytes_per_pixel)
+            .context("scratch overflow")?
+    };
+    let per_pixel = 4usize.checked_add(extra).context("scratch overflow")?;
+    // Scheduled settings are already resolved: do not initialize Rayon's global
+    // pool from the decoder/control thread while estimating their reservation.
+    let threads = settings
+        .parallel_blocks
+        .unwrap_or_else(rayon::current_num_threads);
+    let codec_bytes = settings
+        .compression
+        .allowance(size, settings.block_limit(size, threads)?)?;
+    size.pixels()
+        .checked_mul(per_pixel)
+        .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
+        .and_then(|n| n.checked_add(codec_bytes))
+        .and_then(|n| n.checked_add(8 * 1024 * 1024))
+        .context("resource estimate overflows")
+}
+// Keep up to three stages overlapped when the budget permits. Automatic mode
+// spends the remaining per-frame allowance on compression workers. Explicit
+// limits are capped to available work/workers, but never reduced for the budget.
+fn resolve_frame_settings(
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    overlap: usize,
+    backend: &dyn ComputeBackend,
+) -> Result<(ExrSettings, usize)> {
+    let limit = settings.block_limit(size, schedule.threads)?;
+    let mut resolved = settings.clone();
+    resolved.parallel_blocks = Some(1);
+    let mut workspace_settings = resolved.clone();
+    if settings.parallel_blocks.is_some() {
+        workspace_settings.parallel_blocks = Some(limit);
+    }
+    let backend = MemoryLimitedBackend {
+        inner: backend,
+        workspace_limit: schedule.memory_limit.saturating_sub(overhead(
+            size,
+            file_bytes,
+            options,
+            &workspace_settings,
+        )?),
+    };
+    let minimum = estimate(size, file_bytes, options, &resolved, &backend)?;
+    let blocks = if settings.parallel_blocks.is_some() {
+        limit
+    } else {
+        let block_bytes = settings.compression.allowance(size, 1)? - 2 * 1024 * 1024;
+        let base = minimum - block_bytes;
+        let shared = if options.cfa.is_some() {
+            0
+        } else {
+            backend
+                .resources(size, options.algorithm)?
+                .workspace_bytes
+                .min(base)
+        };
+        (1..=overlap.clamp(1, 3))
+            .rev()
+            .find_map(|frames| {
+                let available = (schedule.memory_limit.saturating_sub(shared) / frames)
+                    .checked_sub(base - shared)?;
+                let fit = (available / block_bytes).min(limit);
+                (fit > 0).then_some(fit)
+            })
+            .unwrap_or(1)
+    };
+    resolved.parallel_blocks = Some(blocks);
+    // Resolve outside the pool, but estimate using the same worker count that
+    // will encode this frame rather than the unrelated global Rayon pool.
+    let bytes = minimum
+        .checked_add(
+            settings.compression.allowance(size, blocks)?
+                - settings.compression.allowance(size, 1)?,
+        )
+        .context("resource estimate overflows")?;
+    Ok((resolved, bytes))
+}
+
+#[cfg(test)]
+mod tests;

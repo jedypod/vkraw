@@ -1,0 +1,600 @@
+use super::*;
+use crate::encoding;
+use crate::{
+    backend::CpuBackend, encoding::ExrCompression, highlight, memory::MemoryPolicy, transfer,
+};
+
+#[test]
+fn known_frame_keeps_coherent_reservation_and_processing_allowance() {
+    let size = Size::new(16, 8).unwrap();
+    let options = DevelopOptions {
+        demosaic_transfer: &transfer::LINEAR,
+        highlight: &highlight::OFF,
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        compression: ExrCompression::Zips,
+        parallel_blocks: Some(2),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 64 * 1024 * 1024,
+        memory_policy: MemoryPolicy::Fixed(64 * 1024 * 1024),
+        threads: 2,
+        ..Default::default()
+    };
+    let plan = FrameResourcePlan::prepare(
+        Some(size),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    let requirement = plan.decode_requirement();
+    // 128 photosites, DWI's 8-byte scratch, two ZIPS blocks and 100 source bytes.
+    assert_eq!(requirement.total_bytes, 10_686_152);
+    assert_eq!(requirement.shared_workspace_bytes, 1024);
+    assert!(!requirement.exclusive);
+    let processing = plan
+        .after_decode(size, requirement.total_bytes, &CpuBackend)
+        .unwrap();
+    assert_eq!(processing.settings.parallel_blocks, Some(2));
+    assert!(processing.reservation_target.is_none());
+    assert_eq!(processing.processing_allowance, 3072);
+}
+
+#[test]
+fn unknown_frame_resolves_a_smaller_reservation_before_processing() {
+    let size = Size::new(16, 8).unwrap();
+    let options = DevelopOptions {
+        demosaic_transfer: &transfer::LINEAR,
+        highlight: &highlight::OFF,
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        compression: ExrCompression::Zips,
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 64 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let plan =
+        FrameResourcePlan::prepare(None, 100, &options, &settings, &schedule, 4, &CpuBackend)
+            .unwrap();
+    let required = plan.decode_requirement();
+    assert_eq!(required.total_bytes, 64 * 1024 * 1024);
+    assert_eq!(required.shared_workspace_bytes, required.total_bytes);
+    assert!(required.exclusive);
+    let processing = plan
+        .after_decode(size, required.total_bytes, &CpuBackend)
+        .unwrap();
+    let replacement = processing.reservation_target.unwrap();
+    assert_eq!(replacement.total_bytes, 10_686_152);
+    assert_eq!(replacement.shared_workspace_bytes, 1024);
+    assert_eq!(processing.settings.parallel_blocks, Some(2));
+    assert_eq!(processing.processing_allowance, 3072);
+}
+
+#[test]
+fn known_auto_choice_stays_capped_after_decode_and_keeps_the_admission_allowance() {
+    let probed = Size::new(256, 256).unwrap();
+    let decoded = Size::new(16, 8).unwrap();
+    let options = DevelopOptions {
+        demosaic_transfer: &transfer::LINEAR,
+        highlight: &highlight::OFF,
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        compression: ExrCompression::Zips,
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 64 * 1024 * 1024,
+        threads: 32,
+        ..Default::default()
+    };
+    let known = FrameResourcePlan::prepare(
+        Some(probed),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    let requirement = known.decode_requirement();
+    assert_eq!(requirement.total_bytes, 21_758_152);
+    assert_eq!(requirement.shared_workspace_bytes, 524_288);
+    let known = known
+        .after_decode(decoded, requirement.total_bytes, &CpuBackend)
+        .unwrap();
+    assert_eq!(known.settings.parallel_blocks, Some(6));
+    assert!(known.reservation_target.is_none());
+    assert_eq!(known.processing_allowance, 10_681_856);
+
+    let unknown =
+        FrameResourcePlan::prepare(None, 100, &options, &settings, &schedule, 4, &CpuBackend)
+            .unwrap()
+            .after_decode(decoded, schedule.memory_limit, &CpuBackend)
+            .unwrap();
+    assert_eq!(unknown.settings.parallel_blocks, Some(16));
+    assert_eq!(unknown.processing_allowance, 3072);
+    let replacement = unknown.reservation_target.unwrap();
+    assert_eq!(replacement.total_bytes, 12_062_408);
+    assert_eq!(replacement.shared_workspace_bytes, 1024);
+}
+
+#[test]
+fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles() {
+    let size = Size::new(64, 64).unwrap();
+    let options = DevelopOptions {
+        demosaic_transfer: &transfer::LINEAR,
+        highlight: &highlight::OFF,
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        compression: ExrCompression::Zips,
+        parallel_blocks: Some(2),
+        ..Default::default()
+    };
+    // Two-block pipeline overhead plus 90,000 bytes: less than DWI's 98,304
+    // full-frame bytes, but enough for full host images and smaller halo tiles.
+    let schedule = ScheduleOptions {
+        memory_limit: 11_288_776 + 90_000,
+        threads: 2,
+        ..Default::default()
+    };
+    let known = FrameResourcePlan::prepare(
+        Some(size),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    let requirement = known.decode_requirement();
+    // Attribution uses one-block overhead, leaving room for full-frame scratch.
+    assert_eq!(requirement.shared_workspace_bytes, 32_768);
+    assert!(requirement.total_bytes <= schedule.memory_limit);
+    let known = known
+        .after_decode(size, requirement.total_bytes, &CpuBackend)
+        .unwrap();
+    assert!(known.processing_allowance <= 90_000);
+    assert_eq!(known.settings.parallel_blocks, Some(2));
+
+    let unknown =
+        FrameResourcePlan::prepare(None, 100, &options, &settings, &schedule, 4, &CpuBackend)
+            .unwrap()
+            .after_decode(size, schedule.memory_limit, &CpuBackend)
+            .unwrap();
+    assert_eq!(unknown.processing_allowance, known.processing_allowance);
+    let target = unknown.reservation_target.unwrap();
+    assert_eq!(target.total_bytes, requirement.total_bytes);
+    // Unknown attribution uses the resolved two-block overhead and tiled storage.
+    assert_eq!(
+        target.shared_workspace_bytes,
+        unknown.processing_allowance - 65_536
+    );
+    assert!(target.shared_workspace_bytes < requirement.shared_workspace_bytes);
+}
+
+#[test]
+fn every_cfa_level_bypasses_demosaic_transfer_and_highlight_storage() {
+    use crate::develop::CfaMode;
+    let size = Size::new(16, 8).unwrap();
+    let settings = ExrSettings {
+        compression: ExrCompression::Zips,
+        parallel_blocks: Some(2),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 64 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    for mode in [
+        CfaMode::Raw,
+        CfaMode::Normalized,
+        CfaMode::WhiteBalanced,
+        CfaMode::Gamut,
+    ] {
+        // Leave transfer/highlight enabled; CFA must omit their scratch anyway.
+        let options = DevelopOptions {
+            cfa: Some(mode),
+            ..Default::default()
+        };
+        for probed in [Some(size), None] {
+            let plan = FrameResourcePlan::prepare(
+                probed,
+                100,
+                &options,
+                &settings,
+                &schedule,
+                4,
+                &CpuBackend,
+            )
+            .unwrap();
+            let requirement = plan.decode_requirement();
+            assert_eq!(requirement.shared_workspace_bytes, 0);
+            assert_eq!(requirement.exclusive, probed.is_none());
+            assert_eq!(
+                requirement.total_bytes,
+                if probed.is_some() {
+                    10_683_592
+                } else {
+                    schedule.memory_limit
+                }
+            );
+            let resources = plan
+                .after_decode(size, requirement.total_bytes, &CpuBackend)
+                .unwrap();
+            assert_eq!(resources.processing_allowance, 512);
+            if let Some(target) = resources.reservation_target {
+                assert_eq!(target.total_bytes, 10_683_592);
+                assert_eq!(target.shared_workspace_bytes, 0);
+            } else {
+                assert!(probed.is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
+    use crate::backend::{DemosaicAlgorithm, ResourceEstimate};
+    use crate::image::{BayerImage, Interpolation, RgbImage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct ChangingBackend(AtomicUsize);
+    impl ComputeBackend for ChangingBackend {
+        fn name(&self) -> &'static str {
+            "changing-cpu"
+        }
+        fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+            true
+        }
+        fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
+            let resources = self.resources(size, algorithm)?;
+            Ok(resources.host_bytes + resources.workspace_bytes)
+        }
+        fn resources(&self, size: Size, _: &dyn DemosaicAlgorithm) -> Result<ResourceEstimate> {
+            Ok(ResourceEstimate {
+                host_bytes: size.pixels() * 16,
+                workspace_bytes: size.pixels() * self.0.load(Ordering::Relaxed),
+                device_bytes: 0,
+            })
+        }
+        fn demosaic(
+            &self,
+            algorithm: &dyn DemosaicAlgorithm,
+            input: &BayerImage<Interpolation>,
+        ) -> Result<RgbImage<Interpolation>> {
+            CpuBackend.demosaic(algorithm, input)
+        }
+    }
+    let backend = ChangingBackend(AtomicUsize::new(16));
+    let size = Size::new(16, 8).unwrap();
+    let options = DevelopOptions {
+        demosaic_transfer: &transfer::LINEAR,
+        highlight: &highlight::OFF,
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        compression: ExrCompression::Zips,
+        parallel_blocks: Some(2),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 64 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let plan =
+        FrameResourcePlan::prepare(Some(size), 100, &options, &settings, &schedule, 4, &backend)
+            .unwrap();
+    let requirement = plan.decode_requirement();
+    assert_eq!(requirement.total_bytes, 10_687_176);
+    assert_eq!(requirement.shared_workspace_bytes, 2048);
+    backend.0.store(8, Ordering::Relaxed);
+    let resolved = plan
+        .after_decode(size, requirement.total_bytes, &backend)
+        .unwrap();
+    assert!(resolved.reservation_target.is_none());
+    assert_eq!(resolved.processing_allowance, 4096);
+
+    let plan =
+        FrameResourcePlan::prepare(Some(size), 100, &options, &settings, &schedule, 4, &backend)
+            .unwrap();
+    let admitted = plan.decode_requirement().total_bytes;
+    backend.0.store(16, Ordering::Relaxed);
+    let error = plan
+        .after_decode(size, admitted, &backend)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.starts_with("decoded frame requires "), "{error}");
+    assert!(error.contains("admitted estimate was"), "{error}");
+}
+
+#[test]
+fn overflow_and_larger_decoded_dimensions_keep_existing_errors() {
+    let size = Size::new(16, 8).unwrap();
+    let options = DevelopOptions::default();
+    let settings = ExrSettings {
+        parallel_blocks: Some(2),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 64 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let error = FrameResourcePlan::prepare(
+        Some(size),
+        usize::MAX,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert_eq!(error, "resource estimate overflows");
+    let unknown = FrameResourcePlan::prepare(
+        None,
+        usize::MAX,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    assert_eq!(
+        unknown
+            .after_decode(size, schedule.memory_limit, &CpuBackend)
+            .err()
+            .unwrap()
+            .to_string(),
+        "resource estimate overflows"
+    );
+    let plan = FrameResourcePlan::prepare(
+        Some(size),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    let admitted = plan.decode_requirement().total_bytes;
+    let error = plan
+        .after_decode(Size::new(32, 16).unwrap(), admitted, &CpuBackend)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.starts_with("decoded frame requires "), "{error}");
+}
+
+#[test]
+fn public_estimate_keeps_unresolved_blocks_tied_to_the_calling_rayon_pool() {
+    let size = Size::new(16, 8).unwrap();
+    let options = DevelopOptions {
+        demosaic_transfer: &transfer::LINEAR,
+        highlight: &highlight::OFF,
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        compression: ExrCompression::Zips,
+        ..Default::default()
+    };
+    for (workers, expected) in [(1, 10_587_848), (2, 10_686_152), (4, 10_882_760)] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap();
+        assert_eq!(
+            pool.install(|| super::super::estimate(size, 100, &options, &settings, &CpuBackend))
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+// Exercise encoder choices through the planner's phase boundary.
+fn resolve_plan(
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    frame_count: usize,
+    backend: &dyn ComputeBackend,
+) -> Result<(ExrSettings, usize)> {
+    let plan = FrameResourcePlan::prepare(
+        Some(size),
+        file_bytes,
+        options,
+        settings,
+        schedule,
+        frame_count,
+        backend,
+    )?;
+    let bytes = plan.decode_requirement().total_bytes;
+    let resources = plan.after_decode(size, bytes, backend)?;
+    Ok((resources.settings, bytes))
+}
+
+#[test]
+fn automatic_blocks_follow_workers_budget_and_frame_count() {
+    let size = Size::new(3464, 2304).unwrap();
+    let options = DevelopOptions::default();
+    let settings = ExrSettings::default();
+    let mut schedule = ScheduleOptions {
+        memory_limit: 4 * 1024 * 1024 * 1024,
+        memory_policy: MemoryPolicy::Fixed(4 * 1024 * 1024 * 1024),
+        threads: 32,
+        ..Default::default()
+    };
+    assert_eq!(schedule.memory_limit, 4usize * 1024 * 1024 * 1024);
+    // Deliberately resolve from a different pool than the scheduled workers.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let (resolved, bytes) = pool
+        .install(|| {
+            resolve_plan(
+                size,
+                24 * 1024 * 1024,
+                &options,
+                &settings,
+                &schedule,
+                4,
+                &CpuBackend,
+            )
+        })
+        .unwrap();
+    assert_eq!(resolved.parallel_blocks, Some(32));
+    assert!(
+        (bytes
+            - CpuBackend
+                .resources(size, options.algorithm)
+                .unwrap()
+                .workspace_bytes)
+            * 3
+            + CpuBackend
+                .resources(size, options.algorithm)
+                .unwrap()
+                .workspace_bytes
+            <= schedule.memory_limit
+    );
+    let block_bytes = settings.compression.allowance(size, 1).unwrap() - 2 * 1024 * 1024;
+    let base = bytes - settings.compression.allowance(size, 32).unwrap() + 2 * 1024 * 1024;
+    let shared = CpuBackend
+        .resources(size, options.algorithm)
+        .unwrap()
+        .workspace_bytes;
+    schedule.memory_limit = (base - shared + 7 * block_bytes) * 3 + shared;
+    let (resolved, bytes) = resolve_plan(
+        size,
+        24 * 1024 * 1024,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    assert_eq!(resolved.parallel_blocks, Some(7));
+    assert_eq!((bytes - shared) * 3 + shared, schedule.memory_limit);
+    let (resolved, _) = resolve_plan(
+        size,
+        24 * 1024 * 1024,
+        &options,
+        &settings,
+        &schedule,
+        1,
+        &CpuBackend,
+    )
+    .unwrap();
+    assert_eq!(resolved.parallel_blocks, Some(32));
+    schedule.memory_limit = base + block_bytes;
+    let (resolved, bytes) = resolve_plan(
+        size,
+        24 * 1024 * 1024,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    assert_eq!(resolved.parallel_blocks, Some(1));
+    assert_eq!(bytes, schedule.memory_limit);
+    schedule.memory_limit -= 1;
+    let (_, bytes) = resolve_plan(
+        size,
+        24 * 1024 * 1024,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    // A budget just below the full-frame minimum now tiles demosaic
+    // scratch instead of rejecting a frame that can fit smaller work.
+    assert!(bytes <= schedule.memory_limit);
+    schedule.memory_limit = estimate(size, 24 * 1024 * 1024, &options, &resolved, &CpuBackend)
+        .unwrap()
+        - CpuBackend.working_bytes(size, options.algorithm).unwrap()
+        + size.pixels() * 16;
+    let (_, bytes) = resolve_plan(
+        size,
+        24 * 1024 * 1024,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    assert!(bytes > schedule.memory_limit);
+}
+#[test]
+fn explicit_blocks_keep_their_cap_and_small_images_bound_work() {
+    let size = Size::new(3464, 2304).unwrap();
+    let options = DevelopOptions::default();
+    let mut settings = ExrSettings {
+        parallel_blocks: Some(32),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        threads: 8,
+        memory_limit: 1,
+        ..Default::default()
+    };
+    let plan = FrameResourcePlan::prepare(
+        Some(size),
+        0,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    let bytes = plan.decode_requirement().total_bytes;
+    let resources = plan.after_decode(size, bytes, &CpuBackend).unwrap();
+    assert_eq!(resources.settings.parallel_blocks, Some(8));
+    assert!(bytes > schedule.memory_limit); // Explicit mode never silently falls back.
+    settings.parallel_blocks = None;
+    for compression in [
+        encoding::ExrCompression::Dwaa,
+        encoding::ExrCompression::Piz,
+        encoding::ExrCompression::Zip,
+        encoding::ExrCompression::Zips,
+    ] {
+        settings.compression = compression;
+        assert_eq!(
+            settings.block_limit(Size::new(1, 1).unwrap(), 32).unwrap(),
+            1
+        );
+        assert_eq!(settings.block_limit(size, 1).unwrap(), 1);
+    }
+    settings.parallel_blocks = Some(0);
+    assert!(settings.block_limit(size, 32).is_err());
+    settings.parallel_blocks = None;
+    assert!(settings.block_limit(size, 0).is_err());
+}

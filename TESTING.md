@@ -59,6 +59,7 @@ No remote Actions run is required for local development.
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes and orientation |
 | Core `raw_export`, `openexr`, encoding unit tests | CFA bypass, raw/normalized/white-balanced/gamut levels, independent half/float storage, codec recovery, crop/orientation, atomic writes and overflow rejection |
 | Core `tiling`, scheduling/progress tests | Odd tile phase, finite halos, full/tiled pixel agreement, admission/cache eviction, exclusive decode resolution, cancellation and completion reporting |
+| Core `scheduling::planning` and `planned_processing_keeps_shared_scratch_cache_order_and_encoder_metadata` | Known/unknown frame plans, encoder caps/overlap budgets, changed dimensions/backend estimates, one-block versus resolved shared attribution, CFA scratch bypass, public estimate compatibility, overflow/admission failures, processing allowances, positive shared scratch, cache ordering on success/error/panic and saved encoder metadata |
 | CLI tests and input-planning tests | Short switches, camera/none/gains/Kelvin white balance and tint, saved gain/temperature pixels, common RGB/Bayer ZIPS default and overrides, standalone algorithm guide, warning-and-continue failures, removed options, custom gamut forms, all crops, discovery/output trees, default skip, `-O`, deterministic overwrite collisions, `|`-separated statistics with total, `--cfa` levels 1-4 and Unix umask |
 | Vulkan `parity` | All-algorithm float32 image tests, measured-sample bounds, GPU transfer and custom-curve fallback, large readback and worker-count determinism |
 | Vulkan `paired_flat_guide_statistics`, `float32_ari_fine_lines` | Compensated covariance cancellation and neutral detail under host/device transfers |
@@ -75,6 +76,7 @@ retain wider reductions; GPU uses compensated float32.
 Focused commands:
 
 ```sh
+cargo test -p vkdemosaic-core --lib scheduling --release --locked
 cargo test -p vkdemosaic-core --test metadata --test raw_export --release --locked
 cargo test -p vkdemosaic --test cli --release --locked
 VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --lib --release --locked paired_flat_guide_statistics
