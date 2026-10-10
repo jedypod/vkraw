@@ -99,6 +99,11 @@ const TAGS: &[u16] = &[
     50715, 50716, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50778, 50779, 50964, 50965,
 ];
 pub fn load(path: &Path) -> Result<RawFrame> {
+    load_with(path, true)
+}
+/// With `normalize` false the mosaic keeps the decoder's raw sensor values
+/// (no black subtraction or scaling); clipping margins are still normalized.
+pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
     let raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
@@ -232,9 +237,13 @@ pub fn load(path: &Path) -> Result<RawFrame> {
         scale.is_finite() && scale > 0.,
         "invalid normalization scale"
     );
-    let plane = match &raw.data {
-        RawImageData::Integer(v) => normalization.apply(size, v, scale),
-        RawImageData::Float(v) => normalization.apply(size, v, scale),
+    let plane = match (&raw.data, normalize) {
+        (RawImageData::Integer(v), true) => normalization.apply(size, v, scale),
+        (RawImageData::Float(v), true) => normalization.apply(size, v, scale),
+        (RawImageData::Integer(v), false) => {
+            Plane::from_fn(size, |x, y| v[y * size.width + x] as f32)
+        }
+        (RawImageData::Float(v), false) => Plane::from_fn(size, |x, y| v[y * size.width + x]),
     };
     let clipping = statistics.margins.map(|v| v / scale);
     let mut orientation = raw.orientation.to_u16();

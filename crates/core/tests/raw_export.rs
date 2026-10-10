@@ -3,8 +3,8 @@
 mod dng;
 use vkdemosaic_core::{
     backend::{ComputeBackend, DemosaicAlgorithm},
-    color::camera::WhiteBalance,
-    develop::{self, CropMode, DevelopOptions, DevelopedPixels},
+    color::{camera::WhiteBalance, gamut::Gamut, matrix::IDENTITY},
+    develop::{self, CfaMode, CropMode, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
     image::{BayerImage, BayerPattern, Interpolation, Plane, Rect, RgbImage, Size},
     raw,
@@ -41,7 +41,7 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
             raw.metadata.as_shot_gains = None;
             raw.metadata.tags.clear();
             let options = DevelopOptions {
-                bayer: true,
+                cfa: Some(CfaMode::Normalized),
                 white_balance: WhiteBalance::None,
                 crop,
                 ..Default::default()
@@ -58,7 +58,12 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                 }
             );
             assert!(frame.demosaic_time.is_zero() && frame.color_time.is_zero());
-            let DevelopedPixels::Bayer { plane, pattern } = frame.pixels else {
+            let DevelopedPixels::Bayer {
+                plane,
+                pattern,
+                matrix,
+            } = frame.pixels
+            else {
                 panic!("expected Bayer")
             };
             assert_eq!(plane.data(), expected);
@@ -81,9 +86,11 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                     &path,
                     &plane,
                     pattern,
+                    matrix,
                     frame.crop,
                     &settings,
                     &frame.metadata,
+                    frame.output_gamut.as_ref(),
                 )
                 .unwrap();
                 let decoded = exr::prelude::read_first_flat_layer_from_file(&path).unwrap();
@@ -136,7 +143,7 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
     }
 }
 #[test]
-fn bayer_export_applies_white_balance_only_when_requested() {
+fn cfa_mode_three_applies_white_balance() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("fixture.DNG");
     std::fs::write(&source, dng::fixture()).unwrap();
@@ -146,7 +153,7 @@ fn bayer_export_applies_white_balance_only_when_requested() {
     let size = raw.mosaic.size();
     let gains = [2., 1., 1.5];
     let options = DevelopOptions {
-        bayer: true,
+        cfa: Some(CfaMode::WhiteBalanced),
         crop: CropMode::Full,
         white_balance: WhiteBalance::Gains(gains),
         ..Default::default()
@@ -178,9 +185,11 @@ fn half_storage_requires_finite_range() {
             &output,
             &plane,
             BayerPattern::Rggb,
+            IDENTITY,
             Rect::full(plane.size()),
             &ExrSettings::default(),
-            &Metadata::new()
+            &Metadata::new(),
+            None
         )
         .is_err()
     );
@@ -189,6 +198,7 @@ fn half_storage_requires_finite_range() {
         &output,
         &plane,
         BayerPattern::Rggb,
+        IDENTITY,
         Rect::full(plane.size()),
         &ExrSettings {
             sample_type: ExrSampleType::Float,
@@ -196,6 +206,63 @@ fn half_storage_requires_finite_range() {
             ..Default::default()
         },
         &Metadata::new(),
+        None,
     )
     .unwrap();
+}
+#[test]
+fn cfa_mode_one_keeps_raw_values_and_mode_four_applies_the_gamut_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("fixture.DNG");
+    std::fs::write(&source, dng::fixture()).unwrap();
+    let normalized = raw::load(&source).unwrap();
+    let raw_frame = raw::load_with(&source, false).unwrap();
+    let (scale, black) = {
+        // Raw and normalized samples are related by one affine map per frame.
+        let (a, b) = (raw_frame.mosaic.samples(), normalized.mosaic.samples());
+        let i = (0..a.len()).find(|&i| b[i] != b[0]).unwrap();
+        let scale = (a[i] - a[0]) / (b[i] - b[0]);
+        (scale, a[0] - b[0] * scale)
+    };
+    assert!(
+        black != 0. || scale != 1.,
+        "fixture must exercise black/scale"
+    );
+    for (&r, &n) in raw_frame
+        .mosaic
+        .samples()
+        .iter()
+        .zip(normalized.mosaic.samples())
+    {
+        assert!((r - (n * scale + black)).abs() < 1e-2 * scale.max(1.));
+    }
+    let options = DevelopOptions {
+        cfa: Some(CfaMode::Raw),
+        crop: CropMode::Full,
+        ..Default::default()
+    };
+    let expected = raw_frame.mosaic.samples().to_vec();
+    let frame = develop::develop(raw_frame, &options, &UnusedBackend).unwrap();
+    assert_eq!(frame.metadata["bayer"], "raw");
+    let DevelopedPixels::Bayer { plane, matrix, .. } = frame.pixels else {
+        panic!("expected Bayer")
+    };
+    assert_eq!(plane.data(), expected);
+    assert_eq!(matrix, IDENTITY);
+
+    let gamut = Gamut::builtin("egamut2").unwrap();
+    let options = DevelopOptions {
+        cfa: Some(CfaMode::Gamut),
+        crop: CropMode::Full,
+        gamut: Some(gamut),
+        ..Default::default()
+    };
+    let frame = develop::develop(normalized, &options, &UnusedBackend).unwrap();
+    assert_eq!(frame.metadata["bayer"], "gamut");
+    assert_eq!(frame.metadata["output-gamut_name"], "egamut2");
+    let DevelopedPixels::Bayer { matrix, .. } = frame.pixels else {
+        panic!("expected Bayer")
+    };
+    assert_ne!(matrix, IDENTITY);
+    assert!(frame.output_gamut.is_some());
 }

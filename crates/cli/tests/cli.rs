@@ -198,6 +198,7 @@ fn no_inputs_show_help_and_removed_options_fail() {
         "--crop-active-area",
         "--max-inflight",
         "--raw-bayer",
+        "--bayer",
         "--skip-existing",
         "--keep-existing",
         "--gains",
@@ -235,7 +236,7 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
     for precision in ["half", "float"] {
         let output = d.path().join(format!("normalized-{precision}.exr"));
         let source = d.path().join("frame.DNG");
-        let mut args: Vec<&std::ffi::OsStr> = vec!["--bayer".as_ref()];
+        let mut args: Vec<&std::ffi::OsStr> = vec!["--cfa=2".as_ref()];
         args.extend([
             source.as_os_str(),
             "-o".as_ref(),
@@ -254,7 +255,7 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
             String::from_utf8_lossy(&result.stderr)
         );
         let log = String::from_utf8_lossy(&result.stderr);
-        assert!(log.contains("4 in flight") && log.contains("demosaic 0.000ms"));
+        assert!(log.contains("4 in flight") && log.contains("demosaic: 0.000ms"));
         assert!(!log.contains("Vulkan adapter"));
         let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
         assert_eq!(decoded.layer_data.channel_data.list.len(), 3);
@@ -272,7 +273,7 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
     let source = d.path().join("frame.DNG");
     let output = d.path().join("balanced.exr");
     let result = run(&[
-        "--bayer".as_ref(),
+        "--cfa=3".as_ref(),
         "-w".as_ref(),
         "2 1 1.5".as_ref(),
         source.as_os_str(),
@@ -383,10 +384,11 @@ fn individual_file_mode_skips_by_default_and_overwrites_with_short_option() {
     exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
     let log = String::from_utf8_lossy(&overwritten.stderr);
     assert!(
-        log.contains(".exr\n\tdecode ")
-            && log.contains("\tdemosaic ")
-            && log.contains("\tcolor ")
-            && log.contains("\tencode ")
+        log.contains(".exr\n\tdecode: ")
+            && log.contains(" | demosaic: ")
+            && log.contains(" | color: ")
+            && log.contains(" | encode: ")
+            && log.contains(" | total: ")
     );
 }
 
@@ -496,7 +498,7 @@ fn compression_defaults_to_zips_for_rgb_and_bayer_with_explicit_overrides() {
                 "2".as_ref(),
             ];
             if bayer {
-                args.push("--bayer".as_ref());
+                args.push("--cfa".as_ref());
             }
             if let Some(compression) = compression {
                 args.extend(["--compression", compression].map(std::ffi::OsStr::new));

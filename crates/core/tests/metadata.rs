@@ -6,7 +6,7 @@ use vkdemosaic_core::{
         gamut::Gamut,
         matrix::{self, D50},
     },
-    develop::{self, CropMode, DevelopOptions, DevelopedPixels},
+    develop::{self, CfaMode, CropMode, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSettings},
     image::Rect,
     raw,
@@ -29,7 +29,7 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
         let mut frame = develop::develop_cpu(
             raw,
             &DevelopOptions {
-                bayer,
+                cfa: bayer.then_some(CfaMode::Normalized),
                 gamut: (!bayer).then(|| Gamut::builtin("egamut2").unwrap()),
                 ..Default::default()
             },
@@ -97,13 +97,19 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
                 frame.output_gamut.as_ref(),
             )
             .unwrap(),
-            DevelopedPixels::Bayer { plane, pattern } => encoding::write_bayer(
+            DevelopedPixels::Bayer {
+                plane,
+                pattern,
+                matrix,
+            } => encoding::write_bayer(
                 &path,
                 plane,
                 *pattern,
+                *matrix,
                 frame.crop,
                 &settings,
                 &frame.metadata,
+                frame.output_gamut.as_ref(),
             )
             .unwrap(),
         }

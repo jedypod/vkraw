@@ -267,7 +267,7 @@ pub fn estimate(
     settings: &ExrSettings,
     backend: &dyn ComputeBackend,
 ) -> Result<usize> {
-    let working = if options.bayer {
+    let working = if options.cfa.is_some() {
         size.pixels()
             .checked_mul(4)
             .context("raw workspace overflow")?
@@ -287,7 +287,7 @@ fn overhead(
 ) -> Result<usize> {
     // Decoder storage, transfer/highlight scratch, compressed source, codec
     // and metadata allowances. Mosaic/RGB/algorithm workspace is separate.
-    let extra = if options.bayer {
+    let extra = if options.cfa.is_some() {
         0
     } else {
         options
@@ -346,7 +346,7 @@ fn resolve_frame_settings(
     } else {
         let block_bytes = settings.compression.allowance(size, 1)? - 2 * 1024 * 1024;
         let base = minimum - block_bytes;
-        let shared = if options.bayer {
+        let shared = if options.cfa.is_some() {
             0
         } else {
             backend
@@ -479,7 +479,7 @@ fn run_with_progress_and_probe(
                         None => (settings.clone(), schedule.memory_limit),
                     };
                     let shared =
-                        if options.bayer {
+                        if options.cfa.is_some() {
                             0
                         } else if let Some(size) = size {
                             let minimum_codec = ExrSettings {
@@ -509,7 +509,9 @@ fn run_with_progress_and_probe(
                         || backend.release_workspace(),
                     )?;
                     let start = Instant::now();
-                    let frame = pool.install(|| raw::load(&job.input))?;
+                    let frame = pool.install(|| {
+                        raw::load_with(&job.input, options.cfa != Some(develop::CfaMode::Raw))
+                    })?;
                     let (frame_settings, actual) = resolve_frame_settings(
                         frame.mosaic.size(),
                         file_bytes,
@@ -532,7 +534,7 @@ fn run_with_progress_and_probe(
                             inner: backend,
                             workspace_limit: actual.saturating_sub(overhead),
                         };
-                        let shared = if options.bayer {
+                        let shared = if options.cfa.is_some() {
                             0
                         } else {
                             limited
@@ -645,16 +647,20 @@ fn run_with_progress_and_probe(
                             &frame.metadata,
                             frame.output_gamut.as_ref(),
                         ),
-                        develop::DevelopedPixels::Bayer { plane, pattern } => {
-                            encoding::write_bayer(
-                                &job.output,
-                                plane,
-                                *pattern,
-                                frame.crop,
-                                &frame_settings,
-                                &frame.metadata,
-                            )
-                        }
+                        develop::DevelopedPixels::Bayer {
+                            plane,
+                            pattern,
+                            matrix,
+                        } => encoding::write_bayer(
+                            &job.output,
+                            plane,
+                            *pattern,
+                            *matrix,
+                            frame.crop,
+                            &frame_settings,
+                            &frame.metadata,
+                            frame.output_gamut.as_ref(),
+                        ),
                     })
                 });
                 match result {
