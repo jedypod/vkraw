@@ -7,7 +7,7 @@ use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 use vkdemosaic_core::{
     algorithms,
     color::{camera::WhiteBalance, gamut::Gamut},
-    develop::{CropMode, DevelopOptions},
+    develop::{CfaMode, CropMode, DevelopOptions},
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
     highlight,
     scheduling::{self, ScheduleOptions},
@@ -30,9 +30,10 @@ struct Cli {
         help = "Raw files, recursive directories, or quoted shell-style globs"
     )]
     paths: Vec<PathBuf>,
-    #[arg(long, conflicts_with_all=["algorithm","demosaic_transfer","highlight","gamut"],
-        help="Export black-subtracted, normalized Bayer samples as an RGB EXR with each CFA site in its own color channel (zero elsewhere); bypass demosaic and retain sensor orientation. White balance is applied only when --white-balance is given")]
-    bayer: bool,
+    #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "2", value_parser = cfa_mode,
+        conflicts_with_all=["algorithm","demosaic_transfer","highlight"],
+        help="Export the CFA instead of demosaicing, as an RGB EXR with each site in its own channel (zero elsewhere), in sensor orientation: 1 raw; 2 black-subtracted and normalized (default); 3 as 2 with white balance (-w); 4 as 3 with gamut conversion (-g). Bare --cfa must follow the inputs; otherwise write --cfa=N")]
+    cfa: Option<CfaMode>,
     #[arg(
         short = 'o',
         long,
@@ -53,7 +54,7 @@ struct Cli {
     #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
     demosaic_transfer: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
-        help = "White balance: camera (recorded camera setting; default), none, RGB gains as \"R G B\" or R,G,B, or 2000–50000 Kelvin as 5600k or 5600; gains normalize green to one. With --bayer the default is none")]
+        help = "White balance: camera (recorded camera setting; default), none, RGB gains as \"R G B\" or R,G,B, or 2000–50000 Kelvin as 5600k or 5600; gains normalize green to one. Only used by --cfa 3 and 4")]
     white_balance: Option<WhiteBalance>,
     #[arg(
         short = 't',
@@ -87,7 +88,7 @@ struct Cli {
     encode_blocks: Option<usize>,
     #[arg(long,default_value="auto",value_parser=inputs::memory_policy, help="Host/pipeline budget: auto leaves 20% of available memory free, or integer bytes with K/M/G/T (1024) or KB/MB/GB/TB (1000) suffixes, e.g. 2G")]
     memory_limit: vkdemosaic_core::memory::MemoryPolicy,
-    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="bayer",
+    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="cfa",
         help="GPU memory cap: auto reserves 10% of total VRAM as headroom, or integer bytes with K/M/G/T suffixes (powers of 1024), e.g. 512M or 2G. KiB/MiB/GiB/TiB are equivalent; KB/MB/GB/TB use powers of 1000")]
     gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
     #[arg(
@@ -108,14 +109,17 @@ struct Cli {
 }
 fn convert(c: Cli) -> Result<()> {
     // Bayer export is unbalanced unless a white balance is requested.
-    let white_balance = white_balance::with_tint(
-        c.white_balance.unwrap_or(if c.bayer {
-            WhiteBalance::None
-        } else {
-            WhiteBalance::AsShot
-        }),
-        c.tint,
-    )?;
+    if let Some(mode) = c.cfa {
+        ensure!(
+            c.white_balance.is_none() || mode >= CfaMode::WhiteBalanced,
+            "--white-balance requires --cfa 3 or 4"
+        );
+        ensure!(
+            c.gamut == "native" || mode == CfaMode::Gamut,
+            "--gamut requires --cfa 4"
+        );
+    }
+    let white_balance = white_balance::with_tint(c.white_balance.unwrap_or_default(), c.tint)?;
     let gamut = if c.gamut == "native" {
         None
     } else {
@@ -124,7 +128,7 @@ fn convert(c: Cli) -> Result<()> {
     let paths = inputs::discover(&c.paths)?;
     let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
     let options = DevelopOptions {
-        bayer: c.bayer,
+        cfa: c.cfa,
         algorithm: algorithms::lookup(&c.algorithm)?,
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
@@ -168,7 +172,10 @@ fn convert(c: Cli) -> Result<()> {
         c.gpu_memory_limit.is_none() || c.backend != "cpu",
         "--gpu-memory-limit requires auto or gpu backend"
     );
-    let backend = select_backend(if c.bayer { "cpu" } else { &c.backend }, c.gpu_memory_limit)?;
+    let backend = select_backend(
+        if c.cfa.is_some() { "cpu" } else { &c.backend },
+        c.gpu_memory_limit,
+    )?;
     if let Some(limit) = c.gpu_memory_limit {
         eprintln!("GPU memory policy: {limit:?}");
     }
@@ -208,6 +215,12 @@ fn convert(c: Cli) -> Result<()> {
     );
     Ok(())
 }
+fn cfa_mode(s: &str) -> Result<CfaMode, String> {
+    s.parse()
+        .ok()
+        .and_then(CfaMode::from_number)
+        .ok_or_else(|| format!("expected 1-4, got '{s}'; use --cfa=N before inputs"))
+}
 fn format_duration(duration: Duration) -> String {
     if duration < Duration::from_secs(1) {
         format!("{:.3}ms", duration.as_secs_f64() * 1000.)
@@ -218,13 +231,14 @@ fn format_duration(duration: Duration) -> String {
 fn print_frame(frame: &scheduling::FrameReport) {
     match &frame.result {
         Ok(t) => eprintln!(
-            "{} -> {}\n\tdecode {}\tdemosaic {}\tcolor {}\tencode {}",
+            "{} -> {}\n\tdecode: {} | demosaic: {} | color: {} | encode: {} | total: {}",
             frame.job.input.display(),
             frame.job.output.display(),
             format_duration(t.decode),
             format_duration(t.demosaic),
             format_duration(t.color),
-            format_duration(t.encode)
+            format_duration(t.encode),
+            format_duration(t.decode + t.demosaic + t.color + t.encode)
         ),
         Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input.display()),
     }
@@ -314,7 +328,7 @@ fn main() -> std::process::ExitCode {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
     }
-    if cli.backend != "cpu" && !cli.bayer {
+    if cli.backend != "cpu" && cli.cfa.is_none() {
         moltenvk::quiet();
     }
     let result = convert(cli);
@@ -347,7 +361,7 @@ mod tests {
         assert_eq!(defaults.sample_type, "half");
         assert_eq!(defaults.compression, "zips");
         assert!(defaults.white_balance.is_none());
-        assert!(!defaults.overwrite && !defaults.bayer);
+        assert!(!defaults.overwrite && defaults.cfa.is_none());
         assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
         assert_eq!(
@@ -529,18 +543,43 @@ mod tests {
             Some(WhiteBalance::Temperature { kelvin: 5600., .. })
         ));
         assert_eq!(cli.tint, -0.005);
-        for (option, value) in [("-a", "ri"), ("-h", "opposed"), ("-g", "rec2020")] {
+        for (option, value) in [("-a", "ri"), ("-h", "opposed")] {
             assert!(
-                Cli::try_parse_from(["vkdemosaic", "--bayer", option, value, "frame.DNG"]).is_err()
+                Cli::try_parse_from(["vkdemosaic", "--cfa", option, value, "frame.DNG"]).is_err()
             );
         }
-        let bayer =
-            Cli::try_parse_from(["vkdemosaic", "--bayer", "-c", "default", "frame.DNG"]).unwrap();
-        assert_eq!(bayer.compression, "zips");
-        assert_eq!(bayer.crop, "default");
-        assert!(bayer.white_balance.is_none());
+        let cfa =
+            Cli::try_parse_from(["vkdemosaic", "--cfa", "-c", "default", "frame.DNG"]).unwrap();
+        assert_eq!(cfa.compression, "zips");
+        assert_eq!(cfa.crop, "default");
+        assert!(cfa.white_balance.is_none());
+        assert_eq!(cfa.cfa, Some(CfaMode::Normalized));
+        for (args, mode) in [
+            (["--cfa", "1"], CfaMode::Raw),
+            (["--cfa=3", "-c"], CfaMode::WhiteBalanced),
+            (["--cfa", "4"], CfaMode::Gamut),
+        ] {
+            let mut argv = vec!["vkdemosaic"];
+            argv.extend(args);
+            argv.push(if args[1] == "-c" { "none" } else { "frame.DNG" });
+            if args[1] == "-c" {
+                argv.push("frame.DNG");
+            }
+            assert_eq!(Cli::try_parse_from(argv).unwrap().cfa, Some(mode));
+        }
+        assert_eq!(
+            Cli::try_parse_from(["vkdemosaic", "frame.DNG"])
+                .unwrap()
+                .cfa,
+            None
+        );
+        for bad in ["0", "5", "x"] {
+            assert!(
+                Cli::try_parse_from(["vkdemosaic", &format!("--cfa={bad}"), "frame.DNG"]).is_err()
+            );
+        }
         let balanced =
-            Cli::try_parse_from(["vkdemosaic", "--bayer", "-w", "5600k", "frame.DNG"]).unwrap();
+            Cli::try_parse_from(["vkdemosaic", "--cfa=3", "-w", "5600k", "frame.DNG"]).unwrap();
         assert!(balanced.white_balance.is_some());
     }
 

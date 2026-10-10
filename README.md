@@ -163,8 +163,9 @@ last naturally sorted input wins and that destination is written once. Otherwise
 colliding new outputs are an error. Distinct source folders with the same root
 name require separate runs or distinct names.
 
-Each completion prints source and destination on one line, then tab-separated
-processing times on the next. Failed frames print warnings and other frames
+Each completion prints source and destination on one line, then `|`-separated
+processing times (`decode: … | demosaic: … | color: … | encode: … | total: …`)
+on the next. Failed frames print warnings and other frames
 continue; the batch exits with failure if any frame fails. Ctrl-C cancels
 between stages.
 
@@ -280,14 +281,25 @@ standard EXR chromaticities.
 
 ## Bayer export and EXR settings
 
-`--bayer` exports linearized, black-subtracted, normalized Bayer samples as an
-RGB EXR: each sensor site is written to its CFA color channel (for RGGB, the
-R, G and B grids) and the other channels are zero there. It bypasses demosaic,
-retains sensor orientation and records the cropped CFA phase. Crop modes also
-apply to Bayer output. No white balance is applied unless `-w` / `--white-balance`
-is given (`camera`, gains or Kelvin with `--tint`); the selected gains then scale
-each site by its channel. Algorithm, demosaic transfer, highlight and gamut
-switches conflict with `--bayer`, and no GPU is initialized.
+`--cfa N` exports the CFA as an RGB EXR instead of demosaicing: each sensor site
+is written to its CFA color channel (for RGGB, the R, G and B grids) and the other
+channels are zero there. It bypasses demosaic, retains sensor orientation and
+records the cropped CFA phase; crop modes apply. `N` selects how far the
+pipeline runs, each level adding to the previous:
+
+| N | Output |
+| - | ------ |
+| 1 | Raw sensor values as decoded (use `--sample-type float` to keep integers above 2048 exact) |
+| 2 | Black-subtracted and normalized (default for a bare `--cfa`) |
+| 3 | As 2, with white balance (`-w`, default `camera`; Kelvin takes `--tint`) |
+| 4 | As 3, with gamut conversion (`-g`) |
+
+At level 4 each site is written as its channel's column of the camera-to-output
+matrix, so summing neighbouring sites reproduces the converted pixel; with native
+gamut it equals level 3. `-w` and `--tint` require level 3 or 4 and `-g` requires
+level 4. A bare `--cfa` must follow the inputs (or be written `--cfa=N`), since
+a following path would otherwise be read as its value. Algorithm, demosaic transfer
+and highlight switches conflict with `--cfa`, and no GPU is initialized.
 
 EXR output defaults to **half-float storage**, independently of float32 processing.
 `--sample-type float` selects float32 channels. Nonfinite samples and half-float

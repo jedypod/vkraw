@@ -1,6 +1,6 @@
 //! EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
-    color::gamut::Gamut,
+    color::{gamut::Gamut, matrix::Matrix},
     image::{BayerPattern, Linear, Orientation, Plane, Rect, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
@@ -180,35 +180,49 @@ pub fn write(
         encoding(settings),
         channels,
     ));
+    set_chromaticities(&mut output.attributes, gamut);
+    write_image(path, &output, size, settings)
+}
+fn set_chromaticities(attributes: &mut ImageAttributes, gamut: Option<&Gamut>) {
     if let Some(g) = gamut
         && let Some(p) = g.primaries
     {
-        output.attributes.chromaticities = Some(exr::meta::attribute::Chromaticities {
+        attributes.chromaticities = Some(exr::meta::attribute::Chromaticities {
             red: Vec2(p[0][0] as f32, p[0][1] as f32),
             green: Vec2(p[1][0] as f32, p[1][1] as f32),
             blue: Vec2(p[2][0] as f32, p[2][1] as f32),
             white: Vec2(g.white_point[0] as f32, g.white_point[1] as f32),
         });
     }
-    write_image(path, &output, size, settings)
 }
-/// Raw export as RGB: each Bayer site is written to its CFA color channel and
-/// the other two channels are zero. `pattern` is relative to the plane origin.
+/// CFA export as RGB: each Bayer site is written as its CFA color's column of
+/// `matrix` (the camera-to-output transform) times the sample, so the default
+/// identity leaves the other two channels zero. `pattern` is relative to the
+/// plane origin.
+#[allow(clippy::too_many_arguments)]
 pub fn write_bayer(
     path: &Path,
     plane: &Plane,
     pattern: BayerPattern,
+    matrix: Matrix,
     crop: Rect,
     settings: &ExrSettings,
     metadata: &Metadata,
+    gamut: Option<&Gamut>,
 ) -> Result<()> {
     crop.validate(plane.size())?;
+    let matrix = matrix.map(|row| row.map(|v| v as f32));
+    let site = |x: usize, y: usize| {
+        let (c, v) = (pattern.channel(x, y), plane.get(x, y));
+        (matrix[0][c] * v, matrix[1][c] * v, matrix[2][c] * v)
+    };
+    let width = plane.size().width;
     ensure!(
-        plane
-            .data()
-            .par_iter()
-            .all(|&v| settings.sample_type.valid(v)),
-        "raw sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
+        plane.data().par_iter().enumerate().all(|(i, _)| {
+            let (r, g, b) = site(i % width, i / width);
+            [r, g, b].into_iter().all(|v| settings.sample_type.valid(v))
+        }),
+        "CFA sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
     let size = Size::new(crop.width, crop.height)?;
     let channels = SpecificChannels::new(
@@ -217,24 +231,15 @@ pub fn write_bayer(
             ChannelDescription::named("G", settings.sample_type.exr()),
             ChannelDescription::named("B", settings.sample_type.exr()),
         ),
-        |p: Vec2<usize>| {
-            let (x, y) = (crop.x + p.x(), crop.y + p.y());
-            let mut rgb = (0., 0., 0.);
-            let v = plane.get(x, y);
-            match pattern.channel(x, y) {
-                0 => rgb.0 = v,
-                1 => rgb.1 = v,
-                _ => rgb.2 = v,
-            }
-            rgb
-        },
+        |p: Vec2<usize>| site(crop.x + p.x(), crop.y + p.y()),
     );
-    let output = Image::from_layer(Layer::new(
+    let mut output = Image::from_layer(Layer::new(
         (size.width, size.height),
         attributes(metadata, settings)?,
         encoding(settings),
         channels,
     ));
+    set_chromaticities(&mut output.attributes, gamut);
     write_image(path, &output, size, settings)
 }
 fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttributes> {

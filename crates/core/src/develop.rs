@@ -5,6 +5,7 @@ use crate::{
     color::{
         camera::{self, WhiteBalance},
         gamut::Gamut,
+        matrix::{IDENTITY, Matrix},
     },
     encoding::Metadata,
     highlight,
@@ -33,8 +34,42 @@ impl CropMode {
     }
 }
 
+/// CFA export stages; each includes the previous ones. Any mode bypasses
+/// demosaic, highlight reconstruction and the demosaic transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CfaMode {
+    /// Raw sensor values as decoded.
+    Raw,
+    /// Black-subtracted and normalized.
+    Normalized,
+    /// Normalized, with white balance applied.
+    WhiteBalanced,
+    /// White-balanced, with gamut conversion applied.
+    Gamut,
+}
+impl CfaMode {
+    pub fn from_number(n: u8) -> Option<Self> {
+        Some(match n {
+            1 => Self::Raw,
+            2 => Self::Normalized,
+            3 => Self::WhiteBalanced,
+            4 => Self::Gamut,
+            _ => return None,
+        })
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Normalized => "normalized",
+            Self::WhiteBalanced => "white-balanced",
+            Self::Gamut => "gamut",
+        }
+    }
+}
+
 pub struct DevelopOptions {
-    pub bayer: bool,
+    /// Export the CFA instead of demosaicing.
+    pub cfa: Option<CfaMode>,
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
@@ -45,7 +80,7 @@ pub struct DevelopOptions {
 impl Default for DevelopOptions {
     fn default() -> Self {
         Self {
-            bayer: false,
+            cfa: None,
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
@@ -61,6 +96,8 @@ pub enum DevelopedPixels {
     Bayer {
         plane: Plane,
         pattern: BayerPattern,
+        /// Camera-to-output matrix; each site contributes its column.
+        matrix: Matrix,
     },
 }
 pub struct DevelopedFrame {
@@ -92,14 +129,32 @@ pub fn develop(
             "camera default crop is outside active area"
         );
     }
-    if options.bayer {
-        // WhiteBalance::None leaves samples untouched; anything else scales each
-        // CFA site by its channel gain, and failures are reported.
-        let balanced = !matches!(options.white_balance, WhiteBalance::None);
-        let color = camera::compile_with_camera(&frame.metadata, &options.white_balance, None);
+    if let Some(mode) = options.cfa {
+        // Raw and normalized exports leave white balance and gamut alone; later
+        // stages require their color calibration, and failures are reported.
+        let balanced = matches!(mode, CfaMode::WhiteBalanced | CfaMode::Gamut);
+        let gamut = if mode == CfaMode::Gamut {
+            options.gamut.as_ref()
+        } else {
+            None
+        };
+        let white_balance = if balanced {
+            &options.white_balance
+        } else {
+            &WhiteBalance::None
+        };
+        let color = camera::compile_with_camera(&frame.metadata, white_balance, gamut);
         let color = if balanced { Some(color?) } else { color.ok() };
         let gains = color.as_ref().map_or([1.; 3], |color| color.gains);
+        let matrix = color
+            .as_ref()
+            .map_or(IDENTITY, |color| color.camera_to_output);
         let native = color.and_then(|color| color.camera_gamut);
+        let output_gamut = match mode {
+            CfaMode::Raw | CfaMode::Normalized => None,
+            CfaMode::WhiteBalanced => native.clone(),
+            CfaMode::Gamut => options.gamut.clone().or(native.clone()),
+        };
         if balanced {
             let pattern = frame.mosaic.pattern;
             let width = frame.mosaic.plane.size().width;
@@ -124,10 +179,15 @@ pub fn develop(
             ("camera/model", frame.metadata.model),
             ("algorithm", "bypass".into()),
             ("backend", "cpu".into()),
-            ("bayer", "normalized".into()),
+            ("bayer", mode.name().into()),
             (
                 "channels",
-                "RGB=Bayer sensor samples at their CFA sites, zero elsewhere".into(),
+                if output_gamut.as_ref().is_some_and(|g| g.xyz) {
+                    "R=X G=Y B=Z, Bayer sensor samples at their CFA sites"
+                } else {
+                    "RGB=Bayer sensor samples at their CFA sites, zero elsewhere"
+                }
+                .into(),
             ),
             (
                 "cfa-pattern",
@@ -145,7 +205,19 @@ pub fn develop(
             ),
             ("rgb-gains", format!("{gains:?}")),
             ("highlight", "bypass".into()),
-            ("output-gamut_name", "bypass".into()),
+            (
+                "output-gamut_name",
+                if mode == CfaMode::Gamut {
+                    options
+                        .gamut
+                        .as_ref()
+                        .map_or("native", |g| g.name.as_str())
+                        .into()
+                } else {
+                    "bypass".into()
+                },
+            ),
+            ("camera-to-output", numbers(matrix.into_iter().flatten())),
             ("sensor-clipping", format!("{:?}", frame.clipping)),
             ("source-orientation", frame.orientation.0.to_string()),
             ("source-crop", format!("{:?}", frame.crop)),
@@ -154,7 +226,12 @@ pub fn develop(
             ("output-crop", format!("{crop:?}")),
             (
                 "raw-linearization",
-                "rawler decoder; black-subtracted and normalized".into(),
+                if mode == CfaMode::Raw {
+                    "rawler decoder; raw sensor values, no black subtraction or normalization"
+                } else {
+                    "rawler decoder; black-subtracted and normalized"
+                }
+                .into(),
             ),
         ] {
             metadata.insert(key.into(), value);
@@ -163,11 +240,12 @@ pub fn develop(
             pixels: DevelopedPixels::Bayer {
                 pattern: frame.mosaic.pattern,
                 plane: frame.mosaic.plane,
+                matrix,
             },
             crop,
             orientation: Orientation(1),
             metadata,
-            output_gamut: None,
+            output_gamut,
             demosaic_time: Duration::ZERO,
             color_time: Duration::ZERO,
         });
