@@ -133,7 +133,9 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                     }
                 }
                 if let Some(python) = std::env::var_os("VKDEMOSAIC_OPENEXR_PYTHON") {
-                    let status = std::process::Command::new(python).args(["-c", "import OpenEXR,numpy as np,sys; f=OpenEXR.File(sys.argv[1]); p=f.channels()['G'].pixels; assert p.dtype==np.dtype(sys.argv[2]); assert p.size==int(sys.argv[3])"])
+                    // Request separate channels; the Python reader otherwise
+                    // groups this CFA RGB export into a single RGB entry.
+                    let status = std::process::Command::new(python).args(["-c", "import OpenEXR,numpy as np,sys; f=OpenEXR.File(sys.argv[1], separate_channels=True); p=f.channels()['G'].pixels; assert p.dtype==np.dtype(sys.argv[2]); assert p.size==int(sys.argv[3])"])
                         .arg(&path).arg(if sample_type == ExrSampleType::Half { "float16" } else { "float32" }).arg(values[0].len().to_string()).status().unwrap();
                     assert!(status.success());
                 }
