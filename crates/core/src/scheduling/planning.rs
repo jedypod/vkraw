@@ -113,12 +113,23 @@ impl<'a> FrameResourcePlan<'a> {
         admitted_total: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
+        // Unknown-size admission may have granted less than the startup
+        // ceiling. Resolve automatic codec blocks and tiles inside that lease.
+        // Known-size plans retain their already-selected encoder cap/estimates.
+        let schedule = ScheduleOptions {
+            memory_limit: if self.requirement.exclusive {
+                self.schedule.memory_limit.min(admitted_total)
+            } else {
+                self.schedule.memory_limit
+            },
+            ..self.schedule.clone()
+        };
         let (settings, actual) = resolve_frame_settings(
             actual_size,
             self.file_bytes,
             self.options,
             &self.settings,
-            self.schedule,
+            &schedule,
             self.overlap,
             backend,
         )?;
