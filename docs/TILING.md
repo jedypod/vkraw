@@ -78,9 +78,11 @@ scratch, upload, uniform, bind-group and readback allocations. A larger or
 incompatible workspace releases the old cache before replacement. Accumulators
 and estimates are explicitly initialized; pressure can evict idle storage.
 Admission rechecks idle-cache eviction after waiting for active frames to finish.
-Unknown-size frames release the previous idle cache before reserving the whole
-budget exclusively for decoding. After decode the lease is atomically reduced
-to the resolved host/codec bytes and shared workspace, allowing following
+Unknown-size frames release the previous idle cache before reserving the current
+budget exclusively for decoding. Automatic admission refreshes this allowance
+after waiting or cache eviction. After decode, encoder concurrency and tile
+geometry are planned within the granted allowance. The lease is atomically
+reduced to the resolved host/codec bytes and shared workspace, allowing following
 known-size frames to overlap processing and encoding. Its frame count remains
 charged until output completes. Another unknown-size decode still waits for all
 active frames, since its allocation cannot be predicted safely.

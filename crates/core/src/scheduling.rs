@@ -32,6 +32,7 @@ pub struct Job {
     pub input: PathBuf,
     pub output: PathBuf,
 }
+#[derive(Clone)]
 pub struct ScheduleOptions {
     /// Resolved initial ceiling. Explicit values remain a hard cap.
     pub memory_limit: usize,
@@ -170,14 +171,8 @@ impl Budget {
             format_bytes(self.limit)
         );
         let mut s = self.state.lock().unwrap();
-        loop {
+        let (bytes, workspace) = loop {
             ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
-            let retained = s
-                .workspaces
-                .last_key_value()
-                .map_or(0, |(n, _)| *n)
-                .max(s.cache_bytes);
-            let additional = bytes - workspace + workspace.saturating_sub(retained);
             // Refresh before commitments. All pending reservations remain charged
             // against this ceiling, so two decoder admissions cannot spend it twice.
             let available_limit = self.limit.min(match self.policy {
@@ -187,12 +182,21 @@ impl Budget {
                         crate::memory::headroom(n, 20)
                     }),
             });
-            ensure!(
-                s.count > 0 || bytes <= available_limit,
-                "frame requires {}, available memory budget is {}",
-                format_bytes(bytes),
-                format_bytes(available_limit)
-            );
+            // Exclusive decode uses a ceiling placeholder, not an estimate of
+            // the unknown frame. Refresh it after every wait/cache eviction.
+            // Known-size requirements remain immutable actual estimates.
+            let bytes = if exclusive {
+                bytes.min(available_limit)
+            } else {
+                bytes
+            };
+            let workspace = workspace.min(bytes);
+            let retained = s
+                .workspaces
+                .last_key_value()
+                .map_or(0, |(n, _)| *n)
+                .max(s.cache_bytes);
+            let additional = bytes - workspace + workspace.saturating_sub(retained);
             if s.count == 0
                 && s.cache_bytes > 0
                 && (exclusive || additional > available_limit.saturating_sub(s.bytes))
@@ -208,19 +212,29 @@ impl Budget {
                 s = self.state.lock().unwrap();
                 continue;
             }
+            ensure!(
+                !exclusive || s.count > 0 || available_limit > 0,
+                "no available memory budget for unknown-size decode"
+            );
+            ensure!(
+                s.count > 0 || bytes <= available_limit,
+                "frame requires {}, available memory budget is {}",
+                format_bytes(bytes),
+                format_bytes(available_limit)
+            );
             if !s.exclusive
                 && (!exclusive || s.count == 0)
                 && s.count < self.inflight
                 && additional <= available_limit.saturating_sub(s.bytes)
             {
-                break;
+                break (bytes, workspace);
             }
             s = self
                 .changed
                 .wait_timeout(s, Duration::from_millis(100))
                 .unwrap()
                 .0;
-        }
+        };
         let retained = s
             .workspaces
             .last_key_value()
@@ -545,6 +559,178 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         })
     }
+    #[test]
+    fn unknown_auto_frame_uses_live_admission_and_processing_allowances() {
+        use crate::{develop::CfaMode, encoding::ExrCompression, highlight, transfer};
+        let mib = 1024 * 1024;
+        let size = Size::new(1024, 768).unwrap();
+        let settings = ExrSettings {
+            compression: ExrCompression::Zips,
+            ..Default::default()
+        };
+        let schedule = ScheduleOptions {
+            memory_limit: 64 * mib,
+            memory_policy: MemoryPolicy::Auto,
+            threads: 32,
+            ..Default::default()
+        };
+        for cfa in [None, Some(CfaMode::Normalized)] {
+            let options = DevelopOptions {
+                cfa,
+                demosaic_transfer: &transfer::LINEAR,
+                highlight: &highlight::OFF,
+                ..Default::default()
+            };
+            let b = Arc::new(Budget {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+                limit: schedule.memory_limit,
+                inflight: 4,
+                policy: MemoryPolicy::Auto,
+                available: || Some(40 * 1024 * 1024), // Live ceiling: 32 MiB.
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            // Use the same phase boundaries as the decoder: unknown probe,
+            // live admission, decoded dimensions, then atomic lease resolution.
+            let plan = planning::FrameResourcePlan::prepare(
+                None,
+                100,
+                &options,
+                &settings,
+                &schedule,
+                1,
+                &CpuBackend,
+            )
+            .unwrap();
+            let request = plan.decode_requirement();
+            let mut lease = b
+                .acquire_workspace(
+                    request.total_bytes,
+                    request.shared_workspace_bytes,
+                    request.exclusive,
+                )
+                .expect("unknown-size placeholder must adapt to the live ceiling");
+            let granted = lease.bytes + lease.workspace;
+            assert_eq!(granted, 32 * mib);
+            assert!(lease.exclusive);
+            assert_eq!(lease.workspace, if cfa.is_some() { 0 } else { granted });
+            let resources = plan
+                .after_decode(size, granted, &CpuBackend)
+                .expect("encoder blocks and tiles must fit the granted allowance");
+            let target = resources.reservation_target.unwrap();
+            assert!(target.total_bytes <= granted);
+            if cfa.is_none() {
+                // This case cannot fit a full-frame DWI workspace: successful
+                // post-decode planning must select tiles inside the live lease.
+                let one_block = ExrSettings {
+                    parallel_blocks: Some(1),
+                    ..settings.clone()
+                };
+                assert!(estimate(size, 100, &options, &one_block, &CpuBackend).unwrap() > granted);
+            }
+            lease
+                .resolve_exclusive(target.total_bytes, target.shared_workspace_bytes)
+                .unwrap();
+            assert!(!lease.exclusive);
+            assert_eq!(b.state.lock().unwrap().bytes, target.total_bytes);
+            assert!(resources.settings.parallel_blocks.unwrap() < schedule.threads);
+            drop(lease);
+            assert_eq!(b.state.lock().unwrap().bytes, 0);
+
+            // Explicit codec concurrency and genuinely insufficient host
+            // budgets must still fail after the unknown dimensions resolve.
+            for (allowance, blocks) in [(granted, Some(32)), (mib, None)] {
+                let settings = ExrSettings {
+                    parallel_blocks: blocks,
+                    ..settings.clone()
+                };
+                let plan = planning::FrameResourcePlan::prepare(
+                    None,
+                    100,
+                    &options,
+                    &settings,
+                    &schedule,
+                    1,
+                    &CpuBackend,
+                )
+                .unwrap();
+                assert!(plan.after_decode(size, allowance, &CpuBackend).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_auto_admission_refreshes_after_wait_and_cache_eviction() {
+        use std::sync::atomic::AtomicUsize;
+        static FREE: AtomicUsize = AtomicUsize::new(150);
+        static CHECKED: Mutex<Option<mpsc::Sender<()>>> = Mutex::new(None);
+        for workspace in [0, 120] {
+            FREE.store(150, Ordering::SeqCst);
+            let b = Arc::new(Budget {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+                limit: 120,
+                inflight: 4,
+                policy: MemoryPolicy::Auto,
+                available: || {
+                    if let Some(tx) = &*CHECKED.lock().unwrap() {
+                        let _ = tx.send(());
+                    }
+                    Some(FREE.load(Ordering::SeqCst))
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            let active = b.acquire_workspace(100, 80, false).unwrap();
+            b.set_cache(100);
+            let released = Arc::new(AtomicUsize::new(0));
+            let evictions = released.clone();
+            let shared = b.clone();
+            let (checked_tx, checked_rx) = mpsc::channel();
+            *CHECKED.lock().unwrap() = Some(checked_tx);
+            let (done_tx, done_rx) = mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                let result = shared.acquire_workspace_with_cache(120, workspace, true, || {
+                    assert_eq!(shared.state.lock().unwrap().count, 0);
+                    evictions.fetch_add(1, Ordering::Relaxed);
+                    // The fresh sample after eviction is lower again.
+                    FREE.store(90, Ordering::SeqCst);
+                });
+                let _ = done_tx.send(result);
+            });
+            checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            FREE.store(100, Ordering::SeqCst);
+            drop(active);
+            let admitted = done_rx.recv_timeout(Duration::from_secs(1));
+            b.cancel.store(true, Ordering::Relaxed);
+            b.changed.notify_all();
+            waiter.join().unwrap();
+            *CHECKED.lock().unwrap() = None;
+            let lease = admitted.expect("unknown admission stalled").unwrap();
+            assert_eq!(released.load(Ordering::Relaxed), 1);
+            assert_eq!(lease.bytes + lease.workspace, 72);
+            assert_eq!(lease.workspace, if workspace == 0 { 0 } else { 72 });
+            assert_eq!(b.state.lock().unwrap().bytes, 72);
+            assert_eq!(b.state.lock().unwrap().peak_bytes, 120);
+            drop(lease);
+            assert_eq!(b.state.lock().unwrap().bytes, 0);
+        }
+    }
+
+    #[test]
+    fn unknown_auto_admission_rejects_zero_available_budget() {
+        let b = Arc::new(Budget {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            limit: 120,
+            inflight: 4,
+            policy: MemoryPolicy::Auto,
+            available: || Some(0),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        assert!(b.acquire_workspace(120, 120, true).is_err());
+        assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+
     #[test]
     fn automatic_admission_refreshes_pressure_and_fails_when_empty() {
         use std::sync::atomic::AtomicUsize;
