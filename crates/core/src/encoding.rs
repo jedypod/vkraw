@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use std::{
     collections::BTreeMap,
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 #[derive(Debug, Clone, Copy)]
 pub enum ExrCompression {
@@ -44,6 +44,15 @@ impl ExrCompression {
             Self::Zip => "zip",
         }
     }
+    /// Scanlines per EXR block. Encoder parallelism and the codec allowance
+    /// are counted in 32-scanline slots; smaller blocks share a slot.
+    fn rows_per_block(self) -> usize {
+        match self {
+            Self::Dwaa | Self::Piz => 32,
+            Self::Zip => 16,
+            Self::Zips => 1,
+        }
+    }
     fn compression(self, level: f32) -> Compression {
         match self {
             Self::Dwaa => Compression::DWAA(Some(level)),
@@ -52,7 +61,9 @@ impl ExrCompression {
             Self::Zip => Compression::ZIP16,
         }
     }
-    /// Conservative allowance per concurrent block, plus shared lookup tables.
+    /// Conservative allowance per concurrent 32-scanline slot, plus shared
+    /// lookup tables. It covers a compressing batch and the previous batch
+    /// being written, which overlap.
     pub fn allowance(self, size: Size, parallel_blocks: usize) -> Result<usize> {
         ensure!(
             parallel_blocks > 0,
@@ -99,19 +110,18 @@ pub struct ExrSettings {
     pub parallel_blocks: Option<usize>,
 }
 impl ExrSettings {
+    /// Concurrent encoder slots, each with a 32-scanline codec allowance.
     pub(crate) fn block_limit(&self, size: Size, threads: usize) -> Result<usize> {
         ensure!(
             self.parallel_blocks != Some(0),
             "parallel EXR block limit must be positive"
         );
         ensure!(threads > 0, "thread count must be positive");
-        let rows = match self.compression {
-            ExrCompression::Dwaa | ExrCompression::Piz => 32,
-            ExrCompression::Zip => 16,
-            ExrCompression::Zips => 1,
-        };
         // Either orientation may be exported, so use the larger dimension.
-        let blocks = size.width.max(size.height).div_ceil(rows);
+        let blocks = size
+            .width
+            .max(size.height)
+            .div_ceil(self.compression.rows_per_block());
         Ok(self
             .parallel_blocks
             .unwrap_or(threads)
@@ -132,6 +142,29 @@ impl Default for ExrSettings {
     }
 }
 pub type Metadata = BTreeMap<String, String>;
+
+/// A completely written EXR in an adjacent temporary file. [`Self::finish`]
+/// makes it durable and publishes it atomically; dropping it removes the
+/// temporary file. Batch encoders finish on another thread, so a frame's
+/// storage sync overlaps the next frame's compression.
+#[must_use = "an unfinished EXR is discarded when dropped"]
+pub struct PendingFile {
+    temporary: tempfile::NamedTempFile,
+    path: PathBuf,
+    overwrite: bool,
+}
+impl PendingFile {
+    pub fn finish(self) -> Result<()> {
+        self.temporary.as_file().sync_all()?;
+        if self.overwrite {
+            self.temporary.persist(&self.path)?;
+        } else {
+            self.temporary.persist_noclobber(&self.path)?;
+        }
+        Ok(())
+    }
+}
+
 pub fn write(
     path: &Path,
     image: &RgbImage<Linear>,
@@ -141,6 +174,18 @@ pub fn write(
     metadata: &Metadata,
     gamut: Option<&Gamut>,
 ) -> Result<()> {
+    write_pending(path, image, crop, orientation, settings, metadata, gamut)?.finish()
+}
+/// [`write`] without the final sync and publication.
+pub fn write_pending(
+    path: &Path,
+    image: &RgbImage<Linear>,
+    crop: Rect,
+    orientation: Orientation,
+    settings: &ExrSettings,
+    metadata: &Metadata,
+    gamut: Option<&Gamut>,
+) -> Result<PendingFile> {
     crop.validate(image.size())?;
     ensure!(
         settings.parallel_blocks != Some(0),
@@ -211,6 +256,32 @@ pub fn write_bayer(
     metadata: &Metadata,
     gamut: Option<&Gamut>,
 ) -> Result<()> {
+    write_bayer_pending(
+        path,
+        plane,
+        pattern,
+        matrix,
+        crop,
+        orientation,
+        settings,
+        metadata,
+        gamut,
+    )?
+    .finish()
+}
+/// [`write_bayer`] without the final sync and publication.
+#[allow(clippy::too_many_arguments)]
+pub fn write_bayer_pending(
+    path: &Path,
+    plane: &Plane,
+    pattern: BayerPattern,
+    matrix: Matrix,
+    crop: Rect,
+    orientation: Orientation,
+    settings: &ExrSettings,
+    metadata: &Metadata,
+    gamut: Option<&Gamut>,
+) -> Result<PendingFile> {
     crop.validate(plane.size())?;
     ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
     let matrix = matrix.map(|row| row.map(|v| v as f32));
@@ -279,7 +350,7 @@ fn write_image<'a, C: WritableChannels<'a>>(
     output: &'a Image<Layer<C>>,
     size: Size,
     settings: &ExrSettings,
-) -> Result<()> {
+) -> Result<PendingFile> {
     ensure!(
         settings.parallel_blocks != Some(0),
         "parallel EXR block limit must be positive"
@@ -308,39 +379,49 @@ fn write_image<'a, C: WritableChannels<'a>>(
         // Use its block API instead, keeping all tasks on the pipeline's pool.
         // Each batch has a fixed bound; no full-image half buffer or unbounded
         // compressed-block queue is created. Results are written in line order.
-        let limit = settings.block_limit(size, rayon::current_num_threads())?;
+        // Batches are sized in 32-scanline slots, so one-line ZIPS blocks keep
+        // every worker busy instead of synchronizing after each few lines.
+        let blocks = settings.block_limit(size, rayon::current_num_threads())?
+            * (32 / settings.compression.rows_per_block());
         block::write(&mut buffered, headers, true, |meta, writer| {
             let mut indices = block::enumerate_ordered_header_block_indices(&meta.headers);
-            loop {
-                let batch: Vec<_> = indices.by_ref().take(limit).collect();
-                if batch.is_empty() {
-                    break;
-                }
-                let chunks: exr::error::Result<Vec<_>> = batch
-                    .par_iter()
-                    .map(|&(order, index)| {
+            let compress = |batch: Vec<(usize, block::BlockIndex)>| -> exr::error::Result<Vec<_>> {
+                batch
+                    .into_par_iter()
+                    .map(|(order, index)| {
                         let data = layers.extract_uncompressed_block(&meta.headers, index);
                         UncompressedBlock { index, data }
                             .compress_to_chunk(&meta.headers)
                             .map(|chunk| (order, chunk))
                     })
-                    .collect();
-                for (order, chunk) in chunks? {
-                    writer.write_chunk(order, chunk)?;
-                }
+                    .collect()
+            };
+            // Write each batch while the next one compresses.
+            let mut ready = compress(indices.by_ref().take(blocks).collect())?;
+            while !ready.is_empty() {
+                let next: Vec<_> = indices.by_ref().take(blocks).collect();
+                let (written, compressed) = rayon::join(
+                    || -> exr::error::UnitResult {
+                        for (order, chunk) in std::mem::take(&mut ready) {
+                            writer.write_chunk(order, chunk)?;
+                        }
+                        Ok(())
+                    },
+                    || compress(next),
+                );
+                written?;
+                ready = compressed?;
             }
             Ok(())
         })
         .with_context(|| format!("encode {}", path.display()))?;
         buffered.flush()?;
     }
-    temporary.as_file().sync_all()?;
-    if settings.overwrite {
-        temporary.persist(path)?;
-    } else {
-        temporary.persist_noclobber(path)?;
-    }
-    Ok(())
+    Ok(PendingFile {
+        temporary,
+        path: path.to_owned(),
+        overwrite: settings.overwrite,
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -406,6 +487,70 @@ mod tests {
             assert_eq!(before, std::fs::read(&path).unwrap());
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+    #[test]
+    fn batching_and_pipelining_do_not_change_bytes_and_pending_files_publish_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = Size::new(301, 197).unwrap();
+        let image = RgbImage::from_planes(std::array::from_fn(|c| {
+            Plane::from_fn(size, |x, y| {
+                ((x * 7 + y * 3 + c * 5) % 31) as f32 / 9. - 0.2
+            })
+        }))
+        .unwrap();
+        for compression in ExrCompression::ALL {
+            let bytes = |blocks| {
+                let path = dir
+                    .path()
+                    .join(format!("{}-{blocks}.exr", compression.name()));
+                let settings = ExrSettings {
+                    compression,
+                    parallel_blocks: Some(blocks),
+                    ..Default::default()
+                };
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(4)
+                    .build()
+                    .unwrap()
+                    .install(|| {
+                        write(
+                            &path,
+                            &image,
+                            Rect::full(size),
+                            Orientation(6),
+                            &settings,
+                            &Metadata::new(),
+                            None,
+                        )
+                    })
+                    .unwrap();
+                std::fs::read(path).unwrap()
+            };
+            // One slot serializes every batch; four overlap writes and
+            // compression across several batches.
+            assert_eq!(bytes(1), bytes(4), "{}", compression.name());
+        }
+        let path = dir.path().join("pending.exr");
+        let pending = || {
+            write_pending(
+                &path,
+                &image,
+                Rect::full(size),
+                Orientation(1),
+                &ExrSettings::default(),
+                &Metadata::new(),
+                None,
+            )
+            .unwrap()
+        };
+        let before = std::fs::read_dir(dir.path()).unwrap().count();
+        drop(pending());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
+        pending().finish().unwrap();
+        assert!(path.exists());
+        assert!(pending().finish().is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before + 1);
     }
     #[test]
     fn dwa_decodes() {

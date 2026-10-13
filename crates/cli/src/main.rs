@@ -162,7 +162,7 @@ struct Cli {
     #[arg(
         long,
         help_heading = "Performance",
-        help = "Most EXR blocks compressed at once [default: chosen from CPU threads and memory budget]"
+        help = "Most 32-scanline EXR groups compressed at once [default: chosen from CPU threads and memory budget]"
     )]
     encode_blocks: Option<usize>,
 }

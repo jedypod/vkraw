@@ -317,16 +317,20 @@ EXR output defaults to **half-float storage**, independently of float32 processi
 overflow are rejected. Compression defaults to lossless **ZIPS** for RGB and
 Bayer output. `--compression piz|zip` selects other lossless codecs;
 `--compression dwaa` selects lossy DWAA with `--dwa-level` defaulting to 45.
-DWAA can change grain and fine detail. Files are published atomically from
-adjacent temporary files, with normal creation permissions respecting umask.
+DWAA can change grain and fine detail. Files are synced and published atomically
+from adjacent temporary files, with normal creation permissions respecting umask.
 
 ## Resources and validation
 
 `-p`/`--parallel` defaults to four admitted frames across decode, processing,
 encoding and queues, also bounded by memory. It enables pipeline overlap; GPU
 demosaic remains serialized behind one shared workspace. `--threads` controls
-the shared Rayon pool. `--encode-blocks` limits simultaneous EXR blocks;
-otherwise the scheduler adapts to workers and the memory budget.
+the shared Rayon pool. `--encode-blocks` limits simultaneous EXR compression
+in 32-scanline groups (one DWAA/PIZ block, two ZIP blocks or 32 ZIPS lines);
+otherwise the scheduler adapts to workers and the memory budget. Each batch is
+written while the next compresses. A finished frame's storage sync and atomic
+publication run on a separate thread, after its pixels are released, so they
+overlap the next frame's compression.
 
 Memory caps accept integer bytes or `K`, `M`, `G`, `T` binary suffixes, as in
 `512M`, `2G` or `16G`. `KiB/MiB/GiB/TiB` are equivalent; `KB/MB/GB/TB` are decimal.
