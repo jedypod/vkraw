@@ -3,6 +3,7 @@ mod ari;
 mod ari_green;
 mod memory;
 mod mhc;
+mod minrest;
 mod mlri;
 mod profile;
 mod readback;
@@ -35,6 +36,7 @@ pub struct VulkanBackend {
     transfer: Mutex<HashMap<vkdemosaic_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
+    minrest: OnceLock<minrest::Pipelines>,
     mhc_workspace: Mutex<Option<mhc::Frame>>,
     adapter_name: String,
     serial: Mutex<()>,
@@ -182,6 +184,7 @@ impl VulkanBackend {
             transfer: Mutex::new(HashMap::new()),
             mlri,
             residual: OnceLock::new(),
+            minrest: OnceLock::new(),
             mhc_workspace: Mutex::new(None),
             memory: memory::DeviceMemory::new(&info),
             memory_policy: Default::default(),
@@ -653,6 +656,13 @@ impl VulkanBackend {
     }
 }
 impl ComputeBackend for VulkanBackend {
+    fn solve_minrest(
+        &self,
+        system: &vkdemosaic_core::highlight::minrest::solver::System,
+        settings: vkdemosaic_core::highlight::minrest::Settings,
+    ) -> Result<Vec<f32>> {
+        self.minrest_solve(system, settings)
+    }
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -853,6 +863,26 @@ impl Default for AutoBackend {
     }
 }
 impl ComputeBackend for AutoBackend {
+    fn solve_minrest(
+        &self,
+        system: &vkdemosaic_core::highlight::minrest::solver::System,
+        settings: vkdemosaic_core::highlight::minrest::Settings,
+    ) -> Result<Vec<f32>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.minrest_solve(system, settings) {
+                Ok(ratios) => return Ok(ratios),
+                Err(error) => {
+                    if !gpu.is_memory_error(&error) {
+                        self.disabled.store(true, Ordering::Relaxed);
+                    }
+                    eprintln!("Vulkan minrest unavailable ({error:#}); using CPU highlight solver");
+                }
+            }
+        }
+        system.solve_cpu(settings)
+    }
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,

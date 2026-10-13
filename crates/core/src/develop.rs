@@ -75,6 +75,7 @@ pub struct DevelopOptions {
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
     pub highlight: &'static dyn highlight::HighlightReconstruction,
+    pub highlight_settings: highlight::minrest::Settings,
     pub gamut: Option<Gamut>,
     pub crop: CropMode,
 }
@@ -85,7 +86,8 @@ impl Default for DevelopOptions {
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
-            highlight: &highlight::BLEND,
+            highlight: &highlight::MINREST,
+            highlight_settings: Default::default(),
             gamut: None,
             crop: CropMode::ActiveArea,
         }
@@ -109,6 +111,9 @@ pub struct DevelopedFrame {
     pub output_gamut: Option<Gamut>,
     pub demosaic_time: Duration,
     pub color_time: Duration,
+    /// Bayer stage wall time, separate from color. Fused RGB methods have no
+    /// independently measurable time without introducing another image pass.
+    pub highlight_time: Option<Duration>,
 }
 pub fn develop(
     mut frame: RawFrame,
@@ -257,6 +262,7 @@ pub fn develop(
             output_gamut,
             demosaic_time: Duration::ZERO,
             color_time: Duration::ZERO,
+            highlight_time: None,
         });
     }
     let color = camera::compile_with_camera(
@@ -267,10 +273,13 @@ pub fn develop(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let start = Instant::now();
-    let bayer_highlights =
-        options
-            .highlight
-            .apply_bayer(&mut frame.mosaic, frame.clipping, gains)?;
+    let bayer_highlights = options.highlight.apply_bayer_with_backend(
+        &mut frame.mosaic,
+        frame.clipping,
+        gains,
+        backend,
+        options.highlight_settings,
+    )?;
     let bayer_highlight_time = start.elapsed();
     let start = Instant::now();
     let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
@@ -300,6 +309,16 @@ pub fn develop(
         matrix,
     )?;
     let mut metadata = frame.metadata.exif;
+    if options.highlight.name() == "minrest" {
+        metadata.insert(
+            "highlight-iterations".into(),
+            options.highlight_settings.max_iterations.to_string(),
+        );
+        metadata.insert(
+            "highlight-tolerance".into(),
+            options.highlight_settings.tolerance.to_string(),
+        );
+    }
     for (key, value) in [
         ("camera/make", frame.metadata.make),
         ("camera/model", frame.metadata.model),
@@ -376,7 +395,8 @@ pub fn develop(
         metadata,
         output_gamut: options.gamut.clone().or(color.camera_gamut),
         demosaic_time,
-        color_time: start.elapsed() + bayer_highlight_time,
+        color_time: start.elapsed(),
+        highlight_time: bayer_highlights.then_some(bayer_highlight_time),
     })
 }
 pub fn develop_cpu(frame: RawFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {

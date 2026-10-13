@@ -438,7 +438,12 @@ fn resolve_plan(
 #[test]
 fn automatic_blocks_follow_workers_budget_and_frame_count() {
     let size = Size::new(3464, 2304).unwrap();
-    let options = DevelopOptions::default();
+    // Isolate encoder-block admission from the selected highlight algorithm.
+    // The default minrest global solver has a larger conservative reservation.
+    let options = DevelopOptions {
+        highlight: &crate::highlight::OFF,
+        ..Default::default()
+    };
     let settings = ExrSettings::default();
     let mut schedule = ScheduleOptions {
         memory_limit: 4 * 1024 * 1024 * 1024,

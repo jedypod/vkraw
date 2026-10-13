@@ -59,6 +59,7 @@ pub struct Timings {
     pub decode: Duration,
     pub demosaic: Duration,
     pub color: Duration,
+    pub highlight: Option<Duration>,
     pub encode: Duration,
 }
 #[derive(Debug)]
@@ -512,6 +513,7 @@ fn run_with_progress_and_probe(
                                 decode,
                                 demosaic: frame.demosaic_time,
                                 color: frame.color_time,
+                                highlight: frame.highlight_time,
                                 encode: start.elapsed(),
                             }),
                         });

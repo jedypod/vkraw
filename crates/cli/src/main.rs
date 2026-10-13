@@ -17,9 +17,10 @@ use vkdemosaic_core::{
 #[command(
     version,
     about = "Develop camera RAW files into scene-linear OpenEXR images",
-    after_help = "Each frame is demosaiced, white balanced, highlight-reconstructed and \
-        converted to the output gamut, then cropped and rotated to the camera's \
-        recorded orientation. --cfa skips demosaicing and writes the sensor mosaic instead.",
+    after_help = "By default minrest restores clipped Bayer samples before demosaicing. \
+        Frames are then demosaiced, white balanced, converted to the output gamut, \
+        cropped and rotated to the recorded orientation. RGB highlight methods run \
+        after white balance. --cfa bypasses reconstruction and demosaicing.",
     arg_required_else_help = true,
     next_line_help = true,
     disable_help_flag = true
@@ -65,9 +66,9 @@ struct Cli {
         help_heading = "Demosaic",
         help = "Curve the mosaic is interpolated through: srgb (signed sRGB, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
-    #[arg(short = 'h', long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
+    #[arg(short = 'h', long, default_value = "minrest", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight reconstruction for clipped areas: blend (ART, after demosaic), opposed (darktable, before demosaic) or off")]
+        help="Highlight method: minrest (Bayer), blend (ART RGB), opposed (darktable Bayer) or off")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",
@@ -82,6 +83,20 @@ struct Cli {
         help = "Tint for a Kelvin white balance, as CIE 1960 delta uv; positive is greener"
     )]
     tint: f64,
+    #[arg(
+        long,
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "Maximum minrest iterations per color field; default 8, 0 returns the initialization"
+    )]
+    highlight_iterations: Option<usize>,
+    #[arg(
+        long,
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "Minrest normalized residual tolerance; default 0.0001"
+    )]
+    highlight_tolerance: Option<f64>,
     #[arg(
         short = 'g',
         long,
@@ -144,6 +159,20 @@ struct Cli {
     )]
     encode_blocks: Option<usize>,
 }
+fn highlight_settings(c: &Cli) -> Result<highlight::minrest::Settings> {
+    ensure!(
+        c.highlight == "minrest"
+            || (c.highlight_iterations.is_none() && c.highlight_tolerance.is_none()),
+        "highlight solver budgets require --highlight minrest"
+    );
+    let defaults = highlight::minrest::Settings::default();
+    let settings = highlight::minrest::Settings {
+        max_iterations: c.highlight_iterations.unwrap_or(defaults.max_iterations),
+        tolerance: c.highlight_tolerance.unwrap_or(defaults.tolerance),
+    };
+    settings.validate()?;
+    Ok(settings)
+}
 fn convert(c: Cli) -> Result<()> {
     // Bayer export is unbalanced unless a white balance is requested.
     if let Some(mode) = c.cfa {
@@ -156,6 +185,7 @@ fn convert(c: Cli) -> Result<()> {
             "--gamut requires --cfa 4"
         );
     }
+    let highlight_settings = highlight_settings(&c)?;
     let white_balance = white_balance::with_tint(c.white_balance.unwrap_or_default(), c.tint)?;
     let gamut = if c.gamut == "native" {
         None
@@ -170,6 +200,7 @@ fn convert(c: Cli) -> Result<()> {
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
         highlight: highlight::lookup(&c.highlight)?,
+        highlight_settings,
         gamut,
         crop: match c.crop.as_str() {
             "none" => CropMode::Full,
@@ -268,14 +299,19 @@ fn format_duration(duration: Duration) -> String {
 fn print_frame(frame: &scheduling::FrameReport) {
     match &frame.result {
         Ok(t) => eprintln!(
-            "{} -> {}\n\tdecode: {} | demosaic: {} | color: {} | encode: {} | total: {}",
+            "{} -> {}\n\tdecode: {} | demosaic: {} | highlights: {} | color: {} | encode: {} | total: {}",
             frame.job.input.display(),
             frame.job.output.display(),
             format_duration(t.decode),
             format_duration(t.demosaic),
+            t.highlight
+                .map(format_duration)
+                .unwrap_or_else(|| "fused/bypass".into()),
             format_duration(t.color),
             format_duration(t.encode),
-            format_duration(t.decode + t.demosaic + t.color + t.encode)
+            format_duration(
+                t.decode + t.demosaic + t.highlight.unwrap_or_default() + t.color + t.encode
+            )
         ),
         Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input.display()),
     }
@@ -630,5 +666,39 @@ mod tests {
         assert!(text.contains("-h, --highlight") && text.contains("--help"));
         assert!(!text.contains("-h, --help"));
         assert!(!text.contains("(camera native RGB)") && !text.contains("(DaVinci"));
+    }
+    #[test]
+    fn minrest_defaults_budgets_and_method_specific_validation() {
+        let cli = Cli::try_parse_from(["vkdemosaic", "test.dng"]).unwrap();
+        assert_eq!(cli.highlight, "minrest");
+        let settings = highlight_settings(&cli).unwrap();
+        assert_eq!(settings.max_iterations, 8);
+        assert_eq!(settings.tolerance, 0.0001);
+        let cli = Cli::try_parse_from([
+            "vkdemosaic",
+            "--highlight-iterations",
+            "24",
+            "--highlight-tolerance",
+            "0.001",
+            "test.dng",
+        ])
+        .unwrap();
+        let settings = highlight_settings(&cli).unwrap();
+        assert_eq!(settings.max_iterations, 24);
+        assert_eq!(settings.tolerance, 0.001);
+        for args in [
+            vec![
+                "vkdemosaic",
+                "-h",
+                "off",
+                "--highlight-iterations",
+                "8",
+                "test.dng",
+            ],
+            vec!["vkdemosaic", "--highlight-tolerance", "0", "test.dng"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(highlight_settings(&cli).is_err());
+        }
     }
 }

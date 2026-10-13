@@ -1,0 +1,144 @@
+use vkdemosaic_core::{
+    backend::CpuBackend,
+    highlight::{HighlightReconstruction, MINREST, minrest::Settings},
+    image::{BayerImage, BayerPattern, Linear, Plane, Size},
+};
+fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> BayerImage<Linear> {
+    BayerImage::new(Plane::new(Size::new(w, h).unwrap(), data).unwrap(), pattern).unwrap()
+}
+#[test]
+fn accepted_cpp_reference_all_patterns_edges_and_caps() {
+    let mut lines = include_str!("reference/minrest.txt")
+        .lines()
+        .filter(|s| !s.starts_with('#'));
+    while let Some(header) = lines.next() {
+        let fields: Vec<_> = header.split_whitespace().collect();
+        assert_eq!(fields[0], "case");
+        let w: usize = fields[2].parse().unwrap();
+        let h: usize = fields[3].parse().unwrap();
+        let pattern = [
+            BayerPattern::Rggb,
+            BayerPattern::Bggr,
+            BayerPattern::Grbg,
+            BayerPattern::Gbrg,
+        ][fields[4].parse::<usize>().unwrap()];
+        let mut input = Vec::new();
+        let mut expected = Vec::new();
+        for _ in 0..w * h {
+            let parts: Vec<f32> = lines
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .map(|s| s.parse().unwrap())
+                .collect();
+            input.push(parts[0]);
+            expected.push(parts[1]);
+        }
+        let mut out = image(w, h, pattern, input.clone());
+        assert!(MINREST.apply_bayer(&mut out, [1.; 3], [1.; 3]).unwrap());
+        for (p, (&v, &e)) in out.samples().iter().zip(&expected).enumerate() {
+            assert!(
+                (v - e).abs() < 2e-6 * e.abs().max(1.),
+                "{} p={p} rust={v} cpp={e}",
+                fields[1]
+            );
+            if input[p] <= 0.96 {
+                assert_eq!(v.to_bits(), input[p].to_bits());
+            }
+        }
+    }
+}
+#[test]
+fn zero_and_one_iteration_are_finite_previews_and_settings_are_validated() {
+    let size = Size::new(63, 51).unwrap();
+    let plane = Plane::from_fn(size, |x, y| {
+        if (10..53).contains(&x) && (8..43).contains(&y) {
+            1.
+        } else {
+            [0.7, 0.5, 0.3][BayerPattern::Rggb.channel(x, y)]
+        }
+    });
+    let raw = BayerImage::<Linear>::new(plane, BayerPattern::Rggb).unwrap();
+    for max_iterations in [0, 1, 8, 32] {
+        let mut out = BayerImage::<Linear>::new(
+            Plane::new(raw.size(), raw.samples().to_vec()).unwrap(),
+            raw.pattern,
+        )
+        .unwrap();
+        let settings = Settings {
+            max_iterations,
+            tolerance: 0.0001,
+        };
+        MINREST
+            .apply_bayer_with_backend(&mut out, [1.; 3], [4., 1., 2.], &CpuBackend, settings)
+            .unwrap();
+        assert!(out.samples().iter().all(|v| v.is_finite()));
+        for (a, b) in raw.samples().iter().zip(out.samples()) {
+            if *a <= 0.96 {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+    }
+    for tolerance in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(
+            Settings {
+                max_iterations: 8,
+                tolerance
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}
+#[test]
+fn no_donors_and_nonpositive_min_remain_exact() {
+    for pattern in BayerPattern::ALL {
+        let mut all = image(27, 19, pattern, vec![1.; 27 * 19]);
+        let before = all.samples().to_vec();
+        MINREST.apply_bayer(&mut all, [1.; 3], [1.; 3]).unwrap();
+        assert!(all.samples().iter().all(|v| v.is_finite()));
+        // Uniform saturated data is also a uniform observed ratio, so it stays flat.
+        assert_eq!(all.samples(), before);
+        let plane = Plane::from_fn(Size::new(17, 13).unwrap(), |x, y| {
+            match pattern.channel(x, y) {
+                0 => 1.,
+                1 => -0.1,
+                _ => -0.,
+            }
+        });
+        let mut dark = BayerImage::<Linear>::new(plane, pattern).unwrap();
+        let bits: Vec<_> = dark.samples().iter().map(|v| v.to_bits()).collect();
+        MINREST.apply_bayer(&mut dark, [1.; 3], [1.; 3]).unwrap();
+        assert_eq!(
+            bits,
+            dark.samples()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+#[test]
+fn white_balance_does_not_change_raw_reconstruction_and_channel_clips_are_honored() {
+    let pattern = BayerPattern::Grbg;
+    let plane = Plane::from_fn(Size::new(41, 29).unwrap(), |x, y| {
+        (0.2 + 1.8 * x as f32 / 40.).min(1.) * [1., 0.8, 0.5][pattern.channel(x, y)]
+    });
+    let mut a = BayerImage::<Linear>::new(plane, pattern).unwrap();
+    let mut b = BayerImage::<Linear>::new(
+        Plane::new(a.size(), a.samples().to_vec()).unwrap(),
+        a.pattern,
+    )
+    .unwrap();
+    MINREST.apply_bayer(&mut a, [1.; 3], [1.; 3]).unwrap();
+    MINREST.apply_bayer(&mut b, [1.; 3], [8., 1., 3.]).unwrap();
+    assert_eq!(a.samples(), b.samples());
+    let raw = b.samples().to_vec();
+    let clips = [0.8, 1.1, 1.4];
+    MINREST.apply_bayer(&mut b, clips, [1.; 3]).unwrap();
+    for (p, &v) in raw.iter().enumerate() {
+        if v as f64 <= 0.96 * clips[pattern.channel(p % 41, p / 41)] as f64 {
+            assert_eq!(v.to_bits(), b.samples()[p].to_bits());
+        }
+    }
+}

@@ -229,6 +229,13 @@ impl MemoryLimitedBackend<'_> {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
+    fn solve_minrest(
+        &self,
+        system: &crate::highlight::minrest::solver::System,
+        settings: crate::highlight::minrest::Settings,
+    ) -> Result<Vec<f32>> {
+        self.inner.solve_minrest(system, settings)
+    }
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,

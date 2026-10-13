@@ -152,3 +152,28 @@ Release validation/packaging regression tests need Python 3.12+, Git and Rust:
 ```sh
 python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v
 ```
+
+## Minrest highlight reconstruction
+
+```
+cargo test -p vkdemosaic-core --test minrest --test minrest_pipeline
+cargo test -p vkdemosaic
+VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --test minrest -- --nocapture
+```
+
+`crates/core/tests/reference/minrest.txt` freezes accepted C++ CPU results
+(eight steps, .0001 tolerance, no median) for synthetic Bayer fixtures. Tests
+check parity, fixed measurements, negative samples, nonpositive MIN, no-donor
+fallback, WB independence, channel clipping, configurable caps, placement before
+host/device demosaic transfer, RGB bypass, metadata and admission. Actual Vulkan
+tests check 0/1/8/20-step parity for all Bayer layouts without CPU fallback.
+Camera verification tools/captures and timing logs stay under `ai`, outside Git.
+
+Regenerate the synthetic fixture when deliberately updating the accepted C++
+reference, using the Nuke experiment root containing `build/libshared_green_test.so`:
+
+```sh
+python3 crates/core/tests/reference/generate_minrest.py /path/to/highlight-reconstruction
+```
+
+The generator requires NumPy; it writes only synthetic reference values.

@@ -1,5 +1,9 @@
 # RAW pipeline overlap validation
 
+This report records the earlier ART Blend configuration. Current default
+highlights are minrest, with a separate Bayer-stage timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
+
+
 Historical measurements from before the CLI and algorithm simplification.
 The ARI timings below refer to the retired 2015 implementation. Current `ari`
 uses the extended Sensors 2017 algorithm, so these timings do not describe it.
