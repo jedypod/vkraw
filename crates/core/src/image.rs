@@ -58,6 +58,26 @@ impl BayerPattern {
             .find(|p| (0..2).all(|j| (0..2).all(|i| p.channel(i, j) == self.channel(i + x, j + y))))
             .expect("Bayer translation")
     }
+    /// The pattern seen at the origin of a `size` image (anchored at this
+    /// pattern) after `orientation` is applied.
+    pub fn oriented(self, orientation: Orientation, size: Size) -> Self {
+        // Only parity matters; keep at least two samples so flips stay in range.
+        let size = Size {
+            width: 2 + (size.width & 1),
+            height: 2 + (size.height & 1),
+        };
+        Self::ALL
+            .into_iter()
+            .find(|p| {
+                (0..2).all(|j| {
+                    (0..2).all(|i| {
+                        let (x, y) = orientation.source_pixel(i, j, size);
+                        p.channel(i, j) == self.channel(x, y)
+                    })
+                })
+            })
+            .expect("Bayer orientation")
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Rggb => "RGGB",
@@ -335,6 +355,24 @@ mod tests {
                 }
             }
             assert!(seen.into_iter().all(|v| v));
+        }
+    }
+    #[test]
+    fn oriented_patterns_match_every_output_site() {
+        for p in BayerPattern::ALL {
+            for o in (1..=8).map(Orientation) {
+                for (w, h) in [(1, 1), (1, 4), (2, 2), (3, 2), (4, 5), (5, 7)] {
+                    let s = Size::new(w, h).unwrap();
+                    let q = p.oriented(o, s);
+                    let out = o.output_size(s);
+                    for y in 0..out.height {
+                        for x in 0..out.width {
+                            let (a, b) = o.source_pixel(x, y, s);
+                            assert_eq!(q.channel(x, y), p.channel(a, b), "{p:?} {o:?} {w}x{h}");
+                        }
+                    }
+                }
+            }
         }
     }
     #[test]

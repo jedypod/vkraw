@@ -9,7 +9,7 @@ use crate::{
     },
     encoding::Metadata,
     highlight,
-    image::{BayerPattern, Linear, Orientation, Plane, Rect, RgbImage},
+    image::{BayerPattern, Linear, Orientation, Plane, Rect, RgbImage, Size},
     raw::RawFrame,
     transfer::{self, DemosaicTransfer},
 };
@@ -35,10 +35,11 @@ impl CropMode {
 }
 
 /// CFA export stages; each includes the previous ones. Any mode bypasses
-/// demosaic, highlight reconstruction and the demosaic transfer.
+/// demosaic, highlight reconstruction and the demosaic transfer. Crop and
+/// orientation apply as for demosaiced output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CfaMode {
-    /// Raw sensor values as decoded.
+    /// Raw sensor values as decoded, divided by the white level.
     Raw,
     /// Black-subtracted and normalized.
     Normalized,
@@ -191,7 +192,13 @@ pub fn develop(
             ),
             (
                 "cfa-pattern",
-                frame.mosaic.pattern.shifted(crop.x, crop.y).name().into(),
+                frame
+                    .mosaic
+                    .pattern
+                    .shifted(crop.x, crop.y)
+                    .oriented(frame.orientation, Size::new(crop.width, crop.height)?)
+                    .name()
+                    .into(),
             ),
             ("output-transfer", "linear".into()),
             ("demosaic-transfer", "bypass".into()),
@@ -227,11 +234,13 @@ pub fn develop(
             (
                 "raw-linearization",
                 if mode == CfaMode::Raw {
-                    "rawler decoder; raw sensor values, no black subtraction or normalization"
+                    format!(
+                        "rawler decoder; raw sensor values divided by white level {}, no black subtraction",
+                        frame.white_level
+                    )
                 } else {
-                    "rawler decoder; black-subtracted and normalized"
-                }
-                .into(),
+                    "rawler decoder; black-subtracted and normalized".into()
+                },
             ),
         ] {
             metadata.insert(key.into(), value);
@@ -243,7 +252,7 @@ pub fn develop(
                 matrix,
             },
             crop,
-            orientation: Orientation(1),
+            orientation: frame.orientation,
             metadata,
             output_gamut,
             demosaic_time: Duration::ZERO,

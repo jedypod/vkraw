@@ -37,6 +37,9 @@ pub struct RawFrame {
     pub active_area: Rect,
     pub orientation: Orientation,
     pub clipping: [f32; 3],
+    /// Largest decoded white level, in sensor code values. Unnormalized
+    /// mosaics are divided by it, so a clipped site reads 1.
+    pub white_level: f32,
     pub metadata: CameraMetadata,
 }
 const XTRANS_UNSUPPORTED: &str = "X-Trans sensors are not supported";
@@ -102,7 +105,9 @@ pub fn load(path: &Path) -> Result<RawFrame> {
     load_with(path, true)
 }
 /// With `normalize` false the mosaic keeps the decoder's raw sensor values
-/// (no black subtraction or scaling); clipping margins are still normalized.
+/// without black subtraction, divided by the largest white level so they are
+/// floats in [0, 1] rather than integer codes; clipping margins are still
+/// normalized.
 pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
@@ -232,18 +237,21 @@ pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
     // the mosaic. Repeating levels need only one joint black/CFA period when
     // there are no per-row/per-column deltas.
     let statistics = normalization.statistics()?;
-    let scale = raw.whitelevel.0.iter().copied().max().unwrap() as f32 - statistics.max_black;
+    let white_level = raw.whitelevel.0.iter().copied().max().unwrap() as f32;
+    let scale = white_level - statistics.max_black;
     ensure!(
-        scale.is_finite() && scale > 0.,
+        scale.is_finite() && scale > 0. && white_level > 0.,
         "invalid normalization scale"
     );
     let plane = match (&raw.data, normalize) {
         (RawImageData::Integer(v), true) => normalization.apply(size, v, scale),
         (RawImageData::Float(v), true) => normalization.apply(size, v, scale),
         (RawImageData::Integer(v), false) => {
-            Plane::from_fn(size, |x, y| v[y * size.width + x] as f32)
+            Plane::from_fn(size, |x, y| v[y * size.width + x] as f32 / white_level)
         }
-        (RawImageData::Float(v), false) => Plane::from_fn(size, |x, y| v[y * size.width + x]),
+        (RawImageData::Float(v), false) => {
+            Plane::from_fn(size, |x, y| v[y * size.width + x] / white_level)
+        }
     };
     let clipping = statistics.margins.map(|v| v / scale);
     let mut orientation = raw.orientation.to_u16();
@@ -271,6 +279,7 @@ pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
             orientation as u8
         }),
         clipping,
+        white_level,
         metadata,
     })
 }

@@ -16,96 +16,133 @@ use vkdemosaic_core::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Scene-linear camera RAW development",
+    about = "Develop camera RAW files into scene-linear OpenEXR images",
+    after_help = "Each frame is demosaiced, white balanced, highlight-reconstructed and \
+        converted to the output gamut, then cropped and rotated to the camera's \
+        recorded orientation. --cfa skips demosaicing and writes the sensor mosaic instead.",
     arg_required_else_help = true,
+    next_line_help = true,
     disable_help_flag = true
 )]
 struct Cli {
     #[arg(long, action = clap::ArgAction::HelpLong, help = "Print help")]
     help: Option<bool>,
-    #[arg(long,default_value="auto",value_parser=["auto","cpu","gpu"])]
-    backend: String,
     #[arg(
         value_name = "INPUT",
-        help = "Raw files, recursive directories, or quoted shell-style globs"
+        help = "RAW files, directories (searched recursively) or quoted globs such as 'shots/*.DNG'"
     )]
     paths: Vec<PathBuf>,
-    #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "2", value_parser = cfa_mode,
-        conflicts_with_all=["algorithm","demosaic_transfer","highlight"],
-        help="Export the CFA instead of demosaicing, as an RGB EXR with each site in its own channel (zero elsewhere), in sensor orientation: 1 raw; 2 black-subtracted and normalized (default); 3 as 2 with white balance (-w); 4 as 3 with gamut conversion (-g). Bare --cfa must follow the inputs; otherwise write --cfa=N")]
-    cfa: Option<CfaMode>,
     #[arg(
         short = 'o',
         long,
         value_name = "PATH",
-        help = "Destination file or directory; default is the current directory"
+        help_heading = "Output",
+        help = "Output EXR file, or a directory for one EXR per input [default: current directory]"
     )]
     output: Option<PathBuf>,
+    #[arg(
+        short = 'O',
+        long,
+        help_heading = "Output",
+        help = "Replace existing EXRs; by default inputs whose output exists are skipped"
+    )]
+    overwrite: bool,
     #[arg(short = 'c', long, default_value="active", value_parser=["none","active","default"],
-        help="Crop after demosaic: none includes all decoded pixels; active uses ActiveArea only; default uses DefaultCropOrigin/DefaultCropSize within ActiveArea")]
+        help_heading = "Output",
+        help="Image area to keep: none keeps every decoded pixel; active keeps the sensor's active area; default uses the camera's suggested crop")]
     crop: String,
-    #[arg(short = 'a', long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()), help="Demosaic algorithm; see --algorithms-info for a guide")]
+    #[arg(short = 'a', long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()),
+        help_heading = "Demosaic",
+        help="Demosaic algorithm; --algorithms-info compares them")]
     algorithm: String,
     #[arg(
         long,
-        help = "Print an educational guide to demosaic algorithms and exit"
+        help_heading = "Demosaic",
+        help = "Print a guide to the demosaic algorithms and exit"
     )]
     algorithms_info: bool,
-    #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()))]
+    #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
+        help_heading = "Demosaic",
+        help = "Curve the mosaic is interpolated through: srgb (signed sRGB, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
+    #[arg(short = 'h', long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
+        help_heading = "Color",
+        help="Highlight reconstruction for clipped areas: blend (ART, after demosaic), opposed (darktable, before demosaic) or off")]
+    highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
-        help = "White balance: camera (recorded camera setting; default), none, RGB gains as \"R G B\" or R,G,B, or 2000–50000 Kelvin as 5600k or 5600; gains normalize green to one. Only used by --cfa 3 and 4")]
+        help_heading = "Color",
+        help = "White balance: camera (as shot; default), none, gains \"R G B\" or R,G,B (scaled so green is 1), or a temperature from 2000 to 50000 K such as 5600k")]
     white_balance: Option<WhiteBalance>,
     #[arg(
         short = 't',
         long,
         default_value_t = 0.,
         allow_hyphen_values = true,
-        help = "Signed CIE 1960 delta uv; positive toward green"
+        help_heading = "Color",
+        help = "Tint for a Kelvin white balance, as CIE 1960 delta uv; positive is greener"
     )]
     tint: f64,
-    #[arg(short = 'h', long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
-        help="Highlight reconstruction: blend (ART RGB), opposed (darktable Bayer before demosaic), or off")]
-    highlight: String,
     #[arg(
         short = 'g',
         long,
         default_value = "native",
         allow_hyphen_values = true,
-        help = "Output gamut: native, egamut2, acescg, rec2020, awg3, awg4, dwg, xyz-d65; or 8 xy values rx ry gx gy bx by wx wy; or 9 row-major RGB-to-XYZ matrix values (RGB white must have Y=1). Use spaces or commas, quoting a complete numeric list"
+        help_heading = "Color",
+        help = "Output gamut: native (camera RGB), egamut2, acescg, rec2020, awg3, awg4, dwg or xyz-d65. A custom gamut is 8 xy chromaticities \"rx ry gx gy bx by wx wy\" or a row-major 3x3 RGB-to-XYZ matrix whose white has Y=1; separate values with spaces or commas"
     )]
     gamut: String,
-    #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())), help="EXR compression for RGB and Bayer output")]
+    #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "2", value_parser = cfa_mode,
+        conflicts_with_all=["algorithm","demosaic_transfer","highlight"],
+        help_heading = "CFA export",
+        help="Write the undemosaiced sensor mosaic instead: each photosite is stored in its own color's channel and the other two are zero. Crop and orientation apply as usual. N chooses how much processing is applied:\n  1  raw sensor levels, divided by the white level (black level kept)\n  2  black-subtracted and normalized so white is 1 (default)\n  3  as 2, plus white balance (-w, -t)\n  4  as 3, plus gamut conversion (-g)\nWrite --cfa=N when it comes before the inputs")]
+    cfa: Option<CfaMode>,
+    #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())),
+        help_heading = "EXR",
+        help="Compression; dwaa is lossy, the others are lossless")]
     compression: String,
-    #[arg(long, default_value="half", value_parser=["half","float"], help="EXR channel storage, for RGB and normalized Bayer export")]
-    sample_type: String,
-    #[arg(long, default_value_t = 45.)]
-    dwa_level: f32,
     #[arg(
         long,
-        help = "Maximum concurrent EXR blocks; default adapts to CPU workers and memory budget"
+        default_value_t = 45.,
+        help_heading = "EXR",
+        help = "DWAA quality level; higher values give smaller files with more loss"
     )]
-    encode_blocks: Option<usize>,
-    #[arg(long,default_value="auto",value_parser=inputs::memory_policy, help="Host/pipeline budget: auto leaves 20% of available memory free, or integer bytes with K/M/G/T (1024) or KB/MB/GB/TB (1000) suffixes, e.g. 2G")]
-    memory_limit: vkdemosaic_core::memory::MemoryPolicy,
-    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="cfa",
-        help="GPU memory cap: auto reserves 10% of total VRAM as headroom, or integer bytes with K/M/G/T suffixes (powers of 1024), e.g. 512M or 2G. KiB/MiB/GiB/TiB are equivalent; KB/MB/GB/TB use powers of 1000")]
-    gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
+    dwa_level: f32,
+    #[arg(long, default_value="half", value_parser=["half","float"],
+        help_heading = "EXR",
+        help="Channel precision: half (16-bit) or float (32-bit)")]
+    sample_type: String,
+    #[arg(long,default_value="auto",value_parser=["auto","cpu","gpu"],
+        help_heading = "Performance",
+        help = "Demosaic on: auto (GPU when available, otherwise CPU), cpu or gpu (Vulkan). --cfa always uses the CPU")]
+    backend: String,
     #[arg(
         short = 'p',
         long,
         default_value_t = 4,
-        help = "Maximum parallel frames across decode, processing, encoding and queues; also bounded by memory"
+        help_heading = "Performance",
+        help = "Most frames processed at once, also limited by --memory-limit"
     )]
     parallel: usize,
-    #[arg(long, help = "CPU workers; default uses all available logical threads")]
-    threads: Option<usize>,
     #[arg(
-        short = 'O',
         long,
-        help = "Overwrite existing EXRs; default behavior is skip-existing"
+        help_heading = "Performance",
+        help = "CPU worker threads [default: all logical CPUs]"
     )]
-    overwrite: bool,
+    threads: Option<usize>,
+    #[arg(long,default_value="auto",value_parser=inputs::memory_policy,
+        help_heading = "Performance",
+        help="Host memory budget: auto keeps 20% of available memory free, or a size such as 2G (K/M/G/T are powers of 1024; KB/MB/GB/TB powers of 1000)")]
+    memory_limit: vkdemosaic_core::memory::MemoryPolicy,
+    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="cfa",
+        help_heading = "Performance",
+        help="GPU memory budget: auto keeps 10% of video memory free, or a size such as 512M (same units as --memory-limit)")]
+    gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
+    #[arg(
+        long,
+        help_heading = "Performance",
+        help = "Most EXR blocks compressed at once [default: chosen from CPU threads and memory budget]"
+    )]
+    encode_blocks: Option<usize>,
 }
 fn convert(c: Cli) -> Result<()> {
     // Bayer export is unbalanced unless a white balance is requested.
