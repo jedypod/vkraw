@@ -74,8 +74,8 @@ pub struct DevelopOptions {
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
-    pub highlight: &'static dyn highlight::HighlightReconstruction,
-    pub highlight_settings: highlight::minrest::Settings,
+    /// Highlight method and its settings.
+    pub highlight: highlight::Method,
     pub gamut: Option<Gamut>,
     pub crop: CropMode,
 }
@@ -86,8 +86,7 @@ impl Default for DevelopOptions {
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
-            highlight: &highlight::MINREST,
-            highlight_settings: Default::default(),
+            highlight: std::sync::Arc::new(highlight::MINREST),
             gamut: None,
             crop: CropMode::ActiveArea,
         }
@@ -273,13 +272,10 @@ pub fn develop(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let start = Instant::now();
-    let bayer_highlights = options.highlight.apply_bayer_with_backend(
-        &mut frame.mosaic,
-        frame.clipping,
-        gains,
-        backend,
-        options.highlight_settings,
-    )?;
+    let bayer_highlights =
+        options
+            .highlight
+            .apply_bayer(&mut frame.mosaic, frame.clipping, gains, backend)?;
     let bayer_highlight_time = start.elapsed();
     let start = Instant::now();
     let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
@@ -304,25 +300,12 @@ pub fn develop(
         if bayer_highlights {
             &highlight::OFF
         } else {
-            options.highlight
+            options.highlight.as_ref()
         },
         matrix,
     )?;
     let mut metadata = frame.metadata.exif;
-    if options.highlight.name() == "minrest" {
-        metadata.insert(
-            "highlight-edge-floor".into(),
-            options.highlight_settings.edge_floor.to_string(),
-        );
-        metadata.insert(
-            "highlight-iterations".into(),
-            options.highlight_settings.max_iterations.to_string(),
-        );
-        metadata.insert(
-            "highlight-tolerance".into(),
-            options.highlight_settings.tolerance.to_string(),
-        );
-    }
+    metadata.extend(options.highlight.metadata());
     for (key, value) in [
         ("camera/make", frame.metadata.make),
         ("camera/model", frame.metadata.model),

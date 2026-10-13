@@ -7,6 +7,7 @@ pub mod develop;
 pub mod encoding;
 pub mod highlight;
 pub mod image;
+pub mod laplacian;
 pub mod memory;
 pub mod raw;
 pub mod scheduling;

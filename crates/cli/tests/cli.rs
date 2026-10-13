@@ -563,7 +563,12 @@ fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     let before = frame.mosaic.samples().to_vec();
     let gains = [2., 1., 1.5];
     OPPOSED
-        .apply_bayer(&mut frame.mosaic, frame.clipping, gains)
+        .apply_bayer(
+            &mut frame.mosaic,
+            frame.clipping,
+            gains,
+            &vkdemosaic_core::backend::CpuBackend,
+        )
         .unwrap();
     assert_ne!(before, frame.mosaic.samples());
     // Explicit stages establish the CLI contract independently of develop().

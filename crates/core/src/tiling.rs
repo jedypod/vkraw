@@ -229,12 +229,12 @@ impl MemoryLimitedBackend<'_> {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
-    fn solve_minrest(
+    fn solve_laplacian(
         &self,
-        system: &crate::highlight::minrest::solver::System,
-        settings: crate::highlight::minrest::Settings,
+        system: &crate::laplacian::Hierarchy,
+        budget: crate::laplacian::Budget,
     ) -> Result<Vec<f32>> {
-        self.inner.solve_minrest(system, settings)
+        self.inner.solve_laplacian(system, budget)
     }
     fn supports_transfer(
         &self,

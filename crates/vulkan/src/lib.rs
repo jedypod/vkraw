@@ -1,9 +1,9 @@
 //! Vulkan MHC, DWI/GDWI, RI, MLRI, ARI and ARI. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari_green;
+mod laplacian;
 mod memory;
 mod mhc;
-mod minrest;
 mod mlri;
 mod profile;
 mod readback;
@@ -36,7 +36,9 @@ pub struct VulkanBackend {
     transfer: Mutex<HashMap<vkdemosaic_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
-    minrest: OnceLock<minrest::Pipelines>,
+    laplacian_pipelines: OnceLock<laplacian::Pipelines>,
+    /// Pooled Laplacian solve buffers, counted as retained device storage.
+    laplacian: Mutex<Option<laplacian::Pool>>,
     mhc_workspace: Mutex<Option<mhc::Frame>>,
     adapter_name: String,
     serial: Mutex<()>,
@@ -184,7 +186,8 @@ impl VulkanBackend {
             transfer: Mutex::new(HashMap::new()),
             mlri,
             residual: OnceLock::new(),
-            minrest: OnceLock::new(),
+            laplacian_pipelines: OnceLock::new(),
+            laplacian: Mutex::new(None),
             mhc_workspace: Mutex::new(None),
             memory: memory::DeviceMemory::new(&info),
             memory_policy: Default::default(),
@@ -277,11 +280,18 @@ impl VulkanBackend {
     fn discard_workspace(&self) {
         self.release_mhc_workspace();
         *self.workspace.lock().expect("workspace lock") = Default::default();
+        *self.laplacian.lock().expect("laplacian pool lock") = None;
         // Completed submissions can leave resource destruction deferred.
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
     fn retained_bytes(&self) -> usize {
         self.workspace.lock().expect("workspace lock").reserved
+            + self
+                .laplacian
+                .lock()
+                .expect("laplacian pool lock")
+                .as_ref()
+                .map_or(0, laplacian::Pool::bytes)
     }
     fn validate_size(&self, size: Size) -> Result<u64> {
         let bytes = u64::try_from(size.pixels())?
@@ -656,12 +666,12 @@ impl VulkanBackend {
     }
 }
 impl ComputeBackend for VulkanBackend {
-    fn solve_minrest(
+    fn solve_laplacian(
         &self,
-        system: &vkdemosaic_core::highlight::minrest::solver::System,
-        settings: vkdemosaic_core::highlight::minrest::Settings,
+        system: &vkdemosaic_core::laplacian::Hierarchy,
+        budget: vkdemosaic_core::laplacian::Budget,
     ) -> Result<Vec<f32>> {
-        self.minrest_solve(system, settings)
+        self.laplacian_solve(system, budget)
     }
     fn supports_transfer(
         &self,
@@ -863,25 +873,25 @@ impl Default for AutoBackend {
     }
 }
 impl ComputeBackend for AutoBackend {
-    fn solve_minrest(
+    fn solve_laplacian(
         &self,
-        system: &vkdemosaic_core::highlight::minrest::solver::System,
-        settings: vkdemosaic_core::highlight::minrest::Settings,
+        system: &vkdemosaic_core::laplacian::Hierarchy,
+        budget: vkdemosaic_core::laplacian::Budget,
     ) -> Result<Vec<f32>> {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
         {
-            match gpu.minrest_solve(system, settings) {
+            match gpu.laplacian_solve(system, budget) {
                 Ok(ratios) => return Ok(ratios),
                 Err(error) => {
                     if !gpu.is_memory_error(&error) {
                         self.disabled.store(true, Ordering::Relaxed);
                     }
-                    eprintln!("Vulkan minrest unavailable ({error:#}); using CPU highlight solver");
+                    eprintln!("Vulkan highlight solve unavailable ({error:#}); using CPU solver");
                 }
             }
         }
-        system.solve_cpu(settings)
+        system.solve_cpu(budget)
     }
     fn supports_transfer(
         &self,
@@ -1154,8 +1164,11 @@ mod tests {
         ] {
             for fallback in [false, true] {
                 let backend = ResidualAdmission { fallback };
+                // Demosaic/tiling admission only: minrest's size-only graph
+                // allowance is not tileable, so disable highlight reconstruction.
                 let options = DevelopOptions {
                     algorithm: crate_algorithm(algorithm),
+                    highlight: std::sync::Arc::new(vkdemosaic_core::highlight::OFF),
                     ..Default::default()
                 };
                 let full =
@@ -1321,8 +1334,11 @@ mod tests {
         // The reported alley-east-van.dng failure, including its exact source
         // size and the minimum one-block encoder reservation.
         let size = Size::new(6064, 4042).unwrap();
+        // Demosaic admission only: minrest's size-only estimate would add its
+        // 192-byte-per-pixel graph allowance, so disable highlight reconstruction.
         let options = DevelopOptions {
             algorithm: &RI,
+            highlight: std::sync::Arc::new(vkdemosaic_core::highlight::OFF),
             ..Default::default()
         };
         let settings = ExrSettings {
@@ -1461,6 +1477,55 @@ mod tests {
         gpu.demosaic(&MHC, &input).unwrap();
         gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.mhc_workspace.lock().unwrap().is_none());
+    }
+    #[test]
+    fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
+        use vkdemosaic_core::highlight::{HighlightReconstruction, MINREST};
+        let gpu = match VulkanBackend::new() {
+            Ok(g) => g.with_memory_limit(256 * 1024 * 1024).unwrap(),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                return;
+            }
+        };
+        let size = Size::new(173, 121).unwrap();
+        let pattern = BayerPattern::Grbg;
+        let raw = Plane::from_fn(size, |x, y| {
+            let l = if (40..130).contains(&x) && (30..90).contains(&y) {
+                2.5
+            } else {
+                0.2 + 0.4 * x as f32 / 173.
+            };
+            (l * [1., 0.8, 0.55][pattern.channel(x, y)]).min(1.)
+        });
+        let restore = || {
+            let mut image =
+                BayerImage::<Linear>::new(Plane::new(size, raw.data().to_vec()).unwrap(), pattern)
+                    .unwrap();
+            assert!(
+                MINREST
+                    .apply_bayer(&mut image, [1.; 3], [1.; 3], &gpu)
+                    .unwrap()
+            );
+            image.samples().to_vec()
+        };
+        gpu.demosaic(&DWI, &BayerImage::new(raw.clone(), pattern).unwrap())
+            .unwrap();
+        let workspace = gpu.workspace.lock().unwrap().reserved;
+        assert!(workspace > 0);
+        let first = restore();
+        let pooled = gpu.laplacian.lock().unwrap().as_ref().map(|p| p.bytes());
+        assert!(pooled.is_some_and(|b| b > 0));
+        assert_eq!(gpu.workspace.lock().unwrap().reserved, workspace);
+        assert_eq!(gpu.cached_workspace_bytes(), workspace + pooled.unwrap());
+        // Pooled buffers produce the same bits as freshly allocated ones.
+        assert_eq!(restore(), first);
+        gpu.release_workspace();
+        assert_eq!(gpu.cached_workspace_bytes(), 0);
+        assert_eq!(restore(), first);
     }
     #[test]
     fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {

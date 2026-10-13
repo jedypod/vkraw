@@ -1,8 +1,9 @@
 //! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
 use crate::{
-    backend::{Parameter, Requirements},
+    backend::{ComputeBackend, Parameter, Requirements},
     image::{BayerImage, BayerPattern, Linear, RgbImage},
 };
+use std::sync::Arc;
 pub mod minrest;
 pub use minrest::{MINREST, Minrest};
 mod opposed;
@@ -25,21 +26,29 @@ pub trait HighlightReconstruction: Send + Sync {
     fn apply(&self, image: &mut RgbImage<Linear>, clipping: [f32; 3]) -> Result<()>;
     /// Optional linear Bayer stage, before the demosaic transfer. `clipping`
     /// is in camera space; `gains` are the selected downstream white balance.
-    /// Return true when handled, so the pipeline skips RGB reconstruction.
-    fn apply_bayer(&self, _: &mut BayerImage<Linear>, _: [f32; 3], _: [f32; 3]) -> Result<bool> {
+    /// `backend` may execute image-wide solves. Return true when handled, so
+    /// the pipeline skips RGB reconstruction.
+    fn apply_bayer(
+        &self,
+        _: &mut BayerImage<Linear>,
+        _: [f32; 3],
+        _: [f32; 3],
+        _: &dyn ComputeBackend,
+    ) -> Result<bool> {
         Ok(false)
     }
-    /// Backend-aware Bayer stage; iterative methods consume the explicit solve
-    /// budget. Existing methods retain their original implementation.
-    fn apply_bayer_with_backend(
-        &self,
-        image: &mut BayerImage<Linear>,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        _: &dyn crate::backend::ComputeBackend,
-        _: minrest::Settings,
-    ) -> Result<bool> {
-        self.apply_bayer(image, clipping, gains)
+    /// True when admission should measure [`Self::scratch_bytes`] from the
+    /// decoded CFA instead of reserving `scratch_bytes_per_pixel` up front.
+    fn measures_scratch(&self) -> bool {
+        false
+    }
+    /// Bayer-stage host scratch for this decoded frame (`measures_scratch`).
+    fn scratch_bytes(&self, _: &BayerImage<Linear>, _: [f32; 3]) -> Result<usize> {
+        Ok(0)
+    }
+    /// Method settings recorded in output metadata.
+    fn metadata(&self) -> Vec<(String, String)> {
+        Vec::new()
     }
     /// Optional pointwise form for fused color processing. Image-wide or custom
     /// methods keep their ordinary apply path unless they explicitly opt in.
@@ -56,17 +65,24 @@ impl PixelHighlight {
         self.thresholds.map_or(pixel, |t| t.pixel(pixel))
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Blend;
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Off;
 pub static BLEND: Blend = Blend;
 pub static OFF: Off = Off;
+/// A configured method; minrest carries its own settings.
+pub type Method = Arc<dyn HighlightReconstruction>;
 pub static REGISTRY: [&dyn HighlightReconstruction; 4] = [&MINREST, &BLEND, &OPPOSED, &OFF];
-pub fn lookup(name: &str) -> Result<&'static dyn HighlightReconstruction> {
-    REGISTRY
-        .iter()
-        .copied()
-        .find(|method| method.name() == name)
-        .ok_or_else(|| anyhow::anyhow!("unknown highlight method: {name}"))
+/// A registered method with default settings.
+pub fn lookup(name: &str) -> Result<Method> {
+    Ok(match name {
+        "minrest" => Arc::new(MINREST),
+        "blend" => Arc::new(Blend),
+        "opposed" => Arc::new(Opposed),
+        "off" => Arc::new(Off),
+        _ => anyhow::bail!("unknown highlight method: {name}"),
+    })
 }
 impl HighlightReconstruction for Off {
     fn name(&self) -> &'static str {
@@ -82,4 +98,11 @@ impl HighlightReconstruction for Off {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_registered_method_looks_up_by_name() {
+        for method in REGISTRY {
+            assert_eq!(lookup(method.name()).unwrap().name(), method.name());
+        }
+        assert!(lookup("missing").is_err());
+    }
 }

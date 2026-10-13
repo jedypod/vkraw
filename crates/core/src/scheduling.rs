@@ -695,7 +695,7 @@ mod tests {
             let options = DevelopOptions {
                 cfa,
                 demosaic_transfer: &transfer::LINEAR,
-                highlight: &highlight::OFF,
+                highlight: std::sync::Arc::new(highlight::OFF),
                 ..Default::default()
             };
             let b = Arc::new(Budget {
@@ -1209,7 +1209,7 @@ mod tests {
         let output = dir.path().join("frame.exr");
         let options = DevelopOptions {
             demosaic_transfer: &crate::transfer::LINEAR,
-            highlight: &crate::highlight::OFF,
+            highlight: std::sync::Arc::new(crate::highlight::OFF),
             ..Default::default()
         };
         let settings = ExrSettings {

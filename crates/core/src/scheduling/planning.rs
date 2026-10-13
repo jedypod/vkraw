@@ -50,7 +50,7 @@ impl<'a> FrameResourcePlan<'a> {
         // Admit known dimensions without speculative full-sensor graph scratch.
         // After decode, the sole producer grows this lease to the measured bound
         // before queueing processing. Other frames may finish during that wait.
-        let scratch = (options.cfa.is_none() && options.highlight.name() == "minrest").then_some(0);
+        let scratch = (options.cfa.is_none() && options.highlight.measures_scratch()).then_some(0);
         let Some(size) = probed_size else {
             return Ok(Self {
                 requirement: DecodeRequirement {
@@ -130,7 +130,7 @@ impl<'a> FrameResourcePlan<'a> {
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
         let scratch =
-            (self.options.cfa.is_none() && self.options.highlight.name() == "minrest").then_some(0);
+            (self.options.cfa.is_none() && self.options.highlight.measures_scratch()).then_some(0);
         self.after_decode_with_scratch(actual_size, admitted_total, backend, scratch)
     }
 
@@ -140,11 +140,12 @@ impl<'a> FrameResourcePlan<'a> {
         admitted_total: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
-        let scratch = if self.options.cfa.is_none() && self.options.highlight.name() == "minrest" {
-            Some(crate::highlight::minrest::scratch_bytes(
-                &frame.mosaic,
-                frame.clipping,
-            )?)
+        let scratch = if self.options.cfa.is_none() && self.options.highlight.measures_scratch() {
+            Some(
+                self.options
+                    .highlight
+                    .scratch_bytes(&frame.mosaic, frame.clipping)?,
+            )
         } else {
             None
         };
