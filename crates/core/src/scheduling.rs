@@ -535,10 +535,32 @@ fn run_with_progress_and_probe(
                 }
             }
         });
+        // Storage sync and atomic publication run here, overlapping the next
+        // frame's compression. Pixels and their lease are already released.
+        let (written_tx, written_rx) =
+            mpsc::sync_channel::<(usize, Job, encoding::PendingFile, Timings)>(2);
         let tx = report_tx.clone();
         let failure = &record_failure;
         scope.spawn(move || {
-            for (index, job, mut frame, _lease, decode, frame_settings) in processed_rx {
+            for (index, job, pending, mut timings) in written_rx {
+                let start = Instant::now();
+                match guarded(|| pending.finish()) {
+                    Ok(()) => {
+                        timings.encode += start.elapsed();
+                        let _ = tx.send(FrameReport {
+                            index,
+                            job,
+                            result: Ok(timings),
+                        });
+                    }
+                    Err(e) => failure(index, job, e, &tx),
+                }
+            }
+        });
+        let tx = report_tx.clone();
+        let failure = &record_failure;
+        scope.spawn(move || {
+            for (index, job, mut frame, lease, decode, frame_settings) in processed_rx {
                 let start = Instant::now();
                 frame
                     .metadata
@@ -560,7 +582,7 @@ fn run_with_progress_and_probe(
                 let result = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     pool.install(|| match &frame.pixels {
-                        develop::DevelopedPixels::Rgb(rgb) => encoding::write(
+                        develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
                             &job.output,
                             rgb,
                             frame.crop,
@@ -573,7 +595,7 @@ fn run_with_progress_and_probe(
                             plane,
                             pattern,
                             matrix,
-                        } => encoding::write_bayer(
+                        } => encoding::write_bayer_pending(
                             &job.output,
                             plane,
                             *pattern,
@@ -587,18 +609,19 @@ fn run_with_progress_and_probe(
                     })
                 });
                 match result {
-                    Ok(()) => {
-                        let _ = tx.send(FrameReport {
-                            index,
-                            job,
-                            result: Ok(Timings {
-                                decode,
-                                demosaic: frame.demosaic_time,
-                                color: frame.color_time,
-                                highlight: frame.highlight_time,
-                                encode: start.elapsed(),
-                            }),
-                        });
+                    Ok(pending) => {
+                        let timings = Timings {
+                            decode,
+                            demosaic: frame.demosaic_time,
+                            color: frame.color_time,
+                            highlight: frame.highlight_time,
+                            encode: start.elapsed(),
+                        };
+                        // The file is complete: release pixels and their lease
+                        // before the sync, so the next frame can be admitted.
+                        drop(frame);
+                        drop(lease);
+                        let _ = written_tx.send((index, job, pending, timings));
                     }
                     Err(e) => failure(index, job, e, &tx),
                 }
