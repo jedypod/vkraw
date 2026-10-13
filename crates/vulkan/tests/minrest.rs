@@ -1,6 +1,9 @@
 use vkdemosaic_core::{
     backend::CpuBackend,
-    highlight::{HighlightReconstruction, MINREST, minrest::Settings},
+    highlight::{
+        HighlightReconstruction,
+        minrest::{Minrest, Settings},
+    },
     image::{BayerImage, BayerPattern, Linear, Plane, Size},
 };
 use vkdemosaic_vulkan::VulkanBackend;
@@ -46,11 +49,11 @@ fn minrest_actual_device_matches_cpu_and_preserves_measured_samples() {
                 raw.pattern,
             )
             .unwrap();
-            MINREST
-                .apply_bayer_with_backend(&mut cpu, [1.; 3], [1.; 3], &CpuBackend, settings)
+            Minrest { settings }
+                .apply_bayer(&mut cpu, [1.; 3], [1.; 3], &CpuBackend)
                 .unwrap();
-            MINREST
-                .apply_bayer_with_backend(&mut device, [1.; 3], [1.; 3], &gpu, settings)
+            Minrest { settings }
+                .apply_bayer(&mut device, [1.; 3], [1.; 3], &gpu)
                 .unwrap();
             let error = cpu
                 .samples()

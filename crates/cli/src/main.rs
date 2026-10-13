@@ -183,6 +183,13 @@ fn highlight_settings(c: &Cli) -> Result<highlight::minrest::Settings> {
     settings.validate()?;
     Ok(settings)
 }
+fn highlight_method(c: &Cli) -> Result<highlight::Method> {
+    let settings = highlight_settings(c)?;
+    if c.highlight == "minrest" {
+        return Ok(std::sync::Arc::new(highlight::Minrest { settings }));
+    }
+    highlight::lookup(&c.highlight)
+}
 fn convert(c: Cli) -> Result<()> {
     // Bayer export is unbalanced unless a white balance is requested.
     if let Some(mode) = c.cfa {
@@ -195,7 +202,7 @@ fn convert(c: Cli) -> Result<()> {
             "--gamut requires --cfa 4"
         );
     }
-    let highlight_settings = highlight_settings(&c)?;
+    let highlight = highlight_method(&c)?;
     let white_balance = white_balance::with_tint(c.white_balance.unwrap_or_default(), c.tint)?;
     let gamut = if c.gamut == "native" {
         None
@@ -209,8 +216,7 @@ fn convert(c: Cli) -> Result<()> {
         algorithm: algorithms::lookup(&c.algorithm)?,
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
-        highlight: highlight::lookup(&c.highlight)?,
-        highlight_settings,
+        highlight,
         gamut,
         crop: match c.crop.as_str() {
             "none" => CropMode::Full,

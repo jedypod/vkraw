@@ -39,14 +39,14 @@ pub struct ResourceEstimate {
 }
 
 pub trait ComputeBackend: Send + Sync {
-    /// Solve a compact scalar highlight system. CPU fallback is the default;
-    /// Vulkan executes the same prepared hierarchy without demosaicing it.
-    fn solve_minrest(
+    /// Solve a prepared graph-Laplacian hierarchy (image-wide highlight
+    /// infill). CPU is the default; devices execute the same flat layout.
+    fn solve_laplacian(
         &self,
-        system: &crate::highlight::minrest::solver::System,
-        settings: crate::highlight::minrest::Settings,
+        system: &crate::laplacian::Hierarchy,
+        budget: crate::laplacian::Budget,
     ) -> Result<Vec<f32>> {
-        system.solve_cpu(settings)
+        system.solve_cpu(budget)
     }
     fn supports_transfer(
         &self,

@@ -9,7 +9,7 @@ fn known_frame_keeps_coherent_reservation_and_processing_allowance() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
         demosaic_transfer: &transfer::LINEAR,
-        highlight: &highlight::OFF,
+        highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -51,7 +51,7 @@ fn unknown_frame_resolves_a_smaller_reservation_before_processing() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
         demosaic_transfer: &transfer::LINEAR,
-        highlight: &highlight::OFF,
+        highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -86,7 +86,7 @@ fn known_auto_choice_stays_capped_after_decode_and_keeps_the_admission_allowance
     let decoded = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
         demosaic_transfer: &transfer::LINEAR,
-        highlight: &highlight::OFF,
+        highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -135,7 +135,7 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
     let size = Size::new(64, 64).unwrap();
     let options = DevelopOptions {
         demosaic_transfer: &transfer::LINEAR,
-        highlight: &highlight::OFF,
+        highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -283,7 +283,7 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
         demosaic_transfer: &transfer::LINEAR,
-        highlight: &highlight::OFF,
+        highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -327,7 +327,7 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
 fn overflow_and_larger_decoded_dimensions_keep_existing_errors() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
-        highlight: &highlight::OFF,
+        highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -394,7 +394,7 @@ fn public_estimate_keeps_unresolved_blocks_tied_to_the_calling_rayon_pool() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
         demosaic_transfer: &transfer::LINEAR,
-        highlight: &highlight::OFF,
+        highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -444,7 +444,7 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
     // Isolate encoder-block admission from the selected highlight algorithm.
     // The default minrest global solver has a larger conservative reservation.
     let options = DevelopOptions {
-        highlight: &crate::highlight::OFF,
+        highlight: std::sync::Arc::new(crate::highlight::OFF),
         ..Default::default()
     };
     let settings = ExrSettings::default();

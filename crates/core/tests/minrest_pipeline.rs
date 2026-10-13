@@ -85,7 +85,12 @@ fn minrest_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
     let mut reference = frame(size);
     let original = reference.mosaic.samples().to_vec();
     MINREST
-        .apply_bayer(&mut reference.mosaic, reference.clipping, [2., 1., 1.5])
+        .apply_bayer(
+            &mut reference.mosaic,
+            reference.clipping,
+            [2., 1., 1.5],
+            &CpuBackend,
+        )
         .unwrap();
     assert_ne!(reference.mosaic.samples(), &original);
     for device_transfer in [false, true] {
@@ -94,7 +99,7 @@ fn minrest_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
             device_transfer,
         };
         let options = DevelopOptions {
-            highlight: &MINREST,
+            highlight: std::sync::Arc::new(MINREST),
             white_balance: WhiteBalance::Gains([2., 1., 1.5]),
             ..Default::default()
         };
@@ -122,22 +127,22 @@ fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
         ..Default::default()
     };
     let mut options = DevelopOptions {
-        highlight: &OFF,
+        highlight: std::sync::Arc::new(OFF),
         ..Default::default()
     };
     let baseline = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
-    options.highlight = &MINREST;
+    options.highlight = std::sync::Arc::new(MINREST);
     let minrest = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
     assert_eq!(minrest - baseline, size.pixels() * 192);
     options.cfa = Some(CfaMode::Normalized);
     options.white_balance = WhiteBalance::None;
     let bayer = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
-    options.highlight = &OFF;
+    options.highlight = std::sync::Arc::new(OFF);
     assert_eq!(
         bayer,
         scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap()
     );
-    options.highlight = &MINREST;
+    options.highlight = std::sync::Arc::new(MINREST);
     let raw = frame(size);
     let original = raw.mosaic.samples().to_vec();
     let developed = develop::develop(raw, &options, &CpuBackend).unwrap();

@@ -1,6 +1,9 @@
 use vkdemosaic_core::{
     backend::CpuBackend,
-    highlight::{HighlightReconstruction, MINREST, minrest::Settings},
+    highlight::{
+        HighlightReconstruction, MINREST,
+        minrest::{Minrest, Settings},
+    },
     image::{BayerImage, BayerPattern, Linear, Plane, Size},
 };
 fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> BayerImage<Linear> {
@@ -39,18 +42,14 @@ fn accepted_cpp_reference_all_patterns_edges_and_caps() {
         }
         let mut out = image(w, h, pattern, input.clone());
         assert!(
-            MINREST
-                .apply_bayer_with_backend(
-                    &mut out,
-                    [1.; 3],
-                    [1.; 3],
-                    &CpuBackend,
-                    Settings {
-                        edge_floor: 0.02,
-                        ..Settings::default()
-                    }
-                )
-                .unwrap()
+            Minrest {
+                settings: Settings {
+                    edge_floor: 0.02,
+                    ..Settings::default()
+                }
+            }
+            .apply_bayer(&mut out, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap()
         );
         for (p, (&v, &e)) in out.samples().iter().zip(&expected).enumerate() {
             largest_error = largest_error.max((v - e).abs() / e.abs().max(1.));
@@ -90,8 +89,8 @@ fn zero_and_one_iteration_are_finite_previews_and_settings_are_validated() {
             tolerance: 0.0001,
             ..Settings::default()
         };
-        MINREST
-            .apply_bayer_with_backend(&mut out, [1.; 3], [4., 1., 2.], &CpuBackend, settings)
+        Minrest { settings }
+            .apply_bayer(&mut out, [1.; 3], [4., 1., 2.], &CpuBackend)
             .unwrap();
         assert!(out.samples().iter().all(|v| v.is_finite()));
         for (a, b) in raw.samples().iter().zip(out.samples()) {
@@ -117,7 +116,9 @@ fn no_donors_and_nonpositive_min_remain_exact() {
     for pattern in BayerPattern::ALL {
         let mut all = image(27, 19, pattern, vec![1.; 27 * 19]);
         let before = all.samples().to_vec();
-        MINREST.apply_bayer(&mut all, [1.; 3], [1.; 3]).unwrap();
+        MINREST
+            .apply_bayer(&mut all, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
         assert!(all.samples().iter().all(|v| v.is_finite()));
         // Uniform saturated data is also a uniform observed ratio, so it stays flat.
         assert_eq!(all.samples(), before);
@@ -130,7 +131,9 @@ fn no_donors_and_nonpositive_min_remain_exact() {
         });
         let mut dark = BayerImage::<Linear>::new(plane, pattern).unwrap();
         let bits: Vec<_> = dark.samples().iter().map(|v| v.to_bits()).collect();
-        MINREST.apply_bayer(&mut dark, [1.; 3], [1.; 3]).unwrap();
+        MINREST
+            .apply_bayer(&mut dark, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
         assert_eq!(
             bits,
             dark.samples()
@@ -152,12 +155,18 @@ fn white_balance_does_not_change_raw_reconstruction_and_channel_clips_are_honore
         a.pattern,
     )
     .unwrap();
-    MINREST.apply_bayer(&mut a, [1.; 3], [1.; 3]).unwrap();
-    MINREST.apply_bayer(&mut b, [1.; 3], [8., 1., 3.]).unwrap();
+    MINREST
+        .apply_bayer(&mut a, [1.; 3], [1.; 3], &CpuBackend)
+        .unwrap();
+    MINREST
+        .apply_bayer(&mut b, [1.; 3], [8., 1., 3.], &CpuBackend)
+        .unwrap();
     assert_eq!(a.samples(), b.samples());
     let raw = b.samples().to_vec();
     let clips = [0.8, 1.1, 1.4];
-    MINREST.apply_bayer(&mut b, clips, [1.; 3]).unwrap();
+    MINREST
+        .apply_bayer(&mut b, clips, [1.; 3], &CpuBackend)
+        .unwrap();
     for (p, &v) in raw.iter().enumerate() {
         if v as f64 <= 0.96 * clips[pattern.channel(p % 41, p / 41)] as f64 {
             assert_eq!(v.to_bits(), b.samples()[p].to_bits());

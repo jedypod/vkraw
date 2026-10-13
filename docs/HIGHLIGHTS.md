@@ -44,20 +44,42 @@ vkdemosaic frame.CR2 --backend cpu            # same model, float32 CPU solve
 vkdemosaic frame.CR2 -h blend                 # previous ART behavior
 ```
 
-Library callers set `DevelopOptions.highlight_settings` (`minrest::Settings`).
-The registered method is `highlight::MINREST`. Iteration cap, tolerance and minimum edge conductance are exposed
-minrest controls; median, dilation, donor rejection, interior attraction and
-independent-green paths are intentionally absent.
+Library callers set `DevelopOptions.highlight` to
+`Arc::new(Minrest { settings })` (`minrest::Settings`); `highlight::lookup`
+returns registered methods with default settings. Methods record their own
+settings in EXR metadata. Iteration cap, tolerance and minimum edge
+conductance are exposed minrest controls; median, dilation, donor rejection,
+interior attraction and independent-green paths are intentionally absent.
 
 MIN preparation, guides, compact matrices, hierarchy, CPU PCG and Vulkan PCG
-all use **float32**. The tolerance option is parsed as f64, validated for float32
-representability and converted once; it does not select processing precision.
-CPU prepares each compact matrix/hierarchy once. Vulkan uploads those f32 data, submits all PCG stages without iteration-by-iteration CPU readbacks, and
-downloads the final scalar ratios once per field. Unknown-only guide caching
-avoids a full-frame logarithm buffer. MIN keeps its full parallel stencil:
-experimental sparse support evaluation was bit-exact, but extra marking/count
-work regressed dense CPU frames in paired tests, so it was not retained. CPU fallback remains available for an
-unavailable/limited device; strict Vulkan propagates device/resource failures.
+all use **float32**; only the global contact mean accumulates in f64. The
+tolerance option is parsed as f64, validated for float32 representability and
+converted once; it does not select processing precision.
+
+One parallel CFA pass finds each color's clipped extent. MIN and field
+classification run only inside that rectangle grown by the two-pixel lattice
+reach: no repair vertex or donor contact exists outside it, so this is exactly
+the full-frame result without the marking cost of the rejected sparse support
+evaluation. Interior MIN sites skip lattice clamps but keep the same operand
+order. Rows classify in parallel; component discovery stays sequential so
+vertex numbering is unchanged. Edge weights are evaluated per row in parallel
+(both ends of an edge compute identical values), and the Galerkin hierarchy
+uses a dense coarse-cell lookup with per-row parallel accumulation in fine
+order. Pre-smoothing starts from zero, so its first sweep needs no product.
+
+The solver is the generic `laplacian` module: every level shares one flat,
+globally indexed structure-of-arrays layout, which the CPU solver uses
+directly and Vulkan uploads unchanged (right-hand side only; the device seeds
+the iterate). CPU vector operations are parallel; dot products use fixed
+float32 chunks, so results do not depend on worker count. Vulkan records all
+PCG stages in one compute pass and one submission, fuses its reductions into
+the residual, final smoothing and `A p` kernels, and downloads the final
+ratios once per field. Its buffers are pooled across solves and counted as
+retained device storage; a retained demosaic workspace is released only when
+the solve would not otherwise fit. The three color fields are independent:
+one field's solve overlaps the next field's assembly. CPU fallback remains
+available for an unavailable/limited device; strict Vulkan propagates
+device/resource failures.
 Changing the iteration budget can affect both output and solve time; tighter
 tolerance does not guarantee convergence within that budget or below GPU f32
 precision. The documented .0001 default is unchanged.
@@ -69,9 +91,9 @@ bounds the compact graph at every aggregate level using their counts and spatial
 extent. It then resizes the existing lease **before** any MIN/graph allocation,
 waiting for earlier processing/encoding frames to finish if necessary. The CFA
 remains covered while waiting. Unknown-size decodes retain exclusive admission.
-The bound includes MIN/index storage, container capacity growth, graph assembly,
-solver work and upload staging; color fields are sequential, so only the largest
-field is charged. Unclipped frames need no reconstruction scratch. Public
+The bound includes windowed MIN/index storage, container capacity growth, graph
+assembly, the coarse-cell lookup, solver work and upload staging; because one
+solve overlaps the next assembly, the two largest fields are charged. Unclipped frames need no reconstruction scratch. Public
 size-only `scheduling::estimate` retains its conservative 192-byte-per-pixel
 allowance because it has no CFA samples; live minrest admission uses the decoded
 bound. Neither host nor GPU memory limits are disabled by this refinement.
@@ -94,10 +116,12 @@ all layouts. The six camera GPU captures differed by at most 2.47e-5 normalized
 error from C++; fixed donors remain bit-identical. These are numerical port
 checks, not new ground-truth reconstruction-quality claims.
 
-On the local RTX 3060, a warmed complete IMG_9624 restore was approximately
-0.65 s on Vulkan versus 1.12 s on CPU (32 CPU workers). Smaller cases gained
-less; the sunset capture was .18 s GPU versus .16 s CPU. These are two-run
-verification samples, not universal performance estimates. Source, retained
+On the local RTX 3060 (32 CPU workers, a busy host), the warmed 20 MP signature
+restore fell from 0.76 s to 0.37 s on Vulkan and from 1.26 s to 0.44 s on CPU
+after the windowed/parallel preparation and solver changes; the sunset capture
+fell from 0.21 s to 0.04 s (Vulkan) and 0.22 s to 0.09 s (CPU). Every default
+camera solve used all eight iterations. These are two-run verification
+samples, not universal performance estimates. Source, retained
 tests and comments explain why the capped multigrid model is preserved rather
 than replaced with the rejected local-average/interior-bias experiments.
 

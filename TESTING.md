@@ -168,7 +168,8 @@ fallback, WB independence, channel clipping, configurable caps, placement before
 host/device demosaic transfer, RGB bypass, metadata and admission. Actual Vulkan
 tests check 0/1/8/20-step parity for all Bayer layouts without CPU fallback.
 The default edge floor is .01; tests of frozen .02 references select it explicitly.
-Internal tests bound sparse disconnected graph hierarchies and exercise reservation
+Internal tests check that windowed MIN and field assembly match full-frame evaluation
+bit for bit, bound sparse disconnected graph hierarchies and exercise reservation
 growth while other frames finish. CLI tests cover completion averages and failures.
 Camera verification tools/captures and timing logs stay under `ai`, outside Git.
 
