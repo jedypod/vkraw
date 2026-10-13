@@ -34,6 +34,7 @@ fn minrest_actual_device_matches_cpu_and_preserves_measured_samples() {
             let settings = Settings {
                 max_iterations,
                 tolerance: 0.0001,
+                ..Settings::default()
             };
             let mut cpu = BayerImage::<Linear>::new(
                 Plane::new(raw.size(), raw.samples().to_vec()).unwrap(),

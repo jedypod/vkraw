@@ -232,7 +232,10 @@ linear Bayer data using aligned MINRGB tonality and guided harmonic ratios,
 including one shared green field. Defaults are eight iterations per color field
 and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
 and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
-apply only to minrest. Capped solves return the best finite estimate.
+apply only to minrest. `--highlight-edge-floor` sets its minimum edge
+conductance (default 0.01; valid range greater than zero through one).
+MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
+return the best finite estimate.
 
 `-h off` disables reconstruction, `-h blend` selects ART Blend after demosaicing
 and white balance, and `-h opposed` selects darktable's CPU Bayer method.

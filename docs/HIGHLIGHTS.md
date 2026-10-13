@@ -15,7 +15,7 @@ no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
    graph vertices, not fabricated donors. Donor-free components remain raw.
 3. Red/blue use two-pixel axial neighbors; both greens share diagonal neighbors
    on one quincunx. Guide `g=log2(1+m/0.1)` gives conductance
-   `w=.02+.98*exp(-.5*((g_i-g_j)/.1)^2)`. Solve the fixed-donor weighted harmonic
+   `w=edge_floor+(1-edge_floor)*exp(-.5*((g_i-g_j)/.1)^2)`. Solve the fixed-donor weighted harmonic
    equation on compact unknowns only. No RGB guided filter is involved.
 4. Use symmetric Galerkin multigrid-PCG, global contact-mean initialization per
    color field, two weighted-Jacobi sweeps before/after coarse correction, and an
@@ -27,8 +27,9 @@ no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
    bit-identical. No lower bound prevents a repaired value becoming lower than
    its measurement: that clamp suppressed useful detail in prototype testing.
 
-For normalized clipping levels `[1,1,1]`, these are the exact captured Nuke
-settings. Per-channel declared clipping levels are respected without scaling
+The production edge floor defaults to **0.01**, as requested after testing;
+the captured Nuke reference uses 0.02. Set `--highlight-edge-floor 0.02` to
+compare with those original settings. Per-channel declared clipping levels are respected without scaling
 MIN by WB gains or normalizing by the observed frame maximum. The method
 cannot invent tone when every channel is saturated; it extends available color
 and retains the accepted MIN-based tonality model.
@@ -38,45 +39,57 @@ and retains the accepted MIN-based tonality model.
 ```sh
 vkdemosaic frame.CR2                         # minrest, 8 steps, .0001
 vkdemosaic frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
-vkdemosaic frame.CR2 --backend cpu            # same model, f64 CPU solve
+vkdemosaic frame.CR2 --highlight-edge-floor 0.02
+vkdemosaic frame.CR2 --backend cpu            # same model, float32 CPU solve
 vkdemosaic frame.CR2 -h blend                 # previous ART behavior
 ```
 
 Library callers set `DevelopOptions.highlight_settings` (`minrest::Settings`).
-The registered method is `highlight::MINREST`. Budgets are the only exposed
+The registered method is `highlight::MINREST`. Iteration cap, tolerance and minimum edge conductance are exposed
 minrest controls; median, dilation, donor rejection, interior attraction and
 independent-green paths are intentionally absent.
 
-CPU prepares each compact matrix/hierarchy once. Vulkan rounds those data to
-f32, submits all PCG stages without iteration-by-iteration CPU readbacks, and
+MIN preparation, guides, compact matrices, hierarchy, CPU PCG and Vulkan PCG
+all use **float32**. The tolerance option is parsed as f64, validated for float32
+representability and converted once; it does not select processing precision.
+CPU prepares each compact matrix/hierarchy once. Vulkan uploads those f32 data, submits all PCG stages without iteration-by-iteration CPU readbacks, and
 downloads the final scalar ratios once per field. Unknown-only guide caching
-avoids a full-frame logarithm buffer. CPU fallback remains available for an
+avoids a full-frame logarithm buffer. MIN keeps its full parallel stencil:
+experimental sparse support evaluation was bit-exact, but extra marking/count
+work regressed dense CPU frames in paired tests, so it was not retained. CPU fallback remains available for an
 unavailable/limited device; strict Vulkan propagates device/resource failures.
 Changing the iteration budget can affect both output and solve time; tighter
 tolerance does not guarantee convergence within that budget or below GPU f32
 precision. The documented .0001 default is unchanged.
 
 This is global infill and must run before output crop or demosaic tiling.
-The scheduler conservatively reserves 192 scratch bytes per original pixel,
-covering compact graph/hierarchy and solve/upload work in the worst case. Actual
-storage depends strongly on the number of clipped sites. No-clip frames avoid
-MIN/graph allocation, but admission remains conservative; this larger reservation
-can reduce frame concurrency under a fixed memory limit.
+Known-size frames initially reserve decoder/demosaic/codec storage. After decoding,
+the scheduler scans the original CFA for samples above the repair threshold and
+bounds the compact graph at every aggregate level using their counts and spatial
+extent. It then resizes the existing lease **before** any MIN/graph allocation,
+waiting for earlier processing/encoding frames to finish if necessary. The CFA
+remains covered while waiting. Unknown-size decodes retain exclusive admission.
+The bound includes MIN/index storage, container capacity growth, graph assembly,
+solver work and upload staging; color fields are sequential, so only the largest
+field is charged. Unclipped frames need no reconstruction scratch. Public
+size-only `scheduling::estimate` retains its conservative 192-byte-per-pixel
+allowance because it has no CFA samples; live minrest admission uses the decoded
+bound. Neither host nor GPU memory limits are disabled by this refinement.
 
 The per-frame `highlights` time includes MIN preparation, graph/hierarchy
 assembly, CPU/GPU solve, transfers and CFA writeback. It is separate from
 `demosaic` and `color`; totals include it once. ART's fused RGB operation has no
 independent duration without adding another traversal, so its value is displayed
 as `fused/bypass`. EXR metadata records `highlight=minrest`,
-`highlight-stage=linear-bayer`, `highlight-iterations` and `highlight-tolerance`.
+`highlight-stage=linear-bayer`, `highlight-iterations`, `highlight-tolerance` and `highlight-edge-floor`.
 All CFA export modes bypass reconstruction.
 
 ## Validation and reference
 
 Retained synthetic C++ fixtures cover every Bayer layout, odd/small borders,
-texture, clipping and negative samples. CPU matches these and six full-frame
-prototype camera captures; the six camera outputs were bit-for-bit identical
-to accepted C++ CPU output. Actual-device tests cover 0/1/8/20 iterations and
+texture, clipping and negative samples. The initial float64 CPU port matched six full-frame prototype captures bit for
+bit. The float32 CPU revision uses numerical tolerances against this retained
+reference; it no longer promises bit-for-bit float64 parity. Actual-device tests cover 0/1/8/20 iterations and
 all layouts. The six camera GPU captures differed by at most 2.47e-5 normalized
 error from C++; fixed donors remain bit-identical. These are numerical port
 checks, not new ground-truth reconstruction-quality claims.
@@ -160,3 +173,13 @@ quality; choose the method by inspecting your footage.
 
 Source attribution and GPL-3.0-or-later notices are retained in the Rust module,
 C oracle and [THIRD_PARTY.md](../THIRD_PARTY.md).
+
+## Batch completion report
+
+The CLI prints encoded, failed and skipped counts; elapsed wall time and wall
+seconds per encoded frame; average summed processing, encoding and highlight
+work per successful frame; peak host memory **reservation** versus its budget;
+and peak frames in flight. Reservations are admission estimates, not measured
+RSS or GPU usage. Stage work can overlap across frames, so it differs from wall
+throughput. Failed input paths and full error chains are repeated together at
+the end, and any failures still produce a nonzero exit status. Tiling is silent.

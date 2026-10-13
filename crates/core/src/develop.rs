@@ -311,6 +311,10 @@ pub fn develop(
     let mut metadata = frame.metadata.exif;
     if options.highlight.name() == "minrest" {
         metadata.insert(
+            "highlight-edge-floor".into(),
+            options.highlight_settings.edge_floor.to_string(),
+        );
+        metadata.insert(
             "highlight-iterations".into(),
             options.highlight_settings.max_iterations.to_string(),
         );

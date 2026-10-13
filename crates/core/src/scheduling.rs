@@ -100,6 +100,86 @@ struct Lease {
     workspace: usize,
 }
 impl Lease {
+    /// Refine one decoded frame before it can allocate its data-dependent graph.
+    /// Only the decoder producer calls this, so growing a lease cannot deadlock
+    /// with another growing decoder. Processing/encoding leases can finish while
+    /// this producer waits; the decoded CFA stays covered by its original lease.
+    fn resize_decoded(
+        &mut self,
+        bytes: usize,
+        workspace: usize,
+        release_cache: impl Fn(),
+    ) -> Result<()> {
+        if self.exclusive {
+            return self.resolve_exclusive(bytes, workspace);
+        }
+        ensure!(workspace <= bytes, "workspace exceeds frame reservation");
+        ensure!(
+            bytes <= self.budget.limit,
+            "decoded frame requires {}, exceeding memory limit {}",
+            format_bytes(bytes),
+            format_bytes(self.budget.limit)
+        );
+        let host = bytes - workspace;
+        let mut s = self.budget.state.lock().unwrap();
+        loop {
+            ensure!(!self.budget.cancel.load(Ordering::Relaxed), "cancelled");
+            let limit = self.budget.limit.min(match self.budget.policy {
+                MemoryPolicy::Fixed(n) => n,
+                MemoryPolicy::Auto => (self.budget.available)()
+                    .map_or(crate::memory::FALLBACK_BYTES, |n| {
+                        crate::memory::headroom(n, 20)
+                    }),
+            });
+            let previous = s
+                .workspaces
+                .last_key_value()
+                .map_or(0, |(n, _)| *n)
+                .max(s.cache_bytes);
+            let others = s
+                .workspaces
+                .iter()
+                .rev()
+                .find_map(|(&n, &count)| (n != self.workspace || count > 1).then_some(n))
+                .unwrap_or(0);
+            let retained = others.max(workspace).max(s.cache_bytes);
+            let next = s.bytes - self.bytes - previous + host + retained;
+            if next <= limit {
+                let count = s.workspaces.get_mut(&self.workspace).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    s.workspaces.remove(&self.workspace);
+                }
+                *s.workspaces.entry(workspace).or_default() += 1;
+                s.bytes = next;
+                s.peak_bytes = s.peak_bytes.max(next);
+                self.bytes = host;
+                self.workspace = workspace;
+                self.budget.changed.notify_all();
+                return Ok(());
+            }
+            // With this decoder as the sole lease, backend cache is idle.
+            if s.count == 1 && s.cache_bytes > 0 {
+                drop(s);
+                release_cache();
+                self.budget.set_cache(0);
+                s = self.budget.state.lock().unwrap();
+                continue;
+            }
+            ensure!(
+                s.count > 1,
+                "decoded frame requires {}, available memory budget is {}",
+                format_bytes(bytes),
+                format_bytes(limit)
+            );
+            s = self
+                .budget
+                .changed
+                .wait_timeout(s, Duration::from_millis(100))
+                .unwrap()
+                .0;
+        }
+    }
     /// End unknown-size decode exclusivity without dropping frame admission.
     /// The decoder still owns the sole lease, so storage can be reclassified
     /// from a full-budget reservation to host bytes and one shared workspace.
@@ -397,16 +477,18 @@ fn run_with_progress_and_probe(
                     let frame = pool.install(|| {
                         raw::load_with(&job.input, options.cfa != Some(develop::CfaMode::Raw))
                     })?;
-                    let resources = plan.after_decode(
-                        frame.mosaic.size(),
-                        lease.bytes + lease.workspace,
-                        backend,
-                    )?;
+                    let resources =
+                        plan.after_decode_raw(&frame, lease.bytes + lease.workspace, backend)?;
+                    // Reservation waits are queueing, not RAW decode work.
+                    let decode_time = start.elapsed();
                     if let Some(target) = &resources.reservation_target {
-                        lease
-                            .resolve_exclusive(target.total_bytes, target.shared_workspace_bytes)?;
+                        lease.resize_decoded(
+                            target.total_bytes,
+                            target.shared_workspace_bytes,
+                            || backend.release_workspace(),
+                        )?;
                     }
-                    Ok((frame, lease, start.elapsed(), resources))
+                    Ok((frame, lease, decode_time, resources))
                 });
                 match decoded {
                     Ok((frame, lease, decode_time, resources)) => {
@@ -562,6 +644,38 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         })
     }
+    #[test]
+    fn decoded_resize_waits_for_prior_frames_without_releasing_its_cfa() {
+        let budget = Arc::new(Budget {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            limit: 120,
+            inflight: 4,
+            policy: MemoryPolicy::Fixed(120),
+            available: || Some(120),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let prior = budget.acquire_workspace(90, 30, false).unwrap();
+        let mut decoded = budget.acquire_workspace(30, 10, false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            decoded.resize_decoded(110, 40, || {}).unwrap();
+            tx.send((decoded.bytes, decoded.workspace)).unwrap();
+            decoded
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(budget.state.lock().unwrap().count, 2);
+        drop(prior);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), (70, 40));
+        let mut decoded = thread.join().unwrap();
+        assert_eq!(budget.state.lock().unwrap().bytes, 110);
+        assert!(decoded.resize_decoded(121, 0, || {}).is_err());
+        decoded.resize_decoded(50, 20, || {}).unwrap();
+        assert_eq!(budget.state.lock().unwrap().bytes, 50);
+        drop(decoded);
+        assert_eq!(budget.state.lock().unwrap().bytes, 0);
+    }
+
     #[test]
     fn unknown_auto_frame_uses_live_admission_and_processing_allowances() {
         use crate::{develop::CfaMode, encoding::ExrCompression, highlight, transfer};

@@ -212,9 +212,9 @@ impl super::VulkanBackend {
                 let base = bases[k];
                 for (i, row) in level.rows.iter().enumerate() {
                     rows.push(Row {
-                        d: row.diagonal as f32,
+                        d: row.diagonal,
                         col: row.column.map(|j| if j < 0 { -1 } else { j + base as i32 }),
-                        w: row.weight.map(|v| v as f32),
+                        w: row.weight,
                         parent: level
                             .parent
                             .get(i)
@@ -226,9 +226,9 @@ impl super::VulkanBackend {
                 }
             }
             for (i, &rhs) in system.rhs.iter().enumerate() {
-                states[i].rhs = rhs as f32;
-                states[i].x = system.mean as f32;
-                states[i].best = system.mean as f32;
+                states[i].rhs = rhs;
+                states[i].x = system.mean;
+                states[i].best = system.mean;
             }
             let upload = |label, contents: &[u8], usage| {
                 self.device
@@ -257,7 +257,7 @@ impl super::VulkanBackend {
                 mapped_at_creation: false,
             });
             let convergence = Status {
-                tolerance: settings.tolerance as f32 * system.scale as f32,
+                tolerance: settings.tolerance as f32 * system.scale,
                 ..Status::zeroed()
             };
             let status = upload(
@@ -265,17 +265,10 @@ impl super::VulkanBackend {
                 bytemuck::bytes_of(&convergence),
                 wgpu::BufferUsages::STORAGE,
             );
-            let inv: Vec<f32> = system
-                .levels
-                .last()
-                .unwrap()
-                .inverse
-                .iter()
-                .map(|v| *v as f32)
-                .collect();
+            let inv = &system.levels.last().unwrap().inverse;
             let inverse = upload(
                 "minrest coarse inverse",
-                bytemuck::cast_slice(&inv),
+                bytemuck::cast_slice(inv),
                 wgpu::BufferUsages::STORAGE,
             );
             let output = self.device.create_buffer(&wgpu::BufferDescriptor {

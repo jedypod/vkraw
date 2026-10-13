@@ -1,3 +1,6 @@
+//! Float32 throughout: match CFA/pipeline and Vulkan storage, without a hidden
+//! float64 solve. CPU/GPU reduction order may differ; retain the best true
+//! residual iterate rather than promising bit-identical solver trajectories.
 //! One-RHS compact symmetric Galerkin multigrid-PCG, shared CPU/GPU model.
 //! Aggregate 2x2 cells; restrict by sums and prolong by injection (P transpose).
 //! Two weighted-Jacobi sweeps before AND after coarse correction make the
@@ -10,12 +13,15 @@ use std::collections::HashMap;
 pub struct Settings {
     pub max_iterations: usize,
     pub tolerance: f64,
+    /// Minimum neighbor conductance; positive values keep fixed donors coupled.
+    pub edge_floor: f32,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             max_iterations: 8,
             tolerance: 0.0001,
+            edge_floor: 0.01,
         }
     }
 }
@@ -26,17 +32,21 @@ impl Settings {
             "minrest iteration budget exceeds u32"
         );
         ensure!(
-            self.tolerance.is_finite() && self.tolerance > 0.,
+            (self.tolerance as f32).is_finite() && (self.tolerance as f32) > 0.,
             "minrest tolerance must be finite and positive"
+        );
+        ensure!(
+            self.edge_floor.is_finite() && self.edge_floor > 0. && self.edge_floor <= 1.,
+            "minrest edge floor must be finite and in (0, 1]"
         );
         Ok(())
     }
 }
 #[derive(Clone, Debug)]
 pub struct Row {
-    pub diagonal: f64,
+    pub diagonal: f32,
     pub column: [i32; 4],
-    pub weight: [f64; 4],
+    pub weight: [f32; 4],
 }
 impl Default for Row {
     fn default() -> Self {
@@ -48,7 +58,7 @@ impl Default for Row {
     }
 }
 impl Row {
-    fn multiply(&self, x: &[f64], i: usize) -> f64 {
+    fn multiply(&self, x: &[f32], i: usize) -> f32 {
         let mut v = self.diagonal * x[i];
         for k in 0..4 {
             if self.column[k] >= 0 {
@@ -63,15 +73,15 @@ pub struct Level {
     pub rows: Vec<Row>,
     pub parent: Vec<usize>,
     pub children: Vec<[i32; 4]>,
-    pub inverse: Vec<f64>,
+    pub inverse: Vec<f32>,
     xy: Vec<[i32; 2]>,
 }
 #[derive(Default)]
 pub struct System {
     pub levels: Vec<Level>,
-    pub rhs: Vec<f64>,
-    pub mean: f64,
-    pub scale: f64,
+    pub rhs: Vec<f32>,
+    pub mean: f32,
+    pub scale: f32,
     pub pixels: Vec<usize>,
 }
 impl System {
@@ -190,7 +200,7 @@ impl System {
         }
         let mut norm = self.norm(&r);
         let mut best_norm = norm;
-        let tol = settings.tolerance * self.scale;
+        let tol = settings.tolerance as f32 * self.scale;
         if norm > tol && settings.max_iterations > 0 {
             self.precondition(&r, &mut z, &mut work);
             p.copy_from_slice(&z);
@@ -236,9 +246,9 @@ impl System {
             best.iter().all(|v| v.is_finite()),
             "nonfinite minrest solve"
         );
-        Ok(best.into_iter().map(|v| v as f32).collect())
+        Ok(best)
     }
-    fn multiply(&self, x: &[f64], out: &mut [f64]) {
+    fn multiply(&self, x: &[f32], out: &mut [f32]) {
         if out.len() > 65536 {
             out.par_iter_mut()
                 .enumerate()
@@ -249,13 +259,13 @@ impl System {
             }
         }
     }
-    fn norm(&self, r: &[f64]) -> f64 {
+    fn norm(&self, r: &[f32]) -> f32 {
         r.iter()
             .zip(&self.levels[0].rows)
             .map(|(v, row)| v.abs() / row.diagonal)
-            .fold(0., f64::max)
+            .fold(0., f32::max)
     }
-    fn precondition(&self, r: &[f64], z: &mut [f64], work: &mut [Work]) {
+    fn precondition(&self, r: &[f32], z: &mut [f32], work: &mut [Work]) {
         work[0].rhs.copy_from_slice(r);
         work[0].x.fill(0.);
         cycle(&self.levels, work);
@@ -263,9 +273,9 @@ impl System {
     }
 }
 struct Work {
-    x: Vec<f64>,
-    tmp: Vec<f64>,
-    rhs: Vec<f64>,
+    x: Vec<f32>,
+    tmp: Vec<f32>,
+    rhs: Vec<f32>,
 }
 impl Work {
     fn new(n: usize) -> Self {
@@ -329,6 +339,6 @@ fn cycle(levels: &[Level], work: &mut [Work]) {
     smooth(fine, f);
     smooth(fine, f);
 }
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
