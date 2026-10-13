@@ -29,10 +29,59 @@ no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
 
 The production edge floor defaults to **0.01**, as requested after testing;
 the captured Nuke reference uses 0.02. Set `--highlight-edge-floor 0.02` to
-compare with those original settings. Per-channel declared clipping levels are respected without scaling
+compare with those original settings. Per-channel reconstruction clipping levels are respected without scaling
 MIN by WB gains or normalizing by the observed frame maximum. The method
 cannot invent tone when every channel is saturated; it extends available color
 and retains the accepted MIN-based tonality model.
+
+## Spatial clipping references
+
+Before reconstruction, development estimates upper clipping plateaus from the
+normalized, linear CFA inside the active sensor area. This changes only the
+references passed to highlight methods. Normalization, measured samples,
+white balance and CFA exports retain their existing behavior. `--highlight off`
+and `--cfa` skip the estimator.
+
+The conservative v1 detector only **raises** normalization-derived references.
+It samples all four Bayer phases every eight sensor pixels and checks 3x3
+same-phase neighborhoods (a five-pixel sensor footprint). Candidate samples
+must lie between 1.02 and 2 times their declared reference. A nine-bin window
+in each 2048-bin histogram must contain at least 64 samples and 32 spatially
+flat patches, with at least half its samples supported by flat patches. A
+patch is flat when its range is at most 0.003 times the declared reference.
+The cluster must dominate the nearby lower shoulder, with at least four
+shoulder samples and 32 samples below the candidate search range.
+The cluster must also contain at least 2% of samples in/above the search range
+and at least four times the nearby shoulder population.
+
+Nearby compression overshoots may contain up to 25% of the cluster's sample
+count within about 0.03 times the declared reference above its histogram
+window. Spatially flat samples above the cluster and more distant samples
+must each remain at or below 2% of the corresponding cluster support. This
+keeps isolated compression overshoots from determining the reference while
+rejecting substantial evidence of higher scene values. Both green phases must
+independently agree within 0.5%; the lower estimate supplies shared green.
+Red and blue fall back independently when evidence is insufficient.
+
+Dark images, unsupported/small plateaus, disagreeing greens and uniformly flat
+images without a lower shoulder keep the original references exactly. V1 does
+not detect clipping below the declared reference, very small highlights,
+wide/noisy plateaus, or references outside its search interval. It is a scene
+estimate, not an absolute sensor calibration: a spatially uniform bright
+surface above incorrect metadata can remain ambiguous.
+
+The detector needs a fixed 128 KiB histogram buffer and no full-resolution
+mask, sorting, connected-component map or GPU readback. The scheduler prepares
+it once before measuring minrest scratch and reuses those exact references
+for reconstruction. Analysis time is included in the `highlights` timer;
+fused RGB reconstruction remains included in `color` time.
+
+EXR metadata keeps `sensor-clipping` for normalization-derived references and
+records `highlight-clipping`, `highlight-clipping-source` (R G B),
+`highlight-clipping-estimator=spatial-plateau-v1` and
+`highlight-clipping-phase-evidence` separately. Phase evidence is in uncropped
+sensor-coordinate order (0,0), (1,0), (0,1), (1,1); crop/orientation do not alter
+the analysis. Timing is excluded from EXR metadata to keep it reproducible.
 
 ## Budgets and backend
 

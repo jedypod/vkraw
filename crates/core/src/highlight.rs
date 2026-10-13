@@ -4,6 +4,7 @@ use crate::{
     image::{BayerImage, BayerPattern, Linear, RgbImage},
 };
 use std::sync::Arc;
+pub mod clipping;
 pub mod minrest;
 pub use minrest::{MINREST, Minrest};
 mod opposed;
@@ -12,6 +13,10 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 pub trait HighlightReconstruction: Send + Sync {
     fn name(&self) -> &'static str;
+    /// Whether development should prepare scene-derived clipping references.
+    fn uses_clipping(&self) -> bool {
+        true
+    }
     fn parameters(&self) -> &'static [Parameter] {
         &[]
     }
@@ -91,6 +96,9 @@ pub fn lookup(name: &str) -> Result<Method> {
 impl HighlightReconstruction for Off {
     fn name(&self) -> &'static str {
         "off"
+    }
+    fn uses_clipping(&self) -> bool {
+        false
     }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
         Ok(())

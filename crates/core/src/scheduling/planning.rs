@@ -137,6 +137,7 @@ impl<'a> FrameResourcePlan<'a> {
     pub(super) fn after_decode_raw(
         self,
         frame: &crate::raw::RawFrame,
+        clipping: [f32; 3],
         admitted_total: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
@@ -144,7 +145,7 @@ impl<'a> FrameResourcePlan<'a> {
             Some(
                 self.options
                     .highlight
-                    .scratch_bytes(&frame.mosaic, frame.clipping)?,
+                    .scratch_bytes(&frame.mosaic, clipping)?,
             )
         } else {
             None
@@ -306,6 +307,15 @@ fn overhead(
         .allowance(size, settings.block_limit(size, threads)?)?;
     size.pixels()
         .checked_mul(per_pixel)
+        .and_then(|n| {
+            n.checked_add(
+                if options.cfa.is_none() && options.highlight.uses_clipping() {
+                    crate::highlight::clipping::SCRATCH_BYTES
+                } else {
+                    0
+                },
+            )
+        })
         .and_then(|n| n.checked_add(scratch.unwrap_or(0)))
         .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
         .and_then(|n| n.checked_add(codec_bytes))

@@ -6,6 +6,16 @@ Run from the repository root with Rust 1.89 or newer.
 
 ## Local checks
 
+Spatial highlight clipping tests cover all Bayer phases, noisy upper plateaus,
+partial clipping, disagreeing greens, dark/flat/ramp fallback, defects, masked
+borders, compression overshoots and higher supported plateaus. Pipeline tests
+check that reconstruction sees the estimate before white balance while sensor
+normalization metadata and the CFA remain unchanged:
+
+```sh
+cargo test -p vkdemosaic-core --release --locked --test highlight_clipping --test minrest_pipeline --test opposed_pipeline
+```
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
