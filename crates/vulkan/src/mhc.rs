@@ -1,7 +1,7 @@
 //! One retained MHC frame; replace or drop it before incompatible work/fallback.
 use crate::VulkanBackend;
 use anyhow::Result;
-use vkdemosaic_core::image::{BayerImage, Interpolation, RgbImage, Size};
+use vkdemosaic_core::image::{BayerImage, Size};
 
 pub(crate) struct Frame {
     pub size: Size,
@@ -81,8 +81,8 @@ impl VulkanBackend {
         &self,
         input: &BayerImage<D>,
         bytes: u64,
-        transfer: Option<&super::transfer::Frame>,
-    ) -> Result<RgbImage<Interpolation>> {
+        tail: super::Tail<'_>,
+    ) -> Result<super::Readback> {
         let size = input.size();
         let mut cache = self
             .mhc_workspace
@@ -117,7 +117,7 @@ impl VulkanBackend {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("MHC") });
         self.begin_profiled_encoder(&mut encoder);
-        self.forward_transfer(&mut encoder, &frame.mosaic, size, transfer);
+        self.forward_transfer(&mut encoder, &frame.mosaic, size, tail.transfer);
         let stage = self.profile_stage_started(&mut encoder, || "mhc/stencil".into());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -142,7 +142,7 @@ impl VulkanBackend {
             size,
             bytes,
             Some(&frame.readback),
-            transfer,
+            tail,
         )
     }
 }

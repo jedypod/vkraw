@@ -5,6 +5,7 @@ mod laplacian;
 mod memory;
 mod mhc;
 mod mlri;
+mod output;
 mod profile;
 mod readback;
 mod residual;
@@ -12,6 +13,7 @@ mod shader;
 mod transfer;
 mod workspace;
 use anyhow::{Context, Result, ensure};
+pub use output::SampleRangeError;
 pub use profile::{BenchmarkProfile, StageTiming};
 use rayon::prelude::*;
 use std::{
@@ -24,9 +26,30 @@ use std::{
 };
 use vkdemosaic_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
-    image::{BayerImage, Interpolation, Linear, Plane, RgbImage, Size},
+    color::processing::PixelColor,
+    image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::MemoryLimitedBackend,
 };
+
+/// What follows demosaicing on the device: the optional inverse transfer and,
+/// for half-float output, the fused colour and binary16 packing stage.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tail<'a> {
+    pub transfer: Option<&'a transfer::Frame>,
+    pub half: Option<&'a PixelColor>,
+}
+pub(crate) enum Readback {
+    Rgb(RgbImage<Interpolation>),
+    Half(HalfRgbImage),
+}
+impl Readback {
+    fn rgb(self) -> RgbImage<Interpolation> {
+        match self {
+            Self::Rgb(rgb) => rgb,
+            Self::Half(_) => unreachable!("f32 readback requested"),
+        }
+    }
+}
 
 pub struct VulkanBackend {
     device: wgpu::Device,
@@ -36,6 +59,7 @@ pub struct VulkanBackend {
     transfer: Mutex<HashMap<vkdemosaic_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
+    output: OnceLock<output::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// Pooled Laplacian solve buffers, counted as retained device storage.
     laplacian: Mutex<Option<laplacian::Pool>>,
@@ -186,6 +210,7 @@ impl VulkanBackend {
             transfer: Mutex::new(HashMap::new()),
             mlri,
             residual: OnceLock::new(),
+            output: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian: Mutex::new(None),
             mhc_workspace: Mutex::new(None),
@@ -346,7 +371,8 @@ impl VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<D>,
         curve: Option<vkdemosaic_core::transfer::BuiltinTransfer>,
-    ) -> Result<RgbImage<Interpolation>> {
+        half: Option<&PixelColor>,
+    ) -> Result<Readback> {
         let _serial = self
             .serial
             .lock()
@@ -372,7 +398,8 @@ impl VulkanBackend {
         if retained > limit {
             self.discard_workspace();
         }
-        let key = format!("{}:{curve:?}", algorithm.name());
+        // Half output allocates different readback slots: keep it separate.
+        let key = format!("{}:{curve:?}:{}", algorithm.name(), half.is_some());
         let extended_pixels = if algorithm.name() == "ari" {
             (size.width + 6) * (size.height + 6)
         } else {
@@ -396,7 +423,7 @@ impl VulkanBackend {
         }
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let operation = (|| -> Result<RgbImage<Interpolation>> {
+        let operation = (|| -> Result<Readback> {
             let transfer = curve.map(|curve| transfer::Frame {
                 curve,
                 parameters: self.workspace_upload(
@@ -405,22 +432,25 @@ impl VulkanBackend {
                     wgpu::BufferUsages::UNIFORM,
                 ),
             });
-            let transfer = transfer.as_ref();
+            let tail = Tail {
+                transfer: transfer.as_ref(),
+                half,
+            };
             if algorithm.name() == "mhc" {
-                return self.execute_mhc(input, bytes, transfer);
+                return self.execute_mhc(input, bytes, tail);
             }
             if algorithm.name() == "mlri" {
                 return self
                     .mlri
                     .get_or_init(|| mlri::MlriPipelines::new(&self.device))
-                    .execute(self, input, bytes, transfer);
+                    .execute(self, input, bytes, tail);
             }
             if matches!(algorithm.name(), "ri" | "ari") {
                 // Keep fast methods free of ARI shader compilation at startup.
                 let pipelines = self
                     .residual
                     .get_or_init(|| residual::ResidualPipelines::new(&self.device));
-                return pipelines.execute(self, input, bytes, algorithm.name() == "ari", transfer);
+                return pipelines.execute(self, input, bytes, algorithm.name() == "ari", tail);
             }
             let input_buffer = self.workspace_upload(
                 "Bayer",
@@ -477,7 +507,7 @@ impl VulkanBackend {
                     label: Some("GDWI stages"),
                 });
             self.begin_profiled_encoder(&mut encoder);
-            self.forward_transfer(&mut encoder, &input_buffer, size, transfer);
+            self.forward_transfer(&mut encoder, &input_buffer, size, tail.transfer);
             let basic = self
                 .basic
                 .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
@@ -504,7 +534,7 @@ impl VulkanBackend {
                 [&planes[3], &planes[0], &planes[4]],
                 size,
                 bytes,
-                transfer,
+                tail,
             )
         })();
         // Always balance scopes, including map/device errors. Explicit Vulkan returns
@@ -538,9 +568,9 @@ impl VulkanBackend {
         planes: [&wgpu::Buffer; 3],
         size: Size,
         bytes: u64,
-        transfer: Option<&transfer::Frame>,
-    ) -> Result<RgbImage<Interpolation>> {
-        self.read_rgb_buffer(encoder, planes, size, bytes, None, transfer)
+        tail: Tail<'_>,
+    ) -> Result<Readback> {
+        self.read_rgb_buffer(encoder, planes, size, bytes, None, tail)
     }
     fn read_rgb_buffer(
         &self,
@@ -549,18 +579,26 @@ impl VulkanBackend {
         size: Size,
         bytes: u64,
         cached: Option<&wgpu::Buffer>,
-        transfer: Option<&transfer::Frame>,
-    ) -> Result<RgbImage<Interpolation>> {
-        if let Some(parameters) = transfer {
+        tail: Tail<'_>,
+    ) -> Result<Readback> {
+        if let Some(parameters) = tail.transfer {
             for plane in planes {
                 self.dispatch_transfer(&mut encoder, plane, parameters, size, true);
             }
         }
+        let packed = tail
+            .half
+            .map(|color| self.dispatch_half(&mut encoder, planes, size, color))
+            .transpose()?;
+        // Half output downloads its packed planes instead of three f32 planes.
+        let download = packed
+            .as_ref()
+            .map_or(bytes * 3, |_| output::packed_bytes(size));
         let allocation = Instant::now();
         let owned = cached.is_none().then(|| {
             self.workspace_buffer(
                 "RGB readback",
-                bytes * 3,
+                download,
                 wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             )
         });
@@ -573,8 +611,12 @@ impl VulkanBackend {
             frame.stamp(&mut encoder, 1);
             frame.stamp(&mut encoder, 2);
         }
-        for (i, p) in planes.into_iter().enumerate() {
-            encoder.copy_buffer_to_buffer(p, 0, readback, bytes * i as u64, bytes);
+        if let Some(packed) = &packed {
+            encoder.copy_buffer_to_buffer(packed, 0, readback, 0, download);
+        } else {
+            for (i, p) in planes.into_iter().enumerate() {
+                encoder.copy_buffer_to_buffer(p, 0, readback, bytes * i as u64, bytes);
+            }
         }
         if self.profiling
             && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
@@ -609,7 +651,7 @@ impl VulkanBackend {
         }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         readback
-            .slice(..bytes * 3)
+            .slice(..download)
             .map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
@@ -644,7 +686,30 @@ impl VulkanBackend {
             }
         }
         let copying = Instant::now();
-        let mapped = readback.slice(..bytes * 3).get_mapped_range();
+        let mapped = readback.slice(..download).get_mapped_range();
+        if packed.is_some() {
+            let flags = u32::from_le_bytes(mapped[..4].try_into().unwrap());
+            let words = (download as usize - 4) / 12;
+            let half: [Vec<u16>; 3] = std::array::from_fn(|c| {
+                let start = 4 + c * words * 4;
+                readback::copy_half_plane(&mapped[start..start + size.pixels() * 2])
+            });
+            drop(mapped);
+            readback.unmap();
+            if self.profiling
+                && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
+            {
+                frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
+            }
+            ensure!(
+                flags & output::NONFINITE == 0,
+                "processing produced nonfinite RGB"
+            );
+            if flags & output::OUT_OF_RANGE != 0 {
+                return Err(SampleRangeError.into());
+            }
+            return Ok(Readback::Half(HalfRgbImage::new(size, half)?));
+        }
         let output: Result<Vec<_>> = mapped
             .par_chunks_exact(bytes as usize)
             .map(|plane| Plane::new(size, readback::copy_plane(plane)))
@@ -662,7 +727,7 @@ impl VulkanBackend {
                 .map_err(|_| anyhow::anyhow!("GPU plane count mismatch"))?,
         )?;
         image.ensure_finite()?;
-        Ok(image)
+        Ok(Readback::Rgb(image))
     }
 }
 impl ComputeBackend for VulkanBackend {
@@ -693,8 +758,33 @@ impl ComputeBackend for VulkanBackend {
         let program = curve
             .builtin()
             .filter(|curve| *curve != vkdemosaic_core::transfer::BuiltinTransfer::Linear);
-        let output = self.execute(algorithm, input, program)?;
+        let output = self.execute(algorithm, input, program, None)?.rgb();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
+    }
+    fn try_develop_half(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+    ) -> Result<Option<HalfRgbImage>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        self.validate_frame(input.size(), algorithm)?;
+        let limits = self.device.limits();
+        if output::packed_bytes(input.size())
+            > u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
+        {
+            return Ok(None);
+        }
+        let program = curve
+            .builtin()
+            .filter(|curve| *curve != vkdemosaic_core::transfer::BuiltinTransfer::Linear);
+        match self.execute(algorithm, input, program, Some(color))? {
+            Readback::Half(half) => Ok(Some(half)),
+            Readback::Rgb(_) => unreachable!("half readback requested"),
+        }
     }
     fn name(&self) -> &'static str {
         "gpu"
@@ -772,7 +862,7 @@ impl ComputeBackend for VulkanBackend {
             algorithm.name()
         );
         self.validate_frame(input.size(), algorithm)?;
-        self.execute(algorithm, input, None)
+        Ok(self.execute(algorithm, input, None, None)?.rgb())
     }
 }
 
@@ -808,7 +898,8 @@ fn device_working_bytes(
             "mlri" => 140,
             "ri" => 132,
             "ari" => 236,
-            "mhc" => 28,
+            // MHC retains its own readback; half output adds 6 B/px packed.
+            "mhc" => 34,
             _ => 36,
         })
         .context("GPU storage estimate overflow")?;
@@ -935,6 +1026,31 @@ impl ComputeBackend for AutoBackend {
                 self.disabled.store(true, Ordering::Relaxed);
                 gpu.release_workspace();
                 eprintln!("Vulkan transfer failed ({error:#}); retrying with CPU transfer");
+                Ok(None)
+            }
+        }
+    }
+    fn try_develop_half(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+    ) -> Result<Option<HalfRgbImage>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        let gpu = self.gpu.as_ref().unwrap();
+        match gpu.try_develop_half(algorithm, input, curve, color) {
+            Ok(output) => Ok(output),
+            // A sample beyond binary16 is the frame's, as on the host path.
+            Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => Err(error),
+            // The f32 path retries with tiling, then CPU, as for any frame.
+            Err(error) => {
+                gpu.release_workspace();
+                if !gpu.is_memory_error(&error) {
+                    eprintln!("Vulkan half output failed ({error:#}); using the f32 path");
+                }
                 Ok(None)
             }
         }
@@ -1477,6 +1593,222 @@ mod tests {
         gpu.demosaic(&MHC, &input).unwrap();
         gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.mhc_workspace.lock().unwrap().is_none());
+    }
+    fn test_gpu() -> Option<VulkanBackend> {
+        match VulkanBackend::new() {
+            Ok(g) => Some(g.with_memory_limit(1 << 30).unwrap()),
+            Err(e) => {
+                assert!(
+                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    "{e:#}"
+                );
+                None
+            }
+        }
+    }
+    /// Run only the fused output stage over `red`, with zero green and blue.
+    fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32, Vec<u16>) {
+        let size = Size::new(red.len(), 1).unwrap();
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let plane = |data: &[f32]| {
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (data.len() * 4) as u64,
+                usage,
+                mapped_at_creation: false,
+            });
+            gpu.queue
+                .write_buffer(&buffer, 0, bytemuck::cast_slice(data));
+            buffer
+        };
+        let zeros = vec![0f32; red.len()];
+        let planes = [plane(red), plane(&zeros), plane(&zeros)];
+        // Fresh slots per call: cached bind groups refer to these buffers.
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        gpu.workspace
+            .lock()
+            .unwrap()
+            .begin(&format!("output test {call}"), red.len(), 0, 0);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let packed = gpu
+            .dispatch_half(
+                &mut encoder,
+                [&planes[0], &planes[1], &planes[2]],
+                size,
+                color,
+            )
+            .unwrap();
+        let bytes = output::packed_bytes(size);
+        let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&packed, 0, &readback, 0, bytes);
+        let submission = gpu.queue.submit([encoder.finish()]);
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        gpu.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: None,
+            })
+            .unwrap();
+        let mapped = readback.slice(..).get_mapped_range();
+        let flags = u32::from_le_bytes(mapped[..4].try_into().unwrap());
+        let red = readback::copy_half_plane(&mapped[4..4 + red.len() * 2]);
+        (flags, red)
+    }
+    const IDENTITY_COLOR: PixelColor = PixelColor {
+        gains: [1.; 3],
+        matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+    };
+    fn host_half(values: &[f32]) -> Vec<u16> {
+        let size = Size::new(values.len(), 1).unwrap();
+        let rgb = RgbImage::<Linear>::from_planes(std::array::from_fn(|_| {
+            Plane::new(size, values.to_vec()).unwrap()
+        }))
+        .unwrap();
+        HalfRgbImage::from_rgb(&rgb).planes()[0].clone()
+    }
+    #[test]
+    fn device_binary16_rounding_matches_the_exr_writer_for_every_representable_input() {
+        let Some(gpu) = test_gpu() else { return };
+        // Every nonnegative finite f32 at or below binary16's 65504.
+        let last = 65504f32.to_bits();
+        let chunk = 1u32 << 24;
+        let mut start = 0u32;
+        while start <= last {
+            let end = start.saturating_add(chunk - 1).min(last);
+            let values: Vec<f32> = (start..=end).map(f32::from_bits).collect();
+            let (flags, device) = pack_on_device(&gpu, &values, &IDENTITY_COLOR);
+            assert_eq!(flags, 0, "chunk at {start:#x}");
+            let host = host_half(&values);
+            if let Some(i) = (0..values.len()).find(|&i| device[i] != host[i]) {
+                panic!(
+                    "{:e} ({:#x}): device {:#06x} != host {:#06x}",
+                    values[i],
+                    values[i].to_bits(),
+                    device[i],
+                    host[i]
+                );
+            }
+            start = end + 1;
+        }
+        // Negative values differ only in the sign bit. (Zero's sign follows
+        // the matrix sums, as on the host: 1 * -0 + 0 + 0 is +0.)
+        let values = [-1e-30, -6e-8, -6.1e-5, -1., -1.0004883, -65504.];
+        let (flags, device) = pack_on_device(&gpu, &values, &IDENTITY_COLOR);
+        assert_eq!(flags, 0);
+        assert_eq!(device, host_half(&values));
+        // Range and finiteness are reported, never written.
+        for (value, flag) in [
+            (65504.5, output::OUT_OF_RANGE),
+            (-1e6, output::OUT_OF_RANGE),
+            (f32::INFINITY, output::NONFINITE),
+            (f32::NAN, output::NONFINITE),
+        ] {
+            let (flags, _) = pack_on_device(&gpu, &[0.5, value, 0.25], &IDENTITY_COLOR);
+            assert_eq!(flags, flag, "{value}");
+        }
+    }
+    #[test]
+    fn half_output_matches_the_host_colour_path_for_every_algorithm() {
+        let Some(gpu) = test_gpu() else { return };
+        let color = PixelColor {
+            gains: [2.1, 1., 1.6],
+            matrix: [
+                [1.62, -0.48, -0.14],
+                [-0.21, 1.37, -0.16],
+                [0.04, -0.33, 1.29],
+            ],
+        };
+        for algorithm in [
+            &DWI as &dyn DemosaicAlgorithm,
+            &GDWI,
+            &MHC,
+            &MLRI,
+            &RI,
+            &ARI,
+        ] {
+            if !gpu.supports(algorithm) {
+                continue;
+            }
+            for curve in [&SRGB as &dyn DemosaicTransfer, &LINEAR] {
+                for (w, h) in [(67, 45), (128, 97)] {
+                    let size = Size::new(w, h).unwrap();
+                    let input = BayerImage::<Linear>::new(
+                        Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
+                        BayerPattern::Grbg,
+                    )
+                    .unwrap();
+                    let half = gpu
+                        .try_develop_half(algorithm, &input, curve, &color)
+                        .unwrap()
+                        .unwrap();
+                    let mut rgb = gpu
+                        .try_demosaic_with_transfer(algorithm, &input, curve)
+                        .unwrap()
+                        .unwrap();
+                    vkdemosaic_core::color::processing::apply(
+                        &mut rgb,
+                        color.gains,
+                        [1.; 3],
+                        &vkdemosaic_core::highlight::OFF,
+                        color.matrix.map(|r| r.map(f64::from)),
+                    )
+                    .unwrap();
+                    let host = HalfRgbImage::from_rgb(&rgb);
+                    // Device multiply-adds may contract to FMA: allow one
+                    // binary16 step, and require nearly every sample exact.
+                    let mut differing = 0;
+                    for (a, b) in half.planes().iter().zip(host.planes()) {
+                        for (&a, &b) in a.iter().zip(b) {
+                            let ordered = |v: u16| {
+                                if v & 0x8000 != 0 {
+                                    -i32::from(v & 0x7fff)
+                                } else {
+                                    i32::from(v)
+                                }
+                            };
+                            let step = (ordered(a) - ordered(b)).abs();
+                            assert!(step <= 1, "{} {w}x{h}: {a:#06x} {b:#06x}", algorithm.name());
+                            differing += usize::from(step != 0);
+                        }
+                    }
+                    assert!(
+                        differing * 1000 <= 3 * size.pixels(),
+                        "{} {w}x{h}: {differing} samples differ",
+                        algorithm.name()
+                    );
+                }
+            }
+        }
+        // A finite sample beyond binary16 is a frame error, also in auto mode.
+        let size = Size::new(33, 21).unwrap();
+        let bright = BayerImage::<Linear>::new(
+            Plane::new(size, vec![4e4; size.pixels()]).unwrap(),
+            BayerPattern::Rggb,
+        )
+        .unwrap();
+        let error = gpu
+            .try_develop_half(&DWI, &bright, &LINEAR, &color)
+            .unwrap_err();
+        assert!(error.downcast_ref::<SampleRangeError>().is_some());
+        let auto = AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        let error = auto
+            .try_develop_half(&DWI, &bright, &LINEAR, &color)
+            .unwrap_err();
+        assert!(error.downcast_ref::<SampleRangeError>().is_some());
+        assert_eq!(auto.name(), "gpu");
     }
     #[test]
     fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {

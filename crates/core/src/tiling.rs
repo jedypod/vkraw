@@ -269,6 +269,22 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
             Err(error) => Err(error),
         }
     }
+    /// Whole frames only: a tiled frame keeps the f32 path.
+    fn try_develop_half(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn crate::transfer::DemosaicTransfer,
+        color: &crate::color::processing::PixelColor,
+    ) -> Result<Option<crate::image::HalfRgbImage>> {
+        if !self.inner.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        match self.plan(input.size(), algorithm)? {
+            Plan::Full(_) => self.inner.try_develop_half(algorithm, input, curve, color),
+            Plan::Tiles(..) => Ok(None),
+        }
+    }
     fn name(&self) -> &'static str {
         self.inner.name()
     }

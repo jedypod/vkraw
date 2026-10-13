@@ -7,6 +7,25 @@ use crate::{
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
+/// The pointwise white balance and gamut step with the exact f32 coefficients
+/// `apply` uses, for backends that fuse it into their output stage. Each
+/// sample is `matrix * (rgb * gains)`, summed in row order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelColor {
+    pub gains: [f32; 3],
+    pub matrix: [[f32; 3]; 3],
+}
+impl PixelColor {
+    pub fn new(gains: [f32; 3], matrix: Matrix) -> Self {
+        // Matrix construction, inversion and composition stay FP64. Convert
+        // the final coefficients once, exactly as RgbImage::transform does.
+        Self {
+            gains,
+            matrix: matrix.map(|row| row.map(|v| v as f32)),
+        }
+    }
+}
+
 /// Apply the existing WB -> highlight -> gamut sequence. `clipping` contains
 /// gain-adjusted sensor clipping levels, as required by highlight reconstruction.
 /// Matrix coefficients are constructed in FP64 and rounded once to FP32 here.
@@ -25,9 +44,7 @@ pub fn apply(
         image.transform(matrix);
         return image.ensure_finite();
     };
-    // Matrix construction, inversion and composition stay FP64. Convert the
-    // final coefficients once, exactly as RgbImage::transform already does.
-    let matrix = matrix.map(|row| row.map(|v| v as f32));
+    let matrix = PixelColor::new(gains, matrix).matrix;
     let [r, g, b] = &mut image.planes;
     r.data_mut()
         .par_chunks_mut(4096)

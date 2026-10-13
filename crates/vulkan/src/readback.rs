@@ -28,6 +28,29 @@ pub(crate) fn copy_plane(bytes: &[u8]) -> Vec<f32> {
     }
 }
 
+/// Copy mapped little-endian binary16 bit patterns, as [`copy_plane`].
+pub(crate) fn copy_half_plane(bytes: &[u8]) -> Vec<u16> {
+    #[cfg(target_endian = "little")]
+    {
+        let source = bytemuck::cast_slice::<u8, u16>(bytes);
+        if source.len() < COPY_CHUNK_SAMPLES {
+            return source.to_vec();
+        }
+        let mut data = vec![0; source.len()];
+        data.par_chunks_mut(COPY_CHUNK_SAMPLES)
+            .zip(source.par_chunks(COPY_CHUNK_SAMPLES))
+            .for_each(|(destination, source)| destination.copy_from_slice(source));
+        data
+    }
+    #[cfg(target_endian = "big")]
+    {
+        bytes
+            .par_chunks_exact(2)
+            .map(|v| u16::from_le_bytes([v[0], v[1]]))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
