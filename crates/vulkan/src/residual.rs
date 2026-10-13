@@ -5,7 +5,7 @@ use crate::VulkanBackend;
 use anyhow::Result;
 use std::num::NonZeroU64;
 use std::sync::OnceLock;
-use vkdemosaic_core::image::{BayerImage, Interpolation, RgbImage};
+use vkdemosaic_core::image::BayerImage;
 
 pub(crate) struct ResidualPipelines {
     green: OnceLock<super::ari_green::GreenFilters>,
@@ -94,8 +94,8 @@ impl ResidualPipelines {
         input: &BayerImage<D>,
         bytes: u64,
         ari: bool,
-        transfer: Option<&super::transfer::Frame>,
-    ) -> Result<RgbImage<Interpolation>> {
+        tail: super::Tail<'_>,
+    ) -> Result<super::Readback> {
         let device = &backend.device;
         let size = input.size();
         let red_origin = (0..2)
@@ -361,7 +361,7 @@ impl ResidualPipelines {
             )
         });
         backend.begin_profiled_encoder(&mut encoder);
-        backend.forward_transfer(&mut encoder, &mosaic, size, transfer);
+        backend.forward_transfer(&mut encoder, &mosaic, size, tail.transfer);
         if ari {
             encoder.clear_buffer(&accumulation, 0, Some(bytes * 4));
         }
@@ -478,6 +478,6 @@ impl ResidualPipelines {
                 base,
             );
         }
-        backend.read_rgb(encoder, [&rgb[0], &rgb[1], &rgb[2]], size, bytes, transfer)
+        backend.read_rgb(encoder, [&rgb[0], &rgb[1], &rgb[2]], size, bytes, tail)
     }
 }

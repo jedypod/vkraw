@@ -194,6 +194,46 @@ impl<D> BayerImage<D> {
     }
 }
 
+/// Half-float RGB planes as IEEE binary16 bit patterns: the samples a
+/// half-float EXR stores, produced directly by a device without an f32 pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HalfRgbImage {
+    size: Size,
+    planes: [Vec<u16>; 3],
+}
+impl HalfRgbImage {
+    pub fn new(size: Size, planes: [Vec<u16>; 3]) -> Result<Self> {
+        ensure!(
+            planes.iter().all(|p| p.len() == size.pixels()),
+            "half RGB plane size mismatch"
+        );
+        Ok(Self { size, planes })
+    }
+    /// Round each sample to the nearest binary16, ties to even, as EXR half
+    /// output does.
+    pub fn from_rgb<D>(image: &RgbImage<D>) -> Self {
+        Self {
+            size: image.size(),
+            planes: image.planes.each_ref().map(|p| {
+                p.data()
+                    .par_iter()
+                    .map(|&v| exr::prelude::f16::from_f32(v).to_bits())
+                    .collect()
+            }),
+        }
+    }
+    pub fn size(&self) -> Size {
+        self.size
+    }
+    pub fn planes(&self) -> &[Vec<u16>; 3] {
+        &self.planes
+    }
+    pub fn get(&self, x: usize, y: usize) -> [u16; 3] {
+        let i = y * self.size.width + x;
+        self.planes.each_ref().map(|p| p[i])
+    }
+}
+
 #[derive(Debug)]
 pub struct RgbImage<D> {
     pub(crate) planes: [Plane; 3],

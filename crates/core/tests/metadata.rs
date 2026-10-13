@@ -97,6 +97,16 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
                 frame.output_gamut.as_ref(),
             )
             .unwrap(),
+            DevelopedPixels::RgbHalf(rgb) => encoding::write_half(
+                &path,
+                rgb,
+                frame.crop,
+                frame.orientation,
+                &settings,
+                &frame.metadata,
+                frame.output_gamut.as_ref(),
+            )
+            .unwrap(),
             DevelopedPixels::Bayer {
                 plane,
                 pattern,

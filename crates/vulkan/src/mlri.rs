@@ -1,7 +1,7 @@
 //! Device-resident MLRI2: ten guided filters, reusable scratch, one RGB readback.
 use crate::VulkanBackend;
 use anyhow::{Context, Result, ensure};
-use vkdemosaic_core::image::{BayerImage, Interpolation, RgbImage};
+use vkdemosaic_core::image::BayerImage;
 pub(crate) struct MlriPipelines {
     filter_layout: wgpu::BindGroupLayout,
     finish_layout: wgpu::BindGroupLayout,
@@ -147,8 +147,8 @@ impl MlriPipelines {
         backend: &VulkanBackend,
         input: &BayerImage<D>,
         bytes: u64,
-        transfer: Option<&super::transfer::Frame>,
-    ) -> Result<RgbImage<Interpolation>> {
+        tail: super::Tail<'_>,
+    ) -> Result<super::Readback> {
         let size = input.size();
         let width = size.width as u32;
         let height = size.height as u32;
@@ -201,7 +201,7 @@ impl MlriPipelines {
                 label: Some("MLRI stages"),
             });
         backend.begin_profiled_encoder(&mut encoder);
-        backend.forward_transfer(&mut encoder, &mosaic, size, transfer);
+        backend.forward_transfer(&mut encoder, &mosaic, size, tail.transfer);
         let filter = |encoder: &mut wgpu::CommandEncoder,
                       direction,
                       color,
@@ -299,6 +299,6 @@ impl MlriPipelines {
             backend.record_profile_allocation(allocating);
             dispatch(&mut encoder, &self.finish[3], &bindings, width, height);
         }
-        backend.read_rgb(encoder, [&red, &green, &blue], size, bytes, transfer)
+        backend.read_rgb(encoder, [&red, &green, &blue], size, bytes, tail)
     }
 }

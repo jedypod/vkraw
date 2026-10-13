@@ -1,7 +1,7 @@
 //! EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
     color::{gamut::Gamut, matrix::Matrix},
-    image::{BayerPattern, Linear, Orientation, Plane, Rect, RgbImage, Size},
+    image::{BayerPattern, HalfRgbImage, Linear, Orientation, Plane, Rect, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
 use exr::{
@@ -216,6 +216,67 @@ pub fn write_pending(
         |p: Vec2<usize>| {
             let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
             let [r, g, b] = image.get(crop.x + x, crop.y + y);
+            (r, g, b)
+        },
+    );
+    let mut output = Image::from_layer(Layer::new(
+        (size.width, size.height),
+        attributes(metadata, settings)?,
+        encoding(settings),
+        channels,
+    ));
+    set_chromaticities(&mut output.attributes, gamut);
+    write_image(path, &output, size, settings)
+}
+/// [`write`] for samples already rounded to binary16; requires half output.
+pub fn write_half(
+    path: &Path,
+    image: &HalfRgbImage,
+    crop: Rect,
+    orientation: Orientation,
+    settings: &ExrSettings,
+    metadata: &Metadata,
+    gamut: Option<&Gamut>,
+) -> Result<()> {
+    write_half_pending(path, image, crop, orientation, settings, metadata, gamut)?.finish()
+}
+/// [`write_half`] without the final sync and publication.
+pub fn write_half_pending(
+    path: &Path,
+    image: &HalfRgbImage,
+    crop: Rect,
+    orientation: Orientation,
+    settings: &ExrSettings,
+    metadata: &Metadata,
+    gamut: Option<&Gamut>,
+) -> Result<PendingFile> {
+    crop.validate(image.size())?;
+    ensure!(
+        settings.sample_type == ExrSampleType::Half,
+        "half RGB requires half EXR samples"
+    );
+    ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
+    // Producers reject out-of-range samples; never write an infinity or NaN.
+    ensure!(
+        image
+            .planes()
+            .iter()
+            .all(|p| p.par_iter().all(|&v| v & 0x7c00 != 0x7c00)),
+        "RGB sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
+    );
+    let crop_size = Size::new(crop.width, crop.height)?;
+    let size = orientation.output_size(crop_size);
+    let channels = SpecificChannels::new(
+        (
+            ChannelDescription::named("R", SampleType::F16),
+            ChannelDescription::named("G", SampleType::F16),
+            ChannelDescription::named("B", SampleType::F16),
+        ),
+        |p: Vec2<usize>| {
+            let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
+            let [r, g, b] = image
+                .get(crop.x + x, crop.y + y)
+                .map(exr::prelude::f16::from_bits);
             (r, g, b)
         },
     );

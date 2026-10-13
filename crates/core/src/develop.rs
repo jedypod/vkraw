@@ -7,9 +7,9 @@ use crate::{
         gamut::Gamut,
         matrix::{IDENTITY, Matrix},
     },
-    encoding::Metadata,
+    encoding::{ExrSampleType, Metadata},
     highlight,
-    image::{BayerPattern, Linear, Orientation, Plane, Rect, RgbImage, Size},
+    image::{BayerPattern, HalfRgbImage, Linear, Orientation, Plane, Rect, RgbImage, Size},
     raw::RawFrame,
     transfer::{self, DemosaicTransfer},
 };
@@ -94,6 +94,8 @@ impl Default for DevelopOptions {
 }
 pub enum DevelopedPixels {
     Rgb(RgbImage<Linear>),
+    /// Output RGB already rounded to EXR half precision on the device.
+    RgbHalf(HalfRgbImage),
     /// Sensor-coordinate samples; `pattern` maps plane coordinates to colors.
     Bayer {
         plane: Plane,
@@ -115,9 +117,21 @@ pub struct DevelopedFrame {
     pub highlight_time: Option<Duration>,
 }
 pub fn develop(
+    frame: RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Result<DevelopedFrame> {
+    develop_for_output(frame, options, backend, ExrSampleType::Float)
+}
+/// [`develop`] for a known EXR sample type. Half output lets a backend fuse
+/// white balance, gamut and binary16 rounding into its readback, returning
+/// [`DevelopedPixels::RgbHalf`]; otherwise the result is identical to
+/// [`develop`]'s f32 RGB.
+pub fn develop_for_output(
     mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
+    sample_type: ExrSampleType,
 ) -> Result<DevelopedFrame> {
     let crop = match options.crop {
         CropMode::Full => Rect::full(frame.mosaic.size()),
@@ -278,32 +292,55 @@ pub fn develop(
             .apply_bayer(&mut frame.mosaic, frame.clipping, gains, backend)?;
     let bayer_highlight_time = start.elapsed();
     let start = Instant::now();
-    let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
-        options.algorithm,
-        &frame.mosaic,
-        options.demosaic_transfer,
-    )? {
-        drop(frame.mosaic);
-        rgb
+    let pixel_highlight = if bayer_highlights {
+        &highlight::OFF
     } else {
-        let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
-        let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
-        drop(encoded);
-        transfer::decode_rgb(encoded_rgb, options.demosaic_transfer)
+        options.highlight.as_ref()
     };
-    let demosaic_time = start.elapsed();
-    let start = Instant::now();
-    crate::color::processing::apply(
-        &mut rgb,
-        gains,
-        std::array::from_fn(|i| frame.clipping[i] * gains[i]),
-        if bayer_highlights {
-            &highlight::OFF
+    let clipping = std::array::from_fn(|i| frame.clipping[i] * gains[i]);
+    // Half output with an identity RGB highlight stage lets the backend fuse
+    // white balance, gamut and binary16 rounding into its readback.
+    let fused = sample_type == ExrSampleType::Half
+        && pixel_highlight
+            .compile_pixel(clipping)?
+            .is_some_and(|p| p.is_identity());
+    let half = if fused {
+        backend.try_develop_half(
+            options.algorithm,
+            &frame.mosaic,
+            options.demosaic_transfer,
+            &crate::color::processing::PixelColor::new(gains, matrix),
+        )?
+    } else {
+        None
+    };
+    let (pixels, demosaic_time, color_time) = if let Some(half) = half {
+        drop(frame.mosaic);
+        // Colour is part of the device readback; it has no separate time.
+        (
+            DevelopedPixels::RgbHalf(half),
+            start.elapsed(),
+            Duration::ZERO,
+        )
+    } else {
+        let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
+            options.algorithm,
+            &frame.mosaic,
+            options.demosaic_transfer,
+        )? {
+            drop(frame.mosaic);
+            rgb
         } else {
-            options.highlight.as_ref()
-        },
-        matrix,
-    )?;
+            let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
+            let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
+            drop(encoded);
+            transfer::decode_rgb(encoded_rgb, options.demosaic_transfer)
+        };
+        let demosaic_time = start.elapsed();
+        let start = Instant::now();
+        crate::color::processing::apply(&mut rgb, gains, clipping, pixel_highlight, matrix)?;
+        (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
+    };
     let mut metadata = frame.metadata.exif;
     metadata.extend(options.highlight.metadata());
     for (key, value) in [
@@ -376,13 +413,13 @@ pub fn develop(
         }
     }
     Ok(DevelopedFrame {
-        pixels: DevelopedPixels::Rgb(rgb),
+        pixels,
         crop,
         orientation: frame.orientation,
         metadata,
         output_gamut: options.gamut.clone().or(color.camera_gamut),
         demosaic_time,
-        color_time: start.elapsed(),
+        color_time,
         highlight_time: bayer_highlights.then_some(bayer_highlight_time),
     })
 }

@@ -216,7 +216,12 @@ It needs no input files and exits without converting frames.
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
 uses CPU. All six algorithms support bounded halo tiling. GPU processing uses
 one Bayer upload and one RGB readback per frame or tile. GPU transfers share
-that submission. White balance, gamut conversion and EXR encoding run on CPU. The default
+that submission. For half-float output of an untiled frame, with a Bayer
+highlight method or none, white balance and gamut conversion are fused into the
+GPU readback: samples are rounded to binary16 exactly as the EXR writer would
+(round to nearest even) and downloaded at 6 instead of 12 bytes per pixel, and
+the `color` time is then zero. Float output, `blend`, tiled frames and CPU
+processing apply white balance and gamut conversion on CPU. EXR encoding runs on CPU. The default
 minrest method prepares compact ratio graphs on CPU and solves them on Vulkan
 when selected; it adds one compact upload/readback phase per repaired color field. [Tiling](docs/TILING.md) describes memory accounting and limitations.
 

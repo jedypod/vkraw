@@ -61,6 +61,10 @@ pub struct PixelHighlight {
     thresholds: Option<Thresholds>,
 }
 impl PixelHighlight {
+    /// True when the pointwise stage leaves every pixel unchanged.
+    pub fn is_identity(self) -> bool {
+        self.thresholds.is_none()
+    }
     pub fn apply(self, pixel: [f32; 3]) -> [f32; 3] {
         self.thresholds.map_or(pixel, |t| t.pixel(pixel))
     }

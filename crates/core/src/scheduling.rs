@@ -518,7 +518,14 @@ fn run_with_progress_and_probe(
                         inner: backend,
                         workspace_limit,
                     };
-                    let developed = pool.install(|| develop::develop(frame, options, &limited));
+                    let developed = pool.install(|| {
+                        develop::develop_for_output(
+                            frame,
+                            options,
+                            &limited,
+                            frame_settings.sample_type,
+                        )
+                    });
                     budget.set_cache(backend.cached_workspace_bytes());
                     developed
                 });
@@ -583,6 +590,15 @@ fn run_with_progress_and_probe(
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     pool.install(|| match &frame.pixels {
                         develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
+                            &job.output,
+                            rgb,
+                            frame.crop,
+                            frame.orientation,
+                            &frame_settings,
+                            &frame.metadata,
+                            frame.output_gamut.as_ref(),
+                        ),
+                        develop::DevelopedPixels::RgbHalf(rgb) => encoding::write_half_pending(
                             &job.output,
                             rgb,
                             frame.crop,

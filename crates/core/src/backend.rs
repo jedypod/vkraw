@@ -65,6 +65,21 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<Option<RgbImage<Linear>>> {
         Ok(None)
     }
+    /// Linear Bayer to half-float output RGB, fusing the pointwise colour
+    /// step: demosaic transfer, demosaic, inverse transfer, `color`, then EXR
+    /// binary16 rounding. Callers use it only when the RGB highlight stage is
+    /// an identity. Samples must be finite and within the binary16 range, or
+    /// the call fails with the same errors as the host path. None requests the
+    /// ordinary f32 path, which also handles tiling and CPU fallback.
+    fn try_develop_half(
+        &self,
+        _: &dyn DemosaicAlgorithm,
+        _: &BayerImage<Linear>,
+        _: &dyn crate::transfer::DemosaicTransfer,
+        _: &crate::color::processing::PixelColor,
+    ) -> Result<Option<crate::image::HalfRgbImage>> {
+        Ok(None)
+    }
     fn name(&self) -> &'static str;
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool;
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize>;
