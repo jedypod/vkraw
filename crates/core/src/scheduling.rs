@@ -477,10 +477,16 @@ fn run_with_progress_and_probe(
                     let frame = pool.install(|| {
                         raw::load_with(&job.input, options.cfa != Some(develop::CfaMode::Raw))
                     })?;
-                    let resources =
-                        plan.after_decode_raw(&frame, lease.bytes + lease.workspace, backend)?;
+                    let highlights =
+                        pool.install(|| develop::prepare_highlights(&frame, options))?;
+                    let resources = plan.after_decode_raw(
+                        &frame,
+                        highlights.clipping,
+                        lease.bytes + lease.workspace,
+                        backend,
+                    )?;
                     // Reservation waits are queueing, not RAW decode work.
-                    let decode_time = start.elapsed();
+                    let decode_time = start.elapsed() - highlights.time();
                     if let Some(target) = &resources.reservation_target {
                         lease.resize_decoded(
                             target.total_bytes,
@@ -488,12 +494,12 @@ fn run_with_progress_and_probe(
                             || backend.release_workspace(),
                         )?;
                     }
-                    Ok((frame, lease, decode_time, resources))
+                    Ok((frame, lease, decode_time, resources, highlights))
                 });
                 match decoded {
-                    Ok((frame, lease, decode_time, resources)) => {
+                    Ok((frame, lease, decode_time, resources, highlights)) => {
                         if decoded_tx
-                            .send((index, job, frame, lease, decode_time, resources))
+                            .send((index, job, frame, lease, decode_time, resources, highlights))
                             .is_err()
                         {
                             break;
@@ -507,7 +513,7 @@ fn run_with_progress_and_probe(
         let failure = &record_failure;
         let budget = budget.clone();
         scope.spawn(move || {
-            for (index, job, frame, lease, decode_time, resources) in decoded_rx {
+            for (index, job, frame, lease, decode_time, resources, highlights) in decoded_rx {
                 let workspace_limit = resources.processing_allowance;
                 let frame_settings = resources.settings;
                 let developed = guarded(|| {
@@ -519,11 +525,12 @@ fn run_with_progress_and_probe(
                         workspace_limit,
                     };
                     let developed = pool.install(|| {
-                        develop::develop_for_output(
+                        develop::develop_prepared(
                             frame,
                             options,
                             &limited,
                             frame_settings.sample_type,
+                            highlights,
                         )
                     });
                     budget.set_cache(backend.cached_workspace_bytes());

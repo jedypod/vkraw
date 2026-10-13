@@ -133,7 +133,10 @@ fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
     let baseline = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
     options.highlight = std::sync::Arc::new(MINREST);
     let minrest = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
-    assert_eq!(minrest - baseline, size.pixels() * 192);
+    assert_eq!(
+        minrest - baseline,
+        size.pixels() * 192 + vkdemosaic_core::highlight::clipping::SCRATCH_BYTES
+    );
     options.cfa = Some(CfaMode::Normalized);
     options.white_balance = WhiteBalance::None;
     let bayer = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
@@ -151,4 +154,65 @@ fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
         panic!("expected Bayer")
     };
     assert_eq!(plane.data(), &original);
+}
+
+struct CheckingClipping([f32; 3]);
+impl HighlightReconstruction for CheckingClipping {
+    fn name(&self) -> &'static str {
+        "checking"
+    }
+    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
+        panic!("Bayer reconstruction must bypass the RGB method")
+    }
+    fn apply_bayer(
+        &self,
+        _: &mut BayerImage<Linear>,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        _: &dyn ComputeBackend,
+    ) -> anyhow::Result<bool> {
+        assert_eq!(clipping, self.0);
+        assert_eq!(gains, [2., 1., 1.5]);
+        Ok(true)
+    }
+}
+
+#[test]
+fn plateau_references_reach_reconstruction_without_rescaling_cfa_or_normalization_metadata() {
+    let size = Size::new(513, 511).unwrap();
+    let mut raw = frame(size);
+    raw.mosaic = BayerImage::new(
+        Plane::from_fn(size, |x, y| {
+            (0.15 + 1.9 * x as f32 / 512. + 0.3 * y as f32 / 510.).min(1.3)
+        }),
+        BayerPattern::Bggr,
+    )
+    .unwrap();
+    let expected =
+        vkdemosaic_core::highlight::clipping::estimate(&raw.mosaic, raw.active_area, raw.clipping)
+            .unwrap();
+    assert_eq!(expected.changed, [true; 3]);
+    let backend = ObservingBackend {
+        expected: raw.mosaic.samples().to_vec(),
+        device_transfer: true,
+    };
+    let options = DevelopOptions {
+        highlight: std::sync::Arc::new(CheckingClipping(expected.levels)),
+        white_balance: WhiteBalance::Gains([2., 1., 1.5]),
+        ..Default::default()
+    };
+    let developed = develop::develop(raw, &options, &backend).unwrap();
+    assert_eq!(developed.metadata["sensor-clipping"], "[1.0, 1.0, 1.0]");
+    assert_eq!(
+        developed.metadata["highlight-clipping"],
+        format!("{:?}", expected.levels)
+    );
+    assert_eq!(
+        developed.metadata["highlight-clipping-source"],
+        "plateau plateau plateau"
+    );
+    assert_eq!(
+        developed.metadata["highlight-clipping-estimator"],
+        "spatial-plateau-v1"
+    );
 }

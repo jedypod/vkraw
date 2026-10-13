@@ -112,8 +112,8 @@ pub struct DevelopedFrame {
     pub output_gamut: Option<Gamut>,
     pub demosaic_time: Duration,
     pub color_time: Duration,
-    /// Bayer stage wall time, separate from color. Fused RGB methods have no
-    /// independently measurable time without introducing another image pass.
+    /// Clipping analysis and Bayer stage wall time, separate from color.
+    /// Fused RGB reconstruction remains included in color time.
     pub highlight_time: Option<Duration>,
 }
 pub fn develop(
@@ -128,10 +128,58 @@ pub fn develop(
 /// [`DevelopedPixels::RgbHalf`]; otherwise the result is identical to
 /// [`develop`]'s f32 RGB.
 pub fn develop_for_output(
+    frame: RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    sample_type: ExrSampleType,
+) -> Result<DevelopedFrame> {
+    let highlights = prepare_highlights(&frame, options)?;
+    develop_prepared(frame, options, backend, sample_type, highlights)
+}
+
+/// Prepare once, before scheduler scratch measurement, and reuse for processing.
+pub(crate) struct PreparedHighlights {
+    pub clipping: [f32; 3],
+    analysis: Option<highlight::clipping::Estimate>,
+    time: Duration,
+}
+impl PreparedHighlights {
+    pub(crate) fn time(&self) -> Duration {
+        self.time
+    }
+}
+
+pub(crate) fn prepare_highlights(
+    frame: &RawFrame,
+    options: &DevelopOptions,
+) -> Result<PreparedHighlights> {
+    let start = Instant::now();
+    let analysis = if options.cfa.is_none() && options.highlight.uses_clipping() {
+        Some(highlight::clipping::estimate(
+            &frame.mosaic,
+            frame.active_area,
+            frame.clipping,
+        )?)
+    } else {
+        None
+    };
+    Ok(PreparedHighlights {
+        clipping: analysis.map_or(frame.clipping, |a| a.levels),
+        time: if analysis.is_some() {
+            start.elapsed()
+        } else {
+            Duration::ZERO
+        },
+        analysis,
+    })
+}
+
+pub(crate) fn develop_prepared(
     mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     sample_type: ExrSampleType,
+    highlights: PreparedHighlights,
 ) -> Result<DevelopedFrame> {
     let crop = match options.crop {
         CropMode::Full => Rect::full(frame.mosaic.size()),
@@ -289,15 +337,15 @@ pub fn develop_for_output(
     let bayer_highlights =
         options
             .highlight
-            .apply_bayer(&mut frame.mosaic, frame.clipping, gains, backend)?;
-    let bayer_highlight_time = start.elapsed();
+            .apply_bayer(&mut frame.mosaic, highlights.clipping, gains, backend)?;
+    let bayer_highlight_time = start.elapsed() + highlights.time;
     let start = Instant::now();
     let pixel_highlight = if bayer_highlights {
         &highlight::OFF
     } else {
         options.highlight.as_ref()
     };
-    let clipping = std::array::from_fn(|i| frame.clipping[i] * gains[i]);
+    let clipping = std::array::from_fn(|i| highlights.clipping[i] * gains[i]);
     // Half output with an identity RGB highlight stage lets the backend fuse
     // white balance, gamut and binary16 rounding into its readback.
     let fused = sample_type == ExrSampleType::Half
@@ -343,6 +391,9 @@ pub fn develop_for_output(
     };
     let mut metadata = frame.metadata.exif;
     metadata.extend(options.highlight.metadata());
+    if let Some(analysis) = highlights.analysis {
+        metadata.extend(analysis.metadata());
+    }
     for (key, value) in [
         ("camera/make", frame.metadata.make),
         ("camera/model", frame.metadata.model),
@@ -420,7 +471,8 @@ pub fn develop_for_output(
         output_gamut: options.gamut.clone().or(color.camera_gamut),
         demosaic_time,
         color_time,
-        highlight_time: bayer_highlights.then_some(bayer_highlight_time),
+        highlight_time: (bayer_highlights || highlights.analysis.is_some())
+            .then_some(bayer_highlight_time),
     })
 }
 pub fn develop_cpu(frame: RawFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {
