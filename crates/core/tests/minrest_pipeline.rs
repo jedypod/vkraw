@@ -1,0 +1,149 @@
+use vkdemosaic_core::{
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
+    color::camera::WhiteBalance,
+    develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
+    encoding::ExrSettings,
+    highlight::{HighlightReconstruction, MINREST, OFF},
+    image::{
+        BayerImage, BayerPattern, Interpolation, Linear, Orientation, Plane, Rect, RgbImage, Size,
+    },
+    raw::{CameraMetadata, RawFrame},
+    scheduling,
+    transfer::{self, DemosaicTransfer},
+};
+
+struct ObservingBackend {
+    expected: Vec<f32>,
+    device_transfer: bool,
+}
+impl ComputeBackend for ObservingBackend {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+    fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn working_bytes(&self, _: Size, _: &dyn DemosaicAlgorithm) -> anyhow::Result<usize> {
+        Ok(0)
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        _: &dyn DemosaicAlgorithm,
+        image: &BayerImage<Linear>,
+        _: &dyn DemosaicTransfer,
+    ) -> anyhow::Result<Option<RgbImage<Linear>>> {
+        assert_eq!(image.samples(), &self.expected);
+        Ok(self.device_transfer.then(|| {
+            RgbImage::from_planes(std::array::from_fn(|c| {
+                Plane::new(image.size(), vec![[1., 8., 27.][c]; image.size().pixels()]).unwrap()
+            }))
+            .unwrap()
+        }))
+    }
+    fn demosaic(
+        &self,
+        _: &dyn DemosaicAlgorithm,
+        image: &BayerImage<Interpolation>,
+    ) -> anyhow::Result<RgbImage<Interpolation>> {
+        assert!(!self.device_transfer);
+        let mut expected = self.expected.clone();
+        transfer::SRGB.forward(&mut expected);
+        assert_eq!(image.samples(), &expected);
+        Ok(RgbImage::from_planes(std::array::from_fn(|c| {
+            let mut data = vec![[1., 8., 27.][c]; image.size().pixels()];
+            transfer::SRGB.forward(&mut data);
+            Plane::new(image.size(), data).unwrap()
+        }))
+        .unwrap())
+    }
+}
+
+fn frame(size: Size) -> RawFrame {
+    let pattern = BayerPattern::Bggr;
+    RawFrame {
+        mosaic: BayerImage::new(
+            Plane::from_fn(size, |x, y| {
+                ((0.2 + 2.5 * x as f32 / (size.width - 1) as f32)
+                    * [1., 0.5, 0.2][pattern.channel(x, y)])
+                .min(1.)
+            }),
+            pattern,
+        )
+        .unwrap(),
+        crop: Rect::full(size),
+        active_area: Rect::full(size),
+        orientation: Orientation(1),
+        clipping: [1.; 3],
+        white_level: 1.,
+        metadata: CameraMetadata::default(),
+    }
+}
+
+#[test]
+fn minrest_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
+    let size = Size::new(13, 11).unwrap();
+    let mut reference = frame(size);
+    let original = reference.mosaic.samples().to_vec();
+    MINREST
+        .apply_bayer(&mut reference.mosaic, reference.clipping, [2., 1., 1.5])
+        .unwrap();
+    assert_ne!(reference.mosaic.samples(), &original);
+    for device_transfer in [false, true] {
+        let backend = ObservingBackend {
+            expected: reference.mosaic.samples().to_vec(),
+            device_transfer,
+        };
+        let options = DevelopOptions {
+            highlight: &MINREST,
+            white_balance: WhiteBalance::Gains([2., 1., 1.5]),
+            ..Default::default()
+        };
+        let developed = develop::develop(frame(size), &options, &backend).unwrap();
+        assert_eq!(developed.metadata["highlight"], "minrest");
+        assert!(developed.highlight_time.is_some());
+        assert_eq!(developed.metadata["highlight-iterations"], "8");
+        assert_eq!(developed.metadata["highlight-tolerance"], "0.0001");
+        assert_eq!(developed.metadata["highlight-stage"], "linear-bayer");
+        assert_eq!(developed.metadata["rgb-gains"], "[2.0, 1.0, 1.5]");
+        let DevelopedPixels::Rgb(rgb) = developed.pixels else {
+            panic!("expected RGB")
+        };
+        for (a, b) in rgb.get(4, 4).into_iter().zip([2., 8., 40.5]) {
+            assert!((a - b).abs() <= 1e-5 * b);
+        }
+    }
+}
+
+#[test]
+fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
+    let size = Size::new(103, 97).unwrap();
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let mut options = DevelopOptions {
+        highlight: &OFF,
+        ..Default::default()
+    };
+    let baseline = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
+    options.highlight = &MINREST;
+    let minrest = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
+    assert_eq!(minrest - baseline, size.pixels() * 192);
+    options.cfa = Some(CfaMode::Normalized);
+    options.white_balance = WhiteBalance::None;
+    let bayer = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
+    options.highlight = &OFF;
+    assert_eq!(
+        bayer,
+        scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap()
+    );
+    options.highlight = &MINREST;
+    let raw = frame(size);
+    let original = raw.mosaic.samples().to_vec();
+    let developed = develop::develop(raw, &options, &CpuBackend).unwrap();
+    assert_eq!(developed.metadata["highlight"], "bypass");
+    let DevelopedPixels::Bayer { plane, .. } = developed.pixels else {
+        panic!("expected Bayer")
+    };
+    assert_eq!(plane.data(), &original);
+}

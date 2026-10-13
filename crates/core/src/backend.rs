@@ -39,6 +39,15 @@ pub struct ResourceEstimate {
 }
 
 pub trait ComputeBackend: Send + Sync {
+    /// Solve a compact scalar highlight system. CPU fallback is the default;
+    /// Vulkan executes the same prepared hierarchy without demosaicing it.
+    fn solve_minrest(
+        &self,
+        system: &crate::highlight::minrest::solver::System,
+        settings: crate::highlight::minrest::Settings,
+    ) -> Result<Vec<f32>> {
+        system.solve_cpu(settings)
+    }
     fn supports_transfer(
         &self,
         _: &dyn DemosaicAlgorithm,

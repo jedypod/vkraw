@@ -1,5 +1,9 @@
 # Color-stage investigation, 2026-10-07
 
+This report records the earlier ART Blend configuration. Current default
+highlights are minrest, with a separate Bayer-stage timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
+
+
 Historical measurements: ARI here refers to the retired 2015 implementation.
 The current `ari` is the extended Sensors 2017 algorithm. The color optimization
 remains shared by every algorithm. Device-resident transfer has since been added;

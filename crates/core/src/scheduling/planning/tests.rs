@@ -326,7 +326,10 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
 #[test]
 fn overflow_and_larger_decoded_dimensions_keep_existing_errors() {
     let size = Size::new(16, 8).unwrap();
-    let options = DevelopOptions::default();
+    let options = DevelopOptions {
+        highlight: &highlight::OFF,
+        ..Default::default()
+    };
     let settings = ExrSettings {
         parallel_blocks: Some(2),
         ..Default::default()
@@ -438,7 +441,12 @@ fn resolve_plan(
 #[test]
 fn automatic_blocks_follow_workers_budget_and_frame_count() {
     let size = Size::new(3464, 2304).unwrap();
-    let options = DevelopOptions::default();
+    // Isolate encoder-block admission from the selected highlight algorithm.
+    // The default minrest global solver has a larger conservative reservation.
+    let options = DevelopOptions {
+        highlight: &crate::highlight::OFF,
+        ..Default::default()
+    };
     let settings = ExrSettings::default();
     let mut schedule = ScheduleOptions {
         memory_limit: 4 * 1024 * 1024 * 1024,
@@ -597,4 +605,43 @@ fn explicit_blocks_keep_their_cap_and_small_images_bound_work() {
     assert!(settings.block_limit(size, 32).is_err());
     settings.parallel_blocks = None;
     assert!(settings.block_limit(size, 0).is_err());
+}
+
+#[test]
+fn minrest_known_frame_refines_the_lease_from_measured_scratch() {
+    let size = Size::new(1024, 768).unwrap();
+    let options = DevelopOptions::default();
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 256 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let plan = FrameResourcePlan::prepare(
+        Some(size),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    let initial = plan.decode_requirement();
+    assert!(!initial.exclusive);
+    let scratch = 32 * 1024 * 1024;
+    let resources = plan
+        .after_decode_with_scratch(size, initial.total_bytes, &CpuBackend, Some(scratch))
+        .unwrap();
+    let target = resources.reservation_target.unwrap();
+    assert_eq!(target.total_bytes, initial.total_bytes + scratch);
+    assert_eq!(
+        target.shared_workspace_bytes,
+        initial.shared_workspace_bytes
+    );
+    assert_eq!(resources.settings.parallel_blocks, Some(1));
+    assert!(target.total_bytes < estimate(size, 100, &options, &settings, &CpuBackend).unwrap());
 }

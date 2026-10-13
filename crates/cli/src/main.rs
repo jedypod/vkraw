@@ -17,9 +17,10 @@ use vkdemosaic_core::{
 #[command(
     version,
     about = "Develop camera RAW files into scene-linear OpenEXR images",
-    after_help = "Each frame is demosaiced, white balanced, highlight-reconstructed and \
-        converted to the output gamut, then cropped and rotated to the camera's \
-        recorded orientation. --cfa skips demosaicing and writes the sensor mosaic instead.",
+    after_help = "By default minrest restores clipped Bayer samples before demosaicing. \
+        Frames are then demosaiced, white balanced, converted to the output gamut, \
+        cropped and rotated to the recorded orientation. RGB highlight methods run \
+        after white balance. --cfa bypasses reconstruction and demosaicing.",
     arg_required_else_help = true,
     next_line_help = true,
     disable_help_flag = true
@@ -65,9 +66,9 @@ struct Cli {
         help_heading = "Demosaic",
         help = "Curve the mosaic is interpolated through: srgb (signed sRGB, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
-    #[arg(short = 'h', long, default_value = "blend", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
+    #[arg(short = 'h', long, default_value = "minrest", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight reconstruction for clipped areas: blend (ART, after demosaic), opposed (darktable, before demosaic) or off")]
+        help="Highlight method: minrest (Bayer), blend (ART RGB), opposed (darktable Bayer) or off")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",
@@ -82,6 +83,27 @@ struct Cli {
         help = "Tint for a Kelvin white balance, as CIE 1960 delta uv; positive is greener"
     )]
     tint: f64,
+    #[arg(
+        long,
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "Maximum minrest iterations per color field; default 8, 0 returns the initialization"
+    )]
+    highlight_iterations: Option<usize>,
+    #[arg(
+        long,
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "Minrest normalized residual tolerance; default 0.0001"
+    )]
+    highlight_tolerance: Option<f64>,
+    #[arg(
+        long,
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "Minrest minimum edge conductance in (0, 1]; default 0.01"
+    )]
+    highlight_edge_floor: Option<f32>,
     #[arg(
         short = 'g',
         long,
@@ -144,6 +166,23 @@ struct Cli {
     )]
     encode_blocks: Option<usize>,
 }
+fn highlight_settings(c: &Cli) -> Result<highlight::minrest::Settings> {
+    ensure!(
+        c.highlight == "minrest"
+            || (c.highlight_iterations.is_none()
+                && c.highlight_tolerance.is_none()
+                && c.highlight_edge_floor.is_none()),
+        "highlight settings require --highlight minrest"
+    );
+    let defaults = highlight::minrest::Settings::default();
+    let settings = highlight::minrest::Settings {
+        max_iterations: c.highlight_iterations.unwrap_or(defaults.max_iterations),
+        tolerance: c.highlight_tolerance.unwrap_or(defaults.tolerance),
+        edge_floor: c.highlight_edge_floor.unwrap_or(defaults.edge_floor),
+    };
+    settings.validate()?;
+    Ok(settings)
+}
 fn convert(c: Cli) -> Result<()> {
     // Bayer export is unbalanced unless a white balance is requested.
     if let Some(mode) = c.cfa {
@@ -156,6 +195,7 @@ fn convert(c: Cli) -> Result<()> {
             "--gamut requires --cfa 4"
         );
     }
+    let highlight_settings = highlight_settings(&c)?;
     let white_balance = white_balance::with_tint(c.white_balance.unwrap_or_default(), c.tint)?;
     let gamut = if c.gamut == "native" {
         None
@@ -170,6 +210,7 @@ fn convert(c: Cli) -> Result<()> {
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
         highlight: highlight::lookup(&c.highlight)?,
+        highlight_settings,
         gamut,
         crop: match c.crop.as_str() {
             "none" => CropMode::Full,
@@ -240,17 +281,90 @@ fn convert(c: Cli) -> Result<()> {
         .iter()
         .filter(|frame| frame.result.is_err())
         .count();
-    eprintln!(
-        "Elapsed {}; peak reserved {:.1} MiB / {} frames",
-        format_duration(report.elapsed),
-        report.peak_reserved_bytes as f64 / 1048576.,
-        report.peak_inflight
-    );
+    eprintln!("{}", batch_summary(&report, skipped, schedule.memory_limit));
+    #[cfg(target_os = "linux")]
+    if let Some(peak) = peak_process_ram() {
+        eprintln!(
+            "Peak process RAM: {:.1} MiB (RSS; excludes GPU)",
+            peak as f64 / 1048576.
+        );
+    }
     ensure!(
         failures == 0 && !schedule.cancellation.load(Ordering::Relaxed),
         "batch failed ({failures} frame errors)"
     );
     Ok(())
+}
+#[cfg(target_os = "linux")]
+fn peak_process_ram() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?;
+    value
+        .split_whitespace()
+        .next()?
+        .parse::<usize>()
+        .ok()?
+        .checked_mul(1024)
+}
+/// Stage averages measure work per encoded frame. Wall average measures batch
+/// throughput (including failures), so overlapping stages do not inflate it.
+fn batch_summary(report: &scheduling::BatchReport, skipped: usize, budget: usize) -> String {
+    use std::fmt::Write;
+    let completed: Vec<_> = report
+        .frames
+        .iter()
+        .filter_map(|f| f.result.as_ref().ok())
+        .collect();
+    let failures = report.frames.len() - completed.len();
+    let mut text = format!(
+        "\nEncoding completed: {} frames; {failures} failed; {skipped} skipped\nElapsed: {}",
+        completed.len(),
+        format_duration(report.elapsed)
+    );
+    if !completed.is_empty() {
+        let n = completed.len() as f64;
+        let total: Duration = completed
+            .iter()
+            .map(|t| t.decode + t.demosaic + t.highlight.unwrap_or_default() + t.color + t.encode)
+            .sum();
+        let encode: Duration = completed.iter().map(|t| t.encode).sum();
+        let _ = write!(
+            text,
+            " | wall time / encoded frame: {}\nAverage frame processing: {} | encode: {}",
+            format_duration(Duration::from_secs_f64(report.elapsed.as_secs_f64() / n)),
+            format_duration(Duration::from_secs_f64(total.as_secs_f64() / n)),
+            format_duration(Duration::from_secs_f64(encode.as_secs_f64() / n))
+        );
+        let highlights: Vec<_> = completed.iter().filter_map(|t| t.highlight).collect();
+        if !highlights.is_empty() {
+            let sum: Duration = highlights.iter().copied().sum();
+            let _ = write!(
+                text,
+                " | highlights: {}",
+                format_duration(Duration::from_secs_f64(
+                    sum.as_secs_f64() / highlights.len() as f64
+                ))
+            );
+        }
+    }
+    let _ = write!(
+        text,
+        "\nMemory reservation: peak {:.1} MiB / {:.1} MiB budget; peak {} frames in flight",
+        report.peak_reserved_bytes as f64 / 1048576.,
+        budget as f64 / 1048576.,
+        report.peak_inflight
+    );
+    if failures > 0 {
+        text.push_str("\nFailed inputs:");
+        for frame in &report.frames {
+            if let Err(error) = &frame.result {
+                let _ = write!(text, "\n  {}\n    {error:#}", frame.job.input.display());
+            }
+        }
+    }
+    text
 }
 fn cfa_mode(s: &str) -> Result<CfaMode, String> {
     s.parse()
@@ -268,14 +382,19 @@ fn format_duration(duration: Duration) -> String {
 fn print_frame(frame: &scheduling::FrameReport) {
     match &frame.result {
         Ok(t) => eprintln!(
-            "{} -> {}\n\tdecode: {} | demosaic: {} | color: {} | encode: {} | total: {}",
+            "{} -> {}\n\tdecode: {} | demosaic: {} | highlights: {} | color: {} | encode: {} | total: {}",
             frame.job.input.display(),
             frame.job.output.display(),
             format_duration(t.decode),
             format_duration(t.demosaic),
+            t.highlight
+                .map(format_duration)
+                .unwrap_or_else(|| "fused/bypass".into()),
             format_duration(t.color),
             format_duration(t.encode),
-            format_duration(t.decode + t.demosaic + t.color + t.encode)
+            format_duration(
+                t.decode + t.demosaic + t.highlight.unwrap_or_default() + t.color + t.encode
+            )
         ),
         Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input.display()),
     }
@@ -381,6 +500,54 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn summary_reports_success_averages_failures_and_zero_success() {
+        let job = scheduling::Job {
+            input: "/fixtures/bad.raw".into(),
+            output: "/outputs/bad.exr".into(),
+        };
+        let report = scheduling::BatchReport {
+            frames: vec![
+                scheduling::FrameReport {
+                    index: 0,
+                    job: job.clone(),
+                    result: Ok(scheduling::Timings {
+                        decode: Duration::from_secs(1),
+                        encode: Duration::from_secs(2),
+                        highlight: Some(Duration::from_millis(500)),
+                        ..Default::default()
+                    }),
+                },
+                scheduling::FrameReport {
+                    index: 1,
+                    job,
+                    result: Err(anyhow::anyhow!("memory test error")),
+                },
+            ],
+            elapsed: Duration::from_secs(4),
+            peak_reserved_bytes: 1024 * 1024,
+            peak_inflight: 2,
+        };
+        let text = batch_summary(&report, 3, 2 * 1024 * 1024);
+        for expected in [
+            "1 frames; 1 failed; 3 skipped",
+            "wall time / encoded frame: 4.000s",
+            "Average frame processing: 3.500s",
+            "highlights: 500.000ms",
+            "peak 1.0 MiB / 2.0 MiB",
+            "/fixtures/bad.raw",
+            "memory test error",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        let report = scheduling::BatchReport {
+            frames: Vec::new(),
+            ..report
+        };
+        let text = batch_summary(&report, 0, 0);
+        assert!(!text.contains("NaN") && !text.contains("Average frame"));
+    }
+
     #[test]
     fn duration_units_change_at_one_second() {
         assert_eq!(format_duration(Duration::ZERO), "0.000ms");
@@ -630,5 +797,43 @@ mod tests {
         assert!(text.contains("-h, --highlight") && text.contains("--help"));
         assert!(!text.contains("-h, --help"));
         assert!(!text.contains("(camera native RGB)") && !text.contains("(DaVinci"));
+    }
+    #[test]
+    fn minrest_defaults_budgets_and_method_specific_validation() {
+        let cli = Cli::try_parse_from(["vkdemosaic", "test.dng"]).unwrap();
+        assert_eq!(cli.highlight, "minrest");
+        let settings = highlight_settings(&cli).unwrap();
+        assert_eq!(settings.max_iterations, 8);
+        assert_eq!(settings.tolerance, 0.0001);
+        assert_eq!(settings.edge_floor, 0.01);
+        let cli = Cli::try_parse_from([
+            "vkdemosaic",
+            "--highlight-iterations",
+            "24",
+            "--highlight-tolerance",
+            "0.001",
+            "--highlight-edge-floor",
+            "0.02",
+            "test.dng",
+        ])
+        .unwrap();
+        let settings = highlight_settings(&cli).unwrap();
+        assert_eq!(settings.max_iterations, 24);
+        assert_eq!(settings.tolerance, 0.001);
+        assert_eq!(settings.edge_floor, 0.02);
+        for args in [
+            vec![
+                "vkdemosaic",
+                "-h",
+                "off",
+                "--highlight-iterations",
+                "8",
+                "test.dng",
+            ],
+            vec!["vkdemosaic", "--highlight-tolerance", "0", "test.dng"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(highlight_settings(&cli).is_err());
+        }
     }
 }

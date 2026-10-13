@@ -229,6 +229,13 @@ impl MemoryLimitedBackend<'_> {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
+    fn solve_minrest(
+        &self,
+        system: &crate::highlight::minrest::solver::System,
+        settings: crate::highlight::minrest::Settings,
+    ) -> Result<Vec<f32>> {
+        self.inner.solve_minrest(system, settings)
+    }
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -367,18 +374,6 @@ impl MemoryLimitedBackend<'_> {
             let result = match current {
                 Plan::Full(_) => render(input),
                 Plan::Tiles(layout, _) => {
-                    eprintln!(
-                        "{} {} tiling: {}x{} interiors, {} pixel halo; {} tiles, {:.1}% extra pixels",
-                        self.inner.name(),
-                        algorithm.name(),
-                        layout.interior.width,
-                        layout.interior.height,
-                        layout.halo,
-                        layout.tile_count(),
-                        100.0
-                            * (layout.processed_pixels() as f64 / input.size().pixels() as f64
-                                - 1.0)
-                    );
                     next_side = layout
                         .interior
                         .width

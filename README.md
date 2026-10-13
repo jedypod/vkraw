@@ -164,7 +164,7 @@ colliding new outputs are an error. Distinct source folders with the same root
 name require separate runs or distinct names.
 
 Each completion prints source and destination on one line, then `|`-separated
-processing times (`decode: … | demosaic: … | color: … | encode: … | total: …`)
+processing times (`decode: … | demosaic: … | highlights: … | color: … | encode: … | total: …`)
 on the next. Failed frames print warnings and other frames
 continue; the batch exits with failure if any frame fails. Ctrl-C cancels
 between stages.
@@ -172,7 +172,7 @@ between stages.
 ## Processing
 
 Decode and linearization → black subtraction and normalization → interpolation
-transfer → demosaic → inverse transfer → white balance → highlights → output gamut.
+minrest highlight restore → transfer → demosaic → inverse transfer → white balance → output gamut. Alternative RGB highlight methods run after white balance.
 With `--highlight opposed`, highlight reconstruction runs on normalized linear
 Bayer data before the interpolation transfer, and the RGB highlight stage is bypassed.
 Pixel buffers, GPU arithmetic and transfer evaluation use float32. CPU guided
@@ -216,8 +216,9 @@ It needs no input files and exits without converting frames.
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
 uses CPU. All six algorithms support bounded halo tiling. GPU processing uses
 one Bayer upload and one RGB readback per frame or tile. GPU transfers share
-that submission. White balance, highlights, gamut conversion and EXR encoding
-run on CPU. [Tiling](docs/TILING.md) describes memory accounting and limitations.
+that submission. White balance, gamut conversion and EXR encoding run on CPU. The default
+minrest method prepares compact ratio graphs on CPU and solves them on Vulkan
+when selected; it adds one compact upload/readback phase per repaired color field. [Tiling](docs/TILING.md) describes memory accounting and limitations.
 
 `-w` / `--white-balance` defaults to `camera`, using the recorded camera setting.
 Use `-w none` to disable it, `-w '2 1 1.5'` or `-w 2,1,1.5` for RGB gains,
@@ -226,14 +227,23 @@ Kelvin; temperature accepts 2000–50000 K, and `k` or `K` is optional. Explicit
 gains must be finite and positive and normalize green to one. Quote gains
 separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
 white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
-ART Blend highlight reconstruction defaults on; `-h off` (`--highlight off`) disables it.
-Use `--highlight opposed` for darktable's **inpaint opposed** method on linear
-Bayer data before demosaicing. It estimates clipped samples from opposing color
-channels and nearby unclipped chrominance, using the selected white balance for
-the estimate. Demosaicing then receives repaired camera-space samples. This CPU
-stage works with either CPU or Vulkan demosaicing; its time is included in
-`color`. See [highlight reconstruction](docs/HIGHLIGHTS.md) for source parity,
-memory use and limitations.
+`-h minrest` / `--highlight minrest` is the default: restore highlights on
+linear Bayer data using aligned MINRGB tonality and guided harmonic ratios,
+including one shared green field. Defaults are eight iterations per color field
+and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
+and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
+apply only to minrest. `--highlight-edge-floor` sets its minimum edge
+conductance (default 0.01; valid range greater than zero through one).
+MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
+return the best finite estimate.
+
+`-h off` disables reconstruction, `-h blend` selects ART Blend after demosaicing
+and white balance, and `-h opposed` selects darktable's CPU Bayer method.
+The separate `highlights` timer measures Bayer preparation, solve and writeback;
+it is not added to `color` again. Fused RGB methods show `fused/bypass`, preserving
+their single color-processing pass. Bayer export still bypasses reconstruction.
+See [highlight reconstruction](docs/HIGHLIGHTS.md) for the model, settings,
+CPU/Vulkan behavior and limits.
 
 ## Gamuts and metadata
 

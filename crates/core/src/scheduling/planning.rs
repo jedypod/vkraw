@@ -32,6 +32,7 @@ pub(super) struct FrameResourcePlan<'a> {
     settings: ExrSettings,
     schedule: &'a ScheduleOptions,
     overlap: usize,
+    automatic_blocks: bool,
 }
 
 impl<'a> FrameResourcePlan<'a> {
@@ -45,6 +46,11 @@ impl<'a> FrameResourcePlan<'a> {
         backend: &dyn ComputeBackend,
     ) -> Result<Self> {
         let overlap = frame_count.min(schedule.max_inflight);
+        let automatic_blocks = settings.parallel_blocks.is_none();
+        // Admit known dimensions without speculative full-sensor graph scratch.
+        // After decode, the sole producer grows this lease to the measured bound
+        // before queueing processing. Other frames may finish during that wait.
+        let scratch = (options.cfa.is_none() && options.highlight.name() == "minrest").then_some(0);
         let Some(size) = probed_size else {
             return Ok(Self {
                 requirement: DecodeRequirement {
@@ -61,10 +67,17 @@ impl<'a> FrameResourcePlan<'a> {
                 settings: settings.clone(),
                 schedule,
                 overlap,
+                automatic_blocks,
             });
         };
         let (settings, total_bytes) = resolve_frame_settings(
-            size, file_bytes, options, settings, schedule, overlap, backend,
+            size,
+            file_bytes,
+            options,
+            settings,
+            schedule,
+            backend,
+            ReservationSizing { overlap, scratch },
         )?;
         let shared_workspace_bytes = if options.cfa.is_some() {
             0
@@ -80,6 +93,7 @@ impl<'a> FrameResourcePlan<'a> {
                     file_bytes,
                     options,
                     &minimum_codec,
+                    scratch,
                 )?),
             };
             limited
@@ -98,6 +112,7 @@ impl<'a> FrameResourcePlan<'a> {
             settings,
             schedule,
             overlap,
+            automatic_blocks,
         })
     }
 
@@ -107,11 +122,41 @@ impl<'a> FrameResourcePlan<'a> {
 
     /// Requery the live backend using decoded dimensions. The scheduler must
     /// apply any reservation target successfully before queueing processing.
+    #[cfg(test)]
     pub(super) fn after_decode(
         self,
         actual_size: Size,
         admitted_total: usize,
         backend: &dyn ComputeBackend,
+    ) -> Result<ProcessingResources> {
+        let scratch =
+            (self.options.cfa.is_none() && self.options.highlight.name() == "minrest").then_some(0);
+        self.after_decode_with_scratch(actual_size, admitted_total, backend, scratch)
+    }
+
+    pub(super) fn after_decode_raw(
+        self,
+        frame: &crate::raw::RawFrame,
+        admitted_total: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<ProcessingResources> {
+        let scratch = if self.options.cfa.is_none() && self.options.highlight.name() == "minrest" {
+            Some(crate::highlight::minrest::scratch_bytes(
+                &frame.mosaic,
+                frame.clipping,
+            )?)
+        } else {
+            None
+        };
+        self.after_decode_with_scratch(frame.mosaic.size(), admitted_total, backend, scratch)
+    }
+
+    fn after_decode_with_scratch(
+        self,
+        actual_size: Size,
+        admitted_total: usize,
+        backend: &dyn ComputeBackend,
+        scratch: Option<usize>,
     ) -> Result<ProcessingResources> {
         // Unknown-size admission may have granted less than the startup
         // ceiling. Resolve automatic codec blocks and tiles inside that lease.
@@ -124,23 +169,42 @@ impl<'a> FrameResourcePlan<'a> {
             },
             ..self.schedule.clone()
         };
+        let mut requested = self.settings.clone();
+        let mut schedule = schedule;
+        if scratch.is_some() && self.automatic_blocks {
+            // A graph discovered after decode may need fewer codec workers.
+            // Preserve the initial cap, but allow automatic mode to shrink it.
+            schedule.threads = schedule
+                .threads
+                .min(requested.parallel_blocks.unwrap_or(schedule.threads));
+            requested.parallel_blocks = None;
+        }
         let (settings, actual) = resolve_frame_settings(
             actual_size,
             self.file_bytes,
             self.options,
-            &self.settings,
+            &requested,
             &schedule,
-            self.overlap,
             backend,
+            ReservationSizing {
+                overlap: self.overlap,
+                scratch,
+            },
         )?;
         ensure!(
-            actual <= admitted_total,
+            scratch.is_some() && !self.requirement.exclusive || actual <= admitted_total,
             "decoded frame requires {}; admitted estimate was {}",
             format_bytes(actual),
             format_bytes(admitted_total)
         );
-        let overhead = overhead(actual_size, self.file_bytes, self.options, &settings)?;
-        let reservation_target = if self.requirement.exclusive {
+        let overhead = overhead(
+            actual_size,
+            self.file_bytes,
+            self.options,
+            &settings,
+            scratch,
+        )?;
+        let reservation_target = if self.requirement.exclusive || scratch.is_some() {
             let limited = MemoryLimitedBackend {
                 inner: backend,
                 workspace_limit: actual.saturating_sub(overhead),
@@ -186,6 +250,16 @@ pub(super) fn estimate(
     settings: &ExrSettings,
     backend: &dyn ComputeBackend,
 ) -> Result<usize> {
+    estimate_with_scratch(size, file_bytes, options, settings, backend, None)
+}
+fn estimate_with_scratch(
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    backend: &dyn ComputeBackend,
+    scratch: Option<usize>,
+) -> Result<usize> {
     let working = if options.cfa.is_some() {
         size.pixels()
             .checked_mul(4)
@@ -193,7 +267,7 @@ pub(super) fn estimate(
     } else {
         backend.working_bytes(size, options.algorithm)?
     };
-    overhead(size, file_bytes, options, settings)?
+    overhead(size, file_bytes, options, settings, scratch)?
         .checked_add(working)
         .context("resource estimate overflows")
 }
@@ -203,6 +277,7 @@ fn overhead(
     file_bytes: usize,
     options: &DevelopOptions,
     settings: &ExrSettings,
+    scratch: Option<usize>,
 ) -> Result<usize> {
     // Decoder storage, transfer/highlight scratch, compressed source, codec
     // and metadata allowances. Mosaic/RGB/algorithm workspace is separate.
@@ -212,7 +287,11 @@ fn overhead(
         options
             .demosaic_transfer
             .scratch_bytes_per_pixel()
-            .checked_add(options.highlight.requirements().scratch_bytes_per_pixel)
+            .checked_add(if scratch.is_some() {
+                0
+            } else {
+                options.highlight.requirements().scratch_bytes_per_pixel
+            })
             .context("scratch overflow")?
     };
     let per_pixel = 4usize.checked_add(extra).context("scratch overflow")?;
@@ -226,6 +305,7 @@ fn overhead(
         .allowance(size, settings.block_limit(size, threads)?)?;
     size.pixels()
         .checked_mul(per_pixel)
+        .and_then(|n| n.checked_add(scratch.unwrap_or(0)))
         .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
         .and_then(|n| n.checked_add(codec_bytes))
         .and_then(|n| n.checked_add(8 * 1024 * 1024))
@@ -234,15 +314,20 @@ fn overhead(
 // Keep up to three stages overlapped when the budget permits. Automatic mode
 // spends the remaining per-frame allowance on compression workers. Explicit
 // limits are capped to available work/workers, but never reduced for the budget.
+struct ReservationSizing {
+    overlap: usize,
+    scratch: Option<usize>,
+}
 fn resolve_frame_settings(
     size: Size,
     file_bytes: usize,
     options: &DevelopOptions,
     settings: &ExrSettings,
     schedule: &ScheduleOptions,
-    overlap: usize,
     backend: &dyn ComputeBackend,
+    sizing: ReservationSizing,
 ) -> Result<(ExrSettings, usize)> {
+    let ReservationSizing { overlap, scratch } = sizing;
     let limit = settings.block_limit(size, schedule.threads)?;
     let mut resolved = settings.clone();
     resolved.parallel_blocks = Some(1);
@@ -257,9 +342,10 @@ fn resolve_frame_settings(
             file_bytes,
             options,
             &workspace_settings,
+            scratch,
         )?),
     };
-    let minimum = estimate(size, file_bytes, options, &resolved, &backend)?;
+    let minimum = estimate_with_scratch(size, file_bytes, options, &resolved, &backend, scratch)?;
     let blocks = if settings.parallel_blocks.is_some() {
         limit
     } else {
