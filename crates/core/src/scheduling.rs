@@ -496,6 +496,7 @@ fn run_with_progress_and_probe(
                             *pattern,
                             *matrix,
                             frame.crop,
+                            frame.orientation,
                             &frame_settings,
                             &frame.metadata,
                             frame.output_gamut.as_ref(),

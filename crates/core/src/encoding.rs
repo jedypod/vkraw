@@ -198,7 +198,7 @@ fn set_chromaticities(attributes: &mut ImageAttributes, gamut: Option<&Gamut>) {
 /// CFA export as RGB: each Bayer site is written as its CFA color's column of
 /// `matrix` (the camera-to-output transform) times the sample, so the default
 /// identity leaves the other two channels zero. `pattern` is relative to the
-/// plane origin.
+/// plane origin. Crop and orientation are applied as in [`write`].
 #[allow(clippy::too_many_arguments)]
 pub fn write_bayer(
     path: &Path,
@@ -206,11 +206,13 @@ pub fn write_bayer(
     pattern: BayerPattern,
     matrix: Matrix,
     crop: Rect,
+    orientation: Orientation,
     settings: &ExrSettings,
     metadata: &Metadata,
     gamut: Option<&Gamut>,
 ) -> Result<()> {
     crop.validate(plane.size())?;
+    ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
     let matrix = matrix.map(|row| row.map(|v| v as f32));
     let site = |x: usize, y: usize| {
         let (c, v) = (pattern.channel(x, y), plane.get(x, y));
@@ -224,14 +226,18 @@ pub fn write_bayer(
         }),
         "CFA sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
-    let size = Size::new(crop.width, crop.height)?;
+    let crop_size = Size::new(crop.width, crop.height)?;
+    let size = orientation.output_size(crop_size);
     let channels = SpecificChannels::new(
         (
             ChannelDescription::named("R", settings.sample_type.exr()),
             ChannelDescription::named("G", settings.sample_type.exr()),
             ChannelDescription::named("B", settings.sample_type.exr()),
         ),
-        |p: Vec2<usize>| site(crop.x + p.x(), crop.y + p.y()),
+        |p: Vec2<usize>| {
+            let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
+            site(crop.x + x, crop.y + y)
+        },
     );
     let mut output = Image::from_layer(Layer::new(
         (size.width, size.height),

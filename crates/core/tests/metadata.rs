@@ -107,6 +107,7 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
                 *pattern,
                 *matrix,
                 frame.crop,
+                frame.orientation,
                 &settings,
                 &frame.metadata,
                 frame.output_gamut.as_ref(),

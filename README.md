@@ -283,13 +283,14 @@ standard EXR chromaticities.
 
 `--cfa N` exports the CFA as an RGB EXR instead of demosaicing: each sensor site
 is written to its CFA color channel (for RGGB, the R, G and B grids) and the other
-channels are zero there. It bypasses demosaic, retains sensor orientation and
-records the cropped CFA phase; crop modes apply. `N` selects how far the
-pipeline runs, each level adding to the previous:
+channels are zero there. It bypasses demosaic; crop and EXIF orientation are
+applied exactly as for demosaiced output, and the `cfa-pattern` metadata records
+the CFA phase of the cropped, oriented image. `N` selects how far the pipeline
+runs, each level adding to the previous:
 
 | N | Output |
 | - | ------ |
-| 1 | Raw sensor values as decoded (use `--sample-type float` to keep integers above 2048 exact) |
+| 1 | Raw sensor values as decoded, divided by the largest white level so they are floats near 0–1; the black level is kept and the divisor is recorded in `raw-linearization` |
 | 2 | Black-subtracted and normalized (default for a bare `--cfa`) |
 | 3 | As 2, with white balance (`-w`, default `camera`; Kelvin takes `--tint`) |
 | 4 | As 3, with gamut conversion (`-g`) |

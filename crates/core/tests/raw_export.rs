@@ -6,7 +6,7 @@ use vkdemosaic_core::{
     color::{camera::WhiteBalance, gamut::Gamut, matrix::IDENTITY},
     develop::{self, CfaMode, CropMode, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
-    image::{BayerImage, BayerPattern, Interpolation, Plane, Rect, RgbImage, Size},
+    image::{BayerImage, BayerPattern, Interpolation, Orientation, Plane, Rect, RgbImage, Size},
     raw,
 };
 struct UnusedBackend;
@@ -29,7 +29,7 @@ impl ComputeBackend for UnusedBackend {
     }
 }
 #[test]
-fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
+fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("fixture.DNG");
     std::fs::write(&source, dng::fixture()).unwrap();
@@ -47,16 +47,12 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                 ..Default::default()
             };
             let frame = develop::develop(raw, &options, &UnusedBackend).unwrap();
-            assert_eq!(frame.orientation.0, 1);
+            assert_eq!(frame.orientation.0, 6);
             assert_eq!(frame.metadata["source-orientation"], "6");
-            assert_eq!(
-                frame.metadata["cfa-pattern"],
-                if matches!(crop, CropMode::Full) {
-                    "BGGR"
-                } else {
-                    "RGGB"
-                }
-            );
+            let output_pattern = BayerPattern::ALL
+                .into_iter()
+                .find(|p| p.name() == frame.metadata["cfa-pattern"])
+                .unwrap();
             assert!(frame.demosaic_time.is_zero() && frame.color_time.is_zero());
             let DevelopedPixels::Bayer {
                 plane,
@@ -88,6 +84,7 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                     pattern,
                     matrix,
                     frame.crop,
+                    frame.orientation,
                     &settings,
                     &frame.metadata,
                     frame.output_gamut.as_ref(),
@@ -114,13 +111,20 @@ fn bayer_bypasses_color_and_backend_and_keeps_sensor_coordinates() {
                         }
                     })
                     .collect();
-                for y in 0..frame.crop.height {
-                    for x in 0..frame.crop.width {
-                        let v = plane.get(x + frame.crop.x, y + frame.crop.y);
-                        let site = pattern.channel(x + frame.crop.x, y + frame.crop.y);
+                let crop_size = Size::new(frame.crop.width, frame.crop.height).unwrap();
+                let out = frame.orientation.output_size(crop_size);
+                assert_eq!(decoded.layer_data.size.x(), out.width);
+                for y in 0..out.height {
+                    for x in 0..out.width {
+                        let (sx, sy) = frame.orientation.source_pixel(x, y, crop_size);
+                        let (sx, sy) = (sx + frame.crop.x, sy + frame.crop.y);
+                        let v = plane.get(sx, sy);
+                        let site = pattern.channel(sx, sy);
+                        // The recorded pattern describes the oriented output.
+                        assert_eq!(output_pattern.channel(x, y), site);
                         for (slot, channel) in [(2, 0), (1, 1), (0, 2)] {
                             // Channels are stored alphabetically: B, G, R.
-                            let got = values[slot][y * frame.crop.width + x];
+                            let got = values[slot][y * out.width + x];
                             let expected = if channel != site {
                                 0.
                             } else if sample_type == ExrSampleType::Half {
@@ -189,6 +193,7 @@ fn half_storage_requires_finite_range() {
             BayerPattern::Rggb,
             IDENTITY,
             Rect::full(plane.size()),
+            Orientation(1),
             &ExrSettings::default(),
             &Metadata::new(),
             None
@@ -202,6 +207,7 @@ fn half_storage_requires_finite_range() {
         BayerPattern::Rggb,
         IDENTITY,
         Rect::full(plane.size()),
+        Orientation(1),
         &ExrSettings {
             sample_type: ExrSampleType::Float,
             compression: ExrCompression::Zip,
@@ -213,7 +219,7 @@ fn half_storage_requires_finite_range() {
     .unwrap();
 }
 #[test]
-fn cfa_mode_one_keeps_raw_values_and_mode_four_applies_the_gamut_matrix() {
+fn cfa_mode_one_scales_raw_values_by_white_level_and_mode_four_applies_the_gamut_matrix() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("fixture.DNG");
     std::fs::write(&source, dng::fixture()).unwrap();
@@ -238,6 +244,13 @@ fn cfa_mode_one_keeps_raw_values_and_mode_four_applies_the_gamut_matrix() {
     {
         assert!((r - (n * scale + black)).abs() < 1e-2 * scale.max(1.));
     }
+    // Raw codes are divided by the white level, keeping the black offset.
+    let white = raw_frame.white_level;
+    assert_eq!(white, 8191.);
+    assert!(raw_frame.mosaic.samples().iter().all(|&v| {
+        let code = v * white;
+        v >= 0. && (code - code.round()).abs() < 1e-3
+    }));
     let options = DevelopOptions {
         cfa: Some(CfaMode::Raw),
         crop: CropMode::Full,
@@ -246,6 +259,7 @@ fn cfa_mode_one_keeps_raw_values_and_mode_four_applies_the_gamut_matrix() {
     let expected = raw_frame.mosaic.samples().to_vec();
     let frame = develop::develop(raw_frame, &options, &UnusedBackend).unwrap();
     assert_eq!(frame.metadata["bayer"], "raw");
+    assert!(frame.metadata["raw-linearization"].contains(&format!("white level {white}")));
     let DevelopedPixels::Bayer { plane, matrix, .. } = frame.pixels else {
         panic!("expected Bayer")
     };
