@@ -60,12 +60,21 @@ pub trait HighlightReconstruction: Send + Sync {
     fn compile_pixel(&self, _: [f32; 3]) -> Result<Option<PixelHighlight>> {
         Ok(None)
     }
+    /// Whether any RGB stage after demosaicing is pointwise, so tiled frames
+    /// can finish colour per tile. Methods that always reconstruct the Bayer
+    /// mosaic have no RGB stage and return true.
+    fn pointwise_rgb(&self) -> bool {
+        self.compile_pixel([1.; 3])
+            .is_ok_and(|pixel| pixel.is_some())
+    }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PixelHighlight {
     thresholds: Option<Thresholds>,
 }
 impl PixelHighlight {
+    /// Leaves every pixel unchanged.
+    pub const IDENTITY: Self = Self { thresholds: None };
     /// True when the pointwise stage leaves every pixel unchanged.
     pub fn is_identity(self) -> bool {
         self.thresholds.is_none()

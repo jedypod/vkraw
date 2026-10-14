@@ -139,16 +139,19 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
+    // Float samples keep f32 tiles, whose buffers this arithmetic assumes.
     let settings = ExrSettings {
         compression: ExrCompression::Zips,
         parallel_blocks: Some(2),
+        sample_type: crate::encoding::ExrSampleType::Float,
         ..Default::default()
     };
     // The two-block frame plus 24,576 bytes: less than DWI's 32,768-byte
     // full-frame scratch, but enough for smaller halo tiles. One block leaves
     // room for the full frame.
     let schedule = ScheduleOptions {
-        memory_limit: host_bytes(size, 100, &options, &settings, None).unwrap() + 24_576,
+        memory_limit: host_bytes(size, 100, &options, &settings, None, Output::F32).unwrap()
+            + 24_576,
         threads: 2,
         ..Default::default()
     };
@@ -491,7 +494,7 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
             parallel_blocks: Some(blocks),
             ..settings.clone()
         };
-        host_bytes(size, file, &options, &settings, None).unwrap()
+        host_bytes(size, file, &options, &settings, None, Output::F32).unwrap()
     };
     // Encoding is the largest phase from two blocks on, so each block adds
     // its codec allowance.
@@ -521,8 +524,20 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
     // A budget just below the full-frame minimum now tiles demosaic
     // scratch instead of rejecting a frame that can fit smaller work.
     assert!(bytes <= schedule.memory_limit);
-    // Without any workspace beyond the frame's own phases, nothing fits.
-    schedule.memory_limit = host(1);
+    // Without any workspace beyond the frame's own phases, nothing fits: not
+    // even half tiles, whose phases hold binary16 RGB.
+    schedule.memory_limit = host_bytes(
+        size,
+        file,
+        &options,
+        &ExrSettings {
+            parallel_blocks: Some(1),
+            ..settings.clone()
+        },
+        None,
+        Output::HalfTiles,
+    )
+    .unwrap();
     let (_, bytes) =
         resolve_plan(size, file, &options, &settings, &schedule, 4, &CpuBackend).unwrap();
     assert!(bytes > schedule.memory_limit);
@@ -608,7 +623,7 @@ fn minrest_known_frame_refines_the_lease_from_measured_scratch() {
     // it is not added to the demosaic or encode storage released before it.
     assert_eq!(
         target.total_bytes,
-        host_bytes(size, 100, &options, &settings, Some(scratch)).unwrap()
+        host_bytes(size, 100, &options, &settings, Some(scratch), Output::F32).unwrap()
             + initial.shared_workspace_bytes
     );
     assert!(target.total_bytes > initial.total_bytes);
@@ -651,7 +666,7 @@ fn infeasible_frames_report_a_sufficient_tiled_floor() {
         .decode_requirement()
         .total_bytes
     };
-    let limit = 256 * 1024 * 1024;
+    let limit = 128 * 1024 * 1024;
     let floor = plan(limit);
     let untiled = estimate(
         size,
@@ -670,7 +685,7 @@ fn infeasible_frames_report_a_sufficient_tiled_floor() {
     assert_eq!(
         super::super::floor_error("frame", floor, limit),
         format!(
-            "frame needs at least {} of memory; memory limit is 256M",
+            "frame needs at least {} of memory; memory limit is 128M",
             format_bytes(floor)
         )
     );
@@ -690,8 +705,9 @@ fn sequential_phases_reserve_their_largest_not_their_sum() {
         parallel_blocks: Some(1),
         ..Default::default()
     };
-    let host = |scratch| host_bytes(size, file, &options, &settings, Some(scratch)).unwrap();
-    let buffers = frame_buffers(size).unwrap();
+    let host =
+        |scratch| host_bytes(size, file, &options, &settings, Some(scratch), Output::F32).unwrap();
+    let buffers = Output::F32.frame_buffers(size).unwrap();
     // The demosaic phase (mosaic and RGB) is the largest.
     assert_eq!(host(0), buffers + FIXED_BYTES);
     // A 247 MB measured graph still fits inside that phase.
@@ -699,4 +715,42 @@ fn sequential_phases_reserve_their_largest_not_their_sum() {
     // A larger graph sets the Bayer phase: the mosaic plus the graph.
     let large = 400_000_000;
     assert_eq!(host(large), size.pixels() * 4 + large + FIXED_BYTES);
+}
+
+#[test]
+fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
+    let size = Size::new(6064, 4042).unwrap();
+    let file = 26 * 1024 * 1024;
+    let mut options = DevelopOptions {
+        algorithm: &crate::algorithms::MLRI,
+        highlight: std::sync::Arc::new(highlight::OFF),
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let host = |output| host_bytes(size, file, &options, &settings, None, output).unwrap();
+    // Decoding (sensor samples, mosaic and source) now outgrows demosaic's
+    // mosaic and half RGB; both are below f32 RGB's demosaic phase.
+    let pixels = size.pixels();
+    assert_eq!(host(Output::HalfTiles), pixels * 8 + 2 * file + FIXED_BYTES);
+    assert_eq!(host(Output::F32), pixels * 16 + FIXED_BYTES);
+    // A budget the f32 frame cannot meet tiles in binary16 instead.
+    let total = host(Output::HalfTiles) + 64 * 1024 * 1024;
+    let limited =
+        limited_backend(&CpuBackend, total, size, file, &options, &settings, None).unwrap();
+    assert!(limited.writes_half_tiles(size, options.algorithm).unwrap());
+    assert_eq!(output(size, &options, &limited).unwrap(), Output::HalfTiles);
+    let workspace = shared_workspace(size, &options, &limited, Output::HalfTiles).unwrap();
+    assert!(workspace > 0 && host(Output::HalfTiles) + workspace <= total);
+    // Float samples, and RGB highlight stages that are not pointwise, keep f32.
+    let float = ExrSettings {
+        sample_type: crate::encoding::ExrSampleType::Float,
+        ..settings.clone()
+    };
+    assert!(!half_tiles(&options, &float));
+    assert!(half_tiles(&options, &settings));
+    options.highlight = std::sync::Arc::new(crate::highlight::MINREST);
+    assert!(half_tiles(&options, &settings));
 }

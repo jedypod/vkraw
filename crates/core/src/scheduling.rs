@@ -539,16 +539,23 @@ fn run_with_progress_and_probe(
         scope.spawn(move || {
             for (index, job, frame, lease, decode_time, resources, highlights) in decoded_rx {
                 let workspace_limit = resources.processing_allowance;
+                let half_tiles = resources.half_tile_allowance;
                 let frame_settings = resources.settings;
                 let developed = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
-                    backend.trim_workspace(workspace_limit, frame.mosaic.size());
+                    // Retained storage must fit the workspace of either output.
+                    let size = frame.mosaic.size();
+                    let trim = half_tiles.map_or(workspace_limit, |half| {
+                        workspace_limit.min(half.saturating_add(size.pixels() * 6))
+                    });
+                    backend.trim_workspace(trim, size);
                     budget.retain_cache(backend.cached_workspace_bytes(), || {
                         backend.release_workspace()
                     });
                     let limited = MemoryLimitedBackend {
                         inner: backend,
                         workspace_limit,
+                        half_tiles,
                     };
                     let developed = pool.install(|| {
                         develop::develop_prepared(

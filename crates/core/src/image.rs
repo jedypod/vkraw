@@ -121,6 +121,9 @@ impl Plane {
     pub fn data_mut(&mut self) -> &mut [f32] {
         &mut self.data
     }
+    pub fn into_data(self) -> Vec<f32> {
+        self.data
+    }
     pub fn get(&self, x: usize, y: usize) -> f32 {
         self.data[y * self.size.width + x]
     }
@@ -227,6 +230,9 @@ impl HalfRgbImage {
     }
     pub fn planes(&self) -> &[Vec<u16>; 3] {
         &self.planes
+    }
+    pub fn into_planes(self) -> [Vec<u16>; 3] {
+        self.planes
     }
     pub fn get(&self, x: usize, y: usize) -> [u16; 3] {
         let i = y * self.size.width + x;

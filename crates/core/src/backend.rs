@@ -68,9 +68,10 @@ pub trait ComputeBackend: Send + Sync {
     /// Linear Bayer to half-float output RGB, fusing the pointwise colour
     /// step: demosaic transfer, demosaic, inverse transfer, `color`, then EXR
     /// binary16 rounding. Callers use it only when the RGB highlight stage is
-    /// an identity. Samples must be finite and within the binary16 range, or
+    /// pointwise; a backend that fuses only an identity highlight returns None
+    /// for others. Samples must be finite and within the binary16 range, or
     /// the call fails with the same errors as the host path. None requests the
-    /// ordinary f32 path, which also handles tiling and CPU fallback.
+    /// ordinary f32 path, which also handles whole-frame CPU fallback.
     fn try_develop_half(
         &self,
         _: &dyn DemosaicAlgorithm,
