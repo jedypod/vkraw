@@ -33,6 +33,10 @@ impl ComputeBackend for HalfBackend {
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
     ) -> anyhow::Result<Option<HalfRgbImage>> {
+        // Like the device, fuse only white balance and gamut.
+        if !color.highlight.is_identity() {
+            return Ok(None);
+        }
         self.calls.fetch_add(1, Ordering::Relaxed);
         *self.color.lock().unwrap() = Some(*color);
         let encoded = vkdemosaic_core::transfer::encode_bayer(

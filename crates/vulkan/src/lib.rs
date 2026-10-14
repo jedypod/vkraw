@@ -768,7 +768,8 @@ impl ComputeBackend for VulkanBackend {
         curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
         color: &PixelColor,
     ) -> Result<Option<HalfRgbImage>> {
-        if !self.supports_transfer(algorithm, curve) {
+        // The device fuses white balance and gamut, not highlight thresholds.
+        if !self.supports_transfer(algorithm, curve) || !color.highlight.is_identity() {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -1013,11 +1014,8 @@ impl ComputeBackend for AutoBackend {
                     let tiled =
                         gpu.working_bytes(input.size(), algorithm)
                             .and_then(|workspace_limit| {
-                                MemoryLimitedBackend {
-                                    inner: gpu,
-                                    workspace_limit,
-                                }
-                                .retry_tiled_with_transfer(algorithm, input, curve)
+                                MemoryLimitedBackend::new(gpu, workspace_limit)
+                                    .retry_tiled_with_transfer(algorithm, input, curve)
                             });
                     if let Ok(output) = tiled {
                         return Ok(Some(output));
@@ -1151,11 +1149,8 @@ impl ComputeBackend for AutoBackend {
                         gpu.release_workspace();
                         let tiled = gpu.working_bytes(input.size(), algorithm).and_then(
                             |workspace_limit| {
-                                MemoryLimitedBackend {
-                                    inner: gpu,
-                                    workspace_limit,
-                                }
-                                .retry_tiled(algorithm, input)
+                                MemoryLimitedBackend::new(gpu, workspace_limit)
+                                    .retry_tiled(algorithm, input)
                             },
                         );
                         if let Ok(out) = tiled {
@@ -1190,6 +1185,7 @@ mod tests {
         algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
         develop::DevelopOptions,
         encoding::ExrSettings,
+        highlight::PixelHighlight,
         image::BayerPattern,
         scheduling,
         transfer::{self, DemosaicTransfer, LINEAR, SRGB},
@@ -1290,10 +1286,7 @@ mod tests {
                 let full =
                     scheduling::estimate(size, 59_213_910, &options, &settings, &backend).unwrap();
                 let overhead = full - backend.working_bytes(size, algorithm).unwrap();
-                let tiled = MemoryLimitedBackend {
-                    inner: &backend,
-                    workspace_limit: limit - overhead,
-                };
+                let tiled = MemoryLimitedBackend::new(&backend, limit - overhead);
                 let reserved =
                     scheduling::estimate(size, 59_213_910, &options, &settings, &tiled).unwrap();
                 assert!(
@@ -1385,10 +1378,7 @@ mod tests {
                             .validate_frame(size, algorithm)
                             .is_err()
                     );
-                    let tiled = MemoryLimitedBackend {
-                        inner: &auto,
-                        workspace_limit: 16 * 1024 * 1024,
-                    };
+                    let tiled = MemoryLimitedBackend::new(&auto, 16 * 1024 * 1024);
                     let actual = tiled.demosaic(algorithm, &input).unwrap();
                     assert_eq!(auto.name(), "gpu");
                     let (actual, expected) = (
@@ -1417,10 +1407,7 @@ mod tests {
         auto.gpu.as_mut().unwrap().memory_limit = Some(1);
         let size = Size::new(5, 5).unwrap();
         let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
-        let limited = MemoryLimitedBackend {
-            inner: &auto,
-            workspace_limit: 1024 * 1024,
-        };
+        let limited = MemoryLimitedBackend::new(&auto, 1024 * 1024);
         let actual = limited.demosaic(&RI, &input).unwrap();
         assert_eq!(auto.name(), "cpu");
         assert_eq!(actual.get(2, 2), [0.5; 3]);
@@ -1670,6 +1657,7 @@ mod tests {
     const IDENTITY_COLOR: PixelColor = PixelColor {
         gains: [1.; 3],
         matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        highlight: PixelHighlight::IDENTITY,
     };
     fn host_half(values: &[f32]) -> Vec<u16> {
         let size = Size::new(values.len(), 1).unwrap();
@@ -1721,6 +1709,69 @@ mod tests {
         }
     }
     #[test]
+    fn half_tiles_match_the_whole_frame_device_readback() {
+        let Some(gpu) = test_gpu() else { return };
+        let auto = AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        let gpu = auto.gpu.as_ref().unwrap();
+        let color = PixelColor::new(
+            [2.1, 1., 1.6],
+            [
+                [1.62, -0.48, -0.14],
+                [-0.21, 1.37, -0.16],
+                [0.04, -0.33, 1.29],
+            ],
+        );
+        let size = Size::new(301, 233).unwrap();
+        let input = BayerImage::<Linear>::new(
+            Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
+            BayerPattern::Grbg,
+        )
+        .unwrap();
+        // ARI's 320-pixel halo exceeds this frame; it cannot tile here.
+        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
+            let whole = gpu
+                .try_develop_half(algorithm, &input, &SRGB, &color)
+                .unwrap()
+                .unwrap();
+            let tile = auto
+                .working_bytes(Size::new(160, 120).unwrap(), algorithm)
+                .unwrap();
+            let limited = MemoryLimitedBackend {
+                inner: &auto,
+                workspace_limit: 0,
+                half_tiles: Some(size.pixels() * 10 + tile),
+            };
+            assert!(limited.writes_half_tiles(size, algorithm).unwrap());
+            let tiled = limited
+                .try_develop_half(algorithm, &input, &SRGB, &color)
+                .unwrap()
+                .unwrap();
+            assert_eq!(auto.name(), "gpu");
+            // Seams may move f32 samples within tile tolerance (3e-4 for MLRI,
+            // below two binary16 steps), so compare in sign-aware steps.
+            let ordered = |v: u16| {
+                if v & 0x8000 != 0 {
+                    -i32::from(v & 0x7fff)
+                } else {
+                    i32::from(v)
+                }
+            };
+            let steps = if algorithm.name() == "mlri" { 2 } else { 1 };
+            for (a, b) in tiled.planes().iter().zip(whole.planes()) {
+                for (&a, &b) in a.iter().zip(b) {
+                    assert!(
+                        (ordered(a) - ordered(b)).abs() <= steps,
+                        "{}: {a:#06x} vs {b:#06x}",
+                        algorithm.name()
+                    );
+                }
+            }
+        }
+    }
+    #[test]
     fn half_output_matches_the_host_colour_path_for_every_algorithm() {
         let Some(gpu) = test_gpu() else { return };
         let color = PixelColor {
@@ -1730,6 +1781,7 @@ mod tests {
                 [-0.21, 1.37, -0.16],
                 [0.04, -0.33, 1.29],
             ],
+            highlight: PixelHighlight::IDENTITY,
         };
         for algorithm in [
             &DWI as &dyn DemosaicAlgorithm,

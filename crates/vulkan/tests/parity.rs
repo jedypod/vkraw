@@ -77,10 +77,10 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                             .unwrap()
                             .with_memory_limit(30000)
                             .unwrap();
-                        let limited = vkdemosaic_core::tiling::MemoryLimitedBackend {
-                            inner: &limited,
-                            workspace_limit: gpu.working_bytes(size, &MHC).unwrap(),
-                        };
+                        let limited = vkdemosaic_core::tiling::MemoryLimitedBackend::new(
+                            &limited,
+                            gpu.working_bytes(size, &MHC).unwrap(),
+                        );
                         let tiled = limited
                             .try_demosaic_with_transfer(&MHC, &input, curve)
                             .unwrap()

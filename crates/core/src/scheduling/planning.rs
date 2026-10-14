@@ -3,10 +3,12 @@ use super::ScheduleOptions;
 use crate::{
     backend::ComputeBackend,
     develop::DevelopOptions,
-    encoding::ExrSettings,
+    encoding::{ExrSampleType, ExrSettings},
     image::Size,
     memory::format_bytes,
-    tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend},
+    tiling::{
+        FRAME_BUFFER_BYTES_PER_PIXEL, HALF_FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend,
+    },
 };
 use anyhow::{Context, Result, bail};
 
@@ -25,7 +27,10 @@ pub(super) struct ReservationTarget {
 pub(super) struct ProcessingResources {
     pub settings: ExrSettings,
     pub reservation_target: Option<ReservationTarget>,
+    /// [`MemoryLimitedBackend::workspace_limit`] for this frame.
     pub processing_allowance: usize,
+    /// [`MemoryLimitedBackend::half_tiles`] for this frame.
+    pub half_tile_allowance: Option<usize>,
 }
 
 /// Carries pre-decode encoder choices without owning an admission reservation.
@@ -87,15 +92,18 @@ impl<'a> FrameResourcePlan<'a> {
             parallel_blocks: Some(1),
             ..settings.clone()
         };
-        let limited = MemoryLimitedBackend {
-            inner: backend,
-            workspace_limit: workspace_limit(
-                schedule.memory_limit,
-                host_bytes(size, file_bytes, options, &minimum_codec, scratch)?,
-                size,
-            )?,
-        };
-        let shared_workspace_bytes = shared_workspace(size, options, &limited)?.min(total_bytes);
+        let limited = limited_backend(
+            backend,
+            schedule.memory_limit,
+            size,
+            file_bytes,
+            options,
+            &minimum_codec,
+            scratch,
+        )?;
+        let output = output(size, options, &limited)?;
+        let shared_workspace_bytes =
+            shared_workspace(size, options, &limited, output)?.min(total_bytes);
         Ok(Self {
             requirement: DecodeRequirement {
                 total_bytes,
@@ -202,21 +210,27 @@ impl<'a> FrameResourcePlan<'a> {
                 format_bytes(admitted_total)
             );
         }
-        let host = host_bytes(
-            actual_size,
-            self.file_bytes,
-            self.options,
-            &settings,
-            scratch,
-        )?;
+        let limited = |total| {
+            limited_backend(
+                backend,
+                total,
+                actual_size,
+                self.file_bytes,
+                self.options,
+                &settings,
+                scratch,
+            )
+        };
         let reservation_target = if self.requirement.exclusive || scratch.is_some() {
-            let limited = MemoryLimitedBackend {
-                inner: backend,
-                workspace_limit: workspace_limit(actual, host, actual_size)?,
-            };
+            let limited = limited(actual)?;
             Some(ReservationTarget {
                 total_bytes: actual,
-                shared_workspace_bytes: shared_workspace(actual_size, self.options, &limited)?,
+                shared_workspace_bytes: shared_workspace(
+                    actual_size,
+                    self.options,
+                    &limited,
+                    output(actual_size, self.options, &limited)?,
+                )?,
             })
         } else {
             None
@@ -228,15 +242,12 @@ impl<'a> FrameResourcePlan<'a> {
         } else {
             admitted_total
         };
-        let processing_allowance = workspace_limit(
-            self.schedule.memory_limit.min(effective_total),
-            host,
-            actual_size,
-        )?;
+        let processing = limited(self.schedule.memory_limit.min(effective_total))?;
         Ok(ProcessingResources {
-            settings,
             reservation_target,
-            processing_allowance,
+            processing_allowance: processing.workspace_limit,
+            half_tile_allowance: processing.half_tiles,
+            settings,
         })
     }
 }
@@ -258,52 +269,107 @@ fn estimate_with_scratch(
     backend: &dyn ComputeBackend,
     scratch: Option<usize>,
 ) -> Result<usize> {
-    host_bytes(size, file_bytes, options, settings, scratch)?
-        .checked_add(shared_workspace(size, options, backend)?)
+    host_bytes(size, file_bytes, options, settings, scratch, Output::F32)?
+        .checked_add(shared_workspace(size, options, backend, Output::F32)?)
         .context("resource estimate overflows")
 }
 
-/// The demosaic workspace beyond the frame's own buffers. Demosaic runs on the
-/// processing thread one frame at a time, so frames share one such allowance.
+/// How a frame holds its demosaiced output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    /// Whole-frame or f32-tiled RGB, then a full-frame colour pass.
+    F32,
+    /// Binary16 RGB assembled from tiles that finish their own colour.
+    HalfTiles,
+}
+impl Output {
+    /// The mosaic and output RGB, which every working set includes.
+    fn frame_buffers(self, size: Size) -> Result<usize> {
+        size.pixels()
+            .checked_mul(match self {
+                Self::F32 => FRAME_BUFFER_BYTES_PER_PIXEL,
+                Self::HalfTiles => HALF_FRAME_BUFFER_BYTES_PER_PIXEL,
+            })
+            .context("resource estimate overflows")
+    }
+}
+
+/// A frame can write half tiles when its EXR stores binary16 and any RGB
+/// highlight stage is pointwise.
+fn half_tiles(options: &DevelopOptions, settings: &ExrSettings) -> bool {
+    options.cfa.is_none()
+        && settings.sample_type == ExrSampleType::Half
+        && options.highlight.pointwise_rgb()
+}
+
+/// The demosaic backend that keeps a frame within `total` bytes, with an
+/// allowance for whole frames or f32 tiles and, when the frame can write
+/// them, one for half tiles. Each allows for the frame's own phases.
+fn limited_backend<'b>(
+    backend: &'b dyn ComputeBackend,
+    total: usize,
+    size: Size,
+    file_bytes: usize,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    scratch: Option<usize>,
+) -> Result<MemoryLimitedBackend<'b>> {
+    let allowance = |output: Output| -> Result<usize> {
+        let host = host_bytes(size, file_bytes, options, settings, scratch, output)?;
+        Ok(total
+            .saturating_sub(host)
+            .saturating_add(output.frame_buffers(size)?))
+    };
+    Ok(MemoryLimitedBackend {
+        inner: backend,
+        workspace_limit: allowance(Output::F32)?,
+        half_tiles: half_tiles(options, settings)
+            .then(|| allowance(Output::HalfTiles))
+            .transpose()?,
+    })
+}
+
+/// How `backend` develops this frame.
+fn output(size: Size, options: &DevelopOptions, backend: &MemoryLimitedBackend) -> Result<Output> {
+    Ok(
+        if options.cfa.is_none() && backend.writes_half_tiles(size, options.algorithm)? {
+            Output::HalfTiles
+        } else {
+            Output::F32
+        },
+    )
+}
+
+/// The demosaic workspace beyond the frame's own buffers for `output`.
+/// Demosaic runs on the processing thread one frame at a time, so frames
+/// share one such allowance.
 fn shared_workspace(
     size: Size,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
+    output: Output,
 ) -> Result<usize> {
     if options.cfa.is_some() {
         return Ok(0);
     }
     Ok(backend
         .working_bytes(size, options.algorithm)?
-        .saturating_sub(frame_buffers(size)?))
-}
-
-/// Full-frame mosaic and RGB, which every backend working set includes.
-fn frame_buffers(size: Size) -> Result<usize> {
-    size.pixels()
-        .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
-        .context("resource estimate overflows")
-}
-
-/// The workspace limit for [`MemoryLimitedBackend`], whose working sets include
-/// the frame buffers, that keeps the frame within `total` bytes.
-fn workspace_limit(total: usize, host: usize, size: Size) -> Result<usize> {
-    Ok(total
-        .saturating_sub(host)
-        .saturating_add(frame_buffers(size)?))
+        .saturating_sub(output.frame_buffers(size)?))
 }
 
 /// A frame's own reservation, excluding the shared demosaic workspace: its
 /// largest sequential phase. Decoding holds the source file, decoder samples
 /// and the new mosaic; Bayer highlights hold the mosaic and their scratch;
-/// demosaic holds the mosaic and RGB; colour holds RGB; encoding holds RGB
-/// and its codec buffers. Each phase releases the previous one's storage.
+/// demosaic holds the mosaic and output; colour holds f32 RGB; encoding
+/// holds the output and its codec buffers. Each phase releases the previous
+/// one's storage. Half tiles finish colour per tile, within demosaic.
 fn host_bytes(
     size: Size,
     file_bytes: usize,
     options: &DevelopOptions,
     settings: &ExrSettings,
     scratch: Option<usize>,
+    output: Output,
 ) -> Result<usize> {
     // Scheduled settings are already resolved: do not initialize Rayon's global
     // pool from the decoder/control thread while estimating their reservation.
@@ -332,6 +398,7 @@ fn host_bytes(
             options.demosaic_transfer.scratch_bytes_per_pixel(),
         )
     };
+    let frame_buffers = output.frame_buffers(size)?;
     let phases = || -> Option<[usize; 5]> {
         let pixels = |bytes: usize| size.pixels().checked_mul(bytes);
         let decode = pixels(DECODER_BYTES_PER_PIXEL + 4)?
@@ -341,12 +408,16 @@ fn host_bytes(
             // The CFA plane is written directly; nothing is demosaiced.
             return Some([decode, 0, 0, 0, pixels(4)?.checked_add(codec)?]);
         }
+        let (colour, rgb) = match output {
+            Output::F32 => (pixels(12usize.checked_add(highlight)?)?, 12),
+            Output::HalfTiles => (0, 6),
+        };
         Some([
             decode,
             pixels(4usize.checked_add(highlight)?)?.checked_add(scratch.unwrap_or(0))?,
-            pixels(FRAME_BUFFER_BYTES_PER_PIXEL.checked_add(transfer)?)?,
-            pixels(12usize.checked_add(highlight)?)?,
-            pixels(12)?.checked_add(codec)?,
+            frame_buffers.checked_add(pixels(transfer)?)?,
+            colour,
+            pixels(rgb)?.checked_add(codec)?,
         ])
     };
     phases()
@@ -380,17 +451,28 @@ fn resolve_frame_settings(
         parallel_blocks: Some(blocks),
         ..settings.clone()
     };
-    let host = |blocks| host_bytes(size, file_bytes, options, &with_blocks(blocks), scratch);
     let explicit = settings.parallel_blocks.is_some();
-    let backend = MemoryLimitedBackend {
-        inner: backend,
-        workspace_limit: workspace_limit(
-            schedule.memory_limit,
-            host(if explicit { limit } else { 1 })?,
+    let backend = limited_backend(
+        backend,
+        schedule.memory_limit,
+        size,
+        file_bytes,
+        options,
+        &with_blocks(if explicit { limit } else { 1 }),
+        scratch,
+    )?;
+    let output = output(size, options, &backend)?;
+    let host = |blocks| {
+        host_bytes(
             size,
-        )?,
+            file_bytes,
+            options,
+            &with_blocks(blocks),
+            scratch,
+            output,
+        )
     };
-    let shared = shared_workspace(size, options, &backend)?;
+    let shared = shared_workspace(size, options, &backend, output)?;
     let blocks = if explicit {
         limit
     } else {

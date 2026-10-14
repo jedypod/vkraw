@@ -1,9 +1,11 @@
 //! Sequential, phase-correct halo tiles shared by all compute backends.
 use crate::{
     backend::{ComputeBackend, DemosaicAlgorithm, ResourceEstimate},
-    image::{BayerImage, Interpolation, Linear, Plane, RgbImage, Size},
+    color::processing::PixelColor,
+    image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
+use rayon::prelude::*;
 
 /// Fixed cost of one tile in demosaiced pixels: allocation, copies and, on a
 /// device, upload, dispatch and readback. Measured at 24.5 MP across MHC, DWI,
@@ -88,54 +90,124 @@ impl TileLayout {
         let pixels = self.image_size.pixels();
         self.cost() <= pixels.saturating_add(pixels.saturating_mul(7).max(SMALL_FRAME_SLACK_PIXELS))
     }
-    pub fn render<I: Sync, O>(
+    /// Each tile's source rectangle (interior plus halo, clamped at real
+    /// image edges) and its interior, in image coordinates.
+    fn tiles(self) -> impl Iterator<Item = Tile> {
+        let size = self.image_size;
+        (0..size.height)
+            .step_by(self.interior.height)
+            .flat_map(move |y| {
+                (0..size.width)
+                    .step_by(self.interior.width)
+                    .map(move |x| (x, y))
+            })
+            .map(move |(x, y)| {
+                let end_x = x.saturating_add(self.interior.width).min(size.width);
+                let end_y = y.saturating_add(self.interior.height).min(size.height);
+                let left = x.saturating_sub(self.halo);
+                let top = y.saturating_sub(self.halo);
+                Tile {
+                    interior: (x, y, end_x, end_y),
+                    left,
+                    top,
+                    width: end_x.saturating_add(self.halo).min(size.width) - left,
+                    height: end_y.saturating_add(self.halo).min(size.height) - top,
+                }
+            })
+    }
+    /// Render tiles in turn and assemble their interiors. `planes` receives
+    /// the source tile and returns its full-tile output planes.
+    fn assemble<I: Sync, T: Copy + Default + Send + Sync>(
         self,
         input: &BayerImage<I>,
-        mut render: impl FnMut(&BayerImage<I>) -> Result<RgbImage<O>>,
-    ) -> Result<RgbImage<O>> {
+        mut planes: impl FnMut(BayerImage<I>) -> Result<[Vec<T>; 3]>,
+    ) -> Result<[Vec<T>; 3]> {
         let layout = Self::new(self.image_size, self.interior, self.halo)?;
         ensure!(
             input.size() == self.image_size,
             "tile layout does not match input"
         );
-        let size = layout.image_size;
-        let mut output: [Plane; 3] = std::array::from_fn(|_| {
-            Plane::new(size, vec![0.; size.pixels()]).expect("validated output size")
-        });
-        for y in (0..size.height).step_by(layout.interior.height) {
-            for x in (0..size.width).step_by(layout.interior.width) {
-                let end_x = x.saturating_add(layout.interior.width).min(size.width);
-                let end_y = y.saturating_add(layout.interior.height).min(size.height);
-                let (left, top) = (x.saturating_sub(layout.halo), y.saturating_sub(layout.halo));
-                let right = end_x.saturating_add(layout.halo).min(size.width);
-                let bottom = end_y.saturating_add(layout.halo).min(size.height);
-                let tile_size = Size::new(right - left, bottom - top)?;
-                // Clamp only at real image edges. Reflections inside the tile
-                // cannot reach a copied interior unless they are real borders.
-                let tile = BayerImage::new(
-                    Plane::from_fn(tile_size, |tx, ty| {
-                        input.samples()[(top + ty) * size.width + left + tx]
-                    }),
-                    input.pattern.shifted(left, top),
-                )?;
-                let rgb = render(&tile).with_context(|| format!("tile interior ({x}, {y})"))?;
-                ensure!(
-                    rgb.size() == tile_size,
-                    "backend returned wrong tile dimensions"
-                );
-                for (destination, source) in output.iter_mut().zip(rgb.planes()) {
-                    for row in y..end_y {
-                        let start = (row - top) * tile_size.width + x - left;
-                        destination.data_mut()[row * size.width + x..row * size.width + end_x]
-                            .copy_from_slice(&source.data()[start..start + end_x - x]);
-                    }
-                }
+        let width = layout.image_size.width;
+        let mut output: [Vec<T>; 3] =
+            std::array::from_fn(|_| vec![T::default(); layout.image_size.pixels()]);
+        for tile in layout.tiles() {
+            let (x, y, end_x, end_y) = tile.interior;
+            let size = Size::new(tile.width, tile.height)?;
+            // Clamp only at real image edges. Reflections inside the tile
+            // cannot reach a copied interior unless they are real borders.
+            let mut samples = vec![0.; size.pixels()];
+            samples
+                .par_chunks_mut(tile.width)
+                .enumerate()
+                .for_each(|(row, destination)| {
+                    let start = (tile.top + row) * width + tile.left;
+                    destination.copy_from_slice(&input.samples()[start..start + tile.width]);
+                });
+            let source = BayerImage::new(
+                Plane::new(size, samples)?,
+                input.pattern.shifted(tile.left, tile.top),
+            )?;
+            let rendered = planes(source).with_context(|| format!("tile interior ({x}, {y})"))?;
+            ensure!(
+                rendered.iter().all(|p| p.len() == size.pixels()),
+                "backend returned wrong tile dimensions"
+            );
+            for (destination, source) in output.iter_mut().zip(&rendered) {
+                destination[y * width..end_y * width]
+                    .par_chunks_mut(width)
+                    .enumerate()
+                    .for_each(|(row, destination)| {
+                        let start = (y + row - tile.top) * tile.width + x - tile.left;
+                        destination[x..end_x].copy_from_slice(&source[start..start + end_x - x]);
+                    });
             }
         }
-        let rgb = RgbImage::from_planes(output)?;
+        Ok(output)
+    }
+    pub fn render<I: Sync, O>(
+        self,
+        input: &BayerImage<I>,
+        mut render: impl FnMut(&BayerImage<I>) -> Result<RgbImage<O>>,
+    ) -> Result<RgbImage<O>> {
+        let planes = self.assemble(input, |tile| {
+            let rgb = render(&tile)?;
+            ensure!(
+                rgb.size() == tile.size(),
+                "backend returned wrong tile dimensions"
+            );
+            Ok(rgb.into_planes().map(Plane::into_data))
+        })?;
+        let size = self.image_size;
+        let rgb = RgbImage::from_planes(planes.map(|p| Plane::new(size, p).expect("tile output")))?;
         rgb.ensure_finite()?;
         Ok(rgb)
     }
+    /// [`Self::render`] for tiles already rounded to binary16.
+    pub fn render_half<I: Sync>(
+        self,
+        input: &BayerImage<I>,
+        mut render: impl FnMut(BayerImage<I>) -> Result<HalfRgbImage>,
+    ) -> Result<HalfRgbImage> {
+        let planes = self.assemble(input, |tile| {
+            let size = tile.size();
+            let half = render(tile)?;
+            ensure!(
+                half.size() == size,
+                "backend returned wrong tile dimensions"
+            );
+            Ok(half.into_planes())
+        })?;
+        HalfRgbImage::new(self.image_size, planes)
+    }
+}
+
+/// One tile: its source rectangle and the interior it contributes.
+struct Tile {
+    interior: (usize, usize, usize, usize),
+    left: usize,
+    top: usize,
+    width: usize,
+    height: usize,
 }
 
 /// Tile widths to search: even column partitions, then powers of two for very
@@ -157,27 +229,75 @@ fn candidate_widths(size: Size, max_side: usize) -> Vec<usize> {
 
 /// Full-frame f32 mosaic and RGB, which every working set includes.
 pub(crate) const FRAME_BUFFER_BYTES_PER_PIXEL: usize = 16;
+/// Full-frame f32 mosaic and binary16 RGB, for half tiles.
+pub(crate) const HALF_FRAME_BUFFER_BYTES_PER_PIXEL: usize = 10;
 
-enum Plan {
-    Full(usize),
-    Tiles(TileLayout, usize),
+/// What tiles assemble: f32 RGB, or binary16 RGB with the pointwise colour
+/// step applied per tile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileOutput {
+    F32,
+    Half,
 }
-impl Plan {
-    fn working_bytes(&self) -> usize {
-        match *self {
-            Self::Full(bytes) | Self::Tiles(_, bytes) => bytes,
+impl TileOutput {
+    /// The full-frame mosaic plus the assembled output.
+    fn frame_bytes_per_pixel(self) -> usize {
+        match self {
+            Self::F32 => FRAME_BUFFER_BYTES_PER_PIXEL,
+            Self::Half => HALF_FRAME_BUFFER_BYTES_PER_PIXEL,
         }
     }
 }
 
-/// Limit demosaic workspace, including the full host mosaic/RGB, to the
-/// allowance left by raw/codec admission. Native algorithms retain precision.
+enum Plan {
+    Full(usize),
+    Tiles(TileLayout, usize, TileOutput),
+}
+impl Plan {
+    fn working_bytes(&self) -> usize {
+        match *self {
+            Self::Full(bytes) | Self::Tiles(_, bytes, _) => bytes,
+        }
+    }
+}
+
+/// Limit demosaic workspace, including the full host mosaic and output, to
+/// the allowance left by raw/codec admission. Native algorithms retain
+/// precision.
 pub struct MemoryLimitedBackend<'a> {
     pub inner: &'a dyn ComputeBackend,
+    /// Whole frames and f32 tiles: mosaic, f32 RGB and backend workspace.
     pub workspace_limit: usize,
+    /// When set, frames that do not fit whole are developed by
+    /// [`ComputeBackend::try_develop_half`] in tiles that write binary16 RGB:
+    /// the mosaic, half RGB and tile workspace must fit this allowance.
+    pub half_tiles: Option<usize>,
+}
+impl<'a> MemoryLimitedBackend<'a> {
+    pub fn new(inner: &'a dyn ComputeBackend, workspace_limit: usize) -> Self {
+        Self {
+            inner,
+            workspace_limit,
+            half_tiles: None,
+        }
+    }
 }
 impl MemoryLimitedBackend<'_> {
-    fn plan(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<Plan> {
+    fn limit(&self, output: TileOutput) -> usize {
+        match output {
+            TileOutput::F32 => self.workspace_limit,
+            TileOutput::Half => self.half_tiles.unwrap_or(self.workspace_limit),
+        }
+    }
+    /// Whether frames of this size write half-float tiles, so their frame
+    /// buffers are the mosaic and binary16 RGB.
+    pub fn writes_half_tiles(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<bool> {
+        Ok(matches!(
+            self.plan(size, algorithm, self.half_tiles.is_some())?,
+            Plan::Tiles(_, _, TileOutput::Half)
+        ))
+    }
+    fn plan(&self, size: Size, algorithm: &dyn DemosaicAlgorithm, half: bool) -> Result<Plan> {
         ensure!(
             self.inner.supports(algorithm),
             "{} does not support {}",
@@ -188,18 +308,19 @@ impl MemoryLimitedBackend<'_> {
         if full <= self.workspace_limit && self.inner.validate_frame(size, algorithm).is_ok() {
             return Ok(Plan::Full(full));
         }
-        match self.tile_plan(
-            size,
-            algorithm,
-            self.workspace_limit,
-            size.width.max(size.height),
-        ) {
+        let output = if half && self.half_tiles.is_some() {
+            TileOutput::Half
+        } else {
+            TileOutput::F32
+        };
+        let limit = self.limit(output);
+        match self.tile_plan(size, algorithm, limit, output, size.width.max(size.height)) {
             Ok(plan) => Ok(plan),
             // Nothing fits: report the smallest efficient requirement, so
             // admission states the real floor rather than the untiled frame.
             // Running it still fails the workspace check.
-            Err(_) if full > self.workspace_limit => Ok(self
-                .smallest_tiles(size, algorithm)?
+            Err(_) if full > limit => Ok(self
+                .smallest_tiles(size, algorithm, output)?
                 .filter(|plan| plan.working_bytes() < full)
                 .unwrap_or(Plan::Full(full))),
             Err(error) => Err(error),
@@ -210,13 +331,14 @@ impl MemoryLimitedBackend<'_> {
         &self,
         size: Size,
         algorithm: &dyn DemosaicAlgorithm,
+        output: TileOutput,
     ) -> Result<Option<Plan>> {
         let Some(halo) = algorithm.tiling_radius() else {
             return Ok(None);
         };
         let host = size
             .pixels()
-            .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
+            .checked_mul(output.frame_bytes_per_pixel())
             .context("tiled host workspace overflow")?;
         let mut best: Option<Plan> = None;
         for width in candidate_widths(size, size.width.max(size.height)) {
@@ -250,7 +372,7 @@ impl MemoryLimitedBackend<'_> {
                 .as_ref()
                 .is_none_or(|plan| bytes < plan.working_bytes())
             {
-                best = Some(Plan::Tiles(layout, bytes));
+                best = Some(Plan::Tiles(layout, bytes, output));
             }
         }
         Ok(best)
@@ -260,6 +382,7 @@ impl MemoryLimitedBackend<'_> {
         size: Size,
         algorithm: &dyn DemosaicAlgorithm,
         limit: usize,
+        output: TileOutput,
         max_side: usize,
     ) -> Result<Plan> {
         let halo = algorithm
@@ -267,7 +390,7 @@ impl MemoryLimitedBackend<'_> {
             .with_context(|| format!("{} has no validated tiling support", algorithm.name()))?;
         let host = size
             .pixels()
-            .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
+            .checked_mul(output.frame_bytes_per_pixel())
             .context("tiled host workspace overflow")?;
         let fits = |width, height| -> Result<Option<Plan>> {
             let layout = TileLayout::new(size, Size::new(width, height)?, halo)?;
@@ -278,7 +401,7 @@ impl MemoryLimitedBackend<'_> {
             Ok((source.pixels() < size.pixels()
                 && bytes <= limit
                 && self.inner.validate_frame(source, algorithm).is_ok())
-            .then_some(Plan::Tiles(layout, bytes)))
+            .then_some(Plan::Tiles(layout, bytes, output)))
         };
         let mut best = None;
         let mut score = usize::MAX;
@@ -301,7 +424,7 @@ impl MemoryLimitedBackend<'_> {
                 continue;
             }
             let height = size.height.div_ceil(size.height.div_ceil(admitted));
-            if let Some(plan @ Plan::Tiles(layout, _)) = fits(width, height)?
+            if let Some(plan @ Plan::Tiles(layout, ..)) = fits(width, height)?
                 && layout.is_efficient()
                 && layout.cost() < score
             {
@@ -310,6 +433,17 @@ impl MemoryLimitedBackend<'_> {
             }
         }
         best.with_context(|| format!("{} cannot fit full host images and efficient {halo}-pixel halo tiles within workspace limit {limit}", algorithm.name()))
+    }
+    /// Plan for the f32 entry points, which never write half tiles.
+    fn f32_plan(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<Plan> {
+        let plan = self.plan(size, algorithm, false)?;
+        ensure!(
+            plan.working_bytes() <= self.workspace_limit,
+            "frame workspace {} exceeds workspace limit {}",
+            plan.working_bytes(),
+            self.workspace_limit
+        );
+        Ok(plan)
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
@@ -336,37 +470,78 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         if !self.inner.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
-        let plan = self.plan(input.size(), algorithm)?;
-        ensure!(
-            plan.working_bytes() <= self.workspace_limit,
-            "frame workspace {} exceeds workspace limit {}",
-            plan.working_bytes(),
-            self.workspace_limit
-        );
-        match self.run_plan(algorithm, input, plan, |tile| {
-            self.inner
-                .try_demosaic_with_transfer(algorithm, tile, curve)?
-                .ok_or_else(|| TransferUnavailable.into())
+        let plan = self.f32_plan(input.size(), algorithm)?;
+        match self.run_plan(algorithm, input.size(), plan, |layout| {
+            let render = |tile: &BayerImage<Linear>| {
+                self.inner
+                    .try_demosaic_with_transfer(algorithm, tile, curve)?
+                    .ok_or_else(|| TransferUnavailable.into())
+            };
+            match layout {
+                None => render(input),
+                Some(layout) => layout.render(input, render),
+            }
         }) {
             Ok(rgb) => Ok(Some(rgb)),
             Err(error) if error.downcast_ref::<TransferUnavailable>().is_some() => Ok(None),
             Err(error) => Err(error),
         }
     }
-    /// Whole frames only: a tiled frame keeps the f32 path.
+    /// Whole frames use the inner backend's fused path, if any. Tiles, when
+    /// enabled, finish each tile's colour and binary16 rounding, on the device
+    /// where the inner backend can and otherwise on the host.
     fn try_develop_half(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
         curve: &dyn crate::transfer::DemosaicTransfer,
-        color: &crate::color::processing::PixelColor,
-    ) -> Result<Option<crate::image::HalfRgbImage>> {
-        if !self.inner.supports_transfer(algorithm, curve) {
-            return Ok(None);
-        }
-        match self.plan(input.size(), algorithm)? {
-            Plan::Full(_) => self.inner.try_develop_half(algorithm, input, curve, color),
-            Plan::Tiles(..) => Ok(None),
+        color: &PixelColor,
+    ) -> Result<Option<HalfRgbImage>> {
+        let plan = self.plan(input.size(), algorithm, true)?;
+        match plan {
+            Plan::Full(_) => {
+                if !self.inner.supports_transfer(algorithm, curve) {
+                    return Ok(None);
+                }
+                self.inner.try_develop_half(algorithm, input, curve, color)
+            }
+            Plan::Tiles(_, _, TileOutput::F32) => Ok(None),
+            Plan::Tiles(_, bytes, TileOutput::Half) => {
+                let limit = self.limit(TileOutput::Half);
+                ensure!(
+                    bytes <= limit,
+                    "frame workspace {bytes} exceeds workspace limit {limit}"
+                );
+                let render = |tile: BayerImage<Linear>| -> Result<HalfRgbImage> {
+                    if let Some(half) = self
+                        .inner
+                        .try_develop_half(algorithm, &tile, curve, color)?
+                    {
+                        return Ok(half);
+                    }
+                    let mut rgb = match self
+                        .inner
+                        .try_demosaic_with_transfer(algorithm, &tile, curve)?
+                    {
+                        Some(rgb) => rgb,
+                        None => {
+                            let encoded = crate::transfer::encode_bayer(tile, curve);
+                            crate::transfer::decode_rgb(
+                                self.inner.demosaic(algorithm, &encoded)?,
+                                curve,
+                            )
+                        }
+                    };
+                    color.apply(&mut rgb)?;
+                    Ok(HalfRgbImage::from_rgb(&rgb))
+                };
+                self.run_plan(algorithm, input.size(), plan, |layout| {
+                    layout
+                        .context("half output is assembled from tiles")?
+                        .render_half(input, render)
+                })
+                .map(Some)
+            }
         }
     }
     fn name(&self) -> &'static str {
@@ -376,16 +551,18 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         self.inner.supports(algorithm)
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
-        Ok(self.plan(size, algorithm)?.working_bytes())
+        Ok(self
+            .plan(size, algorithm, self.half_tiles.is_some())?
+            .working_bytes())
     }
     fn resources(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<ResourceEstimate> {
-        match self.plan(size, algorithm)? {
+        match self.plan(size, algorithm, self.half_tiles.is_some())? {
             Plan::Full(_) => self.inner.resources(size, algorithm),
-            Plan::Tiles(layout, _) => {
+            Plan::Tiles(layout, _, output) => {
                 let source = layout.maximum_source_size()?;
                 let inner = self.inner.resources(source, algorithm)?;
                 Ok(ResourceEstimate {
-                    host_bytes: size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL,
+                    host_bytes: size.pixels() * output.frame_bytes_per_pixel(),
                     workspace_bytes: inner.host_bytes + inner.workspace_bytes,
                     device_bytes: inner.device_bytes,
                 })
@@ -400,15 +577,13 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
-        let plan = self.plan(input.size(), algorithm)?;
-        ensure!(
-            plan.working_bytes() <= self.workspace_limit,
-            "frame workspace {} exceeds workspace limit {}",
-            plan.working_bytes(),
-            self.workspace_limit
-        );
-        self.run_plan(algorithm, input, plan, |tile| {
-            self.inner.demosaic(algorithm, tile)
+        let plan = self.f32_plan(input.size(), algorithm)?;
+        self.run_plan(algorithm, input.size(), plan, |layout| {
+            let render = |tile: &BayerImage<Interpolation>| self.inner.demosaic(algorithm, tile);
+            match layout {
+                None => render(input),
+                Some(layout) => layout.render(input, render),
+            }
         })
     }
 }
@@ -423,19 +598,13 @@ impl MemoryLimitedBackend<'_> {
         input: &BayerImage<Linear>,
         curve: &dyn crate::transfer::DemosaicTransfer,
     ) -> Result<RgbImage<Linear>> {
-        let limit = self
-            .workspace_limit
-            .min(self.inner.working_bytes(input.size(), algorithm)?);
-        let plan = self.tile_plan(
-            input.size(),
-            algorithm,
-            limit,
-            input.size().width.max(input.size().height).div_ceil(2),
-        )?;
-        self.run_plan(algorithm, input, plan, |tile| {
-            self.inner
-                .try_demosaic_with_transfer(algorithm, tile, curve)?
-                .ok_or_else(|| TransferUnavailable.into())
+        let plan = self.retry_plan(input.size(), algorithm)?;
+        self.run_plan(algorithm, input.size(), plan, |layout| {
+            layout.context("retries use tiles")?.render(input, |tile| {
+                self.inner
+                    .try_demosaic_with_transfer(algorithm, tile, curve)?
+                    .ok_or_else(|| TransferUnavailable.into())
+            })
         })
     }
     pub fn retry_tiled(
@@ -443,43 +612,55 @@ impl MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
-        let limit = self
-            .workspace_limit
-            .min(self.inner.working_bytes(input.size(), algorithm)?);
-        let plan = self.tile_plan(
-            input.size(),
-            algorithm,
-            limit,
-            input.size().width.max(input.size().height).div_ceil(2),
-        )?;
-        self.run_plan(algorithm, input, plan, |tile| {
-            self.inner.demosaic(algorithm, tile)
+        let plan = self.retry_plan(input.size(), algorithm)?;
+        self.run_plan(algorithm, input.size(), plan, |layout| {
+            layout
+                .context("retries use tiles")?
+                .render(input, |tile| self.inner.demosaic(algorithm, tile))
         })
     }
-    fn run_plan<I: Sync, O>(
+    fn retry_plan(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<Plan> {
+        let limit = self
+            .workspace_limit
+            .min(self.inner.working_bytes(size, algorithm)?);
+        self.tile_plan(
+            size,
+            algorithm,
+            limit,
+            TileOutput::F32,
+            size.width.max(size.height).div_ceil(2),
+        )
+    }
+    /// Run `attempt` with the whole frame (`None`) or a tile layout, retrying
+    /// smaller tiles after a backend memory failure.
+    fn run_plan<T>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<I>,
+        size: Size,
         plan: Plan,
-        mut render: impl FnMut(&BayerImage<I>) -> Result<RgbImage<O>>,
-    ) -> Result<RgbImage<O>> {
-        let limit = plan.working_bytes().min(self.workspace_limit);
-        let mut next_side = input.size().width.max(input.size().height).div_ceil(2);
+        mut attempt: impl FnMut(Option<TileLayout>) -> Result<T>,
+    ) -> Result<T> {
+        let output = match plan {
+            Plan::Tiles(_, _, output) => output,
+            Plan::Full(_) => TileOutput::F32,
+        };
+        let limit = plan.working_bytes().min(self.limit(output));
+        let mut next_side = size.width.max(size.height).div_ceil(2);
         let mut current = plan;
         loop {
             let previous_pixels = match &current {
-                Plan::Full(_) => input.size().pixels(),
-                Plan::Tiles(layout, _) => layout.maximum_source_size()?.pixels(),
+                Plan::Full(_) => size.pixels(),
+                Plan::Tiles(layout, ..) => layout.maximum_source_size()?.pixels(),
             };
             let result = match current {
-                Plan::Full(_) => render(input),
-                Plan::Tiles(layout, _) => {
+                Plan::Full(_) => attempt(None),
+                Plan::Tiles(layout, ..) => {
                     next_side = layout
                         .interior
                         .width
                         .max(layout.interior.height)
                         .div_ceil(2);
-                    layout.render(input, &mut render)
+                    attempt(Some(layout))
                 }
             };
             match result {
@@ -489,12 +670,12 @@ impl MemoryLimitedBackend<'_> {
                         && algorithm.tiling_radius().is_some() =>
                 {
                     self.inner.release_workspace();
-                    let Ok(smaller) = self.tile_plan(input.size(), algorithm, limit, next_side)
+                    let Ok(smaller) = self.tile_plan(size, algorithm, limit, output, next_side)
                     else {
                         return Err(error);
                     };
                     // No retry can allocate more than the admitted workspace.
-                    if let Plan::Tiles(layout, _) = &smaller
+                    if let Plan::Tiles(layout, ..) = &smaller
                         && layout.maximum_source_size()?.pixels() >= previous_pixels
                     {
                         return Err(error);
@@ -547,11 +728,8 @@ mod geometry_tests {
     #[test]
     fn constrained_tiles_exceed_2048_and_reduce_halo_work() {
         let size = Size::new(6064, 4042).unwrap();
-        let limited = MemoryLimitedBackend {
-            inner: &DeviceLimit,
-            workspace_limit: 4 * 1024 * 1024 * 1024,
-        };
-        let Plan::Tiles(layout, _) = limited.plan(size, &ARI).unwrap() else {
+        let limited = MemoryLimitedBackend::new(&DeviceLimit, 4 * 1024 * 1024 * 1024);
+        let Plan::Tiles(layout, ..) = limited.plan(size, &ARI, false).unwrap() else {
             panic!("device cap requires tiles")
         };
         assert!(layout.interior.width > 2048 || layout.interior.height > 2048);
@@ -574,11 +752,8 @@ mod geometry_tests {
         // many times the halo work and thousands of dispatches. Admission
         // must see the frame as too large, needing its smallest efficient
         // tiles rather than the untiled frame.
-        let tiny = MemoryLimitedBackend {
-            inner: &DeviceLimit,
-            workspace_limit: host + source(100).unwrap(),
-        };
-        let Plan::Tiles(floor, needed) = tiny.plan(size, &ARI).unwrap() else {
+        let tiny = MemoryLimitedBackend::new(&DeviceLimit, host + source(100).unwrap());
+        let Plan::Tiles(floor, needed, _) = tiny.plan(size, &ARI, false).unwrap() else {
             panic!("report the smallest efficient tiles")
         };
         assert!(floor.is_efficient());
@@ -592,18 +767,12 @@ mod geometry_tests {
         .unwrap();
         assert!(tiny.demosaic(&ARI, &input).is_err());
         // The reported floor is sufficient on its own.
-        let floor = MemoryLimitedBackend {
-            inner: &DeviceLimit,
-            workspace_limit: needed,
-        };
+        let floor = MemoryLimitedBackend::new(&DeviceLimit, needed);
         assert!(
-            matches!(floor.plan(size, &ARI).unwrap(), Plan::Tiles(_, bytes) if bytes <= needed)
+            matches!(floor.plan(size, &ARI, false).unwrap(), Plan::Tiles(_, bytes, _) if bytes <= needed)
         );
-        let roomy = MemoryLimitedBackend {
-            inner: &DeviceLimit,
-            workspace_limit: host + source(3400).unwrap(),
-        };
-        let Plan::Tiles(layout, bytes) = roomy.plan(size, &ARI).unwrap() else {
+        let roomy = MemoryLimitedBackend::new(&DeviceLimit, host + source(3400).unwrap());
+        let Plan::Tiles(layout, bytes, _) = roomy.plan(size, &ARI, false).unwrap() else {
             panic!("efficient tiles fit")
         };
         assert!(bytes <= roomy.workspace_limit);
