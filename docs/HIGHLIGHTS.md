@@ -247,6 +247,46 @@ quality; choose the method by inspecting your footage.
 Source attribution and GPL-3.0-or-later notices are retained in the Rust module,
 C oracle and [THIRD_PARTY.md](../THIRD_PARTY.md).
 
+## GainMatch
+
+`--highlight gainmatch` removes the white-balance cast from clipped highlights
+on the linear Bayer image, before the demosaic transfer and demosaicing. It is
+the accepted GainMatchCFA Nuke prototype. Minrest remains the default.
+
+White balance turns a clipped neutral into the colour of the gains: the
+channel with the largest effective gain (the *lead*, `sensor clipping * gain`;
+ties prefer red, then green) overshoots. Work in samples normalized by each
+channel's clipping reference, with effective gains `G = clipping * gains`:
+
+1. At each photosite, estimate the two missing colours as the mean of that
+   colour's sites in the in-bounds 3x3 window (bilinear); keep the measured
+   value for the photosite's own colour.
+2. The reference channel is green when red leads, otherwise red. With
+   `wb = raw * G`, `overshoot = max(0, wb[lead] - wb[reference])` and
+   `ratio = overshoot / (G[lead] - G[reference])` (zero for equal gains).
+3. Repair `max(0, wb - overshoot*[lead] + ratio*lift)`, where
+   `lift = G[lead] - G + (G[lead] - G[reference])*[lead]`. The lead channel is
+   unchanged; the others rise toward the lead gain. Clipped white becomes
+   `G[lead]` in every channel.
+4. Blend by `clamp(min * smoothstep(lum, 1, max) * smoothstep(0, chroma, min/max))`
+   of the unbalanced estimate, so only bright, near-neutral photosites change.
+   Both thresholds default to **0.4** and are not yet command-line options.
+
+Each photosite keeps only its own channel and is divided by its gain to return
+to camera space. Samples with zero mask, including dark, negative and
+saturated-colour samples, remain bit-identical. The regular demosaic transfer,
+demosaic, inverse transfer, white balance and output-gamut stages follow; RGB
+reconstruction is bypassed. EXR metadata records `highlight=gainmatch`,
+`highlight-stage=linear-bayer` and both thresholds. Bayer export bypasses it.
+
+Repairing before demosaicing keeps the demosaicer from interpolating across
+inconsistent clipped channels, which leaves green/cyan photosites and yellow
+fringes on fine clip edges that an RGB-stage repair rejects as chromatic.
+Where the 3x3 window straddles a clip edge, a faint warm fringe can remain.
+GainMatch cannot recover the original colour of a fully saturated region: it
+renders it as the white point at the lead channel's level. CPU only, parallel
+by row, four bytes of scratch per sensor pixel (one output mosaic).
+
 ## Batch completion report
 
 The CLI prints encoded, failed and skipped counts; elapsed wall time and wall

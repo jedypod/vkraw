@@ -173,7 +173,7 @@ between stages.
 
 Decode and linearization → black subtraction and normalization → interpolation
 minrest highlight restore → transfer → demosaic → inverse transfer → white balance → output gamut. Alternative RGB highlight methods run after white balance.
-With `--highlight opposed`, highlight reconstruction runs on normalized linear
+With `--highlight opposed` or `gainmatch`, highlight reconstruction runs on normalized linear
 Bayer data before the interpolation transfer, and the RGB highlight stage is bypassed.
 Pixel buffers, GPU arithmetic and transfer evaluation use float32. CPU guided
 filters retain wider statistics/model reductions where cancellation requires
@@ -243,7 +243,8 @@ MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 
 `-h off` disables reconstruction, `-h blend` selects ART Blend after demosaicing
-and white balance, and `-h opposed` selects darktable's CPU Bayer method.
+and white balance, `-h opposed` selects darktable's CPU Bayer method and
+`-h gainmatch` removes the white-balance cast from clipped Bayer highlights.
 The separate `highlights` timer measures Bayer preparation, solve and writeback;
 it is not added to `color` again. Fused RGB methods show `fused/bypass`, preserving
 their single color-processing pass. Bayer export still bypasses reconstruction.

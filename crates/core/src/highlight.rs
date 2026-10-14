@@ -5,6 +5,8 @@ use crate::{
 };
 use std::sync::Arc;
 pub mod clipping;
+mod gainmatch;
+pub use gainmatch::{GAINMATCH, GainMatch};
 pub mod minrest;
 pub use minrest::{MINREST, Minrest};
 mod opposed;
@@ -89,15 +91,17 @@ pub struct Blend;
 pub struct Off;
 pub static BLEND: Blend = Blend;
 pub static OFF: Off = Off;
-/// A configured method; minrest carries its own settings.
+/// A configured method; minrest and gainmatch carry their own settings.
 pub type Method = Arc<dyn HighlightReconstruction>;
-pub static REGISTRY: [&dyn HighlightReconstruction; 4] = [&MINREST, &BLEND, &OPPOSED, &OFF];
+pub static REGISTRY: [&dyn HighlightReconstruction; 5] =
+    [&MINREST, &BLEND, &OPPOSED, &GAINMATCH, &OFF];
 /// A registered method with default settings.
 pub fn lookup(name: &str) -> Result<Method> {
     Ok(match name {
         "minrest" => Arc::new(MINREST),
         "blend" => Arc::new(Blend),
         "opposed" => Arc::new(Opposed),
+        "gainmatch" => Arc::new(GAINMATCH),
         "off" => Arc::new(Off),
         _ => anyhow::bail!("unknown highlight method: {name}"),
     })
