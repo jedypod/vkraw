@@ -116,9 +116,8 @@ impl Lease {
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         ensure!(
             bytes <= self.budget.limit,
-            "decoded frame requires {}, exceeding memory limit {}",
-            format_bytes(bytes),
-            format_bytes(self.budget.limit)
+            "{}",
+            floor_error("decoded frame", bytes, self.budget.limit)
         );
         let host = bytes - workspace;
         let mut s = self.budget.state.lock().unwrap();
@@ -247,9 +246,8 @@ impl Budget {
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         ensure!(
             bytes <= self.limit,
-            "frame requires {}, exceeding memory limit {}",
-            format_bytes(bytes),
-            format_bytes(self.limit)
+            "{}",
+            floor_error("frame", bytes, self.limit)
         );
         let mut s = self.state.lock().unwrap();
         let (bytes, workspace) = loop {
@@ -356,6 +354,15 @@ impl Drop for Lease {
         }
         self.budget.changed.notify_all();
     }
+}
+/// A frame's smallest workable requirement (efficient tiles, one encoder
+/// block) exceeds the hard memory limit.
+pub(crate) fn floor_error(frame: &str, bytes: usize, limit: usize) -> String {
+    format!(
+        "{frame} needs at least {} of memory; memory limit is {}",
+        format_bytes(bytes),
+        format_bytes(limit)
+    )
 }
 pub fn estimate(
     size: Size,

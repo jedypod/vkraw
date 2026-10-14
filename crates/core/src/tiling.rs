@@ -138,6 +138,23 @@ impl TileLayout {
     }
 }
 
+/// Tile widths to search: even column partitions, then powers of two for very
+/// small interiors, without a fixed 2048-pixel performance ceiling.
+fn candidate_widths(size: Size, max_side: usize) -> Vec<usize> {
+    let mut widths: Vec<_> = (1..=64.min(size.width))
+        .map(|n| size.width.div_ceil(n).min(max_side))
+        .collect();
+    let mut narrow = size.width.min(max_side);
+    while narrow > 1 {
+        widths.push(narrow);
+        narrow = narrow.div_ceil(2);
+    }
+    widths.push(1);
+    widths.sort_unstable();
+    widths.dedup();
+    widths
+}
+
 enum Plan {
     Full(usize),
     Tiles(TileLayout, usize),
@@ -175,11 +192,65 @@ impl MemoryLimitedBackend<'_> {
             size.width.max(size.height),
         ) {
             Ok(plan) => Ok(plan),
-            // Preserve ordinary admission errors when even the smallest halo
-            // and full-size host images cannot fit the pipeline budget.
-            Err(_) if full > self.workspace_limit => Ok(Plan::Full(full)),
+            // Nothing fits: report the smallest efficient requirement, so
+            // admission states the real floor rather than the untiled frame.
+            // Running it still fails the workspace check.
+            Err(_) if full > self.workspace_limit => Ok(self
+                .smallest_tiles(size, algorithm)?
+                .filter(|plan| plan.working_bytes() < full)
+                .unwrap_or(Plan::Full(full))),
             Err(error) => Err(error),
         }
+    }
+    /// The efficient layout with the least workspace, ignoring the limit.
+    fn smallest_tiles(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> Result<Option<Plan>> {
+        let Some(halo) = algorithm.tiling_radius() else {
+            return Ok(None);
+        };
+        let host = size
+            .pixels()
+            .checked_mul(16)
+            .context("tiled host workspace overflow")?;
+        let mut best: Option<Plan> = None;
+        for width in candidate_widths(size, size.width.max(size.height)) {
+            // Taller strips are more efficient: find the shortest efficient one.
+            let efficient = |height| -> Result<bool> {
+                Ok(TileLayout::new(size, Size::new(width, height)?, halo)?.is_efficient())
+            };
+            if !efficient(size.height)? {
+                continue;
+            }
+            let (mut lo, mut hi) = (1, size.height);
+            while lo < hi {
+                let height = lo + (hi - lo) / 2;
+                if efficient(height)? {
+                    hi = height;
+                } else {
+                    lo = height + 1;
+                }
+            }
+            let layout = TileLayout::new(size, Size::new(width, lo)?, halo)?;
+            let source = layout.maximum_source_size()?;
+            if source.pixels() >= size.pixels()
+                || self.inner.validate_frame(source, algorithm).is_err()
+            {
+                continue;
+            }
+            let bytes = host
+                .checked_add(self.inner.working_bytes(source, algorithm)?)
+                .context("tiled workspace overflow")?;
+            if best
+                .as_ref()
+                .is_none_or(|plan| bytes < plan.working_bytes())
+            {
+                best = Some(Plan::Tiles(layout, bytes));
+            }
+        }
+        Ok(best)
     }
     fn tile_plan(
         &self,
@@ -209,21 +280,9 @@ impl MemoryLimitedBackend<'_> {
         let mut best = None;
         let mut score = usize::MAX;
         // Search column counts, then find the tallest admitted strip. Balanced
-        // row partitions avoid a tiny final tile. Include powers of two for very
-        // small interiors, without a fixed 2048-pixel performance ceiling.
-        // Taller strips are cheaper, so the tallest fit is each width's best.
-        let mut widths: Vec<_> = (1..=64.min(size.width))
-            .map(|n| size.width.div_ceil(n).min(max_side))
-            .collect();
-        let mut narrow = size.width.min(max_side);
-        while narrow > 1 {
-            widths.push(narrow);
-            narrow = narrow.div_ceil(2);
-        }
-        widths.push(1);
-        widths.sort_unstable();
-        widths.dedup();
-        for width in widths {
+        // row partitions avoid a tiny final tile. Taller strips are cheaper,
+        // so the tallest fit is each width's best.
+        for width in candidate_widths(size, max_side) {
             let (mut lo, mut hi) = (1, size.height.min(max_side));
             let mut admitted = 0;
             while lo <= hi {
@@ -510,13 +569,33 @@ mod geometry_tests {
         let source = |side: usize| DeviceLimit.working_bytes(Size::new(side, side).unwrap(), &ARI);
         // Room for ~100-pixel sources only, against ARI's 320-pixel halo:
         // many times the halo work and thousands of dispatches. Admission
-        // must see the frame as too large.
+        // must see the frame as too large, needing its smallest efficient
+        // tiles rather than the untiled frame.
         let tiny = MemoryLimitedBackend {
             inner: &DeviceLimit,
             workspace_limit: host + source(100).unwrap(),
         };
-        assert!(matches!(tiny.plan(size, &ARI).unwrap(), Plan::Full(_)));
-        assert!(tiny.working_bytes(size, &ARI).unwrap() > tiny.workspace_limit);
+        let Plan::Tiles(floor, needed) = tiny.plan(size, &ARI).unwrap() else {
+            panic!("report the smallest efficient tiles")
+        };
+        assert!(floor.is_efficient());
+        assert!(needed > tiny.workspace_limit);
+        assert!(needed < DeviceLimit.working_bytes(size, &ARI).unwrap());
+        assert_eq!(tiny.working_bytes(size, &ARI).unwrap(), needed);
+        let input = BayerImage::new(
+            Plane::new(size, vec![0.5; size.pixels()]).unwrap(),
+            crate::image::BayerPattern::Rggb,
+        )
+        .unwrap();
+        assert!(tiny.demosaic(&ARI, &input).is_err());
+        // The reported floor is sufficient on its own.
+        let floor = MemoryLimitedBackend {
+            inner: &DeviceLimit,
+            workspace_limit: needed,
+        };
+        assert!(
+            matches!(floor.plan(size, &ARI).unwrap(), Plan::Tiles(_, bytes) if bytes <= needed)
+        );
         let roomy = MemoryLimitedBackend {
             inner: &DeviceLimit,
             workspace_limit: host + source(3400).unwrap(),

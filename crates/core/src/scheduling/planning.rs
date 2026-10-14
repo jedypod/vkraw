@@ -4,7 +4,7 @@ use crate::{
     backend::ComputeBackend, develop::DevelopOptions, encoding::ExrSettings, image::Size,
     memory::format_bytes, tiling::MemoryLimitedBackend,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail};
 
 #[derive(Clone, Copy)]
 pub(super) struct DecodeRequirement {
@@ -193,12 +193,20 @@ impl<'a> FrameResourcePlan<'a> {
                 scratch,
             },
         )?;
-        ensure!(
-            scratch.is_some() && !self.requirement.exclusive || actual <= admitted_total,
-            "decoded frame requires {}; admitted estimate was {}",
-            format_bytes(actual),
-            format_bytes(admitted_total)
-        );
+        if !(scratch.is_some() && !self.requirement.exclusive) && actual > admitted_total {
+            if actual > self.schedule.memory_limit {
+                bail!(super::floor_error(
+                    "decoded frame",
+                    actual,
+                    self.schedule.memory_limit
+                ));
+            }
+            bail!(
+                "decoded frame requires {}; admitted estimate was {}",
+                format_bytes(actual),
+                format_bytes(admitted_total)
+            );
+        }
         let overhead = overhead(
             actual_size,
             self.file_bytes,
