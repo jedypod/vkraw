@@ -34,9 +34,14 @@ instead of that guard.
 ## Halo geometry and support
 
 Full frames are preferred. When constrained, candidate column counts and strip
-heights are evaluated against the limits, selecting geometry with the least
-repeated halo work. There is no fixed 2048-pixel ceiling. Allocation retries
-strictly shrink the padded source area. The source rectangle is
+heights are evaluated against the limits, selecting the geometry with the least
+cost: repeated halo work plus 65,536 pixels per tile for its fixed allocation,
+copy and device dispatch/readback overhead (measured at 28k–56k pixels per tile
+on an RTX 3060 and 8k–82k on 16 host threads). Layouts costing more than eight
+full frames are refused: below that, a frame waits for memory or fails
+admission rather than running hundreds of times slower. There is no fixed
+2048-pixel ceiling. Allocation retries strictly shrink the padded source area
+within the same bound. The source rectangle is
 clipped only at the true image boundary. Each tile uses the Bayer pattern shifted
 to its source origin, including odd offsets. Algorithms apply their existing
 reflections at true borders; internal tile borders are outside the dependency
@@ -64,25 +69,43 @@ halo leaves further margin.
 
 ## Reservation and limitations
 
-For a tiled frame, admission includes the full host mosaic and three RGB planes
-(`16 * full_frame_pixels` bytes), plus the backend's complete maximum halo-tile
-workspace. The latter includes transient tile input/output, device buffers,
-readback and fixed allocations. Automatic mode covers both GPU execution and
-sequential CPU fallback. Raw storage, compressed-source allowances, transfer and
-highlight scratch, codec blocks and metadata are reserved separately.
+A frame reserves its largest sequential phase rather than the sum of every
+allowance: decoding (decoder samples, the new f32 mosaic and twice the source
+file), Bayer highlights (the mosaic and the measured minrest graph), demosaic
+(the mosaic and its output), the full-frame colour pass, and encoding (the
+output and codec blocks). The demosaic workspace beyond those frame buffers is
+charged once across frames, because demosaic is serialized on the processing
+thread: tile input/output, device buffers, readback and fixed allocations.
+
+Whole frames and f32 tiles hold the mosaic and three f32 RGB planes
+(`16 * pixels` bytes). When the EXR stores half samples and any RGB highlight
+stage is pointwise (every built-in method), a frame that does not fit whole is
+developed in tiles that each finish white balance, highlights, gamut and binary16
+rounding — fused on the device for identity highlights, on the host otherwise —
+into a half-float image: `10 * pixels` bytes, no full-frame colour pass, and a
+6-byte-per-pixel encode phase. Outputs are identical to whole-frame development.
+
+On the device route, tiles are sized by that route's own working set, which may
+be smaller than the automatic backend's host fallback. They are admitted only
+when efficient host tiles also fit the same allowance, so a device failure
+always re-plans host tiles within the frame's reservation; a failure mid-frame
+in half tiles re-plans once. When nothing fits, admission reports the smallest
+workable requirement, e.g. `frame needs at least 251.26M of memory; memory limit
+is 128M`; setting the limit to that figure admits the frame.
 
 Host storage for each queued frame is charged separately; the single processing
 workspace is charged once at the maximum admitted requirement. Idle retained
-storage stays charged after output completion. Compatible GPU frames reuse
-scratch, upload, uniform, bind-group and readback allocations. A larger or
-incompatible workspace releases the old cache before replacement. Accumulators
-and estimates are explicitly initialized; pressure can evict idle storage.
-Admission rechecks idle-cache eviction after waiting for active frames to finish.
-Unknown-size frames release the previous idle cache before reserving the current
-budget exclusively for decoding. Automatic admission refreshes this allowance
-after waiting or cache eviction. After decode, encoder concurrency and tile
-geometry are planned within the granted allowance. The lease is atomically
-reduced to the resolved host/codec bytes and shared workspace, allowing following
+storage stays charged after output completion, or is released rather than
+charged past the hard limit. Compatible GPU frames reuse scratch, upload,
+uniform, bind-group and readback allocations. A larger or incompatible workspace
+releases the old cache before replacement. Accumulators and estimates are
+explicitly initialized; pressure can evict idle storage. Admission rechecks
+idle-cache eviction after waiting for active frames to finish. Unknown-size
+frames release the previous idle cache before reserving the current budget
+exclusively for decoding. Automatic admission refreshes this allowance after
+waiting or cache eviction. After decode, encoder concurrency and tile geometry
+are planned within the granted allowance. The lease is atomically reduced to
+the resolved host/codec bytes and shared workspace, allowing following
 known-size frames to overlap processing and encoding. Its frame count remains
 charged until output completes. Another unknown-size decode still waits for all
 active frames, since its allocation cannot be predicted safely.
@@ -97,14 +120,25 @@ Allocation retries strictly reduce the maximum padded source pixel count and
 stop when the halo cannot shrink. Failed attempts are discarded before retrying;
 the final EXR still uses the existing atomic publication path.
 
-Tiling does not stream raw decode, colour processing or EXR output: full-size host
-mosaic/RGB planes remain necessary. Extremely large images or very small budgets
-can still fail admission. DNG/CR3/CR2/NEF/ARW sensor dimensions are probed from
-metadata, including decoder row-layout corrections, without dummy decoding or
-preview estimates. Legacy/unhandled raw layouts still reserve the entire budget
+Tiling does not stream raw decode or EXR output: the full mosaic and output
+image remain resident. Decoding alone needs about 5–7 bytes per photosite plus
+the source file across the supported formats, so streamed output would lower a
+24 MP floor only modestly (≈263 MB to ≈230 MB). For 24.5 MP frames the floor is
+about 246–251M for every algorithm except ARI (617M, its 320-pixel halo); minrest
+adds its measured graph, which raises the floor only for frames with extensive
+clipping. DNG/CR3/CR2/NEF/ARW/RW2/ORF sensor dimensions are probed from metadata,
+including decoder row-layout corrections, without dummy decoding or preview
+estimates. Legacy/unhandled raw layouts still reserve the entire budget
 exclusively during decode. Larger adaptive halos repeat more work; small tile
-budgets can cost substantial throughput. These costs require measurement on the
-target GPU and camera frames.
+budgets cost throughput (MLRI at its floor demosaics in about 2 s against 1.2 s
+whole).
+
+Reservations bound pipeline storage, not process RSS. RSS also includes the
+process and driver baseline (about 160–190 MiB with Vulkan pipelines loaded) and
+memory the allocator keeps after frames free it. Over a batch, glibc retains
+roughly 200–330 MiB of such freed storage for reuse. Returning it eagerly keeps
+RSS near the budget plus baseline, but measured 12–30% slower, so it is not
+done; constrained containers should allow for this headroom.
 
 ## Validation
 

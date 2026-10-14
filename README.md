@@ -342,8 +342,12 @@ Memory caps accept integer bytes or `K`, `M`, `G`, `T` binary suffixes, as in
 `--memory-limit auto` leaves 20% host-memory headroom and observes Linux cgroups.
 `--gpu-memory-limit auto` reserves 10% of total VRAM when telemetry is available.
 GPU caps cover buffers/readback, excluding host storage and driver overhead.
-Host reservations cover pipeline buffers and codec allowances rather than strict
-RSS. Very small budgets can still reject full host buffers or minimum halos.
+Host reservations cover each frame's largest pipeline phase and the shared
+demosaic workspace rather than strict RSS: the process and driver baseline and
+allocator caching of freed frame storage (roughly 200–330 MiB over a batch) come
+on top. A frame that cannot fit reports the smallest limit that admits it.
+24 MP frames need about 250M with half-float output; see
+[docs/TILING.md](docs/TILING.md).
 
 See [TESTING.md](TESTING.md) for committed reference tests, regression tests,
 required hardware checks and independent OpenEXR validation. Linux/Windows need
