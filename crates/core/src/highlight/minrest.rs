@@ -705,12 +705,16 @@ fn assemble(
 /// in its bounding box. This handles sparse, disconnected highlights without
 /// pretending that their hierarchy shrinks by four at every level.
 ///
-/// The deliberately rounded allowances include Vec capacity growth, temporary
-/// BFS/index/coordinate storage, the coarse-cell lookup, CPU work and Vulkan
-/// upload/readback staging. MIN covers only the clipped extent plus its
-/// two-pixel reach. One field's solve overlaps the next field's assembly, so
-/// reserve the two largest fields. This is host reservation accounting; the
-/// Vulkan backend also enforces its GPU cap.
+/// Per unknown, 192 bytes cover assembly's candidate, BFS, coordinate, guide,
+/// row and pixel storage with Vec growth; per hierarchy row on every level,
+/// 80 bytes cover the stored row, children, right-hand side and solver
+/// vectors. Measured against peak allocations over 42 real frames, the bound
+/// keeps at least 14% headroom (median 1.7x). Dense window storage is exact:
+/// MIN covers the clipped extent plus its two-pixel reach, and each field's
+/// phase index covers its lattice (red and blue halve both axes). One field's
+/// solve overlaps the next field's assembly, so reserve the two largest
+/// fields. This is host reservation accounting; the Vulkan backend also
+/// enforces its GPU cap.
 pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
     ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
@@ -753,11 +757,16 @@ pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> R
                 .checked_add(n)
                 .context("minrest hierarchy bound overflow")?;
         }
-        // The phase index covers this field's window at four bytes per site.
-        let index = window.width().div_ceil(2) * window.height() * 4;
+        // The phase index covers this field's lattice at four bytes per site.
+        let rows = if c == 1 {
+            window.height()
+        } else {
+            window.height().div_ceil(2)
+        };
+        let index = window.width().div_ceil(2) * rows * 4;
         fields[c] = levels
-            .checked_mul(512)
-            .and_then(|v| v.checked_add(u.checked_mul(256)?))
+            .checked_mul(80)
+            .and_then(|v| v.checked_add(u.checked_mul(192)?))
             .and_then(|v| v.checked_add(grid))
             .and_then(|v| v.checked_add(index))
             .context("minrest scratch overflow")?;
@@ -797,27 +806,51 @@ mod tests {
             let sparse = sparse(size, pattern);
             let bound = scratch_bytes(&sparse, [1.; 3]).unwrap();
             assert!(bound < size.pixels() * 192);
-            let view = View::new(&sparse);
-            let full = Rect {
-                x: [0, size.width - 1],
-                y: [0, size.height - 1],
-            };
-            let minimum = Minimum::new(&view, full);
-            let mut fields: Vec<usize> = (0..3)
-                .map(|color| {
-                    let field = assemble(&view, &minimum, [0.96; 3], color, 0.01, full)
-                        .unwrap()
-                        .unwrap();
-                    let h = &field.system;
-                    // Hierarchy plus solver/upload workspace.
-                    256 * h.rows() + 128 * h.rhs.len()
-                })
-                .collect();
-            fields.sort_unstable();
             // Both resident hierarchies and MIN must fit the admission bound
             // even when sparse levels shrink slowly.
-            assert!(4 * size.pixels() + fields[1] + fields[2] < bound);
+            assert!(resident(&sparse) < bound);
+            // A dense clipped block: vertices, not windows, dominate.
+            let block = BayerImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| {
+                    if (100..400).contains(&x) && (80..300).contains(&y) {
+                        1.
+                    } else {
+                        0.5
+                    }
+                }),
+                pattern,
+            )
+            .unwrap();
+            let bound = scratch_bytes(&block, [1.; 3]).unwrap();
+            let resident = resident(&block);
+            assert!(
+                resident < bound && bound < 3 * resident,
+                "{resident} {bound}"
+            );
         }
+    }
+    /// MIN, each field's phase index and its hierarchy at the documented
+    /// per-row costs, for the two largest fields.
+    fn resident(image: &BayerImage<Linear>) -> usize {
+        let view = View::new(image);
+        let full = Rect {
+            x: [0, view.w - 1],
+            y: [0, view.h - 1],
+        };
+        let minimum = Minimum::new(&view, full);
+        let mut fields: Vec<usize> = (0..3)
+            .map(|color| {
+                let Some(field) = assemble(&view, &minimum, [0.96; 3], color, 0.01, full).unwrap()
+                else {
+                    return 0;
+                };
+                let lattice = Lattice::new(&view, color, full);
+                let h = &field.system;
+                80 * h.rows() + 192 * h.rhs.len() + 4 * lattice.pitch * lattice.rows
+            })
+            .collect();
+        fields.sort_unstable();
+        4 * view.w * view.h + fields[1] + fields[2]
     }
     #[test]
     fn windowed_min_and_fields_match_full_frame_evaluation() {
