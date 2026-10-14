@@ -215,6 +215,23 @@ impl Lease {
 impl Budget {
     fn set_cache(&self, bytes: usize) {
         let mut s = self.state.lock().unwrap();
+        self.charge_cache(&mut s, bytes);
+    }
+    /// Charge idle backend storage, or release it when keeping it would take
+    /// the reservation above the hard limit.
+    fn retain_cache(&self, bytes: usize, release: impl FnOnce()) {
+        let mut s = self.state.lock().unwrap();
+        let active = s.workspaces.last_key_value().map_or(0, |(n, _)| *n);
+        let previous = active.max(s.cache_bytes);
+        if s.bytes - previous + active.max(bytes) <= self.limit {
+            self.charge_cache(&mut s, bytes);
+            return;
+        }
+        drop(s);
+        release();
+        self.set_cache(0);
+    }
+    fn charge_cache(&self, s: &mut State, bytes: usize) {
         let active = s.workspaces.last_key_value().map_or(0, |(n, _)| *n);
         let previous = active.max(s.cache_bytes);
         s.cache_bytes = bytes;
@@ -526,7 +543,9 @@ fn run_with_progress_and_probe(
                 let developed = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     backend.trim_workspace(workspace_limit, frame.mosaic.size());
-                    budget.set_cache(backend.cached_workspace_bytes());
+                    budget.retain_cache(backend.cached_workspace_bytes(), || {
+                        backend.release_workspace()
+                    });
                     let limited = MemoryLimitedBackend {
                         inner: backend,
                         workspace_limit,
@@ -540,7 +559,9 @@ fn run_with_progress_and_probe(
                             highlights,
                         )
                     });
-                    budget.set_cache(backend.cached_workspace_bytes());
+                    budget.retain_cache(backend.cached_workspace_bytes(), || {
+                        backend.release_workspace()
+                    });
                     developed
                 });
                 match developed {
@@ -943,6 +964,21 @@ mod tests {
         drop(c);
         b.set_cache(0);
         assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    #[test]
+    fn retained_cache_beyond_the_hard_limit_is_released() {
+        let b = budget(120, 4);
+        let a = b.acquire_workspace(100, 40, false).unwrap();
+        let released = AtomicBool::new(false);
+        // 60 host bytes plus a 60-byte cache fit; 70 would exceed 120.
+        b.retain_cache(60, || released.store(true, Ordering::Relaxed));
+        assert!(!released.load(Ordering::Relaxed));
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        b.retain_cache(70, || released.store(true, Ordering::Relaxed));
+        assert!(released.load(Ordering::Relaxed));
+        assert_eq!(b.state.lock().unwrap().bytes, 100);
+        assert_eq!(b.state.lock().unwrap().peak_bytes, 120);
+        drop(a);
     }
     #[test]
     fn idle_cache_is_evicted_before_admission_without_active_frames() {
