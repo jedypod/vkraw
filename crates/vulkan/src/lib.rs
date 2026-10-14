@@ -1086,6 +1086,24 @@ impl ComputeBackend for AutoBackend {
             Ok(())
         }
     }
+    /// The device route alone: a transfer failure returns None, and the
+    /// caller re-plans the host route rather than reusing this tile size.
+    fn transfer_working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+    ) -> Result<usize> {
+        match &self.gpu {
+            Some(gpu)
+                if self.supports_transfer(algorithm, curve)
+                    && gpu.validate_algorithm_size(size, algorithm).is_ok() =>
+            {
+                gpu.working_bytes(size, algorithm)
+            }
+            _ => self.working_bytes(size, algorithm),
+        }
+    }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         if let Some(gpu) = &self.gpu
             && !self.disabled.load(Ordering::Relaxed)
@@ -1743,6 +1761,7 @@ mod tests {
                 inner: &auto,
                 workspace_limit: 0,
                 half_tiles: Some(size.pixels() * 10 + tile),
+                transfer: Some(&SRGB),
             };
             assert!(limited.writes_half_tiles(size, algorithm).unwrap());
             let tiled = limited

@@ -556,6 +556,7 @@ fn run_with_progress_and_probe(
                         inner: backend,
                         workspace_limit,
                         half_tiles,
+                        transfer: options.cfa.is_none().then_some(options.demosaic_transfer),
                     };
                     let developed = pool.install(|| {
                         develop::develop_prepared(

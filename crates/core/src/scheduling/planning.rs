@@ -326,6 +326,7 @@ fn limited_backend<'b>(
         half_tiles: half_tiles(options, settings)
             .then(|| allowance(Output::HalfTiles))
             .transpose()?,
+        transfer: options.cfa.is_none().then_some(options.demosaic_transfer),
     })
 }
 

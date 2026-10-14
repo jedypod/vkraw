@@ -83,7 +83,21 @@ pub trait ComputeBackend: Send + Sync {
     }
     fn name(&self) -> &'static str;
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool;
+    /// Working set of the route [`Self::demosaic`] takes, including any
+    /// fallback it runs on the same input.
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize>;
+    /// Working set of the transfer route ([`Self::try_demosaic_with_transfer`]
+    /// and [`Self::try_develop_half`]) for `curve`. A backend whose transfer
+    /// route falls back returns None instead of running the fallback on the
+    /// same input, so callers re-plan host work within their allowance.
+    fn transfer_working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        _: &dyn crate::transfer::DemosaicTransfer,
+    ) -> Result<usize> {
+        self.working_bytes(size, algorithm)
+    }
     fn resources(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<ResourceEstimate> {
         Ok(ResourceEstimate {
             host_bytes: self.working_bytes(size, algorithm)?,

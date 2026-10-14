@@ -3,6 +3,7 @@ use crate::{
     backend::{ComputeBackend, DemosaicAlgorithm, ResourceEstimate},
     color::processing::PixelColor,
     image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    transfer::DemosaicTransfer,
 };
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
@@ -261,6 +262,28 @@ impl Plan {
     }
 }
 
+/// Which backend route a plan is sized for.
+#[derive(Clone, Copy)]
+enum Route<'c> {
+    /// [`ComputeBackend::demosaic`], including fallbacks on the same input.
+    Generic,
+    /// The transfer route alone; its fallbacks re-plan.
+    Transfer(&'c dyn DemosaicTransfer),
+}
+impl Route<'_> {
+    fn working_bytes(
+        self,
+        backend: &dyn ComputeBackend,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> Result<usize> {
+        match self {
+            Self::Generic => backend.working_bytes(size, algorithm),
+            Self::Transfer(curve) => backend.transfer_working_bytes(size, algorithm, curve),
+        }
+    }
+}
+
 /// Limit demosaic workspace, including the full host mosaic and output, to
 /// the allowance left by raw/codec admission. Native algorithms retain
 /// precision.
@@ -272,6 +295,10 @@ pub struct MemoryLimitedBackend<'a> {
     /// [`ComputeBackend::try_develop_half`] in tiles that write binary16 RGB:
     /// the mosaic, half RGB and tile workspace must fit this allowance.
     pub half_tiles: Option<usize>,
+    /// The curve frames are developed through. Resource queries then size
+    /// tiles for the inner backend's transfer route, which may be cheaper
+    /// than its generic route; a fallback always fits the same allowance.
+    pub transfer: Option<&'a dyn DemosaicTransfer>,
 }
 impl<'a> MemoryLimitedBackend<'a> {
     pub fn new(inner: &'a dyn ComputeBackend, workspace_limit: usize) -> Self {
@@ -279,54 +306,86 @@ impl<'a> MemoryLimitedBackend<'a> {
             inner,
             workspace_limit,
             half_tiles: None,
+            transfer: None,
         }
     }
 }
-impl MemoryLimitedBackend<'_> {
+impl<'a> MemoryLimitedBackend<'a> {
     fn limit(&self, output: TileOutput) -> usize {
         match output {
             TileOutput::F32 => self.workspace_limit,
             TileOutput::Half => self.half_tiles.unwrap_or(self.workspace_limit),
         }
     }
+    fn route(&self) -> Route<'a> {
+        self.transfer.map_or(Route::Generic, Route::Transfer)
+    }
     /// Whether frames of this size write half-float tiles, so their frame
     /// buffers are the mosaic and binary16 RGB.
     pub fn writes_half_tiles(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<bool> {
         Ok(matches!(
-            self.plan(size, algorithm, self.half_tiles.is_some())?,
+            self.plan(size, algorithm, self.half_tiles.is_some(), self.route())?,
             Plan::Tiles(_, _, TileOutput::Half)
         ))
     }
-    fn plan(&self, size: Size, algorithm: &dyn DemosaicAlgorithm, half: bool) -> Result<Plan> {
+    fn plan(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        half: bool,
+        route: Route,
+    ) -> Result<Plan> {
         ensure!(
             self.inner.supports(algorithm),
             "{} does not support {}",
             self.inner.name(),
             algorithm.name()
         );
-        let full = self.inner.working_bytes(size, algorithm)?;
-        if full <= self.workspace_limit && self.inner.validate_frame(size, algorithm).is_ok() {
-            return Ok(Plan::Full(full));
-        }
         let output = if half && self.half_tiles.is_some() {
             TileOutput::Half
         } else {
             TileOutput::F32
         };
         let limit = self.limit(output);
-        match self.tile_plan(size, algorithm, limit, output, size.width.max(size.height)) {
-            Ok(plan) => Ok(plan),
-            // Nothing fits: report the smallest efficient requirement, so
-            // admission states the real floor rather than the untiled frame.
-            // Running it still fails the workspace check.
-            Err(_) if full > limit => Ok(self
+        let generic = self.inner.working_bytes(size, algorithm)?;
+        let full = route.working_bytes(self.inner, size, algorithm)?;
+        // A cheaper transfer route is taken only when its generic fallback,
+        // re-planned after a device failure, still fits the same allowance:
+        // whole frames fall back to f32 work, half tiles to host half tiles.
+        let floor = |output| -> Result<Plan> {
+            Ok(self
                 .smallest_tiles(size, algorithm, output)?
-                .filter(|plan| plan.working_bytes() < full)
-                .unwrap_or(Plan::Full(full))),
+                .filter(|plan| plan.working_bytes() < generic)
+                .unwrap_or(Plan::Full(generic)))
+        };
+        let fallback_fits = |output| -> Result<bool> {
+            Ok(full >= generic || floor(output)?.working_bytes() <= self.limit(output))
+        };
+        if full <= self.workspace_limit
+            && self.inner.validate_frame(size, algorithm).is_ok()
+            && fallback_fits(TileOutput::F32)?
+        {
+            return Ok(Plan::Full(full));
+        }
+        match self.tile_plan(
+            size,
+            algorithm,
+            limit,
+            output,
+            route,
+            size.width.max(size.height),
+        ) {
+            Ok(plan) if fallback_fits(output)? => Ok(plan),
+            // Nothing workable fits: report the smallest efficient requirement
+            // of the fallback route, so admission states the real floor rather
+            // than the untiled frame. Running it still fails the workspace check.
+            Ok(_) => floor(output),
+            Err(_) if full > limit => floor(output),
             Err(error) => Err(error),
         }
     }
-    /// The efficient layout with the least workspace, ignoring the limit.
+    /// The efficient layout with the least generic-route workspace, ignoring
+    /// the limit.
     fn smallest_tiles(
         &self,
         size: Size,
@@ -383,6 +442,7 @@ impl MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         limit: usize,
         output: TileOutput,
+        route: Route,
         max_side: usize,
     ) -> Result<Plan> {
         let halo = algorithm
@@ -396,7 +456,7 @@ impl MemoryLimitedBackend<'_> {
             let layout = TileLayout::new(size, Size::new(width, height)?, halo)?;
             let source = layout.maximum_source_size()?;
             let bytes = host
-                .checked_add(self.inner.working_bytes(source, algorithm)?)
+                .checked_add(route.working_bytes(self.inner, source, algorithm)?)
                 .context("tiled workspace overflow")?;
             Ok((source.pixels() < size.pixels()
                 && bytes <= limit
@@ -435,8 +495,13 @@ impl MemoryLimitedBackend<'_> {
         best.with_context(|| format!("{} cannot fit full host images and efficient {halo}-pixel halo tiles within workspace limit {limit}", algorithm.name()))
     }
     /// Plan for the f32 entry points, which never write half tiles.
-    fn f32_plan(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<Plan> {
-        let plan = self.plan(size, algorithm, false)?;
+    fn f32_plan(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        route: Route,
+    ) -> Result<Plan> {
+        let plan = self.plan(size, algorithm, false, route)?;
         ensure!(
             plan.working_bytes() <= self.workspace_limit,
             "frame workspace {} exceeds workspace limit {}",
@@ -444,6 +509,65 @@ impl MemoryLimitedBackend<'_> {
             self.workspace_limit
         );
         Ok(plan)
+    }
+    /// Half tiles for [`ComputeBackend::try_develop_half`]. A tile the inner
+    /// backend's transfer route declines falls back to host demosaic, unless
+    /// that costs more than the plan allowed: the caller then re-plans.
+    fn develop_half_tiles(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &PixelColor,
+        plan: Plan,
+    ) -> Result<HalfRgbImage> {
+        let Plan::Tiles(layout, bytes, TileOutput::Half) = plan else {
+            anyhow::bail!("half output is assembled from tiles");
+        };
+        let limit = self.limit(TileOutput::Half);
+        ensure!(
+            bytes <= limit,
+            "frame workspace {bytes} exceeds workspace limit {limit}"
+        );
+        let source = layout.maximum_source_size()?;
+        let planned = self
+            .inner
+            .transfer_working_bytes(source, algorithm, curve)?;
+        let render = |tile: BayerImage<Linear>| -> Result<HalfRgbImage> {
+            if let Some(half) = self
+                .inner
+                .try_develop_half(algorithm, &tile, curve, color)?
+            {
+                return Ok(half);
+            }
+            let mut rgb = match self
+                .inner
+                .try_demosaic_with_transfer(algorithm, &tile, curve)?
+            {
+                Some(rgb) => rgb,
+                None => {
+                    ensure!(
+                        self.inner.working_bytes(source, algorithm)? <= planned,
+                        BackendChanged
+                    );
+                    let encoded = crate::transfer::encode_bayer(tile, curve);
+                    crate::transfer::decode_rgb(self.inner.demosaic(algorithm, &encoded)?, curve)
+                }
+            };
+            color.apply(&mut rgb)?;
+            Ok(HalfRgbImage::from_rgb(&rgb))
+        };
+        self.run_plan(
+            algorithm,
+            input.size(),
+            plan,
+            Route::Transfer(curve),
+            |layout| {
+                layout
+                    .context("half output is assembled from tiles")?
+                    .render_half(input, render)
+            },
+        )
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
@@ -457,7 +581,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        curve: &dyn crate::transfer::DemosaicTransfer,
+        curve: &dyn DemosaicTransfer,
     ) -> bool {
         self.inner.supports_transfer(algorithm, curve)
     }
@@ -465,13 +589,14 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
-        curve: &dyn crate::transfer::DemosaicTransfer,
+        curve: &dyn DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.inner.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
-        let plan = self.f32_plan(input.size(), algorithm)?;
-        match self.run_plan(algorithm, input.size(), plan, |layout| {
+        let route = Route::Transfer(curve);
+        let plan = self.f32_plan(input.size(), algorithm, route)?;
+        match self.run_plan(algorithm, input.size(), plan, route, |layout| {
             let render = |tile: &BayerImage<Linear>| {
                 self.inner
                     .try_demosaic_with_transfer(algorithm, tile, curve)?
@@ -483,6 +608,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
             }
         }) {
             Ok(rgb) => Ok(Some(rgb)),
+            // The caller re-plans the host route with its own costs.
             Err(error) if error.downcast_ref::<TransferUnavailable>().is_some() => Ok(None),
             Err(error) => Err(error),
         }
@@ -494,55 +620,31 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
-        curve: &dyn crate::transfer::DemosaicTransfer,
+        curve: &dyn DemosaicTransfer,
         color: &PixelColor,
     ) -> Result<Option<HalfRgbImage>> {
-        let plan = self.plan(input.size(), algorithm, true)?;
-        match plan {
-            Plan::Full(_) => {
-                if !self.inner.supports_transfer(algorithm, curve) {
-                    return Ok(None);
-                }
-                self.inner.try_develop_half(algorithm, input, curve, color)
-            }
-            Plan::Tiles(_, _, TileOutput::F32) => Ok(None),
-            Plan::Tiles(_, bytes, TileOutput::Half) => {
-                let limit = self.limit(TileOutput::Half);
-                ensure!(
-                    bytes <= limit,
-                    "frame workspace {bytes} exceeds workspace limit {limit}"
-                );
-                let render = |tile: BayerImage<Linear>| -> Result<HalfRgbImage> {
-                    if let Some(half) = self
-                        .inner
-                        .try_develop_half(algorithm, &tile, curve, color)?
-                    {
-                        return Ok(half);
+        // A device failure mid-frame changes the inner backend's costs; plan
+        // once more for the host route within the same allowance.
+        for retry in [false, true] {
+            let plan = self.plan(input.size(), algorithm, true, Route::Transfer(curve))?;
+            match plan {
+                Plan::Full(_) => {
+                    if !self.inner.supports_transfer(algorithm, curve) {
+                        return Ok(None);
                     }
-                    let mut rgb = match self
-                        .inner
-                        .try_demosaic_with_transfer(algorithm, &tile, curve)?
-                    {
-                        Some(rgb) => rgb,
-                        None => {
-                            let encoded = crate::transfer::encode_bayer(tile, curve);
-                            crate::transfer::decode_rgb(
-                                self.inner.demosaic(algorithm, &encoded)?,
-                                curve,
-                            )
-                        }
-                    };
-                    color.apply(&mut rgb)?;
-                    Ok(HalfRgbImage::from_rgb(&rgb))
-                };
-                self.run_plan(algorithm, input.size(), plan, |layout| {
-                    layout
-                        .context("half output is assembled from tiles")?
-                        .render_half(input, render)
-                })
-                .map(Some)
+                    return self.inner.try_develop_half(algorithm, input, curve, color);
+                }
+                Plan::Tiles(_, _, TileOutput::F32) => return Ok(None),
+                Plan::Tiles(_, _, TileOutput::Half) => {
+                    match self.develop_half_tiles(algorithm, input, curve, color, plan) {
+                        Err(error)
+                            if !retry && error.downcast_ref::<BackendChanged>().is_some() => {}
+                        result => return result.map(Some),
+                    }
+                }
             }
         }
+        unreachable!("the second attempt returns")
     }
     fn name(&self) -> &'static str {
         self.inner.name()
@@ -552,11 +654,11 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         Ok(self
-            .plan(size, algorithm, self.half_tiles.is_some())?
+            .plan(size, algorithm, self.half_tiles.is_some(), self.route())?
             .working_bytes())
     }
     fn resources(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<ResourceEstimate> {
-        match self.plan(size, algorithm, self.half_tiles.is_some())? {
+        match self.plan(size, algorithm, self.half_tiles.is_some(), self.route())? {
             Plan::Full(_) => self.inner.resources(size, algorithm),
             Plan::Tiles(layout, _, output) => {
                 let source = layout.maximum_source_size()?;
@@ -577,8 +679,8 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
-        let plan = self.f32_plan(input.size(), algorithm)?;
-        self.run_plan(algorithm, input.size(), plan, |layout| {
+        let plan = self.f32_plan(input.size(), algorithm, Route::Generic)?;
+        self.run_plan(algorithm, input.size(), plan, Route::Generic, |layout| {
             let render = |tile: &BayerImage<Interpolation>| self.inner.demosaic(algorithm, tile);
             match layout {
                 None => render(input),
@@ -596,10 +698,11 @@ impl MemoryLimitedBackend<'_> {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
-        curve: &dyn crate::transfer::DemosaicTransfer,
+        curve: &dyn DemosaicTransfer,
     ) -> Result<RgbImage<Linear>> {
-        let plan = self.retry_plan(input.size(), algorithm)?;
-        self.run_plan(algorithm, input.size(), plan, |layout| {
+        let route = Route::Transfer(curve);
+        let plan = self.retry_plan(input.size(), algorithm, route)?;
+        self.run_plan(algorithm, input.size(), plan, route, |layout| {
             layout.context("retries use tiles")?.render(input, |tile| {
                 self.inner
                     .try_demosaic_with_transfer(algorithm, tile, curve)?
@@ -612,22 +715,28 @@ impl MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
-        let plan = self.retry_plan(input.size(), algorithm)?;
-        self.run_plan(algorithm, input.size(), plan, |layout| {
+        let plan = self.retry_plan(input.size(), algorithm, Route::Generic)?;
+        self.run_plan(algorithm, input.size(), plan, Route::Generic, |layout| {
             layout
                 .context("retries use tiles")?
                 .render(input, |tile| self.inner.demosaic(algorithm, tile))
         })
     }
-    fn retry_plan(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<Plan> {
+    fn retry_plan(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        route: Route,
+    ) -> Result<Plan> {
         let limit = self
             .workspace_limit
-            .min(self.inner.working_bytes(size, algorithm)?);
+            .min(route.working_bytes(self.inner, size, algorithm)?);
         self.tile_plan(
             size,
             algorithm,
             limit,
             TileOutput::F32,
+            route,
             size.width.max(size.height).div_ceil(2),
         )
     }
@@ -638,6 +747,7 @@ impl MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         size: Size,
         plan: Plan,
+        route: Route,
         mut attempt: impl FnMut(Option<TileLayout>) -> Result<T>,
     ) -> Result<T> {
         let output = match plan {
@@ -670,7 +780,8 @@ impl MemoryLimitedBackend<'_> {
                         && algorithm.tiling_radius().is_some() =>
                 {
                     self.inner.release_workspace();
-                    let Ok(smaller) = self.tile_plan(size, algorithm, limit, output, next_side)
+                    let Ok(smaller) =
+                        self.tile_plan(size, algorithm, limit, output, route, next_side)
                     else {
                         return Err(error);
                     };
@@ -689,6 +800,16 @@ impl MemoryLimitedBackend<'_> {
     }
 }
 
+/// The inner backend switched to a costlier route mid-frame.
+#[derive(Debug)]
+struct BackendChanged;
+impl std::fmt::Display for BackendChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("backend fell back to a route this tile plan cannot afford")
+    }
+}
+impl std::error::Error for BackendChanged {}
+
 #[derive(Debug)]
 struct TransferUnavailable;
 impl std::fmt::Display for TransferUnavailable {
@@ -702,6 +823,7 @@ impl std::error::Error for TransferUnavailable {}
 mod geometry_tests {
     use super::*;
     use crate::algorithms::ARI;
+    use crate::transfer::DemosaicTransfer;
     struct DeviceLimit;
     impl ComputeBackend for DeviceLimit {
         fn name(&self) -> &'static str {
@@ -729,7 +851,8 @@ mod geometry_tests {
     fn constrained_tiles_exceed_2048_and_reduce_halo_work() {
         let size = Size::new(6064, 4042).unwrap();
         let limited = MemoryLimitedBackend::new(&DeviceLimit, 4 * 1024 * 1024 * 1024);
-        let Plan::Tiles(layout, ..) = limited.plan(size, &ARI, false).unwrap() else {
+        let Plan::Tiles(layout, ..) = limited.plan(size, &ARI, false, Route::Generic).unwrap()
+        else {
             panic!("device cap requires tiles")
         };
         assert!(layout.interior.width > 2048 || layout.interior.height > 2048);
@@ -753,7 +876,8 @@ mod geometry_tests {
         // must see the frame as too large, needing its smallest efficient
         // tiles rather than the untiled frame.
         let tiny = MemoryLimitedBackend::new(&DeviceLimit, host + source(100).unwrap());
-        let Plan::Tiles(floor, needed, _) = tiny.plan(size, &ARI, false).unwrap() else {
+        let Plan::Tiles(floor, needed, _) = tiny.plan(size, &ARI, false, Route::Generic).unwrap()
+        else {
             panic!("report the smallest efficient tiles")
         };
         assert!(floor.is_efficient());
@@ -769,15 +893,88 @@ mod geometry_tests {
         // The reported floor is sufficient on its own.
         let floor = MemoryLimitedBackend::new(&DeviceLimit, needed);
         assert!(
-            matches!(floor.plan(size, &ARI, false).unwrap(), Plan::Tiles(_, bytes, _) if bytes <= needed)
+            matches!(floor.plan(size, &ARI, false, Route::Generic).unwrap(), Plan::Tiles(_, bytes, _) if bytes <= needed)
         );
         let roomy = MemoryLimitedBackend::new(&DeviceLimit, host + source(3400).unwrap());
-        let Plan::Tiles(layout, bytes, _) = roomy.plan(size, &ARI, false).unwrap() else {
+        let Plan::Tiles(layout, bytes, _) = roomy.plan(size, &ARI, false, Route::Generic).unwrap()
+        else {
             panic!("efficient tiles fit")
         };
         assert!(bytes <= roomy.workspace_limit);
         assert!(layout.is_efficient());
         assert!(layout.cost() < size.pixels() * 8);
+    }
+    /// A device whose transfer route costs half its generic route, which
+    /// includes a host fallback.
+    struct CheapTransfer;
+    impl ComputeBackend for CheapTransfer {
+        fn name(&self) -> &'static str {
+            "cheap-transfer"
+        }
+        fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+            true
+        }
+        fn supports_transfer(&self, _: &dyn DemosaicAlgorithm, _: &dyn DemosaicTransfer) -> bool {
+            true
+        }
+        fn working_bytes(&self, size: Size, _: &dyn DemosaicAlgorithm) -> Result<usize> {
+            Ok(size.pixels() * 240)
+        }
+        fn transfer_working_bytes(
+            &self,
+            size: Size,
+            _: &dyn DemosaicAlgorithm,
+            _: &dyn DemosaicTransfer,
+        ) -> Result<usize> {
+            Ok(size.pixels() * 120)
+        }
+        fn demosaic(
+            &self,
+            _: &dyn DemosaicAlgorithm,
+            _: &BayerImage<Interpolation>,
+        ) -> Result<RgbImage<Interpolation>> {
+            unreachable!("geometry only")
+        }
+    }
+    #[test]
+    fn transfer_tiles_use_their_route_cost_but_keep_a_fallback() {
+        use crate::{algorithms::MLRI, transfer::SRGB};
+        let size = Size::new(6064, 4042).unwrap();
+        let host = size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL;
+        let limited = |workspace_limit, transfer| MemoryLimitedBackend {
+            inner: &CheapTransfer,
+            workspace_limit,
+            half_tiles: None,
+            transfer,
+        };
+        let source = |plan: Plan| match plan {
+            Plan::Tiles(layout, ..) => layout.maximum_source_size().unwrap().pixels(),
+            Plan::Full(_) => size.pixels(),
+        };
+        let generic_floor = limited(0, None).working_bytes(size, &MLRI).unwrap();
+        // The route's own cost buys larger tiles from the same allowance.
+        let roomy = host + 120 * 4_000_000;
+        let device = limited(roomy, Some(&SRGB)).plan(size, &MLRI, false, Route::Transfer(&SRGB));
+        let fallback = limited(roomy, None).plan(size, &MLRI, false, Route::Generic);
+        assert!(source(device.unwrap()) > source(fallback.unwrap()) * 3 / 2);
+        // Between the two floors the device route alone would fit, but a
+        // device failure could not re-plan efficient host tiles: refuse it,
+        // reporting the fallback's floor.
+        let smallest = source(
+            limited(0, None)
+                .smallest_tiles(size, &MLRI, TileOutput::F32)
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(generic_floor, host + 240 * smallest);
+        let between = limited(host + 180 * smallest, Some(&SRGB));
+        assert_eq!(between.working_bytes(size, &MLRI).unwrap(), generic_floor);
+        assert!(
+            limited(generic_floor, Some(&SRGB))
+                .working_bytes(size, &MLRI)
+                .unwrap()
+                <= generic_floor
+        );
     }
     #[test]
     fn small_frames_may_use_many_tiles() {
