@@ -13,7 +13,7 @@ check that reconstruction sees the estimate before white balance while sensor
 normalization metadata and the CFA remain unchanged:
 
 ```sh
-cargo test -p vkdemosaic-core --release --locked --test highlight_clipping --test minrest_pipeline --test opposed_pipeline
+cargo test -p vkdemosaic-core --release --locked --test highlight_clipping --test minrest_pipeline --test opposed_pipeline --test gainmatch_pipeline
 ```
 
 ```sh
@@ -64,6 +64,7 @@ No remote Actions run is required for local development.
 | Core `ari_reference`, `data/ari-linear.csv`, `reference/ari.py` | Extended Sensors 2017 ARI, adapted MATLAB/IPOL oracle, all Bayer phases, flat/near-flat/detail/HDR input; CPU maximum error 2e-5 |
 | Core `art_reference`, `color_reference`, `color_processing` | ART C++ goldens, independent DNG matrix references, fused colour pixel equality and nonfinite rejection |
 | Core `opposed_reference`, `opposed_pipeline` | Retained darktable C oracle, all Bayer phases, chrominance, borders/odd sizes, HDR/signed/threshold samples, deterministic workers, pre-transfer host/device stage order and scratch admission |
+| Core `highlight::gainmatch` unit tests, `gainmatch_pipeline` | Pointwise Nuke-kernel parity on uniform colour for all Bayer phases, gain orders and per-channel clipping; bit-identical unmasked samples; clipped white to the lead gain; borders/small sizes; invalid inputs; pre-demosaic stage metadata and scratch admission |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes and orientation |

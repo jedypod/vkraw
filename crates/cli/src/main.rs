@@ -68,7 +68,7 @@ struct Cli {
     demosaic_transfer: String,
     #[arg(short = 'h', long, default_value = "minrest", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight method: minrest (Bayer), blend (ART RGB), opposed (darktable Bayer) or off")]
+        help="Highlight method: minrest (Bayer), blend (ART RGB), opposed (darktable Bayer), gainmatch (Bayer WB cast) or off")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",
@@ -797,6 +797,8 @@ mod tests {
     fn highlight_has_short_h_and_help_is_long_only() {
         let cli = Cli::try_parse_from(["vkdemosaic", "-h", "opposed", "frame.DNG"]).unwrap();
         assert_eq!(cli.highlight, "opposed");
+        let cli = Cli::try_parse_from(["vkdemosaic", "-h", "gainmatch", "frame.DNG"]).unwrap();
+        assert_eq!(cli.highlight, "gainmatch");
         let help = Cli::try_parse_from(["vkdemosaic", "--help"]).err().unwrap();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
         let text = Cli::command().render_long_help().to_string();
