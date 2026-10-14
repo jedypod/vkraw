@@ -733,7 +733,8 @@ mod tests {
     fn unknown_auto_frame_uses_live_admission_and_processing_allowances() {
         use crate::{develop::CfaMode, encoding::ExrCompression, highlight, transfer};
         let mib = 1024 * 1024;
-        let size = Size::new(1024, 768).unwrap();
+        // The frame's own phases fit the live ceiling; its DWI scratch does not.
+        let size = Size::new(1280, 768).unwrap();
         let settings = ExrSettings {
             compression: ExrCompression::Zips,
             ..Default::default()
@@ -1303,14 +1304,11 @@ mod tests {
                 .unwrap();
                 assert_eq!(report.frames[0].result.is_ok(), outcome == Outcome::Success);
                 assert_eq!(report.peak_inflight, 1);
-                // Linear/OFF DWI, two ZIPS blocks, plus twice the source length.
+                // Linear/OFF DWI with two ZIPS blocks: encoding is the largest
+                // phase, above decoding the short source.
                 assert_eq!(
                     report.peak_reserved_bytes,
-                    if unknown {
-                        limit
-                    } else {
-                        10_685_952 + 2 * bytes.len()
-                    }
+                    if unknown { limit } else { 10_684_928 }
                 );
                 let mut expected = vec![Event::Trim(3072, size), Event::Cache(0), Event::Demosaic];
                 // Ordinary failures update retained cache; caught panics preserve

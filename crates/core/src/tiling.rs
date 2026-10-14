@@ -155,6 +155,9 @@ fn candidate_widths(size: Size, max_side: usize) -> Vec<usize> {
     widths
 }
 
+/// Full-frame f32 mosaic and RGB, which every working set includes.
+pub(crate) const FRAME_BUFFER_BYTES_PER_PIXEL: usize = 16;
+
 enum Plan {
     Full(usize),
     Tiles(TileLayout, usize),
@@ -213,7 +216,7 @@ impl MemoryLimitedBackend<'_> {
         };
         let host = size
             .pixels()
-            .checked_mul(16)
+            .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
             .context("tiled host workspace overflow")?;
         let mut best: Option<Plan> = None;
         for width in candidate_widths(size, size.width.max(size.height)) {
@@ -264,7 +267,7 @@ impl MemoryLimitedBackend<'_> {
             .with_context(|| format!("{} has no validated tiling support", algorithm.name()))?;
         let host = size
             .pixels()
-            .checked_mul(16)
+            .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
             .context("tiled host workspace overflow")?;
         let fits = |width, height| -> Result<Option<Plan>> {
             let layout = TileLayout::new(size, Size::new(width, height)?, halo)?;
@@ -382,7 +385,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
                 let source = layout.maximum_source_size()?;
                 let inner = self.inner.resources(source, algorithm)?;
                 Ok(ResourceEstimate {
-                    host_bytes: size.pixels() * 16,
+                    host_bytes: size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL,
                     workspace_bytes: inner.host_bytes + inner.workspace_bytes,
                     device_bytes: inner.device_bytes,
                 })

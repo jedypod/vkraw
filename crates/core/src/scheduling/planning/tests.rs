@@ -34,8 +34,9 @@ fn known_frame_keeps_coherent_reservation_and_processing_allowance() {
     )
     .unwrap();
     let requirement = plan.decode_requirement();
-    // 128 photosites, DWI's 8-byte scratch, two ZIPS blocks and 100 source bytes.
-    assert_eq!(requirement.total_bytes, 10_686_152);
+    // Encoding 128 photosites with two ZIPS blocks is this frame's largest
+    // phase; DWI's 8-byte scratch is the shared workspace.
+    assert_eq!(requirement.total_bytes, 10_684_928);
     assert_eq!(requirement.shared_workspace_bytes, 1024);
     assert!(!requirement.exclusive);
     let processing = plan
@@ -74,7 +75,7 @@ fn unknown_frame_resolves_a_smaller_reservation_before_processing() {
         .after_decode(size, required.total_bytes, &CpuBackend)
         .unwrap();
     let replacement = processing.reservation_target.unwrap();
-    assert_eq!(replacement.total_bytes, 10_686_152);
+    assert_eq!(replacement.total_bytes, 10_684_928);
     assert_eq!(replacement.shared_workspace_bytes, 1024);
     assert_eq!(processing.settings.parallel_blocks, Some(2));
     assert_eq!(processing.processing_allowance, 3072);
@@ -109,14 +110,14 @@ fn known_auto_choice_stays_capped_after_decode_and_keeps_the_admission_allowance
     )
     .unwrap();
     let requirement = known.decode_requirement();
-    assert_eq!(requirement.total_bytes, 21_758_152);
+    assert_eq!(requirement.total_bytes, 21_233_664);
     assert_eq!(requirement.shared_workspace_bytes, 524_288);
     let known = known
         .after_decode(decoded, requirement.total_bytes, &CpuBackend)
         .unwrap();
     assert_eq!(known.settings.parallel_blocks, Some(6));
     assert!(known.reservation_target.is_none());
-    assert_eq!(known.processing_allowance, 10_681_856);
+    assert_eq!(known.processing_allowance, 10_158_592);
 
     let unknown =
         FrameResourcePlan::prepare(None, 100, &options, &settings, &schedule, 4, &CpuBackend)
@@ -126,7 +127,7 @@ fn known_auto_choice_stays_capped_after_decode_and_keeps_the_admission_allowance
     assert_eq!(unknown.settings.parallel_blocks, Some(16));
     assert_eq!(unknown.processing_allowance, 3072);
     let replacement = unknown.reservation_target.unwrap();
-    assert_eq!(replacement.total_bytes, 12_062_408);
+    assert_eq!(replacement.total_bytes, 12_061_184);
     assert_eq!(replacement.shared_workspace_bytes, 1024);
 }
 
@@ -143,10 +144,11 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
         parallel_blocks: Some(2),
         ..Default::default()
     };
-    // Two-block pipeline overhead plus 90,000 bytes: less than DWI's 98,304
-    // full-frame bytes, but enough for full host images and smaller halo tiles.
+    // The two-block frame plus 24,576 bytes: less than DWI's 32,768-byte
+    // full-frame scratch, but enough for smaller halo tiles. One block leaves
+    // room for the full frame.
     let schedule = ScheduleOptions {
-        memory_limit: 11_288_776 + 90_000,
+        memory_limit: host_bytes(size, 100, &options, &settings, None).unwrap() + 24_576,
         threads: 2,
         ..Default::default()
     };
@@ -167,7 +169,7 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
     let known = known
         .after_decode(size, requirement.total_bytes, &CpuBackend)
         .unwrap();
-    assert!(known.processing_allowance <= 90_000);
+    assert!(known.processing_allowance <= 24_576 + 65_536);
     assert_eq!(known.settings.parallel_blocks, Some(2));
 
     let unknown =
@@ -178,7 +180,8 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
     assert_eq!(unknown.processing_allowance, known.processing_allowance);
     let target = unknown.reservation_target.unwrap();
     assert_eq!(target.total_bytes, requirement.total_bytes);
-    // Unknown attribution uses the resolved two-block overhead and tiled storage.
+    // Unknown attribution uses the resolved two-block frame and tiled storage,
+    // beyond the 65,536 bytes of full-frame buffers.
     assert_eq!(
         target.shared_workspace_bytes,
         unknown.processing_allowance - 65_536
@@ -228,7 +231,7 @@ fn every_cfa_level_bypasses_demosaic_transfer_and_highlight_storage() {
             assert_eq!(
                 requirement.total_bytes,
                 if probed.is_some() {
-                    10_683_592
+                    10_682_880
                 } else {
                     schedule.memory_limit
                 }
@@ -236,9 +239,10 @@ fn every_cfa_level_bypasses_demosaic_transfer_and_highlight_storage() {
             let resources = plan
                 .after_decode(size, requirement.total_bytes, &CpuBackend)
                 .unwrap();
-            assert_eq!(resources.processing_allowance, 512);
+            // No demosaic workspace: only the frame buffers the limit includes.
+            assert_eq!(resources.processing_allowance, 2048);
             if let Some(target) = resources.reservation_target {
-                assert_eq!(target.total_bytes, 10_683_592);
+                assert_eq!(target.total_bytes, 10_682_880);
                 assert_eq!(target.shared_workspace_bytes, 0);
             } else {
                 assert!(probed.is_some());
@@ -300,7 +304,7 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
         FrameResourcePlan::prepare(Some(size), 100, &options, &settings, &schedule, 4, &backend)
             .unwrap();
     let requirement = plan.decode_requirement();
-    assert_eq!(requirement.total_bytes, 10_687_176);
+    assert_eq!(requirement.total_bytes, 10_685_952);
     assert_eq!(requirement.shared_workspace_bytes, 2048);
     backend.0.store(8, Ordering::Relaxed);
     let resolved = plan
@@ -401,7 +405,7 @@ fn public_estimate_keeps_unresolved_blocks_tied_to_the_calling_rayon_pool() {
         compression: ExrCompression::Zips,
         ..Default::default()
     };
-    for (workers, expected) in [(1, 10_587_848), (2, 10_686_152), (4, 10_882_760)] {
+    for (workers, expected) in [(1, 10_586_624), (2, 10_684_928), (4, 10_881_536)] {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .build()
@@ -474,90 +478,53 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
         })
         .unwrap();
     assert_eq!(resolved.parallel_blocks, Some(32));
-    assert!(
-        (bytes
-            - CpuBackend
-                .resources(size, options.algorithm)
-                .unwrap()
-                .workspace_bytes)
-            * 3
-            + CpuBackend
-                .resources(size, options.algorithm)
-                .unwrap()
-                .workspace_bytes
-            <= schedule.memory_limit
-    );
-    let block_bytes = settings.compression.allowance(size, 1).unwrap() - 2 * 1024 * 1024;
-    let base = bytes - settings.compression.allowance(size, 32).unwrap() + 2 * 1024 * 1024;
     let shared = CpuBackend
         .resources(size, options.algorithm)
         .unwrap()
         .workspace_bytes;
-    schedule.memory_limit = (base - shared + 7 * block_bytes) * 3 + shared;
-    let (resolved, bytes) = resolve_plan(
-        size,
-        24 * 1024 * 1024,
-        &options,
-        &settings,
-        &schedule,
-        4,
-        &CpuBackend,
-    )
-    .unwrap();
+    // Three overlapped frames each hold their own phases; demosaic scratch
+    // is shared.
+    assert!((bytes - shared) * 3 + shared <= schedule.memory_limit);
+    let file = 24 * 1024 * 1024;
+    let host = |blocks| {
+        let settings = ExrSettings {
+            parallel_blocks: Some(blocks),
+            ..settings.clone()
+        };
+        host_bytes(size, file, &options, &settings, None).unwrap()
+    };
+    // Encoding is the largest phase from two blocks on, so each block adds
+    // its codec allowance.
+    assert!(host(2) > host(1));
+    schedule.memory_limit = host(7) * 3 + shared;
+    let (resolved, bytes) =
+        resolve_plan(size, file, &options, &settings, &schedule, 4, &CpuBackend).unwrap();
     assert_eq!(resolved.parallel_blocks, Some(7));
     assert_eq!((bytes - shared) * 3 + shared, schedule.memory_limit);
-    let (resolved, _) = resolve_plan(
-        size,
-        24 * 1024 * 1024,
-        &options,
-        &settings,
-        &schedule,
-        1,
-        &CpuBackend,
-    )
-    .unwrap();
-    assert_eq!(resolved.parallel_blocks, Some(32));
-    schedule.memory_limit = base + block_bytes;
-    let (resolved, bytes) = resolve_plan(
-        size,
-        24 * 1024 * 1024,
-        &options,
-        &settings,
-        &schedule,
-        4,
-        &CpuBackend,
-    )
-    .unwrap();
+    // One frame alone may spend the whole budget on blocks.
+    let (resolved, _) =
+        resolve_plan(size, file, &options, &settings, &schedule, 1, &CpuBackend).unwrap();
+    let alone = (1..=32)
+        .rev()
+        .find(|&b| host(b) + shared <= schedule.memory_limit)
+        .unwrap();
+    assert!(alone > 7);
+    assert_eq!(resolved.parallel_blocks, Some(alone));
+    schedule.memory_limit = host(1) + shared;
+    let (resolved, bytes) =
+        resolve_plan(size, file, &options, &settings, &schedule, 4, &CpuBackend).unwrap();
     assert_eq!(resolved.parallel_blocks, Some(1));
     assert_eq!(bytes, schedule.memory_limit);
     schedule.memory_limit -= 1;
-    let (_, bytes) = resolve_plan(
-        size,
-        24 * 1024 * 1024,
-        &options,
-        &settings,
-        &schedule,
-        4,
-        &CpuBackend,
-    )
-    .unwrap();
+    let (_, bytes) =
+        resolve_plan(size, file, &options, &settings, &schedule, 4, &CpuBackend).unwrap();
     // A budget just below the full-frame minimum now tiles demosaic
     // scratch instead of rejecting a frame that can fit smaller work.
     assert!(bytes <= schedule.memory_limit);
-    schedule.memory_limit = estimate(size, 24 * 1024 * 1024, &options, &resolved, &CpuBackend)
-        .unwrap()
-        - CpuBackend.working_bytes(size, options.algorithm).unwrap()
-        + size.pixels() * 16;
-    let (_, bytes) = resolve_plan(
-        size,
-        24 * 1024 * 1024,
-        &options,
-        &settings,
-        &schedule,
-        4,
-        &CpuBackend,
-    )
-    .unwrap();
+    // Without any workspace beyond the frame's own phases, nothing fits.
+    schedule.memory_limit = host(1);
+    let (_, bytes) =
+        resolve_plan(size, file, &options, &settings, &schedule, 4, &CpuBackend).unwrap();
     assert!(bytes > schedule.memory_limit);
 }
 #[test]
@@ -637,7 +604,15 @@ fn minrest_known_frame_refines_the_lease_from_measured_scratch() {
         .after_decode_with_scratch(size, initial.total_bytes, &CpuBackend, Some(scratch))
         .unwrap();
     let target = resources.reservation_target.unwrap();
-    assert_eq!(target.total_bytes, initial.total_bytes + scratch);
+    // Measured scratch joins the Bayer phase, which now outgrows encoding;
+    // it is not added to the demosaic or encode storage released before it.
+    assert_eq!(
+        target.total_bytes,
+        host_bytes(size, 100, &options, &settings, Some(scratch)).unwrap()
+            + initial.shared_workspace_bytes
+    );
+    assert!(target.total_bytes > initial.total_bytes);
+    assert!(target.total_bytes < initial.total_bytes + scratch);
     assert_eq!(
         target.shared_workspace_bytes,
         initial.shared_workspace_bytes
@@ -699,4 +674,29 @@ fn infeasible_frames_report_a_sufficient_tiled_floor() {
             format_bytes(floor)
         )
     );
+}
+
+#[test]
+fn sequential_phases_reserve_their_largest_not_their_sum() {
+    // 24.5 MP: minrest scratch and decoder storage are released before the
+    // full-frame buffers are allocated, so neither adds to the reservation.
+    let size = Size::new(6064, 4042).unwrap();
+    let file = 26 * 1024 * 1024;
+    let options = DevelopOptions {
+        algorithm: &crate::algorithms::MLRI,
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let host = |scratch| host_bytes(size, file, &options, &settings, Some(scratch)).unwrap();
+    let buffers = frame_buffers(size).unwrap();
+    // The demosaic phase (mosaic and RGB) is the largest.
+    assert_eq!(host(0), buffers + FIXED_BYTES);
+    // A 247 MB measured graph still fits inside that phase.
+    assert_eq!(host(247_000_000), host(0));
+    // A larger graph sets the Bayer phase: the mosaic plus the graph.
+    let large = 400_000_000;
+    assert_eq!(host(large), size.pixels() * 4 + large + FIXED_BYTES);
 }

@@ -1476,10 +1476,10 @@ mod tests {
         };
         let limit = vkdemosaic_core::memory::FALLBACK_BYTES;
         let explicit = estimate(size, 38_723_482, false);
-        assert_eq!(explicit, 3_850_822_724);
+        assert_eq!(explicit, 3_635_978_640);
         assert!(explicit <= limit);
         let auto = estimate(size, 38_723_482, true);
-        assert_eq!(auto, 6_105_797_812);
+        assert_eq!(auto, 5_890_953_728);
         assert!(auto > limit);
         // Larger frames still require a larger budget, even without fallback.
         assert!(estimate(Size::new(7128, 4732).unwrap(), 37_874_522, false) > limit);
