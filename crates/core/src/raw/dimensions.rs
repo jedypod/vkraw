@@ -1,4 +1,4 @@
-//! Metadata-only sizing for rawler v0.8.0's CR3/CR2/NEF/ARW layouts.
+//! Metadata-only sizing for rawler v0.8.0's CR3/CR2/NEF/ARW/RW2/ORF layouts.
 //! Raw selection and sensor dimension corrections follow its corresponding
 //! decoders. Preview sizes and dummy decode (which allocates sample storage)
 //! must not be used for memory admission.
@@ -31,12 +31,17 @@ pub(super) fn probe(source: &RawSource, format: FormatHint) -> Result<Option<Siz
                 .map_or(&[][..], |desc| desc.cctp.ccdts.as_slice());
             cr3_size(&moov.traks, cr3_index(records, explicit))
         }
-        FormatHint::CR2 | FormatHint::NEF | FormatHint::ARW => {
+        FormatHint::CR2 | FormatHint::NEF | FormatHint::ARW | FormatHint::RW2 | FormatHint::ORF => {
             let tiff = GenericTiffReader::new(&mut source.reader(), 0, 0, None, &[])?;
             match format {
                 FormatHint::CR2 => cr2_size(source, &tiff),
                 FormatHint::NEF => nef_size(&tiff),
                 FormatHint::ARW => arw_size(&tiff),
+                FormatHint::RW2 => rw2_size(&tiff),
+                FormatHint::ORF => match tiff.find_first_ifd_with_tag(Tag::StripOffsets) {
+                    Some(raw) => ifd_size(raw),
+                    None => Ok(None),
+                },
                 _ => unreachable!(),
             }
         }
@@ -110,6 +115,23 @@ fn nef_size(tiff: &GenericTiffReader) -> Result<Option<Size>> {
         size = Size::new(3040, size.height)?;
     }
     Ok(Some(size))
+}
+
+/// Panasonic's own sensor dimensions, from the IFD holding the raw offsets as
+/// the decoder selects it; high-resolution multishot frames included.
+fn rw2_size(tiff: &GenericTiffReader) -> Result<Option<Size>> {
+    let Some(raw) = tiff
+        .find_ifds_with_tag(Tag::PanaOffsets)
+        .first()
+        .copied()
+        .or_else(|| tiff.find_first_ifd_with_tag(Tag::StripOffsets))
+    else {
+        return Ok(None);
+    };
+    match (integer(raw, Tag::PanaWidth), integer(raw, Tag::PanaLength)) {
+        (Some(w), Some(h)) => Ok(Some(Size::new(w, h)?)),
+        _ => Ok(None),
+    }
 }
 
 fn arw_size(tiff: &GenericTiffReader) -> Result<Option<Size>> {
@@ -254,6 +276,33 @@ mod tests {
             Some(Size::new(3040, 3280).unwrap())
         );
         assert_eq!(probe(&source(&[preview()]), FormatHint::NEF).unwrap(), None);
+    }
+
+    #[test]
+    fn rw2_uses_panasonic_sensor_tags_and_orf_its_strip_ifd() {
+        // Panasonic's width/length tags override the TIFF image size.
+        let raw = vec![
+            long(2, 10368),
+            long(3, 7776),
+            long(256, 5184),
+            long(280, 4096),
+        ];
+        assert_eq!(
+            probe(&source(&[raw]), FormatHint::RW2).unwrap(),
+            Some(Size::new(10368, 7776).unwrap())
+        );
+        let stripped = vec![long(2, 4592), long(3, 3448), long(273, 4096)];
+        assert_eq!(
+            probe(&source(&[preview(), stripped]), FormatHint::RW2).unwrap(),
+            Some(Size::new(4592, 3448).unwrap())
+        );
+        assert_eq!(probe(&source(&[preview()]), FormatHint::RW2).unwrap(), None);
+        let sensor = vec![long(256, 4640), long(257, 3472), long(273, 4096)];
+        assert_eq!(
+            probe(&source(&[preview(), sensor]), FormatHint::ORF).unwrap(),
+            Some(Size::new(4640, 3472).unwrap())
+        );
+        assert_eq!(probe(&source(&[preview()]), FormatHint::ORF).unwrap(), None);
     }
 
     #[test]
