@@ -130,12 +130,22 @@ fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
         highlight: std::sync::Arc::new(OFF),
         ..Default::default()
     };
-    let baseline = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
+    // Before decode, minrest declares 192 bytes per photosite. A declared
+    // scratch is reserved beside the larger RGB buffers, as the method's stage
+    // is unknown until it runs; that phase then outgrows every other phase of
+    // a 1 MP frame and alone sets the reservation beside the shared workspace.
+    let large = Size::new(1030, 970).unwrap();
+    let baseline = scheduling::estimate(large, 1234, &options, &settings, &CpuBackend).unwrap();
     options.highlight = std::sync::Arc::new(MINREST);
-    let minrest = scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap();
+    let minrest = scheduling::estimate(large, 1234, &options, &settings, &CpuBackend).unwrap();
+    let workspace = CpuBackend
+        .resources(large, options.algorithm)
+        .unwrap()
+        .workspace_bytes;
+    assert!(minrest > baseline);
     assert_eq!(
-        minrest - baseline,
-        size.pixels() * 192 + vkdemosaic_core::highlight::clipping::SCRATCH_BYTES
+        minrest,
+        large.pixels() * (12 + 192) + 8 * 1024 * 1024 + workspace
     );
     options.cfa = Some(CfaMode::Normalized);
     options.white_balance = WhiteBalance::None;

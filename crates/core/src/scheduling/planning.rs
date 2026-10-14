@@ -1,8 +1,12 @@
 //! Frame resource calculations, separate from live admission reservations.
 use super::ScheduleOptions;
 use crate::{
-    backend::ComputeBackend, develop::DevelopOptions, encoding::ExrSettings, image::Size,
-    memory::format_bytes, tiling::MemoryLimitedBackend,
+    backend::ComputeBackend,
+    develop::DevelopOptions,
+    encoding::ExrSettings,
+    image::Size,
+    memory::format_bytes,
+    tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend},
 };
 use anyhow::{Context, Result, bail};
 
@@ -79,28 +83,19 @@ impl<'a> FrameResourcePlan<'a> {
             backend,
             ReservationSizing { overlap, scratch },
         )?;
-        let shared_workspace_bytes = if options.cfa.is_some() {
-            0
-        } else {
-            let minimum_codec = ExrSettings {
-                parallel_blocks: Some(1),
-                ..settings.clone()
-            };
-            let limited = MemoryLimitedBackend {
-                inner: backend,
-                workspace_limit: schedule.memory_limit.saturating_sub(overhead(
-                    size,
-                    file_bytes,
-                    options,
-                    &minimum_codec,
-                    scratch,
-                )?),
-            };
-            limited
-                .resources(size, options.algorithm)?
-                .workspace_bytes
-                .min(total_bytes)
+        let minimum_codec = ExrSettings {
+            parallel_blocks: Some(1),
+            ..settings.clone()
         };
+        let limited = MemoryLimitedBackend {
+            inner: backend,
+            workspace_limit: workspace_limit(
+                schedule.memory_limit,
+                host_bytes(size, file_bytes, options, &minimum_codec, scratch)?,
+                size,
+            )?,
+        };
+        let shared_workspace_bytes = shared_workspace(size, options, &limited)?.min(total_bytes);
         Ok(Self {
             requirement: DecodeRequirement {
                 total_bytes,
@@ -207,7 +202,7 @@ impl<'a> FrameResourcePlan<'a> {
                 format_bytes(admitted_total)
             );
         }
-        let overhead = overhead(
+        let host = host_bytes(
             actual_size,
             self.file_bytes,
             self.options,
@@ -217,18 +212,11 @@ impl<'a> FrameResourcePlan<'a> {
         let reservation_target = if self.requirement.exclusive || scratch.is_some() {
             let limited = MemoryLimitedBackend {
                 inner: backend,
-                workspace_limit: actual.saturating_sub(overhead),
-            };
-            let shared_workspace_bytes = if self.options.cfa.is_some() {
-                0
-            } else {
-                limited
-                    .resources(actual_size, self.options.algorithm)?
-                    .workspace_bytes
+                workspace_limit: workspace_limit(actual, host, actual_size)?,
             };
             Some(ReservationTarget {
                 total_bytes: actual,
-                shared_workspace_bytes,
+                shared_workspace_bytes: shared_workspace(actual_size, self.options, &limited)?,
             })
         } else {
             None
@@ -240,11 +228,11 @@ impl<'a> FrameResourcePlan<'a> {
         } else {
             admitted_total
         };
-        let processing_allowance = self
-            .schedule
-            .memory_limit
-            .min(effective_total)
-            .saturating_sub(overhead);
+        let processing_allowance = workspace_limit(
+            self.schedule.memory_limit.min(effective_total),
+            host,
+            actual_size,
+        )?;
         Ok(ProcessingResources {
             settings,
             reservation_target,
@@ -270,66 +258,106 @@ fn estimate_with_scratch(
     backend: &dyn ComputeBackend,
     scratch: Option<usize>,
 ) -> Result<usize> {
-    let working = if options.cfa.is_some() {
-        size.pixels()
-            .checked_mul(4)
-            .context("raw workspace overflow")?
-    } else {
-        backend.working_bytes(size, options.algorithm)?
-    };
-    overhead(size, file_bytes, options, settings, scratch)?
-        .checked_add(working)
+    host_bytes(size, file_bytes, options, settings, scratch)?
+        .checked_add(shared_workspace(size, options, backend)?)
         .context("resource estimate overflows")
 }
 
-fn overhead(
+/// The demosaic workspace beyond the frame's own buffers. Demosaic runs on the
+/// processing thread one frame at a time, so frames share one such allowance.
+fn shared_workspace(
+    size: Size,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Result<usize> {
+    if options.cfa.is_some() {
+        return Ok(0);
+    }
+    Ok(backend
+        .working_bytes(size, options.algorithm)?
+        .saturating_sub(frame_buffers(size)?))
+}
+
+/// Full-frame mosaic and RGB, which every backend working set includes.
+fn frame_buffers(size: Size) -> Result<usize> {
+    size.pixels()
+        .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
+        .context("resource estimate overflows")
+}
+
+/// The workspace limit for [`MemoryLimitedBackend`], whose working sets include
+/// the frame buffers, that keeps the frame within `total` bytes.
+fn workspace_limit(total: usize, host: usize, size: Size) -> Result<usize> {
+    Ok(total
+        .saturating_sub(host)
+        .saturating_add(frame_buffers(size)?))
+}
+
+/// A frame's own reservation, excluding the shared demosaic workspace: its
+/// largest sequential phase. Decoding holds the source file, decoder samples
+/// and the new mosaic; Bayer highlights hold the mosaic and their scratch;
+/// demosaic holds the mosaic and RGB; colour holds RGB; encoding holds RGB
+/// and its codec buffers. Each phase releases the previous one's storage.
+fn host_bytes(
     size: Size,
     file_bytes: usize,
     options: &DevelopOptions,
     settings: &ExrSettings,
     scratch: Option<usize>,
 ) -> Result<usize> {
-    // Decoder storage, transfer/highlight scratch, compressed source, codec
-    // and metadata allowances. Mosaic/RGB/algorithm workspace is separate.
-    let extra = if options.cfa.is_some() {
-        0
-    } else {
-        options
-            .demosaic_transfer
-            .scratch_bytes_per_pixel()
-            .checked_add(if scratch.is_some() {
-                0
-            } else {
-                options.highlight.requirements().scratch_bytes_per_pixel
-            })
-            .context("scratch overflow")?
-    };
-    let per_pixel = 4usize.checked_add(extra).context("scratch overflow")?;
     // Scheduled settings are already resolved: do not initialize Rayon's global
     // pool from the decoder/control thread while estimating their reservation.
     let threads = settings
         .parallel_blocks
         .unwrap_or_else(rayon::current_num_threads);
-    let codec_bytes = settings
+    let codec = settings
         .compression
         .allowance(size, settings.block_limit(size, threads)?)?;
-    size.pixels()
-        .checked_mul(per_pixel)
-        .and_then(|n| {
-            n.checked_add(
-                if options.cfa.is_none() && options.highlight.uses_clipping() {
-                    crate::highlight::clipping::SCRATCH_BYTES
-                } else {
-                    0
-                },
-            )
-        })
-        .and_then(|n| n.checked_add(scratch.unwrap_or(0)))
-        .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
-        .and_then(|n| n.checked_add(codec_bytes))
-        .and_then(|n| n.checked_add(8 * 1024 * 1024))
+    let (highlight, clipping, transfer) = if options.cfa.is_some() {
+        (0, 0, 0)
+    } else {
+        (
+            // Measured scratch replaces the per-pixel declaration. A declared
+            // scratch is reserved in both highlight stages, Bayer and RGB.
+            if scratch.is_some() {
+                0
+            } else {
+                options.highlight.requirements().scratch_bytes_per_pixel
+            },
+            if options.highlight.uses_clipping() {
+                crate::highlight::clipping::SCRATCH_BYTES
+            } else {
+                0
+            },
+            options.demosaic_transfer.scratch_bytes_per_pixel(),
+        )
+    };
+    let phases = || -> Option<[usize; 5]> {
+        let pixels = |bytes: usize| size.pixels().checked_mul(bytes);
+        let decode = pixels(DECODER_BYTES_PER_PIXEL + 4)?
+            .checked_add(file_bytes.checked_mul(2)?)?
+            .checked_add(clipping)?;
+        if options.cfa.is_some() {
+            // The CFA plane is written directly; nothing is demosaiced.
+            return Some([decode, 0, 0, 0, pixels(4)?.checked_add(codec)?]);
+        }
+        Some([
+            decode,
+            pixels(4usize.checked_add(highlight)?)?.checked_add(scratch.unwrap_or(0))?,
+            pixels(FRAME_BUFFER_BYTES_PER_PIXEL.checked_add(transfer)?)?,
+            pixels(12usize.checked_add(highlight)?)?,
+            pixels(12)?.checked_add(codec)?,
+        ])
+    };
+    phases()
+        .and_then(|phases| phases.into_iter().max()?.checked_add(FIXED_BYTES))
         .context("resource estimate overflows")
 }
+/// Metadata and other per-frame allowances outside any one phase.
+const FIXED_BYTES: usize = 8 * 1024 * 1024;
+/// Decoded sensor samples, alive alongside the new f32 mosaic during decode.
+const DECODER_BYTES_PER_PIXEL: usize = 4;
+
 // Keep up to three stages overlapped when the budget permits. Automatic mode
 // spends the remaining per-frame allowance on compression workers. Explicit
 // limits are capped to available work/workers, but never reduced for the budget.
@@ -348,56 +376,52 @@ fn resolve_frame_settings(
 ) -> Result<(ExrSettings, usize)> {
     let ReservationSizing { overlap, scratch } = sizing;
     let limit = settings.block_limit(size, schedule.threads)?;
-    let mut resolved = settings.clone();
-    resolved.parallel_blocks = Some(1);
-    let mut workspace_settings = resolved.clone();
-    if settings.parallel_blocks.is_some() {
-        workspace_settings.parallel_blocks = Some(limit);
-    }
+    let with_blocks = |blocks| ExrSettings {
+        parallel_blocks: Some(blocks),
+        ..settings.clone()
+    };
+    let host = |blocks| host_bytes(size, file_bytes, options, &with_blocks(blocks), scratch);
+    let explicit = settings.parallel_blocks.is_some();
     let backend = MemoryLimitedBackend {
         inner: backend,
-        workspace_limit: schedule.memory_limit.saturating_sub(overhead(
+        workspace_limit: workspace_limit(
+            schedule.memory_limit,
+            host(if explicit { limit } else { 1 })?,
             size,
-            file_bytes,
-            options,
-            &workspace_settings,
-            scratch,
-        )?),
+        )?,
     };
-    let minimum = estimate_with_scratch(size, file_bytes, options, &resolved, &backend, scratch)?;
-    let blocks = if settings.parallel_blocks.is_some() {
+    let shared = shared_workspace(size, options, &backend)?;
+    let blocks = if explicit {
         limit
     } else {
-        let block_bytes = settings.compression.allowance(size, 1)? - 2 * 1024 * 1024;
-        let base = minimum - block_bytes;
-        let shared = if options.cfa.is_some() {
-            0
-        } else {
-            backend
-                .resources(size, options.algorithm)?
-                .workspace_bytes
-                .min(base)
-        };
+        // Encoder blocks cost nothing until encoding becomes the frame's
+        // largest phase. Choose the most that fit each frame's share.
         (1..=overlap.clamp(1, 3))
             .rev()
-            .find_map(|frames| {
-                let available = (schedule.memory_limit.saturating_sub(shared) / frames)
-                    .checked_sub(base - shared)?;
-                let fit = (available / block_bytes).min(limit);
-                (fit > 0).then_some(fit)
+            .map(|frames| -> Result<Option<usize>> {
+                let share = schedule.memory_limit.saturating_sub(shared) / frames;
+                if host(1)? > share {
+                    return Ok(None);
+                }
+                let (mut lo, mut hi) = (1, limit);
+                while lo < hi {
+                    let blocks = hi - (hi - lo) / 2;
+                    if host(blocks)? <= share {
+                        lo = blocks;
+                    } else {
+                        hi = blocks - 1;
+                    }
+                }
+                Ok(Some(lo))
             })
+            .find_map(Result::transpose)
+            .transpose()?
             .unwrap_or(1)
     };
-    resolved.parallel_blocks = Some(blocks);
-    // Resolve outside the pool, but estimate using the same worker count that
-    // will encode this frame rather than the unrelated global Rayon pool.
-    let bytes = minimum
-        .checked_add(
-            settings.compression.allowance(size, blocks)?
-                - settings.compression.allowance(size, 1)?,
-        )
+    let bytes = host(blocks)?
+        .checked_add(shared)
         .context("resource estimate overflows")?;
-    Ok((resolved, bytes))
+    Ok((with_blocks(blocks), bytes))
 }
 
 #[cfg(test)]
