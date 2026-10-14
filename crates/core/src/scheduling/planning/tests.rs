@@ -645,3 +645,58 @@ fn minrest_known_frame_refines_the_lease_from_measured_scratch() {
     assert_eq!(resources.settings.parallel_blocks, Some(1));
     assert!(target.total_bytes < estimate(size, 100, &options, &settings, &CpuBackend).unwrap());
 }
+
+#[test]
+fn infeasible_frames_report_a_sufficient_tiled_floor() {
+    let size = Size::new(6000, 4000).unwrap();
+    let file_bytes = 30_000_000;
+    let options = DevelopOptions {
+        algorithm: &crate::algorithms::MLRI,
+        highlight: std::sync::Arc::new(highlight::OFF),
+        ..Default::default()
+    };
+    let settings = ExrSettings::default();
+    let plan = |memory_limit| {
+        let schedule = ScheduleOptions {
+            memory_limit,
+            memory_policy: MemoryPolicy::Fixed(memory_limit),
+            threads: 4,
+            ..Default::default()
+        };
+        FrameResourcePlan::prepare(
+            Some(size),
+            file_bytes,
+            &options,
+            &settings,
+            &schedule,
+            1,
+            &CpuBackend,
+        )
+        .unwrap()
+        .decode_requirement()
+        .total_bytes
+    };
+    let limit = 256 * 1024 * 1024;
+    let floor = plan(limit);
+    let untiled = estimate(
+        size,
+        file_bytes,
+        &options,
+        &ExrSettings {
+            parallel_blocks: Some(1),
+            ..Default::default()
+        },
+        &CpuBackend,
+    )
+    .unwrap();
+    // MLRI's 224-byte scratch is tiled away; full host images remain.
+    assert!(floor > limit && floor < untiled / 4, "{floor} {untiled}");
+    assert_eq!(plan(floor), floor);
+    assert_eq!(
+        super::super::floor_error("frame", floor, limit),
+        format!(
+            "frame needs at least {} of memory; memory limit is 256M",
+            format_bytes(floor)
+        )
+    );
+}
