@@ -5,6 +5,18 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 
+/// Fixed cost of one tile in demosaiced pixels: allocation, copies and, on a
+/// device, upload, dispatch and readback. Measured at 24.5 MP across MHC, DWI,
+/// GDWI, MLRI and RI: 28k–56k pixels of each algorithm's throughput on an
+/// RTX 3060 and 8k–82k with 16 host threads, where small tiles parallelize
+/// poorly. One bound serves every backend.
+const TILE_OVERHEAD_PIXELS: usize = 65_536;
+/// Extra work tiling may add before a frame is better served by waiting for
+/// memory or failing with its real requirement: seven frames' worth, or this
+/// many pixels for small frames whose absolute cost stays negligible. Slow
+/// tiles still beat failing; 36-pixel MLRI interiors ran 675 times slower.
+const SMALL_FRAME_SLACK_PIXELS: usize = 4 * 1024 * 1024;
+
 fn processed_axis(length: usize, interior: usize, halo: usize) -> usize {
     (0..length)
         .step_by(interior)
@@ -64,6 +76,17 @@ impl TileLayout {
     pub fn tile_count(self) -> usize {
         self.image_size.width.div_ceil(self.interior.width)
             * self.image_size.height.div_ceil(self.interior.height)
+    }
+    /// Halo work plus fixed per-tile overhead, in demosaiced pixels.
+    pub fn cost(self) -> usize {
+        self.processed_pixels()
+            .saturating_add(self.tile_count().saturating_mul(TILE_OVERHEAD_PIXELS))
+    }
+    /// Whether tiling stays within the bounded slowdown over one full frame.
+    /// Tiles below this would run many times slower than waiting for memory.
+    pub fn is_efficient(self) -> bool {
+        let pixels = self.image_size.pixels();
+        self.cost() <= pixels.saturating_add(pixels.saturating_mul(7).max(SMALL_FRAME_SLACK_PIXELS))
     }
     pub fn render<I: Sync, O>(
         self,
@@ -188,6 +211,7 @@ impl MemoryLimitedBackend<'_> {
         // Search column counts, then find the tallest admitted strip. Balanced
         // row partitions avoid a tiny final tile. Include powers of two for very
         // small interiors, without a fixed 2048-pixel performance ceiling.
+        // Taller strips are cheaper, so the tallest fit is each width's best.
         let mut widths: Vec<_> = (1..=64.min(size.width))
             .map(|n| size.width.div_ceil(n).min(max_side))
             .collect();
@@ -215,17 +239,15 @@ impl MemoryLimitedBackend<'_> {
                 continue;
             }
             let height = size.height.div_ceil(size.height.div_ceil(admitted));
-            if let Some(plan) = fits(width, height)? {
-                let work = processed_axis(size.width, width, halo)
-                    .checked_mul(processed_axis(size.height, height, halo))
-                    .context("tile work overflow")?;
-                if work < score {
-                    best = Some(plan);
-                    score = work;
-                }
+            if let Some(plan @ Plan::Tiles(layout, _)) = fits(width, height)?
+                && layout.is_efficient()
+                && layout.cost() < score
+            {
+                score = layout.cost();
+                best = Some(plan);
             }
         }
-        best.with_context(|| format!("{} cannot fit full host images and its {halo}-pixel halo within workspace limit {limit}", algorithm.name()))
+        best.with_context(|| format!("{} cannot fit full host images and efficient {halo}-pixel halo tiles within workspace limit {limit}", algorithm.name()))
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
@@ -480,5 +502,45 @@ mod geometry_tests {
         .unwrap();
         assert!(layout.processed_pixels() < old.processed_pixels());
         assert_eq!(old.tile_count(), 6);
+    }
+    #[test]
+    fn workspace_too_small_for_efficient_tiles_is_not_tiled() {
+        let size = Size::new(6064, 4042).unwrap();
+        let host = size.pixels() * 16;
+        let source = |side: usize| DeviceLimit.working_bytes(Size::new(side, side).unwrap(), &ARI);
+        // Room for ~100-pixel sources only, against ARI's 320-pixel halo:
+        // many times the halo work and thousands of dispatches. Admission
+        // must see the frame as too large.
+        let tiny = MemoryLimitedBackend {
+            inner: &DeviceLimit,
+            workspace_limit: host + source(100).unwrap(),
+        };
+        assert!(matches!(tiny.plan(size, &ARI).unwrap(), Plan::Full(_)));
+        assert!(tiny.working_bytes(size, &ARI).unwrap() > tiny.workspace_limit);
+        let roomy = MemoryLimitedBackend {
+            inner: &DeviceLimit,
+            workspace_limit: host + source(3400).unwrap(),
+        };
+        let Plan::Tiles(layout, bytes) = roomy.plan(size, &ARI).unwrap() else {
+            panic!("efficient tiles fit")
+        };
+        assert!(bytes <= roomy.workspace_limit);
+        assert!(layout.is_efficient());
+        assert!(layout.cost() < size.pixels() * 8);
+    }
+    #[test]
+    fn small_frames_may_use_many_tiles() {
+        let size = Size::new(101, 99).unwrap();
+        let layout = TileLayout::new(size, Size::new(20, 20).unwrap(), 3).unwrap();
+        assert_eq!(layout.tile_count(), 30);
+        assert!(layout.is_efficient());
+        // Halo work and per-tile overhead rule out 64-pixel MLRI tiles,
+        // measured at 31 times the 24.5 MP full-frame GPU time; 128-pixel
+        // tiles (10 times) remain a slow alternative to failing.
+        let large = Size::new(6064, 4042).unwrap();
+        let layout = TileLayout::new(large, Size::new(64, 64).unwrap(), 27).unwrap();
+        assert!(!layout.is_efficient());
+        let layout = TileLayout::new(large, Size::new(128, 128).unwrap(), 27).unwrap();
+        assert!(layout.is_efficient());
     }
 }

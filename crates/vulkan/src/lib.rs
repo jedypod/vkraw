@@ -1347,8 +1347,11 @@ mod tests {
             } else {
                 Size::new(241, 233).unwrap()
             };
+            // Each cap forces device tiles while leaving the wide-halo
+            // algorithms tiles large enough to be efficient.
             let cap = match algorithm.name() {
                 "ari" => 2_250_000,
+                "mlri" | "ri" => 4 * 1024 * 1024,
                 _ => 1024 * 1024,
             };
             for pattern in BayerPattern::ALL {
