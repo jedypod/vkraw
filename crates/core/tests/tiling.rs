@@ -276,6 +276,7 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
                 inner: &CpuBackend,
                 workspace_limit: 0,
                 half_tiles: Some(size.pixels() * 10 + tile),
+                transfer: Some(&SRGB),
             };
             assert!(limited.writes_half_tiles(size, algorithm).unwrap());
             let actual = limited
@@ -300,6 +301,135 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// A device whose transfer route costs half the host route and fails on its
+/// second tile, disabling itself as the automatic backend does.
+struct FailingDevice {
+    calls: std::sync::atomic::AtomicUsize,
+    disabled: std::sync::atomic::AtomicBool,
+    host_tiles: Mutex<Vec<Size>>,
+}
+impl ComputeBackend for FailingDevice {
+    fn name(&self) -> &'static str {
+        "failing-device"
+    }
+    fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn supports_transfer(&self, _: &dyn DemosaicAlgorithm, _: &dyn DemosaicTransfer) -> bool {
+        !self.disabled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> anyhow::Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn transfer_working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn DemosaicTransfer,
+    ) -> anyhow::Result<usize> {
+        if self.supports_transfer(algorithm, curve) {
+            Ok(CpuBackend.working_bytes(size, algorithm)? / 2)
+        } else {
+            self.working_bytes(size, algorithm)
+        }
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<vkdemosaic_core::image::Linear>,
+        curve: &dyn DemosaicTransfer,
+    ) -> anyhow::Result<Option<RgbImage<vkdemosaic_core::image::Linear>>> {
+        use std::sync::atomic::Ordering;
+        if self.disabled.load(Ordering::Relaxed) || self.calls.fetch_add(1, Ordering::Relaxed) == 1
+        {
+            self.disabled.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let encoded = transfer::encode_bayer(
+            BayerImage::new(
+                Plane::new(input.size(), input.samples().to_vec())?,
+                input.pattern,
+            )?,
+            curve,
+        );
+        Ok(Some(transfer::decode_rgb(
+            CpuBackend.demosaic(algorithm, &encoded)?,
+            curve,
+        )))
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Interpolation>,
+    ) -> anyhow::Result<RgbImage<Interpolation>> {
+        self.host_tiles.lock().unwrap().push(input.size());
+        CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+#[test]
+fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
+    use vkdemosaic_core::{color::processing::PixelColor, image::HalfRgbImage};
+    let size = Size::new(203, 151).unwrap();
+    let linear = || {
+        BayerImage::new(
+            Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37.),
+            BayerPattern::Rggb,
+        )
+        .unwrap()
+    };
+    let color = PixelColor::new([2., 1., 1.5], [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+    let mut expected = transfer::decode_rgb(
+        CpuBackend
+            .demosaic(&MLRI, &transfer::encode_bayer(linear(), &SRGB))
+            .unwrap(),
+        &SRGB,
+    );
+    color.apply(&mut expected).unwrap();
+    let expected = HalfRgbImage::from_rgb(&expected);
+    let device = FailingDevice {
+        calls: Default::default(),
+        disabled: Default::default(),
+        host_tiles: Mutex::new(vec![]),
+    };
+    // Host tiles of about 120x100 sources fit; device tiles twice that.
+    let workspace = CpuBackend
+        .working_bytes(Size::new(120, 100).unwrap(), &MLRI)
+        .unwrap();
+    let limited = MemoryLimitedBackend {
+        inner: &device,
+        workspace_limit: 0,
+        half_tiles: Some(size.pixels() * 10 + workspace),
+        transfer: Some(&SRGB),
+    };
+    let actual = limited
+        .try_develop_half(&MLRI, &linear(), &SRGB, &color)
+        .unwrap()
+        .unwrap();
+    assert!(device.disabled.load(std::sync::atomic::Ordering::Relaxed));
+    let host_tiles = device.host_tiles.lock().unwrap();
+    assert!(!host_tiles.is_empty());
+    for tile in host_tiles.iter() {
+        assert!(CpuBackend.working_bytes(*tile, &MLRI).unwrap() <= workspace);
+    }
+    let ordered = |v: u16| {
+        if v & 0x8000 != 0 {
+            -i32::from(v & 0x7fff)
+        } else {
+            i32::from(v)
+        }
+    };
+    for (a, b) in actual.planes().iter().zip(expected.planes()) {
+        for (&a, &b) in a.iter().zip(b) {
+            assert!((ordered(a) - ordered(b)).abs() <= 1, "{a:#06x} vs {b:#06x}");
         }
     }
 }
