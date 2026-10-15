@@ -1,7 +1,7 @@
 //! Source EXIF, native/output colour transforms and post-demosaic crop semantics.
 #[path = "../../../tests/support/dng.rs"]
 mod dng;
-use vkdemosaic_core::{
+use vkraw_core::{
     color::{
         gamut::Gamut,
         matrix::{self, D50},
@@ -127,16 +127,16 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
         let decoded = exr::prelude::read_first_flat_layer_from_file(&path).unwrap();
         let attributes = &decoded.layer_data.attributes.other;
         assert_eq!(
-            attributes[&exr::prelude::Text::from("vkdemosaic/exif/exposure_time")],
+            attributes[&exr::prelude::Text::from("vkraw/exif/exposure_time")],
             exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from("1/200"))
         );
         assert_eq!(
-            attributes[&exr::prelude::Text::from("vkdemosaic/exif/user_comment")],
+            attributes[&exr::prelude::Text::from("vkraw/exif/user_comment")],
             exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from_slice_unchecked(
                 comment.as_bytes()
             ))
         );
-        if let Some(python) = std::env::var_os("VKDEMOSAIC_OPENEXR_PYTHON") {
+        if let Some(python) = std::env::var_os("VKRAW_OPENEXR_PYTHON") {
             assert!(
                 std::process::Command::new(python)
                     .arg("-c")
@@ -144,14 +144,14 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
                         r#"
 import sys, OpenEXR
 h = OpenEXR.File(sys.argv[1]).header()
-assert h['vkdemosaic/exif/exposure_time'] == '1/200'
-assert h['vkdemosaic/exif/artist'] == 'Test Artist'
-assert h['vkdemosaic/exif/user_comment'] == 'Café / カメラ'
-assert len(h['vkdemosaic/camera-gamut_primaries'].split()) == 8
-assert len(h['vkdemosaic/camera-rgb_to_xyz'].split()) == 9
-if h['vkdemosaic/output-gamut_name'] == 'egamut2':
-    assert len(h['vkdemosaic/output-gamut_primaries'].split()) == 8
-    assert len(h['vkdemosaic/camera-to-output'].split()) == 9
+assert h['vkraw/exif/exposure_time'] == '1/200'
+assert h['vkraw/exif/artist'] == 'Test Artist'
+assert h['vkraw/exif/user_comment'] == 'Café / カメラ'
+assert len(h['vkraw/camera-gamut_primaries'].split()) == 8
+assert len(h['vkraw/camera-rgb_to_xyz'].split()) == 9
+if h['vkraw/output-gamut_name'] == 'egamut2':
+    assert len(h['vkraw/output-gamut_primaries'].split()) == 8
+    assert len(h['vkraw/camera-to-output'].split()) == 9
     assert 'chromaticities' in h
 "#
                     )

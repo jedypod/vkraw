@@ -382,19 +382,16 @@ pub fn write_bayer_pending(
 }
 fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttributes> {
     let mut attributes = LayerAttributes {
-        software_name: Some(Text::from(concat!(
-            "vkdemosaic ",
-            env!("CARGO_PKG_VERSION")
-        ))),
+        software_name: Some(Text::from(concat!("vkraw ", env!("CARGO_PKG_VERSION")))),
         ..Default::default()
     };
     for (key, value) in metadata {
-        let key = Text::new_or_none(format!("vkdemosaic/{key}")).context("invalid metadata key")?;
+        let key = Text::new_or_none(format!("vkraw/{key}")).context("invalid metadata key")?;
         let value = Text::from_slice_unchecked(value.as_bytes());
         attributes.other.insert(key, AttributeValue::Text(value));
     }
     attributes.other.insert(
-        Text::from("vkdemosaic/sample-type"),
+        Text::from("vkraw/sample-type"),
         AttributeValue::Text(Text::from(settings.sample_type.name())),
     );
     Ok(attributes)
@@ -425,7 +422,7 @@ fn write_image<'a, C: WritableChannels<'a>>(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".vkdemosaic-").suffix(".tmp");
+    builder.prefix(".vkraw-").suffix(".tmp");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

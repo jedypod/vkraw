@@ -1,5 +1,5 @@
 [package]
-name = "vkdemosaic-core"
+name = "vkraw-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

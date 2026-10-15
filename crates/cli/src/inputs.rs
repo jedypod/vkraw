@@ -94,12 +94,12 @@ mod discovery_tests;
 #[cfg(test)]
 mod output_tests;
 
-pub fn memory_policy(text: &str) -> anyhow::Result<vkdemosaic_core::memory::MemoryPolicy> {
+pub fn memory_policy(text: &str) -> anyhow::Result<vkraw_core::memory::MemoryPolicy> {
     if text.eq_ignore_ascii_case("auto") {
-        Ok(vkdemosaic_core::memory::MemoryPolicy::Auto)
+        Ok(vkraw_core::memory::MemoryPolicy::Auto)
     } else {
         let n = bytes(text)?;
         anyhow::ensure!(n > 0, "memory limit must be positive");
-        Ok(vkdemosaic_core::memory::MemoryPolicy::Fixed(n))
+        Ok(vkraw_core::memory::MemoryPolicy::Fixed(n))
     }
 }

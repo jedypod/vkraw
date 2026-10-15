@@ -7,7 +7,7 @@ frame path. Processing precision, transfer curves, colour processing and output
 sample type are unchanged.
 
 ```sh
-vkdemosaic --backend gpu --algorithm ri --gamut egamut2 \
+vkraw --backend gpu --algorithm ri --gamut egamut2 \
   --memory-limit 4GiB --gpu-memory-limit 1GiB \
   -o renders /path/to/raw-dataset
 ```

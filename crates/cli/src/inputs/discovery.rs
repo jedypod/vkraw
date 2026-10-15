@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
-use vkdemosaic_core::raw;
+use vkraw_core::raw;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredInput {

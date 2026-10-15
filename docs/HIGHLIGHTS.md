@@ -86,11 +86,11 @@ the analysis. Timing is excluded from EXR metadata to keep it reproducible.
 ## Budgets and backend
 
 ```sh
-vkdemosaic frame.CR2                         # minrest, 8 steps, .0001
-vkdemosaic frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
-vkdemosaic frame.CR2 --highlight-edge-floor 0.02
-vkdemosaic frame.CR2 --backend cpu            # same model, float32 CPU solve
-vkdemosaic frame.CR2 -h blend                 # previous ART behavior
+vkraw frame.CR2                         # minrest, 8 steps, .0001
+vkraw frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
+vkraw frame.CR2 --highlight-edge-floor 0.02
+vkraw frame.CR2 --backend cpu            # same model, float32 CPU solve
+vkraw frame.CR2 -h blend                 # previous ART behavior
 ```
 
 Library callers set `DevelopOptions.highlight` to
@@ -186,7 +186,7 @@ demosaic transfer and white balance. `--highlight off` disables reconstruction.
 to the full linear Bayer image, before either CPU or Vulkan demosaicing:
 
 ```sh
-vkdemosaic frame.DNG --highlight opposed -o frame.exr
+vkraw frame.DNG --highlight opposed -o frame.exr
 ```
 
 Opposed uses the selected white-balance gains for estimation. Each channel clips

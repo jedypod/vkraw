@@ -1,4 +1,4 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::CpuBackend,
     highlight::{
         HighlightReconstruction,
@@ -6,7 +6,7 @@ use vkdemosaic_core::{
     },
     image::{BayerImage, BayerPattern, Linear, Plane, Size},
 };
-use vkdemosaic_vulkan::VulkanBackend;
+use vkraw_vulkan::VulkanBackend;
 #[test]
 fn minrest_actual_device_matches_cpu_and_preserves_measured_samples() {
     let gpu = match VulkanBackend::new() {
@@ -14,10 +14,7 @@ fn minrest_actual_device_matches_cpu_and_preserves_measured_samples() {
         // unrelated Nuke VRAM use does not turn the auto headroom into zero.
         Ok(gpu) => gpu.with_memory_limit(64 * 1024 * 1024).unwrap(),
         Err(e) => {
-            assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                "{e:#}"
-            );
+            assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
             return;
         }
     };

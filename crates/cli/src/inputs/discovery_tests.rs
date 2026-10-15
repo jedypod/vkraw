@@ -28,12 +28,12 @@ fn directories_keep_root_names_and_case_insensitive_raw_extensions() {
         assert!(relative.contains(&PathBuf::from(name)));
     }
     let extensions = d.path().join("all-extensions");
-    for ext in vkdemosaic_core::raw::supported_extensions() {
+    for ext in vkraw_core::raw::supported_extensions() {
         file(&extensions, &format!("sample.{}", ext.to_ascii_lowercase()));
     }
     assert_eq!(
         discover(&[extensions]).unwrap().len(),
-        vkdemosaic_core::raw::supported_extensions().len()
+        vkraw_core::raw::supported_extensions().len()
     );
 }
 #[test]

@@ -1,4 +1,4 @@
-# Testing vkdemosaic
+# Testing vkraw
 
 Automated tests, reference fixtures and Python helpers are committed. They need
 no camera footage or upstream checkout. Dependencies are pinned by `Cargo.lock`.
@@ -13,14 +13,14 @@ check that reconstruction sees the estimate before white balance while sensor
 normalization metadata and the CFA remain unchanged:
 
 ```sh
-cargo test -p vkdemosaic-core --release --locked --test highlight_clipping --test minrest_pipeline --test opposed_pipeline --test gainmatch_pipeline
+cargo test -p vkraw-core --release --locked --test highlight_clipping --test minrest_pipeline --test opposed_pipeline --test gainmatch_pipeline
 ```
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 RAYON_NUM_THREADS=8 cargo test --workspace --release --locked
-cargo check -p vkdemosaic --no-default-features --locked
+cargo check -p vkraw --no-default-features --locked
 ```
 
 Default tests may skip unavailable GPU/native OpenEXR checks. A passing default
@@ -28,14 +28,14 @@ suite therefore does not prove hardware execution or external interoperability.
 For CPU-only builds:
 
 ```sh
-cargo test -p vkdemosaic-core -p vkdemosaic --no-default-features --locked
-cargo build --release -p vkdemosaic --no-default-features --locked
+cargo test -p vkraw-core -p vkraw --no-default-features --locked
+cargo build --release -p vkraw --no-default-features --locked
 ```
 
 ## Required GPU and independent OpenEXR checks
 
 Linux/Windows need a Vulkan driver. macOS requires a Vulkan loader and MoltenVK.
-`VKDEMOSAIC_REQUIRE_VULKAN=1` makes unavailable adapters fail. GPU devices need
+`VKRAW_REQUIRE_VULKAN=1` makes unavailable adapters fail. GPU devices need
 float32 shader arithmetic only. Tests cover every algorithm, Bayer phase,
 small/odd dimensions, true borders, signed/HDR samples, flat and nearly singular
 guides, lines, ramps, edges, checkerboards, retained scratch, admission, tiling,
@@ -46,8 +46,8 @@ Use the reference OpenEXR Python reader independently of the Rust codec:
 ```sh
 python3 -m venv ../ai/tools/test-venv
 ../ai/tools/test-venv/bin/python -m pip install OpenEXR==3.5.2 numpy==2.5.3
-export VKDEMOSAIC_OPENEXR_PYTHON="$(pwd)/../ai/tools/test-venv/bin/python"
-RAYON_NUM_THREADS=8 VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test --workspace --release --locked -- --test-threads=1
+export VKRAW_OPENEXR_PYTHON="$(pwd)/../ai/tools/test-venv/bin/python"
+RAYON_NUM_THREADS=8 VKRAW_REQUIRE_VULKAN=1 cargo test --workspace --release --locked -- --test-threads=1
 ```
 
 The Python path can point to any environment containing those packages. An
@@ -87,11 +87,11 @@ retain wider reductions; GPU uses compensated float32.
 Focused commands:
 
 ```sh
-cargo test -p vkdemosaic-core --lib scheduling --release --locked
-cargo test -p vkdemosaic-core --test metadata --test raw_export --release --locked
-cargo test -p vkdemosaic --test cli --release --locked
-VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --lib --release --locked paired_flat_guide_statistics
-VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --test parity --release --locked float32_ari_fine_lines
+cargo test -p vkraw-core --lib scheduling --release --locked
+cargo test -p vkraw-core --test metadata --test raw_export --release --locked
+cargo test -p vkraw --test cli --release --locked
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --lib --release --locked paired_flat_guide_statistics
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test parity --release --locked float32_ari_fine_lines
 ```
 
 Fixture/oracle source notices remain in the committed helpers and
@@ -103,7 +103,7 @@ Opposed highlight checks and fixture regeneration (the C compiler is needed
 only to regenerate the committed fixture):
 
 ```sh
-cargo test -p vkdemosaic-core --test opposed_reference --test opposed_pipeline --release --locked
+cargo test -p vkraw-core --test opposed_reference --test opposed_pipeline --release --locked
 cc -std=c99 -O2 -ffp-contract=off crates/core/tests/reference/darktable_opposed.c -lm -o ../ai/tmp/darktable-opposed-oracle
 ../ai/tmp/darktable-opposed-oracle > crates/core/tests/data/darktable-opposed.csv
 ```
@@ -117,9 +117,9 @@ camera footage; real highlight quality remains scene dependent.
 ## Profiling and camera batches
 
 ```sh
-cargo run --release --locked -p vkdemosaic-vulkan --example mhc_stages -- cpu /path/to/frame.DNG 5 32 srgb
-cargo run --release --locked -p vkdemosaic-vulkan --example mhc_stages -- gpu /path/to/frame.DNG 5 32 srgb device
-cargo run --release --locked -p vkdemosaic-vulkan --example benchmark -- ari /path/to/frame.DNG 5 --profile
+cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- cpu /path/to/frame.DNG 5 32 srgb
+cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- gpu /path/to/frame.DNG 5 32 srgb device
+cargo run --release --locked -p vkraw-vulkan --example benchmark -- ari /path/to/frame.DNG 5 --profile
 ```
 
 Append `host` in `mhc_stages` to compare transfer placement. Calculation precision
@@ -167,9 +167,9 @@ python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v
 ## Minrest highlight reconstruction
 
 ```
-cargo test -p vkdemosaic-core --test minrest --test minrest_pipeline
-cargo test -p vkdemosaic
-VKDEMOSAIC_REQUIRE_VULKAN=1 cargo test -p vkdemosaic-vulkan --test minrest -- --nocapture
+cargo test -p vkraw-core --test minrest --test minrest_pipeline
+cargo test -p vkraw
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test minrest -- --nocapture
 ```
 
 `crates/core/tests/reference/minrest.txt` freezes accepted C++ CPU results

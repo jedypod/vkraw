@@ -1,11 +1,11 @@
 //! Optional real-camera audit. Synthetic metadata regressions run in the library
 //! suite; camera samples are deliberately kept outside Git.
-use vkdemosaic_core::raw;
+use vkraw_core::raw;
 
 #[test]
 fn camera_dataset_probes_match_decoded_sensor_dimensions() {
-    let Some(root) = std::env::var_os("VKDEMOSAIC_RAW_DATASET") else {
-        eprintln!("Set VKDEMOSAIC_RAW_DATASET to audit CR3/CR2/NEF/ARW/DNG sensor probes");
+    let Some(root) = std::env::var_os("VKRAW_RAW_DATASET") else {
+        eprintln!("Set VKRAW_RAW_DATASET to audit CR3/CR2/NEF/ARW/DNG sensor probes");
         return;
     };
     let mut checked = 0;

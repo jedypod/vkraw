@@ -4,7 +4,7 @@ mod white_balance;
 use anyhow::{Result, ensure};
 use clap::{CommandFactory, Parser, builder::PossibleValuesParser};
 use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
-use vkdemosaic_core::{
+use vkraw_core::{
     algorithms,
     color::{camera::WhiteBalance, gamut::Gamut},
     develop::{CfaMode, CropMode, DevelopOptions},
@@ -154,11 +154,11 @@ struct Cli {
     #[arg(long,default_value="auto",value_parser=inputs::memory_policy,
         help_heading = "Performance",
         help="Host memory budget: auto keeps 20% of available memory free, or a size such as 2G (K/M/G/T are powers of 1024; KB/MB/GB/TB powers of 1000)")]
-    memory_limit: vkdemosaic_core::memory::MemoryPolicy,
+    memory_limit: vkraw_core::memory::MemoryPolicy,
     #[arg(long, value_parser=inputs::memory_policy, conflicts_with="cfa",
         help_heading = "Performance",
         help="GPU memory budget: auto keeps 10% of video memory free, or a size such as 512M (same units as --memory-limit)")]
-    gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
+    gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
     #[arg(
         long,
         help_heading = "Performance",
@@ -249,7 +249,7 @@ fn convert(c: Cli) -> Result<()> {
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
     ensure!(
         c.gpu_memory_limit
-            .is_none_or(|limit| !matches!(limit, vkdemosaic_core::memory::MemoryPolicy::Fixed(0))),
+            .is_none_or(|limit| !matches!(limit, vkraw_core::memory::MemoryPolicy::Fixed(0))),
         "GPU memory limit must be positive"
     );
     ensure!(
@@ -407,22 +407,22 @@ fn print_frame(frame: &scheduling::FrameReport) {
 }
 fn select_backend(
     name: &str,
-    gpu_memory_limit: Option<vkdemosaic_core::memory::MemoryPolicy>,
-) -> Result<Box<dyn vkdemosaic_core::backend::ComputeBackend>> {
+    gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
+) -> Result<Box<dyn vkraw_core::backend::ComputeBackend>> {
     if name == "cpu" {
-        return Ok(Box::new(vkdemosaic_core::backend::CpuBackend));
+        return Ok(Box::new(vkraw_core::backend::CpuBackend));
     }
     #[cfg(feature = "vulkan")]
     {
         if name == "gpu" {
-            let mut gpu = vkdemosaic_vulkan::VulkanBackend::new()?;
+            let mut gpu = vkraw_vulkan::VulkanBackend::new()?;
             if let Some(limit) = gpu_memory_limit {
                 gpu = gpu.with_memory_policy(limit)?;
             }
             eprintln!("Vulkan adapter: {}", gpu.adapter_name());
             return Ok(Box::new(gpu));
         }
-        let mut auto = vkdemosaic_vulkan::AutoBackend::new();
+        let mut auto = vkraw_vulkan::AutoBackend::new();
         if let Some(limit) = gpu_memory_limit
             && let Some(gpu) = auto.gpu.take()
         {
@@ -443,7 +443,7 @@ fn select_backend(
             name != "gpu",
             "this binary was built without Vulkan support"
         );
-        Ok(Box::new(vkdemosaic_core::backend::CpuBackend))
+        Ok(Box::new(vkraw_core::backend::CpuBackend))
     }
 }
 // Accept unquoted numeric lists without consuming a following positional input
@@ -564,7 +564,7 @@ mod tests {
     }
     #[test]
     fn scheduling_defaults_and_overrides_parse() {
-        let defaults = Cli::try_parse_from(["vkdemosaic", "frame.DNG"]).unwrap();
+        let defaults = Cli::try_parse_from(["vkraw", "frame.DNG"]).unwrap();
         assert_eq!(defaults.algorithm, "dwi");
         assert_eq!(defaults.crop, "active");
         assert_eq!(defaults.gamut, "native");
@@ -576,12 +576,12 @@ mod tests {
         assert_eq!(defaults.gpu_memory_limit, None);
         assert_eq!(
             defaults.memory_limit,
-            vkdemosaic_core::memory::MemoryPolicy::Auto
+            vkraw_core::memory::MemoryPolicy::Auto
         );
         assert_eq!(defaults.parallel, 4);
         assert_eq!(defaults.threads, None);
         let explicit = Cli::try_parse_from([
-            "vkdemosaic",
+            "vkraw",
             "frame.DNG",
             "--encode-blocks",
             "16",
@@ -598,15 +598,13 @@ mod tests {
         assert_eq!(explicit.encode_blocks, Some(16));
         assert_eq!(
             explicit.memory_limit,
-            vkdemosaic_core::memory::MemoryPolicy::Fixed(1024 * 1024 * 1024)
+            vkraw_core::memory::MemoryPolicy::Fixed(1024 * 1024 * 1024)
         );
         assert_eq!(explicit.parallel, 12);
         assert_eq!(explicit.threads, Some(8));
         assert_eq!(
             explicit.gpu_memory_limit,
-            Some(vkdemosaic_core::memory::MemoryPolicy::Fixed(
-                512 * 1024 * 1024
-            ))
+            Some(vkraw_core::memory::MemoryPolicy::Fixed(512 * 1024 * 1024))
         );
     }
     #[test]
@@ -647,16 +645,13 @@ mod tests {
         ] {
             assert!(!help.contains(removed), "help contains {removed}");
         }
-        assert!(
-            Cli::try_parse_from(["vkdemosaic", "frame.DNG", "--algorithm", "invalid"]).is_err()
-        );
-        let error = Cli::try_parse_from(["vkdemosaic"]).err().unwrap();
+        assert!(Cli::try_parse_from(["vkraw", "frame.DNG", "--algorithm", "invalid"]).is_err());
+        let error = Cli::try_parse_from(["vkraw"]).err().unwrap();
         assert!(error.to_string().contains("--demosaic-transfer"));
     }
     #[test]
     fn positional_inputs_and_one_output_switch_replace_legacy_switches() {
-        let cli =
-            Cli::try_parse_from(["vkdemosaic", "one.DNG", "two.DNG", "-o", "renders"]).unwrap();
+        let cli = Cli::try_parse_from(["vkraw", "one.DNG", "two.DNG", "-o", "renders"]).unwrap();
         assert_eq!(
             cli.paths,
             [PathBuf::from("one.DNG"), PathBuf::from("two.DNG")]
@@ -671,13 +666,11 @@ mod tests {
             "--gamut-file",
             "--fail-fast",
         ] {
-            assert!(Cli::try_parse_from(["vkdemosaic", option, "raw"]).is_err());
+            assert!(Cli::try_parse_from(["vkraw", option, "raw"]).is_err());
         }
         for old_command in ["convert", "list"] {
             assert_eq!(
-                Cli::try_parse_from(["vkdemosaic", old_command])
-                    .unwrap()
-                    .paths,
+                Cli::try_parse_from(["vkraw", old_command]).unwrap().paths,
                 [PathBuf::from(old_command)]
             );
         }
@@ -690,7 +683,7 @@ mod tests {
     #[test]
     fn numeric_list_normalization_preserves_input_and_named_gamut_arguments() {
         let numeric = [
-            "vkdemosaic",
+            "vkraw",
             "--gamut",
             "0.64",
             "0.33",
@@ -711,7 +704,7 @@ mod tests {
         assert_eq!(cli.parallel, 2);
         assert!(cli.overwrite);
         Gamut::parse(&cli.gamut).unwrap();
-        let named = ["vkdemosaic", "--gamut", "egamut2", "frame.DNG"];
+        let named = ["vkraw", "--gamut", "egamut2", "frame.DNG"];
         let cli =
             Cli::try_parse_from(normalized_cli_args(named.map(std::ffi::OsString::from))).unwrap();
         assert_eq!(cli.gamut, "egamut2");
@@ -726,7 +719,7 @@ mod tests {
     #[test]
     fn short_processing_options_and_bayer_conflicts_parse() {
         let cli = Cli::try_parse_from([
-            "vkdemosaic",
+            "vkraw",
             "-a",
             "ri",
             "-c",
@@ -754,12 +747,9 @@ mod tests {
         ));
         assert_eq!(cli.tint, -0.005);
         for (option, value) in [("-a", "ri"), ("-h", "opposed")] {
-            assert!(
-                Cli::try_parse_from(["vkdemosaic", "--cfa", option, value, "frame.DNG"]).is_err()
-            );
+            assert!(Cli::try_parse_from(["vkraw", "--cfa", option, value, "frame.DNG"]).is_err());
         }
-        let cfa =
-            Cli::try_parse_from(["vkdemosaic", "--cfa", "-c", "default", "frame.DNG"]).unwrap();
+        let cfa = Cli::try_parse_from(["vkraw", "--cfa", "-c", "default", "frame.DNG"]).unwrap();
         assert_eq!(cfa.compression, "zips");
         assert_eq!(cfa.crop, "default");
         assert!(cfa.white_balance.is_none());
@@ -769,7 +759,7 @@ mod tests {
             (["--cfa=3", "-c"], CfaMode::WhiteBalanced),
             (["--cfa", "4"], CfaMode::Gamut),
         ] {
-            let mut argv = vec!["vkdemosaic"];
+            let mut argv = vec!["vkraw"];
             argv.extend(args);
             argv.push(if args[1] == "-c" { "none" } else { "frame.DNG" });
             if args[1] == "-c" {
@@ -778,28 +768,24 @@ mod tests {
             assert_eq!(Cli::try_parse_from(argv).unwrap().cfa, Some(mode));
         }
         assert_eq!(
-            Cli::try_parse_from(["vkdemosaic", "frame.DNG"])
-                .unwrap()
-                .cfa,
+            Cli::try_parse_from(["vkraw", "frame.DNG"]).unwrap().cfa,
             None
         );
         for bad in ["0", "5", "x"] {
-            assert!(
-                Cli::try_parse_from(["vkdemosaic", &format!("--cfa={bad}"), "frame.DNG"]).is_err()
-            );
+            assert!(Cli::try_parse_from(["vkraw", &format!("--cfa={bad}"), "frame.DNG"]).is_err());
         }
         let balanced =
-            Cli::try_parse_from(["vkdemosaic", "--cfa=3", "-w", "5600k", "frame.DNG"]).unwrap();
+            Cli::try_parse_from(["vkraw", "--cfa=3", "-w", "5600k", "frame.DNG"]).unwrap();
         assert!(balanced.white_balance.is_some());
     }
 
     #[test]
     fn highlight_has_short_h_and_help_is_long_only() {
-        let cli = Cli::try_parse_from(["vkdemosaic", "-h", "opposed", "frame.DNG"]).unwrap();
+        let cli = Cli::try_parse_from(["vkraw", "-h", "opposed", "frame.DNG"]).unwrap();
         assert_eq!(cli.highlight, "opposed");
-        let cli = Cli::try_parse_from(["vkdemosaic", "-h", "gainmatch", "frame.DNG"]).unwrap();
+        let cli = Cli::try_parse_from(["vkraw", "-h", "gainmatch", "frame.DNG"]).unwrap();
         assert_eq!(cli.highlight, "gainmatch");
-        let help = Cli::try_parse_from(["vkdemosaic", "--help"]).err().unwrap();
+        let help = Cli::try_parse_from(["vkraw", "--help"]).err().unwrap();
         assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
         let text = Cli::command().render_long_help().to_string();
         assert!(text.contains("-h, --highlight") && text.contains("--help"));
@@ -808,14 +794,14 @@ mod tests {
     }
     #[test]
     fn minrest_defaults_budgets_and_method_specific_validation() {
-        let cli = Cli::try_parse_from(["vkdemosaic", "test.dng"]).unwrap();
+        let cli = Cli::try_parse_from(["vkraw", "test.dng"]).unwrap();
         assert_eq!(cli.highlight, "minrest");
         let settings = highlight_settings(&cli).unwrap();
         assert_eq!(settings.max_iterations, 8);
         assert_eq!(settings.tolerance, 0.0001);
         assert_eq!(settings.edge_floor, 0.01);
         let cli = Cli::try_parse_from([
-            "vkdemosaic",
+            "vkraw",
             "--highlight-iterations",
             "24",
             "--highlight-tolerance",
@@ -831,14 +817,14 @@ mod tests {
         assert_eq!(settings.edge_floor, 0.02);
         for args in [
             vec![
-                "vkdemosaic",
+                "vkraw",
                 "-h",
                 "off",
                 "--highlight-iterations",
                 "8",
                 "test.dng",
             ],
-            vec!["vkdemosaic", "--highlight-tolerance", "0", "test.dng"],
+            vec!["vkraw", "--highlight-tolerance", "0", "test.dng"],
         ] {
             let cli = Cli::try_parse_from(args).unwrap();
             assert!(highlight_settings(&cli).is_err());

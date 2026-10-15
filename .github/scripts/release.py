@@ -63,24 +63,24 @@ def metadata(tag, root=ROOT):
 
 
 def archive_name(tag, target):
-    return f"vkdemosaic-{tag}-{target}.{TARGETS[target]}"
+    return f"vkraw-{tag}-{target}.{TARGETS[target]}"
 
 
 def smoke(binary, version):
     actual = subprocess.check_output([str(binary), "--version"], text=True).strip()
-    if actual != f"vkdemosaic {version}":
-        raise ValueError(f"binary version is {actual!r}, expected vkdemosaic {version}")
+    if actual != f"vkraw {version}":
+        raise ValueError(f"binary version is {actual!r}, expected vkraw {version}")
     subprocess.run([str(binary), "--help"], check=True, stdout=subprocess.DEVNULL)
 
 
 def package(tag, target, output, binary=None, root=ROOT):
     version, _ = version_from_tag(tag, root)
     extension = TARGETS[target]
-    exe = "vkdemosaic.exe" if extension == "zip" else "vkdemosaic"
+    exe = "vkraw.exe" if extension == "zip" else "vkraw"
     if binary is None:
         binary = root / "target" / target / "release" / exe
     output.mkdir(parents=True, exist_ok=True)
-    stem = f"vkdemosaic-{tag}-{target}"
+    stem = f"vkraw-{tag}-{target}"
     with tempfile.TemporaryDirectory() as scratch:
         payload = Path(scratch) / stem
         payload.mkdir()
@@ -114,7 +114,7 @@ def package(tag, target, output, binary=None, root=ROOT):
 def source(tag, output, root=ROOT):
     version_from_tag(tag, root)
     output.mkdir(parents=True, exist_ok=True)
-    stem = f"vkdemosaic-{tag}-source"
+    stem = f"vkraw-{tag}-source"
     with tempfile.TemporaryDirectory() as scratch:
         payload = Path(scratch) / stem
         payload.mkdir()
@@ -145,7 +145,7 @@ def source(tag, output, root=ROOT):
 def checksums(tag, output, root=ROOT):
     version_from_tag(tag, root)
     expected = {archive_name(tag, target) for target in TARGETS}
-    expected.add(f"vkdemosaic-{tag}-source.tar.gz")
+    expected.add(f"vkraw-{tag}-source.tar.gz")
     actual = {path.name for path in output.iterdir() if path.name != "SHA256SUMS"}
     if actual != expected:
         raise ValueError(f"release assets differ: missing={expected - actual}, extra={actual - expected}")

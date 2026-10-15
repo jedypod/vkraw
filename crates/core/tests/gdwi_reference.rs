@@ -1,5 +1,5 @@
 //! Reference samples from the supplied demosaic-rs GDWI, in the linear bypass.
-use vkdemosaic_core::{
+use vkraw_core::{
     algorithms::GDWI,
     backend::DemosaicAlgorithm,
     image::{BayerImage, BayerPattern, Plane, Size},

@@ -1,6 +1,6 @@
 //! Independent adapted MATLAB/IPOL oracle. Regenerate with tests/reference/ari.py.
 use std::collections::HashMap;
-use vkdemosaic_core::{
+use vkraw_core::{
     algorithms::{ARI, lookup},
     backend::DemosaicAlgorithm,
     image::{BayerImage, BayerPattern, Plane, Size},

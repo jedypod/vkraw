@@ -1,8 +1,8 @@
 //! Split MHC's CLI demosaic interval into forward, backend and inverse work.
 //! Usage: mhc_stages cpu|gpu frame.DNG [repeats=5] [threads=32] [srgb|linear] [device|host]
 use std::{hint::black_box, path::Path, time::Instant};
-use vkdemosaic_core::{algorithms::MHC, backend::ComputeBackend, raw, transfer};
-use vkdemosaic_vulkan::VulkanBackend;
+use vkraw_core::{algorithms::MHC, backend::ComputeBackend, raw, transfer};
+use vkraw_vulkan::VulkanBackend;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
         "gpu" => Some(VulkanBackend::new_profiled()?),
         _ => anyhow::bail!("backend must be cpu or gpu"),
     };
-    let cpu = vkdemosaic_core::backend::CpuBackend;
+    let cpu = vkraw_core::backend::CpuBackend;
     let backend: &dyn ComputeBackend = gpu.as_ref().map_or(&cpu, |v| v);
     let device_transfer = args.get(5).map_or("device", String::as_str);
     anyhow::ensure!(
@@ -47,8 +47,8 @@ fn main() -> anyhow::Result<()> {
     );
     for round in 0..=repeats {
         // Dataset loading and the input snapshot are outside the measured stage.
-        let input = vkdemosaic_core::image::BayerImage::new(
-            vkdemosaic_core::image::Plane::new(size, frame.mosaic.samples().to_vec())?,
+        let input = vkraw_core::image::BayerImage::new(
+            vkraw_core::image::Plane::new(size, frame.mosaic.samples().to_vec())?,
             frame.mosaic.pattern,
         )?;
         let start = Instant::now();
@@ -84,7 +84,7 @@ fn main() -> anyhow::Result<()> {
             )
         };
         let profile = gpu.as_ref().and_then(|v| v.last_benchmark_profile());
-        let metric = |f: fn(&vkdemosaic_vulkan::BenchmarkProfile) -> Option<f64>| {
+        let metric = |f: fn(&vkraw_vulkan::BenchmarkProfile) -> Option<f64>| {
             profile.as_ref().and_then(f).unwrap_or(f64::NAN)
         };
         let stages = |prefix: &str| {

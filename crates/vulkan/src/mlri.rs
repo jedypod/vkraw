@@ -1,7 +1,7 @@
 //! Device-resident MLRI2: ten guided filters, reusable scratch, one RGB readback.
 use crate::VulkanBackend;
 use anyhow::{Context, Result, ensure};
-use vkdemosaic_core::image::BayerImage;
+use vkraw_core::image::BayerImage;
 pub(crate) struct MlriPipelines {
     filter_layout: wgpu::BindGroupLayout,
     finish_layout: wgpu::BindGroupLayout,

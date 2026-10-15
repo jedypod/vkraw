@@ -1,10 +1,10 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, SRGB},
 };
-use vkdemosaic_vulkan::{AutoBackend, VulkanBackend};
+use vkraw_vulkan::{AutoBackend, VulkanBackend};
 #[test]
 fn cpu_fallback_without_adapter() {
     let auto = AutoBackend::cpu_only();
@@ -17,10 +17,7 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
     let base = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
-            assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                "{e:#}"
-            );
+            assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
             return;
         }
     };
@@ -77,7 +74,7 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                             .unwrap()
                             .with_memory_limit(30000)
                             .unwrap();
-                        let limited = vkdemosaic_core::tiling::MemoryLimitedBackend::new(
+                        let limited = vkraw_core::tiling::MemoryLimitedBackend::new(
                             &limited,
                             gpu.working_bytes(size, &MHC).unwrap(),
                         );
@@ -104,10 +101,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
     let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
-            assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                "{e:#}"
-            );
+            assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
             return;
         }
     };
@@ -205,7 +199,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                         .try_demosaic_with_transfer(algorithm, &input, curve)
                         .unwrap()
                         .unwrap();
-                    let layout = vkdemosaic_core::tiling::TileLayout::new(
+                    let layout = vkraw_core::tiling::TileLayout::new(
                         size,
                         if adaptive {
                             Size::new(387, 7).unwrap()
@@ -253,10 +247,7 @@ fn mhc_large_download_preserves_pixels_across_worker_counts() {
     let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
-            assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                "{e:#}"
-            );
+            assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
             eprintln!("Vulkan test skipped: {e:#}");
             return;
         }
@@ -314,7 +305,7 @@ fn parity() {
     let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
-            if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+            if std::env::var_os("VKRAW_REQUIRE_VULKAN").is_some() {
                 panic!("required Vulkan adapter: {e:#}");
             }
             eprintln!("Vulkan test skipped: {e:#}");
@@ -333,7 +324,7 @@ fn parity() {
     ] {
         if !gpu.supports(algorithm) {
             assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                 "required GPU algorithm {} unavailable",
                 algorithm.name()
             );
@@ -398,7 +389,7 @@ fn stress() {
     let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
-            if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+            if std::env::var_os("VKRAW_REQUIRE_VULKAN").is_some() {
                 panic!("{e:#}");
             }
             return;
@@ -408,7 +399,7 @@ fn stress() {
     for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &MHC, &RI, &ARI] {
         if !gpu.supports(algorithm) {
             assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                 "required GPU algorithm {} unavailable",
                 algorithm.name()
             );
@@ -477,7 +468,7 @@ fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
         Ok(gpu) => gpu,
         Err(error) => {
             assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                 "{error:#}"
             );
             return;

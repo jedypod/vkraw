@@ -136,7 +136,7 @@ def main():
                     maximum = max(maximum, float(np.abs(delta).max()))
                     scaled = max(scaled, float((np.abs(delta) / np.maximum(1., np.abs(a[row:row + 128].astype(np.float64)))).max()))
                     squared += float(np.sum(delta * delta))
-                for key in ["vkdemosaic/algorithm", "vkdemosaic/backend", "vkdemosaic/output-gamut_name", "vkdemosaic/output-transfer"]:
+                for key in ["vkraw/algorithm", "vkraw/backend", "vkraw/output-gamut_name", "vkraw/output-transfer"]:
                     if reference.header()[key] != actual.header()[key]:
                         raise AssertionError(f"processing metadata mismatch: {name} {key}")
                 report["comparisons"].append({"algorithm": algorithm, "variant": variant, "file": name,

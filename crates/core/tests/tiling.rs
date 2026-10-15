@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use vkdemosaic_core::{
+use vkraw_core::{
     algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size},
@@ -240,7 +240,7 @@ fn runtime_memory_failures_retry_smaller_tiles_and_stop_at_minimum_halo() {
 
 #[test]
 fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
-    use vkdemosaic_core::{
+    use vkraw_core::{
         color::processing::PixelColor,
         highlight::{BLEND, HighlightReconstruction, PixelHighlight},
         image::{HalfRgbImage, Linear},
@@ -344,9 +344,9 @@ impl ComputeBackend for FailingDevice {
     fn try_demosaic_with_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<vkdemosaic_core::image::Linear>,
+        input: &BayerImage<vkraw_core::image::Linear>,
         curve: &dyn DemosaicTransfer,
-    ) -> anyhow::Result<Option<RgbImage<vkdemosaic_core::image::Linear>>> {
+    ) -> anyhow::Result<Option<RgbImage<vkraw_core::image::Linear>>> {
         use std::sync::atomic::Ordering;
         if self.disabled.load(Ordering::Relaxed) || self.calls.fetch_add(1, Ordering::Relaxed) == 1
         {
@@ -377,7 +377,7 @@ impl ComputeBackend for FailingDevice {
 
 #[test]
 fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
-    use vkdemosaic_core::{color::processing::PixelColor, image::HalfRgbImage};
+    use vkraw_core::{color::processing::PixelColor, image::HalfRgbImage};
     let size = Size::new(203, 151).unwrap();
     let linear = || {
         BayerImage::new(

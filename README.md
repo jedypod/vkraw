@@ -1,20 +1,20 @@
-# vkdemosaic
+# vkraw
 
 Scene-linear camera RAW development for Linux, Windows and macOS, with Rust CPU
 and Vulkan GPU implementations. Requires Rust 1.89 or newer.
 
 ```sh
 cargo build --release --locked
-vkdemosaic frame.DNG -o frame.exr
-vkdemosaic 'sequence/*.DNG' -o renders --backend gpu --parallel 4
-vkdemosaic /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
-vkdemosaic frame.DNG -o comparison.exr --crop none --demosaic-transfer linear \
+vkraw frame.DNG -o frame.exr
+vkraw 'sequence/*.DNG' -o renders --backend gpu --parallel 4
+vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
+vkraw frame.DNG -o comparison.exr --crop none --demosaic-transfer linear \
   --highlight off --compression piz --sample-type float
 ```
 
 ## Installation
 
-Build with `cargo build --release --locked` and copy `target/release/vkdemosaic`
+Build with `cargo build --release --locked` and copy `target/release/vkraw`
 onto your `PATH`. The CPU backend needs nothing else. `--backend gpu` needs a
 Vulkan driver: Linux and Windows GPU drivers normally provide one.
 
@@ -22,7 +22,7 @@ Vulkan driver: Linux and Windows GPU drivers normally provide one.
 
 macOS has no native Vulkan, so `--backend gpu` runs through
 [MoltenVK](https://github.com/KhronosGroup/MoltenVK), which translates Vulkan to
-Metal. vkdemosaic loads Vulkan at runtime by the name `libvulkan.dylib`. Without
+Metal. vkraw loads Vulkan at runtime by the name `libvulkan.dylib`. Without
 it, GPU mode fails with `no Vulkan adapter: ... vulkan drivers/libraries could
 not be loaded`. Install MoltenVK one of these ways.
 
@@ -116,7 +116,7 @@ To avoid `sudo`, link it into a private directory and set
 
 #### Notes
 
-- Check the setup with `vkdemosaic --backend gpu frame.DNG -o /tmp/`. It should
+- Check the setup with `vkraw --backend gpu frame.DNG -o /tmp/`. It should
   print `Vulkan adapter: Apple ...`.
 - macOS strips `DYLD_*` variables when it launches system binaries such as
   `/bin/sh` and `/usr/bin/env`. If GPU mode works in your terminal but fails from
@@ -128,7 +128,7 @@ To avoid `sudo`, link it into a private directory and set
 #### MoltenVK logging
 
 MoltenVK logs hundreds of lines of extension and GPU details at info level.
-On macOS vkdemosaic restarts itself once with `MVK_CONFIG_LOG_LEVEL=1` when a GPU
+On macOS vkraw restarts itself once with `MVK_CONFIG_LOG_LEVEL=1` when a GPU
 or auto backend is requested, so only driver errors appear, as on Linux. A value
 you set yourself is respected: `MVK_CONFIG_LOG_LEVEL=0` silences MoltenVK
 completely and `MVK_CONFIG_LOG_LEVEL=3` restores the full report for bug reports.
@@ -208,7 +208,7 @@ reference comparisons. All algorithms preserve measured photosites.
 axial chroma refinements. Its [implementation notes](docs/ARI.md) document the
 floating-RAW adaptations and upstream attribution.
 
-`vkdemosaic --algorithms-info` prints a [beginner's guide](docs/ALGORITHMS.md)
+`vkraw --algorithms-info` prints a [beginner's guide](docs/ALGORITHMS.md)
 with approaches, advantages, limitations, paper authors and source links.
 It needs no input files and exits without converting frames.
 
@@ -260,7 +260,7 @@ X/Y/Z in R/G/B. Non-native output requires a supported camera calibration.
 DNG dual-illuminant interpolation, analog balance, calibration/forward matrices
 and Bradford adaptation are applied; rendering LUTs and profile looks are excluded.
 
-`vkdemosaic frame.DNG -g dwg` exports scene-linear DaVinci Wide Gamut RGB,
+`vkraw frame.DNG -g dwg` exports scene-linear DaVinci Wide Gamut RGB,
 using the primaries and D65 white point from
 [Blackmagic's specification](https://documents.blackmagicdesign.com/InformationNotes/DaVinci_Resolve_17_Wide_Gamut_Intermediate.pdf).
 For these EXRs, select DaVinci Wide Gamut with a linear input gamma in your
@@ -272,13 +272,13 @@ A matrix must be finite, invertible and map RGB white `[1,1,1]` to XYZ with Y=1;
 its white point is derived from that result. Imaginary primaries are supported.
 
 ```sh
-vkdemosaic frame.DNG --gamut '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
-vkdemosaic frame.DNG --gamut '0.64,0.33,0.3,0.6,0.15,0.06,0.3127,0.329'
-vkdemosaic frame.DNG --gamut 0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329
-vkdemosaic frame.DNG -g '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
+vkraw frame.DNG --gamut '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
+vkraw frame.DNG --gamut '0.64,0.33,0.3,0.6,0.15,0.06,0.3127,0.329'
+vkraw frame.DNG --gamut 0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329
+vkraw frame.DNG -g '0.64 0.33 0.3 0.6 0.15 0.06 0.3127 0.329'
 ```
 
-EXR attributes use the `vkdemosaic/` prefix. Decoded source EXIF fields are saved
+EXR attributes use the `vkraw/` prefix. Decoded source EXIF fields are saved
 under `exif/`, including exposure, ISO, dates, lens information and GPS when the
 decoder provides them. This retains the decoded fields, not opaque MakerNote
 blobs. Failure to decode optional EXIF is recorded as `exif/decode-error`.

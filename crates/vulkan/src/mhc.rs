@@ -1,7 +1,7 @@
 //! One retained MHC frame; replace or drop it before incompatible work/fallback.
 use crate::VulkanBackend;
 use anyhow::Result;
-use vkdemosaic_core::image::{BayerImage, Size};
+use vkraw_core::image::{BayerImage, Size};
 
 pub(crate) struct Frame {
     pub size: Size,

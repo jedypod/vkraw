@@ -1,4 +1,4 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     highlight::clipping,
     image::{BayerImage, BayerPattern, Linear, Plane, Rect, Size},
 };

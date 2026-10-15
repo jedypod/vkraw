@@ -6,7 +6,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
-use vkdemosaic_core::scheduling::Job;
+use vkraw_core::scheduling::Job;
 
 // Resolve existing aliases component by component, including symlink/.. paths;
 // nonexistent suffixes remain lexical until create_dir_all publishes them.

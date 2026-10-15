@@ -9,7 +9,7 @@ use std::{
     },
     time::Duration,
 };
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     develop::DevelopOptions,
     encoding::ExrSettings,

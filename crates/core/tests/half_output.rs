@@ -4,7 +4,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, DevelopOptions, DevelopedPixels},
@@ -39,7 +39,7 @@ impl ComputeBackend for HalfBackend {
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
         *self.color.lock().unwrap() = Some(*color);
-        let encoded = vkdemosaic_core::transfer::encode_bayer(
+        let encoded = vkraw_core::transfer::encode_bayer(
             BayerImage::new(
                 Plane::new(input.size(), input.samples().to_vec())?,
                 input.pattern,
@@ -47,8 +47,8 @@ impl ComputeBackend for HalfBackend {
             curve,
         );
         let mut rgb =
-            vkdemosaic_core::transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded)?, curve);
-        vkdemosaic_core::color::processing::apply(
+            vkraw_core::transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded)?, curve);
+        vkraw_core::color::processing::apply(
             &mut rgb,
             color.gains,
             [1.; 3],
@@ -103,14 +103,14 @@ fn frame(size: Size) -> RawFrame {
 fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
     let size = Size::new(41, 29).unwrap();
     let backend = HalfBackend::default();
-    let options = |highlight: vkdemosaic_core::highlight::Method| DevelopOptions {
+    let options = |highlight: vkraw_core::highlight::Method| DevelopOptions {
         highlight,
         white_balance: WhiteBalance::Gains([2., 1., 1.5]),
         ..Default::default()
     };
     // Minrest handles highlights on Bayer data, so the RGB stage is identity.
     for highlight in [
-        Arc::new(MINREST) as vkdemosaic_core::highlight::Method,
+        Arc::new(MINREST) as vkraw_core::highlight::Method,
         Arc::new(OFF),
     ] {
         let fused = develop::develop_for_output(
@@ -181,7 +181,7 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
     // Float output, Blend's pointwise RGB stage and plain `develop` keep f32.
     for (highlight, sample_type) in [
         (
-            Arc::new(MINREST) as vkdemosaic_core::highlight::Method,
+            Arc::new(MINREST) as vkraw_core::highlight::Method,
             ExrSampleType::Float,
         ),
         (Arc::new(BLEND), ExrSampleType::Half),

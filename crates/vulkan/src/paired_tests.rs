@@ -8,7 +8,7 @@ fn paired_flat_guide_statistics() {
         Ok(gpu) => gpu,
         Err(error) => {
             assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                 "{error:#}"
             );
             return;

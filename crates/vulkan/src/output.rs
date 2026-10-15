@@ -1,7 +1,7 @@
 //! Half-float output: fuse white balance, the output matrix and binary16
 //! rounding into the readback, downloading 6 instead of 12 bytes per pixel.
 use bytemuck::{Pod, Zeroable};
-use vkdemosaic_core::{color::processing::PixelColor, image::Size};
+use vkraw_core::{color::processing::PixelColor, image::Size};
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {

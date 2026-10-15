@@ -24,7 +24,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     color::processing::PixelColor,
     image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
@@ -56,7 +56,7 @@ pub struct VulkanBackend {
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     basic: OnceLock<shader::BasicPipelines>,
-    transfer: Mutex<HashMap<vkdemosaic_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
+    transfer: Mutex<HashMap<vkraw_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
@@ -68,7 +68,7 @@ pub struct VulkanBackend {
     serial: Mutex<()>,
     profiling: bool,
     memory_limit: Option<usize>,
-    memory_policy: vkdemosaic_core::memory::MemoryPolicy,
+    memory_policy: vkraw_core::memory::MemoryPolicy,
     memory: memory::DeviceMemory,
     workspace: Mutex<workspace::Workspace>,
     profile_frame: Mutex<Option<profile::Frame>>,
@@ -80,14 +80,11 @@ impl VulkanBackend {
     pub fn with_memory_limit(mut self, bytes: usize) -> Result<Self> {
         ensure!(bytes > 0, "GPU memory limit must be positive");
         self.memory_limit = Some(bytes);
-        self.memory_policy = vkdemosaic_core::memory::MemoryPolicy::Fixed(bytes);
+        self.memory_policy = vkraw_core::memory::MemoryPolicy::Fixed(bytes);
         Ok(self)
     }
-    pub fn with_memory_policy(
-        mut self,
-        policy: vkdemosaic_core::memory::MemoryPolicy,
-    ) -> Result<Self> {
-        if let vkdemosaic_core::memory::MemoryPolicy::Fixed(bytes) = policy {
+    pub fn with_memory_policy(mut self, policy: vkraw_core::memory::MemoryPolicy) -> Result<Self> {
+        if let vkraw_core::memory::MemoryPolicy::Fixed(bytes) = policy {
             return self.with_memory_limit(bytes);
         }
         self.memory_policy = policy;
@@ -165,7 +162,7 @@ impl VulkanBackend {
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
-                label: Some("vkdemosaic"),
+                label: Some("vkraw"),
                 required_limits: limits,
                 required_features,
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -370,7 +367,7 @@ impl VulkanBackend {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<D>,
-        curve: Option<vkdemosaic_core::transfer::BuiltinTransfer>,
+        curve: Option<vkraw_core::transfer::BuiltinTransfer>,
         half: Option<&PixelColor>,
     ) -> Result<Readback> {
         let _serial = self
@@ -733,15 +730,15 @@ impl VulkanBackend {
 impl ComputeBackend for VulkanBackend {
     fn solve_laplacian(
         &self,
-        system: &vkdemosaic_core::laplacian::Hierarchy,
-        budget: vkdemosaic_core::laplacian::Budget,
+        system: &vkraw_core::laplacian::Hierarchy,
+        budget: vkraw_core::laplacian::Budget,
     ) -> Result<Vec<f32>> {
         self.laplacian_solve(system, budget)
     }
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> bool {
         self.supports(algorithm) && curve.builtin().is_some()
     }
@@ -749,7 +746,7 @@ impl ComputeBackend for VulkanBackend {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
-        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
@@ -757,7 +754,7 @@ impl ComputeBackend for VulkanBackend {
         self.validate_frame(input.size(), algorithm)?;
         let program = curve
             .builtin()
-            .filter(|curve| *curve != vkdemosaic_core::transfer::BuiltinTransfer::Linear);
+            .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         let output = self.execute(algorithm, input, program, None)?.rgb();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
@@ -765,7 +762,7 @@ impl ComputeBackend for VulkanBackend {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
-        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
     ) -> Result<Option<HalfRgbImage>> {
         // The device fuses white balance and gamut, not highlight thresholds.
@@ -781,7 +778,7 @@ impl ComputeBackend for VulkanBackend {
         }
         let program = curve
             .builtin()
-            .filter(|curve| *curve != vkdemosaic_core::transfer::BuiltinTransfer::Linear);
+            .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         match self.execute(algorithm, input, program, Some(color))? {
             Readback::Half(half) => Ok(Some(half)),
             Readback::Rgb(_) => unreachable!("half readback requested"),
@@ -804,10 +801,10 @@ impl ComputeBackend for VulkanBackend {
         &self,
         size: Size,
         algorithm: &dyn DemosaicAlgorithm,
-    ) -> Result<vkdemosaic_core::backend::ResourceEstimate> {
+    ) -> Result<vkraw_core::backend::ResourceEstimate> {
         let device_bytes = device_working_bytes(size, algorithm, self.profiling)?;
         let total = self.working_bytes(size, algorithm)?;
-        Ok(vkdemosaic_core::backend::ResourceEstimate {
+        Ok(vkraw_core::backend::ResourceEstimate {
             host_bytes: frame_working_bytes(size, algorithm, self.profiling)? - device_bytes,
             workspace_bytes: total
                 - (frame_working_bytes(size, algorithm, self.profiling)? - device_bytes),
@@ -967,8 +964,8 @@ impl Default for AutoBackend {
 impl ComputeBackend for AutoBackend {
     fn solve_laplacian(
         &self,
-        system: &vkdemosaic_core::laplacian::Hierarchy,
-        budget: vkdemosaic_core::laplacian::Budget,
+        system: &vkraw_core::laplacian::Hierarchy,
+        budget: vkraw_core::laplacian::Budget,
     ) -> Result<Vec<f32>> {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
@@ -988,7 +985,7 @@ impl ComputeBackend for AutoBackend {
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> bool {
         !self.disabled.load(Ordering::Relaxed)
             && self
@@ -1000,7 +997,7 @@ impl ComputeBackend for AutoBackend {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
-        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
@@ -1032,7 +1029,7 @@ impl ComputeBackend for AutoBackend {
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
-        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
     ) -> Result<Option<HalfRgbImage>> {
         if !self.supports_transfer(algorithm, curve) {
@@ -1092,7 +1089,7 @@ impl ComputeBackend for AutoBackend {
         &self,
         size: Size,
         algorithm: &dyn DemosaicAlgorithm,
-        curve: &dyn vkdemosaic_core::transfer::DemosaicTransfer,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> Result<usize> {
         match &self.gpu {
             Some(gpu)
@@ -1122,14 +1119,14 @@ impl ComputeBackend for AutoBackend {
         &self,
         size: Size,
         algorithm: &dyn DemosaicAlgorithm,
-    ) -> Result<vkdemosaic_core::backend::ResourceEstimate> {
+    ) -> Result<vkraw_core::backend::ResourceEstimate> {
         let cpu = CpuBackend.resources(size, algorithm)?;
         if let Some(gpu) = &self.gpu
             && !self.disabled.load(Ordering::Relaxed)
             && gpu.supports(algorithm)
         {
             let g = gpu.resources(size, algorithm)?;
-            Ok(vkdemosaic_core::backend::ResourceEstimate {
+            Ok(vkraw_core::backend::ResourceEstimate {
                 host_bytes: g.host_bytes.max(cpu.host_bytes),
                 workspace_bytes: g.workspace_bytes.max(cpu.workspace_bytes),
                 device_bytes: g.device_bytes,
@@ -1199,7 +1196,7 @@ fn fallback_working_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vkdemosaic_core::{
+    use vkraw_core::{
         algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
         develop::DevelopOptions,
         encoding::ExrSettings,
@@ -1214,10 +1211,7 @@ mod tests {
         let gpu = match VulkanBackend::new() {
             Ok(g) => g.with_memory_limit(1).unwrap(),
             Err(e) => {
-                assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                    "{e:#}"
-                );
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                 return;
             }
         };
@@ -1283,7 +1277,7 @@ mod tests {
             parallel_blocks: Some(1),
             ..Default::default()
         };
-        let limit = vkdemosaic_core::memory::FALLBACK_BYTES;
+        let limit = vkraw_core::memory::FALLBACK_BYTES;
         for algorithm in [
             &MHC as &dyn DemosaicAlgorithm,
             &DWI,
@@ -1298,7 +1292,7 @@ mod tests {
                 // allowance is not tileable, so disable highlight reconstruction.
                 let options = DevelopOptions {
                     algorithm: crate_algorithm(algorithm),
-                    highlight: std::sync::Arc::new(vkdemosaic_core::highlight::OFF),
+                    highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
                     ..Default::default()
                 };
                 let full =
@@ -1317,7 +1311,7 @@ mod tests {
         }
     }
     fn crate_algorithm(algorithm: &dyn DemosaicAlgorithm) -> &'static dyn DemosaicAlgorithm {
-        vkdemosaic_core::algorithms::lookup(algorithm.name()).unwrap()
+        vkraw_core::algorithms::lookup(algorithm.name()).unwrap()
     }
     #[test]
     fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
@@ -1325,7 +1319,7 @@ mod tests {
             Ok(gpu) => gpu,
             Err(error) => {
                 assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                     "{error:#}"
                 );
                 eprintln!("Vulkan tiling test skipped: {error:#}");
@@ -1346,7 +1340,7 @@ mod tests {
         ] {
             if !auto.gpu.as_ref().unwrap().supports(algorithm) {
                 assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                     "required GPU algorithm {} unavailable",
                     algorithm.name()
                 );
@@ -1462,7 +1456,7 @@ mod tests {
         // 192-byte-per-pixel graph allowance, so disable highlight reconstruction.
         let options = DevelopOptions {
             algorithm: &RI,
-            highlight: std::sync::Arc::new(vkdemosaic_core::highlight::OFF),
+            highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
             ..Default::default()
         };
         let settings = ExrSettings {
@@ -1479,7 +1473,7 @@ mod tests {
             )
             .unwrap()
         };
-        let limit = vkdemosaic_core::memory::FALLBACK_BYTES;
+        let limit = vkraw_core::memory::FALLBACK_BYTES;
         let explicit = estimate(size, 38_723_482, false);
         assert_eq!(explicit, 3_635_978_640);
         assert!(explicit <= limit);
@@ -1516,10 +1510,7 @@ mod tests {
         let gpu = match VulkanBackend::new() {
             Ok(g) => g,
             Err(e) => {
-                assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                    "{e:#}"
-                );
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                 return;
             }
         };
@@ -1547,10 +1538,7 @@ mod tests {
         let gpu = match VulkanBackend::new_profiled() {
             Ok(g) => g,
             Err(e) => {
-                assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                    "{e:#}"
-                );
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                 return;
             }
         };
@@ -1606,10 +1594,7 @@ mod tests {
         match VulkanBackend::new() {
             Ok(g) => Some(g.with_memory_limit(1 << 30).unwrap()),
             Err(e) => {
-                assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                    "{e:#}"
-                );
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                 None
             }
         }
@@ -1829,11 +1814,11 @@ mod tests {
                         .try_demosaic_with_transfer(algorithm, &input, curve)
                         .unwrap()
                         .unwrap();
-                    vkdemosaic_core::color::processing::apply(
+                    vkraw_core::color::processing::apply(
                         &mut rgb,
                         color.gains,
                         [1.; 3],
-                        &vkdemosaic_core::highlight::OFF,
+                        &vkraw_core::highlight::OFF,
                         color.matrix.map(|r| r.map(f64::from)),
                     )
                     .unwrap();
@@ -1886,14 +1871,11 @@ mod tests {
     }
     #[test]
     fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
-        use vkdemosaic_core::highlight::{HighlightReconstruction, MINREST};
+        use vkraw_core::highlight::{HighlightReconstruction, MINREST};
         let gpu = match VulkanBackend::new() {
             Ok(g) => g.with_memory_limit(256 * 1024 * 1024).unwrap(),
             Err(e) => {
-                assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                    "{e:#}"
-                );
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                 return;
             }
         };
@@ -1939,10 +1921,7 @@ mod tests {
             let gpu = match VulkanBackend::new_profiled() {
                 Ok(g) => g,
                 Err(e) => {
-                    assert!(
-                        std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                        "{e:#}"
-                    );
+                    assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                     return;
                 }
             };
@@ -1999,10 +1978,7 @@ mod tests {
         let gpu = match VulkanBackend::new_profiled() {
             Ok(g) => g,
             Err(e) => {
-                assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                    "{e:#}"
-                );
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                 return;
             }
         };
@@ -2036,10 +2012,7 @@ mod tests {
         let gpu = match VulkanBackend::new() {
             Ok(g) => g,
             Err(e) => {
-                assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
-                    "{e:#}"
-                );
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
                 return;
             }
         };
@@ -2134,7 +2107,7 @@ mod tests {
             Ok(gpu) => gpu,
             Err(error) => {
                 assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                     "{error:#}"
                 );
                 return;
@@ -2142,7 +2115,7 @@ mod tests {
         };
         if !gpu.supports(&ARI) {
             assert!(
-                std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                 "required ARI GPU unavailable"
             );
             return;
@@ -2188,7 +2161,7 @@ mod tests {
             let gpu = match pollster::block_on(VulkanBackend::initialize(Some(limit))) {
                 Ok(g) => g,
                 Err(e) => {
-                    if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+                    if std::env::var_os("VKRAW_REQUIRE_VULKAN").is_some() {
                         panic!("{e:#}");
                     }
                     return;

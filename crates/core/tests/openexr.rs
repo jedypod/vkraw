@@ -1,12 +1,12 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     encoding::{self, ExrCompression, ExrSettings, Metadata},
     image::{Orientation, Plane, Rect, RgbImage, Size},
 };
 #[test]
 fn reference_openexr_interoperability() {
-    let Some(python) = std::env::var_os("VKDEMOSAIC_OPENEXR_PYTHON") else {
+    let Some(python) = std::env::var_os("VKRAW_OPENEXR_PYTHON") else {
         eprintln!(
-            "Set VKDEMOSAIC_OPENEXR_PYTHON for independent native OpenEXR checks (required in CI)"
+            "Set VKRAW_OPENEXR_PYTHON for independent native OpenEXR checks (required in CI)"
         );
         return;
     };

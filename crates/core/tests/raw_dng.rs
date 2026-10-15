@@ -1,7 +1,7 @@
 //! A hand-written uncompressed DNG fixture, independent of rawler's writer.
 //! Exercises linearization, odd sensor size, active-area CFA origin, repeating
 //! black levels, black deltas, as-shot neutral, crop and EXIF orientation.
-use vkdemosaic_core::{image::BayerPattern, raw};
+use vkraw_core::{image::BayerPattern, raw};
 #[path = "../../../tests/support/dng.rs"]
 mod dng;
 use dng::fixture;
@@ -16,7 +16,7 @@ fn dimension_probe_uses_dng_contents_without_decoding_samples() {
     std::fs::write(&path, bytes).unwrap();
     assert_eq!(
         raw::probe(&path).unwrap(),
-        Some(vkdemosaic_core::image::Size::new(5, 5).unwrap())
+        Some(vkraw_core::image::Size::new(5, 5).unwrap())
     );
     assert!(raw::load(&path).is_err());
 }
@@ -63,7 +63,7 @@ fn decode_dng_preserves_linear_samples_and_metadata() {
 
 #[test]
 fn export_coverage_supports_full_and_active_area_after_demosaic() {
-    use vkdemosaic_core::{
+    use vkraw_core::{
         develop::{self, CropMode, DevelopOptions},
         encoding::{self, ExrCompression, ExrSettings},
         image::{Orientation, Size},
@@ -81,7 +81,7 @@ fn export_coverage_supports_full_and_active_area_after_demosaic() {
         let full = develop::develop_cpu(full_frame, &options).unwrap();
         assert_eq!(
             full.crop,
-            vkdemosaic_core::image::Rect::full(Size::new(5, 5).unwrap())
+            vkraw_core::image::Rect::full(Size::new(5, 5).unwrap())
         );
         options.crop = CropMode::ActiveArea;
         let mut active_frame = raw::load(&path).unwrap();
@@ -127,7 +127,7 @@ fn export_coverage_supports_full_and_active_area_after_demosaic() {
             .unwrap();
             assert_eq!(
                 decoded.layer_data.attributes.other
-                    [&exr::prelude::Text::from("vkdemosaic/output-crop-mode")],
+                    [&exr::prelude::Text::from("vkraw/output-crop-mode")],
                 exr::prelude::AttributeValue::Text(exr::prelude::Text::from(if name == "full" {
                     "none"
                 } else {
@@ -139,10 +139,10 @@ fn export_coverage_supports_full_and_active_area_after_demosaic() {
 }
 
 fn rgb(
-    frame: &vkdemosaic_core::develop::DevelopedFrame,
-) -> &vkdemosaic_core::image::RgbImage<vkdemosaic_core::image::Linear> {
+    frame: &vkraw_core::develop::DevelopedFrame,
+) -> &vkraw_core::image::RgbImage<vkraw_core::image::Linear> {
     match &frame.pixels {
-        vkdemosaic_core::develop::DevelopedPixels::Rgb(rgb) => rgb,
+        vkraw_core::develop::DevelopedPixels::Rgb(rgb) => rgb,
         _ => panic!("expected RGB"),
     }
 }

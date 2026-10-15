@@ -1,6 +1,6 @@
 //! Independent supplied demosaic-rs defaults at revision 00cf31927529735d9f27b23fac46b3bfc892580b.
 use std::collections::HashMap;
-use vkdemosaic_core::{
+use vkraw_core::{
     algorithms::{ARI, MHC, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Plane, Size},

@@ -1,4 +1,4 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::CpuBackend,
     highlight::{
         HighlightReconstruction, MINREST,

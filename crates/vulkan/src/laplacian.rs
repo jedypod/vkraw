@@ -6,7 +6,7 @@
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
-use vkdemosaic_core::laplacian::{Budget, Hierarchy};
+use vkraw_core::laplacian::{Budget, Hierarchy};
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Status {

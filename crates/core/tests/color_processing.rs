@@ -1,4 +1,4 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     color::{
         matrix::{IDENTITY, Matrix},
         processing,

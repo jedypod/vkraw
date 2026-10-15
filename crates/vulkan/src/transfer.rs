@@ -1,6 +1,6 @@
 //! In-place transfer passes share every demosaicer's buffers and queue submission.
 use std::sync::Arc;
-use vkdemosaic_core::transfer::BuiltinTransfer;
+use vkraw_core::transfer::BuiltinTransfer;
 pub(crate) struct Frame {
     pub curve: BuiltinTransfer,
     pub parameters: wgpu::Buffer,
@@ -43,7 +43,7 @@ impl super::VulkanBackend {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         data: &wgpu::Buffer,
-        size: vkdemosaic_core::image::Size,
+        size: vkraw_core::image::Size,
         parameters: Option<&Frame>,
     ) {
         if let Some(parameters) = parameters {
@@ -55,7 +55,7 @@ impl super::VulkanBackend {
         encoder: &mut wgpu::CommandEncoder,
         data: &wgpu::Buffer,
         parameters: &Frame,
-        size: vkdemosaic_core::image::Size,
+        size: vkraw_core::image::Size,
         inverse: bool,
     ) {
         let allocation = self.profile_allocation_started();
@@ -108,7 +108,7 @@ impl super::VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vkdemosaic_core::transfer::{DemosaicTransfer, SRGB};
+    use vkraw_core::transfer::{DemosaicTransfer, SRGB};
 
     #[test]
     fn device_transfer_matches_cpu_on_dense_signed_values_and_piecewise_boundaries() {
@@ -116,13 +116,13 @@ mod tests {
             Ok(gpu) => gpu,
             Err(error) => {
                 assert!(
-                    std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_none(),
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
                     "{error:#}"
                 );
                 return;
             }
         };
-        let size = vkdemosaic_core::image::Size::new(512, 201).unwrap();
+        let size = vkraw_core::image::Size::new(512, 201).unwrap();
         let samples: Vec<_> = (0..size.pixels())
             .map(|i| match i % 127 {
                 0 => -0.,

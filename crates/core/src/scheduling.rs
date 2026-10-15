@@ -445,7 +445,7 @@ fn run_with_progress_and_probe(
     );
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(schedule.threads)
-        .thread_name(|i| format!("vkdemosaic-{i}"))
+        .thread_name(|i| format!("vkraw-{i}"))
         .build()?;
     let budget = Arc::new(Budget {
         state: Mutex::new(State::default()),
@@ -1365,7 +1365,7 @@ mod tests {
                     let exr = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
                     assert_eq!(
                         exr.layer_data.attributes.other
-                            [&exr::prelude::Text::from("vkdemosaic/encoder-blocks")],
+                            [&exr::prelude::Text::from("vkraw/encoder-blocks")],
                         exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from("2")),
                     );
                 } else {

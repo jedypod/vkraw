@@ -5,7 +5,7 @@ use crate::VulkanBackend;
 use anyhow::Result;
 use std::num::NonZeroU64;
 use std::sync::OnceLock;
-use vkdemosaic_core::image::BayerImage;
+use vkraw_core::image::BayerImage;
 
 pub(crate) struct ResidualPipelines {
     green: OnceLock<super::ari_green::GreenFilters>,

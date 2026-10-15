@@ -1,4 +1,4 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::CpuBackend,
     color::camera::WhiteBalance,
     develop::{self, DevelopOptions, DevelopedPixels},

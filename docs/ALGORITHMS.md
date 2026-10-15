@@ -1,4 +1,4 @@
-# Demosaic algorithms in vkdemosaic
+# Demosaic algorithms in vkraw
 
 A Bayer sensor measures one color at each pixel: red, green, or blue. Half of
 the pixels measure green; a quarter each measure red and blue. Demosaicing
@@ -148,9 +148,9 @@ inverted before linear color processing. Use --demosaic-transfer linear when
 comparing the implementation with paper equations. EXRs remain scene-linear.
 Float storage and lossless compression help isolate demosaic differences:
 
-    vkdemosaic frame.DNG -a dwi -o dwi.exr --sample-type float
-    vkdemosaic frame.DNG -a ri -o ri.exr --sample-type float
-    vkdemosaic frame.DNG -a ari -o ari-linear.exr --sample-type float \
+    vkraw frame.DNG -a dwi -o dwi.exr --sample-type float
+    vkraw frame.DNG -a ri -o ri.exr --sample-type float
+    vkraw frame.DNG -a ari -o ari-linear.exr --sample-type float \
       --demosaic-transfer linear --highlight off -w none
 
 All commands above use the default lossless ZIPS compression.

@@ -7,7 +7,7 @@ use std::{
     process::{Command, Output},
 };
 fn run(args: &[&std::ffi::OsStr]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vkdemosaic"))
+    Command::new(env!("CARGO_BIN_EXE_vkraw"))
         .args(args)
         .output()
         .unwrap()
@@ -215,7 +215,7 @@ fn prefixless_globs_keep_relative_subdirectories_without_a_root_name() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame1.DNG");
     raw(d.path(), "nested/frame2.DNG");
-    let result = Command::new(env!("CARGO_BIN_EXE_vkdemosaic"))
+    let result = Command::new(env!("CARGO_BIN_EXE_vkraw"))
         .current_dir(d.path())
         .args(["**/*.DNG", "-o", "renders", "--backend", "cpu"])
         .output()
@@ -266,7 +266,7 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
         });
         let attributes = &decoded.layer_data.attributes.other;
         assert_eq!(
-            attributes[&exr::prelude::Text::from("vkdemosaic/white-balance")],
+            attributes[&exr::prelude::Text::from("vkraw/white-balance")],
             exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from("bypass"))
         );
     }
@@ -288,7 +288,7 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
     let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
     let attributes = &decoded.layer_data.attributes.other;
     assert_eq!(
-        attributes[&exr::prelude::Text::from("vkdemosaic/white-balance")],
+        attributes[&exr::prelude::Text::from("vkraw/white-balance")],
         exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from(
             "Gains([2.0, 1.0, 1.5])"
         ))
@@ -406,8 +406,8 @@ fn atomic_exr_creation_respects_umask_for_new_and_overwritten_files() {
             command
                 .arg("-c")
                 .arg(format!("umask {mask}\nexec \"$@\""))
-                .arg("vkdemosaic")
-                .arg(env!("CARGO_BIN_EXE_vkdemosaic"))
+                .arg("vkraw")
+                .arg(env!("CARGO_BIN_EXE_vkraw"))
                 .arg(&source)
                 .arg("-o")
                 .arg(&output)
@@ -448,7 +448,7 @@ fn algorithms_info_is_standalone_and_does_not_start_conversion() {
         );
         assert!(result.stderr.is_empty());
         let guide = String::from_utf8(result.stdout).unwrap();
-        for algorithm in vkdemosaic_core::algorithms::REGISTRY {
+        for algorithm in vkraw_core::algorithms::REGISTRY {
             assert!(guide.contains(&format!("## {} —", algorithm.name())));
         }
         for term in [
@@ -534,7 +534,7 @@ fn rgb_channels(path: &Path) -> Vec<(String, Vec<f32>)> {
 #[test]
 fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     use exr::{meta::attribute::AttributeValue, prelude::Text};
-    use vkdemosaic_core::{
+    use vkraw_core::{
         algorithms,
         backend::DemosaicAlgorithm,
         highlight::{HighlightReconstruction, OPPOSED},
@@ -567,7 +567,7 @@ fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
             &mut frame.mosaic,
             frame.clipping,
             gains,
-            &vkdemosaic_core::backend::CpuBackend,
+            &vkraw_core::backend::CpuBackend,
         )
         .unwrap();
     assert_ne!(before, frame.mosaic.samples());
@@ -627,7 +627,7 @@ fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
         ("highlight-stage", "linear-bayer"),
     ] {
         assert_eq!(
-            attributes[&Text::from(format!("vkdemosaic/{key}").as_str())],
+            attributes[&Text::from(format!("vkraw/{key}").as_str())],
             AttributeValue::Text(Text::from(value))
         );
     }
@@ -789,11 +789,11 @@ fn davinci_wide_gamut_matches_custom_primaries_and_records_metadata() {
         let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
         let attributes = &image.layer_data.attributes.other;
         assert_eq!(
-            attributes[&Text::from("vkdemosaic/output-gamut_name")],
+            attributes[&Text::from("vkraw/output-gamut_name")],
             AttributeValue::Text(Text::from(if index == 0 { "dwg" } else { "custom" }))
         );
         let AttributeValue::Text(primaries) =
-            &attributes[&Text::from("vkdemosaic/output-gamut_primaries")]
+            &attributes[&Text::from("vkraw/output-gamut_primaries")]
         else {
             panic!("missing output primaries")
         };
@@ -819,16 +819,16 @@ fn davinci_wide_gamut_matches_custom_primaries_and_records_metadata() {
             assert!((actual.0 as f64 - expected[0]).abs() < 1e-7);
             assert!((actual.1 as f64 - expected[1]).abs() < 1e-7);
         }
-        assert!(attributes.contains_key(&Text::from("vkdemosaic/camera-to-output")));
-        if let Some(python) = std::env::var_os("VKDEMOSAIC_OPENEXR_PYTHON") {
+        assert!(attributes.contains_key(&Text::from("vkraw/camera-to-output")));
+        if let Some(python) = std::env::var_os("VKRAW_OPENEXR_PYTHON") {
             let result = Command::new(python)
                 .args([
                     "-c",
                     r#"
 import sys, OpenEXR, numpy as np
 h = OpenEXR.File(sys.argv[1]).header()
-assert h['vkdemosaic/output-gamut_name'] in ('dwg', 'custom')
-assert h['vkdemosaic/output-transfer'] == 'linear'
+assert h['vkraw/output-gamut_name'] in ('dwg', 'custom')
+assert h['vkraw/output-transfer'] == 'linear'
 assert h['compression'] == OpenEXR.ZIPS_COMPRESSION
 np.testing.assert_allclose(np.asarray(h['chromaticities']).reshape(-1),
     [0.8, 0.313, 0.1682, 0.9877, 0.079, -0.1155, 0.3127, 0.329], rtol=0, atol=1e-7)
@@ -850,7 +850,7 @@ np.testing.assert_allclose(np.asarray(h['chromaticities']).reshape(-1),
 fn gpu_runs_do_not_print_moltenvk_device_reports() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
-    let result = Command::new(env!("CARGO_BIN_EXE_vkdemosaic"))
+    let result = Command::new(env!("CARGO_BIN_EXE_vkraw"))
         .env_remove("MVK_CONFIG_LOG_LEVEL")
         .args([
             d.path().join("frame.DNG").as_os_str(),
@@ -863,7 +863,7 @@ fn gpu_runs_do_not_print_moltenvk_device_reports() {
         .unwrap();
     let log = String::from_utf8_lossy(&result.stderr);
     if cfg!(feature = "vulkan") {
-        if std::env::var_os("VKDEMOSAIC_REQUIRE_VULKAN").is_some() {
+        if std::env::var_os("VKRAW_REQUIRE_VULKAN").is_some() {
             assert!(result.status.success(), "{log}");
             assert!(d.path().join("out.exr").is_file());
             assert!(log.contains("Vulkan adapter:"), "{log}");

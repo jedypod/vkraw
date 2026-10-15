@@ -1,13 +1,13 @@
-//! cargo run --release -p vkdemosaic-vulkan --example benchmark -- mhc,mlri synthetic 5 --profile
+//! cargo run --release -p vkraw-vulkan --example benchmark -- mhc,mlri synthetic 5 --profile
 use std::{path::Path, time::Instant};
-use vkdemosaic_core::{
+use vkraw_core::{
     algorithms,
     backend::{ComputeBackend, CpuBackend},
     image::{BayerImage, BayerPattern, Plane, Size},
     raw,
     transfer::{self, SRGB},
 };
-use vkdemosaic_vulkan::VulkanBackend;
+use vkraw_vulkan::VulkanBackend;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();

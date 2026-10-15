@@ -1,6 +1,6 @@
 //! Forward-matrix golden computed independently with NumPy from DNG 1.7.1,
 //! chapter 6. Noncommuting calibration and analog matrices exercise ordering.
-use vkdemosaic_core::{
+use vkraw_core::{
     color::{
         camera::{self, CameraProfile, WhiteBalance},
         matrix::D65,
@@ -82,7 +82,7 @@ fn as_shot_neutral_and_white_xy() {
 
 #[test]
 fn custom_matrix_has_standard_primaries() {
-    use vkdemosaic_core::color::gamut::Gamut;
+    use vkraw_core::color::gamut::Gamut;
     let g = Gamut::builtin("rec2020").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gamut.toml");

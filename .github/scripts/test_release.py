@@ -85,7 +85,7 @@ class ReleaseTests(unittest.TestCase):
         # A script fixture allows startup/version failure tests on Unix without Rust.
         binary = self.root / "fixture-binary"
         binary.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
-                          '  echo "vkdemosaic 1.2.3"\n'
+                          '  echo "vkraw 1.2.3"\n'
                           'elif [ "$1" = "--help" ]; then\n  exit 0\n'
                           'else\n  exit 1\nfi\n')
         binary.chmod(0o755)
@@ -97,12 +97,12 @@ class ReleaseTests(unittest.TestCase):
         binary = self.fixture_binary()
         output = self.root / "dist"
         archive_path = release.package("v1.2.3", target, output, binary, self.root)
-        stem = f"vkdemosaic-v1.2.3-{target}"
+        stem = f"vkraw-v1.2.3-{target}"
         with tarfile.open(archive_path) as archive:
-            self.assertEqual(archive.getmember(f"{stem}/vkdemosaic").mode & 0o777, 0o755)
+            self.assertEqual(archive.getmember(f"{stem}/vkraw").mode & 0o777, 0o755)
             archive.extractall(self.root / "extracted", filter="data")
         payload = self.root / "extracted" / stem
-        release.smoke(payload / "vkdemosaic", "1.2.3")
+        release.smoke(payload / "vkraw", "1.2.3")
         self.assertEqual((payload / "licenses/notice.txt").read_text(), "retained notice\n")
         self.assertTrue((payload / "RELEASING.md").is_file())
         info = json.loads((payload / "BUILD.json").read_text())
@@ -118,9 +118,9 @@ class ReleaseTests(unittest.TestCase):
         with patch("release.smoke"):
             archive_path = release.package("v1.2.3", target, self.root / "dist",
                                            binary, self.root)
-        stem = f"vkdemosaic-v1.2.3-{target}"
+        stem = f"vkraw-v1.2.3-{target}"
         with zipfile.ZipFile(archive_path) as archive:
-            self.assertEqual(archive.read(f"{stem}/vkdemosaic.exe"), binary.read_bytes())
+            self.assertEqual(archive.read(f"{stem}/vkraw.exe"), binary.read_bytes())
             self.assertEqual(archive.read(f"{stem}/licenses/notice.txt"), b"retained notice\n")
             self.assertEqual(json.loads(archive.read(f"{stem}/BUILD.json"))["target"], target)
 
@@ -139,7 +139,7 @@ class ReleaseTests(unittest.TestCase):
         output.mkdir()
         for target in release.TARGETS:
             (output / release.archive_name("v1.2.3", target)).write_bytes(target.encode())
-        (output / "vkdemosaic-v1.2.3-source.tar.gz").write_bytes(b"source fixture")
+        (output / "vkraw-v1.2.3-source.tar.gz").write_bytes(b"source fixture")
         return output
 
     def test_checksums_cover_all_assets_and_are_repeatable(self):

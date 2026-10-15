@@ -1,7 +1,7 @@
 //! Raw bypass and precision, checked against decoded samples and native OpenEXR.
 #[path = "../../../tests/support/dng.rs"]
 mod dng;
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::{ComputeBackend, DemosaicAlgorithm},
     color::{camera::WhiteBalance, gamut::Gamut, matrix::IDENTITY},
     develop::{self, CfaMode, CropMode, DevelopOptions, DevelopedPixels},
@@ -69,7 +69,7 @@ fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
                     sample_type,
                     ..Default::default()
                 };
-                vkdemosaic_core::scheduling::estimate(
+                vkraw_core::scheduling::estimate(
                     plane.size(),
                     2000,
                     &options,
@@ -136,7 +136,7 @@ fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
                         }
                     }
                 }
-                if let Some(python) = std::env::var_os("VKDEMOSAIC_OPENEXR_PYTHON") {
+                if let Some(python) = std::env::var_os("VKRAW_OPENEXR_PYTHON") {
                     // Request separate channels; the Python reader otherwise
                     // groups this CFA RGB export into a single RGB entry.
                     let status = std::process::Command::new(python).args(["-c", "import OpenEXR,numpy as np,sys; f=OpenEXR.File(sys.argv[1], separate_channels=True); p=f.channels()['G'].pixels; assert p.dtype==np.dtype(sys.argv[2]); assert p.size==int(sys.argv[3])"])

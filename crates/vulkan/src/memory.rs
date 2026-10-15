@@ -4,7 +4,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use vkdemosaic_core::memory::{FALLBACK_BYTES, MemoryPolicy, headroom};
+use vkraw_core::memory::{FALLBACK_BYTES, MemoryPolicy, headroom};
 
 type Sample = Option<(Instant, Option<(usize, usize)>)>;
 pub(crate) struct DeviceMemory {
@@ -92,8 +92,8 @@ impl std::fmt::Display for AdmissionError {
         write!(
             f,
             "GPU frame requires {}, exceeding GPU memory limit {}",
-            vkdemosaic_core::memory::format_bytes(self.0),
-            vkdemosaic_core::memory::format_bytes(self.1)
+            vkraw_core::memory::format_bytes(self.0),
+            vkraw_core::memory::format_bytes(self.1)
         )
     }
 }

@@ -1,6 +1,6 @@
 //! CLI syntax for camera white balance, explicit gains and temperature.
 use anyhow::{Context, Result, bail, ensure};
-use vkdemosaic_core::color::{
+use vkraw_core::color::{
     camera::{WhiteBalance, normalize_gains},
     temperature,
 };

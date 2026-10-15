@@ -90,7 +90,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Build CPU and Vulkan support
-        run: cargo build -p vkdemosaic --release --locked --target "$RELEASE_TARGET"
+        run: cargo build -p vkraw --release --locked --target "$RELEASE_TARGET"
       - name: Package and smoke-test the release executable
         run: python .github/scripts/release.py package --tag "$RELEASE_TAG" --target "$RELEASE_TARGET" --output dist
       - uses: actions/upload-artifact@v7
@@ -140,7 +140,7 @@ jobs:
             fi
           else
             gh release create "$RELEASE_TAG" --draft --verify-tag --generate-notes \
-              --title "vkdemosaic $RELEASE_TAG" --prerelease="$PRERELEASE"
+              --title "vkraw $RELEASE_TAG" --prerelease="$PRERELEASE"
           fi
           gh release upload "$RELEASE_TAG" dist/* --clobber
           gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE"

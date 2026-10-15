@@ -1,4 +1,4 @@
-use vkdemosaic_core::{
+use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     color::camera::WhiteBalance,
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
@@ -199,7 +199,7 @@ fn plateau_references_reach_reconstruction_without_rescaling_cfa_or_normalizatio
     )
     .unwrap();
     let expected =
-        vkdemosaic_core::highlight::clipping::estimate(&raw.mosaic, raw.active_area, raw.clipping)
+        vkraw_core::highlight::clipping::estimate(&raw.mosaic, raw.active_area, raw.clipping)
             .unwrap();
     assert_eq!(expected.changed, [true; 3]);
     let backend = ObservingBackend {

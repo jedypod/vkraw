@@ -1,4 +1,4 @@
-# vkdemosaic
+# vkraw
 
 Camera-native RAW development into EXR, with bounded overlapping frame processing.
 
