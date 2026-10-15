@@ -8,8 +8,8 @@ cargo build --release --locked
 vkraw frame.DNG -o frame.exr
 vkraw 'sequence/*.DNG' -o renders --backend gpu --parallel 4
 vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
-vkraw frame.DNG -o comparison.exr --crop none --demosaic-transfer linear \
-  --highlight off --compression piz --sample-type float
+vkraw frame.DNG -o comparison.exr --crop none --highlight off \
+  --compression piz --sample-type float
 ```
 
 ## Installation
@@ -192,8 +192,8 @@ pixel; the selected crop is applied afterwards, before EXIF orientation:
 | `default` | Metadata default crop relative to ActiveArea; falls back to active when absent |
 
 The default signed extended sRGB interpolation transfer is inverted before all
-linear colour processing. `--demosaic-transfer linear` bypasses it for algorithm
-reference comparisons. All algorithms preserve measured photosites.
+linear colour processing. The hidden `--demosaic-transfer linear` option bypasses
+it for algorithm reference comparisons. All algorithms preserve measured photosites.
 
 | `-a` / `--algorithm` | Method |
 | --- | --- |
@@ -208,9 +208,8 @@ reference comparisons. All algorithms preserve measured photosites.
 axial chroma refinements. Its [implementation notes](docs/ARI.md) document the
 floating-RAW adaptations and upstream attribution.
 
-`vkraw --algorithms-info` prints a [beginner's guide](docs/ALGORITHMS.md)
-with approaches, advantages, limitations, paper authors and source links.
-It needs no input files and exits without converting frames.
+The [algorithm guide](docs/ALGORITHMS.md) is a beginner's introduction with
+approaches, advantages, limitations, paper authors and source links.
 
 `--backend auto` selects GPU when available and falls back to CPU after device
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
@@ -329,9 +328,9 @@ from adjacent temporary files, with normal creation permissions respecting umask
 `-p`/`--parallel` defaults to four admitted frames across decode, processing,
 encoding and queues, also bounded by memory. It enables pipeline overlap; GPU
 demosaic remains serialized behind one shared workspace. `--threads` controls
-the shared Rayon pool. `--encode-blocks` limits simultaneous EXR compression
-in 32-scanline groups (one DWAA/PIZ block, two ZIP blocks or 32 ZIPS lines);
-otherwise the scheduler adapts to workers and the memory budget. Each batch is
+the shared Rayon pool. EXR compression runs in 32-scanline groups (one DWAA/PIZ
+block, two ZIP blocks or 32 ZIPS lines); the scheduler chooses how many run at
+once from the worker count and memory budget. Each batch is
 written while the next compresses. A finished frame's storage sync and atomic
 publication run on a separate thread, after its pixels are released, so they
 overlap the next frame's compression.

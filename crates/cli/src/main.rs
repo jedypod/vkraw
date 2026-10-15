@@ -54,15 +54,9 @@ struct Cli {
     crop: String,
     #[arg(short = 'a', long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
-        help="Demosaic algorithm; --algorithms-info compares them")]
+        help="Demosaic algorithm; docs/ALGORITHMS.md compares them")]
     algorithm: String,
-    #[arg(
-        long,
-        help_heading = "Demosaic",
-        help = "Print a guide to the demosaic algorithms and exit"
-    )]
-    algorithms_info: bool,
-    #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
+    #[arg(long, hide = true, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
         help = "Curve the mosaic is interpolated through: srgb (signed sRGB, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
@@ -159,12 +153,6 @@ struct Cli {
         help_heading = "Performance",
         help="GPU memory budget: auto keeps 10% of video memory free, or a size such as 512M (same units as --memory-limit)")]
     gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
-    #[arg(
-        long,
-        help_heading = "Performance",
-        help = "Most 32-scanline EXR groups compressed at once [default: chosen from CPU threads and memory budget]"
-    )]
-    encode_blocks: Option<usize>,
 }
 fn highlight_settings(c: &Cli) -> Result<highlight::minrest::Settings> {
     ensure!(
@@ -234,7 +222,7 @@ fn convert(c: Cli) -> Result<()> {
         compression: ExrCompression::parse(&c.compression)?,
         dwa_level: c.dwa_level,
         overwrite: c.overwrite,
-        parallel_blocks: c.encode_blocks,
+        parallel_blocks: None,
     };
     let mut schedule = ScheduleOptions {
         memory_limit: c.memory_limit.host_limit(),
@@ -482,10 +470,6 @@ fn normalized_cli_args(
 }
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
-    if cli.algorithms_info {
-        print!("{}", include_str!("../../../docs/ALGORITHMS.md"));
-        return std::process::ExitCode::SUCCESS;
-    }
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
@@ -572,7 +556,6 @@ mod tests {
         assert_eq!(defaults.compression, "zips");
         assert!(defaults.white_balance.is_none());
         assert!(!defaults.overwrite && defaults.cfa.is_none());
-        assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
         assert_eq!(
             defaults.memory_limit,
@@ -583,8 +566,6 @@ mod tests {
         let explicit = Cli::try_parse_from([
             "vkraw",
             "frame.DNG",
-            "--encode-blocks",
-            "16",
             "--threads",
             "8",
             "--memory-limit",
@@ -595,7 +576,6 @@ mod tests {
             "512MiB",
         ])
         .unwrap();
-        assert_eq!(explicit.encode_blocks, Some(16));
         assert_eq!(
             explicit.memory_limit,
             vkraw_core::memory::MemoryPolicy::Fixed(1024 * 1024 * 1024)
@@ -615,7 +595,6 @@ mod tests {
         for name in algorithms::REGISTRY
             .iter()
             .map(|a| a.name())
-            .chain(transfer::REGISTRY.iter().map(|t| t.name()))
             .chain(highlight::REGISTRY.iter().map(|h| h.name()))
             .chain(Gamut::BUILTIN_NAMES.iter().copied())
             .chain(ExrCompression::ALL.map(|c| c.name()))
@@ -631,7 +610,6 @@ mod tests {
             "-w, --white-balance",
             "-g, --gamut",
             "-t, --tint",
-            "--algorithms-info",
         ] {
             assert!(help.contains(option), "missing option {option}");
         }
@@ -642,12 +620,18 @@ mod tests {
             "--kelvin",
             "--gamut-file",
             "--fail-fast",
+            "--algorithms-info",
+            "--encode-blocks",
+            "--demosaic-transfer",
         ] {
             assert!(!help.contains(removed), "help contains {removed}");
         }
         assert!(Cli::try_parse_from(["vkraw", "frame.DNG", "--algorithm", "invalid"]).is_err());
         let error = Cli::try_parse_from(["vkraw"]).err().unwrap();
-        assert!(error.to_string().contains("--demosaic-transfer"));
+        assert!(error.to_string().contains("--algorithm"));
+        let hidden =
+            Cli::try_parse_from(["vkraw", "frame.DNG", "--demosaic-transfer", "linear"]).unwrap();
+        assert_eq!(hidden.demosaic_transfer, "linear");
     }
     #[test]
     fn positional_inputs_and_one_output_switch_replace_legacy_switches() {
@@ -665,6 +649,8 @@ mod tests {
             "--kelvin",
             "--gamut-file",
             "--fail-fast",
+            "--algorithms-info",
+            "--encode-blocks",
         ] {
             assert!(Cli::try_parse_from(["vkraw", option, "raw"]).is_err());
         }

@@ -35,8 +35,6 @@ fn memory_constrained_ri_batch_tiles_and_matches_the_full_frame_exr() {
             "ri".as_ref(),
             "--memory-limit".as_ref(),
             budget.as_ref(),
-            "--encode-blocks".as_ref(),
-            "1".as_ref(),
             "--compression".as_ref(),
             "piz".as_ref(),
             "--sample-type".as_ref(),
@@ -430,47 +428,16 @@ fn atomic_exr_creation_respects_umask_for_new_and_overwritten_files() {
 }
 
 #[test]
-fn algorithms_info_is_standalone_and_does_not_start_conversion() {
-    for args in [
-        vec!["--algorithms-info".as_ref()],
-        vec![
-            "missing.DNG".as_ref(),
-            "--algorithms-info".as_ref(),
-            "--backend".as_ref(),
-            "gpu".as_ref(),
-        ],
-    ] {
-        let result = run(&args);
+fn algorithms_guide_documents_every_registered_algorithm() {
+    let guide =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/ALGORITHMS.md"))
+            .unwrap();
+    for algorithm in vkraw_core::algorithms::REGISTRY {
         assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
+            guide.contains(&format!("## {} —", algorithm.name())),
+            "missing {}",
+            algorithm.name()
         );
-        assert!(result.stderr.is_empty());
-        let guide = String::from_utf8(result.stdout).unwrap();
-        for algorithm in vkraw_core::algorithms::REGISTRY {
-            assert!(guide.contains(&format!("## {} —", algorithm.name())));
-        }
-        for term in [
-            "Bayer",
-            "Advantages:",
-            "Limitations:",
-            "Lu",
-            "Tan",
-            "Wang",
-            "Jeon",
-            "Malvar",
-            "He",
-            "Cutler",
-            "Kiku",
-            "Monno",
-            "Tanaka",
-            "Okutomi",
-            "https://",
-            "--demosaic-transfer linear",
-        ] {
-            assert!(guide.contains(term), "missing {term}");
-        }
     }
 }
 
