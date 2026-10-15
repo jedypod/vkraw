@@ -1,6 +1,7 @@
 //! Extended ARI: Monno et al., Sensors 2017, 17(12), 2787.
-//! Chroma stages follow Jin, Guo & Morel, IPOL 2021, Algorithms 9/10 and the
-//! supplied MATLAB ARI. See docs/ARI.md for the floating-raw adaptations.
+//! Chroma stages follow Jin, Guo & Morel, IPOL 2021, Algorithms 9/10,
+//! implemented from the papers and checked against the authors' MATLAB ARI.
+//! See docs/ARI.md for the floating-raw adaptations.
 use super::{ari_green, ari_window::Window};
 use crate::{
     backend::{DemosaicAlgorithm, Parameter, Requirements},

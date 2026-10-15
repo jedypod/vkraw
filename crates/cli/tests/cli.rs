@@ -532,12 +532,12 @@ fn rgb_channels(path: &Path) -> Vec<(String, Vec<f32>)> {
 }
 
 #[test]
-fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
+fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     use exr::{meta::attribute::AttributeValue, prelude::Text};
     use vkraw_core::{
         algorithms,
         backend::DemosaicAlgorithm,
-        highlight::{HighlightReconstruction, OPPOSED},
+        highlight::{GAINMATCH, HighlightReconstruction},
         raw, transfer,
     };
     let root = tempfile::tempdir().unwrap();
@@ -562,7 +562,7 @@ fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     let orientation = frame.orientation;
     let before = frame.mosaic.samples().to_vec();
     let gains = [2., 1., 1.5];
-    OPPOSED
+    GAINMATCH
         .apply_bayer(
             &mut frame.mosaic,
             frame.clipping,
@@ -576,9 +576,9 @@ fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     let rgb = algorithms::DWI.run_cpu(&encoded).unwrap();
     let mut expected = transfer::decode_rgb(rgb, &transfer::SRGB);
     expected.apply_gains(gains);
-    let opposed = root.path().join("opposed.exr");
+    let gainmatch = root.path().join("gainmatch.exr");
     let off = root.path().join("off.exr");
-    for (method, path) in [("opposed", &opposed), ("off", &off)] {
+    for (method, path) in [("gainmatch", &gainmatch), ("off", &off)] {
         let result = run(&[
             source.as_os_str(),
             "-o".as_ref(),
@@ -604,7 +604,7 @@ fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
             String::from_utf8_lossy(&result.stderr)
         );
     }
-    let actual = rgb_channels(&opposed);
+    let actual = rgb_channels(&gainmatch);
     assert_ne!(actual, rgb_channels(&off));
     let out_size = orientation.output_size(size);
     for (channel, pixels) in actual {
@@ -620,10 +620,10 @@ fn opposed_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
             assert_eq!(a, b);
         }
     }
-    let image = exr::prelude::read_first_flat_layer_from_file(opposed).unwrap();
+    let image = exr::prelude::read_first_flat_layer_from_file(gainmatch).unwrap();
     let attributes = image.layer_data.attributes.other;
     for (key, value) in [
-        ("highlight", "opposed"),
+        ("highlight", "gainmatch"),
         ("highlight-stage", "linear-bayer"),
     ] {
         assert_eq!(

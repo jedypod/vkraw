@@ -74,7 +74,7 @@ impl HighlightReconstruction for GainMatch {
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
         bail!("gainmatch highlights require linear Bayer data before demosaicing")
     }
-    fn pointwise_rgb(&self) -> bool {
+    fn rgb_identity(&self) -> bool {
         true
     }
     fn metadata(&self) -> Vec<(String, String)> {

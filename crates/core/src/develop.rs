@@ -346,17 +346,18 @@ pub(crate) fn develop_prepared(
         options.highlight.as_ref()
     };
     let clipping = std::array::from_fn(|i| highlights.clipping[i] * gains[i]);
-    // Half output with a pointwise RGB highlight stage lets the backend finish
-    // white balance, highlights, gamut and binary16 rounding as it demosaics:
-    // fused into a device readback, or per tile.
-    let half = match pixel_highlight.compile_pixel(clipping)? {
-        Some(pixel) if sample_type == ExrSampleType::Half => backend.try_develop_half(
+    // Half output without an RGB highlight stage lets the backend finish
+    // white balance, gamut and binary16 rounding as it demosaics: fused into
+    // a device readback, or per tile.
+    let half = if pixel_highlight.rgb_identity() && sample_type == ExrSampleType::Half {
+        backend.try_develop_half(
             options.algorithm,
             &frame.mosaic,
             options.demosaic_transfer,
-            &crate::color::processing::PixelColor::new(gains, matrix).with_highlight(pixel),
-        )?,
-        _ => None,
+            &crate::color::processing::PixelColor::new(gains, matrix),
+        )?
+    } else {
+        None
     };
     let (pixels, demosaic_time, color_time) = if let Some(half) = half {
         drop(frame.mosaic);

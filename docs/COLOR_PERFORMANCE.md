@@ -1,7 +1,8 @@
 # Color-stage investigation, 2026-10-07
 
-This report records the earlier ART Blend configuration. Current default
-highlights are minrest, with a separate Bayer-stage timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
+This report records an earlier configuration whose default RGB highlight
+method has since been removed. Current highlight methods run on Bayer data, with
+a separate timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
 
 
 Historical measurements: ARI here refers to the retired 2015 implementation.
@@ -9,12 +10,12 @@ The current `ari` is the extended Sensors 2017 algorithm. The color optimization
 remains shared by every algorithm. Device-resident transfer has since been added;
 the discussion of a separate GPU pass records the pipeline at measurement time.
 
-The `color` timer covers white balance, ART Blend highlight reconstruction,
+The `color` timer covered white balance, RGB highlight reconstruction,
 gamut transformation, finite-value validation and metadata construction. It does
 not measure just the 3×3 transform. Matrix construction/inversion/composition
 already uses FP64 in `color::camera` and `color::matrix`, before demosaic timing.
 Final matrix coefficients are converted once to FP32 for pixel calculations.
-White balance, ART Blend and gamut pixels already use FP32 on the CPU; this
+White balance, highlight and gamut pixels already used FP32 on the CPU; this
 optimization changes neither arithmetic precision nor the constructed matrices.
 These historical timings predate the fixed float32 transfer; transfer work is
 charged to `demosaic`, not `color`.
@@ -23,7 +24,7 @@ charged to `demosaic`, not `color`.
 
 AMD EPYC 7302P, 32 Rayon workers, release mode, the same retained scene-linear
 ARI outputs used in the demosaic audit. Camera metadata supplies as-shot gains
-and clipping, with EGamut 2 output and the default ART Blend. Matrix preparation,
+and clipping, with EGamut 2 output and the then-default RGB highlight method. Matrix preparation,
 input/reset copying, metadata and EXR encoding are outside this isolated timer.
 Each value below is the median of five warm repetitions, in two rounds.
 
@@ -38,19 +39,14 @@ White balance, highlights and the matrix each take about 18–20 ms. Separate pa
 repeatedly read/write the three large planes. Parallel finite validation alone
 reduces complete-stage time to 60.32 / 49.39 ms in the screening runs.
 
-The retained path applies gains, the existing ART pixel function, the FP32 matrix
+The retained path applies gains, the highlight pixel function, the FP32 matrix
 and finite checks in one traversal, using bounded parallel chunks and no image
 scratch. It preserves the original FP32 gain/highlight rounding boundaries and
-sum order. Gains are not folded into the matrix. The `blend` and `off` modes
-provide an optional pointwise program; custom/image-wide methods retain the
-original complete-image sequence through the trait's default fallback. Names
-are not used to select that capability. Global RGB finite checks are also
+sum order. Gains are not folded into the matrix. Only `off` and the Bayer-stage
+methods now take the fused path; custom/image-wide methods retain the original
+complete-image sequence through the trait's default fallback. Names are not used
+to select that capability. Global RGB finite checks are also
 parallel, benefiting CPU/Vulkan readback validation outside the color stage.
-
-The later `opposed` highlight method runs a full-image Bayer estimator before
-demosaicing. Its time is included in `color`; downstream white balance and gamut
-still use the fused `off` program. The measurements here cover `blend`, rather
-than this additional estimator. See [HIGHLIGHTS.md](HIGHLIGHTS.md).
 
 Additional 8 MP thread-count checks also improved: one-worker original/fused
 medians were 188.74 / 188.71 ms versus 177.77 / 178.12 ms; eight-worker medians
@@ -61,11 +57,11 @@ The full 8/24.5/33.7 MP color outputs are byte-for-byte identical to the staged
 outputs, including signed values and headroom. Committed tests compare the
 materialized stages bit-for-bit across odd/tiny/chunk-crossing sizes, matrix/gain
 combinations and clipping transitions. They also cover custom image-wide
-highlight fallback and nonfinite values late in every plane. Existing independent
-ART C++ golden pixels and FP64 NumPy matrix fixtures pass unchanged.
+highlight fallback and nonfinite values late in every plane. Existing highlight
+golden pixels and FP64 NumPy matrix fixtures passed unchanged.
 
 A separate end-to-end CLI check on `alley-east-van.dng` (24.5 MP, Vulkan ARI,
-32 workers, 16 GiB host limit, EGamut 2, default WB/Blend, float PIZ EXR) measured
+32 workers, 16 GiB host limit, EGamut 2, default WB/highlights, float PIZ EXR) measured
 **111.128 ms before and 20.326 ms after** for the reported color stage. Native
 OpenEXR comparison confirmed bit-identical FP32 pixels, identical metadata and
 zero nonfinite samples. These are single CLI runs; the matched repeated isolated

@@ -2,7 +2,8 @@
 
 `--algorithm ari` selects the extended Sensors 2017 implementation formerly
 named ARI2: Monno et al., Sensors 17(12), 2787. Chroma follows Jin, Guo & Morel,
-IPOL 2021 Algorithms 9/10 and the supplied MATLAB implementation. The earlier
+IPOL 2021 Algorithms 9/10. It is implemented from the papers and checked
+against the authors' MATLAB implementation. The earlier
 standalone 2015 algorithm and its cubic chroma path have been removed.
 
 The retained shared green reconstruction uses eleven growing-window RI/MLRI

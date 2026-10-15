@@ -84,7 +84,7 @@ def package(tag, target, output, binary=None, root=ROOT):
     with tempfile.TemporaryDirectory() as scratch:
         payload = Path(scratch) / stem
         payload.mkdir()
-        for filename in ("README.md", "RELEASING.md", "TESTING.md", "THIRD_PARTY.md", "LICENSE", "Cargo.lock"):
+        for filename in ("README.md", "RELEASING.md", "TESTING.md", "THIRD_PARTY.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"):
             shutil.copy2(root / filename, payload / filename)
         for directory in ("docs", "licenses"):
             shutil.copytree(root / directory, payload / directory)

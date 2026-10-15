@@ -299,7 +299,7 @@ impl Output {
 fn half_tiles(options: &DevelopOptions, settings: &ExrSettings) -> bool {
     options.cfa.is_none()
         && settings.sample_type == ExrSampleType::Half
-        && options.highlight.pointwise_rgb()
+        && options.highlight.rgb_identity()
 }
 
 /// The demosaic backend that keeps a frame within `total` bytes, with an

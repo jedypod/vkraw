@@ -9,7 +9,7 @@ use vkraw_core::{
     color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
-    highlight::{BLEND, MINREST, OFF},
+    highlight::{HighlightReconstruction, MINREST, OFF},
     image::{
         BayerImage, BayerPattern, HalfRgbImage, Interpolation, Linear, Orientation, Plane, Rect,
         RgbImage, Size,
@@ -18,6 +18,16 @@ use vkraw_core::{
     transfer::DemosaicTransfer,
 };
 
+/// An RGB highlight stage, which the half hook must not skip.
+struct RgbStage;
+impl HighlightReconstruction for RgbStage {
+    fn name(&self) -> &'static str {
+        "rgb-stage"
+    }
+    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
 /// CPU demosaic, plus a half hook that records its colour and reproduces the
 /// host path's output exactly.
 #[derive(Default)]
@@ -33,10 +43,6 @@ impl ComputeBackend for HalfBackend {
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
     ) -> anyhow::Result<Option<HalfRgbImage>> {
-        // Like the device, fuse only white balance and gamut.
-        if !color.highlight.is_identity() {
-            return Ok(None);
-        }
         self.calls.fetch_add(1, Ordering::Relaxed);
         *self.color.lock().unwrap() = Some(*color);
         let encoded = vkraw_core::transfer::encode_bayer(
@@ -178,13 +184,13 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
         );
     }
     let calls = backend.calls.load(Ordering::Relaxed);
-    // Float output, Blend's pointwise RGB stage and plain `develop` keep f32.
+    // Float output, an RGB highlight stage and plain `develop` keep f32.
     for (highlight, sample_type) in [
         (
             Arc::new(MINREST) as vkraw_core::highlight::Method,
             ExrSampleType::Float,
         ),
-        (Arc::new(BLEND), ExrSampleType::Half),
+        (Arc::new(RgbStage), ExrSampleType::Half),
     ] {
         let developed =
             develop::develop_for_output(frame(size), &options(highlight), &backend, sample_type)

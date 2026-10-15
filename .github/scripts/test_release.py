@@ -21,7 +21,7 @@ class ReleaseTests(unittest.TestCase):
         self.root = Path(self.scratch.name)
         self.version = "1.2.3"
         self.manifest()
-        for filename in ("README.md", "RELEASING.md", "TESTING.md", "THIRD_PARTY.md", "LICENSE", "Cargo.lock"):
+        for filename in ("README.md", "RELEASING.md", "TESTING.md", "THIRD_PARTY.md", "LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"):
             (self.root / filename).write_text(filename + "\n")
         for directory in ("docs", "licenses"):
             (self.root / directory).mkdir()

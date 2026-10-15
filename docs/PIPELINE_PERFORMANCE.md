@@ -1,7 +1,8 @@
 # RAW pipeline overlap validation
 
-This report records the earlier ART Blend configuration. Current default
-highlights are minrest, with a separate Bayer-stage timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
+This report records an earlier configuration whose default RGB highlight
+method has since been removed. Current highlight methods run on Bayer data, with
+a separate timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
 
 
 Historical measurements from before the CLI and algorithm simplification.
@@ -9,8 +10,8 @@ The ARI timings below refer to the retired 2015 implementation. Current `ari`
 uses the extended Sensors 2017 algorithm, so these timings do not describe it.
 
 Measured on 2026-10-08 using the actual NVIDIA GeForce RTX 3060, 32 CPU workers,
-FP32 Vulkan demosaicing, signed sRGB transfer, as-shot white balance, ART Blend
-and EGamut 2. These are whole-process batch times, including initialization,
+FP32 Vulkan demosaicing, signed sRGB transfer, as-shot white balance, the
+then-default RGB highlight method and EGamut 2. These are whole-process batch times, including initialization,
 decode, demosaic/readback, color, compression and publication. GPU kernel timing
 was not measured. The interactive workstation was not claimed to be idle.
 
