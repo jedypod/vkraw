@@ -765,8 +765,7 @@ impl ComputeBackend for VulkanBackend {
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
     ) -> Result<Option<HalfRgbImage>> {
-        // The device fuses white balance and gamut, not highlight thresholds.
-        if !self.supports_transfer(algorithm, curve) || !color.highlight.is_identity() {
+        if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -1200,7 +1199,6 @@ mod tests {
         algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
         develop::DevelopOptions,
         encoding::ExrSettings,
-        highlight::PixelHighlight,
         image::BayerPattern,
         scheduling,
         transfer::{self, DemosaicTransfer, LINEAR, SRGB},
@@ -1660,7 +1658,6 @@ mod tests {
     const IDENTITY_COLOR: PixelColor = PixelColor {
         gains: [1.; 3],
         matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-        highlight: PixelHighlight::IDENTITY,
     };
     fn host_half(values: &[f32]) -> Vec<u16> {
         let size = Size::new(values.len(), 1).unwrap();
@@ -1785,7 +1782,6 @@ mod tests {
                 [-0.21, 1.37, -0.16],
                 [0.04, -0.33, 1.29],
             ],
-            highlight: PixelHighlight::IDENTITY,
         };
         for algorithm in [
             &DWI as &dyn DemosaicAlgorithm,

@@ -1,8 +1,7 @@
 # Attribution and licensing
 
 The initial repository's MIT LICENSE is preserved. Final project licensing is
-deferred, and all workspace packages disable publishing. The ART-derived module
-has its own GPL-3.0-or-later notice; the assembled program includes that code.
+deferred, and all workspace packages disable publishing.
 
 - DWI interpolation (equations 1–13, `post=0`) and GDWI are ported from Jed Smith's demosaic-rs `gdwi.rs`, `mdwi_gf.rs`, and
   `dwi.rs`. Green follows Wang & Jeon (2015), DOI 10.1109/LSP.2015.2458934;
@@ -29,16 +28,6 @@ has its own GPL-3.0-or-later notice; the assembled program includes that code.
   chroma, following Jin, Guo & Morel, IPOL 2021 Algorithms 9/10 and the supplied
   MATLAB implementation. Its independent adapted oracle is retained as
   `crates/core/tests/reference/ari.py` with source notices intact.
-- Highlight Blend is adapted from ART commit
-  `d00e12ff8e873939cfa14885294d75bf5f681bda`, `rtengine/rawimagesource.cc`,
-  `HLRecovery_blend`, derived from dcraw. The source copyright and GPL notice are
-  retained in the module and [license text](licenses/ART-GPL-3.0.txt).
-- Bayer Highlight Opposed is ported from the supplied darktable 5.6.2
-  `src/iop/hlreconstruct/opposed.c` and `segbased.c::_calc_refavg`.
-  Copyright (C) 2022-2026 darktable developers; GPL-3.0-or-later. The Rust port
-  and retained standalone C oracle preserve the copyright and license notices;
-  see [license text](licenses/Darktable-GPL-3.0.txt) and
-  [documented integration changes](docs/HIGHLIGHTS.md).
 - Robertson isotemperature data was cross-checked against
   [Colour's reference](https://colour.readthedocs.io/en/develop/_modules/colour/temperature/robertson1968.html).
   Copyright 2013 Colour Developers, BSD-3-Clause. Data originates in Robertson

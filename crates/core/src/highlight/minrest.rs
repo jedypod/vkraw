@@ -108,7 +108,7 @@ impl HighlightReconstruction for Minrest {
     fn measures_scratch(&self) -> bool {
         true
     }
-    fn pointwise_rgb(&self) -> bool {
+    fn rgb_identity(&self) -> bool {
         true
     }
     fn scratch_bytes(&self, image: &BayerImage<Linear>, clipping: [f32; 3]) -> Result<usize> {

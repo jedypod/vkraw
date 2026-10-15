@@ -242,7 +242,6 @@ fn runtime_memory_failures_retry_smaller_tiles_and_stop_at_minimum_halo() {
 fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
     use vkraw_core::{
         color::processing::PixelColor,
-        highlight::{BLEND, HighlightReconstruction, PixelHighlight},
         image::{HalfRgbImage, Linear},
     };
     let size = Size::new(203, 151).unwrap();
@@ -258,48 +257,45 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
         [-0.21, 1.37, -0.16],
         [0.04, -0.33, 1.29],
     ];
-    let blend = BLEND.compile_pixel([2.5; 3]).unwrap().unwrap();
     // ARI's 320-pixel halo exceeds this frame; it cannot tile here.
     for algorithm in [&MHC as &dyn DemosaicAlgorithm, &DWI, &GDWI, &MLRI, &RI] {
-        for highlight in [PixelHighlight::IDENTITY, blend] {
-            let color = PixelColor::new([2., 1., 1.5], matrix).with_highlight(highlight);
-            let encoded = transfer::encode_bayer(linear(), &SRGB);
-            let mut expected =
-                transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded).unwrap(), &SRGB);
-            color.apply(&mut expected).unwrap();
-            let expected = HalfRgbImage::from_rgb(&expected);
-            // No whole frame fits; tiles of about 120x100 sources do.
-            let tile = CpuBackend
-                .working_bytes(Size::new(120, 100).unwrap(), algorithm)
-                .unwrap();
-            let limited = MemoryLimitedBackend {
-                inner: &CpuBackend,
-                workspace_limit: 0,
-                half_tiles: Some(size.pixels() * 10 + tile),
-                transfer: Some(&SRGB),
-            };
-            assert!(limited.writes_half_tiles(size, algorithm).unwrap());
-            let actual = limited
-                .try_develop_half(algorithm, &linear(), &SRGB, &color)
-                .unwrap()
-                .expect("half tiles");
-            // Tile seams may move an f32 sample by an ulp, so allow one
-            // binary16 step in sign-aware order.
-            let ordered = |v: u16| {
-                if v & 0x8000 != 0 {
-                    -i32::from(v & 0x7fff)
-                } else {
-                    i32::from(v)
-                }
-            };
-            for (a, b) in actual.planes().iter().zip(expected.planes()) {
-                for (&a, &b) in a.iter().zip(b) {
-                    assert!(
-                        (ordered(a) - ordered(b)).abs() <= 1,
-                        "{} {highlight:?}: {a:#06x} vs {b:#06x}",
-                        algorithm.name()
-                    );
-                }
+        let color = PixelColor::new([2., 1., 1.5], matrix);
+        let encoded = transfer::encode_bayer(linear(), &SRGB);
+        let mut expected =
+            transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded).unwrap(), &SRGB);
+        color.apply(&mut expected).unwrap();
+        let expected = HalfRgbImage::from_rgb(&expected);
+        // No whole frame fits; tiles of about 120x100 sources do.
+        let tile = CpuBackend
+            .working_bytes(Size::new(120, 100).unwrap(), algorithm)
+            .unwrap();
+        let limited = MemoryLimitedBackend {
+            inner: &CpuBackend,
+            workspace_limit: 0,
+            half_tiles: Some(size.pixels() * 10 + tile),
+            transfer: Some(&SRGB),
+        };
+        assert!(limited.writes_half_tiles(size, algorithm).unwrap());
+        let actual = limited
+            .try_develop_half(algorithm, &linear(), &SRGB, &color)
+            .unwrap()
+            .expect("half tiles");
+        // Tile seams may move an f32 sample by an ulp, so allow one
+        // binary16 step in sign-aware order.
+        let ordered = |v: u16| {
+            if v & 0x8000 != 0 {
+                -i32::from(v & 0x7fff)
+            } else {
+                i32::from(v)
+            }
+        };
+        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+            for (&a, &b) in a.iter().zip(b) {
+                assert!(
+                    (ordered(a) - ordered(b)).abs() <= 1,
+                    "{}: {a:#06x} vs {b:#06x}",
+                    algorithm.name()
+                );
             }
         }
     }

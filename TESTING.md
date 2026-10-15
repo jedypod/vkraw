@@ -13,7 +13,7 @@ check that reconstruction sees the estimate before white balance while sensor
 normalization metadata and the CFA remain unchanged:
 
 ```sh
-cargo test -p vkraw-core --release --locked --test highlight_clipping --test minrest_pipeline --test opposed_pipeline --test gainmatch_pipeline
+cargo test -p vkraw-core --release --locked --test highlight_clipping --test minrest_pipeline --test gainmatch_pipeline
 ```
 
 ```sh
@@ -62,8 +62,7 @@ No remote Actions run is required for local development.
 | --- | --- |
 | Core `dwi_reference`, `gdwi_reference`, `mlri_reference`, `residual_reference` | Independent interpolation references, signed data and exact photosites |
 | Core `ari_reference`, `data/ari-linear.csv`, `reference/ari.py` | Extended Sensors 2017 ARI, adapted MATLAB/IPOL oracle, all Bayer phases, flat/near-flat/detail/HDR input; CPU maximum error 2e-5 |
-| Core `art_reference`, `color_reference`, `color_processing` | ART C++ goldens, independent DNG matrix references, fused colour pixel equality and nonfinite rejection |
-| Core `opposed_reference`, `opposed_pipeline` | Retained darktable C oracle, all Bayer phases, chrominance, borders/odd sizes, HDR/signed/threshold samples, deterministic workers, pre-transfer host/device stage order and scratch admission |
+| Core `color_reference`, `color_processing` | Independent DNG matrix references, fused colour pixel equality and nonfinite rejection |
 | Core `highlight::gainmatch` unit tests, `gainmatch_pipeline` | Pointwise Nuke-kernel parity on uniform colour for all Bayer phases, gain orders and per-channel clipping; bit-identical unmasked samples; clipped white to the lead gain; borders/small sizes; invalid inputs; pre-demosaic stage metadata and scratch admission |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
@@ -98,21 +97,6 @@ Fixture/oracle source notices remain in the committed helpers and
 [THIRD_PARTY.md](THIRD_PARTY.md). The synthetic DNG builder in `tests/support/dng.rs`
 includes separate ActiveArea/default-crop geometry, nontrivial linearization and
 black levels, colour calibration, orientation and EXIF fields.
-
-Opposed highlight checks and fixture regeneration (the C compiler is needed
-only to regenerate the committed fixture):
-
-```sh
-cargo test -p vkraw-core --test opposed_reference --test opposed_pipeline --release --locked
-cc -std=c99 -O2 -ffp-contract=off crates/core/tests/reference/darktable_opposed.c -lm -o ../ai/tmp/darktable-opposed-oracle
-../ai/tmp/darktable-opposed-oracle > crates/core/tests/data/darktable-opposed.csv
-```
-
-The oracle preserves darktable's separate channel masks and FP32 sums, with
-the documented mask safety corrections. Its fixture checks a `5e-6` relative
-tolerance with an absolute floor of `5e-6`. Rust uses deterministic FP64 global
-statistics. Neither fixture parity nor finite synthetic EXRs prove quality on
-camera footage; real highlight quality remains scene dependent.
 
 ## Profiling and camera batches
 

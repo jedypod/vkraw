@@ -19,8 +19,8 @@ use vkraw_core::{
     about = "Develop camera RAW files into scene-linear OpenEXR images",
     after_help = "By default minrest restores clipped Bayer samples before demosaicing. \
         Frames are then demosaiced, white balanced, converted to the output gamut, \
-        cropped and rotated to the recorded orientation. RGB highlight methods run \
-        after white balance. --cfa bypasses reconstruction and demosaicing.",
+        cropped and rotated to the recorded orientation. --cfa bypasses \
+        reconstruction and demosaicing.",
     arg_required_else_help = true,
     next_line_help = true,
     disable_help_flag = true
@@ -68,7 +68,7 @@ struct Cli {
     demosaic_transfer: String,
     #[arg(short = 'h', long, default_value = "minrest", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight method: minrest (Bayer), blend (ART RGB), opposed (darktable Bayer), gainmatch (Bayer WB cast) or off")]
+        help="Highlight method: minrest (Bayer), gainmatch (Bayer WB cast) or off")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",
@@ -746,7 +746,7 @@ mod tests {
             Some(WhiteBalance::Temperature { kelvin: 5600., .. })
         ));
         assert_eq!(cli.tint, -0.005);
-        for (option, value) in [("-a", "ri"), ("-h", "opposed")] {
+        for (option, value) in [("-a", "ri"), ("-h", "gainmatch")] {
             assert!(Cli::try_parse_from(["vkraw", "--cfa", option, value, "frame.DNG"]).is_err());
         }
         let cfa = Cli::try_parse_from(["vkraw", "--cfa", "-c", "default", "frame.DNG"]).unwrap();
@@ -781,8 +781,6 @@ mod tests {
 
     #[test]
     fn highlight_has_short_h_and_help_is_long_only() {
-        let cli = Cli::try_parse_from(["vkraw", "-h", "opposed", "frame.DNG"]).unwrap();
-        assert_eq!(cli.highlight, "opposed");
         let cli = Cli::try_parse_from(["vkraw", "-h", "gainmatch", "frame.DNG"]).unwrap();
         assert_eq!(cli.highlight, "gainmatch");
         let help = Cli::try_parse_from(["vkraw", "--help"]).err().unwrap();

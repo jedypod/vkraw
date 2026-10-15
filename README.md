@@ -171,10 +171,10 @@ between stages.
 
 ## Processing
 
-Decode and linearization → black subtraction and normalization → interpolation
-minrest highlight restore → transfer → demosaic → inverse transfer → white balance → output gamut. Alternative RGB highlight methods run after white balance.
-With `--highlight opposed` or `gainmatch`, highlight reconstruction runs on normalized linear
-Bayer data before the interpolation transfer, and the RGB highlight stage is bypassed.
+Decode and linearization → black subtraction and normalization → highlight
+reconstruction → interpolation transfer → demosaic → inverse transfer → white
+balance → output gamut. Highlight reconstruction runs on normalized linear Bayer
+data, before the interpolation transfer.
 Pixel buffers, GPU arithmetic and transfer evaluation use float32. CPU guided
 filters retain wider statistics/model reductions where cancellation requires
 it; colour matrices and white-balance preparation also use f64. There is no
@@ -220,7 +220,7 @@ that submission. For half-float output of an untiled frame, with a Bayer
 highlight method or none, white balance and gamut conversion are fused into the
 GPU readback: samples are rounded to binary16 exactly as the EXR writer would
 (round to nearest even) and downloaded at 6 instead of 12 bytes per pixel, and
-the `color` time is then zero. Float output, `blend`, tiled frames and CPU
+the `color` time is then zero. Float output, tiled frames and CPU
 processing apply white balance and gamut conversion on CPU. EXR encoding runs on CPU. The default
 minrest method prepares compact ratio graphs on CPU and solves them on Vulkan
 when selected; it adds one compact upload/readback phase per repaired color field. [Tiling](docs/TILING.md) describes memory accounting and limitations.
@@ -242,12 +242,10 @@ conductance (default 0.01; valid range greater than zero through one).
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 
-`-h off` disables reconstruction, `-h blend` selects ART Blend after demosaicing
-and white balance, `-h opposed` selects darktable's CPU Bayer method and
-`-h gainmatch` removes the white-balance cast from clipped Bayer highlights.
-The separate `highlights` timer measures Bayer preparation, solve and writeback;
-it is not added to `color` again. Fused RGB methods show `fused/bypass`, preserving
-their single color-processing pass. Bayer export still bypasses reconstruction.
+`-h off` disables reconstruction and `-h gainmatch` removes the white-balance
+cast from clipped Bayer highlights. The separate `highlights` timer measures
+Bayer preparation, solve and writeback; it is not added to `color` again. Frames
+without a Bayer stage show `fused/bypass`. Bayer export still bypasses reconstruction.
 See [highlight reconstruction](docs/HIGHLIGHTS.md) for the model, settings,
 CPU/Vulkan behavior and limits.
 

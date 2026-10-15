@@ -29,38 +29,29 @@ fn sequential(
     image.ensure_finite()
 }
 #[test]
-fn fused_builtins_match_materialized_stages_bit_for_bit() {
+fn fused_identity_matches_materialized_stages_bit_for_bit() {
     for (w, h) in [(1, 1), (3, 5), (257, 193)] {
         for gains in [[1.; 3], [2., 1., 1.5]] {
-            for clipping in [[1.; 3], [2., 1., 1.5], [0.4, 1.2, 2.]] {
-                for matrix in [
-                    IDENTITY,
-                    [
-                        [1.123456789, -0.2, 0.15],
-                        [-0.03, 0.97, 0.06],
-                        [0.11, -0.31, 1.21],
-                    ],
-                ] {
-                    for highlight in [
-                        &highlight::OFF as &dyn HighlightReconstruction,
-                        &highlight::BLEND,
-                    ] {
-                        let mut expected = image(Size::new(w, h).unwrap());
-                        let mut actual =
-                            RgbImage::from_planes((*expected.planes()).clone()).unwrap();
-                        sequential(&mut expected, gains, clipping, highlight, matrix).unwrap();
-                        processing::apply(&mut actual, gains, clipping, highlight, matrix).unwrap();
-                        for (a, b) in actual.planes().iter().zip(expected.planes()) {
-                            assert!(
-                                a.data()
-                                    .iter()
-                                    .zip(b.data())
-                                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-                                "{w}x{h} {}",
-                                highlight.name()
-                            );
-                        }
-                    }
+            for matrix in [
+                IDENTITY,
+                [
+                    [1.123456789, -0.2, 0.15],
+                    [-0.03, 0.97, 0.06],
+                    [0.11, -0.31, 1.21],
+                ],
+            ] {
+                let mut expected = image(Size::new(w, h).unwrap());
+                let mut actual = RgbImage::from_planes((*expected.planes()).clone()).unwrap();
+                sequential(&mut expected, gains, [1.; 3], &highlight::OFF, matrix).unwrap();
+                processing::apply(&mut actual, gains, [1.; 3], &highlight::OFF, matrix).unwrap();
+                for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                    assert!(
+                        a.data()
+                            .iter()
+                            .zip(b.data())
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{w}x{h}"
+                    );
                 }
             }
         }
@@ -69,7 +60,7 @@ fn fused_builtins_match_materialized_stages_bit_for_bit() {
 struct WholeImage;
 impl HighlightReconstruction for WholeImage {
     fn name(&self) -> &'static str {
-        "blend"
+        "off"
     } // Same name must not select the builtin.
     fn apply(&self, image: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
         let mean = image.planes()[0].data().iter().sum::<f32>() / image.size().pixels() as f32;
@@ -115,17 +106,5 @@ fn parallel_and_fused_validation_reject_nonfinite_in_every_plane() {
                 processing::apply(&mut image, [1.; 3], [1.; 3], &highlight::OFF, IDENTITY).is_err()
             );
         }
-    }
-    for clipping in [[0., 1., 1.], [-1., 1., 1.], [f32::NAN, 1., 1.]] {
-        assert!(
-            processing::apply(
-                &mut image(size),
-                [1.; 3],
-                clipping,
-                &highlight::BLEND,
-                IDENTITY
-            )
-            .is_err()
-        );
     }
 }
