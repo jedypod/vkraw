@@ -903,6 +903,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "vkraw"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "exr",
+ "glob",
+ "vkraw-core",
+ "vkraw-vulkan",
+ "rayon",
+ "tempfile",
+]
+
+[[package]]
+name = "vkraw-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "exr",
+ "rawler",
+ "rayon",
+ "serde",
+ "sysinfo",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "vkraw-vulkan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "vkraw-core",
+ "nvml-wrapper",
+ "pollster",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1857,48 +1899,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vkraw"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "ctrlc",
- "exr",
- "glob",
- "rayon",
- "tempfile",
- "vkraw-core",
- "vkraw-vulkan",
-]
-
-[[package]]
-name = "vkraw-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "exr",
- "rawler",
- "rayon",
- "serde",
- "sysinfo",
- "tempfile",
- "toml",
-]
-
-[[package]]
-name = "vkraw-vulkan"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "nvml-wrapper",
- "pollster",
- "rayon",
- "vkraw-core",
- "wgpu",
-]
 
 [[package]]
 name = "wasm-bindgen"
