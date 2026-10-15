@@ -1,4 +1,4 @@
-//! Vulkan MHC, DWI/GDWI, RI, MLRI, ARI and ARI. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari_green;
 mod laplacian;
@@ -456,7 +456,7 @@ impl VulkanBackend {
             );
             let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
                 self.workspace_buffer(
-                    "GDWI plane",
+                    "demosaic plane",
                     bytes,
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 )
@@ -494,28 +494,30 @@ impl VulkanBackend {
                 })
                 .collect();
             let bindings = self.workspace_group(&wgpu::BindGroupDescriptor {
-                label: Some("GDWI frame"),
+                label: Some("demosaic frame"),
                 layout: &self.layout,
                 entries: &entries,
             });
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("GDWI stages"),
+                    label: Some("demosaic stages"),
                 });
             self.begin_profiled_encoder(&mut encoder);
             self.forward_transfer(&mut encoder, &input_buffer, size, tail.transfer);
-            let basic = self
-                .basic
-                .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
-            let pipelines = if algorithm.name() == "dwi" {
-                &basic.dwi
-            } else {
-                &basic.gdwi
+            let pipelines: &[wgpu::ComputePipeline] = {
+                let basic = self
+                    .basic
+                    .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
+                if algorithm.name() == "dwi" {
+                    &basic.dwi
+                } else {
+                    &basic.gdwi
+                }
             };
             for pipeline in pipelines {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("GDWI"),
+                    label: Some("demosaic"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(pipeline);
