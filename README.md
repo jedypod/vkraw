@@ -353,6 +353,17 @@ required hardware checks and independent OpenEXR validation. Linux/Windows need
 a Vulkan driver; macOS needs a Vulkan loader and MoltenVK. Packages have
 publishing disabled. Attribution is retained in [THIRD_PARTY.md](THIRD_PARTY.md).
 
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option. Unless you explicitly state
+otherwise, any contribution intentionally submitted for inclusion in vkraw, as
+defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions. Third-party attribution and dependency licenses
+are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
+
+## Development
+
 Development uses short-lived feature/fix branches from updated `main`, with one
 focused PR against `main` per change. Run local checks before pushing. GitHub CI
 runs only when manually requested, checking Linux, Windows and macOS; branch

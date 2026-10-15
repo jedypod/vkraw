@@ -1,7 +1,8 @@
 # Attribution and licensing
 
-The initial repository's MIT LICENSE is preserved. Final project licensing is
-deferred, and all workspace packages disable publishing.
+vkraw is licensed under either the [Apache License, Version 2.0](LICENSE-APACHE)
+or the [MIT license](LICENSE-MIT), at your option. All workspace packages
+disable publishing.
 
 - DWI interpolation (equations 1–13, `post=0`) and GDWI are ported from Jed Smith's demosaic-rs `gdwi.rs`, `mdwi_gf.rs`, and
   `dwi.rs`. Green follows Wang & Jeon (2015), DOI 10.1109/LSP.2015.2458934;
@@ -25,15 +26,23 @@ deferred, and all workspace packages disable publishing.
   DOI 10.1109/ICIP.2015.7351528, preserving the symmetric vertical red-mask
   correction, unclamped values and epsilon `1e-4/255²` for floating RAW data.
   The registered `ari` uses extended [Sensors 2017 ARI](https://pmc.ncbi.nlm.nih.gov/articles/PMC5751666/)
-  chroma, following Jin, Guo & Morel, IPOL 2021 Algorithms 9/10 and the supplied
-  MATLAB implementation. Its independent adapted oracle is retained as
-  `crates/core/tests/reference/ari.py` with source notices intact.
-- Robertson isotemperature data was cross-checked against
-  [Colour's reference](https://colour.readthedocs.io/en/develop/_modules/colour/temperature/robertson1968.html).
-  Copyright 2013 Colour Developers, BSD-3-Clause. Data originates in Robertson
-  (1968), as tabulated by Wyszecki & Stiles (2000), table 1(3.11).
-- rawler v0.8.0 is LGPL-2.1; exr 1.74.2 is BSD-3-Clause. See the locked upstream
-  packages for their license notices and full dependency attribution.
+  chroma, following Jin, Guo & Morel, IPOL 2021 Algorithms 9/10. It is
+  implemented from the papers and checked against the authors' MATLAB
+  implementation. The independent test oracle `crates/core/tests/reference/ari.py`
+  was cross-checked against the official IPOL source; its BSD-2-Clause notice
+  is retained in `crates/core/tests/reference/LICENSE-ipol.txt`.
+- Robertson isotemperature data comes from Robertson (1968), as tabulated by
+  Wyszecki & Stiles (2000), table 1(3.11).
+- rawler v0.8.0 is LGPL-2.1; its license text is in
+  [licenses/rawler-LGPL-2.1.txt](licenses/rawler-LGPL-2.1.txt). Release binaries
+  link it statically. Its complete source is available from
+  [dnglab v0.8.0](https://github.com/dnglab/dnglab/tree/v0.8.0/rawler) and under
+  `vendor/` in each release's source archive, so vkraw can be rebuilt against a
+  modified rawler.
+- exr 1.74.2 is BSD-3-Clause. Every other dependency uses a permissive license
+  (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0 or CC0-1.0, often as a choice).
+  See the locked upstream packages for their license notices and full
+  dependency attribution.
 
 Color references: [DNG specification](https://helpx.adobe.com/camera-raw/desktop/dng-and-file-formats/digital-negative.html),
 [ARRI color documentation](https://www.arri.com/en/learn-help/learn-help-camera-system/image-science/color-faq),

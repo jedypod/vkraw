@@ -1,5 +1,4 @@
 //! Robertson (1968) isotemperature data. Wyszecki & Stiles, table 1(3.11).
-//! Data cross-checked against Colour (BSD-3-Clause); see THIRD_PARTY.md.
 use anyhow::{Result, ensure};
 const LINES: [[f64; 4]; 31] = [
     [0., 0.18006, 0.26352, -0.24341],
