@@ -13,7 +13,7 @@ check that reconstruction sees the estimate before white balance while sensor
 normalization metadata and the CFA remain unchanged:
 
 ```sh
-cargo test -p vkraw-core --release --locked --test highlight_clipping --test minrest_pipeline --test gainmatch_pipeline
+cargo test -p vkraw-core --release --locked --test highlight_clipping --test rhi_pipeline --test gainmatch_pipeline
 ```
 
 ```sh
@@ -148,15 +148,15 @@ Release validation/packaging regression tests need Python 3.12+, Git and Rust:
 python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v
 ```
 
-## Minrest highlight reconstruction
+## RHI highlight reconstruction
 
 ```
-cargo test -p vkraw-core --test minrest --test minrest_pipeline
+cargo test -p vkraw-core --test rhi --test rhi_pipeline
 cargo test -p vkraw
-VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test minrest -- --nocapture
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test rhi -- --nocapture
 ```
 
-`crates/core/tests/reference/minrest.txt` freezes accepted C++ CPU results
+`crates/core/tests/reference/rhi.txt` freezes accepted C++ CPU results
 (eight steps, .0001 tolerance, **.02 edge floor**, no median) for synthetic Bayer fixtures. Tests
 check float32 parity within 1e-4 normalized error, fixed measurements, negative samples, nonpositive MIN, no-donor
 fallback, WB independence, channel clipping, configurable caps, placement before
@@ -172,7 +172,7 @@ Regenerate the synthetic fixture when deliberately updating the accepted C++
 reference, using the Nuke experiment root containing `build/libshared_green_test.so`:
 
 ```sh
-python3 crates/core/tests/reference/generate_minrest.py /path/to/highlight-reconstruction
+python3 crates/core/tests/reference/generate_rhi.py /path/to/highlight-reconstruction
 ```
 
 The generator requires NumPy; it writes only synthetic reference values.

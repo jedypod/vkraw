@@ -3,7 +3,7 @@ from pathlib import Path
 import importlib.util,numpy as np,json,sys
 P=Path(sys.argv[1]) # Nuke highlight experiment root with compiled CPU reference library.
 s=importlib.util.spec_from_file_location('accepted_shared_green',P/'experiments/bayer-shared-green/validate.py');a=importlib.util.module_from_spec(s);s.loader.exec_module(a)
-out=Path(__file__).with_name('minrest.txt');out.parent.mkdir(exist_ok=True)
+out=Path(__file__).with_name('rhi.txt');out.parent.mkdir(exist_ok=True)
 records=[];rng=np.random.default_rng(4407)
 with out.open('w') as f:
  f.write('# Accepted BayerSharedGreen_v1 CPU: cap 8, tolerance .0001, threshold .96, no median.\n')

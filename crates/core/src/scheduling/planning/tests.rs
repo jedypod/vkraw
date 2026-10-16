@@ -449,7 +449,7 @@ fn resolve_plan(
 fn automatic_blocks_follow_workers_budget_and_frame_count() {
     let size = Size::new(3464, 2304).unwrap();
     // Isolate encoder-block admission from the selected highlight algorithm.
-    // The default minrest global solver has a larger conservative reservation.
+    // The default RHI global solver has a larger conservative reservation.
     let options = DevelopOptions {
         highlight: std::sync::Arc::new(crate::highlight::OFF),
         ..Default::default()
@@ -590,7 +590,7 @@ fn explicit_blocks_keep_their_cap_and_small_images_bound_work() {
 }
 
 #[test]
-fn minrest_known_frame_refines_the_lease_from_measured_scratch() {
+fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
     let size = Size::new(1024, 768).unwrap();
     let options = DevelopOptions::default();
     let settings = ExrSettings {
@@ -693,7 +693,7 @@ fn infeasible_frames_report_a_sufficient_tiled_floor() {
 
 #[test]
 fn sequential_phases_reserve_their_largest_not_their_sum() {
-    // 24.5 MP: minrest scratch and decoder storage are released before the
+    // 24.5 MP: RHI scratch and decoder storage are released before the
     // full-frame buffers are allocated, so neither adds to the reservation.
     let size = Size::new(6064, 4042).unwrap();
     let file = 26 * 1024 * 1024;
@@ -751,6 +751,6 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
     };
     assert!(!half_tiles(&options, &float));
     assert!(half_tiles(&options, &settings));
-    options.highlight = std::sync::Arc::new(crate::highlight::MINREST);
+    options.highlight = std::sync::Arc::new(crate::highlight::RHI);
     assert!(half_tiles(&options, &settings));
 }

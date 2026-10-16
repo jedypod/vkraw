@@ -17,7 +17,7 @@ use vkraw_core::{
 #[command(
     version,
     about = "Develop camera RAW files into scene-linear OpenEXR images",
-    after_help = "By default minrest restores clipped Bayer samples before demosaicing. \
+    after_help = "By default RHI (ratio harmonic infill) restores clipped Bayer samples before demosaicing. \
         Frames are then demosaiced, white balanced, converted to the output gamut, \
         cropped and rotated to the recorded orientation. --cfa bypasses \
         reconstruction and demosaicing.",
@@ -60,9 +60,9 @@ struct Cli {
         help_heading = "Demosaic",
         help = "Curve the mosaic is interpolated through: srgb (signed sRGB, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
-    #[arg(short = 'h', long, default_value = "minrest", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
+    #[arg(short = 'h', long, default_value = "rhi", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight method: minrest (Bayer), gainmatch (Bayer WB cast) or off")]
+        help="Highlight method: rhi (Bayer), gainmatch (Bayer WB cast) or off")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",
@@ -81,21 +81,21 @@ struct Cli {
         long,
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Maximum minrest iterations per color field; default 8, 0 returns the initialization"
+        help = "Maximum rhi iterations per color field; default 8, 0 returns the initialization"
     )]
     highlight_iterations: Option<usize>,
     #[arg(
         long,
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Minrest normalized residual tolerance; default 0.0001"
+        help = "RHI normalized residual tolerance; default 0.0001"
     )]
     highlight_tolerance: Option<f64>,
     #[arg(
         long,
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Minrest minimum edge conductance in (0, 1]; default 0.01"
+        help = "RHI minimum edge conductance in (0, 1]; default 0.01"
     )]
     highlight_edge_floor: Option<f32>,
     #[arg(
@@ -154,16 +154,16 @@ struct Cli {
         help="GPU memory budget: auto keeps 10% of video memory free, or a size such as 512M (same units as --memory-limit)")]
     gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
 }
-fn highlight_settings(c: &Cli) -> Result<highlight::minrest::Settings> {
+fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
     ensure!(
-        c.highlight == "minrest"
+        c.highlight == "rhi"
             || (c.highlight_iterations.is_none()
                 && c.highlight_tolerance.is_none()
                 && c.highlight_edge_floor.is_none()),
-        "highlight settings require --highlight minrest"
+        "highlight settings require --highlight rhi"
     );
-    let defaults = highlight::minrest::Settings::default();
-    let settings = highlight::minrest::Settings {
+    let defaults = highlight::rhi::Settings::default();
+    let settings = highlight::rhi::Settings {
         max_iterations: c.highlight_iterations.unwrap_or(defaults.max_iterations),
         tolerance: c.highlight_tolerance.unwrap_or(defaults.tolerance),
         edge_floor: c.highlight_edge_floor.unwrap_or(defaults.edge_floor),
@@ -173,8 +173,8 @@ fn highlight_settings(c: &Cli) -> Result<highlight::minrest::Settings> {
 }
 fn highlight_method(c: &Cli) -> Result<highlight::Method> {
     let settings = highlight_settings(c)?;
-    if c.highlight == "minrest" {
-        return Ok(std::sync::Arc::new(highlight::Minrest { settings }));
+    if c.highlight == "rhi" {
+        return Ok(std::sync::Arc::new(highlight::Rhi { settings }));
     }
     highlight::lookup(&c.highlight)
 }
@@ -777,9 +777,9 @@ mod tests {
         assert!(!text.contains("(camera native RGB)") && !text.contains("(DaVinci"));
     }
     #[test]
-    fn minrest_defaults_budgets_and_method_specific_validation() {
+    fn rhi_defaults_budgets_and_method_specific_validation() {
         let cli = Cli::try_parse_from(["vkraw", "test.dng"]).unwrap();
-        assert_eq!(cli.highlight, "minrest");
+        assert_eq!(cli.highlight, "rhi");
         let settings = highlight_settings(&cli).unwrap();
         assert_eq!(settings.max_iterations, 8);
         assert_eq!(settings.tolerance, 0.0001);

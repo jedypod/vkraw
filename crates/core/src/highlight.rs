@@ -8,8 +8,8 @@ use std::sync::Arc;
 pub mod clipping;
 mod gainmatch;
 pub use gainmatch::{GAINMATCH, GainMatch};
-pub mod minrest;
-pub use minrest::{MINREST, Minrest};
+pub mod rhi;
+pub use rhi::{RHI, Rhi};
 pub trait HighlightReconstruction: Send + Sync {
     fn name(&self) -> &'static str;
     /// Whether development should prepare scene-derived clipping references.
@@ -66,13 +66,13 @@ pub trait HighlightReconstruction: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Off;
 pub static OFF: Off = Off;
-/// A configured method; minrest and gainmatch carry their own settings.
+/// A configured method; RHI and gainmatch carry their own settings.
 pub type Method = Arc<dyn HighlightReconstruction>;
-pub static REGISTRY: [&dyn HighlightReconstruction; 3] = [&MINREST, &GAINMATCH, &OFF];
+pub static REGISTRY: [&dyn HighlightReconstruction; 3] = [&RHI, &GAINMATCH, &OFF];
 /// A registered method with default settings.
 pub fn lookup(name: &str) -> Result<Method> {
     Ok(match name {
-        "minrest" => Arc::new(MINREST),
+        "rhi" => Arc::new(RHI),
         "gainmatch" => Arc::new(GAINMATCH),
         "off" => Arc::new(Off),
         _ => anyhow::bail!("unknown highlight method: {name}"),

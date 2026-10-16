@@ -71,7 +71,7 @@ halo leaves further margin.
 
 A frame reserves its largest sequential phase rather than the sum of every
 allowance: decoding (decoder samples, the new f32 mosaic and twice the source
-file), Bayer highlights (the mosaic and the measured minrest graph), demosaic
+file), Bayer highlights (the mosaic and the measured RHI graph), demosaic
 (the mosaic and its output), the full-frame colour pass, and encoding (the
 output and codec blocks). The demosaic workspace beyond those frame buffers is
 charged once across frames, because demosaic is serialized on the processing
@@ -124,7 +124,7 @@ Tiling does not stream raw decode or EXR output: the full mosaic and output
 image remain resident. Decoding alone needs about 5–7 bytes per photosite plus
 the source file across the supported formats, so streamed output would lower a
 24 MP floor only modestly (≈263 MB to ≈230 MB). For 24.5 MP frames the floor is
-about 246–251M for every algorithm except ARI (617M, its 320-pixel halo); minrest
+about 246–251M for every algorithm except ARI (617M, its 320-pixel halo); RHI
 adds its measured graph, which raises the floor only for frames with extensive
 clipping. DNG/CR3/CR2/NEF/ARW/RW2/ORF sensor dimensions are probed from metadata,
 including decoder row-layout corrections, without dummy decoding or preview

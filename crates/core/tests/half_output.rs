@@ -9,7 +9,7 @@ use vkraw_core::{
     color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
-    highlight::{HighlightReconstruction, MINREST, OFF},
+    highlight::{HighlightReconstruction, OFF, RHI},
     image::{
         BayerImage, BayerPattern, HalfRgbImage, Interpolation, Linear, Orientation, Plane, Rect,
         RgbImage, Size,
@@ -114,9 +114,9 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
         white_balance: WhiteBalance::Gains([2., 1., 1.5]),
         ..Default::default()
     };
-    // Minrest handles highlights on Bayer data, so the RGB stage is identity.
+    // RHI handles highlights on Bayer data, so the RGB stage is identity.
     for highlight in [
-        Arc::new(MINREST) as vkraw_core::highlight::Method,
+        Arc::new(RHI) as vkraw_core::highlight::Method,
         Arc::new(OFF),
     ] {
         let fused = develop::develop_for_output(
@@ -187,7 +187,7 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
     // Float output, an RGB highlight stage and plain `develop` keep f32.
     for (highlight, sample_type) in [
         (
-            Arc::new(MINREST) as vkraw_core::highlight::Method,
+            Arc::new(RHI) as vkraw_core::highlight::Method,
             ExrSampleType::Float,
         ),
         (Arc::new(RgbStage), ExrSampleType::Half),

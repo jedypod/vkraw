@@ -1,6 +1,6 @@
-# Minrest: minimum exposure restore
+# RHI: Ratio Harmonic Infill
 
-`--highlight minrest` is the default, based on the accepted **BayerSharedGreen_v1**
+`--highlight rhi` (formerly `minrest`) is the default, based on the accepted **BayerSharedGreen_v1**
 Nuke prototype. It runs on camera-space linear Bayer data before the demosaic
 transfer, demosaicing and white balance. Only the measured scalar CFA is needed;
 no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
@@ -75,7 +75,7 @@ surface above incorrect metadata can remain ambiguous.
 
 The detector needs a fixed 128 KiB histogram buffer and no full-resolution
 mask, sorting, connected-component map or GPU readback. The scheduler prepares
-it once before measuring minrest scratch and reuses those exact references
+it once before measuring RHI scratch and reuses those exact references
 for reconstruction. Analysis time is included in the `highlights` timer.
 
 EXR metadata keeps `sensor-clipping` for normalization-derived references and
@@ -88,17 +88,17 @@ the analysis. Timing is excluded from EXR metadata to keep it reproducible.
 ## Budgets and backend
 
 ```sh
-vkraw frame.CR2                         # minrest, 8 steps, .0001
+vkraw frame.CR2                         # rhi, 8 steps, .0001
 vkraw frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
 vkraw frame.CR2 --highlight-edge-floor 0.02
 vkraw frame.CR2 --backend cpu            # same model, float32 CPU solve
 ```
 
 Library callers set `DevelopOptions.highlight` to
-`Arc::new(Minrest { settings })` (`minrest::Settings`); `highlight::lookup`
+`Arc::new(Rhi { settings })` (`rhi::Settings`); `highlight::lookup`
 returns registered methods with default settings. Methods record their own
 settings in EXR metadata. Iteration cap, tolerance and minimum edge
-conductance are exposed minrest controls; median, dilation, donor rejection,
+conductance are exposed RHI controls; median, dilation, donor rejection,
 interior attraction and independent-green paths are intentionally absent.
 
 MIN preparation, guides, compact matrices, hierarchy, CPU PCG and Vulkan PCG
@@ -145,13 +145,13 @@ The bound includes windowed MIN/index storage, container capacity growth, graph
 assembly, the coarse-cell lookup, solver work and upload staging; because one
 solve overlaps the next assembly, the two largest fields are charged. Unclipped frames need no reconstruction scratch. Public
 size-only `scheduling::estimate` retains its conservative 192-byte-per-pixel
-allowance because it has no CFA samples; live minrest admission uses the decoded
+allowance because it has no CFA samples; live RHI admission uses the decoded
 bound. Neither host nor GPU memory limits are disabled by this refinement.
 
 The per-frame `highlights` time includes MIN preparation, graph/hierarchy
 assembly, CPU/GPU solve, transfers and CFA writeback. It is separate from
 `demosaic` and `color`; totals include it once. Frames without a Bayer stage
-show `fused/bypass`. EXR metadata records `highlight=minrest`,
+show `fused/bypass`. EXR metadata records `highlight=rhi`,
 `highlight-stage=linear-bayer`, `highlight-iterations`, `highlight-tolerance` and `highlight-edge-floor`.
 All CFA export modes bypass reconstruction.
 
@@ -186,7 +186,7 @@ not a claimed reproduction of an external highlight-reconstruction paper.
 
 `--highlight gainmatch` removes the white-balance cast from clipped highlights
 on the linear Bayer image, before the demosaic transfer and demosaicing. It is
-the accepted GainMatchCFA Nuke prototype. Minrest remains the default.
+the accepted GainMatchCFA Nuke prototype. RHI remains the default.
 
 White balance turns a clipped neutral into the colour of the gains: the
 channel with the largest effective gain (the *lead*, `sensor clipping * gain`;

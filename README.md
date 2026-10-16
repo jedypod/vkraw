@@ -221,7 +221,7 @@ GPU readback: samples are rounded to binary16 exactly as the EXR writer would
 (round to nearest even) and downloaded at 6 instead of 12 bytes per pixel, and
 the `color` time is then zero. Float output, tiled frames and CPU
 processing apply white balance and gamut conversion on CPU. EXR encoding runs on CPU. The default
-minrest method prepares compact ratio graphs on CPU and solves them on Vulkan
+RHI method prepares compact ratio graphs on CPU and solves them on Vulkan
 when selected; it adds one compact upload/readback phase per repaired color field. [Tiling](docs/TILING.md) describes memory accounting and limitations.
 
 `-w` / `--white-balance` defaults to `camera`, using the recorded camera setting.
@@ -231,12 +231,12 @@ Kelvin; temperature accepts 2000–50000 K, and `k` or `K` is optional. Explicit
 gains must be finite and positive and normalize green to one. Quote gains
 separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
 white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
-`-h minrest` / `--highlight minrest` is the default: restore highlights on
+`-h rhi` / `--highlight rhi` (Ratio Harmonic Infill) is the default: restore highlights on
 linear Bayer data using aligned MINRGB tonality and guided harmonic ratios,
 including one shared green field. Defaults are eight iterations per color field
 and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
 and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
-apply only to minrest. `--highlight-edge-floor` sets its minimum edge
+apply only to RHI. `--highlight-edge-floor` sets its minimum edge
 conductance (default 0.01; valid range greater than zero through one).
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.

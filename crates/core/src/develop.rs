@@ -86,7 +86,7 @@ impl Default for DevelopOptions {
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
-            highlight: std::sync::Arc::new(highlight::MINREST),
+            highlight: std::sync::Arc::new(highlight::RHI),
             gamut: None,
             crop: CropMode::ActiveArea,
         }

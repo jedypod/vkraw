@@ -2,13 +2,13 @@ use vkraw_core::{
     backend::CpuBackend,
     highlight::{
         HighlightReconstruction,
-        minrest::{Minrest, Settings},
+        rhi::{Rhi, Settings},
     },
     image::{BayerImage, BayerPattern, Linear, Plane, Size},
 };
 use vkraw_vulkan::VulkanBackend;
 #[test]
-fn minrest_actual_device_matches_cpu_and_preserves_measured_samples() {
+fn rhi_actual_device_matches_cpu_and_preserves_measured_samples() {
     let gpu = match VulkanBackend::new() {
         // Numerical fixtures need under 1 MiB. Use an explicit small cap so
         // unrelated Nuke VRAM use does not turn the auto headroom into zero.
@@ -46,10 +46,10 @@ fn minrest_actual_device_matches_cpu_and_preserves_measured_samples() {
                 raw.pattern,
             )
             .unwrap();
-            Minrest { settings }
+            Rhi { settings }
                 .apply_bayer(&mut cpu, [1.; 3], [1.; 3], &CpuBackend)
                 .unwrap();
-            Minrest { settings }
+            Rhi { settings }
                 .apply_bayer(&mut device, [1.; 3], [1.; 3], &gpu)
                 .unwrap();
             let error = cpu
@@ -68,7 +68,7 @@ fn minrest_actual_device_matches_cpu_and_preserves_measured_samples() {
                 }
             }
             eprintln!(
-                "MINREST_ACTUAL_VULKAN pattern={pattern:?} cap={max_iterations} max_relative_error={error}"
+                "RHI_ACTUAL_VULKAN pattern={pattern:?} cap={max_iterations} max_relative_error={error}"
             );
         }
     }

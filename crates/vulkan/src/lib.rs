@@ -1288,7 +1288,7 @@ mod tests {
         ] {
             for fallback in [false, true] {
                 let backend = ResidualAdmission { fallback };
-                // Demosaic/tiling admission only: minrest's size-only graph
+                // Demosaic/tiling admission only: RHI's size-only graph
                 // allowance is not tileable, so disable highlight reconstruction.
                 let options = DevelopOptions {
                     algorithm: crate_algorithm(algorithm),
@@ -1452,7 +1452,7 @@ mod tests {
         // The reported alley-east-van.dng failure, including its exact source
         // size and the minimum one-block encoder reservation.
         let size = Size::new(6064, 4042).unwrap();
-        // Demosaic admission only: minrest's size-only estimate would add its
+        // Demosaic admission only: RHI's size-only estimate would add its
         // 192-byte-per-pixel graph allowance, so disable highlight reconstruction.
         let options = DevelopOptions {
             algorithm: &RI,
@@ -1869,7 +1869,7 @@ mod tests {
     }
     #[test]
     fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
-        use vkraw_core::highlight::{HighlightReconstruction, MINREST};
+        use vkraw_core::highlight::{HighlightReconstruction, RHI};
         let gpu = match VulkanBackend::new() {
             Ok(g) => g.with_memory_limit(256 * 1024 * 1024).unwrap(),
             Err(e) => {
@@ -1891,11 +1891,7 @@ mod tests {
             let mut image =
                 BayerImage::<Linear>::new(Plane::new(size, raw.data().to_vec()).unwrap(), pattern)
                     .unwrap();
-            assert!(
-                MINREST
-                    .apply_bayer(&mut image, [1.; 3], [1.; 3], &gpu)
-                    .unwrap()
-            );
+            assert!(RHI.apply_bayer(&mut image, [1.; 3], [1.; 3], &gpu).unwrap());
             image.samples().to_vec()
         };
         gpu.demosaic(&DWI, &BayerImage::new(raw.clone(), pattern).unwrap())

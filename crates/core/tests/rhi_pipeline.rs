@@ -3,7 +3,7 @@ use vkraw_core::{
     color::camera::WhiteBalance,
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
     encoding::ExrSettings,
-    highlight::{HighlightReconstruction, MINREST, OFF},
+    highlight::{HighlightReconstruction, OFF, RHI},
     image::{
         BayerImage, BayerPattern, Interpolation, Linear, Orientation, Plane, Rect, RgbImage, Size,
     },
@@ -80,18 +80,17 @@ fn frame(size: Size) -> RawFrame {
 }
 
 #[test]
-fn minrest_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
+fn rhi_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
     let size = Size::new(13, 11).unwrap();
     let mut reference = frame(size);
     let original = reference.mosaic.samples().to_vec();
-    MINREST
-        .apply_bayer(
-            &mut reference.mosaic,
-            reference.clipping,
-            [2., 1., 1.5],
-            &CpuBackend,
-        )
-        .unwrap();
+    RHI.apply_bayer(
+        &mut reference.mosaic,
+        reference.clipping,
+        [2., 1., 1.5],
+        &CpuBackend,
+    )
+    .unwrap();
     assert_ne!(reference.mosaic.samples(), &original);
     for device_transfer in [false, true] {
         let backend = ObservingBackend {
@@ -99,12 +98,12 @@ fn minrest_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
             device_transfer,
         };
         let options = DevelopOptions {
-            highlight: std::sync::Arc::new(MINREST),
+            highlight: std::sync::Arc::new(RHI),
             white_balance: WhiteBalance::Gains([2., 1., 1.5]),
             ..Default::default()
         };
         let developed = develop::develop(frame(size), &options, &backend).unwrap();
-        assert_eq!(developed.metadata["highlight"], "minrest");
+        assert_eq!(developed.metadata["highlight"], "rhi");
         assert!(developed.highlight_time.is_some());
         assert_eq!(developed.metadata["highlight-iterations"], "8");
         assert_eq!(developed.metadata["highlight-tolerance"], "0.0001");
@@ -120,7 +119,7 @@ fn minrest_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
 }
 
 #[test]
-fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
+fn scheduler_reserves_rhi_scratch_and_bayer_export_bypasses_it() {
     let size = Size::new(103, 97).unwrap();
     let settings = ExrSettings {
         parallel_blocks: Some(1),
@@ -130,21 +129,21 @@ fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
         highlight: std::sync::Arc::new(OFF),
         ..Default::default()
     };
-    // Before decode, minrest declares 192 bytes per photosite. A declared
+    // Before decode, RHI declares 192 bytes per photosite. A declared
     // scratch is reserved beside the larger RGB buffers, as the method's stage
     // is unknown until it runs; that phase then outgrows every other phase of
     // a 1 MP frame and alone sets the reservation beside the shared workspace.
     let large = Size::new(1030, 970).unwrap();
     let baseline = scheduling::estimate(large, 1234, &options, &settings, &CpuBackend).unwrap();
-    options.highlight = std::sync::Arc::new(MINREST);
-    let minrest = scheduling::estimate(large, 1234, &options, &settings, &CpuBackend).unwrap();
+    options.highlight = std::sync::Arc::new(RHI);
+    let rhi = scheduling::estimate(large, 1234, &options, &settings, &CpuBackend).unwrap();
     let workspace = CpuBackend
         .resources(large, options.algorithm)
         .unwrap()
         .workspace_bytes;
-    assert!(minrest > baseline);
+    assert!(rhi > baseline);
     assert_eq!(
-        minrest,
+        rhi,
         large.pixels() * (12 + 192) + 8 * 1024 * 1024 + workspace
     );
     options.cfa = Some(CfaMode::Normalized);
@@ -155,7 +154,7 @@ fn scheduler_reserves_minrest_scratch_and_bayer_export_bypasses_it() {
         bayer,
         scheduling::estimate(size, 1234, &options, &settings, &CpuBackend).unwrap()
     );
-    options.highlight = std::sync::Arc::new(MINREST);
+    options.highlight = std::sync::Arc::new(RHI);
     let raw = frame(size);
     let original = raw.mosaic.samples().to_vec();
     let developed = develop::develop(raw, &options, &CpuBackend).unwrap();

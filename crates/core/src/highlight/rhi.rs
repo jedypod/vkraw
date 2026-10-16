@@ -1,4 +1,4 @@
-//! Minimum exposure restore (`minrest`), the accepted BayerSharedGreen_v1 model.
+//! Ratio Harmonic Infill (`rhi`), the accepted BayerSharedGreen_v1 model.
 //!
 //! Work before demosaicing and white balance: saturation belongs to measured
 //! photosites, not interpolated RGB. Independent aligned MIN supplies tone;
@@ -39,15 +39,15 @@ impl Settings {
     pub fn validate(self) -> Result<()> {
         ensure!(
             self.max_iterations <= u32::MAX as usize,
-            "minrest iteration budget exceeds u32"
+            "rhi iteration budget exceeds u32"
         );
         ensure!(
             (self.tolerance as f32).is_finite() && (self.tolerance as f32) > 0.,
-            "minrest tolerance must be finite and positive"
+            "rhi tolerance must be finite and positive"
         );
         ensure!(
             self.edge_floor.is_finite() && self.edge_floor > 0. && self.edge_floor <= 1.,
-            "minrest edge floor must be finite and in (0, 1]"
+            "rhi edge floor must be finite and in (0, 1]"
         );
         Ok(())
     }
@@ -67,10 +67,10 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Minrest {
+pub struct Rhi {
     pub settings: Settings,
 }
-pub static MINREST: Minrest = Minrest {
+pub static RHI: Rhi = Rhi {
     settings: Settings::DEFAULT,
 };
 const START: f32 = 0.96;
@@ -79,9 +79,9 @@ const GUIDE_SCALE: f32 = 0.1;
 const EDGE_SIGMA: f32 = 0.1;
 /// Lattice step: every neighbor of a repair vertex lies within two pixels.
 const REACH: usize = 2;
-impl HighlightReconstruction for Minrest {
+impl HighlightReconstruction for Rhi {
     fn name(&self) -> &'static str {
-        "minrest"
+        "rhi"
     }
     fn requirements(&self) -> Requirements {
         // Compact graphs are image-wide. Never tile: a crop changes their
@@ -96,7 +96,7 @@ impl HighlightReconstruction for Minrest {
         }
     }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        anyhow::bail!("minrest requires linear Bayer input before demosaicing")
+        anyhow::bail!("rhi requires linear Bayer input before demosaicing")
     }
     fn apply_bayer(
         &self,
@@ -443,7 +443,7 @@ fn restore(
     settings.validate()?;
     ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
-        "invalid minrest sensor clipping levels"
+        "invalid rhi sensor clipping levels"
     );
     let clips = clipping;
     let thresholds = clips.map(|v| START * v);
@@ -499,7 +499,7 @@ fn write(
 ) -> Result<()> {
     ensure!(
         ratios.len() == field.pixels.len(),
-        "invalid minrest solve length"
+        "invalid rhi solve length"
     );
     let (w, h) = (image.size().width, image.size().height);
     let raw = image.plane.data_mut();
@@ -518,7 +518,7 @@ fn write(
         .collect();
     ensure!(
         results.par_iter().all(|v| v.is_finite()),
-        "nonfinite minrest reconstructed sample"
+        "nonfinite rhi reconstructed sample"
     );
     for (&p, v) in field.pixels.iter().zip(results) {
         raw[p] = v;
@@ -722,7 +722,7 @@ fn assemble(
 pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
     ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
-        "invalid minrest sensor clipping levels"
+        "invalid rhi sensor clipping levels"
     );
     let view = View::new(image);
     let (w, h) = (view.w, view.h);
@@ -747,19 +747,16 @@ pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> R
         };
         let grid = Hierarchy::grid_cells(lw, lh)
             .checked_mul(4)
-            .context("minrest hierarchy bound overflow")?;
+            .context("rhi hierarchy bound overflow")?;
         let mut n = u;
         let mut levels = n;
         while n > laplacian::TERMINAL_ROWS {
             lw = lw.div_ceil(2);
             lh = lh.div_ceil(2);
-            n = u.min(
-                lw.checked_mul(lh)
-                    .context("minrest hierarchy bound overflow")?,
-            );
+            n = u.min(lw.checked_mul(lh).context("rhi hierarchy bound overflow")?);
             levels = levels
                 .checked_add(n)
-                .context("minrest hierarchy bound overflow")?;
+                .context("rhi hierarchy bound overflow")?;
         }
         // The phase index covers this field's lattice at four bytes per site.
         let rows = if c == 1 {
@@ -773,7 +770,7 @@ pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> R
             .and_then(|v| v.checked_add(u.checked_mul(192)?))
             .and_then(|v| v.checked_add(grid))
             .and_then(|v| v.checked_add(index))
-            .context("minrest scratch overflow")?;
+            .context("rhi scratch overflow")?;
     }
     fields.sort_unstable();
     let window = union.grow(REACH, w, h);
@@ -783,7 +780,7 @@ pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> R
         .and_then(|v| v.checked_add(fields[1]))
         .and_then(|v| v.checked_add(fields[2]))
         .and_then(|v| v.checked_add(1024 * 1024))
-        .context("minrest scratch overflow")
+        .context("rhi scratch overflow")
 }
 
 #[cfg(test)]
