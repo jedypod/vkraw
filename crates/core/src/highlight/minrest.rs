@@ -8,8 +8,11 @@
 //! This deliberately retains the tested global-per-field initialization and
 //! Galerkin-PCG preconditioner: with an eight-step cap, replacing either by a
 //! local mean or Jacobi is an algorithm change, not a harmless optimization.
-//! No donor rejection/bias, mask dilation, MIN median, or lower-bound clamp is
-//! present. Those experiments altered useful color or suppressed detail.
+//! No donor rejection/bias, mask dilation or MIN median is present: those
+//! experiments altered useful color or suppressed detail. A repaired photosite
+//! never goes below its measurement: a clipped sample only underestimates the
+//! scene, and predictions below it (from MIN or ratio donors across a sharp
+//! color edge) darkened clip edges into a Bayer-aliased line.
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
@@ -509,7 +512,8 @@ fn write(
             let measured = raw[p];
             let prediction = q.max(0.) * minimum.at(p % w, h - 1 - p / w);
             let t = ((measured - low) / (high - low)).clamp(0., 1.);
-            measured + t * t * (3. - 2. * t) * (prediction - measured)
+            // Lower bound: raise a sample, never lower it.
+            measured + t * t * (3. - 2. * t) * (prediction - measured).max(0.)
         })
         .collect();
     ensure!(

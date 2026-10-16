@@ -52,6 +52,14 @@ fn accepted_cpp_reference_all_patterns_edges_and_caps() {
             .unwrap()
         );
         for (p, (&v, &e)) in out.samples().iter().zip(&expected).enumerate() {
+            // The frozen reference predates the lower bound, which applies after the blend.
+            let e = e.max(input[p]);
+            assert!(
+                v >= input[p],
+                "{} p={p} lowered {} -> {v}",
+                fields[1],
+                input[p]
+            );
             largest_error = largest_error.max((v - e).abs() / e.abs().max(1.));
             assert!(
                 (v - e).abs() < 1e-4 * e.abs().max(1.),

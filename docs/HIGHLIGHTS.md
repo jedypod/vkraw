@@ -23,12 +23,15 @@ no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
    normalized residual tolerance **0.0001**. Recompute true residuals and return
    the best finite iterate when capped; reaching the budget is not an error.
 5. Predict `m*max(q,0)` and blend with the measured photosite via
-   `smoothstep(.96*clip,clip,raw)`. Samples at/below the threshold remain
-   bit-identical. No lower bound prevents a repaired value becoming lower than
-   its measurement: that clamp suppressed useful detail in prototype testing.
+   `raw + smoothstep(.96*clip,clip,raw)*max(prediction-raw,0)`. Samples
+   at/below the threshold remain bit-identical, and a repaired sample is never
+   lower than its measurement: a clipped sample only underestimates the scene.
+   Without this bound, a prediction below the clip (MIN and ratio donors taken
+   across a sharp color edge) darkened clip edges into a Bayer-aliased dashed
+   line; slightly softer clip edges are the accepted trade-off.
 
 The production edge floor defaults to **0.01**, as requested after testing;
-the captured Nuke reference uses 0.02. Set `--highlight-edge-floor 0.02` to
+the captured Nuke reference uses 0.02 and predates the lower bound. Set `--highlight-edge-floor 0.02` to
 compare with those original settings. Per-channel reconstruction clipping levels are respected without scaling
 MIN by WB gains or normalizing by the observed frame maximum. The method
 cannot invent tone when every channel is saturated; it extends available color
