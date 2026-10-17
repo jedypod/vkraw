@@ -21,7 +21,7 @@ no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
    (dense double-precision Cholesky). The rest share one symmetric Galerkin
    multigrid-PCG per color field: each region **starts at the mean of its own
    donor contacts**, then two weighted-Jacobi sweeps before/after coarse
-   correction and an exact small terminal solve. Defaults: **8 iterations per
+   correction and an exact small terminal solve. Defaults: **16 iterations per
    color field**, normalized residual tolerance **0.0001**. Recompute true
    residuals and return the best finite iterate when capped; reaching the budget
    is not an error.
@@ -39,8 +39,10 @@ holding differently colored highlights started every region at a compromise
 color, and 8 iterations did not fully correct it (a white lamp next to blue and
 red ones stayed tinted). On five clipped camera frames, the mean distance of the
 8-iteration result from a converged solve fell by up to 3x (tommytusberg1:
-0.023 → 0.007 stops, maximum 0.72 → 0.09). `--highlight-start global
---highlight-exact-max 0` reproduces the previous model bit for bit.
+0.023 → 0.007 stops, maximum 0.72 → 0.09). `--highlight-iterations 8
+--highlight-start global --highlight-exact-max 0` reproduces the previous model bit
+for bit. The default budget is 16 iterations (formerly 8); the tolerance still stops
+earlier where it is met.
 
 **Tone dome** (`--highlight-dome STRENGTH`, off by default). Where every channel
 clipped, MIN itself is flat at the clip level and so is the reconstruction. The
@@ -115,12 +117,12 @@ the analysis. Timing is excluded from EXR metadata to keep it reproducible.
 ## Budgets and backend
 
 ```sh
-vkraw frame.CR2                         # rhi, 8 steps, .0001
+vkraw frame.CR2                         # rhi, up to 16 steps, .0001
 vkraw frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
 vkraw frame.CR2 --highlight-edge-floor 0.02
 vkraw frame.CR2 --highlight-dome 0.5     # tone dome in fully clipped cores, 1-stop cap
 vkraw frame.CR2 --highlight-dome 1 --highlight-dome-cap 2
-vkraw frame.CR2 --highlight-start global --highlight-exact-max 0   # previous model
+vkraw frame.CR2 --highlight-iterations 8 --highlight-start global --highlight-exact-max 0   # previous model
 vkraw frame.CR2 --backend cpu            # same model, float32 CPU solve
 ```
 

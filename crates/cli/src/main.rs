@@ -81,7 +81,7 @@ struct Cli {
         long,
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Maximum rhi iterations per color field; default 8, 0 returns the initialization"
+        help = "Maximum rhi iterations per color field; default 16, 0 returns the initialization"
     )]
     highlight_iterations: Option<usize>,
     #[arg(
@@ -825,9 +825,12 @@ mod tests {
         let cli = Cli::try_parse_from(["vkraw", "test.dng"]).unwrap();
         assert_eq!(cli.highlight, "rhi");
         let settings = highlight_settings(&cli).unwrap();
-        assert_eq!(settings.max_iterations, 8);
+        assert_eq!(settings.max_iterations, 16);
         assert_eq!(settings.tolerance, 0.0001);
         assert_eq!(settings.edge_floor, 0.01);
+        assert_eq!(settings.start, highlight::rhi::Start::Component);
+        assert_eq!(settings.exact_max, 256);
+        assert_eq!(settings.dome_strength, 0.);
         let cli = Cli::try_parse_from([
             "vkraw",
             "--highlight-iterations",

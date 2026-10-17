@@ -233,14 +233,14 @@ separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
 white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
 `-h rhi` / `--highlight rhi` (Ratio Harmonic Infill) is the default: restore highlights on
 linear Bayer data using aligned MINRGB tonality and guided harmonic ratios,
-including one shared green field. Defaults are eight iterations per color field
+including one shared green field. Defaults are 16 iterations per color field
 and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
 and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
 apply only to RHI. `--highlight-edge-floor` sets its minimum edge
 conductance (default 0.01; valid range greater than zero through one).
 Each clipped region's solve starts at its own donor mean and regions of at most
-256 unknowns are solved exactly (`--highlight-start global` and
-`--highlight-exact-max 0` restore the previous model). `--highlight-dome 0.5`
+256 unknowns are solved exactly (`--highlight-iterations 8 --highlight-start global
+--highlight-exact-max 0` restore the previous model). `--highlight-dome 0.5`
 optionally continues the brightness slope into areas where every channel clipped,
 capped by `--highlight-dome-cap` (default 1 stop); it is off by default.
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves

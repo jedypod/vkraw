@@ -61,7 +61,7 @@ pub struct Settings {
 }
 impl Settings {
     pub const DEFAULT: Self = Self {
-        max_iterations: 8,
+        max_iterations: 16,
         tolerance: 0.0001,
         edge_floor: 0.01,
         start: Start::Component,
@@ -69,8 +69,9 @@ impl Settings {
         dome_strength: 0.,
         dome_max_stops: 1.,
     };
-    /// The original model: global start, no exact solves, no dome.
+    /// The original model: 8 iterations, global start, no exact solves, no dome.
     pub const ORIGINAL: Self = Self {
+        max_iterations: 8,
         start: Start::Global,
         exact_max: 0,
         ..Self::DEFAULT
