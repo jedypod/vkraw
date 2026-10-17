@@ -156,6 +156,22 @@ impl<'a> FrameResourcePlan<'a> {
         self.after_decode_with_scratch(frame.mosaic.size(), admitted_total, backend, scratch)
     }
 
+    /// A source stored as RGB holds three f32 planes where a mosaic holds
+    /// one, and its decoder three samples per pixel. Plan it as a mosaic
+    /// three times as wide: every phase then covers the RGB working set.
+    pub(super) fn after_decode_rgb(
+        self,
+        size: Size,
+        admitted_total: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<ProcessingResources> {
+        let equivalent = Size::new(
+            size.width.checked_mul(3).context("frame size overflows")?,
+            size.height,
+        )?;
+        self.after_decode_with_scratch(equivalent, admitted_total, backend, None)
+    }
+
     fn after_decode_with_scratch(
         self,
         actual_size: Size,

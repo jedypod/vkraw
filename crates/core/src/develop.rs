@@ -10,7 +10,7 @@ use crate::{
     encoding::{ExrSampleType, Metadata},
     highlight,
     image::{BayerPattern, HalfRgbImage, Linear, Orientation, Plane, Rect, RgbImage, Size},
-    raw::RawFrame,
+    raw::{RawFrame, RgbFrame},
     transfer::{self, DemosaicTransfer},
 };
 use anyhow::Result;
@@ -115,6 +115,8 @@ pub struct DevelopedFrame {
     /// Clipping analysis and Bayer stage wall time, separate from color.
     /// Fused RGB reconstruction remains included in color time.
     pub highlight_time: Option<Duration>,
+    /// Stages this frame could not run as requested.
+    pub warnings: Vec<String>,
 }
 pub fn develop(
     frame: RawFrame,
@@ -181,47 +183,20 @@ pub(crate) fn develop_prepared(
     sample_type: ExrSampleType,
     highlights: PreparedHighlights,
 ) -> Result<DevelopedFrame> {
-    let crop = match options.crop {
-        CropMode::Full => Rect::full(frame.mosaic.size()),
-        CropMode::ActiveArea => frame.active_area,
-        CropMode::Default => frame.crop,
-    };
-    crop.validate(frame.mosaic.size())?;
-    if matches!(options.crop, CropMode::Default) {
-        anyhow::ensure!(
-            crop.x >= frame.active_area.x
-                && crop.y >= frame.active_area.y
-                && crop.x + crop.width <= frame.active_area.x + frame.active_area.width
-                && crop.y + crop.height <= frame.active_area.y + frame.active_area.height,
-            "camera default crop is outside active area"
-        );
-    }
+    let crop = output_crop(
+        options.crop,
+        frame.mosaic.size(),
+        frame.active_area,
+        frame.crop,
+    )?;
     if let Some(mode) = options.cfa {
-        // Raw and normalized exports leave white balance and gamut alone; later
-        // stages require their color calibration, and failures are reported.
-        let balanced = matches!(mode, CfaMode::WhiteBalanced | CfaMode::Gamut);
-        let gamut = if mode == CfaMode::Gamut {
-            options.gamut.as_ref()
-        } else {
-            None
-        };
-        let white_balance = if balanced {
-            &options.white_balance
-        } else {
-            &WhiteBalance::None
-        };
-        let color = camera::compile_with_camera(&frame.metadata, white_balance, gamut);
-        let color = if balanced { Some(color?) } else { color.ok() };
-        let gains = color.as_ref().map_or([1.; 3], |color| color.gains);
-        let matrix = color
-            .as_ref()
-            .map_or(IDENTITY, |color| color.camera_to_output);
-        let native = color.and_then(|color| color.camera_gamut);
-        let output_gamut = match mode {
-            CfaMode::Raw | CfaMode::Normalized => None,
-            CfaMode::WhiteBalanced => native.clone(),
-            CfaMode::Gamut => options.gamut.clone().or(native.clone()),
-        };
+        let CfaColor {
+            balanced,
+            gains,
+            matrix,
+            native,
+            output_gamut,
+        } = cfa_color(mode, &frame.metadata, options)?;
         if balanced {
             let pattern = frame.mosaic.pattern;
             let width = frame.mosaic.plane.size().width;
@@ -324,6 +299,7 @@ pub(crate) fn develop_prepared(
             demosaic_time: Duration::ZERO,
             color_time: Duration::ZERO,
             highlight_time: None,
+            warnings: Vec::new(),
         });
     }
     let color = camera::compile_with_camera(
@@ -470,6 +446,211 @@ pub(crate) fn develop_prepared(
         color_time,
         highlight_time: (bayer_highlights || highlights.analysis.is_some())
             .then_some(bayer_highlight_time),
+        warnings: Vec::new(),
+    })
+}
+/// Develop a source the camera stored already demosaiced. Demosaic and
+/// highlight reconstruction are bypassed; white balance, gamut, crop and
+/// orientation apply as usual. A CFA mode has no mosaic to export, so its
+/// colour stages are applied to the RGB samples instead.
+pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {
+    let crop = output_crop(
+        options.crop,
+        frame.rgb.size(),
+        frame.active_area,
+        frame.crop,
+    )?;
+    let mut warnings = Vec::new();
+    let (gains, matrix, native, output_gamut, white_balance, gamut_name) = match options.cfa {
+        Some(mode) => {
+            warnings.push(format!(
+                "source is stored demosaiced; --cfa={} writes {} RGB instead of a CFA",
+                mode as u8 + 1,
+                mode.name()
+            ));
+            let color = cfa_color(mode, &frame.metadata, options)?;
+            (
+                color.gains,
+                color.matrix,
+                color.native,
+                color.output_gamut,
+                if color.balanced {
+                    format!("{:?}", options.white_balance)
+                } else {
+                    "bypass".into()
+                },
+                match (mode, &options.gamut) {
+                    (CfaMode::Gamut, Some(gamut)) => gamut.name.clone(),
+                    (CfaMode::Gamut, None) => "native".into(),
+                    _ => "bypass".into(),
+                },
+            )
+        }
+        None => {
+            if options.highlight.name() != highlight::HighlightReconstruction::name(&highlight::OFF)
+            {
+                warnings.push(format!(
+                    "source is stored demosaiced; highlight reconstruction ({}) is disabled",
+                    options.highlight.name()
+                ));
+            } else {
+                warnings.push("source is stored demosaiced; demosaic bypassed".into());
+            }
+            let color = camera::compile_with_camera(
+                &frame.metadata,
+                &options.white_balance,
+                options.gamut.as_ref(),
+            )?;
+            (
+                color.gains,
+                color.camera_to_output,
+                color.camera_gamut.clone(),
+                options.gamut.clone().or(color.camera_gamut),
+                format!("{:?}", options.white_balance),
+                options
+                    .gamut
+                    .as_ref()
+                    .map_or("native", |g| g.name.as_str())
+                    .into(),
+            )
+        }
+    };
+    let start = Instant::now();
+    crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;
+    let color_time = start.elapsed();
+    let mut metadata = frame.metadata.exif;
+    if let Some(native) = &native {
+        camera_metadata(&mut metadata, native);
+    }
+    for (key, value) in [
+        ("camera/make", frame.metadata.make),
+        ("camera/model", frame.metadata.model),
+        ("source-layout", "demosaiced linear RGB".into()),
+        ("algorithm", "bypass".into()),
+        ("backend", "cpu".into()),
+        ("demosaic-transfer", "bypass".into()),
+        ("output-transfer", "linear".into()),
+        ("white-balance", white_balance),
+        ("rgb-gains", format!("{gains:?}")),
+        ("highlight", "bypass".into()),
+        ("output-gamut_name", gamut_name),
+        ("camera-to-output", numbers(matrix.into_iter().flatten())),
+        (
+            "channels",
+            if output_gamut.as_ref().is_some_and(|g| g.xyz) {
+                "R=X G=Y B=Z"
+            } else {
+                "RGB"
+            }
+            .into(),
+        ),
+        ("source-orientation", frame.orientation.0.to_string()),
+        ("source-crop", format!("{:?}", frame.crop)),
+        ("source-active-area", format!("{:?}", frame.active_area)),
+        ("output-crop-mode", options.crop.name().into()),
+        ("output-crop", format!("{crop:?}")),
+        (
+            "raw-linearization",
+            if options.cfa == Some(CfaMode::Raw) {
+                format!(
+                    "rawler decoder; raw values divided by white level {}, no black subtraction",
+                    frame.white_level
+                )
+            } else {
+                "rawler decoder; black-subtracted and normalized".into()
+            },
+        ),
+    ] {
+        metadata.insert(key.into(), value);
+    }
+    if let Some(cfa) = options.cfa {
+        metadata.insert("bayer".into(), format!("{} (applied to RGB)", cfa.name()));
+    }
+    if let Some(gamut) = output_gamut.as_ref() {
+        metadata.insert(
+            "output-rgb_to_xyz".into(),
+            numbers(gamut.rgb_to_xyz.into_iter().flatten()),
+        );
+        if let Some(primaries) = gamut.chromaticities() {
+            metadata.insert("output-gamut_primaries".into(), numbers(primaries));
+        }
+    }
+    Ok(DevelopedFrame {
+        pixels: DevelopedPixels::Rgb(frame.rgb),
+        crop,
+        orientation: frame.orientation,
+        metadata,
+        output_gamut,
+        demosaic_time: Duration::ZERO,
+        color_time,
+        highlight_time: None,
+        warnings,
+    })
+}
+
+fn output_crop(mode: CropMode, size: Size, active: Rect, default: Rect) -> Result<Rect> {
+    let crop = match mode {
+        CropMode::Full => Rect::full(size),
+        CropMode::ActiveArea => active,
+        CropMode::Default => default,
+    };
+    crop.validate(size)?;
+    if matches!(mode, CropMode::Default) {
+        anyhow::ensure!(
+            crop.x >= active.x
+                && crop.y >= active.y
+                && crop.x + crop.width <= active.x + active.width
+                && crop.y + crop.height <= active.y + active.height,
+            "camera default crop is outside active area"
+        );
+    }
+    Ok(crop)
+}
+
+struct CfaColor {
+    balanced: bool,
+    gains: [f32; 3],
+    matrix: Matrix,
+    native: Option<Gamut>,
+    output_gamut: Option<Gamut>,
+}
+/// Colour stages of a CFA export mode.
+fn cfa_color(
+    mode: CfaMode,
+    metadata: &crate::raw::CameraMetadata,
+    options: &DevelopOptions,
+) -> Result<CfaColor> {
+    // Raw and normalized exports leave white balance and gamut alone; later
+    // stages require their color calibration, and failures are reported.
+    let balanced = matches!(mode, CfaMode::WhiteBalanced | CfaMode::Gamut);
+    let gamut = if mode == CfaMode::Gamut {
+        options.gamut.as_ref()
+    } else {
+        None
+    };
+    let white_balance = if balanced {
+        &options.white_balance
+    } else {
+        &WhiteBalance::None
+    };
+    let color = camera::compile_with_camera(metadata, white_balance, gamut);
+    let color = if balanced { Some(color?) } else { color.ok() };
+    let gains = color.as_ref().map_or([1.; 3], |color| color.gains);
+    let matrix = color
+        .as_ref()
+        .map_or(IDENTITY, |color| color.camera_to_output);
+    let native = color.and_then(|color| color.camera_gamut);
+    let output_gamut = match mode {
+        CfaMode::Raw | CfaMode::Normalized => None,
+        CfaMode::WhiteBalanced => native.clone(),
+        CfaMode::Gamut => options.gamut.clone().or(native.clone()),
+    };
+    Ok(CfaColor {
+        balanced,
+        gains,
+        matrix,
+        native,
+        output_gamut,
     })
 }
 pub fn develop_cpu(frame: RawFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {

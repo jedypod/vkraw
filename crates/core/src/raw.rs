@@ -1,7 +1,7 @@
 //! rawler adapter. No white balance, clipping, or implicit exposure scaling.
 mod dimensions;
 
-use crate::image::{BayerImage, BayerPattern, Linear, Orientation, Plane, Rect, Size};
+use crate::image::{BayerImage, BayerPattern, Linear, Orientation, Plane, Rect, RgbImage, Size};
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
     RawImageData,
@@ -41,6 +41,29 @@ pub struct RawFrame {
     /// mosaics are divided by it, so a clipped site reads 1.
     pub white_level: f32,
     pub metadata: CameraMetadata,
+}
+/// A source the camera stored already demosaiced (Canon sRAW/mRAW and
+/// LinearRaw DNG): one linear camera-RGB triple per pixel.
+pub struct RgbFrame {
+    pub rgb: RgbImage<Linear>,
+    pub crop: Rect,
+    pub active_area: Rect,
+    pub orientation: Orientation,
+    /// Largest decoded white level, in sensor code values.
+    pub white_level: f32,
+    pub metadata: CameraMetadata,
+}
+pub enum Decoded {
+    Bayer(RawFrame),
+    Rgb(RgbFrame),
+}
+impl Decoded {
+    pub fn size(&self) -> Size {
+        match self {
+            Self::Bayer(frame) => frame.mosaic.size(),
+            Self::Rgb(frame) => frame.rgb.size(),
+        }
+    }
 }
 const XTRANS_UNSUPPORTED: &str = "X-Trans sensors are not supported";
 
@@ -109,13 +132,25 @@ pub fn load(path: &Path) -> Result<RawFrame> {
 /// floats in [0, 1] rather than integer codes; clipping margins are still
 /// normalized.
 pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
+    match decode(path, normalize)? {
+        Decoded::Bayer(frame) => Ok(frame),
+        Decoded::Rgb(_) => bail!("unsupported multichannel sensor"),
+    }
+}
+/// [`load_with`], also accepting sources stored as linear RGB. Those are
+/// normalized the same way, with one black and white level per channel.
+pub fn decode(path: &Path, normalize: bool) -> Result<Decoded> {
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
     let raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
     ensure!(
-        raw.cpp == 1 && raw.fuji_rotation_width.is_none(),
-        "unsupported multichannel or rotated sensor"
+        raw.fuji_rotation_width.is_none(),
+        "unsupported rotated sensor"
     );
+    if raw.cpp == 3 && matches!(raw.photometric, RawPhotometricInterpretation::LinearRaw) {
+        return decode_rgb(&source, &*decoder, &raw, normalize).map(Decoded::Rgb);
+    }
+    ensure!(raw.cpp == 1, "unsupported multichannel sensor");
     let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
         bail!("only RGB Bayer sensors are supported");
     };
@@ -132,66 +167,8 @@ pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
         .into_iter()
         .find(|p| (0..2).all(|y| (0..2).all(|x| p.channel(x, y) == config.cfa.color_at(y, x))))
         .context("invalid RGB Bayer pattern")?;
-    let size = Size::new(raw.width, raw.height)?;
-    let rect = |r: rawler::imgop::Rect| Rect {
-        x: r.p.x,
-        y: r.p.y,
-        width: r.d.w,
-        height: r.d.h,
-    };
-    let active = raw.active_area.map(rect).unwrap_or(Rect::full(size));
-    active.validate(size)?;
-    let crop = raw.crop_area.map(rect).unwrap_or(active);
-    let wb = raw.wb_coeffs;
-    let mut metadata = CameraMetadata {
-        make: raw.clean_make.clone(),
-        model: raw.clean_model.clone(),
-        as_shot_gains: None,
-        ..Default::default()
-    };
-    if wb[..3].iter().all(|v| v.is_finite() && *v > 0.) {
-        metadata.as_shot_gains =
-            Some([wb[0] as f64 / wb[1] as f64, 1., wb[2] as f64 / wb[1] as f64]);
-    }
-    for kind in [WellKnownIFD::Root, WellKnownIFD::Raw] {
-        if let Some(ifd) = decoder.ifd(kind)? {
-            for &tag in TAGS {
-                if let Some(entry) = ifd.get_entry(tag)
-                    && let Some(n) = numbers(&entry.value)
-                {
-                    metadata.tags.insert(tag, n);
-                }
-            }
-            for (tag, signature) in [
-                (50931, &mut metadata.camera_signature),
-                (50932, &mut metadata.profile_signature),
-            ] {
-                if let Some(entry) = ifd.get_entry(tag as u16)
-                    && let Value::Ascii(s) = &entry.value
-                {
-                    *signature = s.first().cloned().unwrap_or_default();
-                }
-            }
-        }
-    }
-    if !metadata.tags.contains_key(&50721) {
-        let mut matrices: Vec<_> = raw.color_matrix.iter().collect();
-        matrices.sort_by_key(|(i, _)| u16::from(**i));
-        for (index, (illuminant, matrix)) in matrices
-            .into_iter()
-            .filter(|(_, m)| m.len() == 9)
-            .take(2)
-            .enumerate()
-        {
-            metadata.tags.insert(
-                50721 + index as u16,
-                matrix.iter().map(|&v| v as f64).collect(),
-            );
-            metadata
-                .tags
-                .insert(50778 + index as u16, vec![u16::from(*illuminant) as f64]);
-        }
-    }
+    let (size, active, crop) = areas(&raw)?;
+    let mut metadata = camera_metadata(decoder.as_ref(), &raw)?;
     let black = &raw.blacklevel;
     ensure!(
         black.cpp == 1
@@ -254,8 +231,167 @@ pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
         }
     };
     let clipping = statistics.margins.map(|v| v / scale);
+    let orientation = orientation(decoder.as_ref(), &source, &raw, &mut metadata)?;
+    Ok(Decoded::Bayer(RawFrame {
+        mosaic: BayerImage::new(plane, pattern)?,
+        crop,
+        active_area: active,
+        orientation,
+        clipping,
+        white_level,
+        metadata,
+    }))
+}
+fn decode_rgb(
+    source: &RawSource,
+    decoder: &dyn Decoder,
+    raw: &rawler::RawImage,
+    normalize: bool,
+) -> Result<RgbFrame> {
+    let (size, active, crop) = areas(raw)?;
+    let mut metadata = camera_metadata(decoder, raw)?;
+    let black = &raw.blacklevel;
+    ensure!(
+        black.cpp == 3
+            && black.width > 0
+            && black.height > 0
+            && black.levels.len() == black.width * black.height * 3,
+        "invalid black-level pattern"
+    );
+    ensure!(
+        [1, 3].contains(&raw.whitelevel.0.len()),
+        "unsupported white-level count"
+    );
+    let length = match &raw.data {
+        RawImageData::Integer(v) => v.len(),
+        RawImageData::Float(v) => v.len(),
+    };
+    ensure!(length == size.pixels() * 3, "decoded sample count mismatch");
+    let black_at = |x: usize, y: usize, c: usize| {
+        let bx = (x + black.width - active.x % black.width) % black.width;
+        let by = (y + black.height - active.y % black.height) % black.height;
+        black.levels[(by * black.width + bx) * 3 + c].as_f32()
+    };
+    let max_black = black
+        .levels
+        .iter()
+        .map(|v| v.as_f32())
+        .fold(f32::NEG_INFINITY, f32::max);
+    let white_level = raw.whitelevel.0.iter().copied().max().unwrap() as f32;
+    let scale = if normalize {
+        white_level - max_black
+    } else {
+        white_level
+    };
+    ensure!(
+        scale.is_finite() && scale > 0. && white_level > 0.,
+        "invalid normalization scale"
+    );
+    let sample = |i: usize| match &raw.data {
+        RawImageData::Integer(v) => v[i] as f32,
+        RawImageData::Float(v) => v[i],
+    };
+    let planes = std::array::from_fn(|c| {
+        Plane::from_fn(size, |x, y| {
+            let v = sample((y * size.width + x) * 3 + c);
+            if normalize {
+                normalize_sample(v, black_at(x, y, c), scale)
+            } else {
+                v / scale
+            }
+        })
+    });
+    ensure!(
+        planes
+            .iter()
+            .all(|p: &Plane| p.data().iter().all(|v| v.is_finite())),
+        "nonfinite raw sample"
+    );
+    let orientation = orientation(decoder, source, raw, &mut metadata)?;
+    Ok(RgbFrame {
+        rgb: RgbImage::from_planes(planes)?,
+        crop,
+        active_area: active,
+        orientation,
+        white_level,
+        metadata,
+    })
+}
+/// Sensor size with the active area and default crop, in pixels.
+fn areas(raw: &rawler::RawImage) -> Result<(Size, Rect, Rect)> {
+    let size = Size::new(raw.width, raw.height)?;
+    let rect = |r: rawler::imgop::Rect| Rect {
+        x: r.p.x,
+        y: r.p.y,
+        width: r.d.w,
+        height: r.d.h,
+    };
+    let active = raw.active_area.map(rect).unwrap_or(Rect::full(size));
+    active.validate(size)?;
+    let crop = raw.crop_area.map(rect).unwrap_or(active);
+    Ok((size, active, crop))
+}
+fn camera_metadata(decoder: &dyn Decoder, raw: &rawler::RawImage) -> Result<CameraMetadata> {
+    let wb = raw.wb_coeffs;
+    let mut metadata = CameraMetadata {
+        make: raw.clean_make.clone(),
+        model: raw.clean_model.clone(),
+        as_shot_gains: None,
+        ..Default::default()
+    };
+    if wb[..3].iter().all(|v| v.is_finite() && *v > 0.) {
+        metadata.as_shot_gains =
+            Some([wb[0] as f64 / wb[1] as f64, 1., wb[2] as f64 / wb[1] as f64]);
+    }
+    for kind in [WellKnownIFD::Root, WellKnownIFD::Raw] {
+        if let Some(ifd) = decoder.ifd(kind)? {
+            for &tag in TAGS {
+                if let Some(entry) = ifd.get_entry(tag)
+                    && let Some(n) = numbers(&entry.value)
+                {
+                    metadata.tags.insert(tag, n);
+                }
+            }
+            for (tag, signature) in [
+                (50931, &mut metadata.camera_signature),
+                (50932, &mut metadata.profile_signature),
+            ] {
+                if let Some(entry) = ifd.get_entry(tag as u16)
+                    && let Value::Ascii(s) = &entry.value
+                {
+                    *signature = s.first().cloned().unwrap_or_default();
+                }
+            }
+        }
+    }
+    if !metadata.tags.contains_key(&50721) {
+        let mut matrices: Vec<_> = raw.color_matrix.iter().collect();
+        matrices.sort_by_key(|(i, _)| u16::from(**i));
+        for (index, (illuminant, matrix)) in matrices
+            .into_iter()
+            .filter(|(_, m)| m.len() == 9)
+            .take(2)
+            .enumerate()
+        {
+            metadata.tags.insert(
+                50721 + index as u16,
+                matrix.iter().map(|&v| v as f64).collect(),
+            );
+            metadata
+                .tags
+                .insert(50778 + index as u16, vec![u16::from(*illuminant) as f64]);
+        }
+    }
+    Ok(metadata)
+}
+fn orientation(
+    decoder: &dyn Decoder,
+    source: &RawSource,
+    raw: &rawler::RawImage,
+    metadata: &mut CameraMetadata,
+) -> Result<Orientation> {
     let mut orientation = raw.orientation.to_u16();
-    match decoder.raw_metadata(&source, &RawDecodeParams::default()) {
+    match decoder.raw_metadata(source, &RawDecodeParams::default()) {
         Ok(m) => {
             if orientation == 0 || orientation == 1 {
                 orientation = m.exif.orientation.unwrap_or(orientation);
@@ -269,19 +405,11 @@ pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
         }
     }
     ensure!(orientation <= 8, "invalid camera orientation");
-    Ok(RawFrame {
-        mosaic: BayerImage::new(plane, pattern)?,
-        crop,
-        active_area: active,
-        orientation: Orientation(if orientation == 0 {
-            1
-        } else {
-            orientation as u8
-        }),
-        clipping,
-        white_level,
-        metadata,
-    })
+    Ok(Orientation(if orientation == 0 {
+        1
+    } else {
+        orientation as u8
+    }))
 }
 fn flatten_exif(prefix: &str, value: toml::Value, output: &mut crate::encoding::Metadata) {
     match value {

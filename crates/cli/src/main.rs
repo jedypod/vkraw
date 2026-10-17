@@ -418,6 +418,11 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 fn print_frame(frame: &scheduling::FrameReport) {
+    if let Ok(t) = &frame.result {
+        for warning in &t.warnings {
+            eprintln!("warning: {}: {warning}", frame.job.input.display());
+        }
+    }
     match &frame.result {
         Ok(t) => eprintln!(
             "{} -> {}\n\tdecode: {} | demosaic: {} | highlights: {} | color: {} | encode: {} | total: {}",
