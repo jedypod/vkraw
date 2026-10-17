@@ -238,6 +238,11 @@ and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
 and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
 apply only to RHI. `--highlight-edge-floor` sets its minimum edge
 conductance (default 0.01; valid range greater than zero through one).
+Each clipped region's solve starts at its own donor mean and regions of at most
+256 unknowns are solved exactly (`--highlight-start global` and
+`--highlight-exact-max 0` restore the previous model). `--highlight-dome 0.5`
+optionally continues the brightness slope into areas where every channel clipped,
+capped by `--highlight-dome-cap` (default 1 stop); it is off by default.
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 

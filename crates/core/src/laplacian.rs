@@ -31,6 +31,10 @@ const REDUCTION_CHUNK: usize = 8192;
 pub struct Budget {
     pub max_iterations: u32,
     pub tolerance: f32,
+    /// Stop when the true residual exceeds eight times the best one. Ratio
+    /// solves start near their answer and keep it; a Poisson solve started
+    /// from zero can grow its residual before converging and must not.
+    pub guard: bool,
 }
 
 /// One fine row: positive diagonal minus neighbor conductances. Neighbor slot
@@ -67,8 +71,10 @@ pub struct Hierarchy {
     /// Dense row-major inverse of the coarsest level.
     pub inverse: Vec<f32>,
     pub rhs: Vec<f32>,
-    /// Initial value of every unknown.
+    /// Initial value of every unknown, unless `start` is set.
     pub initial: f32,
+    /// Optional per-row initial values of the fine level; empty uses `initial`.
+    pub start: Vec<f32>,
     /// Residual tolerances are relative to this positive scale.
     pub scale: f32,
 }
@@ -112,6 +118,15 @@ impl Hierarchy {
         drop(grid);
         h.invert_terminal()?;
         Ok(h)
+    }
+    /// Start each fine row at its own value instead of the shared `initial`.
+    pub fn with_start(mut self, start: Vec<f32>) -> Result<Self> {
+        ensure!(
+            start.len() == self.rhs.len() && start.iter().all(|v| v.is_finite()),
+            "invalid Laplacian start vector"
+        );
+        self.start = start;
+        Ok(self)
     }
     pub fn levels(&self) -> usize {
         self.offsets.len() - 1
@@ -271,7 +286,11 @@ impl Hierarchy {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let mut x = vec![self.initial; n];
+        let mut x = if self.start.is_empty() {
+            vec![self.initial; n]
+        } else {
+            self.start.clone()
+        };
         let mut best = x.clone();
         let mut r = vec![0.; n];
         let mut p = vec![0.; n];
@@ -307,7 +326,7 @@ impl Hierarchy {
                     best.copy_from_slice(&x);
                 }
                 if !norm.is_finite()
-                    || norm > 8. * best_norm.max(1e-14)
+                    || (budget.guard && norm > 8. * best_norm.max(1e-14))
                     || norm <= tol
                     || iteration + 1 == budget.max_iterations
                 {
@@ -531,6 +550,7 @@ mod tests {
             .solve_cpu(Budget {
                 max_iterations: 200,
                 tolerance: 1e-6,
+                guard: true,
             })
             .unwrap();
         for (i, v) in x.iter().enumerate() {
@@ -545,6 +565,7 @@ mod tests {
             .solve_cpu(Budget {
                 max_iterations: 0,
                 tolerance: 1e-4,
+                guard: true,
             })
             .unwrap();
         assert!(zero.iter().all(|&v| v == system.initial));
@@ -557,11 +578,68 @@ mod tests {
                     system.solve_cpu(Budget {
                         max_iterations: 8,
                         tolerance: 1e-6,
+                        guard: true,
                     })
                 })
                 .unwrap()
         };
         let bits = |v: Vec<f32>| v.into_iter().map(f32::to_bits).collect::<Vec<_>>();
         assert_eq!(bits(solve(1)), bits(solve(7)));
+    }
+    #[test]
+    fn a_uniform_start_vector_reproduces_the_scalar_start() {
+        let system = ramp(53, 37, -0.5, 2.);
+        let budget = Budget {
+            max_iterations: 8,
+            tolerance: 1e-6,
+            guard: true,
+        };
+        let scalar = system.solve_cpu(budget).unwrap();
+        let start = vec![system.initial; system.rhs.len()];
+        let seeded = system
+            .clone()
+            .with_start(start)
+            .unwrap()
+            .solve_cpu(budget)
+            .unwrap();
+        let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&scalar), bits(&seeded));
+        assert!(system.clone().with_start(vec![0.; 3]).is_err());
+    }
+    #[test]
+    fn a_poisson_solve_from_zero_needs_no_divergence_guard() {
+        // -Laplacian(x) = 1, x = 0 beyond the left and right ends (the ramp's
+        // top and bottom are Neumann), started at zero: exactly
+        // x_i = (i + 1)(w - i) / 2 along every row. Its residual can grow
+        // before it falls, which the divergence guard would stop.
+        let (w, h) = (61, 47);
+        let mut system = ramp(w, h, 0., 0.);
+        system.rhs = vec![1.; w * h];
+        system.initial = 0.;
+        let solve = |guard| {
+            system
+                .solve_cpu(Budget {
+                    max_iterations: 64,
+                    tolerance: 1e-5,
+                    guard,
+                })
+                .unwrap()
+        };
+        let exact = |i: usize| ((i + 1) * (w - i)) as f32 / 2.;
+        let peak = exact(w / 2);
+        let free = solve(false);
+        for (i, v) in free.iter().enumerate() {
+            assert!((v - exact(i % w)).abs() < 1e-3 * peak, "{i}: {v}");
+        }
+        let guarded = solve(true);
+        let error = guarded
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v - exact(i % w)).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            error > 0.1 * peak,
+            "the guard no longer stops this solve: {error}"
+        );
     }
 }

@@ -99,6 +99,38 @@ struct Cli {
     )]
     highlight_edge_floor: Option<f32>,
     #[arg(
+        long,
+        conflicts_with = "cfa",
+        value_parser = ["component", "global"],
+        help_heading = "Color",
+        help = "RHI solve start: component (each clipped region at its own donor mean; default) or global (one mean per color field, the original model)"
+    )]
+    highlight_start: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "RHI clipped regions with at most N unknown photosites are solved exactly instead of by the capped multigrid solve; default 256, 0 disables"
+    )]
+    highlight_exact_max: Option<usize>,
+    #[arg(
+        long,
+        value_name = "STRENGTH",
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "RHI tone dome: where every channel clipped, continue the brightness slope inward instead of a flat plateau, scaled by STRENGTH in [0, 4]; default 0 (off), 0.5 is a good start"
+    )]
+    highlight_dome: Option<f32>,
+    #[arg(
+        long,
+        value_name = "STOPS",
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "Largest RHI tone dome rise in stops, in (0, 8]; default 1"
+    )]
+    highlight_dome_cap: Option<f32>,
+    #[arg(
         short = 'g',
         long,
         default_value = "native",
@@ -159,7 +191,11 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
         c.highlight == "rhi"
             || (c.highlight_iterations.is_none()
                 && c.highlight_tolerance.is_none()
-                && c.highlight_edge_floor.is_none()),
+                && c.highlight_edge_floor.is_none()
+                && c.highlight_start.is_none()
+                && c.highlight_exact_max.is_none()
+                && c.highlight_dome.is_none()
+                && c.highlight_dome_cap.is_none()),
         "highlight settings require --highlight rhi"
     );
     let defaults = highlight::rhi::Settings::default();
@@ -167,6 +203,14 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
         max_iterations: c.highlight_iterations.unwrap_or(defaults.max_iterations),
         tolerance: c.highlight_tolerance.unwrap_or(defaults.tolerance),
         edge_floor: c.highlight_edge_floor.unwrap_or(defaults.edge_floor),
+        start: match c.highlight_start.as_deref() {
+            Some("global") => highlight::rhi::Start::Global,
+            Some(_) => highlight::rhi::Start::Component,
+            None => defaults.start,
+        },
+        exact_max: c.highlight_exact_max.unwrap_or(defaults.exact_max),
+        dome_strength: c.highlight_dome.unwrap_or(defaults.dome_strength),
+        dome_max_stops: c.highlight_dome_cap.unwrap_or(defaults.dome_max_stops),
     };
     settings.validate()?;
     Ok(settings)

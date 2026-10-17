@@ -43,9 +43,11 @@ fn accepted_cpp_reference_all_patterns_edges_and_caps() {
         let mut out = image(w, h, pattern, input.clone());
         assert!(
             Rhi {
+                // The frozen reference is the original model: global start,
+                // no exact regions, no dome.
                 settings: Settings {
                     edge_floor: 0.02,
-                    ..Settings::default()
+                    ..Settings::ORIGINAL
                 }
             }
             .apply_bayer(&mut out, [1.; 3], [1.; 3], &CpuBackend)

@@ -19,6 +19,10 @@ struct Status {
     done: u32,
     improved: u32,
     iterations: u32,
+    /// 1: x was uploaded (per-row start); `init` keeps it instead of `initial`.
+    seeded: u32,
+    /// 1: stop when the residual exceeds eight times the best (Budget::guard).
+    guard: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -345,11 +349,19 @@ impl super::VulkanBackend {
         write(&pool.column, 0, bytemuck::cast_slice(&system.column));
         write(&pool.weight, 0, bytemuck::cast_slice(&system.weight));
         write(&pool.children, 0, bytemuck::cast_slice(&system.children));
-        // Only the right-hand side is uploaded; `init` seeds x, best and p.
+        // The right-hand side is uploaded, and x when the system has a per-row
+        // start; `init` seeds x (unless uploaded), best and p.
         write(&pool.state, 0, bytemuck::cast_slice(&system.rhs));
+        write(
+            &pool.state,
+            total as u64 * 4,
+            bytemuck::cast_slice(&system.start),
+        );
         let status = Status {
             tolerance: budget.tolerance * system.scale,
             initial: system.initial,
+            seeded: u32::from(!system.start.is_empty()),
+            guard: u32::from(budget.guard),
             ..Status::zeroed()
         };
         write(&pool.status, 0, bytemuck::bytes_of(&status));

@@ -22,6 +22,24 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
+/// Where each capped solve starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// One mean of every donor contact in the color field.
+    Global,
+    /// Each connected clipped region at the mean of its own donor contacts, so
+    /// a capped solve is not pulled toward other highlights' colors.
+    Component,
+}
+impl Start {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Component => "component",
+        }
+    }
+}
+
 /// The accepted defaults are budgets, not a promise of full convergence.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -29,12 +47,33 @@ pub struct Settings {
     pub tolerance: f64,
     /// Minimum neighbor conductance; positive values keep fixed donors coupled.
     pub edge_floor: f32,
+    /// Initial value of the capped solve. Converged results do not depend on it.
+    pub start: Start,
+    /// Clipped regions with at most this many unknowns are solved exactly
+    /// (dense Cholesky) instead of by capped multigrid-PCG; 0 disables.
+    pub exact_max: usize,
+    /// Tone dome strength in cores where MIN itself is clipped; 0 disables.
+    /// It continues MIN's outward slope inward instead of a flat plateau,
+    /// which invents tone: opt-in.
+    pub dome_strength: f32,
+    /// Largest tone dome rise, in stops.
+    pub dome_max_stops: f32,
 }
 impl Settings {
     pub const DEFAULT: Self = Self {
         max_iterations: 8,
         tolerance: 0.0001,
         edge_floor: 0.01,
+        start: Start::Component,
+        exact_max: 256,
+        dome_strength: 0.,
+        dome_max_stops: 1.,
+    };
+    /// The original model: global start, no exact solves, no dome.
+    pub const ORIGINAL: Self = Self {
+        start: Start::Global,
+        exact_max: 0,
+        ..Self::DEFAULT
     };
     pub fn validate(self) -> Result<()> {
         ensure!(
@@ -49,6 +88,21 @@ impl Settings {
             self.edge_floor.is_finite() && self.edge_floor > 0. && self.edge_floor <= 1.,
             "rhi edge floor must be finite and in (0, 1]"
         );
+        // Dense Cholesky costs n^3/3; 4096 rows is a few seconds at most.
+        ensure!(
+            self.exact_max <= EXACT_LIMIT,
+            "rhi exact region size must be at most {EXACT_LIMIT}"
+        );
+        ensure!(
+            self.dome_strength.is_finite() && (0. ..=4.).contains(&self.dome_strength),
+            "rhi dome strength must be finite and in [0, 4]"
+        );
+        ensure!(
+            self.dome_max_stops.is_finite()
+                && self.dome_max_stops > 0.
+                && self.dome_max_stops <= 8.,
+            "rhi dome cap must be finite and in (0, 8] stops"
+        );
         Ok(())
     }
     /// The tolerance is parsed as f64 and converted once; it does not select
@@ -57,6 +111,7 @@ impl Settings {
         laplacian::Budget {
             max_iterations: self.max_iterations as u32,
             tolerance: self.tolerance as f32,
+            guard: true,
         }
     }
 }
@@ -74,6 +129,17 @@ pub static RHI: Rhi = Rhi {
     settings: Settings::DEFAULT,
 };
 const START: f32 = 0.96;
+/// Largest `exact_max`.
+const EXACT_LIMIT: usize = 4096;
+/// Dome: the ring and the two-pixel slope sample lie within three pixels of a core.
+const DOME_REACH: usize = 3;
+/// Dome Poisson/Laplace solves start from zero or the ring mean, far from
+/// their answer; give them their own budget and no divergence guard.
+const DOME_BUDGET: laplacian::Budget = laplacian::Budget {
+    max_iterations: 64,
+    tolerance: 1e-5,
+    guard: false,
+};
 const MINIMUM: f32 = 1e-6;
 const GUIDE_SCALE: f32 = 0.1;
 const EDGE_SIGMA: f32 = 0.1;
@@ -115,7 +181,7 @@ impl HighlightReconstruction for Rhi {
         true
     }
     fn scratch_bytes(&self, image: &BayerImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
-        scratch_bytes(image, clipping)
+        scratch_bytes(image, clipping, self.settings)
     }
     fn metadata(&self) -> Vec<(String, String)> {
         vec![
@@ -130,6 +196,19 @@ impl HighlightReconstruction for Rhi {
             (
                 "highlight-tolerance".into(),
                 self.settings.tolerance.to_string(),
+            ),
+            ("highlight-start".into(), self.settings.start.name().into()),
+            (
+                "highlight-exact-max".into(),
+                self.settings.exact_max.to_string(),
+            ),
+            (
+                "highlight-dome-strength".into(),
+                self.settings.dome_strength.to_string(),
+            ),
+            (
+                "highlight-dome-max-stops".into(),
+                self.settings.dome_max_stops.to_string(),
             ),
         ]
     }
@@ -350,8 +429,11 @@ impl Minimum {
             .for_each(|(i, row)| view.minimum_row(window.y[0] + i, window.x[0], row));
         Self { window, data }
     }
+    fn index(&self, x: usize, y: usize) -> usize {
+        (y - self.window.y[0]) * self.window.width() + x - self.window.x[0]
+    }
     fn at(&self, x: usize, y: usize) -> f32 {
-        self.data[(y - self.window.y[0]) * self.window.width() + x - self.window.x[0]]
+        self.data[self.index(x, y)]
     }
 }
 
@@ -430,8 +512,12 @@ impl Lattice {
 /// A color field's prepared solve and the storage indices it repairs.
 struct Field {
     color: usize,
+    /// Storage indices of the multigrid rows, in vertex order.
     pixels: Vec<usize>,
-    system: Hierarchy,
+    /// None when every region was small enough to solve exactly.
+    system: Option<Hierarchy>,
+    /// Small regions, already solved: storage index and ratio.
+    exact: Vec<(usize, f32)>,
 }
 
 fn restore(
@@ -457,12 +543,19 @@ fn restore(
     let windows = clipped.map(|c| c.extent.map(|r| r.grow(REACH, w, h)));
     // Keep the full parallel stencil, but only inside the clipped extent: a
     // rectangle costs no marking, unlike rejected sparse support evaluation.
-    let minimum = Minimum::new(&view, union.grow(REACH, w, h));
+    // The dome also reads its ring and slope sample, one pixel further out.
+    let reach = if settings.dome_strength > 0. {
+        DOME_REACH
+    } else {
+        REACH
+    };
+    let minimum = Minimum::new(&view, union.grow(reach, w, h));
+    // MIN for the prediction only; graph, guide and donors keep plain MIN.
+    let predict = dome(&view, &minimum, thresholds, settings, backend)?;
     let budget = settings.budget();
-    let edge_floor = settings.edge_floor;
     let field = |view: &View<'_>, color: usize| -> Result<Option<Field>> {
         windows[color].map_or(Ok(None), |window| {
-            assemble(view, &minimum, thresholds, color, edge_floor, window)
+            assemble(view, &minimum, thresholds, color, settings, window)
         })
     };
     // Color fields are independent: each reads and writes only its own
@@ -476,13 +569,24 @@ fn restore(
             || {
                 pending
                     .take()
-                    .map(|f| backend.solve_laplacian(&f.system, budget).map(|q| (f, q)))
+                    .map(|f| match &f.system {
+                        Some(system) => backend.solve_laplacian(system, budget).map(|q| (f, q)),
+                        None => Ok((f, Vec::new())),
+                    })
                     .transpose()
             },
             || next.map_or(Ok(None), |color| field(&view, color)),
         );
         if let Some((f, ratios)) = solved? {
-            write(image, &minimum, &f, &ratios, thresholds, clips)?;
+            write(
+                image,
+                &minimum,
+                predict.as_deref(),
+                &f,
+                &ratios,
+                thresholds,
+                clips,
+            )?;
         }
         pending = assembled?;
     }
@@ -492,6 +596,7 @@ fn restore(
 fn write(
     image: &mut BayerImage<Linear>,
     minimum: &Minimum,
+    predict: Option<&[f32]>,
     field: &Field,
     ratios: &[f32],
     thresholds: [f32; 3],
@@ -504,13 +609,20 @@ fn write(
     let (w, h) = (image.size().width, image.size().height);
     let raw = image.plane.data_mut();
     let (low, high) = (thresholds[field.color], clips[field.color]);
-    let results: Vec<f32> = field
+    let solved: Vec<(usize, f32)> = field
         .pixels
+        .iter()
+        .copied()
+        .zip(ratios.iter().copied())
+        .chain(field.exact.iter().copied())
+        .collect();
+    let results: Vec<f32> = solved
         .par_iter()
-        .zip(ratios)
-        .map(|(&p, &q)| {
+        .map(|&(p, q)| {
             let measured = raw[p];
-            let prediction = q.max(0.) * minimum.at(p % w, h - 1 - p / w);
+            let (x, y) = (p % w, h - 1 - p / w);
+            let m = predict.map_or_else(|| minimum.at(x, y), |d| d[minimum.index(x, y)]);
+            let prediction = q.max(0.) * m;
             let t = ((measured - low) / (high - low)).clamp(0., 1.);
             // Lower bound: raise a sample, never lower it.
             measured + t * t * (3. - 2. * t) * (prediction - measured).max(0.)
@@ -520,7 +632,7 @@ fn write(
         results.par_iter().all(|v| v.is_finite()),
         "nonfinite rhi reconstructed sample"
     );
-    for (&p, v) in field.pixels.iter().zip(results) {
+    for (&(p, _), v) in solved.iter().zip(results) {
         raw[p] = v;
     }
     Ok(())
@@ -531,9 +643,10 @@ fn assemble(
     minimum: &Minimum,
     thresholds: [f32; 3],
     color: usize,
-    edge_floor: f32,
+    settings: Settings,
     window: Rect,
 ) -> Result<Option<Field>> {
+    let edge_floor = settings.edge_floor;
     let lattice = Lattice::new(v, color, window);
     let green = lattice.green;
     // Fixed donors -2, unknown candidates -1, visited -4, absent -3.
@@ -573,6 +686,8 @@ fn assemble(
         })
     };
     let mut points = Vec::new();
+    // Anchored components occupy contiguous vertex ranges, in vertex order.
+    let mut components: Vec<std::ops::Range<usize>> = Vec::new();
     let mut queue = Vec::new();
     // Drop components without any measured donor. They are singular Neumann
     // systems and contain no information to restore; leave raw unchanged.
@@ -598,6 +713,7 @@ fn assemble(
                 }
             }
         }
+        let first = points.len();
         for &(x, y, slot) in &queue {
             if anchor {
                 index[slot] = i32::try_from(points.len())?;
@@ -605,6 +721,9 @@ fn assemble(
             } else {
                 index[slot] = -3;
             }
+        }
+        if anchor {
+            components.push(first..points.len());
         }
     }
     if points.is_empty() {
@@ -680,26 +799,318 @@ fn assemble(
     // Contact statistics in vertex order: deterministic for any worker count.
     // The global mean initializes every unknown; a float32 running sum over
     // millions of contacts would lose low-order bits, so accumulate in f64.
+    // Components are contiguous in vertex order, so per-component sums visit
+    // contacts in the same order.
     let mut mean = 0f64;
     let mut scale = 0f32;
     let mut contacts = 0usize;
-    for a in &rows {
-        for &ratio in &a.ratios[..a.contacts] {
-            mean += f64::from(ratio);
-            scale = scale.max(ratio.abs());
-            contacts += 1;
+    let mut sums = vec![(0f64, 0usize); components.len()];
+    for (c, range) in components.iter().enumerate() {
+        for a in &rows[range.clone()] {
+            for &ratio in &a.ratios[..a.contacts] {
+                mean += f64::from(ratio);
+                scale = scale.max(ratio.abs());
+                contacts += 1;
+                sums[c].0 += f64::from(ratio);
+                sums[c].1 += 1;
+            }
         }
     }
-    let rhs = rows.iter().map(|a| a.rhs).collect();
-    let rows = rows.into_iter().map(|a| a.row).collect();
+    let rhs: Vec<f32> = rows.iter().map(|a| a.rhs).collect();
+    let rows: Vec<Row> = rows.into_iter().map(|a| a.row).collect();
     let initial = (mean / contacts as f64) as f32;
-    let system = Hierarchy::new(rows, coords, rhs, initial, scale)?;
-    let pixels = points.iter().map(|&(x, y)| v.pixel(x, y)).collect();
+    let component_start = |c: usize| {
+        let (sum, count) = sums[c];
+        if count > 0 {
+            (sum / count as f64) as f32
+        } else {
+            initial
+        }
+    };
+    // Small regions: exact, independent dense solves.
+    let small =
+        |r: &std::ops::Range<usize>| settings.exact_max > 0 && r.len() <= settings.exact_max;
+    let exact: Vec<(usize, f32)> = components
+        .par_iter()
+        .filter(|r| small(r))
+        .map(|r| {
+            let q = solve_dense(&rows, &rhs, r.clone())?;
+            Ok(r.clone()
+                .zip(q)
+                .map(|(i, q)| (v.pixel(points[i].0, points[i].1), q))
+                .collect::<Vec<_>>())
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    // The other regions share one capped multigrid solve. Without small
+    // regions this is exactly the original system, in the original order.
+    let kept: Vec<usize> = if exact.is_empty() {
+        (0..points.len()).collect()
+    } else {
+        components
+            .iter()
+            .filter(|r| !small(r))
+            .flat_map(|r| r.clone())
+            .collect()
+    };
+    let system = if kept.is_empty() {
+        None
+    } else {
+        let (rows, coords, rhs) = if kept.len() == points.len() {
+            (rows, coords, rhs)
+        } else {
+            let mut map = vec![-1i32; points.len()];
+            for (k, &i) in kept.iter().enumerate() {
+                map[i] = i32::try_from(k)?;
+            }
+            let rows = kept
+                .iter()
+                .map(|&i| {
+                    let mut row = rows[i].clone();
+                    for c in &mut row.column {
+                        if *c >= 0 {
+                            *c = map[*c as usize];
+                        }
+                    }
+                    row
+                })
+                .collect();
+            (
+                rows,
+                kept.iter().map(|&i| coords[i]).collect(),
+                kept.iter().map(|&i| rhs[i]).collect(),
+            )
+        };
+        let mut system = Hierarchy::new(rows, coords, rhs, initial, scale)?;
+        if settings.start == Start::Component {
+            let mut start = Vec::with_capacity(kept.len());
+            for (c, range) in components.iter().enumerate() {
+                if exact.is_empty() || !small(range) {
+                    start.extend(std::iter::repeat_n(component_start(c), range.len()));
+                }
+            }
+            system = system.with_start(start)?;
+        }
+        Some(system)
+    };
+    let pixels = kept
+        .iter()
+        .map(|&i| v.pixel(points[i].0, points[i].1))
+        .collect();
     Ok(Some(Field {
         color,
         pixels,
         system,
+        exact,
     }))
+}
+
+/// Exact solve of one small component: rows `range` of the field, whose
+/// columns all lie inside it. Double-precision Cholesky of its SPD matrix.
+fn solve_dense(rows: &[Row], rhs: &[f32], range: std::ops::Range<usize>) -> Result<Vec<f32>> {
+    let n = range.len();
+    let base = range.start;
+    let mut a = vec![0f64; n * n];
+    let mut b: Vec<f64> = rhs[range.clone()].iter().map(|&v| f64::from(v)).collect();
+    for (i, row) in rows[range].iter().enumerate() {
+        a[i * n + i] = f64::from(row.diagonal);
+        for k in 0..4 {
+            let c = row.column[k];
+            if c >= 0 {
+                let j = c as usize - base;
+                ensure!(j < n, "rhi component row leaves its component");
+                a[i * n + j] -= f64::from(row.weight[k]);
+            }
+        }
+    }
+    for i in 0..n {
+        for j in 0..=i {
+            let mut s = a[i * n + j];
+            for k in 0..j {
+                s -= a[i * n + k] * a[j * n + k];
+            }
+            if i == j {
+                ensure!(
+                    s > 0. && s.is_finite(),
+                    "rhi small component is not positive definite"
+                );
+                a[i * n + i] = s.sqrt();
+            } else {
+                a[i * n + j] = s / a[j * n + j];
+            }
+        }
+    }
+    for i in 0..n {
+        for k in 0..i {
+            b[i] -= a[i * n + k] * b[k];
+        }
+        b[i] /= a[i * n + i];
+    }
+    for i in (0..n).rev() {
+        for k in i + 1..n {
+            b[i] -= a[k * n + i] * b[k];
+        }
+        b[i] /= a[i * n + i];
+    }
+    Ok(b.into_iter().map(|v| v as f32).collect())
+}
+
+/// Tone dome. In cores where every channel clipped, MIN is flat at the clip
+/// level and so is the prediction. Continue log2 MIN's outward slope inward:
+/// `u = H[u_ring] + H[s / tau] * tau`, where `tau` solves `-Laplacian(tau) = 1`
+/// in the core (0 on its one-pixel ring), `H[.]` is harmonic interpolation from
+/// the ring, and `s` is the inward slope of log2 MIN over the two pixels
+/// outside the ring. On a disc this is the biharmonic solution `a + b r^2`.
+/// The rise above the plateau, scaled by the strength and capped, multiplies
+/// MIN for the prediction only. Returns that MIN over the window, or None.
+fn dome(
+    v: &View<'_>,
+    minimum: &Minimum,
+    thresholds: [f32; 3],
+    settings: Settings,
+    backend: &dyn ComputeBackend,
+) -> Result<Option<Vec<f32>>> {
+    if settings.dome_strength <= 0. {
+        return Ok(None);
+    }
+    let window = minimum.window;
+    let level = thresholds.into_iter().fold(f32::INFINITY, f32::min);
+    // A core photosite has MIN at the lowest clip threshold and is itself
+    // clipped, so every core lies inside the clipped extent, at least
+    // DOME_REACH inside the window (or at the sensor border).
+    let is_core =
+        |x: usize, y: usize| minimum.at(x, y) >= level && v.raw(x, y) > thresholds[v.color(x, y)];
+    let steps: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    // -1: not core; -2: core, unvisited; >= 0: row of a kept core.
+    let mut index = vec![-1i32; minimum.data.len()];
+    index
+        .par_chunks_mut(window.width())
+        .enumerate()
+        .for_each(|(i, row)| {
+            let y = window.y[0] + i;
+            for (j, slot) in row.iter_mut().enumerate() {
+                if is_core(window.x[0] + j, y) {
+                    *slot = -2;
+                }
+            }
+        });
+    let mut points: Vec<(usize, usize)> = Vec::new();
+    let mut queue = Vec::new();
+    for y in window.y[0]..=window.y[1] {
+        for x in window.x[0]..=window.x[1] {
+            if index[minimum.index(x, y)] != -2 {
+                continue;
+            }
+            queue.clear();
+            queue.push((x, y));
+            index[minimum.index(x, y)] = -3;
+            let mut ring = false;
+            let mut i = 0;
+            while i < queue.len() {
+                let (x, y) = queue[i];
+                i += 1;
+                for &(dx, dy) in &steps {
+                    let Some((xx, yy)) = v.neighbor(x, y, dx, dy) else {
+                        continue;
+                    };
+                    let j = minimum.index(xx, yy);
+                    match index[j] {
+                        -1 => ring = true,
+                        -2 => {
+                            index[j] = -3;
+                            queue.push((xx, yy));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // A core without a ring (the whole frame clipped) has no slope.
+            for &(x, y) in &queue {
+                index[minimum.index(x, y)] = if ring {
+                    points.push((x, y));
+                    i32::try_from(points.len() - 1)?
+                } else {
+                    -4
+                };
+            }
+        }
+    }
+    if points.is_empty() {
+        return Ok(None);
+    }
+    let u = |x: usize, y: usize| minimum.at(x, y).max(1e-6).log2();
+    struct Contact {
+        row: usize,
+        ring: (usize, usize),
+        outer: Option<(usize, usize)>,
+    }
+    let mut rows = Vec::with_capacity(points.len());
+    let mut ring_rhs = vec![0f32; points.len()];
+    let mut contacts = Vec::new();
+    for (i, &(x, y)) in points.iter().enumerate() {
+        let mut row = Row::default();
+        for (k, &(dx, dy)) in steps.iter().enumerate() {
+            // Neumann at the sensor border: no neighbor, no conductance.
+            let Some((xx, yy)) = v.neighbor(x, y, dx, dy) else {
+                continue;
+            };
+            row.diagonal += 1.;
+            let j = index[minimum.index(xx, yy)];
+            if j >= 0 {
+                row.column[k] = j;
+                row.weight[k] = 1.;
+                continue;
+            }
+            ring_rhs[i] += u(xx, yy);
+            let outer = v
+                .neighbor(xx, yy, 2 * dx, 2 * dy)
+                .filter(|&(ox, oy)| window.contains(ox, oy) && index[minimum.index(ox, oy)] < 0);
+            contacts.push(Contact {
+                row: i,
+                ring: (xx, yy),
+                outer,
+            });
+        }
+        rows.push(row);
+    }
+    let coords = points
+        .iter()
+        .map(|&(x, y)| [(x - window.x[0]) as i32, (y - window.y[0]) as i32])
+        .collect();
+    let ring_mean = contacts
+        .iter()
+        .map(|c| f64::from(u(c.ring.0, c.ring.1)))
+        .sum::<f64>()
+        / contacts.len().max(1) as f64;
+    let mut system = Hierarchy::new(rows, coords, vec![1.; points.len()], 0., 1.)?;
+    let tau = backend.solve_laplacian(&system, DOME_BUDGET)?;
+    system.rhs = ring_rhs;
+    system.initial = ring_mean as f32;
+    let hu = backend.solve_laplacian(&system, DOME_BUDGET)?;
+    let mut slope_rhs = vec![0f32; points.len()];
+    for c in &contacts {
+        if let Some((ox, oy)) = c.outer {
+            let slope = ((u(c.ring.0, c.ring.1) - u(ox, oy)) / 2.).max(0.);
+            slope_rhs[c.row] += slope / tau[c.row].max(1e-9);
+        }
+    }
+    system.rhs = slope_rhs;
+    system.initial = 0.;
+    let hk = backend.solve_laplacian(&system, DOME_BUDGET)?;
+    let mut predict = minimum.data.clone();
+    for (i, &(x, y)) in points.iter().enumerate() {
+        let lift = (hu[i] + hk[i] * tau[i] - u(x, y)).max(0.);
+        let rise = (settings.dome_strength * lift).min(settings.dome_max_stops);
+        let j = minimum.index(x, y);
+        predict[j] = minimum.data[j] * rise.exp2();
+    }
+    ensure!(
+        predict.par_iter().all(|v| v.is_finite()),
+        "nonfinite rhi tone dome"
+    );
+    Ok(Some(predict))
 }
 
 /// Admission bound for the decoded CFA, before allocating MIN or any graph.
@@ -719,7 +1130,18 @@ fn assemble(
 /// solve overlaps the next field's assembly, so reserve the two largest
 /// fields. This is host reservation accounting; the Vulkan backend also
 /// enforces its GPU cap.
-pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
+///
+/// Options add: a per-row start (4 bytes per unknown); concurrent dense
+/// exact solves (one `exact_max`^2 f64 matrix per worker); and the dome, which
+/// runs before the fields and keeps a second windowed MIN for the prediction.
+/// Its core photosites are all clipped, so their count is bounded by the
+/// clipped samples, and its hierarchy by the same per-level rule on the
+/// full-resolution window.
+pub(crate) fn scratch_bytes(
+    image: &BayerImage<Linear>,
+    clipping: [f32; 3],
+    settings: Settings,
+) -> Result<usize> {
     ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
         "invalid rhi sensor clipping levels"
@@ -729,6 +1151,11 @@ pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> R
     let clipped = summarize(&view, clipping.map(|v| START * v));
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
         return Ok(0);
+    };
+    let start = if settings.start == Start::Component {
+        4
+    } else {
+        0
     };
     let mut fields = [0usize; 3];
     for (c, clipped) in clipped.iter().enumerate() {
@@ -767,18 +1194,54 @@ pub(crate) fn scratch_bytes(image: &BayerImage<Linear>, clipping: [f32; 3]) -> R
         let index = window.width().div_ceil(2) * rows * 4;
         fields[c] = levels
             .checked_mul(80)
-            .and_then(|v| v.checked_add(u.checked_mul(192)?))
+            .and_then(|v| v.checked_add(u.checked_mul(192 + start)?))
             .and_then(|v| v.checked_add(grid))
             .and_then(|v| v.checked_add(index))
             .context("rhi scratch overflow")?;
     }
     fields.sort_unstable();
-    let window = union.grow(REACH, w, h);
+    let dome = settings.dome_strength > 0.;
+    let window = union.grow(if dome { DOME_REACH } else { REACH }, w, h);
+    let area = window.width() * window.height();
+    let mut solve = fields[1]
+        .checked_add(fields[2])
+        .context("rhi scratch overflow")?;
+    if dome {
+        // Index map over the window, plus per core photosite: point, guide
+        // contacts, three solutions and rows, as for a field's unknowns.
+        let core: usize = clipped.iter().map(|c| c.count).sum();
+        let (mut lw, mut lh) = (window.width(), window.height());
+        let mut n = core;
+        let mut levels = n;
+        while n > laplacian::TERMINAL_ROWS {
+            lw = lw.div_ceil(2);
+            lh = lh.div_ceil(2);
+            n = core.min(lw.checked_mul(lh).context("rhi dome bound overflow")?);
+            levels = levels.checked_add(n).context("rhi dome bound overflow")?;
+        }
+        let dome = levels
+            .checked_mul(80)
+            .and_then(|v| v.checked_add(core.checked_mul(192)?))
+            .and_then(|v| v.checked_add(area.checked_mul(4)?))
+            .and_then(|v| {
+                v.checked_add(
+                    Hierarchy::grid_cells(window.width(), window.height()).checked_mul(4)?,
+                )
+            })
+            .context("rhi dome bound overflow")?;
+        // The dome finishes before the fields start; its predicted MIN stays.
+        solve = solve
+            .max(dome)
+            .checked_add(area * 4)
+            .context("rhi scratch overflow")?;
+    }
+    let exact = rayon::current_num_threads()
+        .checked_mul(settings.exact_max * settings.exact_max * 8)
+        .context("rhi scratch overflow")?;
     // MIN is 4 bytes per windowed pixel. Small terminal matrices fit in 1 MiB.
-    (window.width() * window.height())
-        .checked_mul(4)
-        .and_then(|v| v.checked_add(fields[1]))
-        .and_then(|v| v.checked_add(fields[2]))
+    area.checked_mul(4)
+        .and_then(|v| v.checked_add(solve))
+        .and_then(|v| v.checked_add(exact))
         .and_then(|v| v.checked_add(1024 * 1024))
         .context("rhi scratch overflow")
 }
@@ -803,9 +1266,12 @@ mod tests {
                 pattern,
             )
             .unwrap();
-            assert_eq!(scratch_bytes(&clean, [1.; 3]).unwrap(), 0);
+            assert_eq!(
+                scratch_bytes(&clean, [1.; 3], Settings::ORIGINAL).unwrap(),
+                0
+            );
             let sparse = sparse(size, pattern);
-            let bound = scratch_bytes(&sparse, [1.; 3]).unwrap();
+            let bound = scratch_bytes(&sparse, [1.; 3], Settings::ORIGINAL).unwrap();
             assert!(bound < size.pixels() * 192);
             // Both resident hierarchies and MIN must fit the admission bound
             // even when sparse levels shrink slowly.
@@ -822,7 +1288,7 @@ mod tests {
                 pattern,
             )
             .unwrap();
-            let bound = scratch_bytes(&block, [1.; 3]).unwrap();
+            let bound = scratch_bytes(&block, [1.; 3], Settings::ORIGINAL).unwrap();
             let resident = resident(&block);
             assert!(
                 resident < bound && bound < 3 * resident,
@@ -841,17 +1307,180 @@ mod tests {
         let minimum = Minimum::new(&view, full);
         let mut fields: Vec<usize> = (0..3)
             .map(|color| {
-                let Some(field) = assemble(&view, &minimum, [0.96; 3], color, 0.01, full).unwrap()
+                let Some(field) =
+                    assemble(&view, &minimum, [0.96; 3], color, Settings::ORIGINAL, full).unwrap()
                 else {
                     return 0;
                 };
                 let lattice = Lattice::new(&view, color, full);
-                let h = &field.system;
+                let h = field.system.as_ref().unwrap();
                 80 * h.rows() + 192 * h.rhs.len() + 4 * lattice.pitch * lattice.rows
             })
             .collect();
         fields.sort_unstable();
         4 * view.w * view.h + fields[1] + fields[2]
+    }
+    /// Colored, varying background; many small clipped lights of different
+    /// colors and one large one.
+    fn lights(size: Size, pattern: BayerPattern) -> BayerImage<Linear> {
+        BayerImage::<Linear>::new(
+            Plane::from_fn(size, |x, y| {
+                let c = pattern.channel(x, y);
+                let (fx, fy) = (x as f32, y as f32);
+                let base = 0.25 + 0.12 * (0.07 * fx + c as f32).sin() * (0.05 * fy).cos();
+                let tint = [1., 0.8, 0.6][c] + 0.3 * ((fx / 37.).floor() + c as f32).sin().abs();
+                let small = x % 37 < 7 && y % 31 < 6;
+                let large = (60..130).contains(&x) && (50..95).contains(&y);
+                let gain = if small || large { 6. } else { 1. };
+                (base * tint * gain).min(1.)
+            }),
+            pattern,
+        )
+        .unwrap()
+    }
+    fn develop(image: &BayerImage<Linear>, settings: Settings) -> Vec<f32> {
+        let mut out = BayerImage::<Linear>::new(
+            Plane::new(image.size(), image.samples().to_vec()).unwrap(),
+            image.pattern,
+        )
+        .unwrap();
+        restore(&mut out, [1.; 3], &crate::backend::CpuBackend, settings).unwrap();
+        out.samples().to_vec()
+    }
+    fn relative(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs() / b.abs().max(1e-3))
+            .fold(0f32, f32::max)
+    }
+    const CONVERGED: Settings = Settings {
+        max_iterations: 500,
+        tolerance: 1e-7,
+        ..Settings::ORIGINAL
+    };
+    #[test]
+    fn exact_regions_and_component_starts_converge_to_the_same_answer() {
+        let size = Size::new(211, 157).unwrap();
+        for pattern in BayerPattern::ALL {
+            let image = lights(size, pattern);
+            let converged = develop(&image, CONVERGED);
+            // Every region solved exactly (the large one has under 4096 unknowns).
+            let exact = develop(
+                &image,
+                Settings {
+                    exact_max: 4096,
+                    ..Settings::ORIGINAL
+                },
+            );
+            assert!(relative(&exact, &converged) < 1e-4, "{pattern:?}");
+            // The start does not change a converged answer.
+            let component = develop(
+                &image,
+                Settings {
+                    start: Start::Component,
+                    ..CONVERGED
+                },
+            );
+            assert!(relative(&component, &converged) < 1e-4, "{pattern:?}");
+            // Under the cap, the defaults are at least as close to it as the
+            // original global start without exact regions.
+            let error = |s: Settings| {
+                let out = develop(&image, s);
+                out.iter()
+                    .zip(&converged)
+                    .map(|(a, b)| f64::from((a - b).abs()))
+                    .sum::<f64>()
+            };
+            for max_iterations in [1, 8] {
+                let new = error(Settings {
+                    max_iterations,
+                    ..Settings::DEFAULT
+                });
+                let old = error(Settings {
+                    max_iterations,
+                    ..Settings::ORIGINAL
+                });
+                assert!(
+                    new <= old,
+                    "{pattern:?} cap {max_iterations}: {new} > {old}"
+                );
+            }
+            // Measured samples below the threshold are never touched.
+            for (a, b) in image
+                .samples()
+                .iter()
+                .zip(develop(&image, Settings::DEFAULT))
+            {
+                if *a <= 0.96 {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+    }
+    #[test]
+    fn tone_dome_continues_the_slope_of_a_clipped_disc_and_respects_its_cap() {
+        // A neutral light, log2 brightness 1 - (r / 20)^2: every channel clips
+        // inside r = 20, where the truth rises to 2 at the centre.
+        let size = Size::new(96, 80).unwrap();
+        let (cx, cy) = (47.5, 39.5);
+        let truth = |x: usize, y: usize| {
+            let r2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+            (1. - r2 / 400.).exp2()
+        };
+        for pattern in BayerPattern::ALL {
+            let image = BayerImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| truth(x, y).min(1.)),
+                pattern,
+            )
+            .unwrap();
+            let plain = develop(&image, Settings::DEFAULT);
+            let domed = develop(
+                &image,
+                Settings {
+                    dome_strength: 1.,
+                    dome_max_stops: 2.,
+                    ..Settings::DEFAULT
+                },
+            );
+            let centre = |v: &[f32]| v[40 * 96 + 48];
+            assert!(
+                (centre(&plain) - 1.).abs() < 0.02,
+                "{pattern:?} {}",
+                centre(&plain)
+            );
+            let rise = centre(&domed).log2();
+            assert!((0.8..1.25).contains(&rise), "{pattern:?} rise {rise}");
+            for (i, (a, b)) in plain.iter().zip(&domed).enumerate() {
+                // Never lowers, and only changes fully clipped photosites.
+                assert!(b >= a, "{pattern:?} {i}");
+                if b > a {
+                    assert!(image.samples()[i] > 0.96, "{pattern:?} {i}");
+                }
+            }
+            let capped = develop(
+                &image,
+                Settings {
+                    dome_strength: 1.,
+                    dome_max_stops: 0.25,
+                    ..Settings::DEFAULT
+                },
+            );
+            assert!(
+                capped
+                    .iter()
+                    .zip(&plain)
+                    .all(|(c, p)| *c <= p * 0.25f32.exp2() * 1.0001)
+            );
+            // Off is exactly the default.
+            let off = develop(
+                &image,
+                Settings {
+                    dome_strength: 0.,
+                    ..Settings::DEFAULT
+                },
+            );
+            assert_eq!(off, plain);
+        }
     }
     #[test]
     fn windowed_min_and_fields_match_full_frame_evaluation() {
@@ -896,18 +1525,28 @@ mod tests {
                 let windowed = Minimum::new(&view, union.unwrap().grow(REACH, w, h));
                 for (color, clipped) in clipped.iter().enumerate() {
                     let window = clipped.extent.unwrap().grow(REACH, w, h);
-                    let a = assemble(&view, &dense, thresholds, color, 0.01, full).unwrap();
-                    let b = assemble(&view, &windowed, thresholds, color, 0.01, window).unwrap();
+                    let a = assemble(&view, &dense, thresholds, color, Settings::ORIGINAL, full)
+                        .unwrap();
+                    let b = assemble(
+                        &view,
+                        &windowed,
+                        thresholds,
+                        color,
+                        Settings::ORIGINAL,
+                        window,
+                    )
+                    .unwrap();
                     let (Some(a), Some(b)) = (a, b) else {
                         panic!("{pattern:?} {w}x{h} color {color} has no field");
                     };
                     assert_eq!(a.pixels, b.pixels);
-                    assert_eq!(a.system.offsets, b.system.offsets);
+                    let (a, b) = (a.system.unwrap(), b.system.unwrap());
+                    assert_eq!(a.offsets, b.offsets);
                     let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-                    assert_eq!(bits(&a.system.diagonal), bits(&b.system.diagonal));
-                    assert_eq!(bits(&a.system.rhs), bits(&b.system.rhs));
-                    assert_eq!(a.system.column, b.system.column);
-                    assert_eq!(a.system.initial.to_bits(), b.system.initial.to_bits());
+                    assert_eq!(bits(&a.diagonal), bits(&b.diagonal));
+                    assert_eq!(bits(&a.rhs), bits(&b.rhs));
+                    assert_eq!(a.column, b.column);
+                    assert_eq!(a.initial.to_bits(), b.initial.to_bits());
                 }
             }
         }
