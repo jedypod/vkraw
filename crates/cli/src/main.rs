@@ -116,20 +116,12 @@ struct Cli {
     highlight_exact_max: Option<usize>,
     #[arg(
         long,
-        value_name = "STRENGTH",
-        conflicts_with = "cfa",
-        help_heading = "Color",
-        help = "RHI tone dome: where every channel clipped, continue the brightness slope inward instead of a flat plateau, scaled by STRENGTH in [0, 4]; default 0 (off), 0.5 is a good start"
-    )]
-    highlight_dome: Option<f32>,
-    #[arg(
-        long,
         value_name = "STOPS",
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Largest RHI tone dome rise in stops, in (0, 8]; default 1"
+        help = "RHI tone dome: where every channel clipped, continue the brightness slope inward as a smooth dome instead of a flat plateau. Each clipped area keeps its natural dome shape, scaled down if its peak would exceed STOPS above the clip level, in [0, 8]; default 0 (off), 2 is a good starting value"
     )]
-    highlight_dome_cap: Option<f32>,
+    highlight_dome: Option<f32>,
     #[arg(
         short = 'g',
         long,
@@ -194,8 +186,7 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
                 && c.highlight_edge_floor.is_none()
                 && c.highlight_start.is_none()
                 && c.highlight_exact_max.is_none()
-                && c.highlight_dome.is_none()
-                && c.highlight_dome_cap.is_none()),
+                && c.highlight_dome.is_none()),
         "highlight settings require --highlight rhi"
     );
     let defaults = highlight::rhi::Settings::default();
@@ -209,8 +200,7 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
             None => defaults.start,
         },
         exact_max: c.highlight_exact_max.unwrap_or(defaults.exact_max),
-        dome_strength: c.highlight_dome.unwrap_or(defaults.dome_strength),
-        dome_max_stops: c.highlight_dome_cap.unwrap_or(defaults.dome_max_stops),
+        dome_peak: c.highlight_dome.unwrap_or(defaults.dome_peak),
     };
     settings.validate()?;
     Ok(settings)
@@ -835,7 +825,7 @@ mod tests {
         assert_eq!(settings.edge_floor, 0.01);
         assert_eq!(settings.start, highlight::rhi::Start::Component);
         assert_eq!(settings.exact_max, 256);
-        assert_eq!(settings.dome_strength, 0.);
+        assert_eq!(settings.dome_peak, 0.);
         let cli = Cli::try_parse_from([
             "vkraw",
             "--highlight-iterations",

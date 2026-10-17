@@ -52,12 +52,11 @@ pub struct Settings {
     /// Clipped regions with at most this many unknowns are solved exactly
     /// (dense Cholesky) instead of by capped multigrid-PCG; 0 disables.
     pub exact_max: usize,
-    /// Tone dome strength in cores where MIN itself is clipped; 0 disables.
-    /// It continues MIN's outward slope inward instead of a flat plateau,
-    /// which invents tone: opt-in.
-    pub dome_strength: f32,
-    /// Largest tone dome rise, in stops.
-    pub dome_max_stops: f32,
+    /// Tone dome peak in stops above the clip; 0 disables. In cores where
+    /// MIN itself is clipped, MIN's outward slope continues inward instead of
+    /// a flat plateau; each core keeps that natural shape, scaled down as a
+    /// whole if it would rise higher than this. Invents tone: opt-in.
+    pub dome_peak: f32,
 }
 impl Settings {
     pub const DEFAULT: Self = Self {
@@ -66,8 +65,7 @@ impl Settings {
         edge_floor: 0.01,
         start: Start::Component,
         exact_max: 256,
-        dome_strength: 0.,
-        dome_max_stops: 1.,
+        dome_peak: 0.,
     };
     /// The original model: 8 iterations, global start, no exact solves, no dome.
     pub const ORIGINAL: Self = Self {
@@ -95,14 +93,8 @@ impl Settings {
             "rhi exact region size must be at most {EXACT_LIMIT}"
         );
         ensure!(
-            self.dome_strength.is_finite() && (0. ..=4.).contains(&self.dome_strength),
-            "rhi dome strength must be finite and in [0, 4]"
-        );
-        ensure!(
-            self.dome_max_stops.is_finite()
-                && self.dome_max_stops > 0.
-                && self.dome_max_stops <= 8.,
-            "rhi dome cap must be finite and in (0, 8] stops"
+            self.dome_peak.is_finite() && (0. ..=8.).contains(&self.dome_peak),
+            "rhi dome peak must be finite and in [0, 8] stops"
         );
         Ok(())
     }
@@ -204,12 +196,8 @@ impl HighlightReconstruction for Rhi {
                 self.settings.exact_max.to_string(),
             ),
             (
-                "highlight-dome-strength".into(),
-                self.settings.dome_strength.to_string(),
-            ),
-            (
-                "highlight-dome-max-stops".into(),
-                self.settings.dome_max_stops.to_string(),
+                "highlight-dome-peak".into(),
+                self.settings.dome_peak.to_string(),
             ),
         ]
     }
@@ -545,7 +533,7 @@ fn restore(
     // Keep the full parallel stencil, but only inside the clipped extent: a
     // rectangle costs no marking, unlike rejected sparse support evaluation.
     // The dome also reads its ring and slope sample, one pixel further out.
-    let reach = if settings.dome_strength > 0. {
+    let reach = if settings.dome_peak > 0. {
         DOME_REACH
     } else {
         REACH
@@ -973,7 +961,7 @@ fn dome(
     settings: Settings,
     backend: &dyn ComputeBackend,
 ) -> Result<Option<Vec<f32>>> {
-    if settings.dome_strength <= 0. {
+    if settings.dome_peak <= 0. {
         return Ok(None);
     }
     let window = minimum.window;
@@ -998,6 +986,8 @@ fn dome(
             }
         });
     let mut points: Vec<(usize, usize)> = Vec::new();
+    // Each kept core occupies a contiguous range of points.
+    let mut cores: Vec<std::ops::Range<usize>> = Vec::new();
     let mut queue = Vec::new();
     for y in window.y[0]..=window.y[1] {
         for x in window.x[0]..=window.x[1] {
@@ -1028,6 +1018,7 @@ fn dome(
                 }
             }
             // A core without a ring (the whole frame clipped) has no slope.
+            let first = points.len();
             for &(x, y) in &queue {
                 index[minimum.index(x, y)] = if ring {
                     points.push((x, y));
@@ -1035,6 +1026,9 @@ fn dome(
                 } else {
                     -4
                 };
+            }
+            if ring {
+                cores.push(first..points.len());
             }
         }
     }
@@ -1100,12 +1094,26 @@ fn dome(
     system.rhs = slope_rhs;
     system.initial = 0.;
     let hk = backend.solve_laplacian(&system, DOME_BUDGET)?;
+    // Natural dome per core, scaled as a whole so its peak is at most
+    // `dome_peak`: smooth everywhere, no flat top.
+    let natural: Vec<f32> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y))| (hu[i] + hk[i] * tau[i] - u(x, y)).max(0.))
+        .collect();
     let mut predict = minimum.data.clone();
-    for (i, &(x, y)) in points.iter().enumerate() {
-        let lift = (hu[i] + hk[i] * tau[i] - u(x, y)).max(0.);
-        let rise = (settings.dome_strength * lift).min(settings.dome_max_stops);
-        let j = minimum.index(x, y);
-        predict[j] = minimum.data[j] * rise.exp2();
+    for core in &cores {
+        let top = natural[core.clone()].iter().copied().fold(0f32, f32::max);
+        let scale = if top > settings.dome_peak {
+            settings.dome_peak / top
+        } else {
+            1.
+        };
+        for i in core.clone() {
+            let (x, y) = points[i];
+            let j = minimum.index(x, y);
+            predict[j] = minimum.data[j] * (natural[i] * scale).exp2();
+        }
     }
     ensure!(
         predict.par_iter().all(|v| v.is_finite()),
@@ -1201,7 +1209,7 @@ pub(crate) fn scratch_bytes(
             .context("rhi scratch overflow")?;
     }
     fields.sort_unstable();
-    let dome = settings.dome_strength > 0.;
+    let dome = settings.dome_peak > 0.;
     let window = union.grow(if dome { DOME_REACH } else { REACH }, w, h);
     let area = window.width() * window.height();
     let mut solve = fields[1]
@@ -1419,7 +1427,7 @@ mod tests {
         }
     }
     #[test]
-    fn tone_dome_continues_the_slope_of_a_clipped_disc_and_respects_its_cap() {
+    fn tone_dome_continues_the_slope_of_a_clipped_disc_and_scales_to_its_peak() {
         // A neutral light, log2 brightness 1 - (r / 20)^2: every channel clips
         // inside r = 20, where the truth rises to 2 at the centre.
         let size = Size::new(96, 80).unwrap();
@@ -1435,11 +1443,11 @@ mod tests {
             )
             .unwrap();
             let plain = develop(&image, Settings::DEFAULT);
+            // A 2-stop peak leaves this disc's natural dome (about 1 stop) unscaled.
             let domed = develop(
                 &image,
                 Settings {
-                    dome_strength: 1.,
-                    dome_max_stops: 2.,
+                    dome_peak: 2.,
                     ..Settings::DEFAULT
                 },
             );
@@ -1458,25 +1466,30 @@ mod tests {
                     assert!(image.samples()[i] > 0.96, "{pattern:?} {i}");
                 }
             }
-            let capped = develop(
+            // A 0.25-stop peak scales the whole dome: its top lifts by exactly
+            // 0.25 stops, and every photosite by the same fraction of its rise.
+            let scaled = develop(
                 &image,
                 Settings {
-                    dome_strength: 1.,
-                    dome_max_stops: 0.25,
+                    dome_peak: 0.25,
                     ..Settings::DEFAULT
                 },
             );
-            assert!(
-                capped
-                    .iter()
-                    .zip(&plain)
-                    .all(|(c, p)| *c <= p * 0.25f32.exp2() * 1.0001)
-            );
+            let lift = |v: &[f32]| -> Vec<f32> {
+                v.iter().zip(&plain).map(|(a, p)| (a / p).log2()).collect()
+            };
+            let (full, small) = (lift(&domed), lift(&scaled));
+            let top = small.iter().copied().fold(0f32, f32::max);
+            assert!((top - 0.25).abs() < 0.01, "{pattern:?} top {top}");
+            let fraction = 0.25 / full.iter().copied().fold(0f32, f32::max);
+            for (f, s) in full.iter().zip(&small) {
+                assert!((s - f * fraction).abs() < 0.01, "{pattern:?} {f} {s}");
+            }
             // Off is exactly the default.
             let off = develop(
                 &image,
                 Settings {
-                    dome_strength: 0.,
+                    dome_peak: 0.,
                     ..Settings::DEFAULT
                 },
             );

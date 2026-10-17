@@ -31,11 +31,11 @@ fn rhi_actual_device_matches_cpu_and_preserves_measured_samples() {
         });
         let raw = BayerImage::<Linear>::new(plane, pattern).unwrap();
         // Defaults (per-component start, exact small regions) and the tone dome.
-        for (max_iterations, dome_strength) in [(0, 0.), (1, 0.), (8, 0.), (20, 0.), (8, 0.5)] {
+        for (max_iterations, dome_peak) in [(0, 0.), (1, 0.), (8, 0.), (20, 0.), (8, 2.)] {
             let settings = Settings {
                 max_iterations,
                 tolerance: 0.0001,
-                dome_strength,
+                dome_peak,
                 ..Settings::default()
             };
             let mut cpu = BayerImage::<Linear>::new(
@@ -62,7 +62,7 @@ fn rhi_actual_device_matches_cpu_and_preserves_measured_samples() {
                 .fold(0f32, f32::max);
             assert!(
                 error < 0.001,
-                "pattern={pattern:?} cap={max_iterations} dome={dome_strength} error={error}"
+                "pattern={pattern:?} cap={max_iterations} dome={dome_peak} error={error}"
             );
             for (a, b) in raw.samples().iter().zip(device.samples()) {
                 if *a <= 0.96 {
@@ -70,7 +70,7 @@ fn rhi_actual_device_matches_cpu_and_preserves_measured_samples() {
                 }
             }
             eprintln!(
-                "RHI_ACTUAL_VULKAN pattern={pattern:?} cap={max_iterations} dome={dome_strength} max_relative_error={error}"
+                "RHI_ACTUAL_VULKAN pattern={pattern:?} cap={max_iterations} dome={dome_peak} max_relative_error={error}"
             );
         }
     }

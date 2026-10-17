@@ -44,20 +44,21 @@ red ones stayed tinted). On five clipped camera frames, the mean distance of the
 for bit. The default budget is 16 iterations (formerly 8); the tolerance still stops
 earlier where it is met.
 
-**Tone dome** (`--highlight-dome STRENGTH`, off by default). Where every channel
+**Tone dome** (`--highlight-dome STOPS`, off by default; 2 is a good starting value). Where every channel
 clipped, MIN itself is flat at the clip level and so is the reconstruction. The
 dome continues log2 MIN's outward slope into such cores: `u = H[u_ring] + H[s/τ]·τ`,
 with `τ` the torsion function of the core (`−∇²τ = 1`, zero on its one-pixel
 ring), `H[·]` harmonic interpolation from the ring and `s` the slope of log2 MIN
 over the two pixels outside the ring. On a disc this is the biharmonic solution
-`a + b·r²`. The rise above the plateau is multiplied by the strength, capped by
-`--highlight-dome-cap` (default 1 stop), and multiplies MIN for the prediction
-only; graph, guide and donors keep plain MIN, so colors are unchanged. A core is
+`a + b·r²`. Each core keeps this natural shape; a core whose dome would rise
+higher than STOPS above the clip is scaled down as a whole so its peak is exactly
+STOPS, so the dome stays smooth (no flat top). The rise multiplies MIN for the
+prediction only; graph, guide and donors keep plain MIN, so colors are unchanged. A core is
 a photosite whose MIN reaches `0.96 ×` the lowest clipping level and which is
 itself clipped. Its three Poisson/Laplace solves run on the same backend as the
 fields, without the ratio solves' divergence guard. The dome invents tone: it
 suits rounded light sources; on hard-edged flat lights it follows the Bayer-softened
-edge of MIN. 0.5 is a good start.
+edge of MIN.
 
 The production edge floor defaults to **0.01**, as requested after testing;
 the captured Nuke reference uses 0.02 and predates the lower bound. Set `--highlight-edge-floor 0.02` to
@@ -120,8 +121,7 @@ the analysis. Timing is excluded from EXR metadata to keep it reproducible.
 vkraw frame.CR2                         # rhi, up to 16 steps, .0001
 vkraw frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
 vkraw frame.CR2 --highlight-edge-floor 0.02
-vkraw frame.CR2 --highlight-dome 0.5     # tone dome in fully clipped cores, 1-stop cap
-vkraw frame.CR2 --highlight-dome 1 --highlight-dome-cap 2
+vkraw frame.CR2 --highlight-dome 2       # tone dome in fully clipped cores, peak at most 2 stops
 vkraw frame.CR2 --highlight-iterations 8 --highlight-start global --highlight-exact-max 0   # previous model
 vkraw frame.CR2 --backend cpu            # same model, float32 CPU solve
 ```
@@ -130,7 +130,7 @@ Library callers set `DevelopOptions.highlight` to
 `Arc::new(Rhi { settings })` (`rhi::Settings`); `highlight::lookup`
 returns registered methods with default settings. Methods record their own
 settings in EXR metadata (`highlight-start`, `highlight-exact-max`,
-`highlight-dome-strength`, `highlight-dome-max-stops` as well). Iteration cap,
+`highlight-dome-peak` as well). Iteration cap,
 tolerance, minimum edge conductance, start, exact region size and the dome are
 exposed RHI controls; median, dilation, donor rejection, interior attraction,
 independent-green and edge-aware MIN paths are intentionally absent (edge-gated

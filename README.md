@@ -240,9 +240,10 @@ apply only to RHI. `--highlight-edge-floor` sets its minimum edge
 conductance (default 0.01; valid range greater than zero through one).
 Each clipped region's solve starts at its own donor mean and regions of at most
 256 unknowns are solved exactly (`--highlight-iterations 8 --highlight-start global
---highlight-exact-max 0` restore the previous model). `--highlight-dome 0.5`
+--highlight-exact-max 0` restore the previous model). `--highlight-dome STOPS`
 optionally continues the brightness slope into areas where every channel clipped,
-capped by `--highlight-dome-cap` (default 1 stop); it is off by default.
+as a smooth dome whose peak is at most STOPS above the clip level; it is off by
+default, and 2 is a good starting value.
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 
