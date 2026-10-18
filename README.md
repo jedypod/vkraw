@@ -321,6 +321,14 @@ level 4. A bare `--cfa` must follow the inputs (or be written `--cfa=N`), since
 a following path would otherwise be read as its value. Algorithm, demosaic transfer
 and highlight switches conflict with `--cfa`, and no GPU is initialized.
 
+`--cfa-layout RGGB|GRBG|GBRG|BGGR` conforms every CFA export to one Bayer layout,
+whatever the camera's. After the crop is chosen, up to one photosite is dropped
+from each edge so that the oriented output starts with the requested pattern;
+samples are never resampled or shifted. Of the trims that match, the one keeping
+the most photosites is used. The `cfa-layout` metadata records the layout and the
+crop it was trimmed from, and `output-crop` the final crop. It has no effect on
+sources stored already demosaiced.
+
 EXR output defaults to **half-float storage**, independently of float32 processing.
 `--sample-type float` selects float32 channels. Nonfinite samples and half-float
 overflow are rejected. Compression defaults to lossless **ZIPS** for RGB and

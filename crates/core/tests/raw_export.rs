@@ -29,6 +29,46 @@ impl ComputeBackend for UnusedBackend {
     }
 }
 #[test]
+fn cfa_layout_crops_the_oriented_output_to_the_requested_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("fixture.DNG");
+    std::fs::write(&source, dng::fixture()).unwrap();
+    for crop in [CropMode::Full, CropMode::ActiveArea] {
+        for layout in BayerPattern::ALL {
+            let mut raw = raw::load(&source).unwrap();
+            let expected = raw.mosaic.samples().to_vec();
+            raw.metadata.as_shot_gains = None;
+            raw.metadata.tags.clear();
+            let options = DevelopOptions {
+                cfa: Some(CfaMode::Normalized),
+                cfa_layout: Some(layout),
+                white_balance: WhiteBalance::None,
+                crop,
+                ..Default::default()
+            };
+            let frame = develop::develop(raw, &options, &UnusedBackend).unwrap();
+            assert_eq!(frame.metadata["cfa-pattern"], layout.name());
+            assert!(frame.metadata["cfa-layout"].starts_with(layout.name()));
+            let DevelopedPixels::Bayer { plane, pattern, .. } = frame.pixels else {
+                panic!("expected Bayer")
+            };
+            // Only the crop changes; samples are never resampled.
+            assert_eq!(plane.data(), expected);
+            let size = Size::new(frame.crop.width, frame.crop.height).unwrap();
+            let out = frame.orientation.output_size(size);
+            for y in 0..out.height {
+                for x in 0..out.width {
+                    let (sx, sy) = frame.orientation.source_pixel(x, y, size);
+                    assert_eq!(
+                        pattern.channel(sx + frame.crop.x, sy + frame.crop.y),
+                        layout.channel(x, y)
+                    );
+                }
+            }
+        }
+    }
+}
+#[test]
 fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("fixture.DNG");

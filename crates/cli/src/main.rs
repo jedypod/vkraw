@@ -10,6 +10,7 @@ use vkraw_core::{
     develop::{CfaMode, CropMode, DevelopOptions},
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
     highlight,
+    image::BayerPattern,
     scheduling::{self, ScheduleOptions},
     transfer,
 };
@@ -136,6 +137,10 @@ struct Cli {
         help_heading = "CFA export",
         help="Write the undemosaiced sensor mosaic instead: each photosite is stored in its own color's channel and the other two are zero. Crop and orientation apply as usual. N chooses how much processing is applied:\n  1  raw sensor levels, divided by the white level (black level kept)\n  2  black-subtracted and normalized so white is 1 (default)\n  3  as 2, plus white balance (-w, -t)\n  4  as 3, plus gamut conversion (-g)\nWrite --cfa=N when it comes before the inputs")]
     cfa: Option<CfaMode>,
+    #[arg(long, value_name = "LAYOUT", requires = "cfa", value_parser = cfa_layout,
+        help_heading = "CFA export",
+        help = "Conform every --cfa output to this Bayer layout: RGGB, GRBG, GBRG or BGGR. Up to one photosite is cropped from each edge, after orientation is taken into account; samples are never resampled")]
+    cfa_layout: Option<BayerPattern>,
     #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())),
         help_heading = "EXR",
         help="Compression; dwaa is lossy, the others are lossless")]
@@ -235,6 +240,7 @@ fn convert(c: Cli) -> Result<()> {
     let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
     let options = DevelopOptions {
         cfa: c.cfa,
+        cfa_layout: c.cfa_layout,
         algorithm: algorithms::lookup(&c.algorithm)?,
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
@@ -393,6 +399,12 @@ fn batch_summary(report: &scheduling::BatchReport, skipped: usize, budget: usize
         }
     }
     text
+}
+fn cfa_layout(s: &str) -> Result<BayerPattern, String> {
+    BayerPattern::ALL
+        .into_iter()
+        .find(|p| p.name().eq_ignore_ascii_case(s))
+        .ok_or_else(|| format!("expected RGGB, GRBG, GBRG or BGGR, got '{s}'"))
 }
 fn cfa_mode(s: &str) -> Result<CfaMode, String> {
     s.parse()
@@ -802,6 +814,15 @@ mod tests {
         let balanced =
             Cli::try_parse_from(["vkraw", "--cfa=3", "-w", "5600k", "frame.DNG"]).unwrap();
         assert!(balanced.white_balance.is_some());
+        for (value, layout) in [("RGGB", BayerPattern::Rggb), ("bggr", BayerPattern::Bggr)] {
+            let cli = Cli::try_parse_from(["vkraw", "--cfa", "--cfa-layout", value, "frame.DNG"])
+                .unwrap();
+            assert_eq!(cli.cfa_layout, Some(layout));
+        }
+        assert!(Cli::try_parse_from(["vkraw", "--cfa-layout", "RGGB", "frame.DNG"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vkraw", "--cfa", "--cfa-layout", "RGBG", "frame.DNG"]).is_err()
+        );
     }
 
     #[test]

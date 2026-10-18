@@ -71,6 +71,8 @@ impl CfaMode {
 pub struct DevelopOptions {
     /// Export the CFA instead of demosaicing.
     pub cfa: Option<CfaMode>,
+    /// Trim a CFA export's crop so its output starts with this pattern.
+    pub cfa_layout: Option<BayerPattern>,
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
@@ -83,6 +85,7 @@ impl Default for DevelopOptions {
     fn default() -> Self {
         Self {
             cfa: None,
+            cfa_layout: None,
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
@@ -190,6 +193,11 @@ pub(crate) fn develop_prepared(
         frame.crop,
     )?;
     if let Some(mode) = options.cfa {
+        let source_crop = crop;
+        let crop = match options.cfa_layout {
+            Some(layout) => conform_crop(crop, frame.mosaic.pattern, frame.orientation, layout)?,
+            None => crop,
+        };
         let CfaColor {
             balanced,
             gains,
@@ -272,6 +280,15 @@ pub(crate) fn develop_prepared(
             ("source-active-area", format!("{:?}", frame.active_area)),
             ("output-crop-mode", options.crop.name().into()),
             ("output-crop", format!("{crop:?}")),
+            (
+                "cfa-layout",
+                match options.cfa_layout {
+                    Some(layout) => {
+                        format!("{} enforced; trimmed from {source_crop:?}", layout.name())
+                    }
+                    None => "source".into(),
+                },
+            ),
             (
                 "raw-linearization",
                 if mode == CfaMode::Raw {
@@ -468,6 +485,12 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
                 mode as u8 + 1,
                 mode.name()
             ));
+            if let Some(layout) = options.cfa_layout {
+                warnings.push(format!(
+                    "source is stored demosaiced; --cfa-layout {} has no effect",
+                    layout.name()
+                ));
+            }
             let color = cfa_color(mode, &frame.metadata, options)?;
             (
                 color.gains,
@@ -607,6 +630,37 @@ fn output_crop(mode: CropMode, size: Size, active: Rect, default: Rect) -> Resul
     Ok(crop)
 }
 
+/// Shrink `crop` by at most one photosite per edge so the oriented output
+/// begins with `layout`. Samples are only dropped, never resampled; of the
+/// matching trims, the one keeping the most photosites wins.
+fn conform_crop(
+    crop: Rect,
+    pattern: BayerPattern,
+    orientation: Orientation,
+    layout: BayerPattern,
+) -> Result<Rect> {
+    (0..16)
+        .filter_map(|bits: usize| {
+            let [left, top, right, bottom] = std::array::from_fn(|i| (bits >> i) & 1);
+            let trimmed = Rect {
+                x: crop.x + left,
+                y: crop.y + top,
+                width: crop.width.checked_sub(left + right)?,
+                height: crop.height.checked_sub(top + bottom)?,
+            };
+            let size = Size::new(trimmed.width, trimmed.height).ok()?;
+            (trimmed.width >= 2
+                && trimmed.height >= 2
+                && pattern
+                    .shifted(trimmed.x, trimmed.y)
+                    .oriented(orientation, size)
+                    == layout)
+                .then_some(trimmed)
+        })
+        .max_by_key(|r| (r.width * r.height, std::cmp::Reverse((r.x, r.y))))
+        .ok_or_else(|| anyhow::anyhow!("crop is too small to conform to {}", layout.name()))
+}
+
 struct CfaColor {
     balanced: bool,
     gains: [f32; 3],
@@ -673,5 +727,57 @@ fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
     );
     if let Some(primaries) = gamut.chromaticities() {
         metadata.insert("camera-gamut_primaries".into(), numbers(primaries));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conformed_crops_trim_at_most_one_photosite_per_edge() {
+        for pattern in BayerPattern::ALL {
+            for orientation in (1..=8).map(Orientation) {
+                for (x, y, width, height) in
+                    [(0, 0, 6, 4), (1, 0, 5, 4), (3, 1, 7, 5), (2, 3, 4, 7)]
+                {
+                    let crop = Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    };
+                    for layout in BayerPattern::ALL {
+                        let r = conform_crop(crop, pattern, orientation, layout).unwrap();
+                        let size = Size::new(r.width, r.height).unwrap();
+                        assert_eq!(
+                            pattern.shifted(r.x, r.y).oriented(orientation, size),
+                            layout
+                        );
+                        assert!(r.x - crop.x <= 1 && r.y - crop.y <= 1);
+                        assert!(
+                            (crop.x + crop.width) - (r.x + r.width) <= 1
+                                && (crop.y + crop.height) - (r.y + r.height) <= 1
+                        );
+                        if pattern
+                            .shifted(x, y)
+                            .oriented(orientation, Size::new(width, height).unwrap())
+                            == layout
+                        {
+                            assert_eq!(r, crop);
+                        }
+                    }
+                }
+            }
+        }
+        let tiny = Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        assert!(
+            conform_crop(tiny, BayerPattern::Rggb, Orientation(1), BayerPattern::Bggr).is_err()
+        );
     }
 }
