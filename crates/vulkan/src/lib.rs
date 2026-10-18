@@ -307,13 +307,17 @@ impl VulkanBackend {
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
     fn retained_bytes(&self) -> usize {
-        self.workspace.lock().expect("workspace lock").reserved
-            + self
-                .laplacian
-                .lock()
-                .expect("laplacian pool lock")
-                .as_ref()
-                .map_or(0, laplacian::Pool::bytes)
+        // Drop each guard before taking the other: highlight solves own the
+        // Laplacian pool while reading the demosaic workspace. A single sum
+        // expression would keep the workspace guard alive across both reads.
+        let workspace = self.workspace.lock().expect("workspace lock").reserved;
+        let laplacian = self
+            .laplacian
+            .lock()
+            .expect("laplacian pool lock")
+            .as_ref()
+            .map_or(0, laplacian::Pool::bytes);
+        workspace + laplacian
     }
     fn validate_size(&self, size: Size) -> Result<u64> {
         let bytes = u64::try_from(size.pixels())?
@@ -1866,6 +1870,54 @@ mod tests {
             .unwrap_err();
         assert!(error.downcast_ref::<SampleRangeError>().is_some());
         assert_eq!(auto.name(), "gpu");
+    }
+    #[test]
+    fn cache_accounting_does_not_hold_workspace_while_waiting_for_laplacian() {
+        use std::{sync::mpsc, time::Duration};
+        let gpu = match VulkanBackend::new() {
+            Ok(g) => g,
+            Err(e) => {
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
+                return;
+            }
+        };
+        // A highlight solve owns the Laplacian pool before it reads the
+        // demosaic workspace. Concurrent scheduler accounting must leave that
+        // workspace accessible while it waits for the pool.
+        let pool = gpu.laplacian.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = mpsc::channel();
+            let gpu = &gpu;
+            let reader = scope.spawn(move || {
+                started_tx.send(()).unwrap();
+                gpu.cached_workspace_bytes()
+            });
+            started_rx.recv().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_millis(200);
+            let mut workspace_available = true;
+            let mut blocked_since = None;
+            while std::time::Instant::now() < deadline {
+                if gpu.workspace.try_lock().is_ok() {
+                    blocked_since = None;
+                } else {
+                    // A brief lock for the counter read is fine. A lock held
+                    // while waiting for the pool remains unavailable.
+                    let blocked = blocked_since.get_or_insert_with(std::time::Instant::now);
+                    if blocked.elapsed() >= Duration::from_millis(50) {
+                        workspace_available = false;
+                        break;
+                    }
+                }
+                std::thread::yield_now();
+            }
+            // Release before asserting so a regression fails without hanging.
+            drop(pool);
+            assert_eq!(reader.join().unwrap(), 0);
+            assert!(
+                workspace_available,
+                "cache accounting blocked the highlight workspace"
+            );
+        });
     }
     #[test]
     fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
