@@ -362,10 +362,13 @@ pub(crate) fn develop_prepared(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let start = Instant::now();
-    let bayer_highlights =
-        options
-            .highlight
-            .apply_bayer(&mut frame.mosaic, highlights.clipping, gains, backend)?;
+    let bayer_highlights = options.highlight.apply_bayer_within(
+        &mut frame.mosaic,
+        frame.active_area,
+        highlights.clipping,
+        gains,
+        backend,
+    )?;
     let bayer_highlight_time = start.elapsed() + highlights.time;
     let start = Instant::now();
     let pixel_highlight = if bayer_highlights {

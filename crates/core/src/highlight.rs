@@ -1,7 +1,7 @@
 //! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
 use crate::{
     backend::{ComputeBackend, Parameter, Requirements},
-    image::{BayerImage, BayerPattern, Linear, RgbImage},
+    image::{BayerImage, BayerPattern, Linear, Rect, RgbImage},
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -41,6 +41,19 @@ pub trait HighlightReconstruction: Send + Sync {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// [`Self::apply_bayer`] restricted to `area`, the sensor's active area:
+    /// photosites outside it are not image and must not inform repairs.
+    /// Methods that work per photosite may ignore it.
+    fn apply_bayer_within(
+        &self,
+        image: &mut BayerImage<Linear>,
+        _area: Rect,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> Result<bool> {
+        self.apply_bayer(image, clipping, gains, backend)
+    }
     /// True when admission should measure [`Self::scratch_bytes`] from the
     /// decoded CFA instead of reserving `scratch_bytes_per_pixel` up front.
     fn measures_scratch(&self) -> bool {
@@ -49,6 +62,15 @@ pub trait HighlightReconstruction: Send + Sync {
     /// Bayer-stage host scratch for this decoded frame (`measures_scratch`).
     fn scratch_bytes(&self, _: &BayerImage<Linear>, _: [f32; 3]) -> Result<usize> {
         Ok(0)
+    }
+    /// [`Self::scratch_bytes`] for [`Self::apply_bayer_within`].
+    fn scratch_bytes_within(
+        &self,
+        image: &BayerImage<Linear>,
+        _area: Rect,
+        clipping: [f32; 3],
+    ) -> Result<usize> {
+        self.scratch_bytes(image, clipping)
     }
     /// Method settings recorded in output metadata.
     fn metadata(&self) -> Vec<(String, String)> {

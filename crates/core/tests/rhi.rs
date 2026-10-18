@@ -4,7 +4,7 @@ use vkraw_core::{
         HighlightReconstruction, RHI,
         rhi::{Rhi, Settings},
     },
-    image::{BayerImage, BayerPattern, Linear, Plane, Size},
+    image::{BayerImage, BayerPattern, Linear, Plane, Rect, Size},
 };
 fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> BayerImage<Linear> {
     BayerImage::new(Plane::new(Size::new(w, h).unwrap(), data).unwrap(), pattern).unwrap()
@@ -202,4 +202,82 @@ fn edge_floor_is_positive_and_configurable() {
         );
     }
     assert_eq!(Settings::default().edge_floor, 0.01);
+}
+
+#[test]
+fn only_the_active_area_informs_or_receives_repairs() {
+    // A highlight leaving the active area's right edge, beside a saturated
+    // strip of non-image photosites (as on Canon CR3): the strip must not
+    // join the highlight. Odd offsets exercise the CFA phase mapping.
+    let (w, h) = (53, 37);
+    let area = Rect {
+        x: 3,
+        y: 1,
+        width: 44,
+        height: 33,
+    };
+    for pattern in BayerPattern::ALL {
+        let plane = Plane::from_fn(Size::new(w, h).unwrap(), |x, y| {
+            if x >= area.x + area.width {
+                return 1.;
+            }
+            let c = pattern.channel(x, y) as f32;
+            let sky = 0.3 + 0.1 * c + 0.01 * ((x * 7 + y * 3) % 5) as f32;
+            if x > 30 && (12..24).contains(&y) {
+                (sky * 4.).min(1.)
+            } else {
+                sky
+            }
+        });
+        let full = BayerImage::<Linear>::new(plane, pattern).unwrap();
+        let mut within = BayerImage::<Linear>::new(
+            Plane::new(full.size(), full.samples().to_vec()).unwrap(),
+            pattern,
+        )
+        .unwrap();
+        RHI.apply_bayer_within(&mut within, area, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
+        let mut cropped = BayerImage::<Linear>::new(
+            Plane::from_fn(Size::new(area.width, area.height).unwrap(), |x, y| {
+                full.samples()[(area.y + y) * w + area.x + x]
+            }),
+            pattern.shifted(area.x, area.y),
+        )
+        .unwrap();
+        RHI.apply_bayer(&mut cropped, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                let expected = if (area.x..area.x + area.width).contains(&x)
+                    && (area.y..area.y + area.height).contains(&y)
+                {
+                    cropped.samples()[(y - area.y) * area.width + x - area.x]
+                } else {
+                    full.samples()[p]
+                };
+                assert_eq!(
+                    within.samples()[p].to_bits(),
+                    expected.to_bits(),
+                    "{pattern:?} ({x},{y})"
+                );
+            }
+        }
+        // The highlight was repaired, and the strip would have changed it.
+        assert!(
+            within
+                .samples()
+                .iter()
+                .zip(full.samples())
+                .any(|(a, b)| a > b)
+        );
+        let mut unrestricted = BayerImage::<Linear>::new(
+            Plane::new(full.size(), full.samples().to_vec()).unwrap(),
+            pattern,
+        )
+        .unwrap();
+        RHI.apply_bayer(&mut unrestricted, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
+        assert_ne!(unrestricted.samples(), within.samples(), "{pattern:?}");
+    }
 }

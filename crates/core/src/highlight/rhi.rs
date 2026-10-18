@@ -16,7 +16,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{BayerImage, BayerPattern, Linear, RgbImage},
+    image::{self, BayerImage, BayerPattern, Linear, RgbImage},
     laplacian::{self, Hierarchy, Row},
 };
 use anyhow::{Context, Result, ensure};
@@ -161,10 +161,21 @@ impl HighlightReconstruction for Rhi {
         &self,
         image: &mut BayerImage<Linear>,
         clipping: [f32; 3],
+        gains: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> Result<bool> {
+        let area = image::Rect::full(image.size());
+        self.apply_bayer_within(image, area, clipping, gains, backend)
+    }
+    fn apply_bayer_within(
+        &self,
+        image: &mut BayerImage<Linear>,
+        area: image::Rect,
+        clipping: [f32; 3],
         _: [f32; 3],
         backend: &dyn ComputeBackend,
     ) -> Result<bool> {
-        restore(image, clipping, backend, self.settings)?;
+        restore(image, area, clipping, backend, self.settings)?;
         Ok(true)
     }
     fn measures_scratch(&self) -> bool {
@@ -174,7 +185,20 @@ impl HighlightReconstruction for Rhi {
         true
     }
     fn scratch_bytes(&self, image: &BayerImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
-        scratch_bytes(image, clipping, self.settings)
+        scratch_bytes(
+            image,
+            image::Rect::full(image.size()),
+            clipping,
+            self.settings,
+        )
+    }
+    fn scratch_bytes_within(
+        &self,
+        image: &BayerImage<Linear>,
+        area: image::Rect,
+        clipping: [f32; 3],
+    ) -> Result<usize> {
+        scratch_bytes(image, area, clipping, self.settings)
     }
     fn metadata(&self) -> Vec<(String, String)> {
         vec![
@@ -207,32 +231,49 @@ impl HighlightReconstruction for Rhi {
 // flipping the scalar CFA. BayerPattern is still specified at image top-left.
 // This matters for numerical parity of a deliberately capped multigrid solve:
 // it fixes 2x2 aggregation parity and vertex order. All (x, y) here are in this
-// lower-left frame; only `pixel` maps them to storage.
+// lower-left frame of the image area; only `pixel` maps them to storage.
+//
+// The area is the sensor's active area. Photosites outside it are not image:
+// on some cameras they are a saturated strip, which would join every
+// highlight on that edge into one region and pull its color toward the strip.
 struct View<'a> {
     raw: &'a [f32],
+    /// Storage row length and the area's top-left storage position.
+    stride: usize,
+    left: usize,
+    top: usize,
     w: usize,
     h: usize,
     /// Color of each lower-left phase, `phase[y & 1][x & 1]`.
     phase: [[usize; 2]; 2],
 }
 impl<'a> View<'a> {
-    fn new(image: &'a BayerImage<Linear>) -> Self {
-        let size = image.size();
-        let h = size.height;
+    fn new(image: &'a BayerImage<Linear>, area: image::Rect) -> Self {
+        let (left, top, h) = (area.x, area.y, area.height);
         Self {
             raw: image.samples(),
-            w: size.width,
+            stride: image.size().width,
+            left,
+            top,
+            w: area.width,
             h,
-            // Storage row h - 1 - y has parity (h - 1) ^ y.
+            // Storage row top + h - 1 - y has parity (top + h - 1) ^ y.
             phase: std::array::from_fn(|y| {
-                std::array::from_fn(|x| image.pattern.channel(x, ((h - 1) & 1) ^ y))
+                std::array::from_fn(|x| image.pattern.channel(left + x, ((top + h - 1) & 1) ^ y))
             }),
         }
     }
 }
 impl View<'_> {
     fn pixel(&self, x: usize, y: usize) -> usize {
-        (self.h - 1 - y) * self.w + x
+        (self.top + self.h - 1 - y) * self.stride + self.left + x
+    }
+    /// Inverse of `pixel`.
+    fn position(&self, p: usize) -> (usize, usize) {
+        (
+            p % self.stride - self.left,
+            self.top + self.h - 1 - p / self.stride,
+        )
     }
     fn raw(&self, x: usize, y: usize) -> f32 {
         self.raw[self.pixel(x, y)]
@@ -511,6 +552,7 @@ struct Field {
 
 fn restore(
     image: &mut BayerImage<Linear>,
+    area: image::Rect,
     clipping: [f32; 3],
     backend: &dyn ComputeBackend,
     settings: Settings,
@@ -520,9 +562,10 @@ fn restore(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
         "invalid rhi sensor clipping levels"
     );
+    area.validate(image.size())?;
     let clips = clipping;
     let thresholds = clips.map(|v| START * v);
-    let view = View::new(image);
+    let view = View::new(image, area);
     let clipped = summarize(&view, thresholds);
     // Cheap no-op: do not allocate guide/maps for ordinary unclipped frames.
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
@@ -553,7 +596,7 @@ fn restore(
     let order = [0, 2, 1];
     let mut pending = field(&view, order[0])?;
     for next in order[1..].iter().copied().map(Some).chain([None]) {
-        let view = View::new(image);
+        let view = View::new(image, area);
         let (solved, assembled) = rayon::join(
             || {
                 pending
@@ -567,8 +610,8 @@ fn restore(
             || next.map_or(Ok(None), |color| field(&view, color)),
         );
         if let Some((f, ratios)) = solved? {
-            write(
-                image,
+            let repaired = repair(
+                &view,
                 &minimum,
                 predict.as_deref(),
                 &f,
@@ -576,27 +619,30 @@ fn restore(
                 thresholds,
                 clips,
             )?;
+            let raw = image.plane.data_mut();
+            for (p, v) in repaired {
+                raw[p] = v;
+            }
         }
         pending = assembled?;
     }
     Ok(())
 }
 
-fn write(
-    image: &mut BayerImage<Linear>,
+/// Each solved photosite's storage index and repaired value.
+fn repair(
+    view: &View<'_>,
     minimum: &Minimum,
     predict: Option<&[f32]>,
     field: &Field,
     ratios: &[f32],
     thresholds: [f32; 3],
     clips: [f32; 3],
-) -> Result<()> {
+) -> Result<Vec<(usize, f32)>> {
     ensure!(
         ratios.len() == field.pixels.len(),
         "invalid rhi solve length"
     );
-    let (w, h) = (image.size().width, image.size().height);
-    let raw = image.plane.data_mut();
     let (low, high) = (thresholds[field.color], clips[field.color]);
     let solved: Vec<(usize, f32)> = field
         .pixels
@@ -608,8 +654,8 @@ fn write(
     let results: Vec<f32> = solved
         .par_iter()
         .map(|&(p, q)| {
-            let measured = raw[p];
-            let (x, y) = (p % w, h - 1 - p / w);
+            let measured = view.raw[p];
+            let (x, y) = view.position(p);
             let m = predict.map_or_else(|| minimum.at(x, y), |d| d[minimum.index(x, y)]);
             let prediction = q.max(0.) * m;
             let t = ((measured - low) / (high - low)).clamp(0., 1.);
@@ -621,10 +667,7 @@ fn write(
         results.par_iter().all(|v| v.is_finite()),
         "nonfinite rhi reconstructed sample"
     );
-    for (&(p, _), v) in solved.iter().zip(results) {
-        raw[p] = v;
-    }
-    Ok(())
+    Ok(solved.into_iter().map(|(p, _)| p).zip(results).collect())
 }
 
 fn assemble(
@@ -1148,6 +1191,7 @@ fn dome(
 /// full-resolution window.
 pub(crate) fn scratch_bytes(
     image: &BayerImage<Linear>,
+    area: image::Rect,
     clipping: [f32; 3],
     settings: Settings,
 ) -> Result<usize> {
@@ -1155,7 +1199,8 @@ pub(crate) fn scratch_bytes(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
         "invalid rhi sensor clipping levels"
     );
-    let view = View::new(image);
+    area.validate(image.size())?;
+    let view = View::new(image, area);
     let (w, h) = (view.w, view.h);
     let clipped = summarize(&view, clipping.map(|v| START * v));
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
@@ -1276,11 +1321,18 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                scratch_bytes(&clean, [1.; 3], Settings::ORIGINAL).unwrap(),
+                scratch_bytes(&clean, image::Rect::full(size), [1.; 3], Settings::ORIGINAL)
+                    .unwrap(),
                 0
             );
             let sparse = sparse(size, pattern);
-            let bound = scratch_bytes(&sparse, [1.; 3], Settings::ORIGINAL).unwrap();
+            let bound = scratch_bytes(
+                &sparse,
+                image::Rect::full(size),
+                [1.; 3],
+                Settings::ORIGINAL,
+            )
+            .unwrap();
             assert!(bound < size.pixels() * 192);
             // Both resident hierarchies and MIN must fit the admission bound
             // even when sparse levels shrink slowly.
@@ -1297,7 +1349,8 @@ mod tests {
                 pattern,
             )
             .unwrap();
-            let bound = scratch_bytes(&block, [1.; 3], Settings::ORIGINAL).unwrap();
+            let bound = scratch_bytes(&block, image::Rect::full(size), [1.; 3], Settings::ORIGINAL)
+                .unwrap();
             let resident = resident(&block);
             assert!(
                 resident < bound && bound < 3 * resident,
@@ -1308,7 +1361,7 @@ mod tests {
     /// MIN, each field's phase index and its hierarchy at the documented
     /// per-row costs, for the two largest fields.
     fn resident(image: &BayerImage<Linear>) -> usize {
-        let view = View::new(image);
+        let view = View::new(image, image::Rect::full(image.size()));
         let full = Rect {
             x: [0, view.w - 1],
             y: [0, view.h - 1],
@@ -1353,7 +1406,15 @@ mod tests {
             image.pattern,
         )
         .unwrap();
-        restore(&mut out, [1.; 3], &crate::backend::CpuBackend, settings).unwrap();
+        let area = image::Rect::full(out.size());
+        restore(
+            &mut out,
+            area,
+            [1.; 3],
+            &crate::backend::CpuBackend,
+            settings,
+        )
+        .unwrap();
         out.samples().to_vec()
     }
     fn relative(a: &[f32], b: &[f32]) -> f32 {
@@ -1513,7 +1574,7 @@ mod tests {
                     pattern,
                 )
                 .unwrap();
-                let view = View::new(&image);
+                let view = View::new(&image, image::Rect::full(size));
                 let full = Rect {
                     x: [0, w - 1],
                     y: [0, h - 1],

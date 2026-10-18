@@ -145,11 +145,11 @@ impl<'a> FrameResourcePlan<'a> {
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
         let scratch = if self.options.cfa.is_none() && self.options.highlight.measures_scratch() {
-            Some(
-                self.options
-                    .highlight
-                    .scratch_bytes(&frame.mosaic, clipping)?,
-            )
+            Some(self.options.highlight.scratch_bytes_within(
+                &frame.mosaic,
+                frame.active_area,
+                clipping,
+            )?)
         } else {
             None
         };
