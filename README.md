@@ -329,6 +329,15 @@ the most photosites is used. The `cfa-layout` metadata records the layout and th
 crop it was trimmed from, and `output-crop` the final crop. It has no effect on
 sources stored already demosaiced.
 
+`--cfa-clip-normalize` also divides the export by the sensor clip level estimated
+from the frame (see [docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)), which can sit
+above the level implied by the white level. One divisor, the lowest of the three
+color levels, is used for every site, so the first channel to clip reaches 1 and
+color ratios are kept. Where no plateau is found, a color's level falls back to
+its normalization margin. It is applied before white balance and requires
+`--cfa 2` or above, since level 1 keeps the black level. The divisor is recorded
+in `cfa-clip-normalization` and the estimate in the `highlight-clipping*` metadata.
+
 EXR output defaults to **half-float storage**, independently of float32 processing.
 `--sample-type float` selects float32 channels. Nonfinite samples and half-float
 overflow are rejected. Compression defaults to lossless **ZIPS** for RGB and

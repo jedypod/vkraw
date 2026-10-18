@@ -73,7 +73,8 @@ Before reconstruction, development estimates upper clipping plateaus from the
 normalized, linear CFA inside the active sensor area. This changes only the
 references passed to highlight methods. Normalization, measured samples,
 white balance and CFA exports retain their existing behavior. `--highlight off`
-and `--cfa` skip the estimator.
+and `--cfa` skip the estimator, except that `--cfa --cfa-clip-normalize` runs it
+to divide the export by the lowest estimated reference.
 
 The conservative v1 detector only **raises** normalization-derived references.
 It samples all four Bayer phases every eight sensor pixels and checks 3x3

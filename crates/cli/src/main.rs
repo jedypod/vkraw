@@ -141,6 +141,13 @@ struct Cli {
         help_heading = "CFA export",
         help = "Conform every --cfa output to this Bayer layout: RGGB, GRBG, GBRG or BGGR. Up to one photosite is cropped from each edge, after orientation is taken into account; samples are never resampled")]
     cfa_layout: Option<BayerPattern>,
+    #[arg(
+        long,
+        requires = "cfa",
+        help_heading = "CFA export",
+        help = "Also divide --cfa output by the sensor clip level estimated from the frame (the lowest of the three colors), so the first channel to clip reaches 1. Applied before white balance; requires --cfa 2 or above"
+    )]
+    cfa_clip_normalize: bool,
     #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())),
         help_heading = "EXR",
         help="Compression; dwaa is lossy, the others are lossless")]
@@ -228,6 +235,10 @@ fn convert(c: Cli) -> Result<()> {
             c.gamut == "native" || mode == CfaMode::Gamut,
             "--gamut requires --cfa 4"
         );
+        ensure!(
+            !c.cfa_clip_normalize || mode >= CfaMode::Normalized,
+            "--cfa-clip-normalize requires --cfa 2 or above"
+        );
     }
     let highlight = highlight_method(&c)?;
     let white_balance = white_balance::with_tint(c.white_balance.unwrap_or_default(), c.tint)?;
@@ -241,6 +252,7 @@ fn convert(c: Cli) -> Result<()> {
     let options = DevelopOptions {
         cfa: c.cfa,
         cfa_layout: c.cfa_layout,
+        cfa_clip_normalize: c.cfa_clip_normalize,
         algorithm: algorithms::lookup(&c.algorithm)?,
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
@@ -820,6 +832,12 @@ mod tests {
             assert_eq!(cli.cfa_layout, Some(layout));
         }
         assert!(Cli::try_parse_from(["vkraw", "--cfa-layout", "RGGB", "frame.DNG"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vkraw", "frame.DNG", "--cfa", "--cfa-clip-normalize"])
+                .unwrap()
+                .cfa_clip_normalize
+        );
+        assert!(Cli::try_parse_from(["vkraw", "--cfa-clip-normalize", "frame.DNG"]).is_err());
         assert!(
             Cli::try_parse_from(["vkraw", "--cfa", "--cfa-layout", "RGBG", "frame.DNG"]).is_err()
         );

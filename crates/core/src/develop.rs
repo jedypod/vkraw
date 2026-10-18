@@ -73,6 +73,9 @@ pub struct DevelopOptions {
     pub cfa: Option<CfaMode>,
     /// Trim a CFA export's crop so its output starts with this pattern.
     pub cfa_layout: Option<BayerPattern>,
+    /// Divide a CFA export by the lowest estimated sensor clip level, so the
+    /// first channel to clip reaches 1. Requires a black-subtracted mode.
+    pub cfa_clip_normalize: bool,
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
@@ -86,6 +89,7 @@ impl Default for DevelopOptions {
         Self {
             cfa: None,
             cfa_layout: None,
+            cfa_clip_normalize: false,
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
@@ -159,7 +163,10 @@ pub(crate) fn prepare_highlights(
     options: &DevelopOptions,
 ) -> Result<PreparedHighlights> {
     let start = Instant::now();
-    let analysis = if options.cfa.is_none() && options.highlight.uses_clipping() {
+    let analysis = if match options.cfa {
+        Some(_) => options.cfa_clip_normalize,
+        None => options.highlight.uses_clipping(),
+    } {
         Some(highlight::clipping::estimate(
             &frame.mosaic,
             frame.active_area,
@@ -205,7 +212,25 @@ pub(crate) fn develop_prepared(
             native,
             output_gamut,
         } = cfa_color(mode, &frame.metadata, options)?;
-        if balanced {
+        let clip_scale = match &highlights.analysis {
+            Some(analysis) if options.cfa_clip_normalize => {
+                anyhow::ensure!(
+                    mode != CfaMode::Raw,
+                    "clip normalization requires --cfa 2 or above"
+                );
+                let level = analysis.levels.into_iter().fold(f32::INFINITY, f32::min);
+                anyhow::ensure!(
+                    level.is_finite() && level > 0.,
+                    "invalid estimated clip level"
+                );
+                Some(level)
+            }
+            _ => None,
+        };
+        if balanced || clip_scale.is_some() {
+            let scales = std::array::from_fn::<f32, 3, _>(|c| {
+                (if balanced { gains[c] } else { 1. }) / clip_scale.unwrap_or(1.)
+            });
             let pattern = frame.mosaic.pattern;
             let width = frame.mosaic.plane.size().width;
             frame
@@ -216,7 +241,7 @@ pub(crate) fn develop_prepared(
                 .enumerate()
                 .for_each(|(y, row)| {
                     for (x, v) in row.iter_mut().enumerate() {
-                        *v *= gains[pattern.channel(x, y)];
+                        *v *= scales[pattern.channel(x, y)];
                     }
                 });
         }
@@ -224,9 +249,19 @@ pub(crate) fn develop_prepared(
         if let Some(native) = &native {
             camera_metadata(&mut metadata, native);
         }
+        if let Some(analysis) = highlights.analysis {
+            metadata.extend(analysis.metadata());
+        }
         for (key, value) in [
             ("camera/make", frame.metadata.make),
             ("camera/model", frame.metadata.model),
+            (
+                "cfa-clip-normalization",
+                clip_scale.map_or_else(
+                    || "off".into(),
+                    |level| format!("divided by estimated clip level {level}"),
+                ),
+            ),
             ("algorithm", "bypass".into()),
             ("backend", "cpu".into()),
             ("bayer", mode.name().into()),
@@ -315,7 +350,7 @@ pub(crate) fn develop_prepared(
             output_gamut,
             demosaic_time: Duration::ZERO,
             color_time: Duration::ZERO,
-            highlight_time: None,
+            highlight_time: clip_scale.is_some().then_some(highlights.time),
             warnings: Vec::new(),
         });
     }
@@ -485,6 +520,10 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
                 mode as u8 + 1,
                 mode.name()
             ));
+            if options.cfa_clip_normalize {
+                warnings
+                    .push("source is stored demosaiced; --cfa-clip-normalize has no effect".into());
+            }
             if let Some(layout) = options.cfa_layout {
                 warnings.push(format!(
                     "source is stored demosaiced; --cfa-layout {} has no effect",

@@ -220,6 +220,80 @@ fn cfa_mode_three_applies_white_balance() {
     }
 }
 #[test]
+fn cfa_clip_normalize_divides_by_the_lowest_estimated_clip_level() {
+    let size = Size::new(513, 511).unwrap();
+    let pattern = BayerPattern::Grbg;
+    let levels = [1.3f32, 1.18, 1.08];
+    let sample = |x: usize, y: usize| {
+        let ramp = 0.15 + 1.9 * x as f32 / 512. + 0.3 * y as f32 / 510.;
+        let n = (x as u32).wrapping_mul(1664525) ^ (y as u32).wrapping_mul(1013904223);
+        ramp.min(levels[pattern.channel(x, y)]) + 0.001 * (((n >> 8) % 17) as f32 / 16. - 0.5)
+    };
+    let frame = || raw::RawFrame {
+        mosaic: BayerImage::new(Plane::from_fn(size, sample), pattern).unwrap(),
+        crop: Rect::full(size),
+        active_area: Rect::full(size),
+        orientation: Orientation(1),
+        clipping: [1.; 3],
+        white_level: 1.,
+        metadata: raw::CameraMetadata::default(),
+    };
+    let gains = [2., 1., 1.5];
+    for (mode, white_balance) in [
+        (CfaMode::Normalized, WhiteBalance::None),
+        (CfaMode::WhiteBalanced, WhiteBalance::Gains(gains)),
+    ] {
+        let options = DevelopOptions {
+            cfa: Some(mode),
+            cfa_clip_normalize: true,
+            white_balance,
+            crop: CropMode::Full,
+            ..Default::default()
+        };
+        let frame = develop::develop(frame(), &options, &UnusedBackend).unwrap();
+        assert_eq!(
+            frame.metadata["highlight-clipping-source"],
+            "plateau plateau plateau"
+        );
+        let divisor: f32 = frame.metadata["cfa-clip-normalization"]
+            .strip_prefix("divided by estimated clip level ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((divisor - 1.08).abs() < 0.001, "{divisor}");
+        let DevelopedPixels::Bayer { plane, .. } = frame.pixels else {
+            panic!("expected Bayer")
+        };
+        for y in 0..size.height {
+            for x in 0..size.width {
+                let c = pattern.channel(x, y);
+                let gain = if mode == CfaMode::Normalized {
+                    1.
+                } else {
+                    gains[c] as f32
+                };
+                assert_eq!(plane.get(x, y), sample(x, y) * (gain / divisor));
+            }
+        }
+    }
+    let options = DevelopOptions {
+        cfa: Some(CfaMode::Raw),
+        cfa_clip_normalize: true,
+        white_balance: WhiteBalance::None,
+        ..Default::default()
+    };
+    assert!(develop::develop(frame(), &options, &UnusedBackend).is_err());
+    let options = DevelopOptions {
+        cfa: Some(CfaMode::Normalized),
+        white_balance: WhiteBalance::None,
+        crop: CropMode::Full,
+        ..Default::default()
+    };
+    let frame = develop::develop(frame(), &options, &UnusedBackend).unwrap();
+    assert_eq!(frame.metadata["cfa-clip-normalization"], "off");
+    assert!(!frame.metadata.contains_key("highlight-clipping"));
+}
+#[test]
 fn half_storage_requires_finite_range() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.DNG");

@@ -397,7 +397,12 @@ fn host_bytes(
         .compression
         .allowance(size, settings.block_limit(size, threads)?)?;
     let (highlight, clipping, transfer) = if options.cfa.is_some() {
-        (0, 0, 0)
+        let clipping = if options.cfa_clip_normalize {
+            crate::highlight::clipping::SCRATCH_BYTES
+        } else {
+            0
+        };
+        (0, clipping, 0)
     } else {
         (
             // Measured scratch replaces the per-pixel declaration. A declared
