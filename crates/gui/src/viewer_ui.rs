@@ -134,6 +134,17 @@ pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
         } else {
             viewport(ctx, &mut s);
         }
+        // Requests for the main window (queue steps, drops, renders, display
+        // changes) are handled in its update, which input to this window
+        // alone does not run.
+        if s.step != 0
+            || !s.drops.is_empty()
+            || s.render_this
+            || s.close_requested
+            || s.display_changed
+        {
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
     });
 }
 fn title(s: &ViewerShared) -> String {
@@ -275,7 +286,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
         let r = edit
             .response
-            .on_hover_text("Up/Down step the digit at the cursor; Alt-drag steps; Ctrl-click resets");
+            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets");
         if edit.reset {
             s.state.display.exposure = 0.;
             s.sync_display_text();
@@ -309,7 +320,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
                 egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX)
                     .show_value(false),
             )
-            .on_hover_text("Ctrl-click resets to 2.2. Hold Alt+G and move over the image to adjust.");
+            .on_hover_text("Ctrl-click resets to 2.2. Hold Y and drag over the image to adjust.");
         if crate::settings_ui::reset_click(ui, &r) {
             s.state.display.gamma = display::GAMMA_DEFAULT;
             s.sync_display_text();
@@ -328,7 +339,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
         let r = edit
             .response
-            .on_hover_text("Up/Down step the digit at the cursor; Alt-drag steps; Ctrl-click resets");
+            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets");
         if edit.reset {
             s.state.display.gamma = display::GAMMA_DEFAULT;
             s.sync_display_text();
@@ -364,7 +375,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         }
         if ui
             .button("Reset display")
-            .on_hover_text("Exposure 0 EV, gamma 2.2, RGB")
+            .on_hover_text("Exposure 0 EV, gamma 2.2, RGB (Shift+R)")
             .clicked()
         {
             s.state.display = display::Display::default();
@@ -422,7 +433,7 @@ fn exposure_slider(ui: &mut Ui, exposure: &mut f32) -> bool {
         );
     }
     let response = response.on_hover_text(
-        "Ticks: −6, −2, 0, +2, +6 EV. Ctrl-click or double-click resets to 0. Hold Alt+E and move over the image to adjust.",
+        "Ticks: −6, −2, 0, +2, +6 EV. Ctrl-click or double-click resets to 0. Hold E and drag over the image to adjust.",
     );
     if response.double_clicked() || crate::settings_ui::reset_click(ui, &response) {
         *exposure = 0.;
@@ -434,8 +445,9 @@ fn exposure_slider(ui: &mut Ui, exposure: &mut f32) -> bool {
     }
     false
 }
-/// Viewer keys: R/G/B toggle a channel, Left/Right step through the queue,
-/// F or 0 fits, 1–4 zoom to 100–400%, +/− double or halve.
+/// Viewer keys: R/G/B toggle a channel, Shift+R resets exposure, gamma and
+/// channels, Left/Right step through the queue, F or 0 fits, 1–4 zoom to
+/// 100–400%, +/− double or halve.
 fn keys(ui: &Ui, s: &mut ViewerShared) {
     let toggle = |s: &mut ViewerShared, c: Channels| {
         s.state.display.channels = if s.state.display.channels == c {
@@ -446,6 +458,11 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         s.display_changed = true;
     };
     ui.input(|i| {
+        if i.modifiers.matches_exact(egui::Modifiers::SHIFT) && i.key_pressed(egui::Key::R) {
+            s.state.display = display::Display::default();
+            s.sync_display_text();
+            s.display_changed = true;
+        }
         if i.modifiers.any() {
             return;
         }
@@ -643,14 +660,32 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         )
     });
     let ctrl = modifiers.ctrl || modifiers.command;
-    // A plain left drag pans.
-    if response.dragged_by(egui::PointerButton::Primary) && !ctrl && !modifiers.alt {
+    let typing = ui.memory(|m| m.focused().is_some());
+    // Holding E or Y while dragging adjusts exposure or gamma instead of
+    // panning: left lowers, right raises.
+    let (hold_e, hold_y) = ui.input(|i| (i.key_down(egui::Key::E), i.key_down(egui::Key::Y)));
+    let adjusting = !typing && !ctrl && (hold_e || hold_y);
+    if adjusting && response.dragged_by(egui::PointerButton::Primary) {
+        let dx = response.drag_delta().x;
+        if dx != 0. {
+            if hold_e {
+                s.state.display.exposure = (s.state.display.exposure + dx * 0.02)
+                    .clamp(display::EXPOSURE_MIN, display::EXPOSURE_MAX);
+            } else {
+                s.state.display.gamma = (s.state.display.gamma + dx * 0.01)
+                    .clamp(display::GAMMA_MIN, display::GAMMA_MAX);
+            }
+            s.sync_display_text();
+            s.display_changed = true;
+        }
+    }
+    // Any other left drag pans, with or without Alt.
+    if response.dragged_by(egui::PointerButton::Primary) && !ctrl && !adjusting {
         let d = response.drag_delta();
         s.center[0] -= d.x * ppp / s.zoom;
         s.center[1] -= d.y * ppp / s.zoom;
         s.fit = false;
     }
-    let typing = ui.memory(|m| m.focused().is_some());
     // Ctrl+left-drag or Alt+middle-drag zooms: right or up zooms in, around
     // the point where the drag started.
     let zoom_drag = (ctrl && primary) || (modifiers.alt && middle);
@@ -674,23 +709,6 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         }
     } else {
         s.zoom_anchor = None;
-    }
-    // Alt+E or Alt+G held while moving the pointer over the image adjusts
-    // exposure or gamma: left lowers, right raises.
-    if !typing && modifiers.alt && response.hovered() && delta.x != 0. {
-        let (e, g) = ui.input(|i| (i.key_down(egui::Key::E), i.key_down(egui::Key::G)));
-        if e {
-            s.state.display.exposure = (s.state.display.exposure + delta.x * 0.02)
-                .clamp(display::EXPOSURE_MIN, display::EXPOSURE_MAX);
-            s.sync_display_text();
-            s.display_changed = true;
-        }
-        if g {
-            s.state.display.gamma = (s.state.display.gamma + delta.x * 0.01)
-                .clamp(display::GAMMA_MIN, display::GAMMA_MAX);
-            s.sync_display_text();
-            s.display_changed = true;
-        }
     }
     let mut origin = [
         centre_px[0] - s.center[0] * s.zoom,

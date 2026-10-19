@@ -33,7 +33,7 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
   and text, the elapsed time, the destination and a details button.
 - **Settings** (right): grouped processing and performance settings and a
   search field (Ctrl/Cmd+F over the panel). Scroll with the wheel or
-  Alt+left-drag; a plain drag never scrolls.
+  Alt+left-drag, which stops at either end; a plain drag never scrolls.
 - **Output** (below the queue): the output folder, the optional Render frame
   file, *Replace existing files*, the EXR settings, and the prospective
   output tree.
@@ -96,8 +96,9 @@ you switch back; they never cause errors. Numeric fields accept exact values
 beside their sliders. In any numeric field, Up/Down step the digit at the
 text cursor (with `0.01` and the cursor before `1`, Up gives `0.02`); with
 the cursor at the end of a decimal number they step a new decimal place
-(Down on `0.1` gives `0.09`). Alt+drag steps the digit under the pointer
-(right or up increases).
+(Down on `0.1` gives `0.09`). The mouse wheel over a focused field steps
+the same digit instead of scrolling. Alt+drag steps the digit under the
+pointer (right or up increases).
 Ctrl+click (Cmd+click on macOS) on any slider or numeric field restores its
 default. Text that does not parse, or values the shared
 validators reject, show an inline error; the last valid value stays in force
@@ -178,15 +179,15 @@ count is in the status line).
 - **Exposure**: −6 to +6 EV, default 0. The first half of the slider's travel
   either side of centre covers 2 stops and the rest 4 more (ticks at −6, −2, 0,
   +2, +6). Type an exact value; Ctrl+click or double-click the slider, or
-  press *0*, to reset. Hold **Alt+E** and move the pointer over the image:
-  left darkens, right brightens.
+  press *0*, to reset. Hold **E** and drag over the image: left darkens,
+  right brightens.
 - **Gamma**: a linear slider from 0.2 to 4.0, default 2.2; type an exact value,
-  Ctrl+click or press *2.2* to reset. Hold **Alt+G** and move the pointer
-  horizontally over the image to adjust. Increasing G lightens mid-tones. This
+  Ctrl+click or press *2.2* to reset. Hold **Y** and drag horizontally over
+  the image to adjust. Increasing G lightens mid-tones. This
   is separate from the demosaic interpolation transfer.
 - **Channels**: RGB, or R, G or B replicated to grey before exposure and gamma.
   Press **R**, **G** or **B** to show that channel and again to return to RGB.
-- **Reset display** restores 0 EV, gamma 2.2 and RGB.
+- **Reset display** (**Shift+R**) restores 0 EV, gamma 2.2 and RGB.
 
 Exposure, gamma and channels are display preferences only: they never change
 processing, exports or metadata, and changing them only redraws the resident
@@ -194,7 +195,7 @@ float image. They are kept across frames and sessions.
 
 Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,
 or Ctrl+left-drag or Alt+middle-drag: right or up zooms in, around where the
-drag started. A plain left drag pans.
+drag started. Any other left drag pans, with or without Alt.
 Left and Right show the previous or next frame in the queue's listed order,
 continuing into the next folder; the queue selection follows the viewer, and
 the queue scrolls to it when it is off screen. At 100% one image pixel covers one physical display pixel on

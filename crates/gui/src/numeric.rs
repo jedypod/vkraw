@@ -3,12 +3,15 @@
 //! Up/Down step the digit at the text cursor (the digit after the cursor):
 //! with `0.01` and the cursor before `1`, Up gives `0.02`. At the end of a
 //! number with a decimal point a new decimal place is stepped instead, so
-//! Down on `0.1` gives `0.09`. Alt+drag steps the digit under the pointer where the drag
+//! Down on `0.1` gives `0.09`. The mouse wheel over a focused field steps the
+//! same digit. Alt+drag steps the digit under the pointer where the drag
 //! started, right or up to increase. Ctrl+click asks the caller to reset.
 use eframe::egui::{self, Key, Modifiers, Ui};
 
 /// Pixels of horizontal drag per step.
 const DRAG_STEP: f32 = 6.;
+/// Points of wheel travel per step: one notch of a line-based mouse wheel.
+const WHEEL_STEP: f32 = 40.;
 
 /// Step the digit at char index `cursor` of `text` by `steps` units of its
 /// place value. Returns the new text and the cursor before the same digit.
@@ -104,21 +107,7 @@ pub fn edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric
             )
         });
         if up || down {
-            let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-            let cursor = state
-                .cursor
-                .char_range()
-                .map_or(text.chars().count(), |r| r.primary.index);
-            if let Some((stepped, cursor)) = step_digit(text, cursor, if up { 1 } else { -1 }) {
-                *text = stepped;
-                state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::one(
-                        egui::text::CCursor::new(cursor),
-                    )));
-                state.store(ui.ctx(), id);
-                changed = true;
-            }
+            changed |= step_at_cursor(ui, text, id, if up { 1 } else { -1 });
         }
     }
     let output = egui::TextEdit::singleline(text)
@@ -167,12 +156,52 @@ pub fn edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric
             ui.data_mut(|d| d.remove::<(usize, egui::Pos2, i32)>(drag_id));
         }
     }
+    // The wheel over the focused field steps it instead of scrolling the
+    // panel; travel is accumulated so touchpads step at the same rate.
+    let wheel_id = id.with("wheel");
+    if focused && response.hovered() {
+        let delta = ui.input_mut(|i| {
+            let delta = i.raw_scroll_delta.y;
+            i.raw_scroll_delta = egui::Vec2::ZERO;
+            i.smooth_scroll_delta = egui::Vec2::ZERO;
+            delta
+        });
+        let travel = ui.data(|d| d.get_temp::<f32>(wheel_id).unwrap_or(0.)) + delta;
+        let steps = (travel / WHEEL_STEP).trunc() as i32;
+        if steps != 0 && step_at_cursor(ui, text, id, steps) {
+            changed = true;
+            ui.ctx().request_repaint();
+        }
+        ui.data_mut(|d| d.insert_temp(wheel_id, travel - steps as f32 * WHEEL_STEP));
+    } else {
+        ui.data_mut(|d| d.remove::<f32>(wheel_id));
+    }
     let reset = crate::settings_ui::reset_click(ui, &response);
     Numeric {
         response,
         changed,
         reset,
     }
+}
+
+/// Step the digit at the field's text cursor, keeping the cursor on it.
+fn step_at_cursor(ui: &Ui, text: &mut String, id: egui::Id, steps: i32) -> bool {
+    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+    let cursor = state
+        .cursor
+        .char_range()
+        .map_or(text.chars().count(), |r| r.primary.index);
+    let Some((stepped, cursor)) = step_digit(text, cursor, steps) else {
+        return false;
+    };
+    *text = stepped;
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(cursor),
+        )));
+    state.store(ui.ctx(), id);
+    true
 }
 
 #[cfg(test)]

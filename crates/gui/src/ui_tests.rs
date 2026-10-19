@@ -438,7 +438,8 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
 }
 
 /// Viewer keyboard and pointer gestures: channel toggles, stepping through
-/// the queue across folders, zoom keys, E/G drags and modifier zoom.
+/// the queue across folders, zoom keys, E/Y drags, Shift+R, Alt-drag panning
+/// and modifier zoom.
 #[test]
 fn viewer_keys_and_gestures() {
     use vkraw_app::display::Channels;
@@ -480,42 +481,6 @@ fn viewer_keys_and_gestures() {
     tap(&mut h, egui::Key::G);
     assert_eq!(channels(&h), Channels::Rgb);
 
-    // Alt+G held while moving right raises gamma and leaves the channel.
-    let gamma = h.state().viewer.lock().unwrap().state.display.gamma;
-    h.input_mut().modifiers = egui::Modifiers::ALT;
-    h.key_down(egui::Key::G);
-    h.step();
-    hover(&mut h, centre + egui::vec2(30., 0.));
-    h.key_up(egui::Key::G);
-    h.step();
-    let v = h.state().viewer.lock().unwrap().state.display;
-    assert!((v.gamma - (gamma + 0.3)).abs() < 1e-4, "{}", v.gamma);
-    assert_eq!(v.channels, Channels::Rgb);
-    // Alt+E held while moving left lowers exposure.
-    h.key_down(egui::Key::E);
-    h.step();
-    hover(&mut h, centre - egui::vec2(20., 0.));
-    h.key_up(egui::Key::E);
-    h.input_mut().modifiers = egui::Modifiers::NONE;
-    h.step();
-    let e = h.state().viewer.lock().unwrap().state.display.exposure;
-    assert!((e + 1.).abs() < 1e-4, "{e}");
-    // E or G alone, without Alt, changes nothing but G's channel.
-    h.key_down(egui::Key::E);
-    h.step();
-    hover(&mut h, centre);
-    h.key_up(egui::Key::E);
-    h.step();
-    assert!((h.state().viewer.lock().unwrap().state.display.exposure + 1.).abs() < 1e-4);
-
-    // Number keys zoom to 100–400%.
-    tap(&mut h, egui::Key::Num3);
-    assert_eq!(h.state().viewer.lock().unwrap().zoom, 3.);
-    let zoom = |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().zoom;
-    // Ctrl alone does nothing; Ctrl+left-drag up/right zooms in, down/left out.
-    h.input_mut().modifiers = egui::Modifiers::CTRL;
-    hover(&mut h, centre + egui::vec2(20., -20.));
-    assert_eq!(zoom(&h), 3.);
     let drag = |h: &mut Harness<'static, VKrawApp>,
                 button: egui::PointerButton,
                 modifiers: egui::Modifiers,
@@ -548,6 +513,65 @@ fn viewer_keys_and_gestures() {
         h.input_mut().modifiers = egui::Modifiers::NONE;
         h.step();
     };
+    let display = |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().state.display;
+    // Holding Y while dragging right raises gamma and leaves the channel.
+    let gamma = display(&h).gamma;
+    let center = h.state().viewer.lock().unwrap().center;
+    let held = |h: &mut Harness<'static, VKrawApp>, key: egui::Key, to: egui::Vec2| {
+        h.key_down(key);
+        h.step();
+        drag(h, egui::PointerButton::Primary, egui::Modifiers::NONE, to);
+        h.key_up(key);
+        h.step();
+    };
+    held(&mut h, egui::Key::Y, egui::vec2(30., 0.));
+    let v = display(&h);
+    assert!((v.gamma - (gamma + 0.3)).abs() < 1e-4, "{}", v.gamma);
+    assert_eq!(v.channels, Channels::Rgb);
+    // Holding E while dragging left lowers exposure.
+    held(&mut h, egui::Key::E, egui::vec2(-50., 0.));
+    assert!(
+        (display(&h).exposure + 1.).abs() < 1e-4,
+        "{}",
+        display(&h).exposure
+    );
+    // Neither drag pans.
+    assert_eq!(h.state().viewer.lock().unwrap().center, center);
+    // E or Y held without a drag changes nothing.
+    h.key_down(egui::Key::E);
+    h.step();
+    hover(&mut h, centre + egui::vec2(40., 0.));
+    h.key_up(egui::Key::E);
+    h.step();
+    hover(&mut h, centre);
+    assert!((display(&h).exposure + 1.).abs() < 1e-4);
+    // Shift+R resets exposure, gamma and channels.
+    tap(&mut h, egui::Key::B);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::R);
+    h.step();
+    h.step();
+    assert_eq!(display(&h), vkraw_app::display::Display::default());
+    // Alt+left-drag pans like a plain left drag.
+    let zoom = |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().zoom;
+    let before = (zoom(&h), h.state().viewer.lock().unwrap().center);
+    drag(
+        &mut h,
+        egui::PointerButton::Primary,
+        egui::Modifiers::ALT,
+        egui::vec2(40., 0.),
+    );
+    let after = h.state().viewer.lock().unwrap().center;
+    assert_eq!(zoom(&h), before.0);
+    assert!(after[0] < before.1[0] - 1., "{after:?} {:?}", before.1);
+    hover(&mut h, centre);
+
+    // Number keys zoom to 100–400%.
+    tap(&mut h, egui::Key::Num3);
+    assert_eq!(h.state().viewer.lock().unwrap().zoom, 3.);
+    // Ctrl alone does nothing; Ctrl+left-drag up/right zooms in, down/left out.
+    h.input_mut().modifiers = egui::Modifiers::CTRL;
+    hover(&mut h, centre + egui::vec2(20., -20.));
+    assert_eq!(zoom(&h), 3.);
     let before = h.state().viewer.lock().unwrap().center;
     drag(
         &mut h,
@@ -648,7 +672,7 @@ fn settings_resets_cfa_checkbox_and_output_pane() {
     );
 }
 
-/// Numeric fields step with Up/Down at the cursor and with Alt+drag, and
+/// Numeric fields step with Up/Down or the wheel at the cursor and with Alt+drag, and
 /// reset with Ctrl+click; Ctrl+F over the settings focuses the search.
 #[test]
 fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
@@ -717,6 +741,33 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     h.step();
     h.step();
     assert_eq!(dome(&h), 0.);
+    // The wheel over the focused field steps it: a notch per step, and
+    // touchpad travel accumulates. The panel does not scroll.
+    field(&h).focus();
+    h.step();
+    let over = field(&h).rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(over));
+    h.step();
+    let wheel = |h: &mut Harness<'static, VKrawApp>, unit, y: f32| {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit,
+            delta: egui::vec2(0., y),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    };
+    wheel(&mut h, egui::MouseWheelUnit::Line, 2.);
+    assert_eq!(dome(&h), 2.);
+    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
+    assert_eq!(dome(&h), 2.);
+    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
+    assert_eq!(dome(&h), 1.);
+    for _ in 0..10 {
+        h.step();
+    }
+    assert_eq!(field(&h).rect().center(), over, "the panel did not scroll");
+    h.key_press(egui::Key::Escape);
+    h.step();
 
     // Ctrl+F over the settings panel focuses its search field.
     let over = h.get_by_label("Settings").rect().center();
@@ -892,5 +943,48 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
     assert!(
         drag(&mut h, egui::Modifiers::ALT) < label.y - 30.,
         "Alt+drag scrolls"
+    );
+    // Dragging past the end stops there: the last line never overshoots
+    // and springs back.
+    let last = || {
+        let note = "Live preview shows float data before half rounding and EXR compression.";
+        move |h: &Harness<'static, VKrawApp>| h.query_by_label(note).map(|n| n.rect().center().y)
+    };
+    let last = last();
+    let at = label - egui::vec2(0., 60.);
+    let alt = egui::Modifiers::ALT;
+    h.input_mut().modifiers = alt;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: alt,
+        },
+    ]);
+    h.step();
+    let mut seen = Vec::new();
+    for i in 1..=40 {
+        h.input_mut().events.push(egui::Event::PointerMoved(
+            at - egui::vec2(0., 100. * i as f32),
+        ));
+        h.step();
+        seen.extend(last(&h));
+    }
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: at - egui::vec2(0., 4000.),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: alt,
+    });
+    h.input_mut().modifiers = egui::Modifiers::NONE;
+    for _ in 0..10 {
+        h.step();
+    }
+    let rest = last(&h).expect("scrolled to the end");
+    assert!(
+        seen.iter().all(|&y| y >= rest - 0.5),
+        "{seen:?} rest {rest}"
     );
 }

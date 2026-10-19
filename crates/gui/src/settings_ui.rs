@@ -22,8 +22,9 @@ pub struct SettingsView {
     /// Text being typed into numeric fields, by descriptor id (and index).
     text: HashMap<String, String>,
     advanced: HashSet<Group>,
-    /// Vertical scroll offset, for Alt+drag scrolling.
+    /// Vertical scroll offset and its largest value, for Alt+drag scrolling.
     offset: f32,
+    max_offset: f32,
 }
 fn format_float(v: f64) -> String {
     if v != 0. && (v.abs() < 1e-3 || v.abs() >= 1e6) {
@@ -51,6 +52,7 @@ impl SettingsView {
             text: HashMap::new(),
             advanced: HashSet::new(),
             offset: 0.,
+            max_offset: 0.,
         }
     }
     /// Forget typed text after settings change elsewhere.
@@ -154,7 +156,10 @@ impl SettingsView {
         if let Some(dy) = drag
             && ui.ctx().dragged_id().is_none()
         {
-            app.settings_view.offset = (app.settings_view.offset - dy).max(0.);
+            // Clamped to the content, so the panel stops at either end
+            // rather than overshooting and springing back.
+            app.settings_view.offset =
+                (app.settings_view.offset - dy).clamp(0., app.settings_view.max_offset);
             area = area.vertical_scroll_offset(app.settings_view.offset);
         }
         let scrolled = area.show(ui, |ui| {
@@ -233,9 +238,11 @@ impl SettingsView {
             }
         });
         app.settings_view.offset = scrolled.state.offset.y;
+        app.settings_view.max_offset =
+            (scrolled.content_size.y - scrolled.inner_rect.height()).max(0.);
     }
-    /// The output pane: destination, single-frame file, existing-file policy
-    /// and the prospective output tree.
+    /// The output pane: destination, existing-file policy and the output
+    /// plan's summary.
     pub fn output_pane(app: &mut VKrawApp, ui: &mut Ui) {
         ui.style_mut().interaction.selectable_labels = false;
         ui.add_space(4.);
