@@ -1,0 +1,123 @@
+//! Native file dialogs. On Linux and Windows they run on a helper thread so
+//! the window keeps repainting; macOS requires its panels on the main thread.
+use eframe::egui;
+use std::{
+    path::PathBuf,
+    sync::mpsc::{Receiver, Sender, channel},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    AddFiles,
+    AddFolders,
+    OutputDirectory,
+    SingleOutput,
+    SavePreset,
+    LoadPreset,
+    SaveSession,
+    OpenSession,
+}
+pub struct Reply {
+    pub request: Request,
+    pub paths: Vec<PathBuf>,
+}
+pub struct Dialogs {
+    tx: Sender<Reply>,
+    rx: Receiver<Reply>,
+    open: Option<Request>,
+}
+impl Dialogs {
+    pub fn new() -> Self {
+        let (tx, rx) = channel();
+        Self { tx, rx, open: None }
+    }
+    pub fn poll(&mut self) -> Option<Reply> {
+        let reply = self.rx.try_recv().ok()?;
+        self.open = None;
+        Some(reply)
+    }
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        request: Request,
+        directory: Option<PathBuf>,
+        file_name: Option<String>,
+    ) {
+        if self.open.is_some() {
+            return;
+        }
+        self.open = Some(request);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let run = move || {
+            let mut dialog = rfd::FileDialog::new();
+            if let Some(directory) = directory.filter(|d| d.is_dir()) {
+                dialog = dialog.set_directory(directory);
+            }
+            if let Some(name) = file_name {
+                dialog = dialog.set_file_name(name);
+            }
+            let raw: Vec<String> = vkraw_core::raw::supported_extensions()
+                .iter()
+                .flat_map(|e| [e.to_string(), e.to_lowercase()])
+                .collect();
+            let paths = match request {
+                Request::AddFiles => dialog
+                    .set_title("Add RAW files")
+                    .add_filter("RAW images", &raw)
+                    .add_filter("All files", &["*"])
+                    .pick_files()
+                    .unwrap_or_default(),
+                Request::AddFolders => dialog
+                    .set_title("Add folders (searched recursively)")
+                    .pick_folders()
+                    .unwrap_or_default(),
+                Request::OutputDirectory => dialog
+                    .set_title("Output folder")
+                    .pick_folder()
+                    .into_iter()
+                    .collect(),
+                Request::SingleOutput => dialog
+                    .set_title("Render frame to")
+                    .add_filter("OpenEXR", &["exr"])
+                    .save_file()
+                    .into_iter()
+                    .collect(),
+                Request::SavePreset => dialog
+                    .set_title("Save processing preset")
+                    .add_filter("vkraw preset", &["toml"])
+                    .save_file()
+                    .into_iter()
+                    .collect(),
+                Request::LoadPreset => dialog
+                    .set_title("Load processing preset")
+                    .add_filter("vkraw preset", &["toml"])
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
+                Request::SaveSession => dialog
+                    .set_title("Save session")
+                    .add_filter("vkraw session", &["toml"])
+                    .save_file()
+                    .into_iter()
+                    .collect(),
+                Request::OpenSession => dialog
+                    .set_title("Open session")
+                    .add_filter("vkraw session", &["toml"])
+                    .pick_file()
+                    .into_iter()
+                    .collect(),
+            };
+            let _ = tx.send(Reply { request, paths });
+            ctx.request_repaint();
+        };
+        if cfg!(target_os = "macos") {
+            run();
+        } else {
+            std::thread::Builder::new()
+                .name("vkraw-dialog".into())
+                .spawn(run)
+                .expect("spawn dialog thread");
+        }
+    }
+}

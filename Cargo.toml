@@ -1,5 +1,8 @@
 [workspace]
-members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan"]
+members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan", "crates/gui"]
+# Plain `cargo build` builds the command line only; build the GUI with
+# `cargo build -p vkraw-gui`. Workspace-wide checks use `--workspace`.
+default-members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan"]
 resolver = "3"
 
 [workspace.package]
