@@ -454,6 +454,7 @@ pub(crate) fn develop_prepared(
         options.highlight.as_ref()
     };
     let clipping = std::array::from_fn(|i| highlights.clipping[i] * gains[i]);
+    let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
     // Half output without an RGB highlight stage lets the backend finish
     // white balance, gamut and binary16 rounding as it demosaics: fused into
     // a device readback, or per tile.
@@ -462,7 +463,7 @@ pub(crate) fn develop_prepared(
             options.algorithm,
             &frame.mosaic,
             options.demosaic_transfer,
-            &crate::color::processing::PixelColor::new(gains, matrix),
+            &pixel_color,
         )?
     } else {
         None
@@ -475,23 +476,31 @@ pub(crate) fn develop_prepared(
             start.elapsed(),
             Duration::ZERO,
         )
-    } else {
-        let mut rgb = if let Some(rgb) = backend.try_demosaic_with_transfer(
-            options.algorithm,
-            &frame.mosaic,
-            options.demosaic_transfer,
-        )? {
-            drop(frame.mosaic);
-            rgb
-        } else {
-            let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
-            let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
-            drop(encoded);
-            transfer::decode_rgb(encoded_rgb, options.demosaic_transfer)
-        };
+    } else if let Some(mut rgb) = backend.try_demosaic_with_transfer(
+        options.algorithm,
+        &frame.mosaic,
+        options.demosaic_transfer,
+    )? {
+        drop(frame.mosaic);
         let demosaic_time = start.elapsed();
         let start = Instant::now();
         crate::color::processing::apply(&mut rgb, gains, clipping, pixel_highlight, matrix)?;
+        (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
+    } else {
+        let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
+        let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
+        drop(encoded);
+        let demosaic_time = start.elapsed();
+        // On the host, colour starts from the transfer-encoded RGB: the
+        // inverse transfer joins the colour traversal when it can.
+        let start = Instant::now();
+        let rgb = if pixel_highlight.rgb_identity() {
+            pixel_color.apply_encoded(encoded_rgb, options.demosaic_transfer)?
+        } else {
+            let mut rgb = transfer::decode_rgb(encoded_rgb, options.demosaic_transfer);
+            crate::color::processing::apply(&mut rgb, gains, clipping, pixel_highlight, matrix)?;
+            rgb
+        };
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     };
     let mut metadata = frame.metadata.exif;

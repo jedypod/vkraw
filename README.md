@@ -237,7 +237,9 @@ highlight method or none, white balance and gamut conversion are fused into the
 GPU readback: samples are rounded to binary16 exactly as the EXR writer would
 (round to nearest even) and downloaded at 6 instead of 12 bytes per pixel, and
 the `color` time is then zero. Float output, tiled frames and CPU
-processing apply white balance and gamut conversion on CPU. EXR encoding runs on CPU. The default
+processing apply white balance and gamut conversion on CPU. On the CPU path the
+inverse demosaic transfer joins that same pass, so `color` covers the inverse
+transfer, white balance, gamut conversion and the finite check. EXR encoding runs on CPU. The default
 RHI method prepares compact ratio graphs on CPU and solves them on Vulkan
 when selected; it adds one compact upload/readback phase per repaired color field. [Tiling](docs/TILING.md) describes memory accounting and limitations.
 
