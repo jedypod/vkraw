@@ -38,9 +38,11 @@ heights are evaluated against the limits, selecting the geometry with the least
 cost: repeated halo work plus 65,536 pixels per tile for its fixed allocation,
 copy and device dispatch/readback overhead (measured at 28k–56k pixels per tile
 on an RTX 3060 and 8k–82k on 16 host threads). Layouts costing more than eight
-full frames are refused: below that, a frame waits for memory or fails
+full frames are refused (or 4 MiP of extra work for small frames): below that, a frame waits for memory or fails
 admission rather than running hundreds of times slower. There is no fixed
-2048-pixel ceiling. Allocation retries strictly shrink the padded source area
+2048-pixel ceiling. Each backend declares its own per-tile overhead and
+ceiling in `vkraw_core::tiling::TileCost`; the CPU and GPU currently use the same
+values, so automatic CPU fallback re-plans to the same layouts. Allocation retries strictly shrink the padded source area
 within the same bound. The source rectangle is
 clipped only at the true image boundary. Each tile uses the Bayer pattern shifted
 to its source origin, including odd offsets. Algorithms apply their existing

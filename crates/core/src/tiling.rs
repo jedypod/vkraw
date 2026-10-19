@@ -8,17 +8,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 
-/// Fixed cost of one tile in demosaiced pixels: allocation, copies and, on a
-/// device, upload, dispatch and readback. Measured at 24.5 MP across MHC, DWI,
-/// GDWI, MLRI and RI: 28k–56k pixels of each algorithm's throughput on an
-/// RTX 3060 and 8k–82k with 16 host threads, where small tiles parallelize
-/// poorly. One bound serves every backend.
-const TILE_OVERHEAD_PIXELS: usize = 65_536;
-/// Extra work tiling may add before a frame is better served by waiting for
-/// memory or failing with its real requirement: seven frames' worth, or this
-/// many pixels for small frames whose absolute cost stays negligible. Slow
-/// tiles still beat failing; 36-pixel MLRI interiors ran 675 times slower.
-const SMALL_FRAME_SLACK_PIXELS: usize = 4 * 1024 * 1024;
+mod cost;
+pub use cost::TileCost;
 
 fn processed_axis(length: usize, interior: usize, halo: usize) -> usize {
     (0..length)
@@ -81,15 +72,13 @@ impl TileLayout {
             * self.image_size.height.div_ceil(self.interior.height)
     }
     /// Halo work plus fixed per-tile overhead, in demosaiced pixels.
-    pub fn cost(self) -> usize {
-        self.processed_pixels()
-            .saturating_add(self.tile_count().saturating_mul(TILE_OVERHEAD_PIXELS))
+    pub fn cost(self, model: TileCost) -> usize {
+        model.layout_cost(self.processed_pixels(), self.tile_count())
     }
     /// Whether tiling stays within the bounded slowdown over one full frame.
     /// Tiles below this would run many times slower than waiting for memory.
-    pub fn is_efficient(self) -> bool {
-        let pixels = self.image_size.pixels();
-        self.cost() <= pixels.saturating_add(pixels.saturating_mul(7).max(SMALL_FRAME_SLACK_PIXELS))
+    pub fn is_efficient(self, model: TileCost) -> bool {
+        model.is_efficient(self.cost(model), self.image_size.pixels())
     }
     /// Each tile's source rectangle (interior plus halo, clamped at real
     /// image edges) and its interior, in image coordinates.
@@ -395,6 +384,7 @@ impl<'a> MemoryLimitedBackend<'a> {
         let Some(halo) = algorithm.tiling_radius() else {
             return Ok(None);
         };
+        let model = self.inner.tile_cost();
         let host = size
             .pixels()
             .checked_mul(output.frame_bytes_per_pixel())
@@ -403,7 +393,7 @@ impl<'a> MemoryLimitedBackend<'a> {
         for width in candidate_widths(size, size.width.max(size.height)) {
             // Taller strips are more efficient: find the shortest efficient one.
             let efficient = |height| -> Result<bool> {
-                Ok(TileLayout::new(size, Size::new(width, height)?, halo)?.is_efficient())
+                Ok(TileLayout::new(size, Size::new(width, height)?, halo)?.is_efficient(model))
             };
             if !efficient(size.height)? {
                 continue;
@@ -448,6 +438,7 @@ impl<'a> MemoryLimitedBackend<'a> {
         let halo = algorithm
             .tiling_radius()
             .with_context(|| format!("{} has no validated tiling support", algorithm.name()))?;
+        let model = self.inner.tile_cost();
         let host = size
             .pixels()
             .checked_mul(output.frame_bytes_per_pixel())
@@ -485,10 +476,10 @@ impl<'a> MemoryLimitedBackend<'a> {
             }
             let height = size.height.div_ceil(size.height.div_ceil(admitted));
             if let Some(plan @ Plan::Tiles(layout, ..)) = fits(width, height)?
-                && layout.is_efficient()
-                && layout.cost() < score
+                && layout.is_efficient(model)
+                && layout.cost(model) < score
             {
-                score = layout.cost();
+                score = layout.cost(model);
                 best = Some(plan);
             }
         }
@@ -581,6 +572,9 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         budget: crate::laplacian::Budget,
     ) -> Result<Vec<f32>> {
         self.inner.solve_laplacian(system, budget)
+    }
+    fn tile_cost(&self) -> TileCost {
+        self.inner.tile_cost()
     }
     fn supports_transfer(
         &self,
@@ -884,7 +878,7 @@ mod geometry_tests {
         else {
             panic!("report the smallest efficient tiles")
         };
-        assert!(floor.is_efficient());
+        assert!(floor.is_efficient(TileCost::CPU));
         assert!(needed > tiny.workspace_limit);
         assert!(needed < DeviceLimit.working_bytes(size, &ARI).unwrap());
         assert_eq!(tiny.working_bytes(size, &ARI).unwrap(), needed);
@@ -905,8 +899,8 @@ mod geometry_tests {
             panic!("efficient tiles fit")
         };
         assert!(bytes <= roomy.workspace_limit);
-        assert!(layout.is_efficient());
-        assert!(layout.cost() < size.pixels() * 8);
+        assert!(layout.is_efficient(TileCost::CPU));
+        assert!(layout.cost(TileCost::CPU) < size.pixels() * 8);
     }
     /// A device whose transfer route costs half its generic route, which
     /// includes a host fallback.
@@ -985,14 +979,14 @@ mod geometry_tests {
         let size = Size::new(101, 99).unwrap();
         let layout = TileLayout::new(size, Size::new(20, 20).unwrap(), 3).unwrap();
         assert_eq!(layout.tile_count(), 30);
-        assert!(layout.is_efficient());
+        assert!(layout.is_efficient(TileCost::CPU));
         // Halo work and per-tile overhead rule out 64-pixel MLRI tiles,
         // measured at 31 times the 24.5 MP full-frame GPU time; 128-pixel
         // tiles (10 times) remain a slow alternative to failing.
         let large = Size::new(6064, 4042).unwrap();
         let layout = TileLayout::new(large, Size::new(64, 64).unwrap(), 27).unwrap();
-        assert!(!layout.is_efficient());
+        assert!(!layout.is_efficient(TileCost::GPU));
         let layout = TileLayout::new(large, Size::new(128, 128).unwrap(), 27).unwrap();
-        assert!(layout.is_efficient());
+        assert!(layout.is_efficient(TileCost::GPU));
     }
 }

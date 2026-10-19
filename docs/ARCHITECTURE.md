@@ -1,0 +1,594 @@
+# How vkraw processes an image
+
+This guide explains what happens between a camera RAW file and the finished
+EXR, on the CPU and on the GPU. It is written for people who use vkraw, not for
+people who change its code. It covers why vkraw is built this way and what that
+means for speed and memory. The specialist documents linked throughout go into
+more depth.
+
+- [The big picture](#the-big-picture)
+- [Stage by stage](#stage-by-stage)
+- [Processing many frames at once](#processing-many-frames-at-once)
+- [The CPU path](#the-cpu-path)
+- [The GPU path](#the-gpu-path)
+- [Automatic backend and fallback](#automatic-backend-and-fallback)
+- [Memory: budgets and admission](#memory-budgets-and-admission)
+- [Tiling: when a frame does not fit](#tiling-when-a-frame-does-not-fit)
+- [Caching and reuse](#caching-and-reuse)
+- [Numeric precision](#numeric-precision)
+- [Writing the EXR](#writing-the-exr)
+- [The GUI viewer](#the-gui-viewer)
+- [Practical advice](#practical-advice)
+- [Glossary](#glossary)
+
+---
+
+## The big picture
+
+A camera sensor does not record full-colour pixels. Each photosite sits under a
+red, green or blue filter arranged in a 2×2 **Bayer** pattern, so it measures
+only one colour. vkraw turns that single-colour mosaic into a full-colour,
+**scene-linear** image. Scene-linear means the pixel values stay proportional to
+the light in the scene, with no "look", tone curve or clipping added. vkraw then
+saves the result as an OpenEXR file.
+
+```mermaid
+flowchart LR
+    A["RAW file<br/>(DNG, CR3, NEF, ARW…)"] --> B["Decode &<br/>normalize"]
+    B --> C["Sensor cleanup<br/>(optional hot pixels)"]
+    C --> D["Highlight<br/>reconstruction"]
+    D --> E["Demosaic<br/>(mosaic → RGB)"]
+    E --> F["White balance<br/>& output gamut"]
+    F --> G["Crop &<br/>orientation"]
+    G --> H["EXR encode<br/>& atomic save"]
+
+    classDef cpu fill:#dbeafe,stroke:#2563eb,color:#000
+    classDef either fill:#dcfce7,stroke:#16a34a,color:#000
+    class A,B,G,H cpu
+    class C,D,E,F either
+```
+
+Blue stages always run on the CPU. Green stages can run on the GPU when one is
+available and selected. Reading files, decoding camera formats and compressing
+EXRs are branch-heavy, sequential tasks that CPUs handle well. Demosaicing and
+the other per-pixel arithmetic apply the same small calculation to millions of
+pixels, which is what GPUs are built for.
+
+Command-line `vkraw` and `vkraw-gui` share the same library, so a given setting
+produces the same pixels in either.
+
+---
+
+## Stage by stage
+
+| # | Stage | What it does | Where it runs |
+|---|---|---|---|
+| 1 | **Decode** | Reads the RAW file with the `rawler` decoder and unpacks sensor values | CPU |
+| 2 | **Normalize** | Subtracts the black level and scales so the white level is 1.0. Signed values (below black) and values above white are kept | CPU |
+| 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU, or GPU with `--backend gpu` |
+| 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
+| 5 | **Highlight reconstruction** | Fills clipped photosites with plausible colour (default `rhi`) | CPU builds the problem; GPU or CPU solves it |
+| 6 | **Forward transfer** | Bends values onto a signed sRGB-like curve so interpolation behaves better | GPU or CPU |
+| 7 | **Demosaic** | Estimates the two missing colours at every photosite (default `dwi`) | GPU or CPU |
+| 8 | **Inverse transfer** | Undoes step 6, back to linear | GPU or CPU |
+| 9 | **White balance + gamut** | Applies the camera's (or your) white balance, then converts camera RGB to the output colour space | CPU, or fused into the GPU readback (see below) |
+| 10 | **Crop + orientation** | Selects the active area or default crop and applies the EXIF rotation | CPU, during encoding |
+| 11 | **Encode + publish** | Compresses to EXR in parallel, writes a temporary file, then renames it into place | CPU |
+
+Some details that affect the result:
+
+- **Highlights are repaired before demosaicing.** Clipped areas often have one
+  channel saturated and the others not. If the demosaicer interpolates across
+  that inconsistent data it produces coloured fringes, so vkraw repairs the
+  mosaic first. See [HIGHLIGHTS.md](HIGHLIGHTS.md).
+- **The transfer curve is only for interpolation.** Demosaicing on perceptually
+  spaced values gives fewer artefacts on high-contrast edges. The curve is
+  removed straight afterwards, so the EXR is still scene-linear. See
+  [DEMOSAIC_TRANSFER.md](DEMOSAIC_TRANSFER.md).
+- **Crop is applied after demosaicing.** Edge pixels outside the crop still feed
+  the interpolation, so the borders of the output are as good as the centre.
+- **Measured photosites are preserved.** Every demosaic algorithm keeps the
+  values the sensor actually measured and only invents the missing ones.
+
+```mermaid
+flowchart TD
+    subgraph Bayer["Single-channel mosaic (one value per photosite)"]
+        N[Normalized mosaic] --> HP{Hot pixels on?}
+        HP -- yes --> HPR[Repair defects] --> CL
+        HP -- no --> CL[Estimate clip levels]
+        CL --> HL[Highlight reconstruction]
+        HL --> FT[Forward transfer]
+    end
+    subgraph RGB["Three-channel image"]
+        FT --> DM[Demosaic] --> IT[Inverse transfer]
+        IT --> WB[White balance] --> GM[Gamut matrix]
+    end
+    GM --> OUT[Crop, orient, encode]
+```
+
+The `--cfa` export mode skips the RGB half entirely and writes the mosaic
+itself, so you can inspect or demosaic it elsewhere.
+
+---
+
+## Processing many frames at once
+
+A single frame passes through the stages in order. A batch of frames is
+**pipelined**: while frame 2 is demosaicing, frame 3 can be decoding and frame 1
+can be compressing. vkraw uses four dedicated worker threads joined by small
+bounded queues, all sharing a single pool of CPU workers:
+
+```mermaid
+flowchart LR
+    Q[(Input list)] --> D["Decoder thread<br/>admit · decode · analyse"]
+    D -- "queue<br/>(≤ --parallel)" --> P["Developer thread<br/>highlights · demosaic · colour"]
+    P -- "queue<br/>(≤ --parallel)" --> E["Encoder thread<br/>compress EXR blocks"]
+    E -- "queue (2)" --> F["Finalizer thread<br/>fsync · atomic rename"]
+    F --> R[(Finished EXRs)]
+
+    POOL{{"Shared CPU worker pool (--threads)"}}
+    D -.uses.-> POOL
+    P -.uses.-> POOL
+    E -.uses.-> POOL
+```
+
+The result is a staggered timeline:
+
+```mermaid
+gantt
+    title Three frames flowing through the pipeline
+    dateFormat X
+    axisFormat %s
+    section Frame 1
+    Decode      :a1, 0, 2
+    Develop     :a2, 2, 5
+    Encode      :a3, 5, 7
+    Finalize    :a4, 7, 8
+    section Frame 2
+    Decode      :b1, 2, 4
+    Develop     :b2, 5, 8
+    Encode      :b3, 8, 10
+    Finalize    :b4, 10, 11
+    section Frame 3
+    Decode      :c1, 4, 6
+    Develop     :c2, 8, 11
+    Encode      :c3, 11, 13
+    Finalize    :c4, 13, 14
+```
+
+Why it is built this way:
+
+- **Overlap hides waiting.** Disk reads, decoding and compression keep the
+  machine busy while the demosaicer works. One measured eight-frame batch
+  finished 22.5% faster with overlap, and a lossless float batch finished 38.8%
+  faster ([PIPELINE_PERFORMANCE.md](PIPELINE_PERFORMANCE.md)).
+- **Only one frame develops at a time.** The develop stage passes through a
+  single gate. The GPU can only usefully run one large job at a time, and a
+  single develop slot lets every frame share one processing workspace (see
+  [Caching](#caching-and-reuse)) instead of each frame holding its own copy.
+- **Bounded queues provide back-pressure.** `--parallel` (default 4) caps how
+  many frames are in flight. If encoding is slow, the queues fill and decoding
+  pauses, so memory cannot grow without limit.
+- **One shared thread pool.** Every stage borrows workers from the same pool
+  (`--threads`, default all cores) instead of creating its own. This avoids
+  oversubscribing the CPU when stages overlap.
+- **The finalizer runs separately.** Flushing a file to disk (`fsync`) can be
+  slow. The encoder releases the frame's pixels and memory before handing the
+  file to the finalizer, so the next frame can start while the disk catches up.
+
+When the overlapping pipeline helps most: fast algorithms (`dwi`, `gdwi`,
+`mhc`) are often limited by decode and encode time, so overlap gives large
+gains. Slow algorithms (`ari`) spend most of their time demosaicing, so overlap
+helps less.
+
+---
+
+## The CPU path
+
+On the CPU, each algorithm runs as ordinary Rust code parallelised over rows or
+bands of the image with the Rayon work-stealing pool.
+
+```mermaid
+flowchart LR
+    M[Linear mosaic] --> T1["encode_bayer<br/>(forward transfer)"]
+    T1 --> A["Algorithm on CPU<br/>rows split across workers"]
+    A --> T2["decode_rgb<br/>(inverse transfer)"]
+    T2 --> C["Fused colour pass<br/>WB × matrix × finite check"]
+    C --> RGB[Linear RGB f32]
+```
+
+Design choices on the CPU side:
+
+- **One fused colour pass.** White balance, the gamut matrix and the check for
+  invalid values (NaN/∞) run in a single sweep over the image instead of four.
+  Each separate pass reads and writes three large planes, so fusing them cut
+  the colour stage from about 106–114 ms to about 23–25 ms on a 24.5 MP frame,
+  with byte-identical output ([COLOR_PERFORMANCE.md](COLOR_PERFORMANCE.md)).
+- **Wider maths where it matters.** Guided-filter statistics in `ri`, `mlri` and
+  `ari` subtract nearly equal numbers, which loses precision in 32-bit floats.
+  The CPU keeps those sums in 64-bit; the image itself stays 32-bit.
+- **Memory per pixel.** A CPU frame needs 16 bytes per pixel for the mosaic plus
+  three RGB planes, plus each algorithm's declared scratch: small for `dwi`
+  (8 bytes) and large for `ari` (384 bytes).
+- **Always available.** The CPU path needs no driver and supports every
+  algorithm, every highlight method and every option. It is also the fallback
+  whenever the GPU cannot finish a job.
+
+---
+
+## The GPU path
+
+The GPU backend uses **Vulkan** through the `wgpu` library, so the same code
+runs on Linux, Windows, and macOS (via MoltenVK). The algorithms are written as
+WGSL compute shaders that mirror the CPU code.
+
+The main idea is to cross the CPU–GPU boundary as rarely as possible. Copying a
+large image to or from the GPU often costs more than the computation itself. For
+each frame (or tile) vkraw does **one upload, one batch of GPU work, and one
+download**:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CPU as CPU (host)
+    participant GPU as GPU (device)
+    Note over CPU: Frame is decoded, highlight-repaired, linear mosaic
+    CPU->>GPU: Upload mosaic (4 bytes/pixel) + tiny parameter block
+    Note over GPU: All in ONE submission:<br/>forward transfer → demosaic passes → inverse transfer<br/>(+ WB, gamut, half-float rounding for half EXRs)
+    GPU-->>CPU: Read back RGB<br/>12 bytes/pixel (float) or 6 bytes/pixel (half)
+    Note over CPU: Parallel copy out of mapped memory,<br/>then encode EXR
+```
+
+Design choices on the GPU side:
+
+- **Transfer curves run on the device.** The forward and inverse transfers are
+  recorded in the same command submission as the demosaic, so the GPU never
+  hands an intermediate image back to the CPU. The curve formulas are written
+  once in Rust and generated into both the CPU code and the shader, so the two
+  paths cannot disagree.
+- **Fused half-float output.** Half-float EXRs are the default. For a whole
+  (untiled) frame with a Bayer highlight method or none, the GPU also applies
+  white balance and the gamut matrix and rounds to 16-bit half exactly as the
+  EXR writer would. The download halves from 12 to 6 bytes per pixel and the
+  CPU colour pass disappears; the `color` timer then reads zero.
+- **Why colour is not a separate GPU step.** It was measured. A separate GPU
+  colour pass would need a second upload and download of the RGB image: about
+  530 ms for 24.5 MP, against about 23 ms for the fused CPU pass. Colour moves to
+  the GPU only where it can ride along with the existing readback.
+- **Highlight solve on the GPU.** The default `rhi` highlight method builds a
+  compact graph of only the clipped photosites on the CPU, which is cheap and
+  irregular work. It then solves that system on the GPU with a multigrid
+  conjugate-gradient solver: every iteration in one submission, one download of
+  the result per colour field. Preparing one colour field overlaps solving the
+  previous one.
+- **One frame at a time on the device.** A lock serialises GPU work. Running two
+  big frames at once would only split the same GPU between them, and would
+  double the memory they need.
+- **Hot-pixel repair stays on the CPU in auto mode.** The next stage (clipping
+  analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
+  would cost more than it saves. With `--backend gpu` it runs on the device.
+- **Shaders are compiled on demand.** The quick algorithms' shaders compile at
+  start-up. The large `ri`/`ari` shader sets compile only when first used, so
+  `dwi` users do not pay for them.
+
+### How much faster is the GPU?
+
+It depends on the algorithm. Measured on an 8 MP frame with an RTX 3060 and a
+32-thread CPU (2026-10-05 benchmark, Sigma fp DNG):
+
+| Algorithm | CPU demosaic | GPU demosaic | Notes |
+|---|---:|---:|---|
+| `dwi` | 578 ms | 304 ms | Simple local maths; the transfer to and from the GPU is a large share of the GPU time |
+| `gdwi` | 779 ms | 323 ms | |
+| `mlri` | 6.8 s | 0.45 s | Heavy guided filtering; the GPU is about 15× faster |
+
+Two things follow:
+
+1. The heavier the algorithm, the more the GPU helps. `ri`, `mlri` and `ari`
+   gain the most.
+2. The GPU has a one-off start-up cost: finding the device, creating buffers and
+   compiling shaders. For a single small frame with `dwi`, the whole process can
+   finish sooner on the CPU. Over a batch the cost is paid once.
+
+---
+
+## Automatic backend and fallback
+
+`--backend auto` (the default) tries the GPU and falls back safely. A GPU
+problem should never cost you a frame.
+
+```mermaid
+flowchart TD
+    S([Develop frame]) --> V{Vulkan device found<br/>at start-up?}
+    V -- no --> CPU[Run on CPU]
+    V -- yes --> G[Try whole frame on GPU]
+    G --> OK1{Succeeded?}
+    OK1 -- yes --> Done([Done])
+    OK1 -- "out of GPU memory" --> TL[Release cached buffers,<br/>retry in smaller GPU tiles]
+    TL --> OK2{Succeeded?}
+    OK2 -- yes --> Done
+    OK2 -- no --> DIS
+    OK1 -- "other device error" --> DIS[Disable GPU for the<br/>rest of the batch]
+    DIS --> CPU
+    CPU --> Done
+```
+
+- Out-of-memory errors are recoverable, so vkraw retries with smaller tiles
+  before giving up on the GPU.
+- Any other device error (driver fault, unsupported limit) turns the GPU off for
+  the rest of the run, so it does not fail again on every frame.
+- Fallback reuses the original linear mosaic, which vkraw keeps until the GPU
+  finishes, so a CPU retry gives the same result as if the CPU had been used
+  from the start.
+- `--backend gpu` makes the GPU mandatory: errors are reported instead of
+  falling back. `--backend cpu` never touches the GPU.
+- CPU and GPU outputs match closely but not bit-for-bit. Measured differences
+  are around one part in a million of the pixel value, far below anything
+  visible.
+
+---
+
+## Memory: budgets and admission
+
+RAW development needs a lot of memory. A 24 MP frame in 32-bit float RGB is
+about 300 MB before scratch buffers, and the heavier algorithms need several
+times that. vkraw does not start frames and hope they fit; it **admits** a frame
+only when its estimated memory fits a budget.
+
+```mermaid
+flowchart TD
+    A[Next file] --> P["Probe sensor size<br/>from metadata (no full decode)"]
+    P --> K{Size known?}
+    K -- yes --> E["Estimate the frame's<br/>largest phase"]
+    K -- no --> X["Reserve the whole budget<br/>exclusively for decode"]
+    E --> W{Fits remaining<br/>budget?}
+    W -- no --> Wait["Wait for earlier frames<br/>to finish (or evict idle cache)"] --> W
+    W -- yes --> Dec[Decode]
+    X --> Dec
+    Dec --> R["Re-measure now that pixels are known<br/>(e.g. RHI graph size from actual clipping)"]
+    R --> Resize["Shrink or grow the reservation"]
+    Resize --> Dev[Develop → Encode]
+    Dev --> Rel["Release the reservation as soon<br/>as the EXR is written"]
+```
+
+How the estimate is built:
+
+- **Largest phase, not the sum.** A frame moves through decode, highlights,
+  demosaic, colour and encode one after another, so it reserves the biggest of
+  these, not their total.
+- **The shared workspace is counted once.** Only one frame develops at a time,
+  so its demosaic scratch (and GPU buffers) is charged once across the batch,
+  not once per queued frame.
+- **Sizes come from metadata.** For DNG, CR3, CR2, NEF, ARW, RW2 and ORF, vkraw
+  reads the sensor dimensions from the file header before decoding, so several
+  frames can queue together safely. Unrecognised layouts take the whole budget
+  while decoding, then shrink their reservation once the size is known.
+- **Highlight memory is measured after decoding.** The `rhi` graph only covers
+  clipped photosites. vkraw counts them after decoding and sizes the
+  reservation to fit; an unclipped frame needs nothing extra.
+
+The budgets you control:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--memory-limit` | `auto`: 80% of available RAM, respecting container (cgroup) limits | Host memory for all frames in flight |
+| `--gpu-memory-limit` | `auto`: 90% of VRAM (NVIDIA telemetry), or 4 GiB if unknown | GPU buffers and readback |
+| `--parallel` | 4 | Maximum frames in flight |
+| `--threads` | all cores | Size of the shared CPU pool |
+
+If a frame cannot fit even at its smallest, vkraw reports the exact figure, for
+example `frame needs at least 251.26M of memory; memory limit is 128M`. Setting
+the limit to that figure admits the frame.
+
+The budget covers vkraw's own pixel storage. It does not cover the program's
+fixed footprint (about 160–190 MiB with Vulkan loaded) or memory the system
+allocator keeps for reuse (roughly 200–330 MiB over a batch). Handing that
+memory back eagerly was measured to be 12–30% slower, so vkraw does not do it.
+Leave this headroom when running in a tight container.
+
+---
+
+## Tiling: when a frame does not fit
+
+When a whole frame's demosaic does not fit the memory budget, a GPU limit or
+`--gpu-memory-limit`, vkraw splits the work into **tiles**. You get the same
+image; the result is checked against whole-frame output in the test suite.
+
+Each tile is processed with a **halo**, an extra border of input pixels around
+the area it outputs. Demosaicing a pixel needs its neighbours, and the halo
+provides them. Only the tile's interior is kept; the halo is discarded, so there
+are no seams.
+
+```mermaid
+flowchart LR
+    subgraph Frame["Full frame"]
+        direction TB
+        subgraph T1["Tile 1 input"]
+            I1["interior 1"]
+        end
+        subgraph T2["Tile 2 input"]
+            I2["interior 2"]
+        end
+    end
+    T1 -- "demosaic tile<br/>(halo included)" --> O1["keep interior 1"]
+    T2 -- "demosaic tile<br/>(halo included)" --> O2["keep interior 2"]
+    O1 --> S[Stitched RGB frame]
+    O2 --> S
+```
+
+Each algorithm declares how far its influence reaches:
+
+| Algorithm | Halo per side | Why |
+|---|---:|---|
+| `mhc` | 2 px | Fixed 5×5 filter |
+| `dwi` | 6 px | Short directional chain |
+| `gdwi` | 7 px | Green, chroma and median chain |
+| `mlri` | 27 px | Guided filters stacked over several passes |
+| `ri` | 28 px | Guided filters stacked over several passes |
+| `ari` | 320 px | Eleven growing iterations plus chroma refinement |
+
+How vkraw picks tile sizes:
+
+- **Whole frames first.** Tiling only happens when necessary.
+- **Cost model.** The halo is recomputed for every tile, so small tiles repeat
+  work. Each tile also has a fixed overhead (allocation, copying, GPU dispatch),
+  measured at the equivalent of roughly 30,000–80,000 pixels. vkraw prices each
+  candidate layout as *repeated halo work + 65,536 pixels per tile* and picks
+  the cheapest. The CPU and the GPU each have their own figure, currently the
+  same.
+- **A ceiling on waste.** A layout that would cost more than about eight whole
+  frames of work is refused. The frame waits for memory or fails with its real
+  requirement rather than running hundreds of times slower.
+- **Bayer phase is preserved.** Tiles can start on odd rows or columns; each
+  tile is told its Bayer offset so colours never shift.
+- **Half-float tiles are cheaper.** For half-float output, each tile is
+  finished all the way to half precision, colour included, as it completes. The
+  whole frame then needs about 10 bytes per pixel instead of 16, and no
+  separate full-frame colour pass.
+
+What tiling does **not** do: decoding and EXR writing still hold the whole frame
+in memory. In practice a 24 MP frame needs about 250 MB minimum with half-float
+output for most algorithms. `ari` needs about 620 MB because of its large halo.
+Highlight reconstruction always works on the whole frame, because a clipped
+region can be any size.
+
+See [TILING.md](TILING.md) for the full accounting.
+
+---
+
+## Caching and reuse
+
+Repeated setup work is a quiet cost in batch processing. vkraw keeps three kinds
+of state between frames:
+
+```mermaid
+flowchart TB
+    subgraph Life["Kept for the whole run"]
+        DEV["GPU device & queue"]
+        PIPE["Compiled shader pipelines<br/>(compiled once, on first use)"]
+        POOL["CPU worker pool"]
+    end
+    subgraph Frames["Kept between compatible frames"]
+        WS["GPU workspace:<br/>buffers, upload/readback areas,<br/>bind groups"]
+        LP["Highlight-solver buffer pool"]
+    end
+    subgraph Never["Rebuilt per frame"]
+        PIX["Pixel data, EXR blocks"]
+    end
+```
+
+- **Compiled pipelines** are built once per run. Shader compilation is one of
+  the larger start-up costs, which is why one long batch beats many separate
+  `vkraw` invocations.
+- **The GPU workspace** is kept after a frame finishes. If the next frame uses
+  the same algorithm and is no larger, vkraw reuses every buffer and only updates
+  a small parameter block. A larger or different frame (another algorithm, or
+  a wider `ari` frame that needs longer padded rows) releases the old workspace
+  before allocating a new one, so the two never coexist.
+- **Cached memory is charged to the budget.** Retained buffers count against
+  the memory limit even when idle. If a new frame needs the space, the idle
+  cache is evicted first. When the limit is tight, the cache yields to the
+  frame.
+- **Highlight-solver buffers** are pooled across the three colour fields and
+  across frames. When memory is short, the solver takes priority over the
+  retained demosaic workspace.
+
+---
+
+## Numeric precision
+
+- **Images are 32-bit float throughout,** on both CPU and GPU. There is no
+  precision setting to choose, which keeps the two backends comparable.
+- **Colour matrices are built in 64-bit,** including calibration
+  interpolation, inversion and chromatic adaptation, and converted to 32-bit once
+  for the per-pixel step.
+- **The GPU uses compensated arithmetic.** GPUs have no fast 64-bit maths, so
+  precision-sensitive sums in `ri`, `mlri` and `ari` carry the rounding error
+  alongside each value in a second float ("paired" or compensated arithmetic).
+  This keeps them close to the CPU's 64-bit results.
+- **Half-float rounding is exact.** WGSL lets the GPU round to half precision in
+  either direction. vkraw does the rounding itself in the shader
+  (round-to-nearest-even), so a fused GPU half output is bit-identical to the
+  CPU writer's.
+- **Out-of-range values are never clamped.** Negative values and values above
+  1.0 pass through the whole pipeline. Only values that half-float cannot store
+  (above 65504) or invalid NaN/∞ values stop a frame with an error.
+
+---
+
+## Writing the EXR
+
+- **Half-float, ZIPS by default.** Half-float halves file size and is enough
+  for scene-linear images. ZIPS is lossless. `--sample-type float`, `piz`/`zip`,
+  or lossy `dwaa` are available.
+- **Parallel compression.** An EXR is made of independent scanline blocks. vkraw
+  compresses many blocks at once on the shared pool, in 32-scanline groups, and
+  writes one batch while the next compresses. This took single-frame encode from
+  about 0.76 s to 0.16 s in one measurement (2026-10-05 benchmark).
+  The scheduler chooses how many blocks run at once from the number of workers
+  and the memory budget.
+- **Safe publication.** Each EXR is written to a temporary file next to the
+  destination, flushed to disk, then renamed into place. You never see a
+  half-written EXR, even after a crash or Ctrl-C.
+- **Skip existing.** Existing outputs are skipped unless you pass `-O`, so an
+  interrupted batch can be restarted cheaply.
+- **Metadata.** Processing settings (`vkraw/…`) and decoded camera EXIF
+  (`exif/…`) are stored in the file, so you can tell later exactly how a frame
+  was made.
+
+---
+
+## The GUI viewer
+
+`vkraw-gui` runs the same pipeline. Its viewer develops the frame in memory to
+32-bit float and draws it with its own shader, so the display shows the
+processed numbers with only exposure and a simple gamma applied.
+
+- **Previews share the batch's resources.** A preview goes through the same
+  memory admission and the same develop gate as batch frames. When both are
+  waiting, they take turns, so a long batch cannot starve the viewer and the
+  viewer cannot push memory past your limit.
+- **Superseded previews are dropped.** If you change a setting while a preview
+  is pending, the older request is replaced instead of queuing behind it.
+- **Display is separate.** Exposure, gamma and channel view only redraw the
+  float image already held; they never re-run development. Display textures are
+  tiled, uploaded on demand and capped at 384 MiB of the display GPU.
+
+See [GUI.md](GUI.md).
+
+---
+
+## Practical advice
+
+| You want… | Do this | Why |
+|---|---|---|
+| Fastest batch | One `vkraw` command for the whole folder, `--backend auto` | Pays GPU start-up and shader compilation once; keeps the workspace cached |
+| Best speed on heavy algorithms | Use a GPU for `ri`, `mlri`, `ari` | These gain the most (≈15× for `mlri` above) |
+| Lower memory use | Lower `--parallel`, keep half-float output, set `--memory-limit` | Fewer frames in flight; half-float tiles need ~10 instead of 16 bytes/pixel |
+| To share the GPU with other apps | `--gpu-memory-limit 2G` | vkraw tiles to stay inside it |
+| To run in a container | Leave `--memory-limit auto` (it reads cgroup limits) and allow ~0.5 GB extra | The budget covers pixel storage, not process overhead |
+| To compare algorithms fairly | `--sample-type float`, lossless compression, same WB/highlights/gamut | Removes rounding and compression from the comparison |
+| A stage timing that looks odd | Read the per-frame line: `decode / demosaic / highlights / color / encode` | `color: 0` means it was fused into the GPU readback; stages overlap across frames, so they do not sum to wall time |
+
+---
+
+## Glossary
+
+- **Bayer / CFA mosaic**: the sensor's grid of red, green and blue filters;
+  each photosite records one colour.
+- **Demosaic**: estimating the two missing colours at every photosite.
+- **Scene-linear**: values proportional to scene light, with no tone curve.
+- **Backend**: where computation runs: `cpu`, `gpu` (Vulkan) or `auto`.
+- **Upload / readback**: copying data to or from GPU memory; often slower than
+  the computation itself.
+- **Submission**: a batch of GPU commands sent in one go. Fewer submissions mean
+  less overhead.
+- **Workspace**: the scratch buffers an algorithm needs while it runs.
+- **Admission / reservation**: vkraw's check that a frame's memory fits the
+  budget before it starts, and the amount it then holds until finished.
+- **Tile / halo**: a piece of the frame processed separately, and the border of
+  extra input pixels it needs to avoid seams.
+- **Half-float**: 16-bit floating-point EXR samples, about 3 significant
+  digits, range up to 65504.
+- **Gamut**: the colour space of the output (camera native, ACEScg, Rec.2020,
+  DaVinci Wide Gamut…).

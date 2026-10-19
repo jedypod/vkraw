@@ -29,7 +29,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     color::processing::PixelColor,
     image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
-    tiling::MemoryLimitedBackend,
+    tiling::{MemoryLimitedBackend, TileCost},
 };
 
 /// What follows demosaicing on the device: the optional inverse transfer and,
@@ -867,6 +867,9 @@ impl ComputeBackend for VulkanBackend {
     fn is_memory_error(&self, error: &anyhow::Error) -> bool {
         is_gpu_memory_error(error)
     }
+    fn tile_cost(&self) -> TileCost {
+        TileCost::GPU
+    }
 
     fn demosaic(
         &self,
@@ -1179,6 +1182,14 @@ impl ComputeBackend for AutoBackend {
     fn release_workspace(&self) {
         if let Some(gpu) = &self.gpu {
             gpu.release_workspace();
+        }
+    }
+    /// Tiles run on the device until the CPU takes over for the run.
+    fn tile_cost(&self) -> TileCost {
+        if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
+            TileCost::GPU
+        } else {
+            TileCost::CPU
         }
     }
     fn demosaic(
