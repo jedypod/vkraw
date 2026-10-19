@@ -39,6 +39,25 @@ pub struct ResourceEstimate {
 }
 
 pub trait ComputeBackend: Send + Sync {
+    /// Peak prepass bytes per sensor site, including its input and output.
+    /// Transient device/readback storage is reserved here as well, since this
+    /// stage runs on the producer before the shared demosaic workspace.
+    fn hot_pixel_bytes_per_pixel(&self) -> usize {
+        8
+    }
+
+    /// Sensor-linear prepass, before clipping analysis. Devices may use the CPU
+    /// implementation when their prepass exceeds binding or memory limits.
+    /// None requests CPU execution. The scheduler calls this outside its Rayon
+    /// pool so a device serialization wait cannot block the current GPU owner.
+    fn try_filter_hot_pixels(
+        &self,
+        input: &BayerImage<Linear>,
+        settings: crate::hot_pixels::Settings,
+    ) -> Result<Option<crate::image::Plane>> {
+        let _ = (input, settings);
+        Ok(None)
+    }
     /// Solve a prepared graph-Laplacian hierarchy (image-wide highlight
     /// infill). CPU is the default; devices execute the same flat layout.
     fn solve_laplacian(

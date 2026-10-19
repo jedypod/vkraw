@@ -6,6 +6,7 @@ pub mod color;
 pub mod develop;
 pub mod encoding;
 pub mod highlight;
+pub mod hot_pixels;
 pub mod image;
 pub mod laplacian;
 pub mod memory;

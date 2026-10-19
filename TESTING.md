@@ -6,6 +6,15 @@ Run from the repository root with Rust 1.89 or newer.
 
 ## Local checks
 
+Hot/cold pixel tests cover every Bayer phase and border, quincunx neighbours,
+green-supported detail, threshold validation, raw bypass, scheduler admission
+and pre-highlight ordering. Device tests require actual Vulkan with:
+
+```sh
+cargo test -p vkraw-core --release --locked --test hot_pixels
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --release --locked guided_hot_pixels_execute
+```
+
 Spatial highlight clipping tests cover all Bayer phases, noisy upper plateaus,
 partial clipping, disagreeing greens, dark/flat/ramp fallback, defects, masked
 borders, compression overshoots and higher supported plateaus. Pipeline tests

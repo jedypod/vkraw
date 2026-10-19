@@ -76,6 +76,8 @@ pub struct DevelopOptions {
     /// Divide a CFA export by the lowest estimated sensor clip level, so the
     /// first channel to clip reaches 1. Requires a black-subtracted mode.
     pub cfa_clip_normalize: bool,
+    /// Optional sensor-linear defect repair; None leaves samples untouched.
+    pub hot_pixels: Option<crate::hot_pixels::Settings>,
     pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
@@ -90,6 +92,7 @@ impl Default for DevelopOptions {
             cfa: None,
             cfa_layout: None,
             cfa_clip_normalize: false,
+            hot_pixels: None,
             algorithm: &algorithms::DWI,
             demosaic_transfer: &transfer::SRGB,
             white_balance: WhiteBalance::AsShot,
@@ -137,13 +140,50 @@ pub fn develop(
 /// [`DevelopedPixels::RgbHalf`]; otherwise the result is identical to
 /// [`develop`]'s f32 RGB.
 pub fn develop_for_output(
-    frame: RawFrame,
+    mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     sample_type: ExrSampleType,
 ) -> Result<DevelopedFrame> {
+    prepare_sensor(&mut frame, options, backend, None)?;
     let highlights = prepare_highlights(&frame, options)?;
     develop_prepared(frame, options, backend, sample_type, highlights)
+}
+
+/// The scheduler invokes this once, under the decode reservation, before
+/// clipping analysis and scratch measurement. Raw CFA exports bypass repair.
+pub(crate) fn prepare_sensor(
+    frame: &mut RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    cpu_pool: Option<&rayon::ThreadPool>,
+) -> Result<()> {
+    if let Some(settings) = options.hot_pixels {
+        settings.validate()?;
+        if options.cfa != Some(CfaMode::Raw) {
+            frame.mosaic.plane = match backend.try_filter_hot_pixels(&frame.mosaic, settings)? {
+                Some(plane) => plane,
+                None => {
+                    let filter = || crate::hot_pixels::filter(&frame.mosaic, settings);
+                    match cpu_pool {
+                        Some(pool) => pool.install(filter),
+                        None => filter(),
+                    }?
+                }
+            };
+        }
+    }
+    Ok(())
+}
+
+fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions) {
+    let value = match options.hot_pixels {
+        Some(s) if options.cfa != Some(CfaMode::Raw) => {
+            format!("guided-quincunx; threshold={}", s.threshold)
+        }
+        _ => "off".into(),
+    };
+    metadata.insert("hot-pixels".into(), value);
 }
 
 /// Prepare once, before scheduler scratch measurement, and reuse for processing.
@@ -246,6 +286,7 @@ pub(crate) fn develop_prepared(
                 });
         }
         let mut metadata = frame.metadata.exif;
+        hot_pixel_metadata(&mut metadata, options);
         if let Some(native) = &native {
             camera_metadata(&mut metadata, native);
         }
@@ -418,6 +459,7 @@ pub(crate) fn develop_prepared(
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     };
     let mut metadata = frame.metadata.exif;
+    hot_pixel_metadata(&mut metadata, options);
     metadata.extend(options.highlight.metadata());
     if let Some(analysis) = highlights.analysis {
         metadata.extend(analysis.metadata());
@@ -591,6 +633,7 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
         ("camera/make", frame.metadata.make),
         ("camera/model", frame.metadata.model),
         ("source-layout", "demosaiced linear RGB".into()),
+        ("hot-pixels", "bypass (demosaiced source)".into()),
         ("algorithm", "bypass".into()),
         ("backend", "cpu".into()),
         ("demosaic-transfer", "bypass".into()),

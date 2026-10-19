@@ -436,6 +436,9 @@ fn run_with_progress_and_probe(
     mut on_frame: impl FnMut(&FrameReport),
     probe: impl Fn(&Path) -> Result<Option<Size>> + Send,
 ) -> Result<BatchReport> {
+    if let Some(settings) = options.hot_pixels {
+        settings.validate()?;
+    }
     ensure!(
         settings.parallel_blocks != Some(0),
         "parallel EXR block limit must be positive"
@@ -499,11 +502,14 @@ fn run_with_progress_and_probe(
                         || backend.release_workspace(),
                     )?;
                     let start = Instant::now();
-                    let frame = pool.install(|| {
+                    let mut frame = pool.install(|| {
                         raw::decode(&job.input, options.cfa != Some(develop::CfaMode::Raw))
                     })?;
-                    let (highlights, resources) = match &frame {
+                    let (highlights, resources) = match &mut frame {
                         raw::Decoded::Bayer(frame) => {
+                            // Wait for device serialization outside the Rayon pool.
+                            // CPU fallback alone enters the frame's worker pool.
+                            develop::prepare_sensor(frame, options, backend, Some(pool))?;
                             let highlights =
                                 pool.install(|| develop::prepare_highlights(frame, options))?;
                             let resources = plan.after_decode_raw(

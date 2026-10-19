@@ -61,6 +61,15 @@ struct Cli {
         help_heading = "Demosaic",
         help = "Curve the mosaic is interpolated through: srgb (signed sRGB, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
+    #[arg(long, help_heading = "Sensor cleanup",
+        help = "Repair isolated hot/cold sensor pixels (off by default)",
+        long_help = vkraw_core::hot_pixels::TOOLTIP)]
+    hot_pixels: bool,
+    #[arg(long, value_name = "VALUE", requires = "hot_pixels", default_value_t = vkraw_core::hot_pixels::Settings::default().threshold,
+        value_parser = hot_pixel_threshold, help_heading = "Sensor cleanup",
+        help = "Hot/cold pixel threshold in square-root sensor units",
+        long_help = vkraw_core::hot_pixels::THRESHOLD_TOOLTIP)]
+    hot_pixel_threshold: f32,
     #[arg(short = 'h', long, default_value = "rhi", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
         help="Highlight method: rhi (Bayer), gainmatch (Bayer WB cast) or off")]
@@ -190,6 +199,14 @@ struct Cli {
         help="GPU memory budget: auto keeps 10% of video memory free, or a size such as 512M (same units as --memory-limit)")]
     gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
 }
+fn hot_pixel_threshold(value: &str) -> std::result::Result<f32, String> {
+    let threshold = value.parse::<f32>().map_err(|e| e.to_string())?;
+    vkraw_core::hot_pixels::Settings { threshold }
+        .validate()
+        .map_err(|e| e.to_string())?;
+    Ok(threshold)
+}
+
 fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
     ensure!(
         c.highlight == "rhi"
@@ -250,6 +267,9 @@ fn convert(c: Cli) -> Result<()> {
     let paths = inputs::discover(&c.paths)?;
     let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
     let options = DevelopOptions {
+        hot_pixels: c.hot_pixels.then_some(vkraw_core::hot_pixels::Settings {
+            threshold: c.hot_pixel_threshold,
+        }),
         cfa: c.cfa,
         cfa_layout: c.cfa_layout,
         cfa_clip_normalize: c.cfa_clip_normalize,
@@ -553,6 +573,40 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hot_pixel_options_default_off_and_reject_invalid_thresholds() {
+        let c = Cli::try_parse_from(["vkraw", "test.dng"]).unwrap();
+        assert!(!c.hot_pixels);
+        assert_eq!(c.hot_pixel_threshold, 0.02);
+        let c = Cli::try_parse_from([
+            "vkraw",
+            "--hot-pixels",
+            "--hot-pixel-threshold",
+            "0.03",
+            "test.dng",
+        ])
+        .unwrap();
+        assert!(c.hot_pixels);
+        assert_eq!(c.hot_pixel_threshold, 0.03);
+        for v in ["-0.1", "NaN", "inf"] {
+            assert!(
+                Cli::try_parse_from([
+                    "vkraw",
+                    "--hot-pixels",
+                    "--hot-pixel-threshold",
+                    v,
+                    "test.dng"
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["vkraw", "--hot-pixel-threshold", "0.03", "test.dng"]).is_err()
+        );
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("older sensors with hot pixels"));
+    }
+
     #[test]
     fn summary_reports_success_averages_failures_and_zero_success() {
         let job = scheduling::Job {
