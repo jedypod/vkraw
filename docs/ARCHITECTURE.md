@@ -246,11 +246,13 @@ Design choices on the GPU side:
   hands an intermediate image back to the CPU. The curve formulas are written
   once in Rust and generated into both the CPU code and the shader, so the two
   paths cannot disagree.
-- **Fused half-float output.** Half-float EXRs are the default. For a whole
-  (untiled) frame with a Bayer highlight method or none, the GPU also applies
-  white balance and the gamut matrix and rounds to 16-bit half exactly as the
-  EXR writer would. The download halves from 12 to 6 bytes per pixel and the
-  CPU colour pass disappears; the `color` timer then reads zero.
+- **Colour is the last step of every GPU develop.** With a Bayer highlight
+  method or none, the GPU applies white balance and the gamut matrix as it
+  finishes, whole frame or tile. For half-float EXRs (the default) it also
+  rounds to 16-bit half exactly as the EXR writer would, so the download halves
+  from 12 to 6 bytes per pixel. Float EXRs are coloured in place and still
+  download 12. Either way the CPU colour pass disappears and the `color` timer
+  reads zero.
 - **Why colour is not a separate GPU step.** It was measured. A separate GPU
   colour pass would need a second upload and download of the RGB image: about
   530 ms for 24.5 MP, against about 23 ms for the fused CPU pass. Colour moves to
@@ -441,10 +443,10 @@ How vkraw picks tile sizes:
   requirement rather than running hundreds of times slower.
 - **Bayer phase is preserved.** Tiles can start on odd rows or columns; each
   tile is told its Bayer offset so colours never shift.
-- **Half-float tiles are cheaper.** For half-float output, each tile is
-  finished all the way to half precision, colour included, as it completes. The
-  whole frame then needs about 10 bytes per pixel instead of 16, and no
-  separate full-frame colour pass.
+- **Tiles finish their own colour.** Each tile is coloured as it completes,
+  on the GPU or the CPU, so a tiled frame never needs a separate full-frame
+  colour pass. For half-float output each tile is also rounded to half
+  precision, so the whole frame needs about 10 bytes per pixel instead of 16.
 
 What tiling does **not** do: decoding and EXR writing still hold the whole frame
 in memory. In practice a 24 MP frame needs about 250 MB minimum with half-float
@@ -568,7 +570,7 @@ See [GUI.md](GUI.md).
 | To share the GPU with other apps | `--gpu-memory-limit 2G` | vkraw tiles to stay inside it |
 | To run in a container | Leave `--memory-limit auto` (it reads cgroup limits) and allow ~0.5 GB extra | The budget covers pixel storage, not process overhead |
 | To compare algorithms fairly | `--sample-type float`, lossless compression, same WB/highlights/gamut | Removes rounding and compression from the comparison |
-| A stage timing that looks odd | Read the per-frame line: `decode / demosaic / highlights / color / encode` | `color: 0` means it was fused into the GPU readback; stages overlap across frames, so they do not sum to wall time |
+| A stage timing that looks odd | Read the per-frame line: `decode / demosaic / highlights / color / encode` | `color: 0` means it was fused into the GPU readback or each tile; stages overlap across frames, so they do not sum to wall time |
 
 ---
 

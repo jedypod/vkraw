@@ -80,12 +80,14 @@ charged once across frames, because demosaic is serialized on the processing
 thread: tile input/output, device buffers, readback and fixed allocations.
 
 Whole frames and f32 tiles hold the mosaic and three f32 RGB planes
-(`16 * pixels` bytes). When the EXR stores half samples and any RGB highlight
-stage is pointwise (every built-in method), a frame that does not fit whole is
-developed in tiles that each finish white balance, highlights, gamut and binary16
-rounding — fused on the device for identity highlights, on the host otherwise —
-into a half-float image: `10 * pixels` bytes, no full-frame colour pass, and a
-6-byte-per-pixel encode phase. Outputs are identical to whole-frame development.
+(`16 * pixels` bytes). When the RGB highlight stage is pointwise (every built-in
+method), colour is a fixed epilogue of development: every tile finishes white
+balance and gamut as it completes, on the device where it can and on the host
+otherwise, so tiled frames have no full-frame colour pass. When the EXR stores
+half samples, tiles are also rounded to binary16 into a half-float image:
+`10 * pixels` bytes and a 6-byte-per-pixel encode phase. Host tiles are
+identical to whole-frame development; device colour may differ from the host
+by FMA contraction, within the existing CPU/GPU tolerance.
 
 On the device route, tiles are sized by that route's own working set, which may
 be smaller than the automatic backend's host fallback. They are admitted only
