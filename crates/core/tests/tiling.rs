@@ -1,7 +1,8 @@
 use std::sync::Mutex;
 use vkraw_core::{
     algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
+    encoding::ExrSampleType,
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, TileLayout},
     transfer::{self, DemosaicTransfer, LINEAR, SRGB},
@@ -277,9 +278,12 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
         };
         assert!(limited.writes_half_tiles(size, algorithm).unwrap());
         let actual = limited
-            .try_develop_half(algorithm, &linear(), &SRGB, &color)
+            .try_develop(algorithm, &linear(), &SRGB, &color, ExrSampleType::Half)
             .unwrap()
             .expect("half tiles");
+        let Developed::Half(actual) = actual else {
+            panic!("half tiles round to binary16")
+        };
         // Tile seams may move an f32 sample by an ulp, so allow one
         // binary16 step in sign-aware order.
         let ordered = |v: u16| {
@@ -407,9 +411,12 @@ fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
         transfer: Some(&SRGB),
     };
     let actual = limited
-        .try_develop_half(&MLRI, &linear(), &SRGB, &color)
+        .try_develop(&MLRI, &linear(), &SRGB, &color, ExrSampleType::Half)
         .unwrap()
         .unwrap();
+    let Developed::Half(actual) = actual else {
+        panic!("half tiles round to binary16")
+    };
     assert!(device.disabled.load(std::sync::atomic::Ordering::Relaxed));
     let host_tiles = device.host_tiles.lock().unwrap();
     assert!(!host_tiles.is_empty());

@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
     color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
@@ -36,13 +36,17 @@ struct HalfBackend {
     color: std::sync::Mutex<Option<PixelColor>>,
 }
 impl ComputeBackend for HalfBackend {
-    fn try_develop_half(
+    fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
-    ) -> anyhow::Result<Option<HalfRgbImage>> {
+        sample_type: ExrSampleType,
+    ) -> anyhow::Result<Option<Developed>> {
+        if sample_type != ExrSampleType::Half {
+            return Ok(None);
+        }
         self.calls.fetch_add(1, Ordering::Relaxed);
         *self.color.lock().unwrap() = Some(*color);
         let encoded = vkraw_core::transfer::encode_bayer(
@@ -61,7 +65,7 @@ impl ComputeBackend for HalfBackend {
             &OFF,
             color.matrix.map(|r| r.map(f64::from)),
         )?;
-        Ok(Some(HalfRgbImage::from_rgb(&rgb)))
+        Ok(Some(Developed::Half(HalfRgbImage::from_rgb(&rgb))))
     }
     fn name(&self) -> &'static str {
         "half"
