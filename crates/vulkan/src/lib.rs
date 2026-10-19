@@ -960,18 +960,29 @@ impl AutoBackend {
         }
     }
     pub fn new() -> Self {
+        let (auto, reason) = Self::detect();
+        if let Some(e) = reason {
+            eprintln!("Vulkan unavailable ({e:#}); using CPU");
+        }
+        auto
+    }
+    /// [`Self::new`] without printing: also returns why Vulkan is unavailable.
+    pub fn detect() -> (Self, Option<anyhow::Error>) {
         match VulkanBackend::new() {
-            Ok(gpu) => Self {
-                gpu: Some(gpu),
-                disabled: AtomicBool::new(false),
-            },
-            Err(e) => {
-                eprintln!("Vulkan unavailable ({e:#}); using CPU");
+            Ok(gpu) => (
+                Self {
+                    gpu: Some(gpu),
+                    disabled: AtomicBool::new(false),
+                },
+                None,
+            ),
+            Err(e) => (
                 Self {
                     gpu: None,
                     disabled: AtomicBool::new(true),
-                }
-            }
+                },
+                Some(e),
+            ),
         }
     }
 }
