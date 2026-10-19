@@ -571,6 +571,10 @@ impl<'a> MemoryLimitedBackend<'a> {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
+    fn hot_pixel_bytes_per_pixel(&self) -> usize {
+        self.inner.hot_pixel_bytes_per_pixel()
+    }
+
     fn solve_laplacian(
         &self,
         system: &crate::laplacian::Hierarchy,

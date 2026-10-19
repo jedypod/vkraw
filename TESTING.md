@@ -6,6 +6,15 @@ Run from the repository root with Rust 1.89 or newer.
 
 ## Local checks
 
+Hot/cold pixel tests cover every Bayer phase and border, quincunx neighbours,
+green-supported detail, threshold validation, raw bypass, scheduler admission
+and pre-highlight ordering. Device tests require actual Vulkan with:
+
+```sh
+cargo test -p vkraw-core --release --locked --test hot_pixels
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --release --locked guided_hot_pixels_execute
+```
+
 Spatial highlight clipping tests cover all Bayer phases, noisy upper plateaus,
 partial clipping, disagreeing greens, dark/flat/ramp fallback, defects, masked
 borders, compression overshoots and higher supported plateaus. Pipeline tests
@@ -13,7 +22,7 @@ check that reconstruction sees the estimate before white balance while sensor
 normalization metadata and the CFA remain unchanged:
 
 ```sh
-cargo test -p vkraw-core --release --locked --test highlight_clipping --test minrest_pipeline --test gainmatch_pipeline
+cargo test -p vkraw-core --release --locked --test highlight_clipping --test rhi_pipeline --test gainmatch_pipeline
 ```
 
 ```sh
@@ -67,10 +76,10 @@ No remote Actions run is required for local development.
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes and orientation |
-| Core `raw_export`, `openexr`, encoding unit tests | CFA bypass with oriented output and pattern metadata, white-level-scaled raw/normalized/white-balanced/gamut levels, independent half/float storage, codec recovery, crop/orientation, atomic writes and overflow rejection |
+| Core `raw_export`, `openexr`, encoding unit tests | CFA bypass with oriented output and pattern metadata, `--cfa-layout` trims for every layout, `--cfa-clip-normalize` divisor with and without white balance, white-level-scaled raw/normalized/white-balanced/gamut levels, independent half/float storage, codec recovery, crop/orientation, atomic writes and overflow rejection |
 | Core `tiling`, scheduling/progress tests | Odd tile phase, finite halos, full/tiled pixel agreement, admission/cache eviction, exclusive decode resolution, automatic unknown-size admission under falling availability before decode/after waits and cache eviction, granted-allowance encoder/tiling plans, cancellation and completion reporting |
 | Core `scheduling::planning` and `planned_processing_keeps_shared_scratch_cache_order_and_encoder_metadata` | Known/unknown frame plans, encoder caps/overlap budgets, changed dimensions/backend estimates, one-block versus resolved shared attribution, CFA scratch bypass, public estimate compatibility, overflow/admission failures, processing allowances, positive shared scratch, cache ordering on success/error/panic and saved encoder metadata |
-| CLI tests and input-planning tests | Short switches, camera/none/gains/Kelvin white balance and tint, saved gain/temperature pixels, common RGB/Bayer ZIPS default and overrides, standalone algorithm guide, warning-and-continue failures, removed options, custom gamut forms, all crops, discovery/output trees, default skip, `-O`, deterministic overwrite collisions, `|`-separated statistics with total, `--cfa` levels 1-4 and Unix umask |
+| CLI tests and input-planning tests | Short switches, camera/none/gains/Kelvin white balance and tint, saved gain/temperature pixels, common RGB/Bayer ZIPS default and overrides, standalone algorithm guide, warning-and-continue failures, removed options, custom gamut forms, all crops, discovery/output trees, default skip, `-O`, deterministic overwrite collisions, `|`-separated statistics with total, `--cfa` levels 1-4, `--cfa-layout` and `--cfa-clip-normalize` parsing and Unix umask |
 | Vulkan `parity` | All-algorithm float32 image tests, measured-sample bounds, GPU transfer and custom-curve fallback, large readback and worker-count determinism |
 | Vulkan `paired_flat_guide_statistics`, `float32_ari_fine_lines` | Compensated covariance cancellation and neutral detail under host/device transfers |
 | Vulkan library tests | Full/tiled GPU pixels, constrained admission, automatic fallback, retained buffer reuse/eviction, wide HDR and profiling |
@@ -148,15 +157,15 @@ Release validation/packaging regression tests need Python 3.12+, Git and Rust:
 python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v
 ```
 
-## Minrest highlight reconstruction
+## RHI highlight reconstruction
 
 ```
-cargo test -p vkraw-core --test minrest --test minrest_pipeline
+cargo test -p vkraw-core --test rhi --test rhi_pipeline
 cargo test -p vkraw
-VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test minrest -- --nocapture
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test rhi -- --nocapture
 ```
 
-`crates/core/tests/reference/minrest.txt` freezes accepted C++ CPU results
+`crates/core/tests/reference/rhi.txt` freezes accepted C++ CPU results
 (eight steps, .0001 tolerance, **.02 edge floor**, no median) for synthetic Bayer fixtures. Tests
 check float32 parity within 1e-4 normalized error, fixed measurements, negative samples, nonpositive MIN, no-donor
 fallback, WB independence, channel clipping, configurable caps, placement before
@@ -172,7 +181,7 @@ Regenerate the synthetic fixture when deliberately updating the accepted C++
 reference, using the Nuke experiment root containing `build/libshared_green_test.so`:
 
 ```sh
-python3 crates/core/tests/reference/generate_minrest.py /path/to/highlight-reconstruction
+python3 crates/core/tests/reference/generate_rhi.py /path/to/highlight-reconstruction
 ```
 
 The generator requires NumPy; it writes only synthetic reference values.

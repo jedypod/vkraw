@@ -145,15 +145,31 @@ impl<'a> FrameResourcePlan<'a> {
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
         let scratch = if self.options.cfa.is_none() && self.options.highlight.measures_scratch() {
-            Some(
-                self.options
-                    .highlight
-                    .scratch_bytes(&frame.mosaic, clipping)?,
-            )
+            Some(self.options.highlight.scratch_bytes_within(
+                &frame.mosaic,
+                frame.active_area,
+                clipping,
+            )?)
         } else {
             None
         };
         self.after_decode_with_scratch(frame.mosaic.size(), admitted_total, backend, scratch)
+    }
+
+    /// A source stored as RGB holds three f32 planes where a mosaic holds
+    /// one, and its decoder three samples per pixel. Plan it as a mosaic
+    /// three times as wide: every phase then covers the RGB working set.
+    pub(super) fn after_decode_rgb(
+        self,
+        size: Size,
+        admitted_total: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<ProcessingResources> {
+        let equivalent = Size::new(
+            size.width.checked_mul(3).context("frame size overflows")?,
+            size.height,
+        )?;
+        self.after_decode_with_scratch(equivalent, admitted_total, backend, None)
     }
 
     fn after_decode_with_scratch(
@@ -269,9 +285,17 @@ fn estimate_with_scratch(
     backend: &dyn ComputeBackend,
     scratch: Option<usize>,
 ) -> Result<usize> {
-    host_bytes(size, file_bytes, options, settings, scratch, Output::F32)?
-        .checked_add(shared_workspace(size, options, backend, Output::F32)?)
-        .context("resource estimate overflows")
+    host_bytes(
+        size,
+        file_bytes,
+        options,
+        settings,
+        scratch,
+        Output::F32,
+        backend,
+    )?
+    .checked_add(shared_workspace(size, options, backend, Output::F32)?)
+    .context("resource estimate overflows")
 }
 
 /// How a frame holds its demosaiced output.
@@ -315,7 +339,9 @@ fn limited_backend<'b>(
     scratch: Option<usize>,
 ) -> Result<MemoryLimitedBackend<'b>> {
     let allowance = |output: Output| -> Result<usize> {
-        let host = host_bytes(size, file_bytes, options, settings, scratch, output)?;
+        let host = host_bytes(
+            size, file_bytes, options, settings, scratch, output, backend,
+        )?;
         Ok(total
             .saturating_sub(host)
             .saturating_add(output.frame_buffers(size)?))
@@ -371,6 +397,7 @@ fn host_bytes(
     settings: &ExrSettings,
     scratch: Option<usize>,
     output: Output,
+    backend: &dyn ComputeBackend,
 ) -> Result<usize> {
     // Scheduled settings are already resolved: do not initialize Rayon's global
     // pool from the decoder/control thread while estimating their reservation.
@@ -381,7 +408,12 @@ fn host_bytes(
         .compression
         .allowance(size, settings.block_limit(size, threads)?)?;
     let (highlight, clipping, transfer) = if options.cfa.is_some() {
-        (0, 0, 0)
+        let clipping = if options.cfa_clip_normalize {
+            crate::highlight::clipping::SCRATCH_BYTES
+        } else {
+            0
+        };
+        (0, clipping, 0)
     } else {
         (
             // Measured scratch replaces the per-pixel declaration. A declared
@@ -400,14 +432,24 @@ fn host_bytes(
         )
     };
     let frame_buffers = output.frame_buffers(size)?;
-    let phases = || -> Option<[usize; 5]> {
+    let phases = || -> Option<[usize; 6]> {
         let pixels = |bytes: usize| size.pixels().checked_mul(bytes);
+        // Include host input/output, transient Vulkan input/output/readback,
+        // upload staging and a conservative extra copy. This prepass runs
+        // after decoding, before clipping, under the same frame reservation.
+        let prepass =
+            if options.hot_pixels.is_some() && options.cfa != Some(crate::develop::CfaMode::Raw) {
+                backend.hot_pixel_bytes_per_pixel()
+            } else {
+                0
+            };
+        let prepass = pixels(prepass)?;
         let decode = pixels(DECODER_BYTES_PER_PIXEL + 4)?
             .checked_add(file_bytes.checked_mul(2)?)?
             .checked_add(clipping)?;
         if options.cfa.is_some() {
             // The CFA plane is written directly; nothing is demosaiced.
-            return Some([decode, 0, 0, 0, pixels(4)?.checked_add(codec)?]);
+            return Some([decode, prepass, 0, 0, 0, pixels(4)?.checked_add(codec)?]);
         }
         let (colour, rgb) = match output {
             Output::F32 => (pixels(12usize.checked_add(highlight)?)?, 12),
@@ -415,6 +457,7 @@ fn host_bytes(
         };
         Some([
             decode,
+            prepass,
             pixels(4usize.checked_add(highlight)?)?.checked_add(scratch.unwrap_or(0))?,
             frame_buffers.checked_add(pixels(transfer)?)?,
             colour,
@@ -471,6 +514,7 @@ fn resolve_frame_settings(
             &with_blocks(blocks),
             scratch,
             output,
+            &backend,
         )
     };
     let shared = shared_workspace(size, options, &backend, output)?;

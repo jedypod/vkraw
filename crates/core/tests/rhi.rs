@@ -1,10 +1,10 @@
 use vkraw_core::{
     backend::CpuBackend,
     highlight::{
-        HighlightReconstruction, MINREST,
-        minrest::{Minrest, Settings},
+        HighlightReconstruction, RHI,
+        rhi::{Rhi, Settings},
     },
-    image::{BayerImage, BayerPattern, Linear, Plane, Size},
+    image::{BayerImage, BayerPattern, Linear, Plane, Rect, Size},
 };
 fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> BayerImage<Linear> {
     BayerImage::new(Plane::new(Size::new(w, h).unwrap(), data).unwrap(), pattern).unwrap()
@@ -13,7 +13,7 @@ fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> BayerImag
 // Float32 cannot promise bit-identical trajectories to this float64 reference.
 // Keep a tight image-value gate, plus exact constraints on every measured donor.
 fn accepted_cpp_reference_all_patterns_edges_and_caps() {
-    let mut lines = include_str!("reference/minrest.txt")
+    let mut lines = include_str!("reference/rhi.txt")
         .lines()
         .filter(|s| !s.starts_with('#'));
     let mut largest_error = 0f32;
@@ -42,16 +42,26 @@ fn accepted_cpp_reference_all_patterns_edges_and_caps() {
         }
         let mut out = image(w, h, pattern, input.clone());
         assert!(
-            Minrest {
+            Rhi {
+                // The frozen reference is the original model: global start,
+                // no exact regions, no dome.
                 settings: Settings {
                     edge_floor: 0.02,
-                    ..Settings::default()
+                    ..Settings::ORIGINAL
                 }
             }
             .apply_bayer(&mut out, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap()
         );
         for (p, (&v, &e)) in out.samples().iter().zip(&expected).enumerate() {
+            // The frozen reference predates the lower bound, which applies after the blend.
+            let e = e.max(input[p]);
+            assert!(
+                v >= input[p],
+                "{} p={p} lowered {} -> {v}",
+                fields[1],
+                input[p]
+            );
             largest_error = largest_error.max((v - e).abs() / e.abs().max(1.));
             assert!(
                 (v - e).abs() < 1e-4 * e.abs().max(1.),
@@ -89,7 +99,7 @@ fn zero_and_one_iteration_are_finite_previews_and_settings_are_validated() {
             tolerance: 0.0001,
             ..Settings::default()
         };
-        Minrest { settings }
+        Rhi { settings }
             .apply_bayer(&mut out, [1.; 3], [4., 1., 2.], &CpuBackend)
             .unwrap();
         assert!(out.samples().iter().all(|v| v.is_finite()));
@@ -116,8 +126,7 @@ fn no_donors_and_nonpositive_min_remain_exact() {
     for pattern in BayerPattern::ALL {
         let mut all = image(27, 19, pattern, vec![1.; 27 * 19]);
         let before = all.samples().to_vec();
-        MINREST
-            .apply_bayer(&mut all, [1.; 3], [1.; 3], &CpuBackend)
+        RHI.apply_bayer(&mut all, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
         assert!(all.samples().iter().all(|v| v.is_finite()));
         // Uniform saturated data is also a uniform observed ratio, so it stays flat.
@@ -131,8 +140,7 @@ fn no_donors_and_nonpositive_min_remain_exact() {
         });
         let mut dark = BayerImage::<Linear>::new(plane, pattern).unwrap();
         let bits: Vec<_> = dark.samples().iter().map(|v| v.to_bits()).collect();
-        MINREST
-            .apply_bayer(&mut dark, [1.; 3], [1.; 3], &CpuBackend)
+        RHI.apply_bayer(&mut dark, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
         assert_eq!(
             bits,
@@ -155,17 +163,14 @@ fn white_balance_does_not_change_raw_reconstruction_and_channel_clips_are_honore
         a.pattern,
     )
     .unwrap();
-    MINREST
-        .apply_bayer(&mut a, [1.; 3], [1.; 3], &CpuBackend)
+    RHI.apply_bayer(&mut a, [1.; 3], [1.; 3], &CpuBackend)
         .unwrap();
-    MINREST
-        .apply_bayer(&mut b, [1.; 3], [8., 1., 3.], &CpuBackend)
+    RHI.apply_bayer(&mut b, [1.; 3], [8., 1., 3.], &CpuBackend)
         .unwrap();
     assert_eq!(a.samples(), b.samples());
     let raw = b.samples().to_vec();
     let clips = [0.8, 1.1, 1.4];
-    MINREST
-        .apply_bayer(&mut b, clips, [1.; 3], &CpuBackend)
+    RHI.apply_bayer(&mut b, clips, [1.; 3], &CpuBackend)
         .unwrap();
     for (p, &v) in raw.iter().enumerate() {
         if v as f64 <= 0.96 * clips[pattern.channel(p % 41, p / 41)] as f64 {
@@ -197,4 +202,82 @@ fn edge_floor_is_positive_and_configurable() {
         );
     }
     assert_eq!(Settings::default().edge_floor, 0.01);
+}
+
+#[test]
+fn only_the_active_area_informs_or_receives_repairs() {
+    // A highlight leaving the active area's right edge, beside a saturated
+    // strip of non-image photosites (as on Canon CR3): the strip must not
+    // join the highlight. Odd offsets exercise the CFA phase mapping.
+    let (w, h) = (53, 37);
+    let area = Rect {
+        x: 3,
+        y: 1,
+        width: 44,
+        height: 33,
+    };
+    for pattern in BayerPattern::ALL {
+        let plane = Plane::from_fn(Size::new(w, h).unwrap(), |x, y| {
+            if x >= area.x + area.width {
+                return 1.;
+            }
+            let c = pattern.channel(x, y) as f32;
+            let sky = 0.3 + 0.1 * c + 0.01 * ((x * 7 + y * 3) % 5) as f32;
+            if x > 30 && (12..24).contains(&y) {
+                (sky * 4.).min(1.)
+            } else {
+                sky
+            }
+        });
+        let full = BayerImage::<Linear>::new(plane, pattern).unwrap();
+        let mut within = BayerImage::<Linear>::new(
+            Plane::new(full.size(), full.samples().to_vec()).unwrap(),
+            pattern,
+        )
+        .unwrap();
+        RHI.apply_bayer_within(&mut within, area, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
+        let mut cropped = BayerImage::<Linear>::new(
+            Plane::from_fn(Size::new(area.width, area.height).unwrap(), |x, y| {
+                full.samples()[(area.y + y) * w + area.x + x]
+            }),
+            pattern.shifted(area.x, area.y),
+        )
+        .unwrap();
+        RHI.apply_bayer(&mut cropped, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                let expected = if (area.x..area.x + area.width).contains(&x)
+                    && (area.y..area.y + area.height).contains(&y)
+                {
+                    cropped.samples()[(y - area.y) * area.width + x - area.x]
+                } else {
+                    full.samples()[p]
+                };
+                assert_eq!(
+                    within.samples()[p].to_bits(),
+                    expected.to_bits(),
+                    "{pattern:?} ({x},{y})"
+                );
+            }
+        }
+        // The highlight was repaired, and the strip would have changed it.
+        assert!(
+            within
+                .samples()
+                .iter()
+                .zip(full.samples())
+                .any(|(a, b)| a > b)
+        );
+        let mut unrestricted = BayerImage::<Linear>::new(
+            Plane::new(full.size(), full.samples().to_vec()).unwrap(),
+            pattern,
+        )
+        .unwrap();
+        RHI.apply_bayer(&mut unrestricted, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap();
+        assert_ne!(unrestricted.samples(), within.samples(), "{pattern:?}");
+    }
 }

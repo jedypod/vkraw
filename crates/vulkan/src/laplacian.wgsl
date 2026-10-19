@@ -1,7 +1,7 @@
 // Compact one-RHS Galerkin multigrid-PCG over the core's flat hierarchy. All
 // iteration decisions stay on-device; one final readback per solve. Matrix
 // and state are structure-of-arrays: each kernel reads only what it uses.
-struct Status { best_norm:f32, rho:f32, alpha:f32, beta:f32, tolerance:f32, initial:f32, done:u32, improved:u32, iterations:u32 }
+struct Status { best_norm:f32, rho:f32, alpha:f32, beta:f32, tolerance:f32, initial:f32, done:u32, improved:u32, iterations:u32, seeded:u32, guard:u32 }
 // One record per level (dynamic offset). `fine` is the unknown count, `total`
 // the hierarchy rows (state field stride), `first_child` the first coarse row.
 struct Params { base:u32, n:u32, groups_x:u32, partial_count:u32, total:u32, fine:u32, first_child:u32, inverse:u32 }
@@ -34,7 +34,7 @@ fn reduce(g:vec3<u32>,lane:u32,value:f32,maximum:bool){
  if(lane==0u){let group=g.y*u.groups_x+g.x;if(group<u.partial_count){partial[group]=reduction[0];}}
 }
 
-@compute @workgroup_size(256) fn init(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){let i=idx(g,lane);if(i<u.n){s[at(X,i)]=status.initial;s[at(BEST,i)]=status.initial;s[at(P,i)]=0.;}}
+@compute @workgroup_size(256) fn init(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){let i=idx(g,lane);if(i<u.n){if(status.seeded==0u){s[at(X,i)]=status.initial;}s[at(BEST,i)]=s[at(X,i)];s[at(P,i)]=0.;}}
 // True residual and its normalized maximum.
 @compute @workgroup_size(256) fn residual(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
  let i=idx(g,lane);var v=0.;
@@ -68,4 +68,4 @@ fn finish_value(lane:u32,maximum:bool)->f32 {var v=0.;for(var j=lane;j<u.partial
 @compute @workgroup_size(256) fn initial(@builtin(local_invocation_index) lane:u32){let v=finish_value(lane,true);if(lane==0u){status.best_norm=v;if(v<=status.tolerance){status.done=1u;}}}
 @compute @workgroup_size(256) fn finish_rz(@builtin(local_invocation_index) lane:u32){let v=finish_value(lane,false);if(lane==0u && status.done==0u){if(!(v>0.) || !finite(v)){status.done=1u;}else{status.beta=0.;if(status.iterations>0u){status.beta=v/status.rho;}status.rho=v;}}}
 @compute @workgroup_size(256) fn finish_pap(@builtin(local_invocation_index) lane:u32){let v=finish_value(lane,false);if(lane==0u && status.done==0u){if(!(v>0.) || !finite(v)){status.done=1u;}else{status.alpha=status.rho/v;}}}
-@compute @workgroup_size(256) fn finish_norm(@builtin(local_invocation_index) lane:u32){let v=finish_value(lane,true);if(lane==0u && status.done==0u){status.iterations+=1u;status.improved=0u;if(finite(v) && v<status.best_norm){status.best_norm=v;status.improved=1u;}if(!finite(v) || v>8.*max(status.best_norm,1e-14) || v<=status.tolerance){status.done=1u;}}}
+@compute @workgroup_size(256) fn finish_norm(@builtin(local_invocation_index) lane:u32){let v=finish_value(lane,true);if(lane==0u && status.done==0u){status.iterations+=1u;status.improved=0u;if(finite(v) && v<status.best_norm){status.best_norm=v;status.improved=1u;}if(!finite(v) || (status.guard==1u && v>8.*max(status.best_norm,1e-14)) || v<=status.tolerance){status.done=1u;}}}

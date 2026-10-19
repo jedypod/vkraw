@@ -10,6 +10,7 @@ use vkraw_core::{
     develop::{CfaMode, CropMode, DevelopOptions},
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
     highlight,
+    image::BayerPattern,
     scheduling::{self, ScheduleOptions},
     transfer,
 };
@@ -17,7 +18,7 @@ use vkraw_core::{
 #[command(
     version,
     about = "Develop camera RAW files into scene-linear OpenEXR images",
-    after_help = "By default minrest restores clipped Bayer samples before demosaicing. \
+    after_help = "By default RHI (ratio harmonic infill) restores clipped Bayer samples before demosaicing. \
         Frames are then demosaiced, white balanced, converted to the output gamut, \
         cropped and rotated to the recorded orientation. --cfa bypasses \
         reconstruction and demosaicing.",
@@ -54,21 +55,24 @@ struct Cli {
     crop: String,
     #[arg(short = 'a', long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
-        help="Demosaic algorithm; --algorithms-info compares them")]
+        help="Demosaic algorithm; docs/ALGORITHMS.md compares them")]
     algorithm: String,
-    #[arg(
-        long,
-        help_heading = "Demosaic",
-        help = "Print a guide to the demosaic algorithms and exit"
-    )]
-    algorithms_info: bool,
-    #[arg(long, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
+    #[arg(long, hide = true, default_value = "srgb", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
         help = "Curve the mosaic is interpolated through: srgb (signed sRGB, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
-    #[arg(short = 'h', long, default_value = "minrest", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
+    #[arg(long, help_heading = "Sensor cleanup",
+        help = "Repair isolated hot/cold sensor pixels (off by default)",
+        long_help = vkraw_core::hot_pixels::TOOLTIP)]
+    hot_pixels: bool,
+    #[arg(long, value_name = "VALUE", requires = "hot_pixels", default_value_t = vkraw_core::hot_pixels::Settings::default().threshold,
+        value_parser = hot_pixel_threshold, help_heading = "Sensor cleanup",
+        help = "Hot/cold pixel threshold in square-root sensor units",
+        long_help = vkraw_core::hot_pixels::THRESHOLD_TOOLTIP)]
+    hot_pixel_threshold: f32,
+    #[arg(short = 'h', long, default_value = "rhi", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight method: minrest (Bayer), gainmatch (Bayer WB cast) or off")]
+        help="Highlight method: rhi (Bayer), gainmatch (Bayer WB cast) or off")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",
@@ -87,23 +91,47 @@ struct Cli {
         long,
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Maximum minrest iterations per color field; default 8, 0 returns the initialization"
+        help = "Maximum rhi iterations per color field; default 16, 0 returns the initialization"
     )]
     highlight_iterations: Option<usize>,
     #[arg(
         long,
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Minrest normalized residual tolerance; default 0.0001"
+        help = "RHI normalized residual tolerance; default 0.0001"
     )]
     highlight_tolerance: Option<f64>,
     #[arg(
         long,
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "Minrest minimum edge conductance in (0, 1]; default 0.01"
+        help = "RHI minimum edge conductance in (0, 1]; default 0.01"
     )]
     highlight_edge_floor: Option<f32>,
+    #[arg(
+        long,
+        conflicts_with = "cfa",
+        value_parser = ["component", "global"],
+        help_heading = "Color",
+        help = "RHI solve start: component (each clipped region at its own donor mean; default) or global (one mean per color field, the original model)"
+    )]
+    highlight_start: Option<String>,
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "RHI clipped regions with at most N unknown photosites are solved exactly instead of by the capped multigrid solve; default 256, 0 disables"
+    )]
+    highlight_exact_max: Option<usize>,
+    #[arg(
+        long,
+        value_name = "STOPS",
+        conflicts_with = "cfa",
+        help_heading = "Color",
+        help = "RHI tone dome: where every channel clipped, continue the brightness slope inward as a smooth dome instead of a flat plateau. Each clipped area keeps its natural dome shape, scaled down if its peak would exceed STOPS above the clip level, in [0, 8]; default 0 (off), 2 is a good starting value"
+    )]
+    highlight_dome: Option<f32>,
     #[arg(
         short = 'g',
         long,
@@ -118,6 +146,17 @@ struct Cli {
         help_heading = "CFA export",
         help="Write the undemosaiced sensor mosaic instead: each photosite is stored in its own color's channel and the other two are zero. Crop and orientation apply as usual. N chooses how much processing is applied:\n  1  raw sensor levels, divided by the white level (black level kept)\n  2  black-subtracted and normalized so white is 1 (default)\n  3  as 2, plus white balance (-w, -t)\n  4  as 3, plus gamut conversion (-g)\nWrite --cfa=N when it comes before the inputs")]
     cfa: Option<CfaMode>,
+    #[arg(long, value_name = "LAYOUT", requires = "cfa", value_parser = cfa_layout,
+        help_heading = "CFA export",
+        help = "Conform every --cfa output to this Bayer layout: RGGB, GRBG, GBRG or BGGR. Up to one photosite is cropped from each edge, after orientation is taken into account; samples are never resampled")]
+    cfa_layout: Option<BayerPattern>,
+    #[arg(
+        long,
+        requires = "cfa",
+        help_heading = "CFA export",
+        help = "Also divide --cfa output by the sensor clip level estimated from the frame (the lowest of the three colors), so the first channel to clip reaches 1. Applied before white balance; requires --cfa 2 or above"
+    )]
+    cfa_clip_normalize: bool,
     #[arg(long, default_value = "zips", value_parser = PossibleValuesParser::new(ExrCompression::ALL.map(|c| c.name())),
         help_heading = "EXR",
         help="Compression; dwaa is lossy, the others are lossless")]
@@ -159,34 +198,46 @@ struct Cli {
         help_heading = "Performance",
         help="GPU memory budget: auto keeps 10% of video memory free, or a size such as 512M (same units as --memory-limit)")]
     gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
-    #[arg(
-        long,
-        help_heading = "Performance",
-        help = "Most 32-scanline EXR groups compressed at once [default: chosen from CPU threads and memory budget]"
-    )]
-    encode_blocks: Option<usize>,
 }
-fn highlight_settings(c: &Cli) -> Result<highlight::minrest::Settings> {
+fn hot_pixel_threshold(value: &str) -> std::result::Result<f32, String> {
+    let threshold = value.parse::<f32>().map_err(|e| e.to_string())?;
+    vkraw_core::hot_pixels::Settings { threshold }
+        .validate()
+        .map_err(|e| e.to_string())?;
+    Ok(threshold)
+}
+
+fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
     ensure!(
-        c.highlight == "minrest"
+        c.highlight == "rhi"
             || (c.highlight_iterations.is_none()
                 && c.highlight_tolerance.is_none()
-                && c.highlight_edge_floor.is_none()),
-        "highlight settings require --highlight minrest"
+                && c.highlight_edge_floor.is_none()
+                && c.highlight_start.is_none()
+                && c.highlight_exact_max.is_none()
+                && c.highlight_dome.is_none()),
+        "highlight settings require --highlight rhi"
     );
-    let defaults = highlight::minrest::Settings::default();
-    let settings = highlight::minrest::Settings {
+    let defaults = highlight::rhi::Settings::default();
+    let settings = highlight::rhi::Settings {
         max_iterations: c.highlight_iterations.unwrap_or(defaults.max_iterations),
         tolerance: c.highlight_tolerance.unwrap_or(defaults.tolerance),
         edge_floor: c.highlight_edge_floor.unwrap_or(defaults.edge_floor),
+        start: match c.highlight_start.as_deref() {
+            Some("global") => highlight::rhi::Start::Global,
+            Some(_) => highlight::rhi::Start::Component,
+            None => defaults.start,
+        },
+        exact_max: c.highlight_exact_max.unwrap_or(defaults.exact_max),
+        dome_peak: c.highlight_dome.unwrap_or(defaults.dome_peak),
     };
     settings.validate()?;
     Ok(settings)
 }
 fn highlight_method(c: &Cli) -> Result<highlight::Method> {
     let settings = highlight_settings(c)?;
-    if c.highlight == "minrest" {
-        return Ok(std::sync::Arc::new(highlight::Minrest { settings }));
+    if c.highlight == "rhi" {
+        return Ok(std::sync::Arc::new(highlight::Rhi { settings }));
     }
     highlight::lookup(&c.highlight)
 }
@@ -201,6 +252,10 @@ fn convert(c: Cli) -> Result<()> {
             c.gamut == "native" || mode == CfaMode::Gamut,
             "--gamut requires --cfa 4"
         );
+        ensure!(
+            !c.cfa_clip_normalize || mode >= CfaMode::Normalized,
+            "--cfa-clip-normalize requires --cfa 2 or above"
+        );
     }
     let highlight = highlight_method(&c)?;
     let white_balance = white_balance::with_tint(c.white_balance.unwrap_or_default(), c.tint)?;
@@ -212,7 +267,12 @@ fn convert(c: Cli) -> Result<()> {
     let paths = inputs::discover(&c.paths)?;
     let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
     let options = DevelopOptions {
+        hot_pixels: c.hot_pixels.then_some(vkraw_core::hot_pixels::Settings {
+            threshold: c.hot_pixel_threshold,
+        }),
         cfa: c.cfa,
+        cfa_layout: c.cfa_layout,
+        cfa_clip_normalize: c.cfa_clip_normalize,
         algorithm: algorithms::lookup(&c.algorithm)?,
         demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
         white_balance,
@@ -234,7 +294,7 @@ fn convert(c: Cli) -> Result<()> {
         compression: ExrCompression::parse(&c.compression)?,
         dwa_level: c.dwa_level,
         overwrite: c.overwrite,
-        parallel_blocks: c.encode_blocks,
+        parallel_blocks: None,
     };
     let mut schedule = ScheduleOptions {
         memory_limit: c.memory_limit.host_limit(),
@@ -372,6 +432,12 @@ fn batch_summary(report: &scheduling::BatchReport, skipped: usize, budget: usize
     }
     text
 }
+fn cfa_layout(s: &str) -> Result<BayerPattern, String> {
+    BayerPattern::ALL
+        .into_iter()
+        .find(|p| p.name().eq_ignore_ascii_case(s))
+        .ok_or_else(|| format!("expected RGGB, GRBG, GBRG or BGGR, got '{s}'"))
+}
 fn cfa_mode(s: &str) -> Result<CfaMode, String> {
     s.parse()
         .ok()
@@ -386,6 +452,11 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 fn print_frame(frame: &scheduling::FrameReport) {
+    if let Ok(t) = &frame.result {
+        for warning in &t.warnings {
+            eprintln!("warning: {}: {warning}", frame.job.input.display());
+        }
+    }
     match &frame.result {
         Ok(t) => eprintln!(
             "{} -> {}\n\tdecode: {} | demosaic: {} | highlights: {} | color: {} | encode: {} | total: {}",
@@ -482,10 +553,6 @@ fn normalized_cli_args(
 }
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
-    if cli.algorithms_info {
-        print!("{}", include_str!("../../../docs/ALGORITHMS.md"));
-        return std::process::ExitCode::SUCCESS;
-    }
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;
@@ -506,6 +573,40 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hot_pixel_options_default_off_and_reject_invalid_thresholds() {
+        let c = Cli::try_parse_from(["vkraw", "test.dng"]).unwrap();
+        assert!(!c.hot_pixels);
+        assert_eq!(c.hot_pixel_threshold, 0.02);
+        let c = Cli::try_parse_from([
+            "vkraw",
+            "--hot-pixels",
+            "--hot-pixel-threshold",
+            "0.03",
+            "test.dng",
+        ])
+        .unwrap();
+        assert!(c.hot_pixels);
+        assert_eq!(c.hot_pixel_threshold, 0.03);
+        for v in ["-0.1", "NaN", "inf"] {
+            assert!(
+                Cli::try_parse_from([
+                    "vkraw",
+                    "--hot-pixels",
+                    "--hot-pixel-threshold",
+                    v,
+                    "test.dng"
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["vkraw", "--hot-pixel-threshold", "0.03", "test.dng"]).is_err()
+        );
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("older sensors with hot pixels"));
+    }
+
     #[test]
     fn summary_reports_success_averages_failures_and_zero_success() {
         let job = scheduling::Job {
@@ -572,7 +673,6 @@ mod tests {
         assert_eq!(defaults.compression, "zips");
         assert!(defaults.white_balance.is_none());
         assert!(!defaults.overwrite && defaults.cfa.is_none());
-        assert_eq!(defaults.encode_blocks, None);
         assert_eq!(defaults.gpu_memory_limit, None);
         assert_eq!(
             defaults.memory_limit,
@@ -583,8 +683,6 @@ mod tests {
         let explicit = Cli::try_parse_from([
             "vkraw",
             "frame.DNG",
-            "--encode-blocks",
-            "16",
             "--threads",
             "8",
             "--memory-limit",
@@ -595,7 +693,6 @@ mod tests {
             "512MiB",
         ])
         .unwrap();
-        assert_eq!(explicit.encode_blocks, Some(16));
         assert_eq!(
             explicit.memory_limit,
             vkraw_core::memory::MemoryPolicy::Fixed(1024 * 1024 * 1024)
@@ -615,7 +712,6 @@ mod tests {
         for name in algorithms::REGISTRY
             .iter()
             .map(|a| a.name())
-            .chain(transfer::REGISTRY.iter().map(|t| t.name()))
             .chain(highlight::REGISTRY.iter().map(|h| h.name()))
             .chain(Gamut::BUILTIN_NAMES.iter().copied())
             .chain(ExrCompression::ALL.map(|c| c.name()))
@@ -631,7 +727,6 @@ mod tests {
             "-w, --white-balance",
             "-g, --gamut",
             "-t, --tint",
-            "--algorithms-info",
         ] {
             assert!(help.contains(option), "missing option {option}");
         }
@@ -642,12 +737,18 @@ mod tests {
             "--kelvin",
             "--gamut-file",
             "--fail-fast",
+            "--algorithms-info",
+            "--encode-blocks",
+            "--demosaic-transfer",
         ] {
             assert!(!help.contains(removed), "help contains {removed}");
         }
         assert!(Cli::try_parse_from(["vkraw", "frame.DNG", "--algorithm", "invalid"]).is_err());
         let error = Cli::try_parse_from(["vkraw"]).err().unwrap();
-        assert!(error.to_string().contains("--demosaic-transfer"));
+        assert!(error.to_string().contains("--algorithm"));
+        let hidden =
+            Cli::try_parse_from(["vkraw", "frame.DNG", "--demosaic-transfer", "linear"]).unwrap();
+        assert_eq!(hidden.demosaic_transfer, "linear");
     }
     #[test]
     fn positional_inputs_and_one_output_switch_replace_legacy_switches() {
@@ -665,6 +766,8 @@ mod tests {
             "--kelvin",
             "--gamut-file",
             "--fail-fast",
+            "--algorithms-info",
+            "--encode-blocks",
         ] {
             assert!(Cli::try_parse_from(["vkraw", option, "raw"]).is_err());
         }
@@ -777,6 +880,21 @@ mod tests {
         let balanced =
             Cli::try_parse_from(["vkraw", "--cfa=3", "-w", "5600k", "frame.DNG"]).unwrap();
         assert!(balanced.white_balance.is_some());
+        for (value, layout) in [("RGGB", BayerPattern::Rggb), ("bggr", BayerPattern::Bggr)] {
+            let cli = Cli::try_parse_from(["vkraw", "--cfa", "--cfa-layout", value, "frame.DNG"])
+                .unwrap();
+            assert_eq!(cli.cfa_layout, Some(layout));
+        }
+        assert!(Cli::try_parse_from(["vkraw", "--cfa-layout", "RGGB", "frame.DNG"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vkraw", "frame.DNG", "--cfa", "--cfa-clip-normalize"])
+                .unwrap()
+                .cfa_clip_normalize
+        );
+        assert!(Cli::try_parse_from(["vkraw", "--cfa-clip-normalize", "frame.DNG"]).is_err());
+        assert!(
+            Cli::try_parse_from(["vkraw", "--cfa", "--cfa-layout", "RGBG", "frame.DNG"]).is_err()
+        );
     }
 
     #[test]
@@ -791,13 +909,16 @@ mod tests {
         assert!(!text.contains("(camera native RGB)") && !text.contains("(DaVinci"));
     }
     #[test]
-    fn minrest_defaults_budgets_and_method_specific_validation() {
+    fn rhi_defaults_budgets_and_method_specific_validation() {
         let cli = Cli::try_parse_from(["vkraw", "test.dng"]).unwrap();
-        assert_eq!(cli.highlight, "minrest");
+        assert_eq!(cli.highlight, "rhi");
         let settings = highlight_settings(&cli).unwrap();
-        assert_eq!(settings.max_iterations, 8);
+        assert_eq!(settings.max_iterations, 16);
         assert_eq!(settings.tolerance, 0.0001);
         assert_eq!(settings.edge_floor, 0.01);
+        assert_eq!(settings.start, highlight::rhi::Start::Component);
+        assert_eq!(settings.exact_max, 256);
+        assert_eq!(settings.dome_peak, 0.);
         let cli = Cli::try_parse_from([
             "vkraw",
             "--highlight-iterations",

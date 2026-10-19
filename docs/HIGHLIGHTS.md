@@ -1,6 +1,6 @@
-# Minrest: minimum exposure restore
+# RHI: Ratio Harmonic Infill
 
-`--highlight minrest` is the default, based on the accepted **BayerSharedGreen_v1**
+`--highlight rhi` (formerly `minrest`) is the default, based on the accepted **BayerSharedGreen_v1**
 Nuke prototype. It runs on camera-space linear Bayer data before the demosaic
 transfer, demosaicing and white balance. Only the measured scalar CFA is needed;
 no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
@@ -17,18 +17,51 @@ no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
    on one quincunx. Guide `g=log2(1+m/0.1)` gives conductance
    `w=edge_floor+(1-edge_floor)*exp(-.5*((g_i-g_j)/.1)^2)`. Solve the fixed-donor weighted harmonic
    equation on compact unknowns only. No RGB guided filter is involved.
-4. Use symmetric Galerkin multigrid-PCG, global contact-mean initialization per
-   color field, two weighted-Jacobi sweeps before/after coarse correction, and an
-   exact small terminal solve. Defaults: **8 iterations per color field**,
-   normalized residual tolerance **0.0001**. Recompute true residuals and return
-   the best finite iterate when capped; reaching the budget is not an error.
+4. Connected clipped regions with at most **256** unknowns are solved exactly
+   (dense double-precision Cholesky). The rest share one symmetric Galerkin
+   multigrid-PCG per color field: each region **starts at the mean of its own
+   donor contacts**, then two weighted-Jacobi sweeps before/after coarse
+   correction and an exact small terminal solve. Defaults: **16 iterations per
+   color field**, normalized residual tolerance **0.0001**. Recompute true
+   residuals and return the best finite iterate when capped; reaching the budget
+   is not an error.
 5. Predict `m*max(q,0)` and blend with the measured photosite via
-   `smoothstep(.96*clip,clip,raw)`. Samples at/below the threshold remain
-   bit-identical. No lower bound prevents a repaired value becoming lower than
-   its measurement: that clamp suppressed useful detail in prototype testing.
+   `raw + smoothstep(.96*clip,clip,raw)*max(prediction-raw,0)`. Samples
+   at/below the threshold remain bit-identical, and a repaired sample is never
+   lower than its measurement: a clipped sample only underestimates the scene.
+   Without this bound, a prediction below the clip (MIN and ratio donors taken
+   across a sharp color edge) darkened clip edges into a Bayer-aliased dashed
+   line; slightly softer clip edges are the accepted trade-off.
+
+Step 4's start and exact regions change only where the iteration cap stops:
+both converge to the same answer as before. With one field-wide start, a frame
+holding differently colored highlights started every region at a compromise
+color, and 8 iterations did not fully correct it (a white lamp next to blue and
+red ones stayed tinted). On five clipped camera frames, the mean distance of the
+8-iteration result from a converged solve fell by up to 3x (tommytusberg1:
+0.023 → 0.007 stops, maximum 0.72 → 0.09). `--highlight-iterations 8
+--highlight-start global --highlight-exact-max 0` reproduces the previous model bit
+for bit. The default budget is 16 iterations (formerly 8); the tolerance still stops
+earlier where it is met.
+
+**Tone dome** (`--highlight-dome STOPS`, off by default; 2 is a good starting value). Where every channel
+clipped, MIN itself is flat at the clip level and so is the reconstruction. The
+dome continues log2 MIN's outward slope into such cores: `u = H[u_ring] + H[s/τ]·τ`,
+with `τ` the torsion function of the core (`−∇²τ = 1`, zero on its one-pixel
+ring), `H[·]` harmonic interpolation from the ring and `s` the slope of log2 MIN
+over the two pixels outside the ring. On a disc this is the biharmonic solution
+`a + b·r²`. Each core keeps this natural shape; a core whose dome would rise
+higher than STOPS above the clip is scaled down as a whole so its peak is exactly
+STOPS, so the dome stays smooth (no flat top). The rise multiplies MIN for the
+prediction only; graph, guide and donors keep plain MIN, so colors are unchanged. A core is
+a photosite whose MIN reaches `0.96 ×` the lowest clipping level and which is
+itself clipped. Its three Poisson/Laplace solves run on the same backend as the
+fields, without the ratio solves' divergence guard. The dome invents tone: it
+suits rounded light sources; on hard-edged flat lights it follows the Bayer-softened
+edge of MIN.
 
 The production edge floor defaults to **0.01**, as requested after testing;
-the captured Nuke reference uses 0.02. Set `--highlight-edge-floor 0.02` to
+the captured Nuke reference uses 0.02 and predates the lower bound. Set `--highlight-edge-floor 0.02` to
 compare with those original settings. Per-channel reconstruction clipping levels are respected without scaling
 MIN by WB gains or normalizing by the observed frame maximum. The method
 cannot invent tone when every channel is saturated; it extends available color
@@ -40,7 +73,8 @@ Before reconstruction, development estimates upper clipping plateaus from the
 normalized, linear CFA inside the active sensor area. This changes only the
 references passed to highlight methods. Normalization, measured samples,
 white balance and CFA exports retain their existing behavior. `--highlight off`
-and `--cfa` skip the estimator.
+and `--cfa` skip the estimator, except that `--cfa --cfa-clip-normalize` runs it
+to divide the export by the lowest estimated reference.
 
 The conservative v1 detector only **raises** normalization-derived references.
 It samples all four Bayer phases every eight sensor pixels and checks 3x3
@@ -72,7 +106,7 @@ surface above incorrect metadata can remain ambiguous.
 
 The detector needs a fixed 128 KiB histogram buffer and no full-resolution
 mask, sorting, connected-component map or GPU readback. The scheduler prepares
-it once before measuring minrest scratch and reuses those exact references
+it once before measuring RHI scratch and reuses those exact references
 for reconstruction. Analysis time is included in the `highlights` timer.
 
 EXR metadata keeps `sensor-clipping` for normalization-derived references and
@@ -85,21 +119,27 @@ the analysis. Timing is excluded from EXR metadata to keep it reproducible.
 ## Budgets and backend
 
 ```sh
-vkraw frame.CR2                         # minrest, 8 steps, .0001
+vkraw frame.CR2                         # rhi, up to 16 steps, .0001
 vkraw frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
 vkraw frame.CR2 --highlight-edge-floor 0.02
+vkraw frame.CR2 --highlight-dome 2       # tone dome in fully clipped cores, peak at most 2 stops
+vkraw frame.CR2 --highlight-iterations 8 --highlight-start global --highlight-exact-max 0   # previous model
 vkraw frame.CR2 --backend cpu            # same model, float32 CPU solve
 ```
 
 Library callers set `DevelopOptions.highlight` to
-`Arc::new(Minrest { settings })` (`minrest::Settings`); `highlight::lookup`
+`Arc::new(Rhi { settings })` (`rhi::Settings`); `highlight::lookup`
 returns registered methods with default settings. Methods record their own
-settings in EXR metadata. Iteration cap, tolerance and minimum edge
-conductance are exposed minrest controls; median, dilation, donor rejection,
-interior attraction and independent-green paths are intentionally absent.
+settings in EXR metadata (`highlight-start`, `highlight-exact-max`,
+`highlight-dome-peak` as well). Iteration cap,
+tolerance, minimum edge conductance, start, exact region size and the dome are
+exposed RHI controls; median, dilation, donor rejection, interior attraction,
+independent-green and edge-aware MIN paths are intentionally absent (edge-gated
+MIN interpolation was prototyped and rejected after photographic testing).
 
 MIN preparation, guides, compact matrices, hierarchy, CPU PCG and Vulkan PCG
-all use **float32**; only the global contact mean accumulates in f64. The
+all use **float32**; only the contact means accumulate in f64 and the exact
+small-region solves run in f64. The
 tolerance option is parsed as f64, validated for float32 representability and
 converted once; it does not select processing precision.
 
@@ -116,8 +156,8 @@ order. Pre-smoothing starts from zero, so its first sweep needs no product.
 
 The solver is the generic `laplacian` module: every level shares one flat,
 globally indexed structure-of-arrays layout, which the CPU solver uses
-directly and Vulkan uploads unchanged (right-hand side only; the device seeds
-the iterate). CPU vector operations are parallel; dot products use fixed
+directly and Vulkan uploads unchanged (the right-hand side, and the per-row
+start when set; otherwise the device seeds the iterate). CPU vector operations are parallel; dot products use fixed
 float32 chunks, so results do not depend on worker count. Vulkan records all
 PCG stages in one compute pass and one submission, fuses its reductions into
 the residual, final smoothing and `A p` kernels, and downloads the final
@@ -140,15 +180,19 @@ waiting for earlier processing/encoding frames to finish if necessary. The CFA
 remains covered while waiting. Unknown-size decodes retain exclusive admission.
 The bound includes windowed MIN/index storage, container capacity growth, graph
 assembly, the coarse-cell lookup, solver work and upload staging; because one
-solve overlaps the next assembly, the two largest fields are charged. Unclipped frames need no reconstruction scratch. Public
+solve overlaps the next assembly, the two largest fields are charged. Per-row
+starts add 4 bytes per unknown, exact solves one `N²` double matrix per worker,
+and the dome its own hierarchy over the clipped photosites plus a second
+windowed MIN (it runs before the fields, so the larger of the two is charged).
+Unclipped frames need no reconstruction scratch. Public
 size-only `scheduling::estimate` retains its conservative 192-byte-per-pixel
-allowance because it has no CFA samples; live minrest admission uses the decoded
+allowance because it has no CFA samples; live RHI admission uses the decoded
 bound. Neither host nor GPU memory limits are disabled by this refinement.
 
 The per-frame `highlights` time includes MIN preparation, graph/hierarchy
 assembly, CPU/GPU solve, transfers and CFA writeback. It is separate from
 `demosaic` and `color`; totals include it once. Frames without a Bayer stage
-show `fused/bypass`. EXR metadata records `highlight=minrest`,
+show `fused/bypass`. EXR metadata records `highlight=rhi`,
 `highlight-stage=linear-bayer`, `highlight-iterations`, `highlight-tolerance` and `highlight-edge-floor`.
 All CFA export modes bypass reconstruction.
 
@@ -183,7 +227,7 @@ not a claimed reproduction of an external highlight-reconstruction paper.
 
 `--highlight gainmatch` removes the white-balance cast from clipped highlights
 on the linear Bayer image, before the demosaic transfer and demosaicing. It is
-the accepted GainMatchCFA Nuke prototype. Minrest remains the default.
+the accepted GainMatchCFA Nuke prototype. RHI remains the default.
 
 White balance turns a clipped neutral into the colour of the gains: the
 channel with the largest effective gain (the *lead*, `sensor clipping * gain`;

@@ -61,6 +61,7 @@ pub struct Timings {
     pub color: Duration,
     pub highlight: Option<Duration>,
     pub encode: Duration,
+    pub warnings: Vec<String>,
 }
 #[derive(Debug)]
 pub struct FrameReport {
@@ -435,6 +436,9 @@ fn run_with_progress_and_probe(
     mut on_frame: impl FnMut(&FrameReport),
     probe: impl Fn(&Path) -> Result<Option<Size>> + Send,
 ) -> Result<BatchReport> {
+    if let Some(settings) = options.hot_pixels {
+        settings.validate()?;
+    }
     ensure!(
         settings.parallel_blocks != Some(0),
         "parallel EXR block limit must be positive"
@@ -498,19 +502,36 @@ fn run_with_progress_and_probe(
                         || backend.release_workspace(),
                     )?;
                     let start = Instant::now();
-                    let frame = pool.install(|| {
-                        raw::load_with(&job.input, options.cfa != Some(develop::CfaMode::Raw))
+                    let mut frame = pool.install(|| {
+                        raw::decode(&job.input, options.cfa != Some(develop::CfaMode::Raw))
                     })?;
-                    let highlights =
-                        pool.install(|| develop::prepare_highlights(&frame, options))?;
-                    let resources = plan.after_decode_raw(
-                        &frame,
-                        highlights.clipping,
-                        lease.bytes + lease.workspace,
-                        backend,
-                    )?;
+                    let (highlights, resources) = match &mut frame {
+                        raw::Decoded::Bayer(frame) => {
+                            // Wait for device serialization outside the Rayon pool.
+                            // CPU fallback alone enters the frame's worker pool.
+                            develop::prepare_sensor(frame, options, backend, Some(pool))?;
+                            let highlights =
+                                pool.install(|| develop::prepare_highlights(frame, options))?;
+                            let resources = plan.after_decode_raw(
+                                frame,
+                                highlights.clipping,
+                                lease.bytes + lease.workspace,
+                                backend,
+                            )?;
+                            (Some(highlights), resources)
+                        }
+                        raw::Decoded::Rgb(frame) => {
+                            let resources = plan.after_decode_rgb(
+                                frame.rgb.size(),
+                                lease.bytes + lease.workspace,
+                                backend,
+                            )?;
+                            (None, resources)
+                        }
+                    };
                     // Reservation waits are queueing, not RAW decode work.
-                    let decode_time = start.elapsed() - highlights.time();
+                    let decode_time =
+                        start.elapsed() - highlights.as_ref().map_or(Duration::ZERO, |h| h.time());
                     if let Some(target) = &resources.reservation_target {
                         lease.resize_decoded(
                             target.total_bytes,
@@ -544,7 +565,7 @@ fn run_with_progress_and_probe(
                 let developed = guarded(|| {
                     ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
                     // Retained storage must fit the workspace of either output.
-                    let size = frame.mosaic.size();
+                    let size = frame.size();
                     let trim = half_tiles.map_or(workspace_limit, |half| {
                         workspace_limit.min(half.saturating_add(size.pixels() * 6))
                     });
@@ -558,14 +579,18 @@ fn run_with_progress_and_probe(
                         half_tiles,
                         transfer: options.cfa.is_none().then_some(options.demosaic_transfer),
                     };
-                    let developed = pool.install(|| {
-                        develop::develop_prepared(
-                            frame,
-                            options,
-                            &limited,
-                            frame_settings.sample_type,
-                            highlights,
-                        )
+                    let developed = pool.install(|| match (frame, highlights) {
+                        (raw::Decoded::Bayer(frame), Some(highlights)) => {
+                            develop::develop_prepared(
+                                frame,
+                                options,
+                                &limited,
+                                frame_settings.sample_type,
+                                highlights,
+                            )
+                        }
+                        (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options),
+                        (raw::Decoded::Bayer(_), None) => unreachable!("Bayer highlights"),
                     });
                     budget.retain_cache(backend.cached_workspace_bytes(), || {
                         backend.release_workspace()
@@ -675,6 +700,7 @@ fn run_with_progress_and_probe(
                             color: frame.color_time,
                             highlight: frame.highlight_time,
                             encode: start.elapsed(),
+                            warnings: std::mem::take(&mut frame.warnings),
                         };
                         // The file is complete: release pixels and their lease
                         // before the sync, so the next frame can be admitted.

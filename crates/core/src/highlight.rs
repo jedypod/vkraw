@@ -1,15 +1,15 @@
 //! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
 use crate::{
     backend::{ComputeBackend, Parameter, Requirements},
-    image::{BayerImage, BayerPattern, Linear, RgbImage},
+    image::{BayerImage, BayerPattern, Linear, Rect, RgbImage},
 };
 use anyhow::Result;
 use std::sync::Arc;
 pub mod clipping;
 mod gainmatch;
 pub use gainmatch::{GAINMATCH, GainMatch};
-pub mod minrest;
-pub use minrest::{MINREST, Minrest};
+pub mod rhi;
+pub use rhi::{RHI, Rhi};
 pub trait HighlightReconstruction: Send + Sync {
     fn name(&self) -> &'static str;
     /// Whether development should prepare scene-derived clipping references.
@@ -41,6 +41,19 @@ pub trait HighlightReconstruction: Send + Sync {
     ) -> Result<bool> {
         Ok(false)
     }
+    /// [`Self::apply_bayer`] restricted to `area`, the sensor's active area:
+    /// photosites outside it are not image and must not inform repairs.
+    /// Methods that work per photosite may ignore it.
+    fn apply_bayer_within(
+        &self,
+        image: &mut BayerImage<Linear>,
+        _area: Rect,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> Result<bool> {
+        self.apply_bayer(image, clipping, gains, backend)
+    }
     /// True when admission should measure [`Self::scratch_bytes`] from the
     /// decoded CFA instead of reserving `scratch_bytes_per_pixel` up front.
     fn measures_scratch(&self) -> bool {
@@ -49,6 +62,15 @@ pub trait HighlightReconstruction: Send + Sync {
     /// Bayer-stage host scratch for this decoded frame (`measures_scratch`).
     fn scratch_bytes(&self, _: &BayerImage<Linear>, _: [f32; 3]) -> Result<usize> {
         Ok(0)
+    }
+    /// [`Self::scratch_bytes`] for [`Self::apply_bayer_within`].
+    fn scratch_bytes_within(
+        &self,
+        image: &BayerImage<Linear>,
+        _area: Rect,
+        clipping: [f32; 3],
+    ) -> Result<usize> {
+        self.scratch_bytes(image, clipping)
     }
     /// Method settings recorded in output metadata.
     fn metadata(&self) -> Vec<(String, String)> {
@@ -66,13 +88,13 @@ pub trait HighlightReconstruction: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Off;
 pub static OFF: Off = Off;
-/// A configured method; minrest and gainmatch carry their own settings.
+/// A configured method; RHI and gainmatch carry their own settings.
 pub type Method = Arc<dyn HighlightReconstruction>;
-pub static REGISTRY: [&dyn HighlightReconstruction; 3] = [&MINREST, &GAINMATCH, &OFF];
+pub static REGISTRY: [&dyn HighlightReconstruction; 3] = [&RHI, &GAINMATCH, &OFF];
 /// A registered method with default settings.
 pub fn lookup(name: &str) -> Result<Method> {
     Ok(match name {
-        "minrest" => Arc::new(MINREST),
+        "rhi" => Arc::new(RHI),
         "gainmatch" => Arc::new(GAINMATCH),
         "off" => Arc::new(Off),
         _ => anyhow::bail!("unknown highlight method: {name}"),

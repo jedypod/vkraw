@@ -150,7 +150,16 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
     // full-frame scratch, but enough for smaller halo tiles. One block leaves
     // room for the full frame.
     let schedule = ScheduleOptions {
-        memory_limit: host_bytes(size, 100, &options, &settings, None, Output::F32).unwrap()
+        memory_limit: host_bytes(
+            size,
+            100,
+            &options,
+            &settings,
+            None,
+            Output::F32,
+            &CpuBackend,
+        )
+        .unwrap()
             + 24_576,
         threads: 2,
         ..Default::default()
@@ -449,7 +458,7 @@ fn resolve_plan(
 fn automatic_blocks_follow_workers_budget_and_frame_count() {
     let size = Size::new(3464, 2304).unwrap();
     // Isolate encoder-block admission from the selected highlight algorithm.
-    // The default minrest global solver has a larger conservative reservation.
+    // The default RHI global solver has a larger conservative reservation.
     let options = DevelopOptions {
         highlight: std::sync::Arc::new(crate::highlight::OFF),
         ..Default::default()
@@ -494,7 +503,16 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
             parallel_blocks: Some(blocks),
             ..settings.clone()
         };
-        host_bytes(size, file, &options, &settings, None, Output::F32).unwrap()
+        host_bytes(
+            size,
+            file,
+            &options,
+            &settings,
+            None,
+            Output::F32,
+            &CpuBackend,
+        )
+        .unwrap()
     };
     // Encoding is the largest phase from two blocks on, so each block adds
     // its codec allowance.
@@ -536,6 +554,7 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
         },
         None,
         Output::HalfTiles,
+        &CpuBackend,
     )
     .unwrap();
     let (_, bytes) =
@@ -590,7 +609,7 @@ fn explicit_blocks_keep_their_cap_and_small_images_bound_work() {
 }
 
 #[test]
-fn minrest_known_frame_refines_the_lease_from_measured_scratch() {
+fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
     let size = Size::new(1024, 768).unwrap();
     let options = DevelopOptions::default();
     let settings = ExrSettings {
@@ -623,7 +642,16 @@ fn minrest_known_frame_refines_the_lease_from_measured_scratch() {
     // it is not added to the demosaic or encode storage released before it.
     assert_eq!(
         target.total_bytes,
-        host_bytes(size, 100, &options, &settings, Some(scratch), Output::F32).unwrap()
+        host_bytes(
+            size,
+            100,
+            &options,
+            &settings,
+            Some(scratch),
+            Output::F32,
+            &CpuBackend
+        )
+        .unwrap()
             + initial.shared_workspace_bytes
     );
     assert!(target.total_bytes > initial.total_bytes);
@@ -693,7 +721,7 @@ fn infeasible_frames_report_a_sufficient_tiled_floor() {
 
 #[test]
 fn sequential_phases_reserve_their_largest_not_their_sum() {
-    // 24.5 MP: minrest scratch and decoder storage are released before the
+    // 24.5 MP: RHI scratch and decoder storage are released before the
     // full-frame buffers are allocated, so neither adds to the reservation.
     let size = Size::new(6064, 4042).unwrap();
     let file = 26 * 1024 * 1024;
@@ -705,8 +733,18 @@ fn sequential_phases_reserve_their_largest_not_their_sum() {
         parallel_blocks: Some(1),
         ..Default::default()
     };
-    let host =
-        |scratch| host_bytes(size, file, &options, &settings, Some(scratch), Output::F32).unwrap();
+    let host = |scratch| {
+        host_bytes(
+            size,
+            file,
+            &options,
+            &settings,
+            Some(scratch),
+            Output::F32,
+            &CpuBackend,
+        )
+        .unwrap()
+    };
     let buffers = Output::F32.frame_buffers(size).unwrap();
     // The demosaic phase (mosaic and RGB) is the largest.
     assert_eq!(host(0), buffers + FIXED_BYTES);
@@ -730,7 +768,8 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
         parallel_blocks: Some(1),
         ..Default::default()
     };
-    let host = |output| host_bytes(size, file, &options, &settings, None, output).unwrap();
+    let host =
+        |output| host_bytes(size, file, &options, &settings, None, output, &CpuBackend).unwrap();
     // Decoding (sensor samples, mosaic and source) now outgrows demosaic's
     // mosaic and half RGB; both are below f32 RGB's demosaic phase.
     let pixels = size.pixels();
@@ -751,6 +790,6 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
     };
     assert!(!half_tiles(&options, &float));
     assert!(half_tiles(&options, &settings));
-    options.highlight = std::sync::Arc::new(crate::highlight::MINREST);
+    options.highlight = std::sync::Arc::new(crate::highlight::RHI);
     assert!(half_tiles(&options, &settings));
 }

@@ -3,13 +3,17 @@
 Scene-linear camera RAW development for Linux, Windows and macOS, with Rust CPU
 and Vulkan GPU implementations. Requires Rust 1.89 or newer.
 
+Optional [hot/cold pixel repair](docs/HOT_PIXELS.md) may help older sensors with
+hot pixels. Enable it with `--hot-pixels`; adjust sensitivity with
+`--hot-pixel-threshold` (default 0.02). It is disabled by default.
+
 ```sh
 cargo build --release --locked
 vkraw frame.DNG -o frame.exr
 vkraw 'sequence/*.DNG' -o renders --backend gpu --parallel 4
 vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
-vkraw frame.DNG -o comparison.exr --crop none --demosaic-transfer linear \
-  --highlight off --compression piz --sample-type float
+vkraw frame.DNG -o comparison.exr --crop none --highlight off \
+  --compression piz --sample-type float
 ```
 
 ## Installation
@@ -192,8 +196,8 @@ pixel; the selected crop is applied afterwards, before EXIF orientation:
 | `default` | Metadata default crop relative to ActiveArea; falls back to active when absent |
 
 The default signed extended sRGB interpolation transfer is inverted before all
-linear colour processing. `--demosaic-transfer linear` bypasses it for algorithm
-reference comparisons. All algorithms preserve measured photosites.
+linear colour processing. The hidden `--demosaic-transfer linear` option bypasses
+it for algorithm reference comparisons. All algorithms preserve measured photosites.
 
 | `-a` / `--algorithm` | Method |
 | --- | --- |
@@ -208,9 +212,8 @@ reference comparisons. All algorithms preserve measured photosites.
 axial chroma refinements. Its [implementation notes](docs/ARI.md) document the
 floating-RAW adaptations and upstream attribution.
 
-`vkraw --algorithms-info` prints a [beginner's guide](docs/ALGORITHMS.md)
-with approaches, advantages, limitations, paper authors and source links.
-It needs no input files and exits without converting frames.
+The [algorithm guide](docs/ALGORITHMS.md) is a beginner's introduction with
+approaches, advantages, limitations, paper authors and source links.
 
 `--backend auto` selects GPU when available and falls back to CPU after device
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
@@ -222,7 +225,7 @@ GPU readback: samples are rounded to binary16 exactly as the EXR writer would
 (round to nearest even) and downloaded at 6 instead of 12 bytes per pixel, and
 the `color` time is then zero. Float output, tiled frames and CPU
 processing apply white balance and gamut conversion on CPU. EXR encoding runs on CPU. The default
-minrest method prepares compact ratio graphs on CPU and solves them on Vulkan
+RHI method prepares compact ratio graphs on CPU and solves them on Vulkan
 when selected; it adds one compact upload/readback phase per repaired color field. [Tiling](docs/TILING.md) describes memory accounting and limitations.
 
 `-w` / `--white-balance` defaults to `camera`, using the recorded camera setting.
@@ -232,13 +235,19 @@ Kelvin; temperature accepts 2000–50000 K, and `k` or `K` is optional. Explicit
 gains must be finite and positive and normalize green to one. Quote gains
 separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
 white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
-`-h minrest` / `--highlight minrest` is the default: restore highlights on
+`-h rhi` / `--highlight rhi` (Ratio Harmonic Infill) is the default: restore highlights on
 linear Bayer data using aligned MINRGB tonality and guided harmonic ratios,
-including one shared green field. Defaults are eight iterations per color field
+including one shared green field. Defaults are 16 iterations per color field
 and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
 and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
-apply only to minrest. `--highlight-edge-floor` sets its minimum edge
+apply only to RHI. `--highlight-edge-floor` sets its minimum edge
 conductance (default 0.01; valid range greater than zero through one).
+Each clipped region's solve starts at its own donor mean and regions of at most
+256 unknowns are solved exactly (`--highlight-iterations 8 --highlight-start global
+--highlight-exact-max 0` restore the previous model). `--highlight-dome STOPS`
+optionally continues the brightness slope into areas where every channel clipped,
+as a smooth dome whose peak is at most STOPS above the clip level; it is off by
+default, and 2 is a good starting value.
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 
@@ -316,6 +325,23 @@ level 4. A bare `--cfa` must follow the inputs (or be written `--cfa=N`), since
 a following path would otherwise be read as its value. Algorithm, demosaic transfer
 and highlight switches conflict with `--cfa`, and no GPU is initialized.
 
+`--cfa-layout RGGB|GRBG|GBRG|BGGR` conforms every CFA export to one Bayer layout,
+whatever the camera's. After the crop is chosen, up to one photosite is dropped
+from each edge so that the oriented output starts with the requested pattern;
+samples are never resampled or shifted. Of the trims that match, the one keeping
+the most photosites is used. The `cfa-layout` metadata records the layout and the
+crop it was trimmed from, and `output-crop` the final crop. It has no effect on
+sources stored already demosaiced.
+
+`--cfa-clip-normalize` also divides the export by the sensor clip level estimated
+from the frame (see [docs/HIGHLIGHTS.md](docs/HIGHLIGHTS.md)), which can sit
+above the level implied by the white level. One divisor, the lowest of the three
+color levels, is used for every site, so the first channel to clip reaches 1 and
+color ratios are kept. Where no plateau is found, a color's level falls back to
+its normalization margin. It is applied before white balance and requires
+`--cfa 2` or above, since level 1 keeps the black level. The divisor is recorded
+in `cfa-clip-normalization` and the estimate in the `highlight-clipping*` metadata.
+
 EXR output defaults to **half-float storage**, independently of float32 processing.
 `--sample-type float` selects float32 channels. Nonfinite samples and half-float
 overflow are rejected. Compression defaults to lossless **ZIPS** for RGB and
@@ -329,9 +355,9 @@ from adjacent temporary files, with normal creation permissions respecting umask
 `-p`/`--parallel` defaults to four admitted frames across decode, processing,
 encoding and queues, also bounded by memory. It enables pipeline overlap; GPU
 demosaic remains serialized behind one shared workspace. `--threads` controls
-the shared Rayon pool. `--encode-blocks` limits simultaneous EXR compression
-in 32-scanline groups (one DWAA/PIZ block, two ZIP blocks or 32 ZIPS lines);
-otherwise the scheduler adapts to workers and the memory budget. Each batch is
+the shared Rayon pool. EXR compression runs in 32-scanline groups (one DWAA/PIZ
+block, two ZIP blocks or 32 ZIPS lines); the scheduler chooses how many run at
+once from the worker count and memory budget. Each batch is
 written while the next compresses. A finished frame's storage sync and atomic
 publication run on a separate thread, after its pixels are released, so they
 overlap the next frame's compression.
