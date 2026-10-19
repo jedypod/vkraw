@@ -45,6 +45,12 @@ impl DemosaicAlgorithm for Mlri {
     fn name(&self) -> &'static str {
         "mlri"
     }
+    fn label(&self) -> &'static str {
+        "MLRI"
+    }
+    fn description(&self) -> &'static str {
+        "Weighted minimized-Laplacian residual interpolation; smoother residuals around difficult detail."
+    }
     fn parameters(&self) -> &'static [Parameter] {
         &PARAMETERS
     }

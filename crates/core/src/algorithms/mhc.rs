@@ -12,6 +12,12 @@ impl DemosaicAlgorithm for Mhc {
     fn name(&self) -> &'static str {
         "mhc"
     }
+    fn label(&self) -> &'static str {
+        "MHC"
+    }
+    fn description(&self) -> &'static str {
+        "Malvar–He–Cutler fixed 5×5 filters; a fast, compact baseline."
+    }
     fn requirements(&self) -> Requirements {
         Requirements {
             radius: 2,

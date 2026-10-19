@@ -120,6 +120,12 @@ impl DemosaicAlgorithm for Gdwi {
     fn name(&self) -> &'static str {
         "gdwi"
     }
+    fn label(&self) -> &'static str {
+        "GDWI"
+    }
+    fn description(&self) -> &'static str {
+        "Eight-direction gradient-weighted green, including diagonals, with Lu–Tan red/blue."
+    }
     fn requirements(&self) -> Requirements {
         Requirements {
             radius: 7,

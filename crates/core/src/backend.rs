@@ -2,10 +2,96 @@
 use crate::image::{BayerImage, BayerPattern, Interpolation, Linear, RgbImage, Size};
 use anyhow::Result;
 
+/// A fixed internal constant of a method, recorded for reference.
 #[derive(Debug, Clone, Copy)]
 pub struct Parameter {
     pub name: &'static str,
     pub default: f64,
+}
+
+/// A user-adjustable setting of a configurable method. Values travel as f64
+/// in [`Setting`] order; a choice is the index of its option.
+#[derive(Debug, Clone, Copy)]
+pub struct Setting {
+    /// Stable identifier, used in saved presets and metadata.
+    pub id: &'static str,
+    pub label: &'static str,
+    /// One or two sentences: the effect, and the useful range.
+    pub help: &'static str,
+    pub kind: SettingKind,
+    pub default: f64,
+    /// Unit shown beside the value, or empty.
+    pub unit: &'static str,
+    /// Suggested slider span inside the legal range; exact entry may exceed it.
+    pub slider: Option<(f64, f64)>,
+}
+#[derive(Debug, Clone, Copy)]
+pub enum SettingKind {
+    Integer {
+        min: u64,
+        max: u64,
+    },
+    /// Finite real number. `log` suggests a logarithmic control.
+    Float {
+        min: f64,
+        max: f64,
+        min_exclusive: bool,
+        log: bool,
+    },
+    Choice(&'static [&'static str]),
+}
+impl Setting {
+    /// Range and type check only; methods validate combinations themselves.
+    pub fn check(&self, value: f64) -> anyhow::Result<()> {
+        anyhow::ensure!(value.is_finite(), "{} must be finite", self.label);
+        match self.kind {
+            SettingKind::Integer { min, max } => anyhow::ensure!(
+                value.fract() == 0. && value >= min as f64 && value <= max as f64,
+                "{} must be a whole number from {min} to {max}",
+                self.label
+            ),
+            SettingKind::Float {
+                min,
+                max,
+                min_exclusive,
+                ..
+            } => anyhow::ensure!(
+                (if min_exclusive {
+                    value > min
+                } else {
+                    value >= min
+                }) && value <= max,
+                "{} must be {} {min} and at most {max}",
+                self.label,
+                if min_exclusive { "above" } else { "at least" }
+            ),
+            SettingKind::Choice(options) => anyhow::ensure!(
+                value.fract() == 0. && value >= 0. && (value as usize) < options.len(),
+                "{} must be one of {}",
+                self.label,
+                options.join(", ")
+            ),
+        }
+        Ok(())
+    }
+}
+/// An f32 setting as the f64 with the same shortest decimal form, so 0.4f32
+/// reports 0.4 rather than 0.4000000059604645.
+pub fn widen(value: f32) -> f64 {
+    value.to_string().parse().unwrap_or(value as f64)
+}
+/// Check `values` against `settings` before a method interprets them.
+pub fn check_settings(settings: &[Setting], values: &[f64]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        values.len() == settings.len(),
+        "expected {} setting values, got {}",
+        settings.len(),
+        values.len()
+    );
+    for (setting, value) in settings.iter().zip(values) {
+        setting.check(*value)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -17,7 +103,16 @@ pub struct Requirements {
 }
 
 pub trait DemosaicAlgorithm: Send + Sync {
+    /// Stable identifier.
     fn name(&self) -> &'static str;
+    /// Short presentation name; defaults to the identifier.
+    fn label(&self) -> &'static str {
+        self.name()
+    }
+    /// One-sentence summary for choosers and tooltips.
+    fn description(&self) -> &'static str {
+        ""
+    }
     fn parameters(&self) -> &'static [Parameter] {
         &[]
     }

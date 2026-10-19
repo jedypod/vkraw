@@ -58,9 +58,62 @@ pub static GAINMATCH: GainMatch = GainMatch {
     settings: Settings::DEFAULT,
 };
 
+static SETTINGS: [crate::backend::Setting; 2] = {
+    use crate::backend::{Setting, SettingKind};
+    const UNIT: SettingKind = SettingKind::Float {
+        min: 0.,
+        max: 1.,
+        min_exclusive: false,
+        log: false,
+    };
+    [
+        Setting {
+            id: "luminance-threshold",
+            label: "Luminance threshold",
+            help: "Unbalanced max(RGB), relative to clipping, where the repair mask starts; it reaches full strength at the clip.",
+            kind: UNIT,
+            default: 0.4,
+            unit: "",
+            slider: Some((0., 1.)),
+        },
+        Setting {
+            id: "chrominance-threshold",
+            label: "Chrominance threshold",
+            help: "min/max(RGB) where the mask reaches full strength; lower values also repair more saturated photosites.",
+            kind: UNIT,
+            default: 0.4,
+            unit: "",
+            slider: Some((0., 1.)),
+        },
+    ]
+};
 impl HighlightReconstruction for GainMatch {
     fn name(&self) -> &'static str {
         "gainmatch"
+    }
+    fn label(&self) -> &'static str {
+        "GainMatch"
+    }
+    fn description(&self) -> &'static str {
+        "Removes the white-balance color cast of clipped near-neutral photosites before demosaicing."
+    }
+    fn settings(&self) -> &'static [crate::backend::Setting] {
+        &SETTINGS
+    }
+    fn setting_values(&self) -> Vec<f64> {
+        vec![
+            crate::backend::widen(self.settings.luminance_threshold),
+            crate::backend::widen(self.settings.chrominance_threshold),
+        ]
+    }
+    fn configure(&self, values: &[f64]) -> Result<super::Method> {
+        crate::backend::check_settings(&SETTINGS, values)?;
+        let settings = Settings {
+            luminance_threshold: values[0] as f32,
+            chrominance_threshold: values[1] as f32,
+        };
+        settings.validate()?;
+        Ok(std::sync::Arc::new(GainMatch { settings }))
     }
     fn requirements(&self) -> Requirements {
         Requirements {

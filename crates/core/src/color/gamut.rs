@@ -22,6 +22,19 @@ impl Gamut {
     pub const BUILTIN_NAMES: &'static [&'static str] = &[
         "egamut2", "acescg", "rec2020", "awg3", "awg4", "dwg", "xyz-d65",
     ];
+    /// Presentation name of a built-in gamut, or its identifier.
+    pub fn builtin_label(name: &str) -> &str {
+        match name {
+            "egamut2" => "E-Gamut 2",
+            "acescg" => "ACEScg (AP1)",
+            "rec2020" => "Rec.2020",
+            "awg3" => "ARRI Wide Gamut 3",
+            "awg4" => "ARRI Wide Gamut 4",
+            "dwg" => "DaVinci Wide Gamut",
+            "xyz-d65" => "CIE XYZ (D65), stored in RGB",
+            other => other,
+        }
+    }
     /// A built-in name, eight xy values, or nine row-major RGB-to-XYZ values.
     pub fn parse(spec: &str) -> Result<Self> {
         let spec = spec.trim();

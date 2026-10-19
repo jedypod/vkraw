@@ -1,6 +1,6 @@
 //! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
 use crate::{
-    backend::{ComputeBackend, Parameter, Requirements},
+    backend::{ComputeBackend, Parameter, Requirements, Setting},
     image::{BayerImage, BayerPattern, Linear, Rect, RgbImage},
 };
 use anyhow::Result;
@@ -11,7 +11,30 @@ pub use gainmatch::{GAINMATCH, GainMatch};
 pub mod rhi;
 pub use rhi::{RHI, Rhi};
 pub trait HighlightReconstruction: Send + Sync {
+    /// Stable identifier.
     fn name(&self) -> &'static str;
+    /// Short presentation name; defaults to the identifier.
+    fn label(&self) -> &'static str {
+        self.name()
+    }
+    /// One-sentence summary for choosers and tooltips.
+    fn description(&self) -> &'static str {
+        ""
+    }
+    /// Adjustable settings, in the order [`Self::configure`] takes values.
+    fn settings(&self) -> &'static [Setting] {
+        &[]
+    }
+    /// This method's current setting values, in [`Self::settings`] order.
+    fn setting_values(&self) -> Vec<f64> {
+        self.settings().iter().map(|s| s.default).collect()
+    }
+    /// A configured instance from validated `values` ([`Self::settings`]
+    /// order). Registered methods implement it so applications can build
+    /// them generically.
+    fn configure(&self, _values: &[f64]) -> Result<Method> {
+        anyhow::bail!("highlight method {} cannot be configured", self.name())
+    }
     /// Whether development should prepare scene-derived clipping references.
     fn uses_clipping(&self) -> bool {
         true
@@ -104,6 +127,16 @@ impl HighlightReconstruction for Off {
     fn name(&self) -> &'static str {
         "off"
     }
+    fn label(&self) -> &'static str {
+        "Off"
+    }
+    fn description(&self) -> &'static str {
+        "No reconstruction: clipped samples are demosaiced as recorded."
+    }
+    fn configure(&self, values: &[f64]) -> Result<Method> {
+        crate::backend::check_settings(self.settings(), values)?;
+        Ok(Arc::new(Off))
+    }
     fn uses_clipping(&self) -> bool {
         false
     }
@@ -123,5 +156,16 @@ mod tests {
             assert_eq!(lookup(method.name()).unwrap().name(), method.name());
         }
         assert!(lookup("missing").is_err());
+    }
+    #[test]
+    fn every_registered_method_configures_from_its_own_defaults() {
+        for method in REGISTRY {
+            let defaults: Vec<f64> = method.settings().iter().map(|s| s.default).collect();
+            assert_eq!(method.setting_values(), defaults, "{}", method.name());
+            let configured = method.configure(&defaults).unwrap();
+            assert_eq!(configured.name(), method.name());
+            assert_eq!(configured.setting_values(), defaults);
+            assert!(method.configure(&[f64::NAN; 9]).is_err());
+        }
     }
 }

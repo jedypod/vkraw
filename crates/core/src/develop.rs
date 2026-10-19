@@ -17,7 +17,7 @@ use anyhow::Result;
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CropMode {
     Full,
     #[default]
@@ -25,7 +25,15 @@ pub enum CropMode {
     Default,
 }
 impl CropMode {
-    fn name(self) -> &'static str {
+    pub const ALL: [Self; 3] = [Self::Full, Self::ActiveArea, Self::Default];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Full decoded area",
+            Self::ActiveArea => "Active area",
+            Self::Default => "Camera default crop",
+        }
+    }
+    pub fn name(self) -> &'static str {
         match self {
             Self::Full => "none",
             Self::ActiveArea => "active",
@@ -58,7 +66,34 @@ impl CfaMode {
             _ => return None,
         })
     }
-    fn name(self) -> &'static str {
+    pub const ALL: [Self; 4] = [
+        Self::Raw,
+        Self::Normalized,
+        Self::WhiteBalanced,
+        Self::Gamut,
+    ];
+    pub fn number(self) -> u8 {
+        self as u8 + 1
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Raw => "1 · Raw sensor levels",
+            Self::Normalized => "2 · Black-subtracted, normalized",
+            Self::WhiteBalanced => "3 · Normalized + white balance",
+            Self::Gamut => "4 · White balance + gamut",
+        }
+    }
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Raw => {
+                "Decoded sensor values divided by the white level; the black level is kept."
+            }
+            Self::Normalized => "Black-subtracted and normalized so white is 1.",
+            Self::WhiteBalanced => "As level 2, with white balance applied at each photosite.",
+            Self::Gamut => "As level 3, with each photosite converted to the output gamut.",
+        }
+    }
+    pub fn name(self) -> &'static str {
         match self {
             Self::Raw => "raw",
             Self::Normalized => "normalized",
@@ -68,6 +103,7 @@ impl CfaMode {
     }
 }
 
+#[derive(Clone)]
 pub struct DevelopOptions {
     /// Export the CFA instead of demosaicing.
     pub cfa: Option<CfaMode>,

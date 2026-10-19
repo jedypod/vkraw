@@ -18,7 +18,7 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExrCompression {
     Dwaa,
     Piz,
@@ -35,6 +35,21 @@ impl ExrCompression {
             "zip" => Self::Zip,
             _ => anyhow::bail!("unknown EXR compression: {s}"),
         })
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dwaa => "DWAA (lossy)",
+            Self::Piz => "PIZ",
+            Self::Zips => "ZIPS",
+            Self::Zip => "ZIP",
+        }
+    }
+    pub fn lossy(self) -> bool {
+        matches!(self, Self::Dwaa)
+    }
+    /// Whether the DWAA quality level applies.
+    pub fn uses_level(self) -> bool {
+        matches!(self, Self::Dwaa)
     }
     pub fn name(self) -> &'static str {
         match self {

@@ -138,9 +138,130 @@ const GUIDE_SCALE: f32 = 0.1;
 const EDGE_SIGMA: f32 = 0.1;
 /// Lattice step: every neighbor of a repair vertex lies within two pixels.
 const REACH: usize = 2;
+const START_OPTIONS: &[&str] = &["component", "global"];
+static SETTINGS: [crate::backend::Setting; 6] = {
+    use crate::backend::{Setting, SettingKind};
+    [
+        Setting {
+            id: "iterations",
+            label: "Iterations",
+            help: "Maximum solver iterations per color field. 0 returns the initialization.",
+            kind: SettingKind::Integer {
+                min: 0,
+                max: u32::MAX as u64,
+            },
+            default: Settings::DEFAULT.max_iterations as f64,
+            unit: "",
+            slider: Some((0., 64.)),
+        },
+        Setting {
+            id: "tolerance",
+            label: "Residual tolerance",
+            help: "Normalized residual at which a solve stops early. Smaller values iterate longer.",
+            kind: SettingKind::Float {
+                min: 0.,
+                max: f32::MAX as f64,
+                min_exclusive: true,
+                log: true,
+            },
+            default: Settings::DEFAULT.tolerance,
+            unit: "",
+            slider: Some((1e-7, 1e-1)),
+        },
+        Setting {
+            id: "edge-floor",
+            label: "Edge conductance floor",
+            help: "Minimum neighbor conductance in (0, 1]. Higher values smooth across edges inside clipped regions.",
+            kind: SettingKind::Float {
+                min: 0.,
+                max: 1.,
+                min_exclusive: true,
+                log: true,
+            },
+            default: 0.01,
+            unit: "",
+            slider: Some((1e-4, 1.)),
+        },
+        Setting {
+            id: "start",
+            label: "Initialization",
+            help: "component starts each clipped region at its own donor mean; global uses one mean per color field (the original model).",
+            kind: SettingKind::Choice(START_OPTIONS),
+            default: 0.,
+            unit: "",
+            slider: None,
+        },
+        Setting {
+            id: "exact-max",
+            label: "Exact region maximum",
+            help: "Clipped regions with at most this many unknown photosites are solved exactly. 0 disables.",
+            kind: SettingKind::Integer {
+                min: 0,
+                max: EXACT_LIMIT as u64,
+            },
+            default: Settings::DEFAULT.exact_max as f64,
+            unit: "photosites",
+            slider: Some((0., EXACT_LIMIT as f64)),
+        },
+        Setting {
+            id: "dome",
+            label: "Tone dome",
+            help: "Synthesizes tone where every channel clipped: continues the brightness slope inward as a dome, capped this many stops above the clip. 0 is off; 2 is a good start.",
+            kind: SettingKind::Float {
+                min: 0.,
+                max: 8.,
+                min_exclusive: false,
+                log: false,
+            },
+            default: 0.,
+            unit: "stops",
+            slider: Some((0., 8.)),
+        },
+    ]
+};
 impl HighlightReconstruction for Rhi {
     fn name(&self) -> &'static str {
         "rhi"
+    }
+    fn label(&self) -> &'static str {
+        "RHI"
+    }
+    fn description(&self) -> &'static str {
+        "Ratio harmonic infill: restores clipped Bayer samples from unclipped neighbors before demosaicing."
+    }
+    fn settings(&self) -> &'static [crate::backend::Setting] {
+        &SETTINGS
+    }
+    fn setting_values(&self) -> Vec<f64> {
+        let s = self.settings;
+        vec![
+            s.max_iterations as f64,
+            s.tolerance,
+            crate::backend::widen(s.edge_floor),
+            match s.start {
+                Start::Component => 0.,
+                Start::Global => 1.,
+            },
+            s.exact_max as f64,
+            crate::backend::widen(s.dome_peak),
+        ]
+    }
+    fn configure(&self, values: &[f64]) -> Result<super::Method> {
+        crate::backend::check_settings(&SETTINGS, values)?;
+        let settings = Settings {
+            max_iterations: values[0] as usize,
+            tolerance: values[1],
+            edge_floor: values[2] as f32,
+            start: if values[3] == 1. {
+                Start::Global
+            } else {
+                Start::Component
+            },
+            exact_max: values[4] as usize,
+            dome_peak: values[5] as f32,
+        };
+        settings.validate()?;
+        Ok(std::sync::Arc::new(Rhi { settings }))
     }
     fn requirements(&self) -> Requirements {
         // Compact graphs are image-wide. Never tile: a crop changes their
