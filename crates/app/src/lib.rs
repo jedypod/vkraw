@@ -9,6 +9,7 @@ pub mod display;
 pub mod import;
 pub mod naming;
 pub mod output;
+pub mod persist;
 pub mod queue;
 pub mod registry;
 pub mod schema;
