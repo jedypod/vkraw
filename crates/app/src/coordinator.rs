@@ -35,16 +35,10 @@ pub const RUN_VERSION: u32 = 1;
 pub enum RunKind {
     /// Every queued frame.
     Queue,
-    /// One selected frame.
-    Frame,
+    /// The selected frames.
+    Selection,
     /// Failed and cancelled frames of earlier runs.
     Retry,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Target {
-    Directory(PathBuf),
-    /// An explicit file for a single frame.
-    File(PathBuf),
 }
 /// An immutable export submission.
 #[derive(Clone)]
@@ -53,7 +47,8 @@ pub struct RunSpec {
     pub id: u64,
     pub kind: RunKind,
     pub frames: Vec<(FrameId, DiscoveredInput)>,
-    pub target: Target,
+    /// The output folder; frames keep their source tree beneath it.
+    pub directory: PathBuf,
     pub effective: Effective,
     /// The settings as captured, for run details.
     pub settings: Settings,
@@ -207,7 +202,7 @@ pub enum PreviewEvent {
 pub struct PlanRequest {
     pub revision: u64,
     pub frames: Vec<(FrameId, DiscoveredInput)>,
-    pub target: Target,
+    pub directory: PathBuf,
     pub overwrite: bool,
 }
 #[derive(Clone, Debug)]
@@ -504,20 +499,21 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
     let result = if inputs.is_empty() {
         Ok(Vec::new())
     } else {
-        let destination = match &request.target {
-            Target::Directory(d) => Destination::Directory(d),
-            Target::File(f) => Destination::File(f),
-        };
-        output::plan(&inputs, destination, request.overwrite, Collisions::Reject)
-            .map(|plan| {
-                request
-                    .frames
-                    .iter()
-                    .zip(plan.entries)
-                    .map(|((id, _), e)| (*id, e.output, e.action))
-                    .collect()
-            })
-            .map_err(|e| format!("{e:#}"))
+        output::plan(
+            &inputs,
+            Destination::Directory(&request.directory),
+            request.overwrite,
+            Collisions::Reject,
+        )
+        .map(|plan| {
+            request
+                .frames
+                .iter()
+                .zip(plan.entries)
+                .map(|((id, _), e)| (*id, e.output, e.action))
+                .collect()
+        })
+        .map_err(|e| format!("{e:#}"))
     };
     PlanOutcome {
         revision: request.revision,
@@ -621,13 +617,9 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
         ));
     }
     let inputs: Vec<_> = spec.frames.iter().map(|(_, i)| i.clone()).collect();
-    let destination = match &spec.target {
-        Target::Directory(d) => Destination::Directory(d),
-        Target::File(f) => Destination::File(f),
-    };
     let plan = match output::plan(
         &inputs,
-        destination,
+        Destination::Directory(&spec.directory),
         spec.effective.exr.overwrite,
         Collisions::Reject,
     ) {

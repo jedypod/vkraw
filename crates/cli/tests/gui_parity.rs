@@ -5,12 +5,12 @@
 mod dng;
 use std::{
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant, SystemTime},
 };
 use vkraw_app::{
-    coordinator::{Coordinator, Event, ExportEvent, RUN_VERSION, RunKind, RunSpec, Target},
+    coordinator::{Coordinator, Event, ExportEvent, RUN_VERSION, RunKind, RunSpec},
     queue::{Added, Candidate, Queue},
     registry::Registries,
     settings::{BackendChoice, Existing, GamutMode, Mode, SampleType, Settings, WhiteBalanceMode},
@@ -38,7 +38,8 @@ fn read(path: &Path) -> (Pixels, BTreeMap<String, String>) {
         .collect();
     (image.layer_data.channel_data.pixels.0, metadata)
 }
-fn gui_export(input: &Path, output: &Path, settings: &Settings) {
+/// Export `input` into the folder `output`; returns the written file.
+fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
     let mut queue = Queue::new();
     let path = input.canonicalize().unwrap();
     let Added::New(id) = queue.add(Candidate {
@@ -52,9 +53,9 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) {
         .submit(RunSpec {
             version: RUN_VERSION,
             id: 1,
-            kind: RunKind::Frame,
+            kind: RunKind::Selection,
             frames: vec![(id, queue.input(id).unwrap())],
-            target: Target::File(output.to_owned()),
+            directory: output.to_owned(),
             effective: settings.resolve(&Registries::BUILTIN).unwrap(),
             settings: settings.clone(),
             created: SystemTime::now(),
@@ -66,7 +67,7 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) {
         match coordinator.try_event() {
             Some(Event::Export(ExportEvent::Finished { summary, .. })) => {
                 assert_eq!(summary.succeeded, 1, "{summary:?}");
-                return;
+                return output.join("frame.exr");
             }
             Some(Event::Export(ExportEvent::Rejected { message, .. })) => panic!("{message}"),
             Some(_) => {}
@@ -135,7 +136,7 @@ fn command_line_and_gui_exports_decode_identically() {
     ];
     for (name, args, settings) in cases {
         let cli_out = d.path().join(format!("{name}-cli.exr"));
-        let gui_out = d.path().join(format!("{name}-gui.exr"));
+        let gui_out = d.path().join(format!("{name}-gui"));
         let result = Command::new(env!("CARGO_BIN_EXE_vkraw"))
             .arg(&input)
             .args(["-o"])
@@ -159,7 +160,7 @@ fn command_line_and_gui_exports_decode_identically() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        gui_export(&input, &gui_out, settings);
+        let gui_out = gui_export(&input, &gui_out, settings);
         let (cli_pixels, cli_meta) = read(&cli_out);
         let (gui_pixels, gui_meta) = read(&gui_out);
         assert_eq!(cli_pixels, gui_pixels, "{name} pixels");

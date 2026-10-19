@@ -9,7 +9,7 @@ use std::{
 use vkraw_app::{
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, PlanRequest, PreviewEvent, RunKind, RunSpec,
-        RunSummary, Target,
+        RunSummary,
     },
     queue::{Candidate, FrameId, Queue},
     registry::Registries,
@@ -92,7 +92,7 @@ fn shoot(dir: &Path, names: &[&str]) -> (Queue, Vec<FrameId>) {
         .collect();
     (queue, ids)
 }
-fn spec(id: u64, queue: &Queue, frames: &[FrameId], target: Target, s: &Settings) -> RunSpec {
+fn spec(id: u64, queue: &Queue, frames: &[FrameId], directory: PathBuf, s: &Settings) -> RunSpec {
     RunSpec {
         version: vkraw_app::coordinator::RUN_VERSION,
         id,
@@ -101,7 +101,7 @@ fn spec(id: u64, queue: &Queue, frames: &[FrameId], target: Target, s: &Settings
             .iter()
             .map(|&f| (f, queue.input(f).unwrap()))
             .collect(),
-        target,
+        directory,
         effective: s.resolve(&Registries::BUILTIN).unwrap(),
         settings: s.clone(),
         created: SystemTime::now(),
@@ -175,8 +175,8 @@ fn preview_writes_nothing_and_render_frame_writes_exactly_one_exr() {
     assert!(!out.exists());
     assert_eq!(files(d.path()).len(), 2, "only the sources");
 
-    let mut single = spec(1, &queue, &ids[..1], Target::Directory(out.clone()), &s);
-    single.kind = RunKind::Frame;
+    let mut single = spec(1, &queue, &ids[..1], out.clone(), &s);
+    single.kind = RunKind::Selection;
     h.coordinator.submit(single).ok().unwrap();
     let (events, summary) = h.finish(1);
     assert_eq!((summary.submitted, summary.succeeded), (1, 1), "{events:?}");
@@ -187,13 +187,7 @@ fn preview_writes_nothing_and_render_frame_writes_exactly_one_exr() {
     float.sample_type = SampleType::Float;
     float.existing = Existing::Replace;
     h.coordinator
-        .submit(spec(
-            2,
-            &queue,
-            &ids[..1],
-            Target::Directory(out.clone()),
-            &float,
-        ))
+        .submit(spec(2, &queue, &ids[..1], out.clone(), &float))
         .ok()
         .unwrap();
     assert_eq!(h.finish(2).1.succeeded, 1);
@@ -214,13 +208,7 @@ fn a_submission_keeps_its_captured_settings_while_the_preview_uses_edits() {
     let mut captured = settings();
     captured.white_balance.mode = WhiteBalanceMode::None;
     h.coordinator
-        .submit(spec(
-            7,
-            &queue,
-            &ids,
-            Target::Directory(out.clone()),
-            &captured,
-        ))
+        .submit(spec(7, &queue, &ids, out.clone(), &captured))
         .ok()
         .unwrap();
     // Edit white balance while the run is active.
@@ -282,7 +270,7 @@ fn collisions_are_rejected_before_any_directory_is_created() {
     h.coordinator.request_plan(PlanRequest {
         revision: 3,
         frames: ids.iter().map(|&f| (f, queue.input(f).unwrap())).collect(),
-        target: Target::Directory(out.clone()),
+        directory: out.clone(),
         overwrite: true,
     });
     let plan = h.until(|e| matches!(e, Event::Plan(_)));
@@ -299,7 +287,7 @@ fn collisions_are_rejected_before_any_directory_is_created() {
     let mut s = settings();
     s.existing = Existing::Replace;
     h.coordinator
-        .submit(spec(1, &queue, &ids, Target::Directory(out.clone()), &s))
+        .submit(spec(1, &queue, &ids, out.clone(), &s))
         .ok()
         .unwrap();
     let (events, _) = h.finish(1);
@@ -323,13 +311,13 @@ fn skipped_and_cancelled_frames_reach_honest_terminal_counts() {
     let mut s = settings();
     s.parallel = 1;
     h.coordinator
-        .submit(spec(9, &queue, &ids, Target::Directory(out.clone()), &s))
+        .submit(spec(9, &queue, &ids, out.clone(), &s))
         .ok()
         .unwrap();
     // Only one submission runs at a time.
     assert!(
         h.coordinator
-            .submit(spec(10, &queue, &ids, Target::Directory(out.clone()), &s))
+            .submit(spec(10, &queue, &ids, out.clone(), &s))
             .is_err()
     );
     h.until(|e| matches!(e, Event::Export(ExportEvent::Started { .. })));

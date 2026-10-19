@@ -835,8 +835,59 @@ fn queue_selection_follows_the_viewer_without_overriding_folders() {
     );
 }
 
+/// Render selection exports the selected frames, with every frame inside a
+/// selected folder, and nothing else.
+#[test]
+fn render_selection_includes_frames_inside_selected_folders() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 6);
+    let out = d.path().join("out");
+    let Some(mut h) = harness(&out) else {
+        return;
+    };
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "import", |a| a.queue.len() == 6);
+    h.get_by_label("⊞ Expand all").click_accesskit();
+    h.step();
+    // Nothing selected: the button is disabled.
+    h.state_mut().queue_view.selected.clear();
+    h.step();
+    h.get_by_label("▶ Render selection").click();
+    h.step();
+    h.step();
+    assert!(h.state().run.is_none());
+    // Folder b (f1, f3, f5) and the loose frame f0.
+    h.get_by_label("b").click();
+    h.step();
+    h.get_by_label("f0.dng")
+        .click_modifiers(egui::Modifiers::COMMAND);
+    h.step();
+    h.step();
+    h.get_by_label("▶ Render selection").click_accesskit();
+    until(&mut h, "selection", |a| {
+        a.coordinator.export_active().is_none()
+            && a.run.as_ref().is_some_and(|r| r.finished.is_some())
+    });
+    let run = h.state().run.as_ref().unwrap();
+    assert_eq!(run.kind, vkraw_app::coordinator::RunKind::Selection);
+    assert_eq!((run.submitted, run.succeeded, run.failed), (4, 4, 0));
+    let mut written: Vec<String> = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                walk(&entry.path(), out);
+            } else {
+                out.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    walk(&out, &mut written);
+    written.sort();
+    assert_eq!(written, ["f0.exr", "f1.exr", "f3.exr", "f5.exr"]);
+}
+
 /// Custom gamut lists accept command-line syntax and explain mistakes;
-/// hidden options are not shown; EXR settings are in the output pane; only
+/// hidden options are not shown; EXR settings are in the settings panel; only
 /// Alt+left-drag scrolls the settings panel.
 #[test]
 fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
@@ -847,13 +898,13 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
     };
     assert!(h.query_by_label("Interpolation transfer").is_none());
     assert!(h.query_by_label("Repair hot and cold pixels").is_some());
-    // EXR settings sit in the output pane, beside Replace existing files.
+    // EXR settings are in the settings panel; Replace existing files is in
+    // the output pane on the left, which no longer lists outputs.
     let replace = h.get_by_label("Replace existing files").rect();
-    let compression = h.get_by_label("Compression").rect();
-    assert!(
-        compression.left() < 1000. && replace.left() < 1000.,
-        "left of the settings panel"
-    );
+    let exr = h.get_by_label("EXR").rect();
+    assert!(replace.left() < 1000. && exr.left() > 1000.);
+    assert!(h.query_by_label("Prospective outputs").is_none());
+    assert!(h.query_by_label_contains("Render frame").is_none());
 
     h.state_mut().settings.gamut.mode = vkraw_app::settings::GamutMode::Primaries;
     h.state_mut().settings_changed();

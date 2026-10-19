@@ -26,17 +26,17 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 ## Main window
 
 - **Toolbar**: Add files, Add folder, Add glob (a pattern as `vkraw` accepts
-  it), Render frame, Process queue, Retry failed, Cancel batch, and the queue
-  count. The menu saves and loads presets and sessions and shows diagnostics.
+  it), Render selection, Process queue, Retry failed, Cancel batch, and the
+  queue count. The menu saves and loads presets and sessions and shows diagnostics.
 - **Queue** (left): imported folders are roots with nested folders; files
   added on their own appear under *Loose files*. Rows show status as an icon
   and text, the elapsed time, the destination and a details button.
 - **Settings** (right): grouped processing and performance settings and a
   search field (Ctrl/Cmd+F over the panel). Scroll with the wheel or
   Alt+left-drag, which stops at either end; a plain drag never scrolls.
-- **Output** (below the queue): the output folder, the optional Render frame
-  file, *Replace existing files*, the EXR settings, and the prospective
-  output tree.
+- **Output** (below the queue): the output folder, *Replace existing files*
+  and a summary of the outputs to write; each row of the queue shows its own
+  destination.
 - **Status strip** (bottom): scanning, batch progress, elapsed time, the
   actual backend and processing memory. **Log** opens errors, warnings,
   per-frame timings and run summaries.
@@ -109,13 +109,15 @@ default.
 ### Exports
 
 An output folder must be chosen before the first export; vkraw-gui never writes
-into the launch folder implicitly. The prospective outputs are computed in
+into the launch folder implicitly. **Render selection** (also in a row's
+context menu) exports the selected frames and every frame inside a selected
+folder, including rows hidden by filters; **Process queue** exports
+everything. Every export goes to the output folder. The prospective outputs are computed in
 the background without creating anything and keep the command line's tree:
 each imported folder's name, then its relative path, with `.exr`. Distinct
 frames that would map to the same output (including case-equivalent names and
 two imported folders with the same name) are a blocking error; one frame is
-never silently dropped. *Render frame to → Save as…* chooses an explicit file
-for **Render frame** only.
+never silently dropped.
 
 A submission freezes its frames, effective settings and destinations. Edits
 afterwards affect the preview and the next run; the status strip shows

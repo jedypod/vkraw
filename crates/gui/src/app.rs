@@ -16,7 +16,7 @@ use std::{
 use vkraw_app::{
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
-        RUN_VERSION, RunKind, RunSpec, RunSummary, Target,
+        RUN_VERSION, RunKind, RunSpec, RunSummary,
     },
     import::{ImportEvent, Importer},
     output::Action,
@@ -97,7 +97,7 @@ pub struct ScanStatus {
 #[derive(Default)]
 pub struct PlanView {
     pub revision: u64,
-    pub requested: Option<(u64, u64, Option<PathBuf>, bool)>,
+    pub requested: Option<(u64, u64, Option<PathBuf>)>,
     pub outcome: Option<PlanOutcome>,
     pub outputs: HashMap<FrameId, (PathBuf, Action)>,
     pub changed_at: Option<Instant>,
@@ -119,7 +119,6 @@ pub struct VKrawApp {
     pub settings_view: SettingsView,
     pub records: HashMap<FrameId, FrameRecord>,
     pub output_directory: Option<PathBuf>,
-    pub single_output: Option<PathBuf>,
     pub plan: PlanView,
     pub coordinator: Coordinator,
     pub run: Option<RunView>,
@@ -190,7 +189,6 @@ impl VKrawApp {
             settings_view: SettingsView::new(&registries),
             records: HashMap::new(),
             output_directory: None,
-            single_output: None,
             plan: PlanView::default(),
             coordinator,
             run: None,
@@ -404,11 +402,10 @@ impl VKrawApp {
         }
         None
     }
-    pub fn render_target(&self) -> Option<FrameId> {
-        let frames = self.queue_view.selected_frames(&self.queue);
-        (frames.len() == 1).then(|| frames[0])
-    }
-    pub fn submit(&mut self, kind: RunKind, frames: Vec<FrameId>, target: Target) {
+    pub fn submit(&mut self, kind: RunKind, frames: Vec<FrameId>) {
+        let Some(directory) = self.output_directory.clone() else {
+            return;
+        };
         if let Some(blocker) = self.submit_blocker() {
             self.info(Level::Warning, format!("Not submitted: {blocker}"));
             return;
@@ -440,7 +437,7 @@ impl VKrawApp {
                 .iter()
                 .filter_map(|f| Some((*f, self.queue.input(*f)?)))
                 .collect(),
-            target,
+            directory,
             settings: self.settings.clone(),
             created: SystemTime::now(),
             effective: effective.clone(),
@@ -472,19 +469,14 @@ impl VKrawApp {
         });
     }
     pub fn process_queue(&mut self) {
-        let Some(dir) = self.output_directory.clone() else {
-            return;
-        };
         let frames = self.queue.ordered();
-        self.submit(RunKind::Queue, frames, Target::Directory(dir));
+        self.submit(RunKind::Queue, frames);
     }
-    pub fn render_frame(&mut self, frame: FrameId) {
-        let target = match (&self.single_output, &self.output_directory) {
-            (Some(file), _) => Target::File(file.clone()),
-            (None, Some(dir)) => Target::Directory(dir.clone()),
-            (None, None) => return,
-        };
-        self.submit(RunKind::Frame, vec![frame], target);
+    /// Export the selected frames, with every frame below a selected folder,
+    /// in queue order.
+    pub fn render_selection(&mut self) {
+        let frames = self.queue_view.selected_frames(&self.queue);
+        self.submit(RunKind::Selection, frames);
     }
     pub fn retryable(&self) -> Vec<FrameId> {
         self.queue
@@ -501,11 +493,8 @@ impl VKrawApp {
             .collect()
     }
     pub fn retry(&mut self) {
-        let Some(dir) = self.output_directory.clone() else {
-            return;
-        };
         let frames = self.retryable();
-        self.submit(RunKind::Retry, frames, Target::Directory(dir));
+        self.submit(RunKind::Retry, frames);
     }
     pub fn cancel_batch(&mut self) {
         self.coordinator.cancel_export();
@@ -728,7 +717,6 @@ impl VKrawApp {
             self.queue.revision(),
             u64::from(overwrite),
             self.output_directory.clone(),
-            self.single_output.is_some(),
         );
         if self.plan.requested.as_ref() == Some(&key) {
             return;
@@ -757,7 +745,7 @@ impl VKrawApp {
         self.coordinator.request_plan(PlanRequest {
             revision: self.plan.revision,
             frames,
-            target: Target::Directory(directory),
+            directory,
             overwrite,
         });
     }
@@ -914,7 +902,7 @@ impl VKrawApp {
             self.import(drops, false, true);
         }
         if let Some(frame) = render {
-            self.render_frame(frame);
+            self.submit(RunKind::Selection, vec![frame]);
         }
         let _ = ctx;
     }
@@ -934,7 +922,6 @@ impl VKrawApp {
                 self.queue = s.queue;
                 self.queue_view.expanded = s.expanded.into_iter().collect();
                 self.output_directory = s.output_directory;
-                self.single_output = s.single_output;
                 self.removed = s.removed;
                 {
                     let mut viewer = self.viewer.lock().unwrap();
@@ -972,7 +959,6 @@ impl VKrawApp {
             queue: &self.queue,
             expanded: &expanded,
             output_directory: self.output_directory.as_deref(),
-            single_output: self.single_output.as_deref(),
             display: viewer.state.display,
             viewer: viewer.geometry,
             viewer_open: viewer.state.open,
@@ -1006,14 +992,6 @@ impl VKrawApp {
             Request::AddFiles | Request::AddFolders => self.import(paths, false, false),
             Request::OutputDirectory => {
                 self.output_directory = Some(paths[0].clone());
-                self.session_dirty = true;
-            }
-            Request::SingleOutput => {
-                let mut path = paths[0].clone();
-                if path.extension().is_none() {
-                    path.set_extension("exr");
-                }
-                self.single_output = Some(path);
                 self.session_dirty = true;
             }
             Request::SavePreset => {
@@ -1234,26 +1212,24 @@ impl VKrawApp {
                 ui.separator();
                 let blocker = self.submit_blocker();
                 let no_output = self.output_directory.is_none();
-                let render = self.render_target();
-                let render_tip = match (&blocker, render, no_output && self.single_output.is_none()) {
+                let selected = self.queue_view.selected_frames(&self.queue).len();
+                let render_tip = match (&blocker, selected, no_output) {
                     (Some(b), _, _) => format!("Unavailable: {b}"),
-                    (_, None, _) => "Select exactly one RAW frame".into(),
+                    (_, 0, _) => "Select frames or folders in the queue".into(),
                     (_, _, true) => "Choose an output folder first (Output settings)".into(),
-                    _ => "Write the selected frame's EXR".into(),
+                    (_, 1, _) => "Export the selected frame".into(),
+                    (_, n, _) => format!("Export the {n} selected frames, including every frame in selected folders"),
                 };
                 if ui
                     .add_enabled(
-                        blocker.is_none()
-                            && render.is_some()
-                            && (!no_output || self.single_output.is_some()),
-                        egui::Button::new("▶ Render frame"),
+                        blocker.is_none() && selected > 0 && !no_output,
+                        egui::Button::new("▶ Render selection"),
                     )
-                    .on_hover_text(render_tip)
-                    .on_disabled_hover_text("Render frame needs one selected frame and an output")
+                    .on_hover_text(&render_tip)
+                    .on_disabled_hover_text(render_tip)
                     .clicked()
-                    && let Some(frame) = render
                 {
-                    self.render_frame(frame);
+                    self.render_selection();
                 }
                 let process_tip = match (&blocker, no_output) {
                     (Some(b), _) => format!("Unavailable: {b}"),
@@ -1361,7 +1337,7 @@ impl VKrawApp {
                             run.id,
                             match run.kind {
                                 RunKind::Queue => "queue",
-                                RunKind::Frame => "frame",
+                                RunKind::Selection => "selection",
                                 RunKind::Retry => "retry",
                             }
                         ));

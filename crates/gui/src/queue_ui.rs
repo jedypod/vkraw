@@ -254,7 +254,7 @@ impl QueueView {
                 }
                 RowAction::Details(frame) => app.details = Some(frame),
                 RowAction::Remove => remove(app),
-                RowAction::Render(frame) => app.render_frame(frame),
+                RowAction::Render => app.render_selection(),
             }
         }
     }
@@ -264,7 +264,7 @@ enum RowAction {
     Open(FrameId),
     Details(FrameId),
     Remove,
-    Render(FrameId),
+    Render,
 }
 fn empty(app: &mut VKrawApp, ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
@@ -704,14 +704,22 @@ fn row(
                 action = Some(RowAction::Open(id));
                 ui.close();
             }
-            if ui.button("Render frame").clicked() {
-                action = Some(RowAction::Render(id));
-                ui.close();
-            }
             if ui.button("Details").clicked() {
                 action = Some(RowAction::Details(id));
                 ui.close();
             }
+        }
+        if ui
+            .add_enabled(
+                app.output_directory.is_some() && app.submit_blocker().is_none(),
+                egui::Button::new("Render selection"),
+            )
+            .on_hover_text("Export the selected frames, including every frame in selected folders")
+            .on_disabled_hover_text("Needs an output folder and valid settings")
+            .clicked()
+        {
+            action = Some(RowAction::Render);
+            ui.close();
         }
         if ui
             .button("Remove from queue")

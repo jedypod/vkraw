@@ -172,8 +172,8 @@ impl SettingsView {
                     .filter(|d| d.group == group && !d.hidden && d.matches(&search))
                     .cloned()
                     .collect();
-                // Output and EXR settings live in the output pane.
-                if members.is_empty() || matches!(group, Group::Output | Group::Exr) {
+                // Output settings live in the output pane.
+                if members.is_empty() || group == Group::Output {
                     continue;
                 }
                 let mut header = egui::CollapsingHeader::new(RichText::new(group.label()).strong())
@@ -255,27 +255,14 @@ impl SettingsView {
                 .collect(),
         };
         destination(app, ui);
-        let group = |g: Group| -> Vec<Descriptor> {
-            app.settings_view
-                .descriptors
-                .iter()
-                .filter(|d| d.group == g && !d.hidden)
-                .cloned()
-                .collect()
-        };
-        let (output, exr) = (group(Group::Output), group(Group::Exr));
+        let output: Vec<Descriptor> = app
+            .settings_view
+            .descriptors
+            .iter()
+            .filter(|d| d.group == Group::Output && !d.hidden)
+            .cloned()
+            .collect();
         for d in &output {
-            control(app, ui, d, &issues);
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("EXR").strong());
-            if ui.small_button("Reset EXR").clicked() {
-                for d in &exr {
-                    reset_field(app, &d.id);
-                }
-            }
-        });
-        for d in &exr {
             control(app, ui, d, &issues);
         }
         plan(app, ui);
@@ -720,34 +707,6 @@ fn destination(app: &mut VKrawApp, ui: &mut Ui) {
                 .open(&ctx, Request::OutputDirectory, start, None);
         }
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Render frame to").strong());
-        match &app.single_output {
-            Some(file) => {
-                ui.monospace(file.display().to_string());
-                if ui.small_button("Use output tree").clicked() {
-                    app.single_output = None;
-                }
-            }
-            None => {
-                ui.weak("the output tree");
-            }
-        }
-        if ui
-            .small_button("Save as…")
-            .on_hover_text(
-                "An explicit file for Render frame only; queue destinations are unchanged",
-            )
-            .clicked()
-        {
-            app.dialogs.open(
-                &ctx,
-                Request::SingleOutput,
-                app.output_directory.clone(),
-                Some("frame.exr".into()),
-            );
-        }
-    });
 }
 fn plan(app: &mut VKrawApp, ui: &mut Ui) {
     match &app.plan.outcome {
@@ -777,35 +736,6 @@ fn plan(app: &mut VKrawApp, ui: &mut Ui) {
                         "skipped"
                     }
                 ));
-                egui::CollapsingHeader::new("Prospective outputs")
-                    .id_salt("plan")
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical().max_height(220.).show_rows(
-                            ui,
-                            18.,
-                            entries.len(),
-                            |ui, rows| {
-                                for (frame, path, action) in &entries[rows] {
-                                    let source =
-                                        app.queue.frame(*frame).map_or(String::new(), |f| f.name());
-                                    let shown = app
-                                        .output_directory
-                                        .as_ref()
-                                        .and_then(|d| path.strip_prefix(d).ok())
-                                        .unwrap_or(path);
-                                    ui.label(format!(
-                                        "{source} ➡ {}{}",
-                                        shown.display(),
-                                        if *action == Action::Skip {
-                                            "  (exists)"
-                                        } else {
-                                            ""
-                                        }
-                                    ));
-                                }
-                            },
-                        );
-                    });
             }
         },
     }

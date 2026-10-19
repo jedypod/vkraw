@@ -11,7 +11,6 @@ pub enum Request {
     AddFiles,
     AddFolders,
     OutputDirectory,
-    SingleOutput,
     SavePreset,
     LoadPreset,
     SaveSession,
@@ -75,12 +74,6 @@ impl Dialogs {
                 Request::OutputDirectory => dialog
                     .set_title("Output folder")
                     .pick_folder()
-                    .into_iter()
-                    .collect(),
-                Request::SingleOutput => dialog
-                    .set_title("Render frame to")
-                    .add_filter("OpenEXR", &["exr"])
-                    .save_file()
                     .into_iter()
                     .collect(),
                 Request::SavePreset => dialog

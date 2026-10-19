@@ -267,8 +267,6 @@ struct SessionFile {
     #[serde(default)]
     output_directory: Option<StoredPath>,
     #[serde(default)]
-    single_output: Option<StoredPath>,
-    #[serde(default)]
     display: Display,
     #[serde(default)]
     viewer: Option<Geometry>,
@@ -291,7 +289,6 @@ pub struct Session {
     pub queue: Queue,
     pub expanded: Vec<NodeKey>,
     pub output_directory: Option<PathBuf>,
-    pub single_output: Option<PathBuf>,
     pub display: Display,
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
@@ -302,7 +299,6 @@ pub struct SessionRef<'a> {
     pub queue: &'a Queue,
     pub expanded: &'a [NodeKey],
     pub output_directory: Option<&'a Path>,
-    pub single_output: Option<&'a Path>,
     pub display: Display,
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
@@ -325,7 +321,6 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
         version: VERSION,
         platform: platform().into(),
         output_directory: session.output_directory.map(StoredPath::new),
-        single_output: session.single_output.map(StoredPath::new),
         display: session.display,
         viewer: session.viewer,
         viewer_open: session.viewer_open,
@@ -443,7 +438,6 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             queue,
             expanded,
             output_directory: file.output_directory.and_then(|p| path(&p, &mut info)),
-            single_output: file.single_output.and_then(|p| path(&p, &mut info)),
             display: file.display,
             viewer: file.viewer,
             viewer_open: file.viewer_open,
@@ -553,7 +547,6 @@ mod tests {
             queue: &queue,
             expanded: &expanded,
             output_directory: Some(d.path()),
-            single_output: None,
             display,
             viewer: Some(Geometry {
                 x: 10.,
