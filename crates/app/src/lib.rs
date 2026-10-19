@@ -3,7 +3,9 @@
 //! frame queue, and coordination of exports and in-memory previews. Nothing
 //! here depends on a windowing toolkit.
 pub mod backend;
+pub mod coordinator;
 pub mod discovery;
+pub mod display;
 pub mod import;
 pub mod naming;
 pub mod output;
@@ -12,6 +14,8 @@ pub mod registry;
 pub mod schema;
 pub mod settings;
 pub mod units;
+pub mod view;
+pub mod viewer;
 pub mod white_balance;
 
 #[cfg(test)]

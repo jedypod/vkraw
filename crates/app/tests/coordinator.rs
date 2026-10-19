@@ -1,0 +1,422 @@
+//! Exports and previews through the application service, on synthetic DNGs.
+#[path = "../../../tests/support/dng.rs"]
+mod dng;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant, SystemTime},
+};
+use vkraw_app::{
+    coordinator::{
+        Coordinator, Event, ExportEvent, FrameOutcome, PlanRequest, PreviewEvent, RunKind, RunSpec,
+        RunSummary, Target,
+    },
+    queue::{Candidate, FrameId, Queue},
+    registry::Registries,
+    settings::{BackendChoice, Existing, SampleType, Settings, WhiteBalanceMode},
+    viewer::{Presentation, ViewTarget, ViewerState},
+};
+
+fn settings() -> Settings {
+    Settings {
+        backend: BackendChoice::Cpu,
+        parallel: 2,
+        threads: Some(2),
+        memory_limit: Some(512 * 1024 * 1024),
+        ..Default::default()
+    }
+}
+/// A coordinator whose events are forwarded to a channel.
+struct Harness {
+    coordinator: Coordinator,
+    wake: mpsc::Receiver<()>,
+}
+impl Harness {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        Self {
+            coordinator: Coordinator::new(move || {
+                let _ = tx.lock().unwrap().send(());
+            }),
+            wake: rx,
+        }
+    }
+    /// Collect events until `done` returns true.
+    fn until(&self, mut done: impl FnMut(&Event) -> bool) -> Vec<Event> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut events = Vec::new();
+        loop {
+            while let Some(event) = self.coordinator.try_event() {
+                let finished = done(&event);
+                events.push(event);
+                if finished {
+                    return events;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out");
+            let _ = self.wake.recv_timeout(Duration::from_millis(50));
+        }
+    }
+    fn finish(&self, run: u64) -> (Vec<Event>, RunSummary) {
+        let events = self.until(|e| {
+            matches!(e, Event::Export(ExportEvent::Finished { run: r, .. }
+                | ExportEvent::Rejected { run: r, .. }) if *r == run)
+        });
+        let summary = match events.last() {
+            Some(Event::Export(ExportEvent::Finished { summary, .. })) => summary.clone(),
+            _ => RunSummary::default(),
+        };
+        (events, summary)
+    }
+}
+fn shoot(dir: &Path, names: &[&str]) -> (Queue, Vec<FrameId>) {
+    let root = dir.join("shoot");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut queue = Queue::new();
+    let canonical = root.canonicalize().unwrap();
+    queue.add_root(canonical.clone(), "shoot".into());
+    let ids = names
+        .iter()
+        .map(|name| {
+            let path = canonical.join(name);
+            std::fs::write(&path, dng::fixture_with_size(24, 16)).unwrap();
+            match queue.add(Candidate {
+                path: path.clone(),
+                located: path,
+            }) {
+                vkraw_app::queue::Added::New(id) => id,
+                _ => panic!(),
+            }
+        })
+        .collect();
+    (queue, ids)
+}
+fn spec(id: u64, queue: &Queue, frames: &[FrameId], target: Target, s: &Settings) -> RunSpec {
+    RunSpec {
+        version: vkraw_app::coordinator::RUN_VERSION,
+        id,
+        kind: RunKind::Queue,
+        frames: frames
+            .iter()
+            .map(|&f| (f, queue.input(f).unwrap()))
+            .collect(),
+        target,
+        effective: s.resolve(&Registries::BUILTIN).unwrap(),
+        settings: s.clone(),
+        created: SystemTime::now(),
+    }
+}
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                out.extend(files(&entry.path()));
+            } else {
+                out.push(entry.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+fn read_exr(path: &Path) -> (Vec<[f32; 3]>, usize, exr::prelude::LayerAttributes) {
+    let image = exr::prelude::read_first_rgba_layer_from_file(
+        path,
+        |size, _| (vec![[0f32; 3]; size.0 * size.1], size.0),
+        |(pixels, width), position, (r, g, b, _): (f32, f32, f32, f32)| {
+            pixels[position.1 * *width + position.0] = [r, g, b];
+        },
+    )
+    .unwrap();
+    let (pixels, width) = image.layer_data.channel_data.pixels;
+    (pixels, width, image.layer_data.attributes)
+}
+fn attribute(attributes: &exr::prelude::LayerAttributes, key: &str) -> String {
+    match &attributes.other[&exr::prelude::Text::from(key)] {
+        exr::prelude::AttributeValue::Text(text) => text.to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn preview_writes_nothing_and_render_frame_writes_exactly_one_exr() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng"]);
+    let out = d.path().join("renders");
+    let h = Harness::new();
+    let s = settings();
+    let mut viewer = ViewerState::default();
+    viewer.open = true;
+    let frame = queue.frame(ids[0]).unwrap();
+    viewer.set_target(Some(ViewTarget {
+        frame: ids[0],
+        name: frame.name(),
+        path: frame.path.clone(),
+    }));
+    let effective = s.resolve(&Registries::BUILTIN).unwrap();
+    assert!(viewer.needs_request(effective.processing_key()));
+    h.coordinator
+        .request_preview(viewer.request(&effective).unwrap());
+    for event in h.until(|e| matches!(e, Event::Preview(PreviewEvent::Ready(_)))) {
+        if let Event::Preview(p) = event {
+            viewer.apply(p);
+        }
+    }
+    assert!(matches!(
+        viewer.presentation(Some(effective.processing_key())),
+        Presentation::Image {
+            current: true,
+            updating: false,
+            ..
+        }
+    ));
+    assert!(!out.exists());
+    assert_eq!(files(d.path()).len(), 2, "only the sources");
+
+    let mut single = spec(1, &queue, &ids[..1], Target::Directory(out.clone()), &s);
+    single.kind = RunKind::Frame;
+    h.coordinator.submit(single).ok().unwrap();
+    let (events, summary) = h.finish(1);
+    assert_eq!((summary.submitted, summary.succeeded), (1, 1), "{events:?}");
+    assert_eq!(files(&out), [out.join("shoot/a.exr")]);
+
+    // The preview equals production float development at export coordinates.
+    let mut float = s.clone();
+    float.sample_type = SampleType::Float;
+    float.existing = Existing::Replace;
+    h.coordinator
+        .submit(spec(
+            2,
+            &queue,
+            &ids[..1],
+            Target::Directory(out.clone()),
+            &float,
+        ))
+        .ok()
+        .unwrap();
+    assert_eq!(h.finish(2).1.succeeded, 1);
+    let (pixels, width, _) = read_exr(&out.join("shoot/a.exr"));
+    let view = &viewer.image().unwrap().view;
+    assert_eq!((view.width, pixels.len() / width), (width, view.height));
+    assert_eq!(view.levels[0].rgb, pixels);
+}
+
+#[test]
+fn a_submission_keeps_its_captured_settings_while_the_preview_uses_edits() {
+    let d = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..4).map(|i| format!("f{i}.dng")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (queue, ids) = shoot(d.path(), &names);
+    let out = d.path().join("out");
+    let h = Harness::new();
+    let mut captured = settings();
+    captured.white_balance.mode = WhiteBalanceMode::None;
+    h.coordinator
+        .submit(spec(
+            7,
+            &queue,
+            &ids,
+            Target::Directory(out.clone()),
+            &captured,
+        ))
+        .ok()
+        .unwrap();
+    // Edit white balance while the run is active.
+    let mut edited = captured.clone();
+    edited.white_balance.mode = WhiteBalanceMode::Kelvin;
+    edited.white_balance.kelvin = 3200.;
+    let effective = edited.resolve(&Registries::BUILTIN).unwrap();
+    let mut viewer = ViewerState::default();
+    viewer.open = true;
+    viewer.set_target(Some(ViewTarget {
+        frame: ids[0],
+        name: "f0.dng".into(),
+        path: queue.frame(ids[0]).unwrap().path.clone(),
+    }));
+    h.coordinator
+        .request_preview(viewer.request(&effective).unwrap());
+    let mut ready = None;
+    let mut finished = false;
+    h.until(|e| {
+        match e {
+            Event::Preview(PreviewEvent::Ready(image)) => ready = Some(image.clone()),
+            Event::Export(ExportEvent::Finished { .. }) => finished = true,
+            _ => {}
+        }
+        ready.is_some() && finished
+    });
+    let image = ready.unwrap();
+    assert!(
+        image
+            .processing
+            .contains(&("white-balance".into(), "kelvin".into()))
+    );
+    for name in &names {
+        let (_, _, attributes) = read_exr(&out.join("shoot").join(name).with_extension("exr"));
+        assert_eq!(attribute(&attributes, "vkraw/white-balance"), "None");
+    }
+}
+
+#[test]
+fn collisions_are_rejected_before_any_directory_is_created() {
+    let d = tempfile::tempdir().unwrap();
+    let mut queue = Queue::new();
+    let mut ids = Vec::new();
+    for dir in ["one", "two"] {
+        let path = d.path().join(dir).join("frame.dng");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, dng::fixture()).unwrap();
+        let path = path.canonicalize().unwrap();
+        if let vkraw_app::queue::Added::New(id) = queue.add(Candidate {
+            path: path.clone(),
+            located: path,
+        }) {
+            ids.push(id);
+        }
+    }
+    let out = d.path().join("out/nested");
+    let h = Harness::new();
+    // The prospective plan reports the same collision without writing.
+    h.coordinator.request_plan(PlanRequest {
+        revision: 3,
+        frames: ids.iter().map(|&f| (f, queue.input(f).unwrap())).collect(),
+        target: Target::Directory(out.clone()),
+        overwrite: true,
+    });
+    let plan = h.until(|e| matches!(e, Event::Plan(_)));
+    let Some(Event::Plan(plan)) = plan.last() else {
+        panic!()
+    };
+    assert_eq!(plan.revision, 3);
+    assert!(
+        plan.result
+            .as_ref()
+            .unwrap_err()
+            .contains("output collision")
+    );
+    let mut s = settings();
+    s.existing = Existing::Replace;
+    h.coordinator
+        .submit(spec(1, &queue, &ids, Target::Directory(out.clone()), &s))
+        .ok()
+        .unwrap();
+    let (events, _) = h.finish(1);
+    assert!(matches!(
+        events.last(),
+        Some(Event::Export(ExportEvent::Rejected { message, .. })) if message.contains("output collision")
+    ));
+    assert!(!d.path().join("out").exists());
+}
+
+#[test]
+fn skipped_and_cancelled_frames_reach_honest_terminal_counts() {
+    let d = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..8).map(|i| format!("f{i}.dng")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (queue, ids) = shoot(d.path(), &names);
+    let out = d.path().join("out");
+    std::fs::create_dir_all(out.join("shoot")).unwrap();
+    std::fs::write(out.join("shoot/f0.exr"), b"existing").unwrap();
+    let h = Harness::new();
+    let mut s = settings();
+    s.parallel = 1;
+    h.coordinator
+        .submit(spec(9, &queue, &ids, Target::Directory(out.clone()), &s))
+        .ok()
+        .unwrap();
+    // Only one submission runs at a time.
+    assert!(
+        h.coordinator
+            .submit(spec(10, &queue, &ids, Target::Directory(out.clone()), &s))
+            .is_err()
+    );
+    h.until(|e| matches!(e, Event::Export(ExportEvent::Started { .. })));
+    h.coordinator.cancel_export();
+    let (events, summary) = h.finish(9);
+    assert!(summary.cancel_requested);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(
+        summary.succeeded + summary.failed + summary.cancelled + summary.skipped,
+        summary.submitted,
+        "{summary:?}"
+    );
+    assert_eq!(summary.failed, 0, "{events:?}");
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Export(ExportEvent::Frame { outcome, .. }) => Some(outcome.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes.len(), 7);
+    // Completed outputs remain; the skipped file is untouched.
+    let written = outcomes
+        .iter()
+        .filter(|o| matches!(o, FrameOutcome::Succeeded(_)))
+        .count();
+    assert_eq!(files(&out).len(), written + 1);
+    assert_eq!(
+        std::fs::read(out.join("shoot/f0.exr")).unwrap(),
+        b"existing"
+    );
+    assert!(
+        files(&out)
+            .iter()
+            .all(|p| p.extension().is_some_and(|e| e == "exr")),
+        "no abandoned temporary files"
+    );
+}
+
+#[test]
+fn rapid_frame_changes_never_show_an_older_frame_under_a_newer_target() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng", "c.dng"]);
+    let h = Harness::new();
+    let effective = settings().resolve(&Registries::BUILTIN).unwrap();
+    let mut viewer = ViewerState::default();
+    viewer.open = true;
+    for &id in &ids {
+        let frame = queue.frame(id).unwrap();
+        assert!(viewer.set_target(Some(ViewTarget {
+            frame: id,
+            name: frame.name(),
+            path: frame.path.clone(),
+        })));
+        assert!(matches!(
+            viewer.presentation(Some(effective.processing_key())),
+            Presentation::Loading { ref name, .. } if *name == frame.name()
+        ));
+        h.coordinator
+            .request_preview(viewer.request(&effective).unwrap());
+    }
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    h.until(|e| {
+        if let Event::Preview(p) = e
+            && viewer.apply(p.clone())
+        {
+            shown.lock().unwrap().push(viewer.image().unwrap().frame);
+        }
+        matches!(e, Event::Preview(PreviewEvent::Ready(image)) if image.frame == ids[2])
+    });
+    assert_eq!(*shown.lock().unwrap(), [ids[2]]);
+    // A same-frame settings change keeps the image, marked as updating.
+    let mut s = settings();
+    s.white_balance.mode = WhiteBalanceMode::None;
+    let changed = s.resolve(&Registries::BUILTIN).unwrap();
+    assert!(viewer.needs_request(changed.processing_key()));
+    viewer.request(&changed).unwrap();
+    assert!(matches!(
+        viewer.presentation(Some(changed.processing_key())),
+        Presentation::Image {
+            current: false,
+            updating: true,
+            ..
+        }
+    ));
+    // Removing the target clears the viewer.
+    viewer.set_target(None);
+    assert_eq!(viewer.presentation(None), Presentation::Empty);
+    assert!(viewer.image().is_none());
+}
