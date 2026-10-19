@@ -29,6 +29,12 @@ impl DemosaicAlgorithm for Ri {
     fn name(&self) -> &'static str {
         "ri"
     }
+    fn label(&self) -> &'static str {
+        "RI"
+    }
+    fn description(&self) -> &'static str {
+        "Residual interpolation guided by tentative estimates and local gradients."
+    }
     fn parameters(&self) -> &'static [Parameter] {
         &PARAMETERS
     }

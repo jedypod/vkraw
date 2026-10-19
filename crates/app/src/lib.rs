@@ -1,0 +1,25 @@
+//! Application services shared by the vkraw command line and GUI: typed
+//! settings and their descriptions, input discovery, output planning, the
+//! frame queue, and coordination of exports and in-memory previews. Nothing
+//! here depends on a windowing toolkit.
+pub mod backend;
+pub mod coordinator;
+pub mod discovery;
+pub mod display;
+pub mod import;
+pub mod naming;
+pub mod output;
+pub mod persist;
+pub mod queue;
+pub mod registry;
+pub mod schema;
+pub mod settings;
+pub mod units;
+pub mod view;
+pub mod viewer;
+pub mod white_balance;
+
+#[cfg(test)]
+mod discovery_tests;
+#[cfg(test)]
+mod output_tests;

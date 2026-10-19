@@ -1,5 +1,5 @@
 //! Discover inputs without losing the source root used for output mapping.
-use super::natural;
+use crate::naming::natural;
 use anyhow::{Context, Result, ensure};
 use glob::{MatchOptions, Pattern};
 use std::{
@@ -10,18 +10,22 @@ use std::{
 };
 use vkraw_core::raw;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredInput {
+    /// Canonical source path, the frame's identity.
     pub path: PathBuf,
+    /// Output path relative to the destination directory, with `.exr`.
     pub relative_output: PathBuf,
-    pub(super) root: Option<PathBuf>,
-    pub(super) namespace: Option<OsString>,
+    /// Canonical source folder the input was found under, if any.
+    pub root: Option<PathBuf>,
+    /// Output folder name for that root: its basename as specified.
+    pub namespace: Option<OsString>,
 }
 struct Root {
     path: PathBuf,
     namespace: Option<OsString>,
 }
-fn supported(path: &Path) -> bool {
+pub fn supported(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|extension| {

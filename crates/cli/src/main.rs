@@ -1,18 +1,21 @@
-mod inputs;
 mod moltenvk;
-mod white_balance;
 use anyhow::{Result, ensure};
 use clap::{CommandFactory, Parser, builder::PossibleValuesParser};
 use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
+use vkraw_app::{
+    discovery, output,
+    registry::Registries,
+    settings::{self as app, Settings},
+    units, white_balance,
+};
 use vkraw_core::{
     algorithms,
     color::{camera::WhiteBalance, gamut::Gamut},
-    develop::{CfaMode, CropMode, DevelopOptions},
-    encoding::{ExrCompression, ExrSampleType, ExrSettings},
-    highlight,
+    develop::CfaMode,
+    encoding::ExrCompression,
+    highlight::{self, HighlightReconstruction},
     image::BayerPattern,
-    scheduling::{self, ScheduleOptions},
-    transfer,
+    scheduling, transfer,
 };
 #[derive(Parser)]
 #[command(
@@ -190,11 +193,11 @@ struct Cli {
         help = "CPU worker threads [default: all logical CPUs]"
     )]
     threads: Option<usize>,
-    #[arg(long,default_value="auto",value_parser=inputs::memory_policy,
+    #[arg(long,default_value="auto",value_parser=units::memory_policy,
         help_heading = "Performance",
         help="Host memory budget: auto keeps 20% of available memory free, or a size such as 2G (K/M/G/T are powers of 1024; KB/MB/GB/TB powers of 1000)")]
     memory_limit: vkraw_core::memory::MemoryPolicy,
-    #[arg(long, value_parser=inputs::memory_policy, conflicts_with="cfa",
+    #[arg(long, value_parser=units::memory_policy, conflicts_with="cfa",
         help_heading = "Performance",
         help="GPU memory budget: auto keeps 10% of video memory free, or a size such as 512M (same units as --memory-limit)")]
     gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
@@ -234,14 +237,10 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
     settings.validate()?;
     Ok(settings)
 }
-fn highlight_method(c: &Cli) -> Result<highlight::Method> {
-    let settings = highlight_settings(c)?;
-    if c.highlight == "rhi" {
-        return Ok(std::sync::Arc::new(highlight::Rhi { settings }));
-    }
-    highlight::lookup(&c.highlight)
-}
-fn convert(c: Cli) -> Result<()> {
+/// The shared application settings these arguments request. Conflicts the
+/// command line reports explicitly are checked first; the shared resolver
+/// then validates and builds the effective configuration.
+fn settings(c: &Cli) -> Result<Settings> {
     // Bayer export is unbalanced unless a white balance is requested.
     if let Some(mode) = c.cfa {
         ensure!(
@@ -257,56 +256,10 @@ fn convert(c: Cli) -> Result<()> {
             "--cfa-clip-normalize requires --cfa 2 or above"
         );
     }
-    let highlight = highlight_method(&c)?;
-    let white_balance = white_balance::with_tint(c.white_balance.unwrap_or_default(), c.tint)?;
-    let gamut = if c.gamut == "native" {
-        None
-    } else {
-        Some(Gamut::parse(&c.gamut)?)
-    };
-    let paths = inputs::discover(&c.paths)?;
-    let (jobs, skipped) = inputs::jobs(&paths, c.output.as_deref(), c.overwrite)?;
-    let options = DevelopOptions {
-        hot_pixels: c.hot_pixels.then_some(vkraw_core::hot_pixels::Settings {
-            threshold: c.hot_pixel_threshold,
-        }),
-        cfa: c.cfa,
-        cfa_layout: c.cfa_layout,
-        cfa_clip_normalize: c.cfa_clip_normalize,
-        algorithm: algorithms::lookup(&c.algorithm)?,
-        demosaic_transfer: transfer::lookup(&c.demosaic_transfer)?,
-        white_balance,
-        highlight,
-        gamut,
-        crop: match c.crop.as_str() {
-            "none" => CropMode::Full,
-            "active" => CropMode::ActiveArea,
-            "default" => CropMode::Default,
-            _ => unreachable!(),
-        },
-    };
-    let settings = ExrSettings {
-        sample_type: if c.sample_type == "float" {
-            ExrSampleType::Float
-        } else {
-            ExrSampleType::Half
-        },
-        compression: ExrCompression::parse(&c.compression)?,
-        dwa_level: c.dwa_level,
-        overwrite: c.overwrite,
-        parallel_blocks: None,
-    };
-    let mut schedule = ScheduleOptions {
-        memory_limit: c.memory_limit.host_limit(),
-        memory_policy: c.memory_limit,
-        max_inflight: c.parallel,
-        ..Default::default()
-    };
-    if let Some(n) = c.threads {
-        schedule.threads = n;
-    }
-    let cancellation = schedule.cancellation.clone();
-    ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
+    let rhi = highlight_settings(c)?;
+    let white_balance =
+        white_balance::with_tint(c.white_balance.clone().unwrap_or_default(), c.tint)?;
+    let gamut = gamut_settings(&c.gamut)?;
     ensure!(
         c.gpu_memory_limit
             .is_none_or(|limit| !matches!(limit, vkraw_core::memory::MemoryPolicy::Fixed(0))),
@@ -316,10 +269,140 @@ fn convert(c: Cli) -> Result<()> {
         c.gpu_memory_limit.is_none() || c.backend != "cpu",
         "--gpu-memory-limit requires auto or gpu backend"
     );
-    let backend = select_backend(
-        if c.cfa.is_some() { "cpu" } else { &c.backend },
-        c.gpu_memory_limit,
-    )?;
+    let mut settings = Settings {
+        hot_pixels: c.hot_pixels,
+        hot_pixel_threshold: c.hot_pixel_threshold,
+        mode: if c.cfa.is_some() {
+            app::Mode::Cfa
+        } else {
+            app::Mode::Developed
+        },
+        cfa_level: c.cfa.unwrap_or(CfaMode::Normalized).number(),
+        algorithm: c.algorithm.clone(),
+        demosaic_transfer: c.demosaic_transfer.clone(),
+        highlight: c.highlight.clone(),
+        white_balance: match white_balance {
+            WhiteBalance::AsShot => app::WhiteBalanceSettings::default(),
+            WhiteBalance::None => app::WhiteBalanceSettings {
+                mode: app::WhiteBalanceMode::None,
+                ..Default::default()
+            },
+            WhiteBalance::Gains(gains) => app::WhiteBalanceSettings {
+                mode: app::WhiteBalanceMode::Gains,
+                gains,
+                ..Default::default()
+            },
+            WhiteBalance::Temperature { kelvin, tint } => app::WhiteBalanceSettings {
+                mode: app::WhiteBalanceMode::Kelvin,
+                kelvin,
+                tint,
+                ..Default::default()
+            },
+        },
+        gamut,
+        crop: match c.crop.as_str() {
+            "none" => app::Crop::Full,
+            "default" => app::Crop::Default,
+            _ => app::Crop::Active,
+        },
+        cfa_layout: c.cfa_layout.map(|l| l.name().into()),
+        cfa_clip_normalize: c.cfa_clip_normalize,
+        sample_type: if c.sample_type == "float" {
+            app::SampleType::Float
+        } else {
+            app::SampleType::Half
+        },
+        compression: c.compression.clone(),
+        dwa_level: c.dwa_level,
+        existing: if c.overwrite {
+            app::Existing::Replace
+        } else {
+            app::Existing::Skip
+        },
+        backend: match c.backend.as_str() {
+            "cpu" => app::BackendChoice::Cpu,
+            "gpu" => app::BackendChoice::Gpu,
+            _ => app::BackendChoice::Auto,
+        },
+        parallel: c.parallel,
+        threads: c.threads,
+        memory_limit: match c.memory_limit {
+            vkraw_core::memory::MemoryPolicy::Auto => None,
+            vkraw_core::memory::MemoryPolicy::Fixed(n) => Some(n as u64),
+        },
+        gpu_memory_limit: match c.gpu_memory_limit {
+            None => app::GpuMemory::Default,
+            Some(vkraw_core::memory::MemoryPolicy::Auto) => app::GpuMemory::Auto,
+            Some(vkraw_core::memory::MemoryPolicy::Fixed(n)) => app::GpuMemory::Fixed(n as u64),
+        },
+        encoder_blocks: None,
+        ..Default::default()
+    };
+    if c.highlight == "rhi" {
+        let values = highlight::Rhi { settings: rhi }.setting_values();
+        let method = highlight::RHI.settings();
+        for (setting, value) in method.iter().zip(values) {
+            settings.set_highlight_value("rhi", setting.id, value);
+        }
+    }
+    Ok(settings)
+}
+/// A named, eight-chromaticity or nine-value matrix gamut.
+fn gamut_settings(spec: &str) -> Result<app::GamutSettings> {
+    let spec = spec.trim();
+    let mut gamut = app::GamutSettings::default();
+    if spec == "native" {
+        return Ok(gamut);
+    }
+    // Validate with the core parser first, so messages are unchanged.
+    Gamut::parse(spec)?;
+    if Gamut::BUILTIN_NAMES.contains(&spec) {
+        gamut.mode = app::GamutMode::Builtin;
+        gamut.builtin = spec.into();
+        return Ok(gamut);
+    }
+    let values: Vec<f64> = spec
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    if let Ok(primaries) = values.as_slice().try_into() {
+        gamut.mode = app::GamutMode::Primaries;
+        gamut.primaries = primaries;
+    } else {
+        gamut.mode = app::GamutMode::Matrix;
+        gamut.matrix = values.as_slice().try_into()?;
+    }
+    Ok(gamut)
+}
+fn convert(c: Cli) -> Result<()> {
+    let effective = settings(&c)?
+        .resolve(&Registries::BUILTIN)
+        .map_err(|issues| {
+            anyhow::anyhow!(
+                "{}",
+                issues
+                    .iter()
+                    .map(|i| i.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?;
+    let paths = discovery::discover(&c.paths)?;
+    let (jobs, skipped) = output::jobs(&paths, c.output.as_deref(), c.overwrite)?;
+    let options = effective.develop.clone();
+    let settings = effective.exr.clone();
+    let schedule = effective.schedule(Default::default());
+    let cancellation = schedule.cancellation.clone();
+    ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
+    let backend = vkraw_app::backend::build(effective.backend)?;
+    if let Some(reason) = &backend.fallback {
+        eprintln!("{reason}; using CPU");
+    }
+    if let Some(adapter) = &backend.adapter {
+        eprintln!("Vulkan adapter: {adapter}");
+    }
+    let backend = backend.compute;
     if let Some(limit) = c.gpu_memory_limit {
         eprintln!("GPU memory policy: {limit:?}");
     }
@@ -476,47 +559,6 @@ fn print_frame(frame: &scheduling::FrameReport) {
         Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input.display()),
     }
 }
-fn select_backend(
-    name: &str,
-    gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
-) -> Result<Box<dyn vkraw_core::backend::ComputeBackend>> {
-    if name == "cpu" {
-        return Ok(Box::new(vkraw_core::backend::CpuBackend));
-    }
-    #[cfg(feature = "vulkan")]
-    {
-        if name == "gpu" {
-            let mut gpu = vkraw_vulkan::VulkanBackend::new()?;
-            if let Some(limit) = gpu_memory_limit {
-                gpu = gpu.with_memory_policy(limit)?;
-            }
-            eprintln!("Vulkan adapter: {}", gpu.adapter_name());
-            return Ok(Box::new(gpu));
-        }
-        let mut auto = vkraw_vulkan::AutoBackend::new();
-        if let Some(limit) = gpu_memory_limit
-            && let Some(gpu) = auto.gpu.take()
-        {
-            auto.gpu = Some(gpu.with_memory_policy(limit)?);
-        }
-        if let Some(gpu) = &auto.gpu {
-            eprintln!("Vulkan adapter: {}", gpu.adapter_name());
-        }
-        Ok(Box::new(auto))
-    }
-    #[cfg(not(feature = "vulkan"))]
-    {
-        ensure!(
-            gpu_memory_limit.is_none(),
-            "this binary was built without Vulkan support"
-        );
-        ensure!(
-            name != "gpu",
-            "this binary was built without Vulkan support"
-        );
-        Ok(Box::new(vkraw_core::backend::CpuBackend))
-    }
-}
 // Accept unquoted numeric lists without consuming a following positional input
 // after a named gamut. Quoted/comma-separated definitions are already one value.
 fn normalized_cli_args(
@@ -655,6 +697,89 @@ mod tests {
         assert!(!text.contains("NaN") && !text.contains("Average frame"));
     }
 
+    #[test]
+    fn command_line_defaults_resolve_like_the_shared_defaults() {
+        let cli = Cli::try_parse_from(["vkraw", "frame.DNG"]).unwrap();
+        let from_cli = settings(&cli)
+            .unwrap()
+            .resolve(&Registries::BUILTIN)
+            .unwrap();
+        let shared = Settings::default().resolve(&Registries::BUILTIN).unwrap();
+        assert_eq!(from_cli.processing, shared.processing);
+        assert_eq!(from_cli.export, shared.export);
+        assert_eq!(from_cli.max_inflight, shared.max_inflight);
+        assert_eq!(from_cli.memory_policy, shared.memory_policy);
+        assert_eq!(from_cli.backend, shared.backend);
+        let explicit = Cli::try_parse_from(normalized_cli_args(
+            [
+                "vkraw",
+                "--cfa=4",
+                "-w",
+                "2 1 1.5",
+                "-g",
+                "0.64",
+                "0.33",
+                "0.3",
+                "0.6",
+                "0.15",
+                "0.06",
+                "0.3127",
+                "0.329",
+                "--cfa-layout",
+                "bggr",
+                "--cfa-clip-normalize",
+                "--compression",
+                "dwaa",
+                "--dwa-level",
+                "20",
+                "-O",
+                "frame.DNG",
+            ]
+            .map(std::ffi::OsString::from),
+        ))
+        .unwrap();
+        let resolved = settings(&explicit)
+            .unwrap()
+            .resolve(&Registries::BUILTIN)
+            .unwrap();
+        assert_eq!(resolved.develop.cfa, Some(CfaMode::Gamut));
+        assert_eq!(resolved.develop.cfa_layout, Some(BayerPattern::Bggr));
+        assert!(resolved.develop.cfa_clip_normalize && resolved.exr.overwrite);
+        assert_eq!(resolved.develop.gamut.as_ref().unwrap().name, "custom");
+        assert!(matches!(
+            resolved.develop.white_balance,
+            WhiteBalance::Gains([2., 1., 1.5])
+        ));
+        assert_eq!(resolved.exr.dwa_level, 20.);
+    }
+    #[test]
+    fn every_processing_option_has_a_shared_descriptor() {
+        let descriptors = vkraw_app::schema::descriptors(&Registries::BUILTIN);
+        let ids: Vec<_> = descriptors.iter().map(|d| d.id.as_str()).collect();
+        for argument in Cli::command().get_arguments() {
+            let name = argument.get_id().as_str();
+            let descriptor = match name {
+                // Command-line adapter concerns, not processing settings.
+                "help" | "version" | "paths" | "output" => continue,
+                "overwrite" => "existing",
+                "tint" => "wb-tint",
+                "cfa" => "cfa-level",
+                "highlight_iterations" => "highlight.rhi.iterations",
+                "highlight_tolerance" => "highlight.rhi.tolerance",
+                "highlight_edge_floor" => "highlight.rhi.edge-floor",
+                "highlight_start" => "highlight.rhi.start",
+                "highlight_exact_max" => "highlight.rhi.exact-max",
+                "highlight_dome" => "highlight.rhi.dome",
+                other => &other.replace('_', "-"),
+            };
+            assert!(ids.contains(&descriptor), "{name} has no descriptor");
+            // Hidden options stay hidden in every front end.
+            let hidden = descriptors.iter().any(|d| d.id == descriptor && d.hidden);
+            if !matches!(name, "cfa" | "overwrite") {
+                assert_eq!(argument.is_hide_set(), hidden, "{name} visibility");
+            }
+        }
+    }
     #[test]
     fn duration_units_change_at_one_second() {
         assert_eq!(format_duration(Duration::ZERO), "0.000ms");

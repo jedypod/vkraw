@@ -84,14 +84,27 @@ struct State {
     peak_count: usize,
     workspaces: std::collections::BTreeMap<usize, usize>,
     cache_bytes: usize,
+    /// Requests blocked in admission, by priority.
+    batch_waiting: usize,
+    preview_waiting: usize,
+    /// Whether the most recent admission was a preview. When both kinds wait,
+    /// admissions alternate, so neither can starve the other.
+    last_preview: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Limits {
+    limit: usize,
+    inflight: usize,
+    policy: MemoryPolicy,
 }
 struct Budget {
     state: Mutex<State>,
     changed: Condvar,
-    limit: usize,
-    inflight: usize,
-    policy: MemoryPolicy,
+    /// Changed only while no processing lease is admitted.
+    limits: Mutex<Limits>,
     available: fn() -> Option<usize>,
+    /// Cancellation for test acquisitions; scheduler requests pass their own.
+    #[cfg_attr(not(test), allow(dead_code))]
     cancel: Arc<AtomicBool>,
 }
 struct Lease {
@@ -99,6 +112,11 @@ struct Lease {
     bytes: usize,
     exclusive: bool,
     workspace: usize,
+    /// Cancellation of the request that owns this lease.
+    cancel: Arc<AtomicBool>,
+    /// Processing leases count against the in-flight limit; retained results
+    /// ([`Retention`]) are charged without occupying a frame slot.
+    counted: bool,
 }
 impl Lease {
     /// Refine one decoded frame before it can allocate its data-dependent graph.
@@ -115,16 +133,17 @@ impl Lease {
             return self.resolve_exclusive(bytes, workspace);
         }
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
+        let limits = self.budget.limits();
         ensure!(
-            bytes <= self.budget.limit,
+            bytes <= limits.limit,
             "{}",
-            floor_error("decoded frame", bytes, self.budget.limit)
+            floor_error("decoded frame", bytes, limits.limit)
         );
         let host = bytes - workspace;
         let mut s = self.budget.state.lock().unwrap();
         loop {
-            ensure!(!self.budget.cancel.load(Ordering::Relaxed), "cancelled");
-            let limit = self.budget.limit.min(match self.budget.policy {
+            ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
+            let limit = limits.limit.min(match limits.policy {
                 MemoryPolicy::Fixed(n) => n,
                 MemoryPolicy::Auto => (self.budget.available)()
                     .map_or(crate::memory::FALLBACK_BYTES, |n| {
@@ -213,7 +232,48 @@ impl Lease {
         Ok(())
     }
 }
+impl Lease {
+    /// Reduce this reservation to `bytes` of host storage for a result that is
+    /// kept after processing. It releases its workspace share and its frame
+    /// slot; it never grows, so it cannot wait.
+    fn into_retention(mut self, bytes: usize) -> Result<Retention> {
+        ensure!(!self.exclusive, "frame reservation is still exclusive");
+        let mut s = self.budget.state.lock().unwrap();
+        let bytes = bytes.min(self.bytes + self.workspace);
+        let previous = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
+        let count = s.workspaces.get_mut(&self.workspace).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            s.workspaces.remove(&self.workspace);
+        }
+        *s.workspaces.entry(0).or_default() += 1;
+        let retained = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
+        s.bytes = s.bytes - self.bytes - previous + bytes + retained;
+        if self.counted {
+            s.count -= 1;
+        }
+        self.bytes = bytes;
+        self.workspace = 0;
+        self.counted = false;
+        self.budget.changed.notify_all();
+        drop(s);
+        Ok(Retention { _lease: self })
+    }
+}
+/// Host storage charged for a developed result held after processing, such as
+/// a viewer's float image. Dropping it releases the charge.
+pub struct Retention {
+    _lease: Lease,
+}
+impl Retention {
+    pub fn bytes(&self) -> usize {
+        self._lease.bytes
+    }
+}
 impl Budget {
+    fn limits(&self) -> Limits {
+        *self.limits.lock().unwrap()
+    }
     fn set_cache(&self, bytes: usize) {
         let mut s = self.state.lock().unwrap();
         self.charge_cache(&mut s, bytes);
@@ -224,7 +284,7 @@ impl Budget {
         let mut s = self.state.lock().unwrap();
         let active = s.workspaces.last_key_value().map_or(0, |(n, _)| *n);
         let previous = active.max(s.cache_bytes);
-        if s.bytes - previous + active.max(bytes) <= self.limit {
+        if s.bytes - previous + active.max(bytes) <= self.limits().limit {
             self.charge_cache(&mut s, bytes);
             return;
         }
@@ -254,6 +314,7 @@ impl Budget {
     ) -> Result<Lease> {
         self.acquire_workspace_with_cache(bytes, workspace, exclusive, || {})
     }
+    #[cfg(test)]
     fn acquire_workspace_with_cache(
         self: &Arc<Self>,
         bytes: usize,
@@ -261,18 +322,45 @@ impl Budget {
         exclusive: bool,
         release_cache: impl Fn(),
     ) -> Result<Lease> {
+        self.acquire_for(
+            bytes,
+            workspace,
+            exclusive,
+            release_cache,
+            &self.cancel,
+            Priority::Batch,
+        )
+    }
+    fn acquire_for(
+        self: &Arc<Self>,
+        bytes: usize,
+        workspace: usize,
+        exclusive: bool,
+        release_cache: impl Fn(),
+        cancel: &Arc<AtomicBool>,
+        priority: Priority,
+    ) -> Result<Lease> {
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
+        let limits = self.limits();
         ensure!(
-            bytes <= self.limit,
+            bytes <= limits.limit,
             "{}",
-            floor_error("frame", bytes, self.limit)
+            floor_error("frame", bytes, limits.limit)
         );
         let mut s = self.state.lock().unwrap();
-        let (bytes, workspace) = loop {
-            ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
+        let preview = priority == Priority::Preview;
+        if preview {
+            s.preview_waiting += 1;
+        } else {
+            s.batch_waiting += 1;
+        }
+        let admitted: Result<(usize, usize)> = loop {
+            if cancel.load(Ordering::Relaxed) {
+                break Err(anyhow::anyhow!("cancelled"));
+            }
             // Refresh before commitments. All pending reservations remain charged
             // against this ceiling, so two decoder admissions cannot spend it twice.
-            let available_limit = self.limit.min(match self.policy {
+            let available_limit = limits.limit.min(match limits.policy {
                 MemoryPolicy::Fixed(n) => n,
                 MemoryPolicy::Auto => (self.available)()
                     .map_or(crate::memory::FALLBACK_BYTES, |n| {
@@ -309,22 +397,46 @@ impl Budget {
                 s = self.state.lock().unwrap();
                 continue;
             }
-            ensure!(
-                !exclusive || s.count > 0 || available_limit > 0,
-                "no available memory budget for unknown-size decode"
-            );
-            ensure!(
-                s.count > 0 || bytes <= available_limit,
-                "frame requires {}, available memory budget is {}",
-                format_bytes(bytes),
-                format_bytes(available_limit)
-            );
-            if !s.exclusive
+            if exclusive && s.count == 0 && available_limit == 0 {
+                break Err(anyhow::anyhow!(
+                    "no available memory budget for unknown-size decode"
+                ));
+            }
+            if s.count == 0 && bytes > available_limit {
+                break Err(anyhow::anyhow!(
+                    "frame requires {}, available memory budget is {}",
+                    format_bytes(bytes),
+                    format_bytes(available_limit)
+                ));
+            }
+            // Without processing leases nothing else will finish, so retained
+            // results that leave too little room are an error, not a wait.
+            if s.count == 0
+                && s.bytes > 0
+                && s.cache_bytes == 0
+                && !exclusive
+                && additional > available_limit.saturating_sub(s.bytes)
+            {
+                break Err(anyhow::anyhow!(
+                    "frame requires {}, available memory budget is {} with {} retained by previews",
+                    format_bytes(bytes),
+                    format_bytes(available_limit),
+                    format_bytes(s.bytes)
+                ));
+            }
+            // Alternate when the other kind is also waiting.
+            let yields = if preview {
+                s.batch_waiting > 0 && s.last_preview
+            } else {
+                s.preview_waiting > 0 && !s.last_preview
+            };
+            if !yields
+                && !s.exclusive
                 && (!exclusive || s.count == 0)
-                && s.count < self.inflight
+                && s.count < limits.inflight
                 && additional <= available_limit.saturating_sub(s.bytes)
             {
-                break (bytes, workspace);
+                break Ok((bytes, workspace));
             }
             s = self
                 .changed
@@ -332,6 +444,15 @@ impl Budget {
                 .unwrap()
                 .0;
         };
+        if preview {
+            s.preview_waiting -= 1;
+        } else {
+            s.batch_waiting -= 1;
+        }
+        // A request that leaves the queue may unblock the other kind.
+        self.changed.notify_all();
+        let (bytes, workspace) = admitted?;
+        s.last_preview = preview;
         let retained = s
             .workspaces
             .last_key_value()
@@ -348,6 +469,8 @@ impl Budget {
             bytes: bytes - workspace,
             exclusive,
             workspace,
+            cancel: cancel.clone(),
+            counted: true,
         })
     }
 }
@@ -366,7 +489,9 @@ impl Drop for Lease {
             .map_or(0, |(n, _)| *n)
             .max(s.cache_bytes);
         s.bytes -= self.bytes + previous - retained;
-        s.count -= 1;
+        if self.counted {
+            s.count -= 1;
+        }
         if self.exclusive {
             s.exclusive = false;
         }
@@ -397,6 +522,415 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         Err(_) => anyhow::bail!("decoder or processing worker panicked"),
     }
 }
+/// Which kind of work requests admission or development. When both kinds
+/// wait, they alternate, so a stream of previews cannot starve a batch and a
+/// batch cannot indefinitely delay a pending preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    Batch,
+    Preview,
+}
+/// A frame stage the scheduler has actually entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Blocked on memory admission or on the shared development stage.
+    Waiting,
+    /// RAW decode and clipping analysis.
+    Decoding,
+    /// Highlights, demosaic and colour.
+    Developing,
+    Encoding,
+    /// Durable sync and atomic publication.
+    Finalizing,
+}
+/// Batch progress, delivered on the coordinating thread.
+pub enum Event<'a> {
+    Stage {
+        index: usize,
+        stage: Stage,
+    },
+    /// Terminal: success, failure or cancellation of one job.
+    Frame(&'a FrameReport),
+}
+enum Message {
+    Stage(usize, Stage),
+    Done(FrameReport),
+}
+/// Serializes development by batch and preview work that share one backend
+/// and its processing workspace.
+#[derive(Default)]
+pub struct DevelopGate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+#[derive(Default)]
+struct GateState {
+    busy: bool,
+    batch_waiting: usize,
+    preview_waiting: usize,
+    last_preview: bool,
+}
+pub struct GateGuard<'a> {
+    gate: &'a DevelopGate,
+}
+impl DevelopGate {
+    pub fn enter(&self, priority: Priority, cancel: &AtomicBool) -> Result<GateGuard<'_>> {
+        let preview = priority == Priority::Preview;
+        let mut s = self.state.lock().unwrap();
+        if preview {
+            s.preview_waiting += 1;
+        } else {
+            s.batch_waiting += 1;
+        }
+        let entered = loop {
+            if cancel.load(Ordering::Relaxed) {
+                break false;
+            }
+            let yields = if preview {
+                s.batch_waiting > 0 && s.last_preview
+            } else {
+                s.preview_waiting > 0 && !s.last_preview
+            };
+            if !s.busy && !yields {
+                break true;
+            }
+            s = self
+                .changed
+                .wait_timeout(s, Duration::from_millis(100))
+                .unwrap()
+                .0;
+        };
+        if preview {
+            s.preview_waiting -= 1;
+        } else {
+            s.batch_waiting -= 1;
+        }
+        if entered {
+            s.busy = true;
+            s.last_preview = preview;
+        }
+        self.changed.notify_all();
+        ensure!(entered, "cancelled");
+        Ok(GateGuard { gate: self })
+    }
+}
+impl Drop for GateGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.state.lock().unwrap().busy = false;
+        self.gate.changed.notify_all();
+    }
+}
+/// One memory admission, compute pool and development stage shared by
+/// successive batches and in-memory previews, so they never exceed one budget
+/// or run development concurrently on a serialized backend workspace.
+pub struct SharedResources {
+    budget: Arc<Budget>,
+    pool: Mutex<(usize, Arc<rayon::ThreadPool>)>,
+    gate: DevelopGate,
+}
+impl SharedResources {
+    pub fn new(schedule: &ScheduleOptions) -> Result<Self> {
+        ensure!(
+            schedule.memory_limit > 0 && schedule.max_inflight > 0 && schedule.threads > 0,
+            "memory, in-flight count and thread count must be positive"
+        );
+        let pool = build_pool(schedule.threads)?;
+        Ok(Self {
+            budget: Arc::new(Budget {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+                limits: Mutex::new(Limits {
+                    limit: schedule.memory_limit,
+                    inflight: schedule.max_inflight,
+                    policy: schedule.memory_policy,
+                }),
+                available: crate::memory::host_available,
+                // Requests carry their own cancellation.
+                cancel: Arc::new(AtomicBool::new(false)),
+            }),
+            pool: Mutex::new((schedule.threads, Arc::new(pool))),
+            gate: DevelopGate::default(),
+        })
+    }
+    /// Whether these resources implement `schedule`'s limits. An automatic
+    /// policy matches regardless of the ceiling measured when it was set.
+    pub fn matches(&self, schedule: &ScheduleOptions) -> bool {
+        let limits = self.budget.limits();
+        (limits.limit == schedule.memory_limit || schedule.memory_policy.is_auto())
+            && limits.inflight == schedule.max_inflight
+            && limits.policy == schedule.memory_policy
+            && self.pool.lock().unwrap().0 == schedule.threads
+    }
+    /// Adopt `schedule`'s limits and thread count while no processing frame
+    /// is admitted; retained results stay charged. Returns false, changing
+    /// nothing, while frames are being processed.
+    pub fn reconfigure(&self, schedule: &ScheduleOptions) -> Result<bool> {
+        ensure!(
+            schedule.memory_limit > 0 && schedule.max_inflight > 0 && schedule.threads > 0,
+            "memory, in-flight count and thread count must be positive"
+        );
+        let s = self.budget.state.lock().unwrap();
+        if s.count > 0 {
+            return Ok(false);
+        }
+        let mut pool = self.pool.lock().unwrap();
+        if pool.0 != schedule.threads {
+            *pool = (schedule.threads, Arc::new(build_pool(schedule.threads)?));
+        }
+        *self.budget.limits.lock().unwrap() = Limits {
+            limit: schedule.memory_limit,
+            inflight: schedule.max_inflight,
+            policy: schedule.memory_policy,
+        };
+        drop(s);
+        self.budget.changed.notify_all();
+        Ok(true)
+    }
+    /// The shared compute pool.
+    pub fn pool(&self) -> Arc<rayon::ThreadPool> {
+        self.pool.lock().unwrap().1.clone()
+    }
+    pub fn memory_limit(&self) -> usize {
+        self.budget.limits().limit
+    }
+    /// Currently charged bytes, including retained previews and idle cache.
+    pub fn reserved_bytes(&self) -> usize {
+        self.budget.state.lock().unwrap().bytes
+    }
+    /// Processing frames currently admitted (retained results excluded).
+    pub fn active_frames(&self) -> usize {
+        self.budget.state.lock().unwrap().count
+    }
+    fn reset_peaks(&self) {
+        let mut s = self.budget.state.lock().unwrap();
+        s.peak_bytes = s.bytes;
+        s.peak_count = s.count;
+    }
+}
+fn build_pool(threads: usize) -> Result<rayon::ThreadPool> {
+    Ok(rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("vkraw-{i}"))
+        .build()?)
+}
+struct DecodedFrame {
+    frame: raw::Decoded,
+    lease: Lease,
+    decode_time: Duration,
+    resources: planning::ProcessingResources,
+    highlights: Option<develop::PreparedHighlights>,
+}
+/// Plan, admit and decode one frame, then grow its reservation to the
+/// measured requirement before development.
+#[allow(clippy::too_many_arguments)]
+fn decode_frame(
+    input: &Path,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    frame_count: usize,
+    backend: &dyn ComputeBackend,
+    shared: &SharedResources,
+    probe: &dyn Fn(&Path) -> Result<Option<Size>>,
+    cancel: &Arc<AtomicBool>,
+    priority: Priority,
+    on_stage: &mut dyn FnMut(Stage),
+) -> Result<DecodedFrame> {
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    let file_bytes = usize::try_from(std::fs::metadata(input)?.len())?;
+    let size = probe(input)?;
+    let plan = planning::FrameResourcePlan::prepare(
+        size,
+        file_bytes,
+        options,
+        settings,
+        schedule,
+        frame_count,
+        backend,
+    )?;
+    let requirement = plan.decode_requirement();
+    on_stage(Stage::Waiting);
+    let mut lease = shared.budget.acquire_for(
+        requirement.total_bytes,
+        requirement.shared_workspace_bytes,
+        requirement.exclusive,
+        || backend.release_workspace(),
+        cancel,
+        priority,
+    )?;
+    on_stage(Stage::Decoding);
+    let start = Instant::now();
+    let pool = shared.pool();
+    let mut frame =
+        pool.install(|| raw::decode(input, options.cfa != Some(develop::CfaMode::Raw)))?;
+    let (highlights, resources) = match &mut frame {
+        raw::Decoded::Bayer(frame) => {
+            // Wait for device serialization outside the Rayon pool.
+            // CPU fallback alone enters the frame's worker pool.
+            develop::prepare_sensor(frame, options, backend, Some(&pool))?;
+            let highlights = pool.install(|| develop::prepare_highlights(frame, options))?;
+            let resources = plan.after_decode_raw(
+                frame,
+                highlights.clipping,
+                lease.bytes + lease.workspace,
+                backend,
+            )?;
+            (Some(highlights), resources)
+        }
+        raw::Decoded::Rgb(frame) => {
+            let resources =
+                plan.after_decode_rgb(frame.rgb.size(), lease.bytes + lease.workspace, backend)?;
+            (None, resources)
+        }
+    };
+    // Reservation waits are queueing, not RAW decode work.
+    let decode_time = start.elapsed() - highlights.as_ref().map_or(Duration::ZERO, |h| h.time());
+    if let Some(target) = &resources.reservation_target {
+        lease.resize_decoded(target.total_bytes, target.shared_workspace_bytes, || {
+            backend.release_workspace()
+        })?;
+    }
+    Ok(DecodedFrame {
+        frame,
+        lease,
+        decode_time,
+        resources,
+        highlights,
+    })
+}
+/// Develop a decoded frame inside the shared development stage.
+#[allow(clippy::too_many_arguments)]
+fn develop_frame(
+    frame: raw::Decoded,
+    highlights: Option<develop::PreparedHighlights>,
+    resources: &planning::ProcessingResources,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    shared: &SharedResources,
+    cancel: &AtomicBool,
+    priority: Priority,
+    on_stage: &mut dyn FnMut(Stage),
+) -> Result<develop::DevelopedFrame> {
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    let _stage = shared.gate.enter(priority, cancel)?;
+    on_stage(Stage::Developing);
+    let workspace_limit = resources.processing_allowance;
+    let half_tiles = resources.half_tile_allowance;
+    let budget = &shared.budget;
+    // Retained storage must fit the workspace of either output.
+    let size = frame.size();
+    let trim = half_tiles.map_or(workspace_limit, |half| {
+        workspace_limit.min(half.saturating_add(size.pixels() * 6))
+    });
+    backend.trim_workspace(trim, size);
+    budget.retain_cache(backend.cached_workspace_bytes(), || {
+        backend.release_workspace()
+    });
+    let limited = MemoryLimitedBackend {
+        inner: backend,
+        workspace_limit,
+        half_tiles,
+        transfer: options.cfa.is_none().then_some(options.demosaic_transfer),
+    };
+    let developed = shared.pool().install(|| match (frame, highlights) {
+        (raw::Decoded::Bayer(frame), Some(highlights)) => develop::develop_prepared(
+            frame,
+            options,
+            &limited,
+            resources.settings.sample_type,
+            highlights,
+        ),
+        (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options),
+        (raw::Decoded::Bayer(_), None) => unreachable!("Bayer highlights"),
+    });
+    budget.retain_cache(backend.cached_workspace_bytes(), || {
+        backend.release_workspace()
+    });
+    developed
+}
+/// A frame developed in memory to float32 scene-linear samples, through the
+/// same admission, decode and development stages as a batch, then converted
+/// by the caller. No file is read back or written.
+pub struct Preview<T> {
+    pub value: T,
+    /// Decode, highlights, demosaic and colour; encode is zero.
+    pub timings: Timings,
+    pub warnings: Vec<String>,
+    /// Charge for the retained result; drop it with the value.
+    pub retention: Retention,
+}
+/// Develop `input` for inspection. `settings` contribute encoder choices to
+/// planning only; samples stay float32. `keep` converts the developed frame
+/// while its processing reservation is still held and returns the bytes it
+/// retains, which stay charged against the shared budget until the
+/// [`Retention`] is dropped.
+#[allow(clippy::too_many_arguments)]
+pub fn develop_preview<T>(
+    input: &Path,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    shared: &SharedResources,
+    cancel: &Arc<AtomicBool>,
+    keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
+    mut on_stage: impl FnMut(Stage),
+) -> Result<Preview<T>> {
+    let settings = ExrSettings {
+        sample_type: encoding::ExrSampleType::Float,
+        ..settings.clone()
+    };
+    guarded(|| {
+        let decoded = decode_frame(
+            input,
+            options,
+            &settings,
+            schedule,
+            1,
+            backend,
+            shared,
+            &raw::probe,
+            cancel,
+            Priority::Preview,
+            &mut on_stage,
+        )?;
+        let DecodedFrame {
+            frame,
+            lease,
+            decode_time,
+            resources,
+            highlights,
+        } = decoded;
+        let frame = develop_frame(
+            frame,
+            highlights,
+            &resources,
+            options,
+            backend,
+            shared,
+            cancel,
+            Priority::Preview,
+            &mut on_stage,
+        )?;
+        let timings = Timings {
+            decode: decode_time,
+            demosaic: frame.demosaic_time,
+            color: frame.color_time,
+            highlight: frame.highlight_time,
+            encode: Duration::ZERO,
+            warnings: Vec::new(),
+        };
+        let warnings = frame.warnings.clone();
+        let (value, bytes) = keep(frame)?;
+        let retention = lease.into_retention(bytes)?;
+        Ok(Preview {
+            value,
+            timings,
+            warnings,
+            retention,
+        })
+    })
+}
 pub fn run(
     jobs: &[Job],
     options: &DevelopOptions,
@@ -415,18 +949,39 @@ pub fn run_with_progress(
     settings: &ExrSettings,
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
-    on_frame: impl FnMut(&FrameReport),
+    mut on_frame: impl FnMut(&FrameReport),
 ) -> Result<BatchReport> {
-    run_with_progress_and_probe(
+    run_with_events(jobs, options, settings, schedule, backend, None, |event| {
+        if let Event::Frame(frame) = event {
+            on_frame(frame)
+        }
+    })
+}
+/// [`run_with_progress`] reporting observed stages as well as completions.
+/// With `shared`, the batch uses those resources (their limits, not
+/// `schedule`'s) alongside any concurrent previews; otherwise it creates its
+/// own from `schedule`. `schedule.cancellation` cancels only this batch.
+pub fn run_with_events(
+    jobs: &[Job],
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    shared: Option<&SharedResources>,
+    on_event: impl FnMut(Event<'_>),
+) -> Result<BatchReport> {
+    run_with_events_and_probe(
         jobs,
         options,
         settings,
         schedule,
         backend,
-        on_frame,
+        shared,
+        on_event,
         raw::probe,
     )
 }
+#[cfg(test)]
 fn run_with_progress_and_probe(
     jobs: &[Job],
     options: &DevelopOptions,
@@ -434,7 +989,33 @@ fn run_with_progress_and_probe(
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
     mut on_frame: impl FnMut(&FrameReport),
-    probe: impl Fn(&Path) -> Result<Option<Size>> + Send,
+    probe: impl Fn(&Path) -> Result<Option<Size>> + Send + Sync,
+) -> Result<BatchReport> {
+    run_with_events_and_probe(
+        jobs,
+        options,
+        settings,
+        schedule,
+        backend,
+        None,
+        |event| {
+            if let Event::Frame(frame) = event {
+                on_frame(frame)
+            }
+        },
+        probe,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn run_with_events_and_probe(
+    jobs: &[Job],
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    shared: Option<&SharedResources>,
+    mut on_event: impl FnMut(Event<'_>),
+    probe: impl Fn(&Path) -> Result<Option<Size>> + Send + Sync,
 ) -> Result<BatchReport> {
     if let Some(settings) = options.hot_pixels {
         settings.validate()?;
@@ -447,106 +1028,58 @@ fn run_with_progress_and_probe(
         schedule.memory_limit > 0 && schedule.max_inflight > 0 && schedule.threads > 0,
         "memory, in-flight count and thread count must be positive"
     );
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(schedule.threads)
-        .thread_name(|i| format!("vkraw-{i}"))
-        .build()?;
-    let budget = Arc::new(Budget {
-        state: Mutex::new(State::default()),
-        changed: Condvar::new(),
-        limit: schedule.memory_limit,
-        inflight: schedule.max_inflight,
-        policy: schedule.memory_policy,
-        available: crate::memory::host_available,
-        cancel: schedule.cancellation.clone(),
-    });
+    let owned;
+    let shared = match shared {
+        Some(shared) => shared,
+        None => {
+            owned = SharedResources::new(schedule)?;
+            &owned
+        }
+    };
+    shared.reset_peaks();
     let (decoded_tx, decoded_rx) = mpsc::sync_channel(schedule.max_inflight);
     let (processed_tx, processed_rx) = mpsc::sync_channel(schedule.max_inflight);
     let (report_tx, report_rx) = mpsc::channel();
     let start = Instant::now();
-    let record_failure = |index, job: Job, error: anyhow::Error, tx: &mpsc::Sender<FrameReport>| {
+    let cancel = &schedule.cancellation;
+    let record_failure = |index, job: Job, error: anyhow::Error, tx: &mpsc::Sender<Message>| {
         if schedule.fail_fast {
-            schedule.cancellation.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
         }
-        let _ = tx.send(FrameReport {
+        let _ = tx.send(Message::Done(FrameReport {
             index,
             job,
             result: Err(error),
-        });
+        }));
     };
     let mut frames = std::thread::scope(|scope| {
         let tx = report_tx.clone();
-        let decode_budget = budget.clone();
-        let pool = &pool;
         let failure = &record_failure;
+        let probe = &probe;
         scope.spawn(move || {
             for (index, job) in jobs.iter().cloned().enumerate() {
+                let mut on_stage = |stage| {
+                    let _ = tx.send(Message::Stage(index, stage));
+                };
                 let decoded = guarded(|| {
-                    ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
-                    let file_bytes = usize::try_from(std::fs::metadata(&job.input)?.len())?;
-                    let size = probe(&job.input)?;
-                    let plan = planning::FrameResourcePlan::prepare(
-                        size,
-                        file_bytes,
+                    decode_frame(
+                        &job.input,
                         options,
                         settings,
                         schedule,
                         jobs.len(),
                         backend,
-                    )?;
-                    let requirement = plan.decode_requirement();
-                    let mut lease = decode_budget.acquire_workspace_with_cache(
-                        requirement.total_bytes,
-                        requirement.shared_workspace_bytes,
-                        requirement.exclusive,
-                        || backend.release_workspace(),
-                    )?;
-                    let start = Instant::now();
-                    let mut frame = pool.install(|| {
-                        raw::decode(&job.input, options.cfa != Some(develop::CfaMode::Raw))
-                    })?;
-                    let (highlights, resources) = match &mut frame {
-                        raw::Decoded::Bayer(frame) => {
-                            // Wait for device serialization outside the Rayon pool.
-                            // CPU fallback alone enters the frame's worker pool.
-                            develop::prepare_sensor(frame, options, backend, Some(pool))?;
-                            let highlights =
-                                pool.install(|| develop::prepare_highlights(frame, options))?;
-                            let resources = plan.after_decode_raw(
-                                frame,
-                                highlights.clipping,
-                                lease.bytes + lease.workspace,
-                                backend,
-                            )?;
-                            (Some(highlights), resources)
-                        }
-                        raw::Decoded::Rgb(frame) => {
-                            let resources = plan.after_decode_rgb(
-                                frame.rgb.size(),
-                                lease.bytes + lease.workspace,
-                                backend,
-                            )?;
-                            (None, resources)
-                        }
-                    };
-                    // Reservation waits are queueing, not RAW decode work.
-                    let decode_time =
-                        start.elapsed() - highlights.as_ref().map_or(Duration::ZERO, |h| h.time());
-                    if let Some(target) = &resources.reservation_target {
-                        lease.resize_decoded(
-                            target.total_bytes,
-                            target.shared_workspace_bytes,
-                            || backend.release_workspace(),
-                        )?;
-                    }
-                    Ok((frame, lease, decode_time, resources, highlights))
+                        shared,
+                        probe,
+                        cancel,
+                        Priority::Batch,
+                        &mut on_stage,
+                    )
                 });
                 match decoded {
-                    Ok((frame, lease, decode_time, resources, highlights)) => {
-                        if decoded_tx
-                            .send((index, job, frame, lease, decode_time, resources, highlights))
-                            .is_err()
-                        {
+                    Ok(decoded) => {
+                        let _ = tx.send(Message::Stage(index, Stage::Waiting));
+                        if decoded_tx.send((index, job, decoded)).is_err() {
                             break;
                         }
                     }
@@ -556,51 +1089,35 @@ fn run_with_progress_and_probe(
         });
         let tx = report_tx.clone();
         let failure = &record_failure;
-        let budget = budget.clone();
         scope.spawn(move || {
-            for (index, job, frame, lease, decode_time, resources, highlights) in decoded_rx {
-                let workspace_limit = resources.processing_allowance;
-                let half_tiles = resources.half_tile_allowance;
-                let frame_settings = resources.settings;
+            for (index, job, decoded) in decoded_rx {
+                let DecodedFrame {
+                    frame,
+                    lease,
+                    decode_time,
+                    resources,
+                    highlights,
+                } = decoded;
+                let mut on_stage = |stage| {
+                    let _ = tx.send(Message::Stage(index, stage));
+                };
                 let developed = guarded(|| {
-                    ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
-                    // Retained storage must fit the workspace of either output.
-                    let size = frame.size();
-                    let trim = half_tiles.map_or(workspace_limit, |half| {
-                        workspace_limit.min(half.saturating_add(size.pixels() * 6))
-                    });
-                    backend.trim_workspace(trim, size);
-                    budget.retain_cache(backend.cached_workspace_bytes(), || {
-                        backend.release_workspace()
-                    });
-                    let limited = MemoryLimitedBackend {
-                        inner: backend,
-                        workspace_limit,
-                        half_tiles,
-                        transfer: options.cfa.is_none().then_some(options.demosaic_transfer),
-                    };
-                    let developed = pool.install(|| match (frame, highlights) {
-                        (raw::Decoded::Bayer(frame), Some(highlights)) => {
-                            develop::develop_prepared(
-                                frame,
-                                options,
-                                &limited,
-                                frame_settings.sample_type,
-                                highlights,
-                            )
-                        }
-                        (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options),
-                        (raw::Decoded::Bayer(_), None) => unreachable!("Bayer highlights"),
-                    });
-                    budget.retain_cache(backend.cached_workspace_bytes(), || {
-                        backend.release_workspace()
-                    });
-                    developed
+                    develop_frame(
+                        frame,
+                        highlights,
+                        &resources,
+                        options,
+                        backend,
+                        shared,
+                        cancel,
+                        Priority::Batch,
+                        &mut on_stage,
+                    )
                 });
                 match developed {
                     Ok(frame) => {
                         if processed_tx
-                            .send((index, job, frame, lease, decode_time, frame_settings))
+                            .send((index, job, frame, lease, decode_time, resources.settings))
                             .is_err()
                         {
                             break;
@@ -618,15 +1135,16 @@ fn run_with_progress_and_probe(
         let failure = &record_failure;
         scope.spawn(move || {
             for (index, job, pending, mut timings) in written_rx {
+                let _ = tx.send(Message::Stage(index, Stage::Finalizing));
                 let start = Instant::now();
                 match guarded(|| pending.finish()) {
                     Ok(()) => {
                         timings.encode += start.elapsed();
-                        let _ = tx.send(FrameReport {
+                        let _ = tx.send(Message::Done(FrameReport {
                             index,
                             job,
                             result: Ok(timings),
-                        });
+                        }));
                     }
                     Err(e) => failure(index, job, e, &tx),
                 }
@@ -634,8 +1152,10 @@ fn run_with_progress_and_probe(
         });
         let tx = report_tx.clone();
         let failure = &record_failure;
+        let pool = shared.pool();
         scope.spawn(move || {
             for (index, job, mut frame, lease, decode, frame_settings) in processed_rx {
+                let _ = tx.send(Message::Stage(index, Stage::Encoding));
                 let start = Instant::now();
                 frame
                     .metadata
@@ -655,7 +1175,7 @@ fn run_with_progress_and_probe(
                     frame_settings.parallel_blocks.unwrap().to_string(),
                 );
                 let result = guarded(|| {
-                    ensure!(!schedule.cancellation.load(Ordering::Relaxed), "cancelled");
+                    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
                     pool.install(|| match &frame.pixels {
                         develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
                             &job.output,
@@ -716,13 +1236,20 @@ fn run_with_progress_and_probe(
         // decode/develop/encode worker has exited. Drop the coordinating sender
         // so the last worker sender closes the stream when the batch is done.
         drop(report_tx);
-        report_rx
-            .into_iter()
-            .inspect(|frame| on_frame(frame))
-            .collect::<Vec<_>>()
+        let mut frames = Vec::new();
+        for message in report_rx {
+            match message {
+                Message::Stage(index, stage) => on_event(Event::Stage { index, stage }),
+                Message::Done(frame) => {
+                    on_event(Event::Frame(&frame));
+                    frames.push(frame);
+                }
+            }
+        }
+        frames
     });
     frames.sort_by_key(|f| f.index);
-    let state = budget.state.lock().unwrap();
+    let state = shared.budget.state.lock().unwrap();
     Ok(BatchReport {
         frames,
         peak_reserved_bytes: state.peak_bytes,
@@ -745,21 +1272,80 @@ mod tests {
         Arc::new(Budget {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            limit,
-            inflight: count,
-            policy: MemoryPolicy::Fixed(limit),
+            limits: Mutex::new(Limits {
+                limit,
+                inflight: count,
+                policy: MemoryPolicy::Fixed(limit),
+            }),
             available: crate::memory::host_available,
             cancel: Arc::new(AtomicBool::new(false)),
         })
     }
     #[test]
+    fn waiting_preview_is_admitted_before_the_next_batch_frame() {
+        let budget = budget(100, 1);
+        let held = budget.acquire(60, false).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let spawn = |priority, delay| {
+            let (budget, order) = (budget.clone(), order.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let lease = budget
+                    .acquire_for(60, 0, false, || {}, &cancel, priority)
+                    .unwrap();
+                order.lock().unwrap().push(priority);
+                std::thread::sleep(Duration::from_millis(30));
+                drop(lease);
+            })
+        };
+        let batch = spawn(Priority::Batch, 0);
+        let preview = spawn(Priority::Preview, 30);
+        std::thread::sleep(Duration::from_millis(80));
+        drop(held);
+        batch.join().unwrap();
+        preview.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), [Priority::Preview, Priority::Batch]);
+        assert_eq!(budget.state.lock().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn retention_frees_its_slot_and_reports_instead_of_waiting() {
+        let budget = budget(100, 1);
+        let lease = budget.acquire_workspace(70, 30, false).unwrap();
+        let retained = lease.into_retention(50).unwrap();
+        {
+            let s = budget.state.lock().unwrap();
+            assert_eq!((s.bytes, s.count), (50, 0));
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let error = budget
+            .acquire_for(60, 0, false, || {}, &cancel, Priority::Batch)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("retained by previews"),
+            "{error}"
+        );
+        let fits = budget.acquire(50, false).unwrap();
+        drop(fits);
+        drop(retained);
+        assert_eq!(budget.state.lock().unwrap().bytes, 0);
+        // Retention never grows a reservation.
+        let lease = budget.acquire(10, false).unwrap();
+        assert_eq!(lease.into_retention(40).unwrap().bytes(), 10);
+    }
+
+    #[test]
     fn decoded_resize_waits_for_prior_frames_without_releasing_its_cfa() {
         let budget = Arc::new(Budget {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            limit: 120,
-            inflight: 4,
-            policy: MemoryPolicy::Fixed(120),
+            limits: Mutex::new(Limits {
+                limit: 120,
+                inflight: 4,
+                policy: MemoryPolicy::Fixed(120),
+            }),
             available: || Some(120),
             cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -810,9 +1396,11 @@ mod tests {
             let b = Arc::new(Budget {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
-                limit: schedule.memory_limit,
-                inflight: 4,
-                policy: MemoryPolicy::Auto,
+                limits: Mutex::new(Limits {
+                    limit: schedule.memory_limit,
+                    inflight: 4,
+                    policy: MemoryPolicy::Auto,
+                }),
                 available: || Some(40 * 1024 * 1024), // Live ceiling: 32 MiB.
                 cancel: Arc::new(AtomicBool::new(false)),
             });
@@ -895,9 +1483,11 @@ mod tests {
             let b = Arc::new(Budget {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
-                limit: 120,
-                inflight: 4,
-                policy: MemoryPolicy::Auto,
+                limits: Mutex::new(Limits {
+                    limit: 120,
+                    inflight: 4,
+                    policy: MemoryPolicy::Auto,
+                }),
                 available: || {
                     if let Some(tx) = &*CHECKED.lock().unwrap() {
                         let _ = tx.send(());
@@ -947,9 +1537,11 @@ mod tests {
         let b = Arc::new(Budget {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            limit: 120,
-            inflight: 4,
-            policy: MemoryPolicy::Auto,
+            limits: Mutex::new(Limits {
+                limit: 120,
+                inflight: 4,
+                policy: MemoryPolicy::Auto,
+            }),
             available: || Some(0),
             cancel: Arc::new(AtomicBool::new(false)),
         });
@@ -964,10 +1556,12 @@ mod tests {
         let b = Arc::new(Budget {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
-            limit: 100,
-            inflight: 3,
+            limits: Mutex::new(Limits {
+                limit: 100,
+                inflight: 3,
+                policy: MemoryPolicy::Auto,
+            }),
             cancel: Arc::new(AtomicBool::new(false)),
-            policy: MemoryPolicy::Auto,
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         let a = b.acquire(80, false).unwrap();
@@ -1040,9 +1634,11 @@ mod tests {
             let b = Arc::new(Budget {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
-                limit: 120,
-                inflight: 4,
-                policy: MemoryPolicy::Auto,
+                limits: Mutex::new(Limits {
+                    limit: 120,
+                    inflight: 4,
+                    policy: MemoryPolicy::Auto,
+                }),
                 available: || {
                     if let Some(tx) = &*CHECKED.lock().unwrap() {
                         let _ = tx.send(());

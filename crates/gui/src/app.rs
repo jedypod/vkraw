@@ -1,0 +1,1605 @@
+//! The main window: queue, settings, output planning and batch status.
+use crate::{
+    dialogs::{Dialogs, Request},
+    queue_ui::QueueView,
+    render::ImageRenderer,
+    settings_ui::SettingsView,
+    viewer_ui::{self, ViewerShared},
+};
+use eframe::egui;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant, SystemTime},
+};
+use vkraw_app::{
+    coordinator::{
+        Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
+        RUN_VERSION, RunKind, RunSpec, RunSummary,
+    },
+    import::{ImportEvent, Importer},
+    output::Action,
+    persist,
+    queue::{Added, FrameId, NodeKey, Queue, Status},
+    registry::Registries,
+    settings::{Effective, Issue, Settings},
+    viewer::ViewTarget,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+pub struct LogEntry {
+    pub level: Level,
+    /// Since the application started.
+    pub time: Duration,
+    pub text: String,
+}
+/// The last export result of a frame, for its details.
+#[derive(Clone, Default)]
+pub struct FrameRecord {
+    pub run: u64,
+    pub output: Option<PathBuf>,
+    pub timings: Option<FrameTimings>,
+    pub message: Option<String>,
+}
+/// The submission in progress or most recently finished.
+pub struct RunView {
+    pub id: u64,
+    pub kind: RunKind,
+    pub submitted: usize,
+    pub started: Instant,
+    pub writes: HashMap<FrameId, PathBuf>,
+    pub preflight: bool,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub cancelled: usize,
+    pub backend: String,
+    pub cancelling: bool,
+    pub finished: Option<RunSummary>,
+    pub processing_key: u64,
+    pub export_key: u64,
+    pub captured: Vec<(String, String)>,
+}
+impl RunView {
+    pub fn terminal(&self) -> usize {
+        self.succeeded + self.failed + self.skipped + self.cancelled
+    }
+}
+struct Scan {
+    importer: Importer,
+}
+/// Command-line choices applied once the window starts.
+#[derive(Default)]
+pub struct Startup {
+    pub output: Option<PathBuf>,
+    pub view: Option<PathBuf>,
+    /// Session file; None uses the platform data folder.
+    pub session: Option<PathBuf>,
+    /// Neither restore nor save a session.
+    pub ephemeral: bool,
+}
+#[derive(Default)]
+pub struct ScanStatus {
+    pub active: usize,
+    pub folders: usize,
+    pub files: usize,
+    pub added: usize,
+    pub duplicates: usize,
+    pub unsupported: usize,
+    pub errors: usize,
+}
+#[derive(Default)]
+pub struct PlanView {
+    pub revision: u64,
+    pub requested: Option<(u64, u64, Option<PathBuf>)>,
+    pub outcome: Option<PlanOutcome>,
+    pub outputs: HashMap<FrameId, (PathBuf, Action)>,
+    pub changed_at: Option<Instant>,
+}
+
+pub struct VKrawApp {
+    pub ctx: egui::Context,
+    started: Instant,
+    pub registries: Registries,
+    pub settings: Settings,
+    pub effective: Result<Effective, Vec<Issue>>,
+    /// Typed text that does not parse yet, by descriptor id.
+    pub field_errors: HashMap<String, String>,
+    pub compatibility: Vec<String>,
+    pub last_edit: Instant,
+    pub queue: Queue,
+    pub removed: Vec<PathBuf>,
+    pub queue_view: QueueView,
+    pub settings_view: SettingsView,
+    pub records: HashMap<FrameId, FrameRecord>,
+    pub output_directory: Option<PathBuf>,
+    pub plan: PlanView,
+    pub coordinator: Coordinator,
+    pub run: Option<RunView>,
+    next_run: u64,
+    scans: Vec<Scan>,
+    scan_tx: mpsc::Sender<(bool, ImportEvent)>,
+    scan_rx: mpsc::Receiver<(bool, ImportEvent)>,
+    pub scan: ScanStatus,
+    pub log: Vec<LogEntry>,
+    pub show_log: bool,
+    pub viewer: Arc<Mutex<ViewerShared>>,
+    pub dialogs: Dialogs,
+    pub details: Option<FrameId>,
+    pub about: bool,
+    pub glob_entry: Option<String>,
+    session_path: Option<PathBuf>,
+    pub session_dirty: bool,
+    last_save: Instant,
+    saving: Option<std::thread::JoinHandle<()>>,
+    confirm_close: bool,
+    quitting: bool,
+    pub render_info: String,
+    pub render_state: Option<egui_wgpu::RenderState>,
+    pub last_directory: Option<PathBuf>,
+    pub pending_view: Option<PathBuf>,
+    /// The viewer frame the queue selection was last matched to.
+    synced_target: Option<FrameId>,
+}
+
+impl VKrawApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>, startup: Startup) -> Self {
+        let mut render_info = "wgpu renderer unavailable".to_owned();
+        let mut srgb_target = false;
+        if let Some(render) = &cc.wgpu_render_state {
+            let renderer = ImageRenderer::new(&render.device, render.target_format);
+            srgb_target = renderer.srgb_target();
+            render.renderer.write().callback_resources.insert(renderer);
+            let info = render.adapter.get_info();
+            render_info = format!(
+                "{} ({:?}), target {:?}{}",
+                info.name,
+                info.backend,
+                render.target_format,
+                if srgb_target {
+                    "; the shader compensates for its sRGB encoding"
+                } else {
+                    ""
+                }
+            );
+        }
+        let ctx = cc.egui_ctx.clone();
+        let coordinator = Coordinator::new(move || ctx.request_repaint());
+        let (scan_tx, scan_rx) = mpsc::channel();
+        let registries = Registries::BUILTIN;
+        let settings = Settings::default();
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            started: Instant::now(),
+            effective: settings.resolve(&registries),
+            registries,
+            settings,
+            field_errors: HashMap::new(),
+            compatibility: Vec::new(),
+            last_edit: Instant::now(),
+            queue: Queue::new(),
+            removed: Vec::new(),
+            queue_view: QueueView::default(),
+            settings_view: SettingsView::new(&registries),
+            records: HashMap::new(),
+            output_directory: None,
+            plan: PlanView::default(),
+            coordinator,
+            run: None,
+            next_run: 1,
+            scans: Vec::new(),
+            scan_tx,
+            scan_rx,
+            scan: ScanStatus::default(),
+            log: Vec::new(),
+            show_log: false,
+            viewer: Arc::new(Mutex::new(ViewerShared::new(srgb_target))),
+            dialogs: Dialogs::new(),
+            details: None,
+            about: false,
+            glob_entry: None,
+            session_path: if startup.ephemeral {
+                None
+            } else {
+                startup
+                    .session
+                    .clone()
+                    .or_else(|| eframe::storage_dir("vkraw").map(|d| d.join("session.toml")))
+            },
+            session_dirty: false,
+            last_save: Instant::now(),
+            saving: None,
+            confirm_close: false,
+            quitting: false,
+            render_info,
+            render_state: cc.wgpu_render_state.clone(),
+            last_directory: None,
+            pending_view: None,
+            synced_target: None,
+        };
+        app.restore_session();
+        if let Some(output) = startup.output {
+            app.output_directory = Some(std::path::absolute(&output).unwrap_or(output));
+        }
+        app.pending_view = startup.view.and_then(|p| p.canonicalize().ok());
+        if !paths.is_empty() {
+            app.import(paths, false, false);
+        }
+        app
+    }
+    pub fn info(&mut self, level: Level, text: impl Into<String>) {
+        self.log.push(LogEntry {
+            level,
+            time: self.started.elapsed(),
+            text: text.into(),
+        });
+        if self.log.len() > 5000 {
+            self.log.drain(..1000);
+        }
+        if level == Level::Error {
+            self.show_log = true;
+        }
+    }
+
+    // ---- settings ----------------------------------------------------
+    /// Call after any settings change.
+    pub fn settings_changed(&mut self) {
+        self.effective = self.settings.resolve(&self.registries);
+        self.last_edit = Instant::now();
+        self.session_dirty = true;
+        self.plan.changed_at = Some(Instant::now());
+    }
+    /// Why new previews and submissions are blocked, if they are.
+    pub fn settings_problem(&self) -> Option<String> {
+        if let Some((id, message)) = self.field_errors.iter().next() {
+            return Some(format!("{id}: {message}"));
+        }
+        if !self.compatibility.is_empty() {
+            return Some("review the compatibility notes for loaded settings".into());
+        }
+        match &self.effective {
+            Ok(_) => None,
+            Err(issues) => Some(
+                issues
+                    .iter()
+                    .map(|i| i.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+        }
+    }
+    pub fn valid_effective(&self) -> Option<&Effective> {
+        if !self.field_errors.is_empty() || !self.compatibility.is_empty() {
+            return None;
+        }
+        self.effective.as_ref().ok()
+    }
+
+    // ---- imports -----------------------------------------------------
+    pub fn import(&mut self, paths: Vec<PathBuf>, glob: bool, from_viewer: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(parent) = paths[0].parent() {
+            self.last_directory = Some(parent.to_owned());
+        }
+        let tx = self.scan_tx.clone();
+        let ctx = self.ctx.clone();
+        let importer = Importer::spawn(paths, glob, move |event| {
+            let _ = tx.send((from_viewer, event));
+            ctx.request_repaint();
+        });
+        self.scan.active += 1;
+        self.scans.push(Scan { importer });
+    }
+    pub fn cancel_scans(&mut self) {
+        for scan in &self.scans {
+            scan.importer
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    pub fn scanning(&self) -> bool {
+        self.scan.active > 0
+    }
+    fn poll_imports(&mut self) {
+        while let Ok((from_viewer, event)) = self.scan_rx.try_recv() {
+            match event {
+                ImportEvent::Root { path, namespace } => {
+                    let root = self.queue.add_root(path, namespace);
+                    self.queue_view
+                        .expanded
+                        .insert(vkraw_app::queue::NodeKey::Root(root));
+                }
+                ImportEvent::Frames(frames) => {
+                    for frame in frames {
+                        match self.queue.add(frame) {
+                            Added::New(_) => self.scan.added += 1,
+                            Added::Duplicate(_) => self.scan.duplicates += 1,
+                        }
+                    }
+                    self.session_dirty = true;
+                    self.plan.changed_at = Some(Instant::now());
+                }
+                ImportEvent::Unsupported { path, reason } => {
+                    self.scan.unsupported += 1;
+                    self.info(
+                        Level::Warning,
+                        format!("not added: {}: {reason}", path.display()),
+                    );
+                }
+                ImportEvent::Error { path, message } => {
+                    self.scan.errors += 1;
+                    self.info(Level::Error, format!("{}: {message}", path.display()));
+                }
+                ImportEvent::Progress { folders, files } => {
+                    self.scan.folders = folders;
+                    self.scan.files = files;
+                }
+                ImportEvent::Finished(summary) => {
+                    self.scan.active = self.scan.active.saturating_sub(1);
+                    let text = format!(
+                        "Import {}: {} found, {} added, {} already queued, {} unsupported, {} errors{}",
+                        if summary.cancelled {
+                            "cancelled"
+                        } else {
+                            "finished"
+                        },
+                        summary.found,
+                        self.scan.added,
+                        self.scan.duplicates,
+                        summary.unsupported,
+                        summary.errors,
+                        if summary.skipped_links > 0 {
+                            format!(", {} folder links not followed", summary.skipped_links)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    self.info(
+                        if summary.errors > 0 {
+                            Level::Warning
+                        } else {
+                            Level::Info
+                        },
+                        text.clone(),
+                    );
+                    if from_viewer {
+                        self.viewer.lock().unwrap().import_note = Some(text);
+                    }
+                    if self.scan.active == 0 {
+                        self.scan.added = 0;
+                        self.scan.duplicates = 0;
+                        self.scan.unsupported = 0;
+                        self.scan.errors = 0;
+                    }
+                }
+            }
+        }
+        self.scans.retain(|s| !s.importer.is_finished());
+    }
+
+    // ---- submissions ---------------------------------------------------
+    /// Why submissions are not possible right now.
+    pub fn submit_blocker(&self) -> Option<String> {
+        if self.coordinator.export_active().is_some() {
+            return Some("a batch is running".into());
+        }
+        if self.scanning() {
+            return Some("folders are still being scanned".into());
+        }
+        if self.queue.is_empty() {
+            return Some("the queue is empty".into());
+        }
+        if let Some(problem) = self.settings_problem() {
+            return Some(format!("settings: {problem}"));
+        }
+        None
+    }
+    pub fn submit(&mut self, kind: RunKind, frames: Vec<FrameId>) {
+        let Some(directory) = self.output_directory.clone() else {
+            return;
+        };
+        if let Some(blocker) = self.submit_blocker() {
+            self.info(Level::Warning, format!("Not submitted: {blocker}"));
+            return;
+        }
+        let Some(effective) = self.valid_effective().cloned() else {
+            return;
+        };
+        let missing: Vec<_> = frames
+            .iter()
+            .filter(|f| self.queue.frame(**f).is_some_and(|f| f.missing))
+            .collect();
+        if !missing.is_empty() {
+            self.info(
+                Level::Error,
+                format!(
+                    "Not submitted: {} queued source file(s) are missing; remove them from the queue",
+                    missing.len()
+                ),
+            );
+            return;
+        }
+        let id = self.next_run;
+        self.next_run += 1;
+        let spec = RunSpec {
+            version: RUN_VERSION,
+            id,
+            kind: kind.clone(),
+            frames: frames
+                .iter()
+                .filter_map(|f| Some((*f, self.queue.input(*f)?)))
+                .collect(),
+            directory,
+            settings: self.settings.clone(),
+            created: SystemTime::now(),
+            effective: effective.clone(),
+        };
+        let mut captured = effective.processing.clone();
+        captured.extend(effective.export.clone());
+        let submitted = spec.frames.len();
+        if self.coordinator.submit(spec).is_err() {
+            self.info(Level::Warning, "Not submitted: a batch is running");
+            return;
+        }
+        self.run = Some(RunView {
+            id,
+            kind,
+            submitted,
+            started: Instant::now(),
+            writes: HashMap::new(),
+            preflight: true,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
+            cancelled: 0,
+            backend: String::new(),
+            cancelling: false,
+            finished: None,
+            processing_key: effective.processing_key(),
+            export_key: effective.export_key(),
+            captured,
+        });
+    }
+    pub fn process_queue(&mut self) {
+        let frames = self.queue.ordered();
+        self.submit(RunKind::Queue, frames);
+    }
+    /// Export the selected frames, with every frame below a selected folder,
+    /// in queue order.
+    pub fn render_selection(&mut self) {
+        let frames = self.queue_view.selected_frames(&self.queue);
+        self.submit(RunKind::Selection, frames);
+    }
+    pub fn retryable(&self) -> Vec<FrameId> {
+        self.queue
+            .ordered()
+            .into_iter()
+            .filter(|f| {
+                self.queue.frame(*f).is_some_and(|f| {
+                    matches!(
+                        f.status,
+                        Status::Failed(_) | Status::Cancelled | Status::Interrupted
+                    )
+                })
+            })
+            .collect()
+    }
+    pub fn retry(&mut self) {
+        let frames = self.retryable();
+        self.submit(RunKind::Retry, frames);
+    }
+    pub fn cancel_batch(&mut self) {
+        self.coordinator.cancel_export();
+        if let Some(run) = &mut self.run {
+            run.cancelling = true;
+        }
+        self.info(
+            Level::Info,
+            "Cancelling: no further frames are admitted; in-flight stages finish",
+        );
+    }
+    fn on_export(&mut self, event: ExportEvent) {
+        self.queue_view.mark_status_changed();
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        match event {
+            ExportEvent::Preflight { .. } => run.preflight = true,
+            ExportEvent::Rejected { message, .. } => {
+                run.preflight = false;
+                run.finished = Some(RunSummary::default());
+                self.info(
+                    Level::Error,
+                    format!("Submission rejected; nothing was written: {message}"),
+                );
+            }
+            ExportEvent::Started {
+                writes,
+                skipped,
+                backend,
+                ..
+            } => {
+                run.preflight = false;
+                run.backend = backend.clone();
+                run.skipped = skipped.len();
+                let id = run.id;
+                for (frame, output) in &writes {
+                    run.writes.insert(*frame, output.clone());
+                }
+                self.queue.lock(
+                    writes
+                        .iter()
+                        .map(|w| w.0)
+                        .chain(skipped.iter().map(|s| s.0)),
+                );
+                for (frame, _) in &writes {
+                    if let Some(f) = self.queue.frame_mut(*frame) {
+                        f.status = Status::Queued;
+                    }
+                }
+                for (frame, output) in &skipped {
+                    if let Some(f) = self.queue.frame_mut(*frame) {
+                        f.status = Status::Skipped;
+                    }
+                    self.records.insert(
+                        *frame,
+                        FrameRecord {
+                            run: id,
+                            output: Some(output.clone()),
+                            timings: None,
+                            message: Some("output exists; skipped".into()),
+                        },
+                    );
+                }
+                self.info(
+                    Level::Info,
+                    format!(
+                        "Run {id}: {} to write, {} skipped (existing outputs); backend {backend}",
+                        writes.len(),
+                        skipped.len()
+                    ),
+                );
+            }
+            ExportEvent::Stage { frame, stage, .. } => {
+                if let Some(f) = self.queue.frame_mut(frame) {
+                    f.status = Status::Stage(stage);
+                }
+            }
+            ExportEvent::Frame {
+                frame,
+                output,
+                outcome,
+                ..
+            } => {
+                let id = run.id;
+                let name = self
+                    .queue
+                    .frame(frame)
+                    .map_or_else(|| output.display().to_string(), |f| f.name());
+                let (status, level, text, timings, message) = match &outcome {
+                    FrameOutcome::Succeeded(t) => {
+                        run.succeeded += 1;
+                        let text = format!(
+                            "{name} ➡ {} | decode {} | demosaic {} | highlights {} | color {} | encode {} | total {}",
+                            output.display(),
+                            duration(t.decode),
+                            duration(t.demosaic),
+                            t.highlight.map_or("fused/bypass".into(), duration),
+                            duration(t.color),
+                            duration(t.encode),
+                            duration(t.total())
+                        );
+                        (
+                            Status::Succeeded {
+                                elapsed: t.total(),
+                                warnings: t.warnings.clone(),
+                            },
+                            if t.warnings.is_empty() {
+                                Level::Info
+                            } else {
+                                Level::Warning
+                            },
+                            text,
+                            Some(t.clone()),
+                            (!t.warnings.is_empty()).then(|| t.warnings.join("; ")),
+                        )
+                    }
+                    FrameOutcome::Failed(message) => {
+                        run.failed += 1;
+                        (
+                            Status::Failed(message.clone()),
+                            Level::Error,
+                            format!("{name}: {message}"),
+                            None,
+                            Some(message.clone()),
+                        )
+                    }
+                    FrameOutcome::Cancelled => {
+                        run.cancelled += 1;
+                        (
+                            Status::Cancelled,
+                            Level::Info,
+                            format!("{name}: cancelled"),
+                            None,
+                            None,
+                        )
+                    }
+                };
+                if let Some(f) = self.queue.frame_mut(frame) {
+                    f.status = status;
+                }
+                self.records.insert(
+                    frame,
+                    FrameRecord {
+                        run: id,
+                        output: Some(output),
+                        timings,
+                        message,
+                    },
+                );
+                self.info(level, text);
+            }
+            ExportEvent::Finished { summary, .. } => {
+                let text = format!(
+                    "Run {} finished{}: {} submitted; {} succeeded, {} failed, {} skipped, {} cancelled; elapsed {}; peak reservation {:.1} MiB, peak {} frames in flight",
+                    run.id,
+                    if summary.cancel_requested {
+                        " (cancelled)"
+                    } else {
+                        ""
+                    },
+                    summary.submitted,
+                    summary.succeeded,
+                    summary.failed,
+                    summary.skipped,
+                    summary.cancelled,
+                    duration(summary.elapsed),
+                    summary.peak_reserved_bytes as f64 / 1048576.,
+                    summary.peak_inflight
+                );
+                run.finished = Some(summary.clone());
+                run.cancelling = false;
+                self.queue.unlock_all();
+                self.session_dirty = true;
+                self.info(
+                    if summary.failed > 0 {
+                        Level::Warning
+                    } else {
+                        Level::Info
+                    },
+                    text,
+                );
+            }
+        }
+    }
+    fn poll_coordinator(&mut self) {
+        while let Some(event) = self.coordinator.try_event() {
+            match event {
+                Event::Export(e) => self.on_export(e),
+                Event::Preview(p) => {
+                    let mut viewer = self.viewer.lock().unwrap();
+                    viewer.apply(p);
+                }
+                Event::Plan(outcome) => {
+                    if outcome.revision == self.plan.revision {
+                        self.plan.outputs = outcome
+                            .result
+                            .as_ref()
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .map(|(f, p, a)| (*f, (p.clone(), a.clone())))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.plan.outcome = Some(outcome);
+                    }
+                }
+            }
+        }
+    }
+    /// Prospective outputs for the whole queue, recomputed off the UI thread.
+    fn update_plan(&mut self) {
+        let overwrite = self
+            .effective
+            .as_ref()
+            .map(|e| e.exr.overwrite)
+            .unwrap_or(false);
+        let key = (
+            self.queue.revision(),
+            u64::from(overwrite),
+            self.output_directory.clone(),
+        );
+        if self.plan.requested.as_ref() == Some(&key) {
+            return;
+        }
+        if self
+            .plan
+            .changed_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        let Some(directory) = self.output_directory.clone() else {
+            self.plan.requested = Some(key);
+            self.plan.outcome = None;
+            self.plan.outputs.clear();
+            return;
+        };
+        self.plan.revision += 1;
+        self.plan.requested = Some(key);
+        let frames = self
+            .queue
+            .ordered()
+            .into_iter()
+            .filter_map(|f| Some((f, self.queue.input(f)?)))
+            .collect();
+        self.coordinator.request_plan(PlanRequest {
+            revision: self.plan.revision,
+            frames,
+            directory,
+            overwrite,
+        });
+    }
+
+    // ---- viewer --------------------------------------------------------
+    pub fn open_viewer(&mut self, frame: FrameId, ctx: &egui::Context) {
+        let target = self.view_target(frame);
+        let mut viewer = self.viewer.lock().unwrap();
+        let was_open = viewer.state.open;
+        viewer.state.open = true;
+        if viewer.state.set_target(target) {
+            viewer.fit = true;
+        }
+        drop(viewer);
+        if was_open {
+            ctx.send_viewport_cmd_to(viewer_ui::id(), egui::ViewportCommand::Focus);
+        }
+    }
+    /// Show the previous or next frame in the queue's listed order, moving
+    /// into the next folder after a folder's last frame. Selection follows.
+    fn step_viewer(&mut self, step: i32) {
+        let order = self.queue_view.frame_order();
+        let Some(current) = self.viewer.lock().unwrap().state.target().map(|t| t.frame) else {
+            return;
+        };
+        let Some(index) = order.iter().position(|f| *f == current) else {
+            return;
+        };
+        let next = (index as i64 + step as i64).clamp(0, order.len() as i64 - 1) as usize;
+        if next != index {
+            let frame = order[next];
+            self.queue_view.reveal(&self.queue, frame);
+            self.queue_view.select_frame(frame);
+        }
+    }
+    fn view_target(&self, frame: FrameId) -> Option<ViewTarget> {
+        let f = self.queue.frame(frame)?;
+        Some(ViewTarget {
+            frame,
+            name: f.name(),
+            path: f.path.clone(),
+        })
+    }
+    /// Keep the open viewer on the active RAW frame and the selection on the
+    /// viewer's frame; clear the viewer when its frame is removed.
+    fn follow_selection(&mut self) {
+        let active = self.queue_view.active;
+        let mut viewer = self.viewer.lock().unwrap();
+        if let Some(target) = viewer.state.target().map(|t| t.frame)
+            && self.queue.frame(target).is_none()
+        {
+            viewer.state.set_target(None);
+        }
+        if viewer.state.open
+            && let Some(active) = active
+            && viewer.state.target().map(|t| t.frame) != Some(active)
+            && let Some(f) = self.queue.frame(active)
+        {
+            let target = ViewTarget {
+                frame: active,
+                name: f.name(),
+                path: f.path.clone(),
+            };
+            if viewer.state.set_target(Some(target)) {
+                viewer.fit = true;
+            }
+        }
+        // Whatever changed the viewer's frame, the queue then shows it
+        // selected. Only on a change, so a later folder selection stays.
+        let target = viewer
+            .state
+            .open
+            .then(|| viewer.state.target().map(|t| t.frame))
+            .flatten();
+        drop(viewer);
+        if target == self.synced_target {
+            return;
+        }
+        self.synced_target = target;
+        if let Some(frame) = target
+            && !self.queue_view.selected.contains(&NodeKey::Frame(frame))
+        {
+            self.queue_view.reveal(&self.queue, frame);
+            self.queue_view.select_frame(frame);
+        }
+    }
+    /// Request a preview when the target or effective processing changed:
+    /// at once for a new frame or a finished edit, else after ~150 ms.
+    fn update_preview(&mut self, ctx: &egui::Context) {
+        let effective = self.valid_effective().cloned();
+        let problem = self.settings_problem();
+        let batch = self.coordinator.export_active().is_some();
+        let mut viewer = self.viewer.lock().unwrap();
+        viewer.settings_error = problem;
+        viewer.batch_active = batch;
+        viewer.processing_key = effective.as_ref().map(|e| e.processing_key());
+        viewer.mode_label = match self.settings.cfa() {
+            Some(mode) => format!("CFA mosaic, level {}", mode.number()),
+            None => "Developed".into(),
+        };
+        let Some(effective) = effective else {
+            return;
+        };
+        if !viewer.state.needs_request(effective.processing_key()) {
+            return;
+        }
+        let editing = ctx.input(|i| i.pointer.any_down()) || ctx.memory(|m| m.focused().is_some());
+        let new_frame = viewer
+            .state
+            .image()
+            .is_none_or(|image| viewer.state.target().map(|t| t.frame) != Some(image.frame));
+        if !new_frame && editing && self.last_edit.elapsed() < Duration::from_millis(150) {
+            ctx.request_repaint_after(Duration::from_millis(150));
+            return;
+        }
+        if let Some(request) = viewer.state.request(&effective) {
+            self.coordinator.request_preview(request);
+        }
+    }
+    fn viewer_commands(&mut self, ctx: &egui::Context) {
+        let step = std::mem::take(&mut self.viewer.lock().unwrap().step);
+        if step != 0 {
+            self.step_viewer(step);
+        }
+        let (drops, render, closed) = {
+            let mut viewer = self.viewer.lock().unwrap();
+            let closed = std::mem::take(&mut viewer.close_requested);
+            if closed {
+                viewer.state.close();
+            }
+            (
+                std::mem::take(&mut viewer.drops),
+                std::mem::take(&mut viewer.render_this)
+                    .then(|| viewer.state.target().map(|t| t.frame))
+                    .flatten(),
+                closed,
+            )
+        };
+        if closed {
+            // Release retained pixels and pending work; queue and exports stay.
+            self.coordinator.cancel_preview();
+            if let Some(render) = self.render_state.as_ref()
+                && let Some(r) = render
+                    .renderer
+                    .write()
+                    .callback_resources
+                    .get_mut::<ImageRenderer>()
+            {
+                r.clear();
+            }
+            self.session_dirty = true;
+        }
+        if !drops.is_empty() {
+            self.import(drops, false, true);
+        }
+        if let Some(frame) = render {
+            self.submit(RunKind::Selection, vec![frame]);
+        }
+        let _ = ctx;
+    }
+
+    // ---- session -------------------------------------------------------
+    fn restore_session(&mut self) {
+        let Some(path) = &self.session_path else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        match persist::parse_session(&text, &self.registries) {
+            Ok(loaded) => {
+                let s = loaded.value;
+                self.settings = s.settings;
+                self.queue = s.queue;
+                self.queue_view.expanded = s.expanded.into_iter().collect();
+                self.output_directory = s.output_directory;
+                self.removed = s.removed;
+                {
+                    let mut viewer = self.viewer.lock().unwrap();
+                    viewer.state.display = s.display;
+                    viewer.sync_display_text();
+                    viewer.geometry = s.viewer;
+                }
+                self.compatibility = loaded.notes;
+                for note in loaded.info {
+                    self.info(Level::Warning, note);
+                }
+                if !self.queue.is_empty() {
+                    self.info(
+                        Level::Info,
+                        format!(
+                            "Restored session: {} queued frames. Nothing is processed until you submit.",
+                            self.queue.len()
+                        ),
+                    );
+                }
+                self.settings_changed();
+                self.session_dirty = false;
+            }
+            Err(e) => self.info(
+                Level::Warning,
+                format!("Session {} could not be restored: {e:#}", path.display()),
+            ),
+        }
+    }
+    fn session_text(&self) -> Option<String> {
+        let viewer = self.viewer.lock().unwrap();
+        let expanded: Vec<NodeKey> = self.queue_view.expanded.iter().cloned().collect();
+        persist::session_text(&persist::SessionRef {
+            settings: &self.settings,
+            queue: &self.queue,
+            expanded: &expanded,
+            output_directory: self.output_directory.as_deref(),
+            display: viewer.state.display,
+            viewer: viewer.geometry,
+            viewer_open: viewer.state.open,
+            removed: &self.removed,
+        })
+        .ok()
+    }
+    fn autosave(&mut self) {
+        if !self.session_dirty || self.last_save.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        if self.saving.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let (Some(path), Some(text)) = (self.session_path.clone(), self.session_text()) else {
+            return;
+        };
+        self.session_dirty = false;
+        self.last_save = Instant::now();
+        self.saving = Some(std::thread::spawn(move || {
+            if let Err(e) = persist::write_atomic(&path, &text) {
+                eprintln!("session autosave failed: {e:#}");
+            }
+        }));
+    }
+    fn on_dialog(&mut self, request: Request, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        match request {
+            Request::AddFiles | Request::AddFolders => self.import(paths, false, false),
+            Request::OutputDirectory => {
+                self.output_directory = Some(paths[0].clone());
+                self.session_dirty = true;
+            }
+            Request::SavePreset => {
+                let path = paths[0].with_extension("toml");
+                let name = path
+                    .file_stem()
+                    .map_or("preset".into(), |s| s.to_string_lossy().into_owned());
+                match persist::preset_text(&name, &self.settings)
+                    .and_then(|text| persist::write_atomic(&path, &text))
+                {
+                    Ok(()) => self.info(Level::Info, format!("Saved preset {}", path.display())),
+                    Err(e) => self.info(Level::Error, format!("Preset not saved: {e:#}")),
+                }
+            }
+            Request::LoadPreset => match std::fs::read_to_string(&paths[0])
+                .map_err(anyhow::Error::from)
+                .and_then(|text| persist::parse_preset(&text, &self.registries))
+            {
+                Ok(loaded) => {
+                    let (name, settings) = loaded.value;
+                    self.settings = settings;
+                    self.field_errors.clear();
+                    self.settings_view.reset_text();
+                    self.compatibility = loaded.notes;
+                    self.settings_changed();
+                    self.info(Level::Info, format!("Loaded preset {name}"));
+                }
+                Err(e) => self.info(Level::Error, format!("Preset not loaded: {e:#}")),
+            },
+            Request::SaveSession => match self
+                .session_text()
+                .ok_or_else(|| anyhow::anyhow!("session could not be serialized"))
+                .and_then(|text| persist::write_atomic(&paths[0].with_extension("toml"), &text))
+            {
+                Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
+                Err(e) => self.info(Level::Error, format!("Session not saved: {e:#}")),
+            },
+            Request::OpenSession => {
+                if self.coordinator.export_active().is_some() {
+                    self.info(Level::Warning, "Open the session after the batch finishes");
+                    return;
+                }
+                let previous = self.session_path.replace(paths[0].clone());
+                self.restore_session();
+                self.session_path = previous;
+                self.session_dirty = true;
+            }
+        }
+    }
+}
+
+pub fn duration(d: Duration) -> String {
+    if d < Duration::from_secs(1) {
+        format!("{:.0} ms", d.as_secs_f64() * 1000.)
+    } else if d < Duration::from_secs(120) {
+        format!("{:.2} s", d.as_secs_f64())
+    } else {
+        let s = d.as_secs();
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    }
+}
+
+impl eframe::App for VKrawApp {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.render_state.is_none() {
+            self.render_state = frame.wgpu_render_state().cloned();
+        }
+        {
+            let mut viewer = self.viewer.lock().unwrap();
+            if viewer.render_state.is_none() {
+                viewer.render_state = self.render_state.clone();
+            }
+        }
+        self.poll_coordinator();
+        self.poll_imports();
+        while let Some(reply) = self.dialogs.poll() {
+            self.on_dialog(reply.request, reply.paths);
+        }
+        self.viewer_commands(ctx);
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.import(dropped, false, false);
+        }
+
+        self.toolbar(ctx);
+        self.status_strip(ctx);
+        if self.show_log {
+            self.log_panel(ctx);
+        }
+        egui::SidePanel::right("settings")
+            .resizable(true)
+            .default_width(430.)
+            .min_width(340.)
+            .show(ctx, |ui| SettingsView::show(self, ui));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::TopBottomPanel::bottom("output")
+                .resizable(true)
+                .frame(
+                    egui::Frame::side_top_panel(&ctx.style())
+                        .fill(ctx.style().visuals.faint_bg_color),
+                )
+                .show_inside(ui, |ui| SettingsView::output_pane(self, ui));
+            QueueView::show(self, ui);
+        });
+        self.windows(ctx);
+        self.drop_overlay(ctx);
+
+        if let Some(path) = &self.pending_view
+            && let Some(frame) = self.queue.find(path)
+        {
+            self.pending_view = None;
+            self.queue_view.reveal(&self.queue, frame);
+            self.queue_view.select_frame(frame);
+            self.open_viewer(frame, ctx);
+        }
+        self.follow_selection();
+        self.update_preview(ctx);
+        self.update_plan();
+        if self.viewer.lock().unwrap().state.open {
+            viewer_ui::show(ctx, self.viewer.clone());
+        }
+        if std::mem::take(&mut self.viewer.lock().unwrap().display_changed) {
+            self.session_dirty = true;
+        }
+        self.close_requests(ctx);
+        self.autosave();
+        if self.scanning()
+            || self.coordinator.export_active().is_some()
+            || self
+                .plan
+                .changed_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+    fn on_exit(&mut self) {
+        self.coordinator.shutdown();
+        if let (Some(path), Some(text)) = (self.session_path.clone(), self.session_text()) {
+            let _ = persist::write_atomic(&path, &text);
+        }
+    }
+}
+
+impl VKrawApp {
+    fn close_requests(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.quitting {
+                if !self.coordinator.idle() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
+            } else if self.coordinator.export_active().is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_close = true;
+            }
+        }
+        if self.quitting && self.coordinator.idle() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.quitting {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.confirm_close {
+            egui::Modal::new(egui::Id::new("confirm-close")).show(ctx, |ui| {
+                ui.heading("A batch is running");
+                ui.label(
+                    "Completed outputs are kept either way. Cancelling stops admitting frames \
+                     and waits for in-flight work to finish safely before quitting.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Keep running").clicked() {
+                        self.confirm_close = false;
+                    }
+                    if ui.button("Cancel batch and quit").clicked() {
+                        self.confirm_close = false;
+                        self.quitting = true;
+                        self.cancel_batch();
+                        self.cancel_scans();
+                        self.coordinator.cancel_preview();
+                    }
+                });
+            });
+        }
+    }
+    fn toolbar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.add_space(4.);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("➕ Add files…")
+                    .on_hover_text("Add RAW files to the queue")
+                    .clicked()
+                {
+                    self.dialogs
+                        .open(ctx, Request::AddFiles, self.last_directory.clone(), None);
+                }
+                if ui
+                    .button("📁 Add folder…")
+                    .on_hover_text("Add folders; they are searched recursively")
+                    .clicked()
+                {
+                    self.dialogs
+                        .open(ctx, Request::AddFolders, self.last_directory.clone(), None);
+                }
+                if ui
+                    .button("✱ Add glob…")
+                    .on_hover_text("Add a quoted glob pattern as vkraw does, such as shots/**/*.DNG")
+                    .clicked()
+                {
+                    self.glob_entry = Some(String::new());
+                }
+                ui.separator();
+                let blocker = self.submit_blocker();
+                let no_output = self.output_directory.is_none();
+                let selected = self.queue_view.selected_frames(&self.queue).len();
+                let render_tip = match (&blocker, selected, no_output) {
+                    (Some(b), _, _) => format!("Unavailable: {b}"),
+                    (_, 0, _) => "Select frames or folders in the queue".into(),
+                    (_, _, true) => "Choose an output folder first (Output settings)".into(),
+                    (_, 1, _) => "Export the selected frame".into(),
+                    (_, n, _) => format!("Export the {n} selected frames, including every frame in selected folders"),
+                };
+                if ui
+                    .add_enabled(
+                        blocker.is_none() && selected > 0 && !no_output,
+                        egui::Button::new("▶ Render selection"),
+                    )
+                    .on_hover_text(&render_tip)
+                    .on_disabled_hover_text(render_tip)
+                    .clicked()
+                {
+                    self.render_selection();
+                }
+                let process_tip = match (&blocker, no_output) {
+                    (Some(b), _) => format!("Unavailable: {b}"),
+                    (_, true) => "Choose an output folder first (Output settings)".into(),
+                    _ => format!(
+                        "Export all {} queued frames, including rows hidden by filters or collapsed folders",
+                        self.queue.len()
+                    ),
+                };
+                if ui
+                    .add_enabled(
+                        blocker.is_none() && !no_output,
+                        egui::Button::new("⏩ Process queue"),
+                    )
+                    .on_hover_text(&process_tip)
+                    .on_disabled_hover_text(&process_tip)
+                    .clicked()
+                {
+                    self.process_queue();
+                }
+                let retry = self.retryable().len();
+                if ui
+                    .add_enabled(
+                        blocker.is_none() && !no_output && retry > 0,
+                        egui::Button::new(format!("↻ Retry failed ({retry})")),
+                    )
+                    .on_hover_text("Submit failed, cancelled and interrupted frames again")
+                    .clicked()
+                {
+                    self.retry();
+                }
+                let active = self.coordinator.export_active().is_some();
+                let cancelling = self.run.as_ref().is_some_and(|r| r.cancelling);
+                if ui
+                    .add_enabled(
+                        active && !cancelling,
+                        egui::Button::new(if cancelling { "⏹ Cancelling…" } else { "⏹ Cancel batch" }),
+                    )
+                    .on_hover_text("Stop admitting frames; in-flight stages finish and completed outputs remain")
+                    .clicked()
+                {
+                    self.cancel_batch();
+                }
+                ui.separator();
+                ui.label(format!("{} frames queued", self.queue.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.menu_button("☰ Menu", |ui| {
+                        if ui.button("Save processing preset…").clicked() {
+                            self.dialogs.open(ctx, Request::SavePreset, None, Some("preset.toml".into()));
+                            ui.close();
+                        }
+                        if ui.button("Load processing preset…").clicked() {
+                            self.dialogs.open(ctx, Request::LoadPreset, None, None);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Save session as…").clicked() {
+                            self.dialogs.open(ctx, Request::SaveSession, None, Some("session.toml".into()));
+                            ui.close();
+                        }
+                        if ui.button("Open session…").clicked() {
+                            self.dialogs.open(ctx, Request::OpenSession, None, None);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("About and diagnostics").clicked() {
+                            self.about = true;
+                            ui.close();
+                        }
+                    });
+                    if ui
+                        .selectable_label(self.show_log, "📋 Log")
+                        .on_hover_text("Errors, warnings, per-frame timings and run summaries")
+                        .clicked()
+                    {
+                        self.show_log = !self.show_log;
+                    }
+                });
+            });
+            ui.add_space(2.);
+        });
+    }
+    fn status_strip(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.scanning() {
+                    ui.spinner();
+                    ui.label(format!(
+                        "Scanning: {} folders, {} frames found",
+                        self.scan.folders, self.scan.files
+                    ));
+                    if ui.small_button("Cancel scan").clicked() {
+                        self.cancel_scans();
+                    }
+                    ui.separator();
+                }
+                match &self.run {
+                    Some(run) if run.preflight => {
+                        ui.spinner();
+                        ui.label(format!("Run {}: preflight — validating outputs", run.id));
+                    }
+                    Some(run) => {
+                        ui.label(format!(
+                            "Run {} ({})",
+                            run.id,
+                            match run.kind {
+                                RunKind::Queue => "queue",
+                                RunKind::Selection => "selection",
+                                RunKind::Retry => "retry",
+                            }
+                        ));
+                        let total = run.submitted.max(1);
+                        let terminal = run.terminal();
+                        let elapsed = run
+                            .finished
+                            .as_ref()
+                            .map_or(run.started.elapsed(), |s| s.elapsed);
+                        ui.add(
+                            egui::ProgressBar::new(terminal as f32 / total as f32)
+                                .desired_width(180.)
+                                .text(format!("{terminal}/{}", run.submitted)),
+                        );
+                        ui.label(format!(
+                            "✔ {} succeeded · ✖ {} failed · ⏭ {} skipped · 🚫 {} cancelled",
+                            run.succeeded, run.failed, run.skipped, run.cancelled
+                        ));
+                        ui.label(format!("elapsed {}", duration(elapsed)));
+                        if run.finished.is_none() {
+                            // Only after enough completions; labelled as an estimate.
+                            let done = run.succeeded + run.failed;
+                            let remaining = run.submitted - terminal;
+                            if done >= 3 && remaining > 0 && !run.cancelling {
+                                let per = elapsed.as_secs_f64() / done as f64;
+                                ui.label(format!(
+                                    "≈ {} remaining (estimated)",
+                                    duration(Duration::from_secs_f64(per * remaining as f64))
+                                ));
+                            }
+                            if run.cancelling {
+                                ui.spinner();
+                                ui.label("Cancelling — waiting for in-flight frames");
+                            }
+                        } else if let Some(s) = &run.finished {
+                            ui.label(if s.cancel_requested { "Cancelled" } else { "Finished" });
+                        }
+                        if !run.backend.is_empty() {
+                            ui.separator();
+                            ui.label(format!("Backend: {}", run.backend));
+                        }
+                        if let Some(e) = self.valid_effective()
+                            && (e.processing_key() != run.processing_key
+                                || e.export_key() != run.export_key)
+                        {
+                            ui.separator();
+                            ui.label("⚠ Preview/next run settings changed")
+                                .on_hover_text("The active or last run keeps the settings it was submitted with");
+                        }
+                    }
+                    None => {
+                        ui.label("No batch submitted");
+                    }
+                }
+                if let Some((reserved, limit)) = self.coordinator.reserved_bytes() {
+                    ui.separator();
+                    ui.label(format!(
+                        "Processing memory {:.0}/{:.0} MiB",
+                        reserved as f64 / 1048576.,
+                        limit as f64 / 1048576.
+                    ))
+                    .on_hover_text("Admission reservations, including the viewer's retained float image");
+                }
+            });
+        });
+    }
+    fn log_panel(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("log")
+            .resizable(true)
+            .default_height(180.)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Log");
+                    if ui.small_button("Clear").clicked() {
+                        self.log.clear();
+                    }
+                    if let Some(run) = &self.run {
+                        ui.menu_button(format!("Run {} settings", run.id), |ui| {
+                            ui.label("Captured when the run was submitted:");
+                            egui::Grid::new("captured").striped(true).show(ui, |ui| {
+                                for (id, value) in &run.captured {
+                                    ui.monospace(id);
+                                    ui.monospace(value);
+                                    ui.end_row();
+                                }
+                            });
+                        });
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink(false)
+                    .show_rows(ui, 18., self.log.len(), |ui, rows| {
+                        for entry in &self.log[rows] {
+                            let (icon, color) = match entry.level {
+                                Level::Info => ("ℹ", ui.visuals().text_color()),
+                                Level::Warning => ("⚠", ui.visuals().warn_fg_color),
+                                Level::Error => ("✖", ui.visuals().error_fg_color),
+                            };
+                            ui.horizontal(|ui| {
+                                let s = entry.time.as_secs();
+                                ui.weak(format!(
+                                    "{:02}:{:02}:{:02}",
+                                    s / 3600,
+                                    s / 60 % 60,
+                                    s % 60
+                                ));
+                                ui.colored_label(color, icon);
+                                ui.add(egui::Label::new(&entry.text).truncate())
+                                    .on_hover_text(&entry.text);
+                            });
+                        }
+                    });
+            });
+    }
+    fn windows(&mut self, ctx: &egui::Context) {
+        if let Some(text) = &mut self.glob_entry {
+            let mut open = true;
+            let mut submit = None;
+            egui::Window::new("Add glob")
+                .open(&mut open)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label("A pattern as the command line accepts it, relative to the current folder or absolute:");
+                    let response = ui.text_edit_singleline(text);
+                    if ui.button("Add").clicked()
+                        || response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        submit = Some(text.clone());
+                    }
+                });
+            if let Some(pattern) = submit {
+                self.glob_entry = None;
+                self.import(vec![PathBuf::from(pattern)], true, false);
+            } else if !open {
+                self.glob_entry = None;
+            }
+        }
+        if let Some(frame) = self.details {
+            let mut open = true;
+            egui::Window::new("Frame details")
+                .open(&mut open)
+                .default_width(520.)
+                .show(ctx, |ui| self.frame_details(ui, frame));
+            if !open {
+                self.details = None;
+            }
+        }
+        if self.about {
+            let mut open = true;
+            egui::Window::new("About vkraw")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(format!("vkraw-gui {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("Display renderer: {}", self.render_info));
+                    ui.label(format!(
+                        "Processing: Vulkan support {} in this build; the actual backend is reported per run and in the viewer",
+                        if vkraw_app::backend::vulkan_compiled() { "compiled" } else { "not compiled" }
+                    ));
+                    ui.label(
+                        "The GUI renderer's GPU is independent of processing: using it is not evidence that demosaicing ran on Vulkan.",
+                    );
+                    if let Some(path) = &self.session_path {
+                        ui.label(format!("Session file: {}", path.display()));
+                    }
+                    ui.label(format!(
+                        "Display textures: {:.0} MiB resident (separate from the processing budget)",
+                        self.render_state
+                            .as_ref()
+                            .and_then(|r| r
+                                .renderer
+                                .read()
+                                .callback_resources
+                                .get::<ImageRenderer>()
+                                .map(|i| i.resident_bytes()))
+                            .unwrap_or(0) as f64
+                            / 1048576.
+                    ));
+                });
+            if !open {
+                self.about = false;
+            }
+        }
+    }
+    fn frame_details(&self, ui: &mut egui::Ui, id: FrameId) {
+        let Some(frame) = self.queue.frame(id) else {
+            ui.label("Removed from the queue.");
+            return;
+        };
+        egui::Grid::new("details").num_columns(2).show(ui, |ui| {
+            ui.label("Source");
+            ui.label(frame.path.display().to_string());
+            ui.end_row();
+            ui.label("Status");
+            ui.label(if frame.missing {
+                "Missing"
+            } else {
+                frame.status.label()
+            });
+            ui.end_row();
+            if let Some((output, action)) = self.plan.outputs.get(&id) {
+                ui.label("Prospective output");
+                ui.label(format!(
+                    "{}{}",
+                    output.display(),
+                    if *action == Action::Skip {
+                        " (exists; skipped)"
+                    } else {
+                        ""
+                    }
+                ));
+                ui.end_row();
+            }
+            if let Some(record) = self.records.get(&id) {
+                if let Some(output) = &record.output {
+                    ui.label(format!("Run {} output", record.run));
+                    ui.label(output.display().to_string());
+                    ui.end_row();
+                }
+                if let Some(t) = &record.timings {
+                    ui.label("Timings");
+                    ui.label(format!(
+                        "decode {} · demosaic {} · highlights {} · color {} · encode {} · total {}",
+                        duration(t.decode),
+                        duration(t.demosaic),
+                        t.highlight.map_or("fused/bypass".into(), duration),
+                        duration(t.color),
+                        duration(t.encode),
+                        duration(t.total())
+                    ));
+                    ui.end_row();
+                }
+                if let Some(message) = &record.message {
+                    ui.label("Message");
+                    ui.label(message);
+                    ui.end_row();
+                }
+            }
+            if let Status::Failed(message) = &frame.status {
+                ui.label("Error");
+                ui.colored_label(ui.visuals().error_fg_color, message);
+                ui.end_row();
+            }
+        });
+    }
+    fn drop_overlay(&self, ctx: &egui::Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("drop-overlay"),
+        ));
+        painter.rect_filled(screen, 0., egui::Color32::from_black_alpha(140));
+        painter.text(
+            screen.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop RAW files or folders to add them to the queue",
+            egui::FontId::proportional(22.),
+            egui::Color32::WHITE,
+        );
+    }
+}

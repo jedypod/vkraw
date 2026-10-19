@@ -14,6 +14,12 @@ impl DemosaicAlgorithm for Dwi {
     fn name(&self) -> &'static str {
         "dwi"
     }
+    fn label(&self) -> &'static str {
+        "DWI"
+    }
+    fn description(&self) -> &'static str {
+        "Directional weighted interpolation: compact and local; a good general default."
+    }
     fn requirements(&self) -> Requirements {
         Requirements {
             radius: 6,

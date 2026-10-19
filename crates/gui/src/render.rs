@@ -1,0 +1,797 @@
+//! Float image rendering for the viewer: tiles of the linear pyramid in
+//! Rgba32Float textures, drawn with the presentation formula in a shader.
+//!
+//! egui's ordinary image path assumes sRGB colours, so the viewer does not
+//! use it. The target format is inspected: on a Unorm target the shader
+//! writes D; on an sRGB-encoding target it writes the sRGB EOTF of D, so the
+//! encoded framebuffer value is still D. Surrounding widgets are unaffected.
+//! Tiles are uploaded on demand into a cache with its own GPU byte budget,
+//! separate from the processing budget; the rendering device may differ
+//! from the compute device.
+use std::collections::HashMap;
+use vkraw_app::{display::Display, view::ViewImage};
+use wgpu::util::DeviceExt;
+
+/// Level pixels per tile edge, excluding the one-texel apron.
+pub const TILE: usize = 512;
+/// Default display texture budget.
+pub const GPU_BUDGET: usize = 384 * 1024 * 1024;
+/// Most tiles uploaded per frame; the rest are drawn from coarser levels.
+const UPLOADS_PER_FRAME: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    scale: f32,
+    inv_gamma: f32,
+    channels: u32,
+    flags: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Vertex {
+    ndc: [f32; 2],
+    texel: [f32; 2],
+    nearest: u32,
+}
+/// One tile region to draw: its level and position, the physical-pixel
+/// rectangle it covers, and the level-pixel rectangle shown there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quad {
+    pub level: usize,
+    pub tx: usize,
+    pub ty: usize,
+    /// x0, y0, x1, y1 in framebuffer pixels.
+    pub screen: [f32; 4],
+    /// x0, y0, x1, y1 in level pixels.
+    pub source: [f32; 4],
+}
+/// Where the image sits: `origin` is the framebuffer pixel of image
+/// coordinate (0, 0) and `zoom` is framebuffer pixels per image pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub origin: [f32; 2],
+    pub zoom: f32,
+}
+impl Placement {
+    /// The pyramid level drawn: full resolution from 100% up, otherwise the
+    /// finest level that is downsampled by at most 2.
+    pub fn level(&self, levels: usize) -> usize {
+        if self.zoom >= 1. {
+            0
+        } else {
+            ((1. / self.zoom).log2().floor() as usize).min(levels - 1)
+        }
+    }
+}
+/// Tiles of `view` visible inside `clip` (framebuffer pixels).
+pub fn layout(view: &ViewImage, placement: Placement, clip: [f32; 4]) -> Vec<Quad> {
+    let level = placement.level(view.levels.len());
+    let l = &view.levels[level];
+    let step = placement.zoom * (1u32 << level) as f32;
+    let to_level = |screen: f32, origin: f32| (screen - origin) / step;
+    let x0 = to_level(clip[0], placement.origin[0]).floor().max(0.) as usize;
+    let y0 = to_level(clip[1], placement.origin[1]).floor().max(0.) as usize;
+    let x1 = (to_level(clip[2], placement.origin[0]).ceil().max(0.) as usize).min(l.width);
+    let y1 = (to_level(clip[3], placement.origin[1]).ceil().max(0.) as usize).min(l.height);
+    let mut quads = Vec::new();
+    if x0 >= x1 || y0 >= y1 {
+        return quads;
+    }
+    for ty in y0 / TILE..y1.div_ceil(TILE) {
+        for tx in x0 / TILE..x1.div_ceil(TILE) {
+            let sx0 = (tx * TILE) as f32;
+            let sy0 = (ty * TILE) as f32;
+            let sx1 = ((tx + 1) * TILE).min(l.width) as f32;
+            let sy1 = ((ty + 1) * TILE).min(l.height) as f32;
+            quads.push(Quad {
+                level,
+                tx,
+                ty,
+                screen: [
+                    placement.origin[0] + sx0 * step,
+                    placement.origin[1] + sy0 * step,
+                    placement.origin[0] + sx1 * step,
+                    placement.origin[1] + sy1 * step,
+                ],
+                source: [sx0, sy0, sx1, sy1],
+            });
+        }
+    }
+    quads
+}
+/// Linear RGB for one tile with its apron, RGBA, alpha 0 for nonfinite.
+fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> (u32, u32, Vec<f32>) {
+    let l = &view.levels[level];
+    let (x0, y0) = (tx * TILE, ty * TILE);
+    let w = ((tx + 1) * TILE).min(l.width) - x0 + 2;
+    let h = ((ty + 1) * TILE).min(l.height) - y0 + 2;
+    let mut texels = Vec::with_capacity(w * h * 4);
+    for j in 0..h {
+        let y = (y0 + j).saturating_sub(1).min(l.height - 1);
+        for i in 0..w {
+            let x = (x0 + i).saturating_sub(1).min(l.width - 1);
+            let v = l.get(x, y);
+            if v.iter().all(|c| c.is_finite()) {
+                texels.extend_from_slice(&[v[0], v[1], v[2], 1.]);
+            } else {
+                texels.extend_from_slice(&[0., 0., 0., 0.]);
+            }
+        }
+    }
+    (w as u32, h as u32, texels)
+}
+
+struct Tile {
+    bind_group: wgpu::BindGroup,
+    bytes: usize,
+    used: u64,
+}
+/// One frame's drawing: the framebuffer size in pixels, the image and its
+/// identity, the tiles to draw and the display controls.
+pub struct Frame<'a> {
+    pub screen: [u32; 2],
+    pub view: &'a ViewImage,
+    pub image_id: u64,
+    pub quads: &'a [Quad],
+    pub display: Display,
+}
+/// Pipeline, uniforms and the tile cache; lives in egui's callback resources.
+pub struct ImageRenderer {
+    pipeline: wgpu::RenderPipeline,
+    tile_layout: wgpu::BindGroupLayout,
+    uniforms: wgpu::Buffer,
+    uniform_group: wgpu::BindGroup,
+    vertices: Option<wgpu::Buffer>,
+    srgb_target: bool,
+    image: Option<u64>,
+    tiles: HashMap<(usize, usize, usize), Tile>,
+    draws: Vec<((usize, usize, usize), u32)>,
+    frame: u64,
+    budget: usize,
+    /// Visible tiles still waiting for upload; draw again soon.
+    pub pending: bool,
+}
+impl ImageRenderer {
+    pub fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vkraw image"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("image.wgsl").into()),
+        });
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vkraw display uniforms"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vkraw image tile"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vkraw image"),
+            bind_group_layouts: &[&uniform_layout, &tile_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("vkraw image"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Uint32],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vkraw display uniforms"),
+            contents: bytemuck::bytes_of(&Uniforms {
+                scale: 1.,
+                inv_gamma: 1.,
+                channels: 0,
+                flags: 0,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vkraw display uniforms"),
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            }],
+        });
+        Self {
+            pipeline,
+            tile_layout,
+            uniforms,
+            uniform_group,
+            vertices: None,
+            srgb_target: target.is_srgb(),
+            image: None,
+            tiles: HashMap::new(),
+            draws: Vec::new(),
+            frame: 0,
+            budget: GPU_BUDGET,
+            pending: false,
+        }
+    }
+    pub fn srgb_target(&self) -> bool {
+        self.srgb_target
+    }
+    /// Tiles drawn in the last prepared frame.
+    #[cfg(test)]
+    pub fn draw_count(&self) -> usize {
+        self.draws.len()
+    }
+    /// Bytes of resident display textures.
+    pub fn resident_bytes(&self) -> usize {
+        self.tiles.values().map(|t| t.bytes).sum()
+    }
+    /// Release every texture, e.g. when the viewer closes.
+    pub fn clear(&mut self) {
+        self.tiles.clear();
+        self.draws.clear();
+        self.image = None;
+        self.pending = false;
+    }
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &ViewImage,
+        key: (usize, usize, usize),
+    ) {
+        let (width, height, texels) = tile_texels(view, key.0, key.1, key.2);
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("vkraw image tile"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            bytemuck::cast_slice(&texels),
+        );
+        let view = texture.create_view(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vkraw image tile"),
+            layout: &self.tile_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        self.tiles.insert(
+            key,
+            Tile {
+                bind_group,
+                bytes: texels.len() * 4,
+                used: self.frame,
+            },
+        );
+    }
+    /// Upload what `frame.quads` need (within the per-frame limit), choose
+    /// coarser resident tiles for the rest, and record this frame's draws.
+    pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: Frame<'_>) {
+        let Frame {
+            screen,
+            view,
+            image_id,
+            quads,
+            display,
+        } = frame;
+        self.frame += 1;
+        if self.image != Some(image_id) {
+            self.tiles.clear();
+            self.image = Some(image_id);
+        }
+        queue.write_buffer(
+            &self.uniforms,
+            0,
+            bytemuck::bytes_of(&Uniforms {
+                scale: display.scale(),
+                inv_gamma: 1. / display.gamma,
+                channels: display.channels.index(),
+                flags: u32::from(self.srgb_target),
+            }),
+        );
+        // The coarsest level is a single tile; keep it resident as fallback.
+        let top = (view.levels.len() - 1, 0, 0);
+        if !self.tiles.contains_key(&top) {
+            self.upload(device, queue, view, top);
+        }
+        let mut uploads = 0;
+        self.pending = false;
+        let mut vertices = Vec::with_capacity(quads.len() * 6);
+        self.draws.clear();
+        let ndc = |x: f32, y: f32| {
+            [
+                x / screen[0] as f32 * 2. - 1.,
+                1. - y / screen[1] as f32 * 2.,
+            ]
+        };
+        for quad in quads {
+            let mut key = (quad.level, quad.tx, quad.ty);
+            if !self.tiles.contains_key(&key) {
+                if uploads < UPLOADS_PER_FRAME {
+                    self.upload(device, queue, view, key);
+                    uploads += 1;
+                } else {
+                    self.pending = true;
+                    // The same region from the finest resident coarser level.
+                    key = (quad.level + 1..view.levels.len())
+                        .map(|l| {
+                            let shift = l - quad.level;
+                            (l, quad.tx >> shift, quad.ty >> shift)
+                        })
+                        .find(|k| self.tiles.contains_key(k))
+                        .unwrap_or(top);
+                }
+            }
+            let tile = self.tiles.get_mut(&key).expect("resident tile");
+            tile.used = self.frame;
+            let factor = (1u32 << (key.0 - quad.level)) as f32;
+            let origin = [(key.1 * TILE) as f32, (key.2 * TILE) as f32];
+            let texel = |x: f32, y: f32| [x / factor - origin[0] + 1., y / factor - origin[1] + 1.];
+            let nearest = u32::from(key.0 == 0 && self.nearest_level0(quad));
+            let [sx0, sy0, sx1, sy1] = quad.source;
+            let [x0, y0, x1, y1] = quad.screen;
+            let corners = [
+                (ndc(x0, y0), texel(sx0, sy0)),
+                (ndc(x1, y0), texel(sx1, sy0)),
+                (ndc(x0, y1), texel(sx0, sy1)),
+                (ndc(x1, y1), texel(sx1, sy1)),
+            ];
+            for i in [0, 1, 2, 2, 1, 3] {
+                vertices.push(Vertex {
+                    ndc: corners[i].0,
+                    texel: corners[i].1,
+                    nearest,
+                });
+            }
+            self.draws.push((key, 6));
+        }
+        if !vertices.is_empty() {
+            let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+            let reuse = self
+                .vertices
+                .as_ref()
+                .is_some_and(|b| b.size() >= bytes.len() as u64);
+            if !reuse {
+                self.vertices = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vkraw image quads"),
+                    size: (bytes.len() as u64).next_power_of_two(),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+            }
+            queue.write_buffer(self.vertices.as_ref().unwrap(), 0, bytes);
+        }
+        // Evict least recently used tiles beyond the budget.
+        let mut resident = self.resident_bytes();
+        if resident > self.budget {
+            let mut by_age: Vec<_> = self
+                .tiles
+                .iter()
+                .filter(|(k, t)| t.used != self.frame && **k != top)
+                .map(|(k, t)| (t.used, *k, t.bytes))
+                .collect();
+            by_age.sort();
+            for (_, key, bytes) in by_age {
+                if resident <= self.budget {
+                    break;
+                }
+                self.tiles.remove(&key);
+                resident -= bytes;
+            }
+        }
+    }
+    fn nearest_level0(&self, quad: &Quad) -> bool {
+        // Level 0 is drawn only from 100% up, where nearest is the default.
+        let screen_width = quad.screen[2] - quad.screen[0];
+        let source_width = quad.source[2] - quad.source[0];
+        quad.level == 0 && screen_width >= source_width * 0.999
+    }
+    pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, screen: [u32; 2]) {
+        let Some(vertices) = &self.vertices else {
+            return;
+        };
+        if self.draws.is_empty() {
+            return;
+        }
+        pass.set_viewport(0., 0., screen[0] as f32, screen[1] as f32, 0., 1.);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+        pass.set_vertex_buffer(0, vertices.slice(..));
+        let mut first = 0;
+        for (key, count) in &self.draws {
+            if let Some(tile) = self.tiles.get(key) {
+                pass.set_bind_group(1, &tile.bind_group, &[]);
+                pass.draw(first..first + count, 0..1);
+            }
+            first += count;
+        }
+    }
+}
+
+/// The viewer's paint callback.
+pub struct ImageCallback {
+    pub image: std::sync::Arc<vkraw_app::coordinator::PreviewImage>,
+    pub quads: Vec<Quad>,
+    pub display: Display,
+}
+impl egui_wgpu::CallbackTrait for ImageCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen: &egui_wgpu::ScreenDescriptor,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(renderer) = resources.get_mut::<ImageRenderer>() {
+            renderer.prepare(
+                device,
+                queue,
+                Frame {
+                    screen: screen.size_in_pixels,
+                    view: &self.image.view,
+                    image_id: self.image.revision,
+                    quads: &self.quads,
+                    display: self.display,
+                },
+            );
+        }
+        Vec::new()
+    }
+    fn paint(
+        &self,
+        info: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        resources: &egui_wgpu::CallbackResources,
+    ) {
+        if let Some(renderer) = resources.get::<ImageRenderer>() {
+            renderer.paint(pass, info.screen_size_px);
+        }
+    }
+}
+use eframe::egui;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vkraw_core::{
+        develop::{DevelopedFrame, DevelopedPixels},
+        encoding::Metadata,
+        image::{Orientation, Plane, Rect, RgbImage, Size},
+    };
+    fn view(width: usize, height: usize, sample: impl Fn(usize, usize) -> f32 + Sync) -> ViewImage {
+        let size = Size::new(width, height).unwrap();
+        let planes = [0, 1, 2].map(|_| Plane::from_fn(size, &sample));
+        ViewImage::from_developed(DevelopedFrame {
+            pixels: DevelopedPixels::Rgb(RgbImage::from_planes(planes).unwrap()),
+            crop: Rect::full(size),
+            orientation: Orientation(1),
+            metadata: Metadata::new(),
+            output_gamut: None,
+            demosaic_time: Default::default(),
+            color_time: Default::default(),
+            highlight_time: None,
+            warnings: Vec::new(),
+        })
+        .unwrap()
+    }
+    #[test]
+    fn layout_picks_levels_and_only_visible_tiles() {
+        let v = view(1500, 700, |_, _| 0.5);
+        let full = Placement {
+            origin: [0., 0.],
+            zoom: 1.,
+        };
+        let quads = layout(&v, full, [0., 0., 600., 400.]);
+        assert_eq!(quads.len(), 2, "two 512 tiles across 600 px, one row");
+        assert!(quads.iter().all(|q| q.level == 0));
+        assert_eq!(quads[1].screen, [512., 0., 1024., 512.]);
+        // Fit at 0.3: level 1 (downsampled by 0.6 from it).
+        let fit = Placement {
+            origin: [10., 10.],
+            zoom: 0.3,
+        };
+        assert_eq!(fit.level(v.levels.len()), 1);
+        let quads = layout(&v, fit, [0., 0., 2000., 2000.]);
+        assert_eq!(quads.len(), 2);
+        assert_eq!(quads[0].source, [0., 0., 512., 350.]);
+        // 200%: level 0 and the screen rect doubles.
+        let zoomed = Placement {
+            origin: [-100., 0.],
+            zoom: 2.,
+        };
+        let quads = layout(&v, zoomed, [0., 0., 100., 100.]);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(quads[0].screen, [-100., 0., 924., 1024.]);
+        assert!(layout(&v, full, [2000., 0., 2100., 10.]).is_empty());
+    }
+    /// A device for presentation tests, or None when no adapter exists
+    /// (VKRAW_REQUIRE_VULKAN=1 turns that into a failure).
+    fn device() -> Option<(wgpu::Device, wgpu::Queue, String)> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok();
+        let Some(adapter) = adapter else {
+            assert!(
+                std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+                "no GPU adapter for the presentation readback test"
+            );
+            eprintln!("skipping presentation readback: no GPU adapter");
+            return None;
+        };
+        let name = format!("{:?}", adapter.get_info());
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        Some((device, queue, name))
+    }
+    /// Render `view` at 100% into a `format` target and read the RGBA bytes.
+    fn readback(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        view: &ViewImage,
+        display: Display,
+        placement: Placement,
+        size: [u32; 2],
+    ) -> Vec<[u8; 4]> {
+        let mut renderer = ImageRenderer::new(device, format);
+        assert_eq!(renderer.srgb_target(), format.is_srgb());
+        let quads = layout(view, placement, [0., 0., size[0] as f32, size[1] as f32]);
+        renderer.prepare(
+            device,
+            queue,
+            Frame {
+                screen: size,
+                view,
+                image_id: 1,
+                quads: &quads,
+                display,
+            },
+        );
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+        let row = (size[0] * 4).next_multiple_of(256);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * size[1]) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            renderer.paint(&mut pass, size);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buffer.slice(..).get_mapped_range();
+        let mut pixels = Vec::new();
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let i = (y * row + x * 4) as usize;
+                pixels.push([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+            }
+        }
+        pixels
+    }
+    #[test]
+    fn presented_framebuffer_values_follow_the_display_formula() {
+        let Some((device, queue, adapter)) = device() else {
+            return;
+        };
+        eprintln!("presentation readback on {adapter}");
+        // Negative, zero, dark (distinguishes 2.2 from sRGB), mid, HDR, NaN.
+        let samples = [-0.5f32, 0., 0.001, 0.01, 0.18, 0.5, 0.9, 1., 4., f32::NAN];
+        let view = view(samples.len(), 1, |x, _| samples[x]);
+        let at_100 = Placement {
+            origin: [0., 0.],
+            zoom: 1.,
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            for gamma in [0.2f32, 1., 2.2, 4.] {
+                for exposure in [0f32, -2., 1.] {
+                    let display = Display {
+                        exposure,
+                        gamma,
+                        channels: vkraw_app::display::Channels::Rgb,
+                    };
+                    let pixels = readback(
+                        &device,
+                        &queue,
+                        format,
+                        &view,
+                        display,
+                        at_100,
+                        [samples.len() as u32, 1],
+                    );
+                    for (x, &l) in samples.iter().enumerate() {
+                        let p = pixels[x];
+                        if !l.is_finite() {
+                            assert!(p[0] == p[2] && p[1] == 0, "marker for NaN at {x}: {p:?}");
+                            continue;
+                        }
+                        let d = display.encode(l).unwrap();
+                        let expected = (d * 255.).round() as i32;
+                        for &v in &p[..3] {
+                            assert!(
+                                (v as i32 - expected).abs() <= 1,
+                                "{format:?} G={gamma} E={exposure} L={l}: got {v} want {expected}"
+                            );
+                        }
+                        assert_eq!(p[3], 255, "opaque");
+                    }
+                }
+            }
+        }
+        // 0.001 at gamma 2.2 is 11 codes from the piecewise sRGB value.
+        let pixels = readback(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &view,
+            Display::default(),
+            at_100,
+            [samples.len() as u32, 1],
+        );
+        let srgb = (vkraw_app::display::linear_to_srgb(0.001) * 255.).round() as i32;
+        assert!((pixels[2][0] as i32 - srgb).abs() > 5);
+    }
+    #[test]
+    fn presented_channels_and_downsampling_use_linear_data() {
+        let Some((device, queue, _)) = device() else {
+            return;
+        };
+        let size = Size::new(4, 2).unwrap();
+        // Alternating 0 and 1 columns: a 50% downsample averages to 0.5
+        // in linear light before encoding.
+        let planes = [0.25f32, 1., 0.5]
+            .map(|scale| Plane::from_fn(size, move |x, _| if x % 2 == 0 { 0. } else { scale }));
+        let view = ViewImage::from_developed(DevelopedFrame {
+            pixels: DevelopedPixels::Rgb(RgbImage::from_planes(planes).unwrap()),
+            crop: Rect::full(size),
+            orientation: Orientation(1),
+            metadata: Metadata::new(),
+            output_gamut: None,
+            demosaic_time: Default::default(),
+            color_time: Default::default(),
+            highlight_time: None,
+            warnings: Vec::new(),
+        })
+        .unwrap();
+        let display = Display {
+            gamma: 1.,
+            channels: vkraw_app::display::Channels::Green,
+            ..Default::default()
+        };
+        let pixels = readback(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &view,
+            display,
+            Placement {
+                origin: [0., 0.],
+                zoom: 0.5,
+            },
+            [2, 1],
+        );
+        for p in pixels {
+            // Green (1 at odd columns) replicated to grey, averaged to 0.5.
+            for &v in &p[..3] {
+                assert!((v as i32 - 128).abs() <= 1, "{p:?}");
+            }
+        }
+    }
+    #[test]
+    fn tiles_carry_an_apron_and_mark_nonfinite_samples() {
+        let v = view(
+            600,
+            3,
+            |x, y| if (x, y) == (2, 1) { f32::NAN } else { x as f32 },
+        );
+        let (w, h, texels) = tile_texels(&v, 0, 1, 0);
+        assert_eq!((w, h), (600 - 512 + 2, 5));
+        // Left apron repeats column 511; right apron clamps at the edge.
+        assert_eq!(texels[4 + 4 * w as usize], 512.);
+        assert_eq!(texels[4 * w as usize], 511.);
+        let (w, _, texels) = tile_texels(&v, 0, 0, 0);
+        let marker = (2 * w as usize + 3) * 4;
+        assert_eq!(texels[marker + 3], 0., "alpha marks NaN");
+    }
+}

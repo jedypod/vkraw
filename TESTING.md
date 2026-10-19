@@ -185,3 +185,49 @@ python3 crates/core/tests/reference/generate_rhi.py /path/to/highlight-reconstru
 ```
 
 The generator requires NumPy; it writes only synthetic reference values.
+
+## GUI and application services
+
+`vkraw-app` holds the settings model and descriptors, discovery, output
+planning, the queue, presets/sessions and the export/preview coordinator;
+the CLI and GUI are adapters over it. Behaviour is tested through that
+service on synthetic DNGs:
+
+```sh
+cargo test -p vkraw-app --release --locked
+cargo test -p vkraw --release --locked --test gui_parity
+cargo test -p vkraw-core --release --locked --test shared_resources
+```
+
+They cover settings defaults (CLI parity, ZIPS), inactive-value handling and
+field-attributed validation, descriptor round trips and a test-only registered
+algorithm and method setting (`tests/extensibility.rs`), recursive/overlapping
+imports, symlink cycles, unreadable folders, non-UTF-8 and wildcard filenames,
+cancellation, queue identity/reparenting/removal/undo/filters, pure output
+planning with strict collisions and no writes, frozen submissions, single-frame
+renders, skip/cancel terminal counts, stale-preview rejection, preview pixels
+equal to a float EXR export, exposure mapping and the display formula,
+presets/sessions with lossless paths, and identical CLI and GUI EXR pixels and
+metadata. Core tests cover shared admission with preview/batch alternation,
+the development gate, retention charges and in-place reconfiguration.
+
+The GUI tests run the real application headlessly (egui_kittest) on a wgpu
+device and read back the image shader's output:
+
+```sh
+VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-gui --locked
+cargo test --release -p vkraw-gui --locked -- --ignored --nocapture   # 10,000-frame queue timing
+```
+
+`render::tests` render known samples (negative, 0.001, 0.18, HDR, NaN) through
+the viewer pipeline into Rgba8Unorm, Bgra8Unorm and sRGB-encoding targets for
+gamma 0.2/1/2.2/4 and several exposures and compare the framebuffer with
+`clamp(L·2^E)^(1/G)`; they also check channel replication and linear-light
+downsampling. `ui_tests` import, open the viewer, retarget it by selection,
+check that exposure/gamma changes issue no processing request, process the
+queue (including collapsed rows), skip existing outputs, remove a folder and
+undo, and type invalid and out-of-range values. A glyph test checks that every
+interface symbol exists in egui's bundled fonts. Without a GPU adapter these
+tests skip unless `VKRAW_REQUIRE_VULKAN=1`. Native drag-and-drop, dialogs,
+multi-monitor/DPI behaviour and non-Linux platforms need the manual checks in
+[docs/GUI.md](docs/GUI.md#validation-status).

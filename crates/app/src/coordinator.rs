@@ -1,0 +1,739 @@
+//! Runs exports and previews on worker threads with one shared admission,
+//! compute pool, development stage and backend, and reports owned events.
+//!
+//! Only one export submission runs at a time. A submission is frozen when it
+//! is made: its frames, effective settings and destinations do not change
+//! afterwards. Previews keep at most one development in flight and one
+//! coalesced pending request; a newer request cancels the older one at its
+//! next safe boundary (before admission or development), and results carry
+//! the request's revision so front ends can discard stale ones.
+use crate::{
+    backend::{self, Backend},
+    discovery::DiscoveredInput,
+    output::{self, Action, Collisions, Destination},
+    queue::FrameId,
+    settings::{Effective, Settings},
+    view::ViewImage,
+};
+use anyhow::Result;
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant, SystemTime},
+};
+use vkraw_core::scheduling::{self, Event as CoreEvent, Retention, SharedResources, Stage};
+
+/// Version of [`RunSpec`] records.
+pub const RUN_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunKind {
+    /// Every queued frame.
+    Queue,
+    /// The selected frames.
+    Selection,
+    /// Failed and cancelled frames of earlier runs.
+    Retry,
+}
+/// An immutable export submission.
+#[derive(Clone)]
+pub struct RunSpec {
+    pub version: u32,
+    pub id: u64,
+    pub kind: RunKind,
+    pub frames: Vec<(FrameId, DiscoveredInput)>,
+    /// The output folder; frames keep their source tree beneath it.
+    pub directory: PathBuf,
+    pub effective: Effective,
+    /// The settings as captured, for run details.
+    pub settings: Settings,
+    pub created: SystemTime,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameTimings {
+    pub decode: Duration,
+    pub demosaic: Duration,
+    pub highlight: Option<Duration>,
+    pub color: Duration,
+    pub encode: Duration,
+    pub warnings: Vec<String>,
+}
+impl FrameTimings {
+    pub fn total(&self) -> Duration {
+        self.decode + self.demosaic + self.highlight.unwrap_or_default() + self.color + self.encode
+    }
+}
+impl From<scheduling::Timings> for FrameTimings {
+    fn from(t: scheduling::Timings) -> Self {
+        Self {
+            decode: t.decode,
+            demosaic: t.demosaic,
+            highlight: t.highlight,
+            color: t.color,
+            encode: t.encode,
+            warnings: t.warnings,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameOutcome {
+    /// Published.
+    Succeeded(FrameTimings),
+    Failed(String),
+    /// Not started, or stopped before publication, after cancellation.
+    Cancelled,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunSummary {
+    pub submitted: usize,
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub elapsed: Duration,
+    pub peak_reserved_bytes: usize,
+    pub peak_inflight: usize,
+    pub cancel_requested: bool,
+}
+#[derive(Clone, Debug)]
+pub enum ExportEvent {
+    /// Validating the submission before any output is created.
+    Preflight {
+        run: u64,
+    },
+    /// Nothing was written.
+    Rejected {
+        run: u64,
+        message: String,
+    },
+    Started {
+        run: u64,
+        writes: Vec<(FrameId, PathBuf)>,
+        skipped: Vec<(FrameId, PathBuf)>,
+        backend: String,
+    },
+    Stage {
+        run: u64,
+        frame: FrameId,
+        stage: Stage,
+    },
+    Frame {
+        run: u64,
+        frame: FrameId,
+        output: PathBuf,
+        outcome: FrameOutcome,
+    },
+    Finished {
+        run: u64,
+        summary: RunSummary,
+    },
+}
+/// Identifies the source file a preview was developed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceKey {
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+impl SourceKey {
+    pub fn of(path: &std::path::Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+#[derive(Clone)]
+pub struct PreviewRequest {
+    pub frame: FrameId,
+    pub path: PathBuf,
+    /// Monotonic, assigned by the front end.
+    pub revision: u64,
+    pub effective: Effective,
+}
+/// A developed preview. Dropping the last reference releases its charge.
+pub struct PreviewImage {
+    pub frame: FrameId,
+    pub revision: u64,
+    pub processing_key: u64,
+    pub source: Option<SourceKey>,
+    pub view: ViewImage,
+    pub timings: FrameTimings,
+    pub warnings: Vec<String>,
+    /// Actual execution, which may differ from the request while a batch
+    /// owns the backend.
+    pub backend: String,
+    pub processing: Vec<(String, String)>,
+    _retention: Retention,
+}
+impl std::fmt::Debug for PreviewImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreviewImage")
+            .field("frame", &self.frame)
+            .field("revision", &self.revision)
+            .field("size", &(self.view.width, self.view.height))
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
+    }
+}
+#[derive(Clone, Debug)]
+pub enum PreviewEvent {
+    Stage {
+        revision: u64,
+        frame: FrameId,
+        stage: Stage,
+        /// A batch is running, so waits are for batch resources.
+        batch_active: bool,
+    },
+    Ready(Arc<PreviewImage>),
+    Failed {
+        revision: u64,
+        frame: FrameId,
+        processing_key: u64,
+        message: String,
+    },
+}
+#[derive(Clone)]
+pub struct PlanRequest {
+    pub revision: u64,
+    pub frames: Vec<(FrameId, DiscoveredInput)>,
+    pub directory: PathBuf,
+    pub overwrite: bool,
+}
+#[derive(Clone, Debug)]
+pub struct PlanOutcome {
+    pub revision: u64,
+    /// Prospective outputs, or the first blocking problem.
+    pub result: Result<Vec<(FrameId, PathBuf, Action)>, String>,
+}
+#[derive(Clone, Debug)]
+pub enum Event {
+    Export(ExportEvent),
+    Preview(PreviewEvent),
+    Plan(PlanOutcome),
+}
+
+type Repaint = Arc<dyn Fn() + Send + Sync>;
+struct Slot<T> {
+    pending: Option<T>,
+    in_flight: Option<Arc<AtomicBool>>,
+    shutdown: bool,
+}
+/// A worker that always processes the most recent request.
+struct Latest<T> {
+    slot: Mutex<Slot<T>>,
+    changed: Condvar,
+}
+impl<T> Latest<T> {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(Slot {
+                pending: None,
+                in_flight: None,
+                shutdown: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+    fn submit(&self, request: Option<T>) {
+        let mut slot = self.slot.lock().unwrap();
+        if let Some(cancel) = &slot.in_flight {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        slot.pending = request;
+        self.changed.notify_all();
+    }
+    fn next(&self) -> Option<(T, Arc<AtomicBool>)> {
+        let mut slot = self.slot.lock().unwrap();
+        loop {
+            if slot.shutdown {
+                return None;
+            }
+            if let Some(request) = slot.pending.take() {
+                let cancel = Arc::new(AtomicBool::new(false));
+                slot.in_flight = Some(cancel.clone());
+                return Some((request, cancel));
+            }
+            slot = self.changed.wait(slot).unwrap();
+        }
+    }
+    fn done(&self) {
+        self.slot.lock().unwrap().in_flight = None;
+        self.changed.notify_all();
+    }
+    fn busy(&self) -> bool {
+        let slot = self.slot.lock().unwrap();
+        slot.pending.is_some() || slot.in_flight.is_some()
+    }
+    fn shutdown(&self) {
+        let mut slot = self.slot.lock().unwrap();
+        slot.shutdown = true;
+        slot.pending = None;
+        if let Some(cancel) = &slot.in_flight {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.changed.notify_all();
+    }
+}
+#[derive(Default)]
+struct Resources {
+    shared: Option<Arc<SharedResources>>,
+    backends: Vec<Arc<Backend>>,
+}
+struct Active {
+    run: u64,
+    cancel: Arc<AtomicBool>,
+    /// Cleared just before the run's final event, so a front end that
+    /// reacts to that event can submit again at once.
+    running: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+    backend: Option<Arc<Backend>>,
+}
+struct Inner {
+    events: mpsc::Sender<Event>,
+    repaint: Repaint,
+    resources: Mutex<Resources>,
+    export: Mutex<Option<Active>>,
+    preview: Latest<PreviewRequest>,
+    plan: Latest<PlanRequest>,
+}
+impl Inner {
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+        (self.repaint)();
+    }
+    fn batch_backend(&self) -> Option<Arc<Backend>> {
+        let export = self.export.lock().unwrap();
+        export
+            .as_ref()
+            .filter(|a| a.running.load(Ordering::Acquire))
+            .and_then(|a| a.backend.clone())
+    }
+    /// Shared resources configured for `effective` where possible, and a
+    /// backend. While a batch owns a backend, previews use it too, so the
+    /// viewer never creates an independent processing workspace.
+    fn resources(&self, effective: &Effective) -> Result<(Arc<SharedResources>, Arc<Backend>)> {
+        let batch = self.batch_backend();
+        let mut r = self.resources.lock().unwrap();
+        let schedule = effective.schedule(Default::default());
+        let shared = match &r.shared {
+            Some(shared) => {
+                if !shared.matches(&schedule) {
+                    // Applies only while no frame is being processed.
+                    shared.reconfigure(&schedule)?;
+                }
+                shared.clone()
+            }
+            None => {
+                let shared = Arc::new(SharedResources::new(&schedule)?);
+                r.shared = Some(shared.clone());
+                shared
+            }
+        };
+        if let Some(batch) = batch {
+            return Ok((shared, batch));
+        }
+        let backend = match r.backends.iter().find(|b| b.request == effective.backend) {
+            Some(b) => b.clone(),
+            None => {
+                let built = Arc::new(backend::build(effective.backend)?);
+                // Keep at most two idle backends (e.g. CPU for CFA and GPU).
+                r.backends.retain(|b| Arc::strong_count(b) > 1);
+                while r.backends.len() >= 2 {
+                    r.backends.remove(0);
+                }
+                r.backends.push(built.clone());
+                built
+            }
+        };
+        Ok((shared, backend))
+    }
+}
+
+pub struct Coordinator {
+    inner: Arc<Inner>,
+    events: mpsc::Receiver<Event>,
+    workers: Vec<JoinHandle<()>>,
+}
+impl Coordinator {
+    /// `repaint` is called after each event so the front end wakes up.
+    pub fn new(repaint: impl Fn() + Send + Sync + 'static) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let inner = Arc::new(Inner {
+            events: tx,
+            repaint: Arc::new(repaint),
+            resources: Mutex::new(Resources::default()),
+            export: Mutex::new(None),
+            preview: Latest::new(),
+            plan: Latest::new(),
+        });
+        let preview = {
+            let inner = inner.clone();
+            std::thread::Builder::new()
+                .name("vkraw-preview".into())
+                .spawn(move || {
+                    while let Some((request, cancel)) = inner.preview.next() {
+                        run_preview(&inner, request, &cancel);
+                        inner.preview.done();
+                    }
+                })
+                .expect("spawn preview worker")
+        };
+        let plan = {
+            let inner = inner.clone();
+            std::thread::Builder::new()
+                .name("vkraw-plan".into())
+                .spawn(move || {
+                    while let Some((request, _)) = inner.plan.next() {
+                        let outcome = run_plan(request);
+                        inner.plan.done();
+                        inner.emit(Event::Plan(outcome));
+                    }
+                })
+                .expect("spawn planning worker")
+        };
+        Self {
+            inner,
+            events: rx,
+            workers: vec![preview, plan],
+        }
+    }
+    pub fn try_event(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+    /// Start an export unless one is running; otherwise hand it back.
+    pub fn submit(&self, spec: RunSpec) -> Result<(), Box<RunSpec>> {
+        let mut export = self.inner.export.lock().unwrap();
+        if export
+            .as_ref()
+            .is_some_and(|a| a.running.load(Ordering::Acquire))
+        {
+            return Err(Box::new(spec));
+        }
+        // The previous run's thread has sent its last event; let it exit.
+        if let Some(previous) = export.take() {
+            let _ = previous.thread.join();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run = spec.id;
+        let inner = self.inner.clone();
+        let flag = cancel.clone();
+        let running = Arc::new(AtomicBool::new(true));
+        let active = running.clone();
+        let thread = std::thread::Builder::new()
+            .name("vkraw-export".into())
+            .spawn(move || run_export(&inner, spec, flag, active))
+            .expect("spawn export thread");
+        *export = Some(Active {
+            run,
+            cancel,
+            running,
+            thread,
+            backend: None,
+        });
+        Ok(())
+    }
+    pub fn export_active(&self) -> Option<u64> {
+        let export = self.inner.export.lock().unwrap();
+        export
+            .as_ref()
+            .filter(|a| a.running.load(Ordering::Acquire))
+            .map(|a| a.run)
+    }
+    /// Cooperative: stops admitting frames; in-flight stages drain.
+    pub fn cancel_export(&self) {
+        if let Some(active) = self.inner.export.lock().unwrap().as_ref() {
+            active.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    pub fn request_preview(&self, request: PreviewRequest) {
+        self.inner.preview.submit(Some(request));
+    }
+    /// Drop any pending preview and cancel the one in flight.
+    pub fn cancel_preview(&self) {
+        self.inner.preview.submit(None);
+    }
+    pub fn preview_busy(&self) -> bool {
+        self.inner.preview.busy()
+    }
+    pub fn request_plan(&self, request: PlanRequest) {
+        self.inner.plan.submit(Some(request));
+    }
+    /// Bytes charged against the shared budget (processing and retained).
+    pub fn reserved_bytes(&self) -> Option<(usize, usize)> {
+        let r = self.inner.resources.lock().unwrap();
+        r.shared
+            .as_ref()
+            .map(|s| (s.reserved_bytes(), s.memory_limit()))
+    }
+    /// Whether every worker has drained (for a safe shutdown).
+    pub fn idle(&self) -> bool {
+        self.export_active().is_none() && !self.inner.preview.busy()
+    }
+    /// Request a safe shutdown; poll [`Self::idle`] before exiting.
+    pub fn shutdown(&self) {
+        self.cancel_export();
+        self.inner.preview.shutdown();
+        self.inner.plan.shutdown();
+    }
+}
+impl Drop for Coordinator {
+    fn drop(&mut self) {
+        self.shutdown();
+        if let Some(active) = self.inner.export.lock().unwrap().take() {
+            let _ = active.thread.join();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn run_plan(request: PlanRequest) -> PlanOutcome {
+    let inputs: Vec<_> = request.frames.iter().map(|(_, i)| i.clone()).collect();
+    let result = if inputs.is_empty() {
+        Ok(Vec::new())
+    } else {
+        output::plan(
+            &inputs,
+            Destination::Directory(&request.directory),
+            request.overwrite,
+            Collisions::Reject,
+        )
+        .map(|plan| {
+            request
+                .frames
+                .iter()
+                .zip(plan.entries)
+                .map(|((id, _), e)| (*id, e.output, e.action))
+                .collect()
+        })
+        .map_err(|e| format!("{e:#}"))
+    };
+    PlanOutcome {
+        revision: request.revision,
+        result,
+    }
+}
+
+fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>) {
+    let PreviewRequest {
+        frame,
+        path,
+        revision,
+        effective,
+    } = request;
+    let processing_key = effective.processing_key();
+    let fail = |message: String| {
+        inner.emit(Event::Preview(PreviewEvent::Failed {
+            revision,
+            frame,
+            processing_key,
+            message,
+        }))
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    let (shared, backend) = match inner.resources(&effective) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("{e:#}")),
+    };
+    let source = SourceKey::of(&path);
+    let schedule = effective.schedule(cancel.clone());
+    let batch_active = || inner.batch_backend().is_some();
+    let pool = shared.pool();
+    let result = scheduling::develop_preview(
+        &path,
+        &effective.develop,
+        &effective.exr,
+        &schedule,
+        backend.compute.as_ref(),
+        &shared,
+        cancel,
+        |developed| {
+            let view = pool.install(|| ViewImage::from_developed(developed))?;
+            let bytes = view.bytes();
+            Ok((view, bytes))
+        },
+        |stage| {
+            inner.emit(Event::Preview(PreviewEvent::Stage {
+                revision,
+                frame,
+                stage,
+                batch_active: batch_active(),
+            }))
+        },
+    );
+    match result {
+        Ok(preview) => {
+            let image = PreviewImage {
+                frame,
+                revision,
+                processing_key,
+                source,
+                view: preview.value,
+                timings: preview.timings.into(),
+                warnings: preview.warnings,
+                backend: backend.describe(),
+                processing: effective.processing.clone(),
+                _retention: preview.retention,
+            };
+            inner.emit(Event::Preview(PreviewEvent::Ready(Arc::new(image))));
+        }
+        // A superseded request reports nothing; its successor follows.
+        Err(_) if cancel.load(Ordering::Relaxed) => {}
+        Err(e) => fail(format!("{e:#}")),
+    }
+}
+
+fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Arc<AtomicBool>) {
+    let run = spec.id;
+    let reject = |message: String| {
+        running.store(false, Ordering::Release);
+        inner.emit(Event::Export(ExportEvent::Rejected { run, message }));
+    };
+    inner.emit(Event::Export(ExportEvent::Preflight { run }));
+    let start = Instant::now();
+    if spec.frames.is_empty() {
+        return reject("no frames to export".into());
+    }
+    let missing: Vec<_> = spec
+        .frames
+        .iter()
+        .filter(|(_, i)| !i.path.is_file())
+        .map(|(_, i)| i.path.display().to_string())
+        .collect();
+    if !missing.is_empty() {
+        return reject(format!(
+            "{} source file(s) are missing: {}",
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
+    let inputs: Vec<_> = spec.frames.iter().map(|(_, i)| i.clone()).collect();
+    let plan = match output::plan(
+        &inputs,
+        Destination::Directory(&spec.directory),
+        spec.effective.exr.overwrite,
+        Collisions::Reject,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => return reject(format!("{e:#}")),
+    };
+    // Strict collisions keep one entry per input, in input order.
+    let mut writes = Vec::new();
+    let mut skipped = Vec::new();
+    for ((id, _), entry) in spec.frames.iter().zip(&plan.entries) {
+        match entry.action {
+            Action::Write => writes.push((*id, entry.output.clone())),
+            Action::Skip => skipped.push((*id, entry.output.clone())),
+        }
+    }
+    let (shared, backend) = if writes.is_empty() {
+        (None, None)
+    } else {
+        match inner.resources(&spec.effective) {
+            Ok((shared, backend)) => (Some(shared), Some(backend)),
+            Err(e) => return reject(format!("{e:#}")),
+        }
+    };
+    if let Err(e) = plan.create_directories() {
+        return reject(format!("{e:#}"));
+    }
+    if let Some(active) = inner.export.lock().unwrap().as_mut() {
+        active.backend = backend.clone();
+    }
+    inner.emit(Event::Export(ExportEvent::Started {
+        run,
+        writes: writes.clone(),
+        skipped: skipped.clone(),
+        backend: backend.as_ref().map_or("none".into(), |b| b.describe()),
+    }));
+    let mut summary = RunSummary {
+        submitted: spec.frames.len(),
+        skipped: skipped.len(),
+        ..Default::default()
+    };
+    if let (Some(shared), Some(backend)) = (shared, backend) {
+        let jobs = plan.jobs();
+        let schedule = spec.effective.schedule(cancel.clone());
+        let result = scheduling::run_with_events(
+            &jobs,
+            &spec.effective.develop,
+            &spec.effective.exr,
+            &schedule,
+            backend.compute.as_ref(),
+            Some(&shared),
+            |event| match event {
+                CoreEvent::Stage { index, stage } => {
+                    inner.emit(Event::Export(ExportEvent::Stage {
+                        run,
+                        frame: writes[index].0,
+                        stage,
+                    }))
+                }
+                CoreEvent::Frame(report) => {
+                    let outcome = match &report.result {
+                        Ok(t) => FrameOutcome::Succeeded(FrameTimings {
+                            decode: t.decode,
+                            demosaic: t.demosaic,
+                            highlight: t.highlight,
+                            color: t.color,
+                            encode: t.encode,
+                            warnings: t.warnings.clone(),
+                        }),
+                        Err(e)
+                            if cancel.load(Ordering::Relaxed) && e.to_string() == "cancelled" =>
+                        {
+                            FrameOutcome::Cancelled
+                        }
+                        Err(e) => FrameOutcome::Failed(format!(
+                            "{}: {e:#} (backend {})",
+                            report.job.input.display(),
+                            backend.describe()
+                        )),
+                    };
+                    match &outcome {
+                        FrameOutcome::Succeeded(_) => summary.succeeded += 1,
+                        FrameOutcome::Failed(_) => summary.failed += 1,
+                        FrameOutcome::Cancelled => summary.cancelled += 1,
+                    }
+                    inner.emit(Event::Export(ExportEvent::Frame {
+                        run,
+                        frame: writes[report.index].0,
+                        output: report.job.output.clone(),
+                        outcome,
+                    }));
+                }
+            },
+        );
+        match result {
+            Ok(report) => {
+                summary.peak_reserved_bytes = report.peak_reserved_bytes;
+                summary.peak_inflight = report.peak_inflight;
+            }
+            Err(e) => {
+                // Nothing ran: every write fails with the scheduler's reason.
+                for (id, output) in &writes {
+                    summary.failed += 1;
+                    inner.emit(Event::Export(ExportEvent::Frame {
+                        run,
+                        frame: *id,
+                        output: output.clone(),
+                        outcome: FrameOutcome::Failed(format!("{e:#}")),
+                    }));
+                }
+            }
+        }
+    }
+    summary.elapsed = start.elapsed();
+    summary.cancel_requested = cancel.load(Ordering::Relaxed);
+    running.store(false, Ordering::Release);
+    inner.emit(Event::Export(ExportEvent::Finished { run, summary }));
+}

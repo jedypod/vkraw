@@ -21,7 +21,16 @@ pub trait DemosaicTransfer: Send + Sync {
             patterns: &crate::image::BayerPattern::ALL,
         }
     }
+    /// Stable identifier.
     fn name(&self) -> &'static str;
+    /// Short presentation name; defaults to the identifier.
+    fn label(&self) -> &'static str {
+        self.name()
+    }
+    /// One-sentence summary for choosers and tooltips.
+    fn description(&self) -> &'static str {
+        ""
+    }
     fn revision(&self) -> u32;
     fn parameters(&self) -> &'static [Parameter] {
         &[]
@@ -67,6 +76,12 @@ impl DemosaicTransfer for LinearTransfer {
     fn name(&self) -> &'static str {
         "linear"
     }
+    fn label(&self) -> &'static str {
+        "Linear"
+    }
+    fn description(&self) -> &'static str {
+        "Interpolate the scene-linear mosaic directly."
+    }
     fn revision(&self) -> u32 {
         1
     }
@@ -79,6 +94,12 @@ impl DemosaicTransfer for SrgbTransfer {
     }
     fn name(&self) -> &'static str {
         "srgb"
+    }
+    fn label(&self) -> &'static str {
+        "Signed sRGB"
+    }
+    fn description(&self) -> &'static str {
+        "Interpolate through a signed, extended sRGB curve, inverted afterwards."
     }
     fn revision(&self) -> u32 {
         1

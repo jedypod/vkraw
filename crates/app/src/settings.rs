@@ -1,0 +1,907 @@
+//! Typed processing settings shared by every front end: defaults, which
+//! settings apply, validation, and the effective core configuration.
+//!
+//! Inactive values (a highlight method's settings while another method is
+//! selected, white balance during a level-2 CFA export, ...) are retained so
+//! switching back restores them, but they are omitted from [`Effective`] and
+//! never cause validation errors.
+use crate::registry::Registries;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    hash::{Hash, Hasher},
+    sync::{Arc, atomic::AtomicBool},
+};
+use vkraw_core::{
+    color::{
+        camera::{WhiteBalance, normalize_gains},
+        gamut::Gamut,
+        temperature,
+    },
+    develop::{CfaMode, CropMode, DevelopOptions},
+    encoding::{ExrCompression, ExrSampleType, ExrSettings},
+    image::BayerPattern,
+    memory::MemoryPolicy,
+    scheduling::ScheduleOptions,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Demosaiced, white-balanced RGB in the output gamut.
+    #[default]
+    Developed,
+    /// The undemosaiced sensor mosaic at [`Settings::cfa_level`].
+    Cfa,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum WhiteBalanceMode {
+    /// The camera's as-shot white, resolved per frame.
+    #[default]
+    Camera,
+    None,
+    Gains,
+    Kelvin,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct WhiteBalanceSettings {
+    pub mode: WhiteBalanceMode,
+    /// RGB multipliers; normalized so green is 1 when applied.
+    pub gains: [f64; 3],
+    pub kelvin: f64,
+    /// CIE 1960 delta uv; positive is greener. Kelvin mode only.
+    pub tint: f64,
+}
+impl Default for WhiteBalanceSettings {
+    fn default() -> Self {
+        Self {
+            mode: WhiteBalanceMode::Camera,
+            gains: [1.; 3],
+            kelvin: 5600.,
+            tint: 0.,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum GamutMode {
+    /// Camera native RGB.
+    #[default]
+    Native,
+    Builtin,
+    /// Eight xy chromaticities: rx ry gx gy bx by wx wy.
+    Primaries,
+    /// Row-major 3×3 RGB-to-XYZ matrix whose white has Y=1.
+    Matrix,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct GamutSettings {
+    pub mode: GamutMode,
+    pub builtin: String,
+    pub primaries: [f64; 8],
+    pub matrix: [f64; 9],
+}
+impl Default for GamutSettings {
+    fn default() -> Self {
+        Self {
+            mode: GamutMode::Native,
+            builtin: Gamut::BUILTIN_NAMES[0].into(),
+            // Rec.709 primaries, D65 white: a valid starting point to edit.
+            primaries: [0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.3290],
+            matrix: [
+                0.4124, 0.3576, 0.1805, 0.2126, 0.7152, 0.0722, 0.0193, 0.1192, 0.9505,
+            ],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Crop {
+    /// Every decoded pixel.
+    Full,
+    #[default]
+    Active,
+    /// The camera's suggested crop.
+    Default,
+}
+impl Crop {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Active, Self::Default];
+    pub fn core(self) -> CropMode {
+        match self {
+            Self::Full => CropMode::Full,
+            Self::Active => CropMode::ActiveArea,
+            Self::Default => CropMode::Default,
+        }
+    }
+    pub fn id(self) -> &'static str {
+        self.core().name()
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SampleType {
+    #[default]
+    Half,
+    Float,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Existing {
+    /// Keep existing EXRs and skip their inputs.
+    #[default]
+    Skip,
+    Replace,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum BackendChoice {
+    /// GPU when available, otherwise CPU.
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+impl BackendChoice {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuMemory {
+    /// The backend's own device policy.
+    #[default]
+    Default,
+    /// Keep 10% of video memory free.
+    Auto,
+    Fixed(u64),
+}
+
+/// Every user-facing processing, export and performance choice. Output
+/// destinations are session state, not part of a preset.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Settings {
+    /// Repair isolated hot and cold photosites before highlight analysis.
+    pub hot_pixels: bool,
+    /// Square-root sensor difference before a photosite is repaired.
+    pub hot_pixel_threshold: f32,
+    pub mode: Mode,
+    /// CFA export level 1–4, retained while developing.
+    pub cfa_level: u8,
+    pub algorithm: String,
+    pub demosaic_transfer: String,
+    pub highlight: String,
+    /// Method id → setting id → value. Missing entries use the default.
+    pub highlight_settings: BTreeMap<String, BTreeMap<String, f64>>,
+    pub white_balance: WhiteBalanceSettings,
+    pub gamut: GamutSettings,
+    pub crop: Crop,
+    /// Bayer layout name (RGGB, GRBG, GBRG, BGGR); None keeps the source's.
+    pub cfa_layout: Option<String>,
+    pub cfa_clip_normalize: bool,
+    pub sample_type: SampleType,
+    pub compression: String,
+    pub dwa_level: f32,
+    pub existing: Existing,
+    pub backend: BackendChoice,
+    /// Most frames in flight.
+    pub parallel: usize,
+    /// None uses every logical CPU.
+    pub threads: Option<usize>,
+    /// Host budget in bytes; None keeps 20% of available memory free.
+    pub memory_limit: Option<u64>,
+    pub gpu_memory_limit: GpuMemory,
+    /// Concurrent EXR blocks; None chooses from workers and budget.
+    pub encoder_blocks: Option<usize>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        let develop = DevelopOptions::default();
+        let schedule = ScheduleOptions::default();
+        Self {
+            hot_pixels: develop.hot_pixels.is_some(),
+            hot_pixel_threshold: vkraw_core::hot_pixels::Settings::default().threshold,
+            mode: Mode::Developed,
+            cfa_level: CfaMode::Normalized.number(),
+            algorithm: develop.algorithm.name().into(),
+            demosaic_transfer: develop.demosaic_transfer.name().into(),
+            highlight: develop.highlight.name().into(),
+            highlight_settings: BTreeMap::new(),
+            white_balance: WhiteBalanceSettings::default(),
+            gamut: GamutSettings::default(),
+            crop: Crop::Active,
+            cfa_layout: None,
+            cfa_clip_normalize: false,
+            sample_type: SampleType::Half,
+            // The command line's default; the low-level core default is DWAA.
+            compression: ExrCompression::Zips.name().into(),
+            dwa_level: ExrSettings::default().dwa_level,
+            existing: Existing::Skip,
+            backend: BackendChoice::Auto,
+            parallel: schedule.max_inflight,
+            threads: None,
+            memory_limit: None,
+            gpu_memory_limit: GpuMemory::Default,
+            encoder_blocks: None,
+        }
+    }
+}
+
+/// A validation problem attributed to one setting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    /// Descriptor id ([`crate::schema`]).
+    pub field: String,
+    pub message: String,
+}
+impl std::fmt::Display for Issue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Requested compute backend; the actual one is reported after construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackendRequest {
+    pub choice: BackendChoice,
+    pub gpu_memory: Option<MemoryPolicy>,
+}
+
+/// The resolved configuration a run or preview uses. Only applicable
+/// settings contribute; inactive retained values are absent.
+#[derive(Clone)]
+pub struct Effective {
+    pub develop: DevelopOptions,
+    pub exr: ExrSettings,
+    pub memory_policy: MemoryPolicy,
+    pub max_inflight: usize,
+    pub threads: usize,
+    pub backend: BackendRequest,
+    /// Applicable processing settings as `(id, value)`, in schema order.
+    pub processing: Vec<(String, String)>,
+    /// Applicable export (encoder and existing-file) settings.
+    pub export: Vec<(String, String)>,
+}
+impl Effective {
+    /// Changes when previewed pixels can change.
+    pub fn processing_key(&self) -> u64 {
+        key(&self.processing)
+    }
+    pub fn export_key(&self) -> u64 {
+        key(&self.export)
+    }
+    /// Scheduler options; the automatic host limit is measured now.
+    pub fn schedule(&self, cancellation: Arc<AtomicBool>) -> ScheduleOptions {
+        ScheduleOptions {
+            memory_limit: self.memory_policy.host_limit(),
+            memory_policy: self.memory_policy,
+            max_inflight: self.max_inflight,
+            threads: self.threads,
+            fail_fast: false,
+            cancellation,
+        }
+    }
+}
+fn key(values: &[(String, String)]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    values.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Why a setting does not currently apply.
+pub type Inactive = Option<&'static str>;
+
+impl Settings {
+    pub fn cfa(&self) -> Option<CfaMode> {
+        (self.mode == Mode::Cfa).then(|| CfaMode::from_number(self.cfa_level))?
+    }
+    fn developed(&self) -> bool {
+        self.mode == Mode::Developed
+    }
+    /// Whether white balance contributes to the result.
+    pub fn white_balance_applies(&self) -> bool {
+        self.developed() || self.cfa().is_some_and(|m| m >= CfaMode::WhiteBalanced)
+    }
+    pub fn gamut_applies(&self) -> bool {
+        self.developed() || self.cfa() == Some(CfaMode::Gamut)
+    }
+    /// None when `field` (a descriptor id) applies, otherwise the reason.
+    pub fn inactive(&self, field: &str) -> Inactive {
+        let cfa = self.cfa();
+        match field {
+            "algorithm" | "demosaic-transfer" | "highlight" if !self.developed() => {
+                Some("CFA export bypasses demosaicing and highlight reconstruction")
+            }
+            f if f.starts_with("highlight.") => {
+                if !self.developed() {
+                    return Some("CFA export bypasses highlight reconstruction");
+                }
+                let method = f["highlight.".len()..].split('.').next().unwrap_or("");
+                (method != self.highlight).then_some("Only configures its own highlight method")
+            }
+            "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint"
+                if !self.white_balance_applies() =>
+            {
+                Some("White balance applies to developed output and CFA levels 3–4")
+            }
+            "wb-gains" if self.white_balance.mode != WhiteBalanceMode::Gains => {
+                Some("Applies to RGB-gain white balance")
+            }
+            "wb-kelvin" | "wb-tint" if self.white_balance.mode != WhiteBalanceMode::Kelvin => {
+                Some("Applies to Kelvin white balance")
+            }
+            "gamut" | "gamut-builtin" | "gamut-primaries" | "gamut-matrix"
+                if !self.gamut_applies() =>
+            {
+                Some("Gamut conversion applies to developed output and CFA level 4")
+            }
+            "gamut-builtin" if self.gamut.mode != GamutMode::Builtin => {
+                Some("Applies to built-in gamuts")
+            }
+            "gamut-primaries" if self.gamut.mode != GamutMode::Primaries => {
+                Some("Applies to custom primaries")
+            }
+            "gamut-matrix" if self.gamut.mode != GamutMode::Matrix => {
+                Some("Applies to a custom matrix")
+            }
+            "cfa-level" | "cfa-layout" if self.developed() => Some("Enable Export CFA to use"),
+            "cfa-clip-normalize" if self.developed() => Some("Enable Export CFA to use"),
+            "hot-pixels" | "hot-pixel-threshold" if cfa == Some(CfaMode::Raw) => {
+                Some("CFA level 1 keeps raw sensor values, so repair is bypassed")
+            }
+            "hot-pixel-threshold" if !self.hot_pixels => Some("Enable hot pixel repair to use"),
+            "cfa-clip-normalize" if cfa == Some(CfaMode::Raw) => {
+                Some("Clip normalization requires CFA level 2 or above")
+            }
+            "backend" if !self.developed() => Some("CFA export always uses the CPU"),
+            "gpu-memory-limit" if !self.developed() => Some("CFA export always uses the CPU"),
+            "gpu-memory-limit" if self.backend == BackendChoice::Cpu => {
+                Some("Applies to the Auto and GPU backends")
+            }
+            "dwa-level" if !self.compression_is_dwaa() => Some("Applies to DWAA compression"),
+            _ => None,
+        }
+    }
+    fn compression_is_dwaa(&self) -> bool {
+        ExrCompression::parse(&self.compression).is_ok_and(|c| c.uses_level())
+    }
+    /// The stored value of a method setting, or its default.
+    pub fn highlight_value(&self, method: &str, setting: &vkraw_core::backend::Setting) -> f64 {
+        self.highlight_settings
+            .get(method)
+            .and_then(|values| values.get(setting.id))
+            .copied()
+            .unwrap_or(setting.default)
+    }
+    pub fn set_highlight_value(&mut self, method: &str, setting: &str, value: f64) {
+        self.highlight_settings
+            .entry(method.into())
+            .or_default()
+            .insert(setting.into(), value);
+    }
+
+    /// Resolve every applicable setting, reporting all problems at once.
+    pub fn resolve(&self, registries: &Registries) -> Result<Effective, Vec<Issue>> {
+        let mut issues = Vec::new();
+        let mut issue = |field: &str, message: String| {
+            issues.push(Issue {
+                field: field.into(),
+                message,
+            })
+        };
+        let mut processing: Vec<(String, String)> = Vec::new();
+        let mut record = |id: &str, value: String| processing.push((id.into(), value));
+        let defaults = DevelopOptions::default();
+        let cfa = self.cfa();
+        if self.mode == Mode::Cfa && cfa.is_none() {
+            issue("cfa-level", "CFA level must be 1, 2, 3 or 4".into());
+        }
+        record(
+            "mode",
+            match cfa {
+                Some(mode) => format!("cfa-{}", mode.number()),
+                None => "developed".into(),
+            },
+        );
+        let mut hot_pixels = None;
+        if self.hot_pixels && cfa != Some(CfaMode::Raw) {
+            let settings = vkraw_core::hot_pixels::Settings {
+                threshold: self.hot_pixel_threshold,
+            };
+            match settings.validate() {
+                Ok(()) => hot_pixels = Some(settings),
+                Err(e) => issue("hot-pixel-threshold", format!("{e:#}")),
+            }
+            record(
+                "hot-pixels",
+                vkraw_core::backend::widen(self.hot_pixel_threshold).to_string(),
+            );
+        }
+        let mut algorithm = defaults.algorithm;
+        let mut demosaic_transfer = defaults.demosaic_transfer;
+        let mut highlight = defaults.highlight.clone();
+        if self.developed() {
+            match registries.algorithm(&self.algorithm) {
+                Some(found) => algorithm = found,
+                None => issue(
+                    "algorithm",
+                    format!("unknown demosaic algorithm: {}", self.algorithm),
+                ),
+            }
+            record("algorithm", self.algorithm.clone());
+            match registries.transfer(&self.demosaic_transfer) {
+                Some(found) => demosaic_transfer = found,
+                None => issue(
+                    "demosaic-transfer",
+                    format!("unknown demosaic transfer: {}", self.demosaic_transfer),
+                ),
+            }
+            record("demosaic-transfer", self.demosaic_transfer.clone());
+            match registries.highlight(&self.highlight) {
+                Some(method) => {
+                    record("highlight", self.highlight.clone());
+                    let mut values = Vec::new();
+                    let mut valid = true;
+                    for setting in method.settings() {
+                        let value = self.highlight_value(&self.highlight, setting);
+                        let id = format!("highlight.{}.{}", self.highlight, setting.id);
+                        if let Err(e) = setting.check(value) {
+                            issue(&id, format!("{e:#}"));
+                            valid = false;
+                        }
+                        record(&id, value.to_string());
+                        values.push(value);
+                    }
+                    if valid {
+                        match method.configure(&values) {
+                            Ok(configured) => highlight = configured,
+                            Err(e) => issue("highlight", format!("{e:#}")),
+                        }
+                    }
+                }
+                None => issue(
+                    "highlight",
+                    format!("unknown highlight method: {}", self.highlight),
+                ),
+            }
+        }
+        let white_balance = if self.white_balance_applies() {
+            let wb = &self.white_balance;
+            match wb.mode {
+                WhiteBalanceMode::Camera => {
+                    record("white-balance", "camera".into());
+                    WhiteBalance::AsShot
+                }
+                WhiteBalanceMode::None => {
+                    record("white-balance", "none".into());
+                    WhiteBalance::None
+                }
+                WhiteBalanceMode::Gains => {
+                    record("white-balance", "gains".into());
+                    if !wb.gains.iter().all(|v| v.is_finite() && *v > 0.) {
+                        issue(
+                            "wb-gains",
+                            "white-balance gains must be finite and positive".into(),
+                        );
+                    } else if let Err(e) = normalize_gains(wb.gains) {
+                        issue("wb-gains", format!("{e:#}"));
+                    }
+                    let normalized = normalize_gains(wb.gains).unwrap_or(wb.gains);
+                    record("wb-gains", format!("{normalized:?}"));
+                    WhiteBalance::Gains(wb.gains)
+                }
+                WhiteBalanceMode::Kelvin => {
+                    record("white-balance", "kelvin".into());
+                    if !(wb.kelvin.is_finite() && (2000.0..=50000.0).contains(&wb.kelvin)) {
+                        issue(
+                            "wb-kelvin",
+                            "white-balance temperature must be 2000–50000 K".into(),
+                        );
+                    } else if !wb.tint.is_finite() {
+                        issue("wb-tint", "tint must be finite".into());
+                    } else if let Err(e) = temperature::white(wb.kelvin, wb.tint) {
+                        issue("wb-tint", format!("{e:#}"));
+                    }
+                    record("wb-kelvin", wb.kelvin.to_string());
+                    record("wb-tint", wb.tint.to_string());
+                    WhiteBalance::Temperature {
+                        kelvin: wb.kelvin,
+                        tint: wb.tint,
+                    }
+                }
+            }
+        } else {
+            WhiteBalance::AsShot
+        };
+        let gamut = if self.gamut_applies() {
+            let g = &self.gamut;
+            let parsed = match g.mode {
+                GamutMode::Native => {
+                    record("gamut", "native".into());
+                    Ok(None)
+                }
+                GamutMode::Builtin => {
+                    record("gamut", g.builtin.clone());
+                    if registries.gamuts.contains(&g.builtin.as_str()) {
+                        Gamut::builtin(&g.builtin).map(Some)
+                    } else {
+                        Err(anyhow::anyhow!("unknown gamut: {}", g.builtin))
+                    }
+                }
+                GamutMode::Primaries => {
+                    let spec = numbers(&g.primaries);
+                    record("gamut", format!("primaries {spec}"));
+                    Gamut::parse(&spec).map(Some)
+                }
+                GamutMode::Matrix => {
+                    let spec = numbers(&g.matrix);
+                    record("gamut", format!("matrix {spec}"));
+                    Gamut::parse(&spec).map(Some)
+                }
+            };
+            match parsed {
+                Ok(gamut) => gamut,
+                Err(e) => {
+                    let field = match g.mode {
+                        GamutMode::Builtin => "gamut-builtin",
+                        GamutMode::Primaries => "gamut-primaries",
+                        GamutMode::Matrix => "gamut-matrix",
+                        GamutMode::Native => "gamut",
+                    };
+                    issue(field, format!("{e:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        record("crop", self.crop.id().into());
+        let mut cfa_layout = None;
+        let mut cfa_clip_normalize = false;
+        if let Some(mode) = cfa {
+            if let Some(name) = &self.cfa_layout {
+                match BayerPattern::ALL
+                    .into_iter()
+                    .find(|p| p.name().eq_ignore_ascii_case(name))
+                {
+                    Some(layout) => cfa_layout = Some(layout),
+                    None => issue(
+                        "cfa-layout",
+                        format!("expected RGGB, GRBG, GBRG or BGGR, got '{name}'"),
+                    ),
+                }
+            }
+            record(
+                "cfa-layout",
+                cfa_layout.map_or("source".into(), |l| l.name().into()),
+            );
+            if mode >= CfaMode::Normalized {
+                cfa_clip_normalize = self.cfa_clip_normalize;
+                record("cfa-clip-normalize", cfa_clip_normalize.to_string());
+            }
+        }
+        let backend = BackendRequest {
+            choice: if self.developed() {
+                self.backend
+            } else {
+                BackendChoice::Cpu
+            },
+            gpu_memory: if self.inactive("gpu-memory-limit").is_none() {
+                match self.gpu_memory_limit {
+                    GpuMemory::Default => None,
+                    GpuMemory::Auto => Some(MemoryPolicy::Auto),
+                    GpuMemory::Fixed(0) => {
+                        issue(
+                            "gpu-memory-limit",
+                            "GPU memory limit must be positive".into(),
+                        );
+                        None
+                    }
+                    GpuMemory::Fixed(n) => match usize::try_from(n) {
+                        Ok(n) => Some(MemoryPolicy::Fixed(n)),
+                        Err(_) => {
+                            issue("gpu-memory-limit", "GPU memory limit overflows".into());
+                            None
+                        }
+                    },
+                }
+            } else {
+                None
+            },
+        };
+        if self.developed() {
+            record("backend", backend.choice.id().into());
+        }
+
+        let mut export = Vec::new();
+        let compression = match ExrCompression::parse(&self.compression) {
+            Ok(c) if registries.compressions.contains(&c) => c,
+            _ => {
+                issue(
+                    "compression",
+                    format!("unknown EXR compression: {}", self.compression),
+                );
+                ExrCompression::Zips
+            }
+        };
+        export.push(("compression".into(), compression.name().into()));
+        if compression.uses_level() {
+            if !(self.dwa_level.is_finite() && self.dwa_level >= 0.) {
+                issue(
+                    "dwa-level",
+                    "DWAA level must be finite and nonnegative".into(),
+                );
+            }
+            export.push(("dwa-level".into(), self.dwa_level.to_string()));
+        }
+        let sample_type = match self.sample_type {
+            SampleType::Half => ExrSampleType::Half,
+            SampleType::Float => ExrSampleType::Float,
+        };
+        export.push(("sample-type".into(), sample_type.name().into()));
+        export.push((
+            "existing".into(),
+            match self.existing {
+                Existing::Skip => "skip",
+                Existing::Replace => "replace",
+            }
+            .into(),
+        ));
+        if self.encoder_blocks == Some(0) {
+            issue(
+                "encoder-blocks",
+                "parallel EXR block limit must be positive".into(),
+            );
+        }
+        if self.parallel == 0 {
+            issue("parallel", "frames in flight must be positive".into());
+        }
+        if self.threads == Some(0) {
+            issue("threads", "CPU threads must be positive".into());
+        }
+        let memory_policy = match self.memory_limit {
+            None => MemoryPolicy::Auto,
+            Some(0) => {
+                issue("memory-limit", "memory limit must be positive".into());
+                MemoryPolicy::Auto
+            }
+            Some(n) => match usize::try_from(n) {
+                Ok(n) => MemoryPolicy::Fixed(n),
+                Err(_) => {
+                    issue("memory-limit", "memory limit overflows".into());
+                    MemoryPolicy::Auto
+                }
+            },
+        };
+        if !issues.is_empty() {
+            return Err(issues);
+        }
+        Ok(Effective {
+            develop: DevelopOptions {
+                hot_pixels,
+                cfa,
+                cfa_layout,
+                cfa_clip_normalize,
+                algorithm,
+                demosaic_transfer,
+                white_balance,
+                highlight,
+                gamut,
+                crop: self.crop.core(),
+            },
+            exr: ExrSettings {
+                sample_type,
+                compression,
+                dwa_level: self.dwa_level,
+                overwrite: self.existing == Existing::Replace,
+                parallel_blocks: self.encoder_blocks,
+            },
+            memory_policy,
+            max_inflight: self.parallel,
+            threads: self
+                .threads
+                .unwrap_or_else(|| ScheduleOptions::default().threads),
+            backend,
+            processing,
+            export,
+        })
+    }
+}
+fn numbers(values: &[f64]) -> String {
+    values
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn resolved(settings: &Settings) -> Effective {
+        settings
+            .resolve(&Registries::BUILTIN)
+            .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+    #[test]
+    fn defaults_match_the_command_line() {
+        let s = Settings::default();
+        assert_eq!(s.algorithm, "dwi");
+        assert_eq!(s.demosaic_transfer, "srgb");
+        assert_eq!(s.highlight, "rhi");
+        assert_eq!(s.compression, "zips");
+        assert_eq!(s.dwa_level, 45.);
+        assert_eq!(s.sample_type, SampleType::Half);
+        assert_eq!(s.crop, Crop::Active);
+        assert_eq!(s.existing, Existing::Skip);
+        assert_eq!(s.parallel, 4);
+        let e = resolved(&s);
+        assert!(matches!(e.develop.white_balance, WhiteBalance::AsShot));
+        assert!(e.develop.gamut.is_none() && e.develop.cfa.is_none());
+        assert_eq!(e.exr.compression, ExrCompression::Zips);
+        assert!(!e.exr.overwrite);
+        assert_eq!(e.memory_policy, MemoryPolicy::Auto);
+        assert_eq!(e.develop.highlight.setting_values()[0], 16.);
+    }
+    #[test]
+    fn inactive_values_are_retained_but_never_validated_or_applied() {
+        let mut s = Settings {
+            mode: Mode::Cfa,
+            cfa_level: 2,
+            ..Default::default()
+        };
+        // Invalid but inactive values.
+        s.white_balance.mode = WhiteBalanceMode::Kelvin;
+        s.white_balance.kelvin = 10.;
+        s.gamut.mode = GamutMode::Primaries;
+        s.gamut.primaries = [f64::NAN; 8];
+        s.algorithm = "removed-algorithm".into();
+        s.set_highlight_value("rhi", "iterations", -1.);
+        s.compression = "zip".into();
+        s.dwa_level = f32::NAN;
+        let e = resolved(&s);
+        assert_eq!(e.develop.cfa, Some(CfaMode::Normalized));
+        assert!(e.develop.gamut.is_none());
+        assert_eq!(e.backend.choice, BackendChoice::Cpu);
+        let ids: Vec<_> = e.processing.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["mode", "crop", "cfa-layout", "cfa-clip-normalize"],
+            "only applicable settings describe the result"
+        );
+        assert!(s.inactive("wb-kelvin").is_some());
+        // Switching back to developed output reports the retained problems.
+        s.mode = Mode::Developed;
+        let fields: Vec<_> = s
+            .resolve(&Registries::BUILTIN)
+            .err()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.field)
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "algorithm",
+                "highlight.rhi.iterations",
+                "wb-kelvin",
+                "gamut-primaries"
+            ]
+        );
+    }
+    #[test]
+    fn method_settings_only_configure_their_method() {
+        let mut s = Settings::default();
+        s.set_highlight_value("gainmatch", "luminance-threshold", 7.);
+        s.set_highlight_value("rhi", "dome", 2.);
+        let e = resolved(&s);
+        assert_eq!(e.develop.highlight.setting_values()[5], 2.);
+        s.highlight = "gainmatch".into();
+        let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+        assert_eq!(issues[0].field, "highlight.gainmatch.luminance-threshold");
+        s.set_highlight_value("gainmatch", "luminance-threshold", 0.25);
+        let e = resolved(&s);
+        assert_eq!(e.develop.highlight.setting_values(), [0.25, 0.4]);
+        assert!(s.inactive("highlight.rhi.dome").is_some());
+    }
+    #[test]
+    fn white_balance_gamut_and_resources_validate_like_the_command_line() {
+        let mut s = Settings {
+            white_balance: WhiteBalanceSettings {
+                mode: WhiteBalanceMode::Kelvin,
+                kelvin: 5600.,
+                tint: 0.005,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        s.gamut.mode = GamutMode::Builtin;
+        s.gamut.builtin = "rec2020".into();
+        let e = resolved(&s);
+        assert!(matches!(
+            e.develop.white_balance,
+            WhiteBalance::Temperature {
+                kelvin: 5600.,
+                tint: 0.005
+            }
+        ));
+        assert_eq!(e.develop.gamut.as_ref().unwrap().name, "rec2020");
+        s.white_balance.tint = 100.;
+        s.gamut.mode = GamutMode::Matrix;
+        s.gamut.matrix = [0.; 9];
+        s.parallel = 0;
+        s.threads = Some(0);
+        s.memory_limit = Some(0);
+        s.encoder_blocks = Some(0);
+        s.gpu_memory_limit = GpuMemory::Fixed(0);
+        let fields: Vec<_> = s
+            .resolve(&Registries::BUILTIN)
+            .err()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.field)
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "wb-tint",
+                "gamut-matrix",
+                "gpu-memory-limit",
+                "encoder-blocks",
+                "parallel",
+                "threads",
+                "memory-limit"
+            ]
+        );
+    }
+    #[test]
+    fn hot_pixel_repair_is_optional_validated_and_bypassed_for_raw_cfa() {
+        let mut s = Settings::default();
+        assert!(!s.hot_pixels && s.hot_pixel_threshold == 0.02);
+        assert!(resolved(&s).develop.hot_pixels.is_none());
+        assert!(s.inactive("hot-pixel-threshold").is_some());
+        s.hot_pixels = true;
+        s.hot_pixel_threshold = 0.03;
+        let e = resolved(&s);
+        assert_eq!(e.develop.hot_pixels.unwrap().threshold, 0.03);
+        assert!(e.processing.contains(&("hot-pixels".into(), "0.03".into())));
+        s.hot_pixel_threshold = -1.;
+        let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+        assert_eq!(issues[0].field, "hot-pixel-threshold");
+        // Raw sensor exports bypass repair, so the invalid value is inactive.
+        s.mode = Mode::Cfa;
+        s.cfa_level = 1;
+        assert!(resolved(&s).develop.hot_pixels.is_none());
+        assert!(s.inactive("hot-pixels").is_some());
+    }
+    #[test]
+    fn export_changes_do_not_change_the_processing_key() {
+        let base = resolved(&Settings::default());
+        let mut s = Settings {
+            compression: "dwaa".into(),
+            sample_type: SampleType::Float,
+            existing: Existing::Replace,
+            parallel: 2,
+            threads: Some(3),
+            ..Default::default()
+        };
+        let export = resolved(&s);
+        assert_eq!(base.processing_key(), export.processing_key());
+        assert_ne!(base.export_key(), export.export_key());
+        s.white_balance.mode = WhiteBalanceMode::None;
+        assert_ne!(base.processing_key(), resolved(&s).processing_key());
+        // A DWAA level only matters for DWAA.
+        let mut zip = Settings::default();
+        let before = resolved(&zip).export_key();
+        zip.dwa_level = 10.;
+        assert_eq!(before, resolved(&zip).export_key());
+    }
+}

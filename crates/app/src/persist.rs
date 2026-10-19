@@ -1,0 +1,603 @@
+//! Presets and sessions as versioned TOML, with platform paths stored
+//! without lossy conversion.
+//!
+//! Unknown settings and identifiers no longer registered are reported as
+//! compatibility notes rather than silently substituted; front ends block
+//! affected submissions until the user resolves them. Sessions hold no
+//! pixels and never resume work: active frames restore as interrupted.
+use crate::{
+    display::Display,
+    queue::{Frame, FrameId, NodeKey, Queue, Root, Status},
+    registry::Registries,
+    settings::Settings,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub const PRESET_FORMAT: &str = "vkraw-preset";
+pub const SESSION_FORMAT: &str = "vkraw-session";
+pub const VERSION: u32 = 1;
+
+/// A platform path: UTF-8 when it is valid, otherwise its native units.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StoredPath {
+    Utf8(String),
+    UnixBytes(Vec<u8>),
+    WindowsWide(Vec<u16>),
+}
+impl StoredPath {
+    pub fn new(path: &Path) -> Self {
+        Self::from_os(path.as_os_str())
+    }
+    pub fn from_os(value: &std::ffi::OsStr) -> Self {
+        if let Some(text) = value.to_str() {
+            return Self::Utf8(text.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            Self::UnixBytes(value.as_bytes().to_vec())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            Self::WindowsWide(value.encode_wide().collect())
+        }
+        #[cfg(not(any(unix, windows)))]
+        Self::Utf8(value.to_string_lossy().into_owned())
+    }
+    pub fn os(&self) -> Result<OsString> {
+        match self {
+            Self::Utf8(text) => Ok(text.into()),
+            #[cfg(unix)]
+            Self::UnixBytes(bytes) => {
+                use std::os::unix::ffi::OsStringExt;
+                Ok(OsString::from_vec(bytes.clone()))
+            }
+            #[cfg(windows)]
+            Self::WindowsWide(wide) => {
+                use std::os::windows::ffi::OsStringExt;
+                Ok(OsString::from_wide(wide))
+            }
+            #[allow(unreachable_patterns)]
+            Self::UnixBytes(_) => bail!("path was saved on Unix and is not valid on this platform"),
+            #[allow(unreachable_patterns)]
+            Self::WindowsWide(_) => {
+                bail!("path was saved on Windows and is not valid on this platform")
+            }
+        }
+    }
+    pub fn path(&self) -> Result<PathBuf> {
+        self.os().map(PathBuf::from)
+    }
+}
+pub fn platform() -> &'static str {
+    if cfg!(windows) { "windows" } else { "unix" }
+}
+
+/// A loaded value, the compatibility notes the user must resolve before
+/// affected work is submitted, and informational messages.
+#[derive(Debug)]
+pub struct Loaded<T> {
+    pub value: T,
+    pub notes: Vec<String>,
+    pub info: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct PresetFile {
+    format: String,
+    version: u32,
+    name: String,
+    settings: Settings,
+}
+pub fn preset_text(name: &str, settings: &Settings) -> Result<String> {
+    Ok(toml::to_string_pretty(&PresetFile {
+        format: PRESET_FORMAT.into(),
+        version: VERSION,
+        name: name.into(),
+        settings: settings.clone(),
+    })?)
+}
+/// Parse a preset. Returns its name and settings with compatibility notes.
+pub fn parse_preset(text: &str, registries: &Registries) -> Result<Loaded<(String, Settings)>> {
+    let table: toml::Table = text.parse().context("preset is not valid TOML")?;
+    header(&table, PRESET_FORMAT)?;
+    let name = table
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let raw = table
+        .get("settings")
+        .cloned()
+        .unwrap_or(toml::Value::Table(Default::default()));
+    let (settings, notes) = settings_from(raw, registries)?;
+    Ok(Loaded {
+        value: (name, settings),
+        notes,
+        info: Vec::new(),
+    })
+}
+fn header(table: &toml::Table, format: &str) -> Result<()> {
+    let found = table.get("format").and_then(|v| v.as_str());
+    ensure!(
+        found == Some(format),
+        "not a {format} file (format {})",
+        found.unwrap_or("missing")
+    );
+    let version = table.get("version").and_then(|v| v.as_integer());
+    ensure!(
+        version == Some(VERSION as i64),
+        "{format} version {} is not supported; this build reads version {VERSION}",
+        version.map_or("missing".into(), |v| v.to_string())
+    );
+    Ok(())
+}
+/// Every key the settings model writes, including optional ones.
+fn known_keys() -> toml::Table {
+    let full = Settings {
+        threads: Some(1),
+        memory_limit: Some(1),
+        encoder_blocks: Some(1),
+        cfa_layout: Some("RGGB".into()),
+        ..Default::default()
+    };
+    match toml::Value::try_from(full).expect("settings serialize") {
+        toml::Value::Table(t) => t,
+        _ => unreachable!(),
+    }
+}
+fn unknown_keys(found: &toml::Table, known: &toml::Table, prefix: &str, notes: &mut Vec<String>) {
+    for (key, value) in found {
+        let id = format!("{prefix}{key}");
+        match known.get(key) {
+            None => notes.push(format!("unknown setting {id} was ignored")),
+            Some(toml::Value::Table(inner)) if key != "highlight-settings" => {
+                if let toml::Value::Table(value) = value {
+                    unknown_keys(value, inner, &format!("{id}."), notes);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn settings_from(raw: toml::Value, registries: &Registries) -> Result<(Settings, Vec<String>)> {
+    let mut notes = Vec::new();
+    if let toml::Value::Table(table) = &raw {
+        unknown_keys(table, &known_keys(), "", &mut notes);
+    }
+    let settings: Settings = raw.try_into().context("invalid settings values")?;
+    if registries.algorithm(&settings.algorithm).is_none() {
+        notes.push(format!(
+            "demosaic algorithm '{}' is not available in this build; choose another",
+            settings.algorithm
+        ));
+    }
+    if registries.transfer(&settings.demosaic_transfer).is_none() {
+        notes.push(format!(
+            "interpolation transfer '{}' is not available in this build",
+            settings.demosaic_transfer
+        ));
+    }
+    if registries.highlight(&settings.highlight).is_none() {
+        notes.push(format!(
+            "highlight method '{}' is not available in this build; choose another",
+            settings.highlight
+        ));
+    }
+    if !registries.gamuts.contains(&settings.gamut.builtin.as_str()) {
+        notes.push(format!(
+            "built-in gamut '{}' is not available in this build",
+            settings.gamut.builtin
+        ));
+    }
+    for (method, values) in &settings.highlight_settings {
+        match registries.highlight(method) {
+            None => notes.push(format!(
+                "settings for unavailable highlight method '{method}' were kept"
+            )),
+            Some(m) => {
+                for id in values.keys() {
+                    if !m.settings().iter().any(|s| s.id == id) {
+                        notes.push(format!(
+                            "unknown setting highlight.{method}.{id} was ignored"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok((settings, notes))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredStatus {
+    Ready,
+    Succeeded,
+    Skipped,
+    Failed { message: String },
+    Cancelled,
+    Interrupted,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct StoredRoot {
+    id: u32,
+    path: StoredPath,
+    namespace: StoredPath,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct StoredFrame {
+    id: FrameId,
+    path: StoredPath,
+    located: StoredPath,
+    status: StoredStatus,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StoredKey {
+    Root(u32),
+    Folder(u32, StoredPath),
+    Loose,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct Geometry {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct SessionFile {
+    format: String,
+    version: u32,
+    platform: String,
+    #[serde(default)]
+    output_directory: Option<StoredPath>,
+    #[serde(default)]
+    display: Display,
+    #[serde(default)]
+    viewer: Option<Geometry>,
+    #[serde(default)]
+    viewer_open: bool,
+    #[serde(default)]
+    expanded: Vec<StoredKey>,
+    #[serde(default)]
+    roots: Vec<StoredRoot>,
+    #[serde(default)]
+    frames: Vec<StoredFrame>,
+    /// Paths the user removed from the queue, kept as the session's outcome.
+    #[serde(default)]
+    removed: Vec<StoredPath>,
+    settings: toml::Value,
+}
+/// Everything a session restores. Missing sources stay visible as missing.
+pub struct Session {
+    pub settings: Settings,
+    pub queue: Queue,
+    pub expanded: Vec<NodeKey>,
+    pub output_directory: Option<PathBuf>,
+    pub display: Display,
+    pub viewer: Option<Geometry>,
+    pub viewer_open: bool,
+    pub removed: Vec<PathBuf>,
+}
+pub struct SessionRef<'a> {
+    pub settings: &'a Settings,
+    pub queue: &'a Queue,
+    pub expanded: &'a [NodeKey],
+    pub output_directory: Option<&'a Path>,
+    pub display: Display,
+    pub viewer: Option<Geometry>,
+    pub viewer_open: bool,
+    pub removed: &'a [PathBuf],
+}
+pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
+    let status = |s: &Status| match s {
+        Status::Ready => StoredStatus::Ready,
+        Status::Succeeded { .. } => StoredStatus::Succeeded,
+        Status::Skipped => StoredStatus::Skipped,
+        Status::Failed(message) => StoredStatus::Failed {
+            message: message.clone(),
+        },
+        Status::Cancelled => StoredStatus::Cancelled,
+        // Work in progress never resumes.
+        Status::Queued | Status::Stage(_) | Status::Interrupted => StoredStatus::Interrupted,
+    };
+    let file = SessionFile {
+        format: SESSION_FORMAT.into(),
+        version: VERSION,
+        platform: platform().into(),
+        output_directory: session.output_directory.map(StoredPath::new),
+        display: session.display,
+        viewer: session.viewer,
+        viewer_open: session.viewer_open,
+        expanded: session
+            .expanded
+            .iter()
+            .filter_map(|k| match k {
+                NodeKey::Root(r) => Some(StoredKey::Root(*r)),
+                NodeKey::Folder(r, p) => Some(StoredKey::Folder(*r, StoredPath::new(p))),
+                NodeKey::Loose => Some(StoredKey::Loose),
+                NodeKey::Frame(_) => None,
+            })
+            .collect(),
+        roots: session
+            .queue
+            .roots()
+            .iter()
+            .map(|r| StoredRoot {
+                id: r.id,
+                path: StoredPath::new(&r.path),
+                namespace: StoredPath::from_os(&r.namespace),
+            })
+            .collect(),
+        frames: session
+            .queue
+            .frames()
+            .map(|f| StoredFrame {
+                id: f.id,
+                path: StoredPath::new(&f.path),
+                located: StoredPath::new(&f.located),
+                status: status(&f.status),
+            })
+            .collect(),
+        removed: session.removed.iter().map(|p| StoredPath::new(p)).collect(),
+        settings: toml::Value::try_from(session.settings)?,
+    };
+    Ok(toml::to_string_pretty(&file)?)
+}
+pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Session>> {
+    let table: toml::Table = text.parse().context("session is not valid TOML")?;
+    header(&table, SESSION_FORMAT)?;
+    let file: SessionFile = toml::Value::Table(table)
+        .try_into()
+        .context("invalid session")?;
+    let (settings, notes) = settings_from(file.settings, registries)?;
+    let mut info = Vec::new();
+    if file.platform != platform() {
+        info.push(format!(
+            "session was saved on {}; its paths may not exist on {}",
+            file.platform,
+            platform()
+        ));
+    }
+    let path = |stored: &StoredPath, notes: &mut Vec<String>| match stored.path() {
+        Ok(p) => Some(p),
+        Err(e) => {
+            notes.push(format!("{e:#}"));
+            None
+        }
+    };
+    let mut queue = Queue::new();
+    for root in &file.roots {
+        if let (Some(p), Ok(namespace)) = (path(&root.path, &mut info), root.namespace.os()) {
+            queue.restore_root(Root {
+                id: root.id,
+                path: p,
+                namespace,
+            });
+        }
+    }
+    let mut missing = 0;
+    for frame in &file.frames {
+        let (Some(p), Some(located)) = (
+            path(&frame.path, &mut info),
+            path(&frame.located, &mut info),
+        ) else {
+            continue;
+        };
+        let exists = p.is_file();
+        missing += usize::from(!exists);
+        queue.restore(Frame {
+            id: frame.id,
+            path: p,
+            located,
+            root: None,
+            status: match &frame.status {
+                StoredStatus::Ready => Status::Ready,
+                StoredStatus::Succeeded => Status::Succeeded {
+                    elapsed: Duration::ZERO,
+                    warnings: Vec::new(),
+                },
+                StoredStatus::Skipped => Status::Skipped,
+                StoredStatus::Failed { message } => Status::Failed(message.clone()),
+                StoredStatus::Cancelled => Status::Cancelled,
+                StoredStatus::Interrupted => Status::Interrupted,
+            },
+            missing: !exists,
+        });
+    }
+    if missing > 0 {
+        info.push(format!("{missing} queued source file(s) are missing"));
+    }
+    let expanded = file
+        .expanded
+        .iter()
+        .filter_map(|k| match k {
+            StoredKey::Root(r) => Some(NodeKey::Root(*r)),
+            StoredKey::Folder(r, p) => p.path().ok().map(|p| NodeKey::Folder(*r, p)),
+            StoredKey::Loose => Some(NodeKey::Loose),
+        })
+        .collect();
+    Ok(Loaded {
+        value: Session {
+            settings,
+            queue,
+            expanded,
+            output_directory: file.output_directory.and_then(|p| path(&p, &mut info)),
+            display: file.display,
+            viewer: file.viewer,
+            viewer_open: file.viewer_open,
+            removed: file.removed.iter().filter_map(|p| p.path().ok()).collect(),
+        },
+        notes,
+        info,
+    })
+}
+/// Write `text` to `path` atomically: an adjacent temporary file is synced
+/// and renamed over the destination.
+pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::{Added, Candidate};
+    #[test]
+    fn presets_round_trip_with_full_precision() {
+        let mut s = Settings::default();
+        s.white_balance.kelvin = 5432.123456789;
+        s.white_balance.tint = -0.00123456789;
+        s.set_highlight_value("rhi", "tolerance", 1.234567890123e-5);
+        s.memory_limit = Some(3 * 1024 * 1024 * 1024 + 7);
+        s.threads = Some(6);
+        s.cfa_layout = Some("GBRG".into());
+        let text = preset_text("night", &s).unwrap();
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        assert_eq!(loaded.value, ("night".into(), s));
+    }
+    #[test]
+    fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
+        let text = format!(
+            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\nsharpen = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
+        );
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        let (_, settings) = &loaded.value;
+        assert_eq!(settings.algorithm, "amaze", "never substituted");
+        let notes = loaded.notes.join("\n");
+        for expected in [
+            "unknown setting sharpen",
+            "unknown setting white-balance.hue",
+            "algorithm 'amaze'",
+            "highlight.rhi.smoothing",
+        ] {
+            assert!(notes.contains(expected), "{notes}");
+        }
+        // The removed algorithm blocks submission until changed.
+        assert!(settings.resolve(&Registries::BUILTIN).is_err());
+        assert!(
+            parse_preset(
+                "format = \"vkraw-preset\"\nversion = 9\n",
+                &Registries::BUILTIN
+            )
+            .is_err()
+        );
+        assert!(parse_preset("[settings]\nparallel = \"x\"", &Registries::BUILTIN).is_err());
+        let invalid =
+            format!("format = \"{PRESET_FORMAT}\"\nversion = 1\n[settings]\nparallel = \"four\"\n");
+        assert!(parse_preset(&invalid, &Registries::BUILTIN).is_err());
+    }
+    #[test]
+    fn sessions_restore_queue_ids_missing_sources_and_interrupt_active_work() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap().join("shoot");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        let mut queue = Queue::new();
+        queue.add_root(root.clone(), "shoot".into());
+        let mut ids = Vec::new();
+        for name in ["a/1.dng", "2.dng"] {
+            let path = root.join(name);
+            std::fs::write(&path, []).unwrap();
+            let Added::New(id) = queue.add(Candidate {
+                path: path.clone(),
+                located: path,
+            }) else {
+                panic!()
+            };
+            ids.push(id);
+        }
+        queue.frame_mut(ids[0]).unwrap().status =
+            Status::Stage(vkraw_core::scheduling::Stage::Encoding);
+        queue.frame_mut(ids[1]).unwrap().status = Status::Failed("bad".into());
+        std::fs::remove_file(root.join("2.dng")).unwrap();
+        let expanded = [NodeKey::Root(0), NodeKey::Folder(0, "a".into())];
+        let display = Display {
+            exposure: -1.5,
+            gamma: 1.8,
+            ..Default::default()
+        };
+        let text = session_text(&SessionRef {
+            settings: &Settings::default(),
+            queue: &queue,
+            expanded: &expanded,
+            output_directory: Some(d.path()),
+            display,
+            viewer: Some(Geometry {
+                x: 10.,
+                y: 20.,
+                width: 800.,
+                height: 600.,
+            }),
+            viewer_open: true,
+            removed: &[root.join("gone.dng")],
+        })
+        .unwrap();
+        let loaded = parse_session(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty());
+        assert_eq!(loaded.info, ["1 queued source file(s) are missing"]);
+        let s = loaded.value;
+        assert_eq!(s.queue.ordered().len(), 2);
+        assert_eq!(s.queue.frame(ids[0]).unwrap().status, Status::Interrupted);
+        assert!(s.queue.frame(ids[1]).unwrap().missing);
+        assert_eq!(
+            s.queue.input(ids[0]).unwrap().relative_output,
+            Path::new("shoot/a/1.exr")
+        );
+        assert_eq!(s.expanded, expanded);
+        assert_eq!(s.display, display);
+        assert_eq!(s.output_directory.as_deref(), Some(d.path()));
+        assert!(s.viewer_open && s.viewer.unwrap().width == 800.);
+    }
+    #[test]
+    fn platform_paths_are_stored_without_loss() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.dng"));
+            let stored = StoredPath::new(path);
+            assert!(matches!(stored, StoredPath::UnixBytes(_)));
+            assert_eq!(stored.path().unwrap(), path);
+            assert!(StoredPath::WindowsWide(vec![0x43]).path().is_err());
+        }
+        let text = StoredPath::new(Path::new("/shoot/ünïcødé.dng"));
+        assert_eq!(text, StoredPath::Utf8("/shoot/ünïcødé.dng".into()));
+    }
+    #[test]
+    fn atomic_writes_replace_whole_files() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("nested/session.toml");
+        write_atomic(&path, "one").unwrap();
+        write_atomic(&path, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+}

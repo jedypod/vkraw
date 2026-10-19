@@ -1,0 +1,737 @@
+//! The queue tree: folders and frames with status, selection and curation.
+//! Rows are painted directly and virtualized, so large queues stay fast.
+use crate::app::{Level, VKrawApp, duration};
+use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Ui, pos2, vec2};
+use std::collections::{HashMap, HashSet};
+use vkraw_app::{
+    output::Action,
+    queue::{Filter, FrameId, Node, NodeKey, Queue, Status, StatusKind},
+};
+use vkraw_core::scheduling::Stage;
+
+const ROW: f32 = 22.;
+const INDENT: f32 = 16.;
+
+#[derive(Default)]
+pub struct QueueView {
+    pub expanded: HashSet<NodeKey>,
+    pub selected: HashSet<NodeKey>,
+    /// The most recently focused RAW leaf; it drives the open viewer.
+    pub active: Option<FrameId>,
+    anchor: Option<NodeKey>,
+    cursor: Option<NodeKey>,
+    pub filter: Filter,
+    tree: Vec<Node>,
+    frames_of: HashMap<NodeKey, Vec<FrameId>>,
+    built: Option<(u64, Filter, u64)>,
+    status_revision: u64,
+    scroll_to: Option<usize>,
+    /// Rows shown last frame, to scroll only when the active row is hidden.
+    visible: std::ops::Range<usize>,
+    /// Bring the active frame's row into view on the next frame.
+    reveal_active: bool,
+}
+fn status_text(status: &Status, missing: bool) -> (&'static str, &'static str) {
+    if missing {
+        return ("?", "Missing");
+    }
+    let icon = match status {
+        Status::Ready => "•",
+        Status::Queued => "…",
+        Status::Stage(Stage::Waiting) => "⏳",
+        Status::Stage(_) => "⚙",
+        Status::Succeeded { warnings, .. } if !warnings.is_empty() => "✔⚠",
+        Status::Succeeded { .. } => "✔",
+        Status::Skipped => "⏭",
+        Status::Failed(_) => "✖",
+        Status::Cancelled => "🚫",
+        Status::Interrupted => "⚠",
+    };
+    (icon, status.label())
+}
+fn status_color(ui: &Ui, kind: StatusKind) -> Color32 {
+    match kind {
+        StatusKind::Failed | StatusKind::Missing => ui.visuals().error_fg_color,
+        StatusKind::Interrupted | StatusKind::Cancelled => ui.visuals().warn_fg_color,
+        _ => ui.visuals().text_color(),
+    }
+}
+impl QueueView {
+    fn rebuild(&mut self, queue: &Queue) {
+        let key = (
+            queue.revision(),
+            self.filter.clone(),
+            if self.filter.statuses.is_some() {
+                self.status_revision
+            } else {
+                0
+            },
+        );
+        if self.built.as_ref() == Some(&key) {
+            return;
+        }
+        self.tree = queue.tree(&self.filter);
+        self.frames_of.clear();
+        fn index(nodes: &[Node], map: &mut HashMap<NodeKey, Vec<FrameId>>) {
+            for node in nodes {
+                map.insert(node.key.clone(), node.frames.clone());
+                index(&node.children, map);
+            }
+        }
+        index(&self.tree, &mut self.frames_of);
+        // Removed rows leave the selection; expansion is kept by key.
+        self.selected.retain(|k| match k {
+            NodeKey::Frame(f) => queue.frame(*f).is_some(),
+            _ => true,
+        });
+        if self.active.is_some_and(|f| queue.frame(f).is_none()) {
+            self.active = None;
+        }
+        self.built = Some(key);
+    }
+    /// Frames for curation actions: every selected leaf and every frame
+    /// below a selected folder, in queue order. Hidden rows of a selected
+    /// folder are included.
+    pub fn selected_frames(&self, queue: &Queue) -> Vec<FrameId> {
+        let mut set = HashSet::new();
+        for key in &self.selected {
+            match key {
+                NodeKey::Frame(f) => {
+                    set.insert(*f);
+                }
+                folder => {
+                    if let Some(frames) = self.frames_of.get(folder) {
+                        set.extend(frames.iter().copied());
+                    }
+                }
+            }
+        }
+        queue
+            .ordered()
+            .into_iter()
+            .filter(|f| set.contains(f))
+            .collect()
+    }
+    /// Frames in the order the tree lists them: each folder's subfolders,
+    /// then its frames, folder by folder.
+    pub fn frame_order(&self) -> Vec<FrameId> {
+        fn walk(nodes: &[Node], out: &mut Vec<FrameId>) {
+            for node in nodes {
+                match node.key {
+                    NodeKey::Frame(f) => out.push(f),
+                    _ => walk(&node.children, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.tree, &mut out);
+        out
+    }
+    /// Expand the folders above `frame`.
+    pub fn reveal(&mut self, queue: &Queue, frame: FrameId) {
+        let Some(f) = queue.frame(frame) else {
+            return;
+        };
+        let Some(root) = f.root.and_then(|r| queue.root(r)) else {
+            self.expanded.insert(NodeKey::Loose);
+            return;
+        };
+        self.expanded.insert(NodeKey::Root(root.id));
+        if let Ok(relative) = f.located.strip_prefix(&root.path) {
+            let mut folder = std::path::PathBuf::new();
+            let parts: Vec<_> = relative.components().collect();
+            for part in &parts[..parts.len().saturating_sub(1)] {
+                folder.push(part);
+                self.expanded
+                    .insert(NodeKey::Folder(root.id, folder.clone()));
+            }
+        }
+    }
+    /// Make `frame` the only selection and the active leaf.
+    pub fn select_frame(&mut self, frame: FrameId) {
+        self.selected.clear();
+        self.selected.insert(NodeKey::Frame(frame));
+        self.anchor = Some(NodeKey::Frame(frame));
+        self.cursor = Some(NodeKey::Frame(frame));
+        self.active = Some(frame);
+        self.reveal_active = true;
+    }
+    pub fn mark_status_changed(&mut self) {
+        self.status_revision += 1;
+    }
+    fn select(&mut self, key: NodeKey, rows: &[NodeKey], modifiers: egui::Modifiers) {
+        if modifiers.shift
+            && let Some(anchor) = &self.anchor
+            && let (Some(a), Some(b)) = (
+                rows.iter().position(|k| k == anchor),
+                rows.iter().position(|k| *k == key),
+            )
+        {
+            if !modifiers.command {
+                self.selected.clear();
+            }
+            let (a, b) = (a.min(b), a.max(b));
+            self.selected.extend(rows[a..=b].iter().cloned());
+        } else if modifiers.command {
+            if !self.selected.remove(&key) {
+                self.selected.insert(key.clone());
+            }
+            self.anchor = Some(key.clone());
+        } else {
+            self.selected.clear();
+            self.selected.insert(key.clone());
+            self.anchor = Some(key.clone());
+        }
+        if let NodeKey::Frame(f) = key {
+            self.active = Some(f);
+        }
+        self.cursor = Some(key);
+    }
+
+    pub fn show(app: &mut VKrawApp, ui: &mut Ui) {
+        app.queue_view.rebuild(&app.queue);
+        if app.queue.is_empty() {
+            empty(app, ui);
+            return;
+        }
+        toolbar(app, ui);
+        ui.separator();
+        // Borrow the tree's nodes while rows mutate the rest of the app.
+        let tree = std::mem::take(&mut app.queue_view.tree);
+        let mut rows = Vec::new();
+        Node::visible(&tree, &app.queue_view.expanded, &mut rows);
+        let keys: Vec<NodeKey> = rows.iter().map(|(_, n)| n.key.clone()).collect();
+        if tree.is_empty() {
+            ui.label("No queued frames match the filter. Process queue still includes every queued frame.");
+            app.queue_view.tree = tree;
+            return;
+        }
+        // Not while typing, and not while the pointer is over a floating
+        // window such as an embedded viewer, which has its own keys.
+        let over_window = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+            ui.ctx()
+                .layer_id_at(p)
+                .is_some_and(|l| l.order != egui::Order::Background)
+        });
+        let keyboard = ui.memory(|m| m.focused().is_none()) && !over_window;
+        if keyboard {
+            keys_input(app, ui, &keys, &rows);
+        }
+        if std::mem::take(&mut app.queue_view.reveal_active)
+            && let Some(active) = app.queue_view.active
+            && let Some(index) = keys.iter().position(|k| *k == NodeKey::Frame(active))
+            && !app.queue_view.visible.contains(&index)
+        {
+            app.queue_view.scroll_to = Some(index);
+        }
+        let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
+        if let Some(index) = app.queue_view.scroll_to.take() {
+            scroll = scroll.vertical_scroll_offset((index as f32 * ROW - 3. * ROW).max(0.));
+        }
+        let mut actions = Vec::new();
+        scroll.show_rows(ui, ROW, rows.len(), |ui, range| {
+            // Fully shown rows only (the first and last may be cut off).
+            app.queue_view.visible = range.start + 1..range.end.saturating_sub(1);
+            for i in range {
+                let (depth, node) = rows[i];
+                if let Some(action) = row(app, ui, depth, node, &keys) {
+                    actions.push(action);
+                }
+            }
+        });
+        drop(rows);
+        app.queue_view.tree = tree;
+        for action in actions {
+            match action {
+                RowAction::Toggle(key) => {
+                    if !app.queue_view.expanded.remove(&key) {
+                        app.queue_view.expanded.insert(key);
+                    }
+                }
+                RowAction::Open(frame) => {
+                    let ctx = ui.ctx().clone();
+                    app.open_viewer(frame, &ctx);
+                }
+                RowAction::Details(frame) => app.details = Some(frame),
+                RowAction::Remove => remove(app),
+                RowAction::Render => app.render_selection(),
+            }
+        }
+    }
+}
+enum RowAction {
+    Toggle(NodeKey),
+    Open(FrameId),
+    Details(FrameId),
+    Remove,
+    Render,
+}
+fn empty(app: &mut VKrawApp, ui: &mut Ui) {
+    let rect = ui.available_rect_before_wrap();
+    let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    ui.painter().rect_stroke(
+        rect.shrink(12.),
+        8.,
+        egui::Stroke::new(
+            2_f32,
+            if hovering {
+                ui.visuals().selection.stroke.color
+            } else {
+                ui.visuals().widgets.noninteractive.bg_stroke.color
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(40.)), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(rect.height() * 0.3);
+            ui.heading("Drop RAW files or folders here");
+            ui.label("Folders are searched recursively. Source files are never modified.");
+            ui.add_space(12.);
+            ui.horizontal(|ui| {
+                ui.add_space((ui.available_width() - 240.).max(0.) / 2.);
+                let ctx = ui.ctx().clone();
+                if ui.button("➕ Add files…").clicked() {
+                    app.dialogs.open(
+                        &ctx,
+                        crate::dialogs::Request::AddFiles,
+                        app.last_directory.clone(),
+                        None,
+                    );
+                }
+                if ui.button("📁 Add folder…").clicked() {
+                    app.dialogs.open(
+                        &ctx,
+                        crate::dialogs::Request::AddFolders,
+                        app.last_directory.clone(),
+                        None,
+                    );
+                }
+            });
+            if app.queue.can_undo() && ui.button("⟲ Undo removal").clicked() {
+                let n = app.queue.undo();
+                app.session_dirty = true;
+                app.info(Level::Info, format!("Restored {n} frames to the queue"));
+            }
+        });
+    });
+}
+fn remove(app: &mut VKrawApp) {
+    let frames = app.queue_view.selected_frames(&app.queue);
+    if frames.is_empty() {
+        return;
+    }
+    let paths: Vec<_> = frames
+        .iter()
+        .filter(|f| !app.queue.is_locked(**f))
+        .filter_map(|f| app.queue.frame(*f).map(|f| f.path.clone()))
+        .collect();
+    let outcome = app.queue.remove(&frames);
+    app.removed.extend(paths);
+    let mut text = format!(
+        "Removed {} frames from the queue (source files are unchanged)",
+        outcome.removed
+    );
+    if outcome.locked > 0 {
+        text.push_str(&format!(
+            "; {} frames in the active batch stay until it finishes",
+            outcome.locked
+        ));
+    }
+    app.info(Level::Info, text);
+    app.queue_view.selected.clear();
+    app.session_dirty = true;
+}
+fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Filter:");
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut app.queue_view.filter.text)
+                .hint_text("file name")
+                .desired_width(150.),
+        );
+        response.on_hover_text("Filters change only what is shown; Process queue includes every queued frame");
+        let label = match &app.queue_view.filter.statuses {
+            None => "All statuses".to_owned(),
+            Some(s) => format!("{} statuses", s.len()),
+        };
+        ui.menu_button(label, |ui| {
+            let mut all = app.queue_view.filter.statuses.is_none();
+            if ui.checkbox(&mut all, "All").changed() {
+                app.queue_view.filter.statuses = (!all).then(HashSet::new);
+            }
+            for kind in StatusKind::ALL {
+                let mut on = app
+                    .queue_view
+                    .filter
+                    .statuses
+                    .as_ref()
+                    .is_none_or(|s| s.contains(&kind));
+                if ui.checkbox(&mut on, kind.label()).changed() {
+                    let set = app
+                        .queue_view
+                        .filter
+                        .statuses
+                        .get_or_insert_with(|| StatusKind::ALL.into_iter().collect());
+                    if on {
+                        set.insert(kind);
+                    } else {
+                        set.remove(&kind);
+                    }
+                }
+            }
+        });
+        if app.queue_view.filter.is_active() && ui.small_button("✖ Clear").clicked() {
+            app.queue_view.filter = Filter::default();
+        }
+        ui.separator();
+        if ui.small_button("⊞ Expand all").clicked() {
+            let mut keys = Vec::new();
+            Node::folders(&app.queue_view.tree, &mut keys);
+            app.queue_view.expanded.extend(keys);
+        }
+        if ui.small_button("⊟ Collapse all").clicked() {
+            app.queue_view.expanded.clear();
+        }
+        ui.separator();
+        let selected = app.queue_view.selected_frames(&app.queue);
+        if ui
+            .add_enabled(
+                !selected.is_empty(),
+                egui::Button::new(format!("🗑 Remove from queue ({})", selected.len())),
+            )
+            .on_hover_text("Remove the selected frames, or every frame in selected folders, from the queue. Source files are never deleted. (Delete)")
+            .clicked()
+        {
+            remove(app);
+        }
+        if ui
+            .add_enabled(app.queue.can_undo(), egui::Button::new("⟲ Undo"))
+            .on_hover_text("Restore the most recently removed frames (Ctrl/Cmd+Z)")
+            .clicked()
+        {
+            let n = app.queue.undo();
+            app.session_dirty = true;
+            app.info(Level::Info, format!("Restored {n} frames to the queue"));
+        }
+    });
+}
+fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &Node)]) {
+    let input = ui.input(|i| {
+        (
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::ArrowLeft),
+            i.key_pressed(Key::ArrowRight),
+            i.key_pressed(Key::Enter),
+            i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+            i.modifiers.command && i.key_pressed(Key::Z),
+            i.modifiers,
+        )
+    });
+    let (up, down, left, right, enter, delete, undo, modifiers) = input;
+    let view = &mut app.queue_view;
+    let position = view
+        .cursor
+        .as_ref()
+        .and_then(|c| keys.iter().position(|k| k == c));
+    if up || down {
+        let next = match position {
+            None => 0,
+            Some(p) if up => p.saturating_sub(1),
+            Some(p) => (p + 1).min(keys.len() - 1),
+        };
+        let mut m = modifiers;
+        m.command = false;
+        view.select(keys[next].clone(), keys, m);
+        view.scroll_to = Some(next);
+    }
+    if let Some(p) = position {
+        let key = keys[p].clone();
+        let folder = !matches!(key, NodeKey::Frame(_));
+        if right && folder {
+            view.expanded.insert(key.clone());
+        }
+        if left {
+            if folder && view.expanded.remove(&key) {
+            } else {
+                // Move to the parent folder row.
+                let depth = rows[p].0;
+                if let Some(parent) = (0..p).rev().find(|&i| rows[i].0 < depth) {
+                    view.select(keys[parent].clone(), keys, egui::Modifiers::NONE);
+                    view.scroll_to = Some(parent);
+                }
+            }
+        }
+        if enter {
+            match key {
+                NodeKey::Frame(f) => {
+                    let ctx = ui.ctx().clone();
+                    app.open_viewer(f, &ctx);
+                }
+                folder => {
+                    if !view.expanded.remove(&folder) {
+                        view.expanded.insert(folder);
+                    }
+                }
+            }
+        }
+    }
+    if delete {
+        remove(app);
+    }
+    if undo && app.queue.can_undo() {
+        let n = app.queue.undo();
+        app.session_dirty = true;
+        app.info(Level::Info, format!("Restored {n} frames to the queue"));
+    }
+}
+fn row(
+    app: &mut VKrawApp,
+    ui: &mut Ui,
+    depth: usize,
+    node: &Node,
+    keys: &[NodeKey],
+) -> Option<RowAction> {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
+    let selected = app.queue_view.selected.contains(&node.key);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            true,
+            selected,
+            &node.name,
+        )
+    });
+    let cursor = app.queue_view.cursor.as_ref() == Some(&node.key);
+    let visuals = ui.visuals().clone();
+    let painter = ui.painter_at(rect);
+    if selected {
+        painter.rect_filled(rect, 2., visuals.selection.bg_fill);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 2., visuals.widgets.hovered.weak_bg_fill);
+    }
+    if cursor {
+        // Keyboard focus indicator, independent of colour fill.
+        painter.rect_stroke(
+            rect.shrink(1.),
+            2.,
+            visuals.selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let text = if selected {
+        visuals.selection.stroke.color
+    } else {
+        visuals.text_color()
+    };
+    let font = FontId::proportional(13.5);
+    let x = rect.left() + 4. + depth as f32 * INDENT;
+    let mid = rect.center().y;
+    let folder = !node.is_frame();
+    let disclosure = Rect::from_min_size(pos2(x, rect.top()), vec2(INDENT, ROW));
+    let name_width = (width * 0.42).max(140.);
+    let status_x = rect.left() + name_width + 8.;
+    let time_x = status_x + 150.;
+    let dest_x = time_x + 70.;
+    let details = Rect::from_min_size(pos2(rect.right() - 24., rect.top()), vec2(22., ROW));
+    let clip = |r: Rect| painter.with_clip_rect(r.intersect(rect));
+    let mut tooltip = String::new();
+    if folder {
+        let open = app.queue_view.expanded.contains(&node.key);
+        painter.text(
+            pos2(x + 4., mid),
+            Align2::LEFT_CENTER,
+            if open { "⏷" } else { "⏵" },
+            font.clone(),
+            text,
+        );
+        let mut counts: HashMap<StatusKind, usize> = HashMap::new();
+        for f in &node.frames {
+            if let Some(frame) = app.queue.frame(*f) {
+                *counts.entry(frame.status_kind()).or_default() += 1;
+            }
+        }
+        clip(Rect::from_x_y_ranges(
+            x + INDENT..=status_x - 8.,
+            rect.y_range(),
+        ))
+        .text(
+            pos2(x + INDENT + 2., mid),
+            Align2::LEFT_CENTER,
+            format!("📁 {}  ({})", node.name, node.frames.len()),
+            font.clone(),
+            text,
+        );
+        let summary: Vec<String> = [
+            (StatusKind::Succeeded, "✔"),
+            (StatusKind::Active, "⚙"),
+            (StatusKind::Failed, "✖"),
+            (StatusKind::Skipped, "⏭"),
+            (StatusKind::Cancelled, "🚫"),
+            (StatusKind::Interrupted, "⚠"),
+            (StatusKind::Missing, "?"),
+        ]
+        .into_iter()
+        .filter_map(|(k, icon)| {
+            counts
+                .get(&k)
+                .map(|n| format!("{icon} {n} {}", k.label().to_lowercase()))
+        })
+        .collect();
+        clip(Rect::from_x_y_ranges(
+            status_x..=rect.right(),
+            rect.y_range(),
+        ))
+        .text(
+            pos2(status_x, mid),
+            Align2::LEFT_CENTER,
+            summary.join(" · "),
+            FontId::proportional(12.),
+            visuals.weak_text_color(),
+        );
+        tooltip = format!(
+            "{} frames below this folder. Double-click or Left/Right to expand; selecting a folder selects its frames for Remove from queue.",
+            node.frames.len()
+        );
+    } else if let NodeKey::Frame(id) = node.key
+        && let Some(frame) = app.queue.frame(id)
+    {
+        let locked = app.queue.is_locked(id);
+        clip(Rect::from_x_y_ranges(x..=status_x - 8., rect.y_range())).text(
+            pos2(x + INDENT + 2., mid),
+            Align2::LEFT_CENTER,
+            format!("{}{}", if locked { "🔒 " } else { "" }, node.name),
+            font.clone(),
+            text,
+        );
+        let (icon, label) = status_text(&frame.status, frame.missing);
+        painter.text(
+            pos2(status_x, mid),
+            Align2::LEFT_CENTER,
+            format!("{icon} {label}"),
+            font.clone(),
+            status_color(ui, frame.status_kind()),
+        );
+        if let Status::Succeeded { elapsed, .. } = &frame.status
+            && !elapsed.is_zero()
+        {
+            painter.text(
+                pos2(time_x, mid),
+                Align2::LEFT_CENTER,
+                duration(*elapsed),
+                FontId::proportional(12.),
+                visuals.weak_text_color(),
+            );
+        }
+        let destination = app
+            .run
+            .as_ref()
+            .filter(|r| r.finished.is_none())
+            .and_then(|r| r.writes.get(&id).map(|p| (p.clone(), Action::Write)))
+            .or_else(|| app.plan.outputs.get(&id).cloned());
+        if let Some((path, action)) = &destination {
+            let shown = app
+                .output_directory
+                .as_ref()
+                .and_then(|d| path.strip_prefix(d).ok())
+                .unwrap_or(path);
+            clip(Rect::from_x_y_ranges(
+                dest_x..=details.left() - 4.,
+                rect.y_range(),
+            ))
+            .text(
+                pos2(dest_x, mid),
+                Align2::LEFT_CENTER,
+                format!(
+                    "➡ {}{}",
+                    shown.display(),
+                    if *action == Action::Skip {
+                        "  (exists: skip)"
+                    } else {
+                        ""
+                    }
+                ),
+                FontId::proportional(12.),
+                visuals.weak_text_color(),
+            );
+        }
+        painter.text(
+            details.center(),
+            Align2::CENTER_CENTER,
+            "ℹ",
+            font,
+            visuals.weak_text_color(),
+        );
+        tooltip = format!("{}\n{label}", frame.path.display());
+        if let Status::Failed(message) = &frame.status {
+            tooltip.push_str(&format!(": {message}"));
+        }
+        if locked {
+            tooltip.push_str("\nIn the active batch: removal waits until it finishes.");
+        }
+        tooltip.push_str("\nDouble-click or Enter opens the viewer.");
+    }
+    let mut action = None;
+    if response.clicked() {
+        let pointer = response.interact_pointer_pos();
+        if folder && pointer.is_some_and(|p| disclosure.contains(p)) {
+            action = Some(RowAction::Toggle(node.key.clone()));
+        } else if let (NodeKey::Frame(id), Some(p)) = (&node.key, pointer)
+            && details.contains(p)
+        {
+            action = Some(RowAction::Details(*id));
+        } else {
+            let modifiers = ui.input(|i| i.modifiers);
+            app.queue_view.select(node.key.clone(), keys, modifiers);
+            ui.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
+        }
+    }
+    if response.double_clicked() {
+        action = Some(match node.key {
+            NodeKey::Frame(id) => RowAction::Open(id),
+            ref folder => RowAction::Toggle(folder.clone()),
+        });
+    }
+    response.context_menu(|ui| {
+        if !app.queue_view.selected.contains(&node.key) {
+            app.queue_view
+                .select(node.key.clone(), keys, egui::Modifiers::NONE);
+        }
+        if let NodeKey::Frame(id) = node.key {
+            if ui.button("Open in viewer").clicked() {
+                action = Some(RowAction::Open(id));
+                ui.close();
+            }
+            if ui.button("Details").clicked() {
+                action = Some(RowAction::Details(id));
+                ui.close();
+            }
+        }
+        if ui
+            .add_enabled(
+                app.output_directory.is_some() && app.submit_blocker().is_none(),
+                egui::Button::new("Render selection"),
+            )
+            .on_hover_text("Export the selected frames, including every frame in selected folders")
+            .on_disabled_hover_text("Needs an output folder and valid settings")
+            .clicked()
+        {
+            action = Some(RowAction::Render);
+            ui.close();
+        }
+        if ui
+            .button("Remove from queue")
+            .on_hover_text("Source files are never deleted")
+            .clicked()
+        {
+            action = Some(RowAction::Remove);
+            ui.close();
+        }
+    });
+    if !tooltip.is_empty() {
+        response.on_hover_text(tooltip);
+    }
+    action
+}

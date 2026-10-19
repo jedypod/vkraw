@@ -35,6 +35,12 @@ impl DemosaicAlgorithm for Ari {
     fn name(&self) -> &'static str {
         "ari"
     }
+    fn label(&self) -> &'static str {
+        "ARI"
+    }
+    fn description(&self) -> &'static str {
+        "Adaptive residual interpolation (extended 2017): per-pixel choice between RI and MLRI iterations."
+    }
     fn parameters(&self) -> &'static [Parameter] {
         &PARAMETERS
     }

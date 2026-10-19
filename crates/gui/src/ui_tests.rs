@@ -1,0 +1,1041 @@
+//! The real application driven headlessly through egui's test harness:
+//! widgets are found by their accessible labels, frames are painted with
+//! wgpu, and work runs on the ordinary worker threads.
+#[path = "../../../tests/support/dng.rs"]
+#[allow(dead_code)]
+mod dng;
+use crate::{
+    app::{Startup, VKrawApp},
+    render::ImageRenderer,
+};
+use eframe::egui;
+use egui_kittest::{Harness, kittest::Queryable};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use vkraw_app::{
+    queue::{Status, StatusKind},
+    settings::{BackendChoice, WhiteBalanceMode},
+    viewer::Presentation,
+};
+
+/// The app on a wgpu renderer, or None without any adapter (then
+/// VKRAW_REQUIRE_VULKAN=1 fails instead of skipping).
+fn harness(output: &Path) -> Option<Harness<'static, VKrawApp>> {
+    harness_scaled(output, 1.)
+}
+fn harness_scaled(output: &Path, scale: f32) -> Option<Harness<'static, VKrawApp>> {
+    let instance = wgpu::Instance::default();
+    if pollster::block_on(instance.request_adapter(&Default::default())).is_err() {
+        assert!(
+            std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+            "no GPU adapter for the UI tests"
+        );
+        eprintln!("skipping UI test: no GPU adapter");
+        return None;
+    }
+    let output = output.to_owned();
+    let harness = Harness::builder()
+        .with_size([1500., 950.])
+        .with_pixels_per_point(scale)
+        .wgpu()
+        .build_eframe(move |cc| {
+            let mut app = VKrawApp::new(
+                cc,
+                Vec::new(),
+                Startup {
+                    output: Some(output),
+                    ephemeral: true,
+                    ..Default::default()
+                },
+            );
+            // Deterministic, device-independent processing for the test.
+            app.settings.backend = BackendChoice::Cpu;
+            app.settings.parallel = 2;
+            app.settings.threads = Some(2);
+            app.settings_changed();
+            app
+        });
+    Some(harness)
+}
+fn until(h: &mut Harness<'static, VKrawApp>, what: &str, done: impl Fn(&VKrawApp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while !done(h.state()) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        h.step();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.step();
+}
+fn shoot(dir: &Path, n: usize) -> PathBuf {
+    let root = dir.join("shoot");
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    for i in 0..n {
+        let sub = if i % 2 == 0 { "" } else { "b/" };
+        std::fs::write(
+            root.join(format!("{sub}f{i}.dng")),
+            dng::fixture_with_size(32, 24),
+        )
+        .unwrap();
+    }
+    root
+}
+fn files(dir: &Path) -> usize {
+    let mut n = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.path().is_dir() {
+            n += files(&entry.path());
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn queue_curation_processing_and_the_single_viewer() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 4);
+    let out = d.path().join("out");
+    let Some(mut h) = harness(&out) else {
+        return;
+    };
+    h.state_mut().import(vec![root.clone()], false, false);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 4);
+    // The imported root is expanded; nested folders and frames are rows.
+    h.get_by_label("b");
+    h.get_by_label("f0.dng");
+
+    // Opening the viewer develops in memory and writes nothing.
+    h.get_by_label("f0.dng").click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "first preview", |a| {
+        let v = a.viewer.lock().unwrap();
+        matches!(
+            v.state.presentation(v.processing_key),
+            Presentation::Image { current: true, .. }
+        )
+    });
+    assert!(!out.exists(), "a preview never writes an EXR");
+    h.render().expect("render frame with the viewer");
+    {
+        let render = h.state().render_state.clone().unwrap();
+        let renderer = render.renderer.read();
+        let image = renderer.callback_resources.get::<ImageRenderer>().unwrap();
+        assert!(image.draw_count() > 0 && image.resident_bytes() > 0);
+    }
+
+    // Display controls redraw only: no new processing request.
+    let revision = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .revision;
+    h.state().viewer.lock().unwrap().state.display.exposure = -2.;
+    h.state().viewer.lock().unwrap().state.display.gamma = 1.;
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(!h.state().coordinator.preview_busy());
+    assert!(
+        !h.state()
+            .viewer
+            .lock()
+            .unwrap()
+            .state
+            .needs_request(h.state().valid_effective().unwrap().processing_key())
+    );
+    // Selecting another frame retargets the open viewer; a processing edit
+    // requests a new revision.
+    // Accessibility actions, since the embedded viewer window may cover
+    // the row (natively it is a separate window).
+    h.get_by_label("f2.dng").click_accesskit();
+    until(&mut h, "second frame", |a| {
+        let v = a.viewer.lock().unwrap();
+        v.state.image().is_some_and(|i| i.revision > revision)
+            && v.state.target().is_some_and(|t| t.name == "f2.dng")
+    });
+    let shown = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .revision;
+    h.state_mut().settings.white_balance.mode = WhiteBalanceMode::None;
+    h.state_mut().settings_changed();
+    until(&mut h, "updated preview", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.revision > shown)
+    });
+    // Exposure and gamma were kept across frames and updates.
+    assert_eq!(h.state().viewer.lock().unwrap().state.display.exposure, -2.);
+
+    // Process queue exports every frame, including collapsed rows.
+    h.get_by_label("⊟ Collapse all").click_accesskit();
+    h.step();
+    h.get_by_label("⏩ Process queue").click_accesskit();
+    until(&mut h, "batch", |a| {
+        a.coordinator.export_active().is_none()
+            && a.run.as_ref().is_some_and(|r| r.finished.is_some())
+    });
+    let run = h.state().run.as_ref().unwrap();
+    assert_eq!((run.submitted, run.succeeded, run.failed), (4, 4, 0));
+    assert_eq!(files(&out), 4);
+    assert!(
+        h.state()
+            .queue
+            .frames()
+            .all(|f| f.status_kind() == StatusKind::Succeeded)
+    );
+
+    // A second run skips existing outputs.
+    h.get_by_label("⏩ Process queue").click_accesskit();
+    until(&mut h, "second batch", |a| {
+        a.run
+            .as_ref()
+            .is_some_and(|r| r.id == 2 && r.finished.is_some())
+    });
+    assert_eq!(h.state().run.as_ref().unwrap().skipped, 4);
+
+    // Removing a folder removes its frames from the queue, never from disk.
+    h.get_by_label("⊞ Expand all").click_accesskit();
+    h.step();
+    h.get_by_label("b").click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Delete);
+    h.step();
+    assert_eq!(h.state().queue.len(), 2);
+    assert_eq!(files(&root), 4, "sources are untouched");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.step();
+    assert_eq!(h.state().queue.len(), 4);
+    assert!(
+        h.state()
+            .queue
+            .frames()
+            .all(|f| matches!(f.status, Status::Skipped))
+    );
+}
+
+#[test]
+fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    let out = d.path().join("out");
+    let Some(mut h) = harness(&out) else {
+        return;
+    };
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 1);
+    fn field<'h>(h: &'h Harness<'static, VKrawApp>) -> egui_kittest::Node<'h> {
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "RHI tone dome")
+    }
+    // Incomplete text: an inline error, the previous value stays in force.
+    field(&h).focus();
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    field(&h).type_text("2.");
+    field(&h).type_text("x");
+    h.step();
+    h.step();
+    assert_eq!(
+        h.state().field_errors.len(),
+        1,
+        "{:?}",
+        h.state().field_errors
+    );
+    assert!(h.state().submit_blocker().is_some());
+    assert!(h.query_by_label_contains("enter a number").is_some());
+    // An out-of-range number parses but fails shared validation.
+    for _ in 0.."2.x".len() {
+        h.key_press(egui::Key::Backspace);
+    }
+    field(&h).type_text("9");
+    h.step();
+    h.step();
+    assert!(h.state().field_errors.is_empty());
+    assert!(h.state().submit_blocker().is_some());
+    assert!(
+        h.query_by_label_contains("Tone dome must be at least 0 and at most 8")
+            .is_some()
+    );
+    // A valid value clears every error.
+    h.key_press(egui::Key::Backspace);
+    field(&h).type_text("2.5");
+    h.step();
+    h.step();
+    assert!(
+        h.state().submit_blocker().is_none(),
+        "{:?} text {:?}",
+        h.state().submit_blocker(),
+        field(&h).value()
+    );
+    let rhi = &h.state().settings.highlight_settings["rhi"];
+    assert_eq!(rhi["dome"], 2.5);
+}
+
+/// Main-window frame time with a 10,000-frame queue (synthetic paths, no
+/// files). Run with `cargo test --release -p vkraw-gui -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark"]
+fn ten_thousand_frame_queue_frame_time() {
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    {
+        let app = h.state_mut();
+        app.queue.add_root("/bench/shoot".into(), "shoot".into());
+        for i in 0..10_000 {
+            let path = PathBuf::from(format!("/bench/shoot/day{}/f{i:05}.dng", i / 500));
+            app.queue.add(vkraw_app::queue::Candidate {
+                path: path.clone(),
+                located: path,
+            });
+        }
+        app.queue_view
+            .expanded
+            .insert(vkraw_app::queue::NodeKey::Root(0));
+    }
+    h.step();
+    h.get_by_label("⊞ Expand all").click_accesskit();
+    let mut times = Vec::new();
+    for _ in 0..30 {
+        let start = Instant::now();
+        h.step();
+        times.push(start.elapsed());
+    }
+    times.sort();
+    let median = times[times.len() / 2];
+    let worst = times[times.len() - 1];
+    eprintln!("10,000-frame queue: median frame {median:?}, worst {worst:?}");
+    assert_eq!(h.state().queue.len(), 10_000);
+}
+
+#[test]
+fn an_unchanged_viewer_requests_exactly_one_preview() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 3);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let file = root.join("f2.dng");
+    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
+    h.state_mut().import(vec![file, root], false, false);
+    until(&mut h, "first preview", |a| {
+        a.viewer.lock().unwrap().state.image().is_some()
+    });
+    for _ in 0..40 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let v = h.state().viewer.lock().unwrap();
+    assert_eq!(v.state.image().unwrap().revision, 1);
+    assert!(!h.state().coordinator.preview_busy());
+}
+
+/// At 125% display scaling, Fit centres the frame in the image area and
+/// 100% maps one image pixel to one physical framebuffer pixel.
+#[test]
+fn fit_and_one_to_one_placement_at_fractional_scaling() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    let Some(mut h) = harness_scaled(&d.path().join("out"), 1.25) else {
+        return;
+    };
+    let file = root.join("f0.dng").canonicalize().unwrap();
+    h.state_mut().pending_view = Some(file);
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "preview", |a| {
+        a.viewer.lock().unwrap().state.image().is_some()
+    });
+    {
+        // Clip every positive sample to white so the image is easy to find.
+        let mut v = h.state().viewer.lock().unwrap();
+        v.state.display.exposure = 6.;
+        v.state.display.gamma = 1.;
+    }
+    let size = |h: &Harness<'static, VKrawApp>| {
+        let v = h.state().viewer.lock().unwrap();
+        let view = &v.state.image().unwrap().view;
+        (view.width as f32, view.height as f32)
+    };
+    let (w, h_px) = size(&h);
+    let check = |h: &mut Harness<'static, VKrawApp>, fit: bool| {
+        for _ in 0..3 {
+            h.step();
+        }
+        let ([left, top, right, bottom], placement) =
+            h.state().viewer.lock().unwrap().last_layout.unwrap();
+        let x0 = placement.origin[0];
+        let y0 = placement.origin[1];
+        let x1 = x0 + w * placement.zoom;
+        let y1 = y0 + h_px * placement.zoom;
+        if fit {
+            assert!(
+                (x0 - left - (right - x1)).abs() <= 1.0,
+                "centred horizontally"
+            );
+            assert!(
+                (y0 - top - (bottom - y1)).abs() <= 1.0,
+                "centred vertically"
+            );
+            assert!(
+                (x0 - left).abs() <= 1.0 || (y0 - top).abs() <= 1.0 || placement.zoom == 8.,
+                "fits one dimension (Fit enlarges at most 8x)"
+            );
+        } else {
+            assert_eq!(placement.zoom, 1.);
+            assert_eq!(x0.fract(), 0., "whole physical pixels at 100%");
+        }
+        let image = h.render().expect("render");
+        // The image area's neutral background is grey 96; the clipped
+        // image (exposure +6, gamma 1) is 0 or 255 per channel.
+        let background = |x: f32, y: f32| image.get_pixel(x as u32, y as u32).0[..3] == [96; 3];
+        let (cx, cy) = ((x0 + x1) / 2., (y0 + y1) / 2.);
+        assert!(!background(cx, cy), "image at its placed centre");
+        assert!(!background(x0 + 0.5, y0 + 0.5) && !background(x1 - 0.5, y1 - 0.5));
+        if x0 - 2. > left {
+            assert!(background(x0 - 2., cy), "left of the image");
+        }
+        if x1 + 2. < right {
+            assert!(background(x1 + 2., cy), "right of the image");
+        }
+        if y0 - 2. > top {
+            assert!(background(cx, y0 - 2.), "above the image");
+        }
+        if y1 + 2. < bottom {
+            assert!(background(cx, y1 + 2.), "below the image");
+        }
+        if !fit {
+            // Exactly one physical pixel per image pixel across a row.
+            let count = (left.ceil() as u32..right as u32)
+                .filter(|&x| !background(x as f32, cy))
+                .count();
+            assert_eq!(count as f32, w);
+        }
+    };
+    check(&mut h, true);
+    {
+        let mut v = h.state().viewer.lock().unwrap();
+        v.fit = false;
+        v.zoom = 1.;
+    }
+    check(&mut h, false);
+}
+
+/// Viewer keyboard and pointer gestures: channel toggles, stepping through
+/// the queue across folders, zoom keys, E/Y drags, Shift+R, Alt-drag panning
+/// and modifier zoom.
+#[test]
+fn viewer_keys_and_gestures() {
+    use vkraw_app::display::Channels;
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 4);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let first = root.join("b/f1.dng").canonicalize().unwrap();
+    h.state_mut().pending_view = Some(first);
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "preview", |a| {
+        a.viewer.lock().unwrap().state.image().is_some()
+    });
+    h.step();
+    // Hover the image so the embedded viewer receives keys.
+    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    let centre = egui::pos2((l + r) / 2., (t + b) / 2.);
+    let hover = |h: &mut Harness<'static, VKrawApp>, p: egui::Pos2| {
+        h.input_mut().events.push(egui::Event::PointerMoved(p));
+        h.step();
+    };
+    hover(&mut h, centre);
+    let channels =
+        |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().state.display.channels;
+    let tap = |h: &mut Harness<'static, VKrawApp>, key: egui::Key| {
+        h.key_press(key);
+        h.step();
+        h.step();
+    };
+    tap(&mut h, egui::Key::R);
+    assert_eq!(channels(&h), Channels::Red);
+    tap(&mut h, egui::Key::R);
+    assert_eq!(channels(&h), Channels::Rgb);
+    tap(&mut h, egui::Key::B);
+    assert_eq!(channels(&h), Channels::Blue);
+    tap(&mut h, egui::Key::G);
+    assert_eq!(channels(&h), Channels::Green);
+    tap(&mut h, egui::Key::G);
+    assert_eq!(channels(&h), Channels::Rgb);
+
+    let drag = |h: &mut Harness<'static, VKrawApp>,
+                button: egui::PointerButton,
+                modifiers: egui::Modifiers,
+                to: egui::Vec2| {
+        let at = centre;
+        h.input_mut().modifiers = modifiers;
+        h.input_mut().events.extend([
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed: true,
+                modifiers,
+            },
+        ]);
+        h.step();
+        for t in [0.25, 0.5, 0.75, 1.] {
+            h.input_mut()
+                .events
+                .push(egui::Event::PointerMoved(at + to * t));
+            h.step();
+        }
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at + to,
+            button,
+            pressed: false,
+            modifiers,
+        });
+        h.step();
+        h.input_mut().modifiers = egui::Modifiers::NONE;
+        h.step();
+    };
+    let display = |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().state.display;
+    // Holding Y while dragging right raises gamma and leaves the channel.
+    let gamma = display(&h).gamma;
+    let center = h.state().viewer.lock().unwrap().center;
+    let held = |h: &mut Harness<'static, VKrawApp>, key: egui::Key, to: egui::Vec2| {
+        h.key_down(key);
+        h.step();
+        drag(h, egui::PointerButton::Primary, egui::Modifiers::NONE, to);
+        h.key_up(key);
+        h.step();
+    };
+    held(&mut h, egui::Key::Y, egui::vec2(30., 0.));
+    let v = display(&h);
+    assert!((v.gamma - (gamma + 0.3)).abs() < 1e-4, "{}", v.gamma);
+    assert_eq!(v.channels, Channels::Rgb);
+    // Holding E while dragging left lowers exposure.
+    held(&mut h, egui::Key::E, egui::vec2(-50., 0.));
+    assert!(
+        (display(&h).exposure + 1.).abs() < 1e-4,
+        "{}",
+        display(&h).exposure
+    );
+    // Neither drag pans.
+    assert_eq!(h.state().viewer.lock().unwrap().center, center);
+    // E or Y held without a drag changes nothing.
+    h.key_down(egui::Key::E);
+    h.step();
+    hover(&mut h, centre + egui::vec2(40., 0.));
+    h.key_up(egui::Key::E);
+    h.step();
+    hover(&mut h, centre);
+    assert!((display(&h).exposure + 1.).abs() < 1e-4);
+    // Shift+R resets exposure, gamma and channels.
+    tap(&mut h, egui::Key::B);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::R);
+    h.step();
+    h.step();
+    assert_eq!(display(&h), vkraw_app::display::Display::default());
+    // Alt+left-drag pans like a plain left drag.
+    let zoom = |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().zoom;
+    let before = (zoom(&h), h.state().viewer.lock().unwrap().center);
+    drag(
+        &mut h,
+        egui::PointerButton::Primary,
+        egui::Modifiers::ALT,
+        egui::vec2(40., 0.),
+    );
+    let after = h.state().viewer.lock().unwrap().center;
+    assert_eq!(zoom(&h), before.0);
+    assert!(after[0] < before.1[0] - 1., "{after:?} {:?}", before.1);
+    hover(&mut h, centre);
+
+    // Number keys zoom to 100–400%.
+    tap(&mut h, egui::Key::Num3);
+    assert_eq!(h.state().viewer.lock().unwrap().zoom, 3.);
+    // Ctrl alone does nothing; Ctrl+left-drag up/right zooms in, down/left out.
+    h.input_mut().modifiers = egui::Modifiers::CTRL;
+    hover(&mut h, centre + egui::vec2(20., -20.));
+    assert_eq!(zoom(&h), 3.);
+    let before = h.state().viewer.lock().unwrap().center;
+    drag(
+        &mut h,
+        egui::PointerButton::Primary,
+        egui::Modifiers::CTRL,
+        egui::vec2(30., -30.),
+    );
+    let zoomed = zoom(&h);
+    assert!(zoomed > 3., "{zoomed}");
+    // Zooming keeps the drag's start point fixed rather than panning.
+    let after = h.state().viewer.lock().unwrap().center;
+    assert!((after[0] - before[0]).abs() < 1. && (after[1] - before[1]).abs() < 1.);
+    drag(
+        &mut h,
+        egui::PointerButton::Middle,
+        egui::Modifiers::ALT,
+        egui::vec2(-30., 30.),
+    );
+    assert!(zoom(&h) < zoomed);
+    hover(&mut h, centre);
+
+    // Left/Right follow the tree order: subfolder b (f1, f3), then f0, f2.
+    let name = |h: &Harness<'static, VKrawApp>| {
+        h.state()
+            .viewer
+            .lock()
+            .unwrap()
+            .state
+            .target()
+            .unwrap()
+            .name
+            .clone()
+    };
+    let mut seen = vec![name(&h)];
+    for _ in 0..4 {
+        tap(&mut h, egui::Key::ArrowRight);
+        seen.push(name(&h));
+    }
+    assert_eq!(seen, ["f1.dng", "f3.dng", "f0.dng", "f2.dng", "f2.dng"]);
+    tap(&mut h, egui::Key::ArrowLeft);
+    assert_eq!(name(&h), "f0.dng");
+    assert_eq!(
+        h.state().queue_view.active,
+        h.state()
+            .viewer
+            .lock()
+            .unwrap()
+            .state
+            .target()
+            .map(|t| t.frame)
+    );
+}
+
+/// Ctrl-click resets a slider; CFA export is a checkbox that disables
+/// developed-only settings; Replace existing files is in the output pane.
+#[test]
+fn settings_resets_cfa_checkbox_and_output_pane() {
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut()
+        .settings
+        .set_highlight_value("rhi", "dome", 3.);
+    h.state_mut().settings_changed();
+    h.step();
+    h.get_by_role_and_label(Role::Slider, "RHI tone dome")
+        .click_modifiers(egui::Modifiers::CTRL);
+    h.step();
+    h.step();
+    assert_eq!(h.state().settings.highlight_settings["rhi"]["dome"], 0.);
+
+    assert!(h.query_by_label("Processing mode").is_none());
+    h.set_size(egui::vec2(1500., 2400.));
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::CheckBox, "Export CFA")
+        .click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().settings.mode, vkraw_app::settings::Mode::Cfa);
+    assert!(
+        h.query_all_by_label_contains("CFA export bypasses").count() >= 3,
+        "disabled with reasons"
+    );
+    assert!(h.state().valid_effective().unwrap().develop.cfa.is_some());
+
+    // The output pane holds the destination and the replace checkbox.
+    h.get_by_label("Output");
+    assert!(h.query_by_label("Existing files").is_none());
+    h.get_by_role_and_label(Role::CheckBox, "Replace existing files")
+        .click();
+    h.step();
+    assert_eq!(
+        h.state().settings.existing,
+        vkraw_app::settings::Existing::Replace
+    );
+}
+
+/// Numeric fields step with Up/Down or the wheel at the cursor and with Alt+drag, and
+/// reset with Ctrl+click; Ctrl+F over the settings focuses the search.
+#[test]
+fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let dome = |h: &Harness<'static, VKrawApp>| {
+        h.state()
+            .settings
+            .highlight_settings
+            .get("rhi")
+            .and_then(|m| m.get("dome").copied())
+            .unwrap_or(0.)
+    };
+    fn field<'h>(h: &'h Harness<'static, VKrawApp>) -> egui_kittest::Node<'h> {
+        h.get_by_role_and_label(Role::TextInput, "RHI tone dome")
+    }
+    field(&h).focus();
+    // A person presses keys at least a frame after focusing.
+    h.step();
+    h.step();
+    // "0" with the cursor at the end: Up steps the units digit.
+    h.key_press(egui::Key::ArrowUp);
+    h.step();
+    h.key_press(egui::Key::ArrowUp);
+    h.step();
+    assert_eq!(dome(&h), 2.);
+    h.key_press(egui::Key::ArrowDown);
+    h.step();
+    assert_eq!(dome(&h), 1.);
+    h.key_press(egui::Key::Escape);
+    h.step();
+    // Alt+drag right by 13 px: two steps of the digit under the pointer.
+    let at = field(&h).rect().left_center() + egui::vec2(4., 0.);
+    let alt = egui::Modifiers::ALT;
+    h.input_mut().modifiers = alt;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: alt,
+        },
+    ]);
+    h.step();
+    for dx in [5., 10., 13.] {
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(at + egui::vec2(dx, 0.)));
+        h.step();
+    }
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: at + egui::vec2(13., 0.),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: alt,
+    });
+    h.input_mut().modifiers = egui::Modifiers::NONE;
+    h.step();
+    assert_eq!(dome(&h), 3.);
+    // Ctrl+click restores the default.
+    field(&h).click_modifiers(egui::Modifiers::CTRL);
+    h.step();
+    h.step();
+    assert_eq!(dome(&h), 0.);
+    // The wheel over the focused field steps it: a notch per step, and
+    // touchpad travel accumulates. The panel does not scroll.
+    field(&h).focus();
+    h.step();
+    let over = field(&h).rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(over));
+    h.step();
+    let wheel = |h: &mut Harness<'static, VKrawApp>, unit, y: f32| {
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit,
+            delta: egui::vec2(0., y),
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+    };
+    wheel(&mut h, egui::MouseWheelUnit::Line, 2.);
+    assert_eq!(dome(&h), 2.);
+    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
+    assert_eq!(dome(&h), 2.);
+    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
+    assert_eq!(dome(&h), 1.);
+    for _ in 0..10 {
+        h.step();
+    }
+    assert_eq!(field(&h).rect().center(), over, "the panel did not scroll");
+    h.key_press(egui::Key::Escape);
+    h.step();
+
+    // Ctrl+F over the settings panel focuses its search field.
+    let over = h.get_by_label("Settings").rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(over));
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
+    h.step();
+    h.step();
+    assert_eq!(
+        h.ctx.memory(|m| m.focused()),
+        Some(egui::Id::new("vkraw-settings-search"))
+    );
+}
+
+/// The queue follows the viewer's frame, but a folder chosen afterwards
+/// stays selected.
+#[test]
+fn queue_selection_follows_the_viewer_without_overriding_folders() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 4);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().pending_view = Some(root.join("f2.dng").canonicalize().unwrap());
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "viewer", |a| {
+        a.viewer.lock().unwrap().state.target().is_some()
+    });
+    h.step();
+    let target = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .target()
+        .unwrap()
+        .frame;
+    assert!(
+        h.state()
+            .queue_view
+            .selected
+            .contains(&vkraw_app::queue::NodeKey::Frame(target))
+    );
+    h.get_by_label("b").click_accesskit();
+    h.step();
+    h.step();
+    assert_eq!(h.state().queue_view.selected.len(), 1);
+    assert!(
+        !h.state()
+            .queue_view
+            .selected
+            .contains(&vkraw_app::queue::NodeKey::Frame(target))
+    );
+    assert_eq!(
+        h.state()
+            .viewer
+            .lock()
+            .unwrap()
+            .state
+            .target()
+            .unwrap()
+            .frame,
+        target
+    );
+}
+
+/// Render selection exports the selected frames, with every frame inside a
+/// selected folder, and nothing else.
+#[test]
+fn render_selection_includes_frames_inside_selected_folders() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 6);
+    let out = d.path().join("out");
+    let Some(mut h) = harness(&out) else {
+        return;
+    };
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "import", |a| a.queue.len() == 6);
+    h.get_by_label("⊞ Expand all").click_accesskit();
+    h.step();
+    // Nothing selected: the button is disabled.
+    h.state_mut().queue_view.selected.clear();
+    h.step();
+    h.get_by_label("▶ Render selection").click();
+    h.step();
+    h.step();
+    assert!(h.state().run.is_none());
+    // Folder b (f1, f3, f5) and the loose frame f0.
+    h.get_by_label("b").click();
+    h.step();
+    h.get_by_label("f0.dng")
+        .click_modifiers(egui::Modifiers::COMMAND);
+    h.step();
+    h.step();
+    h.get_by_label("▶ Render selection").click_accesskit();
+    until(&mut h, "selection", |a| {
+        a.coordinator.export_active().is_none()
+            && a.run.as_ref().is_some_and(|r| r.finished.is_some())
+    });
+    let run = h.state().run.as_ref().unwrap();
+    assert_eq!(run.kind, vkraw_app::coordinator::RunKind::Selection);
+    assert_eq!((run.submitted, run.succeeded, run.failed), (4, 4, 0));
+    let mut written: Vec<String> = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.path().is_dir() {
+                walk(&entry.path(), out);
+            } else {
+                out.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+    }
+    walk(&out, &mut written);
+    written.sort();
+    assert_eq!(written, ["f0.exr", "f1.exr", "f3.exr", "f5.exr"]);
+}
+
+/// Custom gamut lists accept command-line syntax and explain mistakes;
+/// hidden options are not shown; EXR settings are in the settings panel; only
+/// Alt+left-drag scrolls the settings panel.
+#[test]
+fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    assert!(h.query_by_label("Interpolation transfer").is_none());
+    assert!(h.query_by_label("Repair hot and cold pixels").is_some());
+    // EXR settings are in the settings panel; Replace existing files is in
+    // the output pane on the left, which no longer lists outputs.
+    let replace = h.get_by_label("Replace existing files").rect();
+    let exr = h.get_by_label("EXR").rect();
+    assert!(replace.left() < 1000. && exr.left() > 1000.);
+    assert!(h.query_by_label("Prospective outputs").is_none());
+    assert!(h.query_by_label_contains("Render frame").is_none());
+
+    h.state_mut().settings.gamut.mode = vkraw_app::settings::GamutMode::Primaries;
+    h.state_mut().settings_changed();
+    h.set_size(egui::vec2(1500., 2400.));
+    h.step();
+    h.step();
+    fn field<'h>(h: &'h Harness<'static, VKrawApp>) -> egui_kittest::Node<'h> {
+        h.get_by_role_and_label(Role::TextInput, "Primaries")
+    }
+    let select_all = |h: &mut Harness<'static, VKrawApp>| {
+        field(h).focus();
+        h.step();
+        h.step();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.step();
+    };
+    select_all(&mut h);
+    field(&h).type_text("0.708, 0.292, 0.170, 0.797, 0.131, 0.046, 0.3127, 0.3290");
+    h.step();
+    h.step();
+    assert!(
+        h.state().field_errors.is_empty(),
+        "{:?}",
+        h.state().field_errors
+    );
+    assert_eq!(h.state().settings.gamut.primaries[0], 0.708);
+    assert!(h.state().valid_effective().is_some());
+    select_all(&mut h);
+    field(&h).type_text("0.708 0.292 0.170");
+    h.step();
+    h.step();
+    assert!(
+        h.query_by_label_contains("expected 8 values separated by spaces or commas, got 3")
+            .is_some()
+    );
+    assert!(h.state().submit_blocker().is_some());
+    assert_eq!(
+        h.state().settings.gamut.primaries[0],
+        0.708,
+        "last valid values kept"
+    );
+    // A well-formed list that is not a valid gamut reports the core error.
+    select_all(&mut h);
+    field(&h).type_text("0 0 0 0 0 0 0.3127 0.329");
+    h.step();
+    h.step();
+    assert!(h.state().field_errors.is_empty());
+    assert!(h.state().valid_effective().is_none());
+    h.key_press(egui::Key::Escape);
+    h.step();
+
+    // Panel scrolling: a plain drag does nothing, Alt+drag scrolls.
+    h.set_size(egui::vec2(1500., 700.));
+    h.step();
+    h.step();
+    let label = h.get_by_label("Algorithm").rect().center();
+    let drag = |h: &mut Harness<'static, VKrawApp>, modifiers: egui::Modifiers| {
+        h.input_mut().modifiers = modifiers;
+        h.input_mut().events.extend([
+            egui::Event::PointerMoved(label),
+            egui::Event::PointerButton {
+                pos: label,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+        ]);
+        h.step();
+        for dy in [20., 40., 60.] {
+            h.input_mut()
+                .events
+                .push(egui::Event::PointerMoved(label - egui::vec2(0., dy)));
+            h.step();
+        }
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: label - egui::vec2(0., 60.),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        });
+        h.step();
+        h.input_mut().modifiers = egui::Modifiers::NONE;
+        h.step();
+        h.get_by_label("Algorithm").rect().center().y
+    };
+    assert_eq!(drag(&mut h, egui::Modifiers::NONE), label.y, "plain drag");
+    assert!(
+        drag(&mut h, egui::Modifiers::ALT) < label.y - 30.,
+        "Alt+drag scrolls"
+    );
+    // Dragging past the end stops there: the last line never overshoots
+    // and springs back.
+    let last = || {
+        let note = "Live preview shows float data before half rounding and EXR compression.";
+        move |h: &Harness<'static, VKrawApp>| h.query_by_label(note).map(|n| n.rect().center().y)
+    };
+    let last = last();
+    let at = label - egui::vec2(0., 60.);
+    let alt = egui::Modifiers::ALT;
+    h.input_mut().modifiers = alt;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: alt,
+        },
+    ]);
+    h.step();
+    let mut seen = Vec::new();
+    for i in 1..=40 {
+        h.input_mut().events.push(egui::Event::PointerMoved(
+            at - egui::vec2(0., 100. * i as f32),
+        ));
+        h.step();
+        seen.extend(last(&h));
+    }
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: at - egui::vec2(0., 4000.),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: alt,
+    });
+    h.input_mut().modifiers = egui::Modifiers::NONE;
+    for _ in 0..10 {
+        h.step();
+    }
+    let rest = last(&h).expect("scrolled to the end");
+    assert!(
+        seen.iter().all(|&y| y >= rest - 0.5),
+        "{seen:?} rest {rest}"
+    );
+}

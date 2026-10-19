@@ -8,19 +8,17 @@ license.workspace = true
 
 [dependencies]
 vkraw-core = { path = "../core" }
-vkraw-vulkan = { path = "../vulkan", optional = true }
+vkraw-app = { path = "../app", default-features = false }
 anyhow.workspace = true
 clap.workspace = true
-glob.workspace = true
 ctrlc.workspace = true
-rayon.workspace = true
 
 [lints]
 workspace = true
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vkraw-vulkan"]
+vulkan = ["vkraw-app/vulkan"]
 
 [dev-dependencies]
 exr.workspace = true
