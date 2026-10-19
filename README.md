@@ -16,6 +16,19 @@ vkraw frame.DNG -o comparison.exr --crop none --highlight off \
   --compression piz --sample-type float
 ```
 
+## Desktop GUI
+
+`vkraw-gui` queues files and folders by drag-and-drop or dialogs, edits every
+setting, previews the output tree, exports one frame or the whole queue, and
+inspects a developed frame in a float viewer with exposure and pure power-law
+gamma. It uses the same library, defaults and validation as the command line.
+See [docs/GUI.md](docs/GUI.md).
+
+```sh
+cargo build --release --locked -p vkraw-gui
+target/release/vkraw-gui /media/raw/2026 --output renders
+```
+
 ## Installation
 
 Build with `cargo build --release --locked` and copy `target/release/vkraw`

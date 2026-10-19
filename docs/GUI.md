@@ -1,0 +1,284 @@
+# vkraw-gui
+
+`vkraw-gui` is a native desktop front end for vkraw. It queues RAW frames and
+folders, edits every processing setting, shows where outputs will be written,
+exports one frame or the whole queue, and inspects a developed frame in a
+float viewer. It uses the same processing library, defaults and validation
+as the `vkraw` command line; it never runs or parses the command line.
+
+```sh
+cargo build --release --locked -p vkraw-gui
+target/release/vkraw-gui                         # empty queue
+target/release/vkraw-gui /media/raw/2026         # queue a folder (recursive)
+target/release/vkraw-gui --output renders --view frame.DNG
+```
+
+| Option | Effect |
+| --- | --- |
+| `PATH...` | Add files and folders to the queue. Nothing is processed until you submit. |
+| `--output DIR` | Use `DIR` as the output folder. |
+| `--view FILE` | Add `FILE` and open it in the viewer. |
+| `--wayland` | Use native Wayland (see [Linux](#linux-wayland-and-x11)). |
+
+A plain `cargo build` builds only the command line; GUI dependencies are not
+compiled unless you build `-p vkraw-gui` or the whole workspace.
+
+## Main window
+
+- **Toolbar**: Add files, Add folder, Add glob (a pattern as `vkraw` accepts
+  it), Render frame, Process queue, Retry failed, Cancel batch, and the queue
+  count. The menu saves and loads presets and sessions and shows diagnostics.
+- **Queue** (left): imported folders are roots with nested folders; files
+  added on their own appear under *Loose files*. Rows show status as an icon
+  and text, the elapsed time, the destination and a details button.
+- **Settings** (right): grouped processing and performance settings and a
+  search field (Ctrl/Cmd+F over the panel). Scroll with the wheel or
+  Alt+left-drag; a plain drag never scrolls.
+- **Output** (below the queue): the output folder, the optional Render frame
+  file, *Replace existing files*, the EXR settings, and the prospective
+  output tree.
+- **Status strip** (bottom): scanning, batch progress, elapsed time, the
+  actual backend and processing memory. **Log** opens errors, warnings,
+  per-frame timings and run summaries.
+
+Drop files or folders anywhere on the main window, or on the viewer. Drops on
+the viewer are added to the queue without changing the viewer's frame.
+
+### Queue behaviour
+
+- Frames are identified by their canonical source path. Dropping the same
+  file or an overlapping folder again does not duplicate it or reset its
+  status. A later import of a parent folder moves existing frames under it
+  (keeping their identity) and the output preview changes to match.
+- Imports run in the background. Files are first filtered by RAW extension
+  and then probed by the decoder; files it rejects are listed in the log, not
+  queued. A failing folder does not discard others. Directory symlinks inside
+  a walk are skipped, as on the command line; an explicitly chosen link is
+  followed. Submissions wait until scans finish. *Cancel scan* keeps what was
+  already added.
+- **Remove from queue** never deletes or moves source files. Selecting a
+  folder removes every frame below it. *Undo* restores the most recent
+  removals (64 groups) with their status. Frames in a running batch are
+  locked (🔒) and stay until it finishes.
+- Filters change only what is shown. **Process queue always submits every
+  queued frame**, including rows hidden by filters or collapsed folders, in
+  natural path order.
+- Selection: click, Shift-click for a range, Ctrl/Cmd-click to toggle.
+  Keyboard: Up/Down move, Left/Right collapse/expand, Enter opens the viewer
+  or toggles a folder, Delete removes, Ctrl/Cmd+Z undoes. Double-click opens
+  a frame in the viewer or toggles a folder.
+
+### Settings
+
+Settings apply to all queued frames; there are no per-frame overrides.
+Controls, choices, ranges, defaults and help come from shared descriptors
+(`vkraw-app`'s `schema`), so every registered algorithm, highlight method,
+transfer, gamut and compression appears without GUI changes. Defaults match
+the command line (DWI, signed sRGB transfer, RHI, camera white balance,
+camera-native gamut, active-area crop, half ZIPS EXR, skip existing).
+
+Settings that the command line hides (currently the demosaic interpolation
+transfer) are not shown; they keep their defaults. *Sensor cleanup* turns on
+hot and cold pixel repair and sets its threshold (see
+[HOT_PIXELS.md](HOT_PIXELS.md)); raw CFA exports bypass it. Custom gamut
+primaries and matrices are typed as one list, as with `-g` on the command
+line: values separated by spaces or commas; a wrong count or a non-number is
+reported under the field, and an invalid gamut by the same validation the
+command line uses.
+
+CFA export is a checkbox, *Export CFA*, in the CFA export group; while it is
+on, the level, layout and clip-normalization settings apply and settings that
+the chosen level does not use (demosaic, highlights, and white balance or
+gamut below levels 3 and 4) are disabled. Settings that do not apply are
+disabled with the reason beside them (for example white balance during a
+level-2 CFA export) and are kept for when
+you switch back; they never cause errors. Numeric fields accept exact values
+beside their sliders. In any numeric field, Up/Down step the digit at the
+text cursor (with `0.01` and the cursor before `1`, Up gives `0.02`); with
+the cursor at the end of a decimal number they step a new decimal place
+(Down on `0.1` gives `0.09`). Alt+drag steps the digit under the pointer
+(right or up increases).
+Ctrl+click (Cmd+click on macOS) on any slider or numeric field restores its
+default. Text that does not parse, or values the shared
+validators reject, show an inline error; the last valid value stays in force
+and previews and submissions are blocked until it is fixed. Values are never
+clamped silently. Each group has a reset and *Reset all* restores every
+default.
+
+### Exports
+
+An output folder must be chosen before the first export; vkraw-gui never writes
+into the launch folder implicitly. The prospective outputs are computed in
+the background without creating anything and keep the command line's tree:
+each imported folder's name, then its relative path, with `.exr`. Distinct
+frames that would map to the same output (including case-equivalent names and
+two imported folders with the same name) are a blocking error; one frame is
+never silently dropped. *Render frame to → Save as…* chooses an explicit file
+for **Render frame** only.
+
+A submission freezes its frames, effective settings and destinations. Edits
+afterwards affect the preview and the next run; the status strip shows
+*Preview/next run settings changed*, and *Run N settings* in the log lists
+what the run captured. Only one export runs at a time.
+
+Statuses are Ready, Queued, Waiting for resources, Decoding, Developing,
+Encoding, Finalizing, Succeeded, Skipped, Failed and Cancelled, and only
+stages the scheduler actually reports are shown. Progress counts finished
+frames (including skipped, failed and cancelled) over the submitted count; an
+ETA appears only after several completions and is labelled as an estimate.
+*Cancel batch* stops admitting frames; frames already being processed finish
+their current stage, completed outputs remain, and frames that never started
+become Cancelled. *Retry failed* resubmits failed, cancelled and interrupted
+frames. Closing the window during a batch asks whether to keep running or to
+cancel and quit after in-flight work drains.
+
+## Viewer
+
+Double-click a frame (or press Enter) to open the single viewer window, or
+focus it if it is already open. While it is open, selecting another frame
+shows that frame; with several frames selected, the most recently clicked one
+is shown. Selecting a folder does not change it. The window has its own size
+and position and can be moved to another monitor; closing it never removes
+frames or cancels exports.
+
+The viewer develops the frame in memory through the production pipeline to
+scene-linear float32, labelled **Live float preview**: EXR half rounding and
+lossy compression are not shown. Crop, CFA layout trimming and recorded
+orientation match the export; orientation and crop are shown in the status
+line. A CFA export shows the sparse RGB mosaic the EXR would contain; inspect
+it at 100%, since zooming out averages neighbouring photosites.
+
+Changing a processing setting re-renders the frame: after about 150 ms of
+continuous editing, or as soon as the edit ends. Until the new result arrives
+the previous image stays, marked *Updating — previous settings*. A new frame
+shows a placeholder with its own name until its pixels arrive; an older
+frame's image is never shown under a newer name. Encoder settings do not
+re-render.
+
+### Display contract
+
+For each channel of a linear sample `L`, exposure `E` (stops) and display
+gamma `G` (0.2–4.0, default 2.2):
+
+```text
+X = L × 2^E
+D = min(1, max(0, X))^(1/G)
+```
+
+`D` is the value written to the window's framebuffer. There is no piecewise
+sRGB curve, tone mapping, highlight roll-off, display-gamut conversion,
+chromatic adaptation, LUT or automatic exposure. The selected processing gamut
+is part of development; nothing further is converted for display, so
+camera-native, wide-gamut and XYZ data appear as numbers, not as a
+colour-managed photograph. The label *Gamma G only · gamut* states this.
+Negative values show black, values above the display range white until
+exposure is reduced, and NaN/infinite samples a magenta/black checker (their
+count is in the status line).
+
+- **Exposure**: −6 to +6 EV, default 0. The first half of the slider's travel
+  either side of centre covers 2 stops and the rest 4 more (ticks at −6, −2, 0,
+  +2, +6). Type an exact value; Ctrl+click or double-click the slider, or
+  press *0*, to reset. Hold **Alt+E** and move the pointer over the image:
+  left darkens, right brightens.
+- **Gamma**: a linear slider from 0.2 to 4.0, default 2.2; type an exact value,
+  Ctrl+click or press *2.2* to reset. Hold **Alt+G** and move the pointer
+  horizontally over the image to adjust. Increasing G lightens mid-tones. This
+  is separate from the demosaic interpolation transfer.
+- **Channels**: RGB, or R, G or B replicated to grey before exposure and gamma.
+  Press **R**, **G** or **B** to show that channel and again to return to RGB.
+- **Reset display** restores 0 EV, gamma 2.2 and RGB.
+
+Exposure, gamma and channels are display preferences only: they never change
+processing, exports or metadata, and changing them only redraws the resident
+float image. They are kept across frames and sessions.
+
+Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,
+or Ctrl+left-drag or Alt+middle-drag: right or up zooms in, around where the
+drag started. A plain left drag pans.
+Left and Right show the previous or next frame in the queue's listed order,
+continuing into the next folder; the queue selection follows the viewer, and
+the queue scrolls to it when it is off screen. At 100% one image pixel covers one physical display pixel on
+HiDPI displays, sampled nearest-neighbour; zoomed-out views filter the linear
+data (a box pyramid and bilinear sampling) before display encoding. Hovering
+shows display and sensor coordinates and the original linear values, read
+from the float data rather than the screen.
+
+### Presentation path and colour configuration
+
+The image is drawn by vkraw's own wgpu shader from Rgba32Float tiles, not by
+egui's sRGB image path. egui prefers a non-sRGB (Unorm) swapchain, in which
+case the shader writes `D` directly. If a platform provides an sRGB-encoding
+swapchain, the shader writes the sRGB EOTF of `D`, so the stored, encoded value
+is still `D`; About shows which applies. Readback tests verify both cases on a
+real device.
+
+`D` is what the application writes. The operating system's compositor,
+display colour management, monitor calibration and panel response are outside
+vkraw's control. For numerical inspection, disable display colour
+transformations that would alter framebuffer values (for example a macOS
+display profile conversion or HDR/"auto colour management" modes) where your
+platform allows; vkraw does not claim that a monitor physically implements the
+selected gamma.
+
+## Resources
+
+Previews and exports share one memory admission budget, one compute pool and
+one development stage, so a preview never runs development concurrently with
+a batch frame on the same backend workspace and never exceeds the configured
+memory limit. With a batch running, the latest preview is admitted at the next
+safe boundary and admissions alternate between preview and batch, so neither
+starves the other; a waiting preview shows *Waiting for batch resources*. At
+most one preview develops at a time, and one newer request waits; a newer
+request supersedes the older one before admission or development. While a
+batch owns the backend, previews use it too (the status line shows the actual
+backend).
+
+The viewer's float image (about 16 bytes per pixel including its pyramid) stays
+charged to the processing budget while displayed. Display textures are tiled,
+uploaded on demand and limited to 384 MiB of the rendering device, separately
+from processing memory (About shows the resident amount); the rendering GPU
+may differ from the processing GPU. Using the GPU to draw the window is not
+evidence that demosaicing ran on Vulkan: see the backend shown per run and in
+the viewer.
+
+## Presets and sessions
+
+*Save/Load processing preset* writes and reads versioned TOML with stable
+identifiers and full numeric precision; display preferences are not part of
+presets. The session (queue, folders, statuses, tree expansion, settings,
+output folder, viewer preferences and geometry) is saved automatically and
+atomically to the platform data folder (`session.toml`; About shows the path)
+and restored on start without processing anything. Missing sources are shown
+as Missing, and frames that were being processed restore as Interrupted.
+Paths are stored losslessly, including non-UTF-8 names; a session from
+another platform is reported. Unknown settings and algorithms not in this build
+are listed for review, never substituted, and block submission until
+resolved.
+
+## Platforms
+
+### Linux: Wayland and X11
+
+winit 0.30, which eframe 0.33 uses, delivers file drops on X11 but not on
+native Wayland. On a Wayland session that also provides XWayland
+(`DISPLAY` is set), vkraw-gui therefore connects through X11 so drag-and-drop
+works. `--wayland` uses native Wayland; Add files, Add folder and Add glob
+still work there. Native dialogs use the XDG desktop portal.
+
+### macOS and Windows
+
+CPU processing always works. On macOS, GPU processing needs MoltenVK as for
+the command line; without it Auto uses the CPU and reports why. The window
+itself is drawn with Metal on macOS and with Vulkan or DirectX 12 on Windows.
+
+## Validation status
+
+Verified on Linux X11 (NVIDIA RTX 3060, Vulkan): the automated tests listed in
+[TESTING.md](../TESTING.md#gui-and-application-services), a run on Canon CR2
+files with GPU processing and the viewer, and a 10,000-frame queue at about
+5 ms per main-window frame (UI logic, excluding GPU paint). **Not yet verified**:
+packaged builds on Windows, macOS, Linux Wayland, mixed-DPI monitors and
+non-NVIDIA adapters, and native file-manager drag-and-drop end to end (drops
+are delivered by winit; the import path they feed is tested). These need the
+platform acceptance checks in the specification before cross-platform support
+is claimed.
