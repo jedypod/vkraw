@@ -40,6 +40,11 @@ pub trait DemosaicTransfer: Send + Sync {
     }
     fn forward(&self, samples: &mut [f32]);
     fn inverse(&self, samples: &mut [f32]);
+    /// [`Self::inverse`] for one cache-sized chunk, on the calling thread:
+    /// the caller is already parallel. Must match [`Self::inverse`].
+    fn inverse_chunk(&self, samples: &mut [f32]) {
+        self.inverse(samples);
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinTransfer {
@@ -87,6 +92,7 @@ impl DemosaicTransfer for LinearTransfer {
     }
     fn forward(&self, _: &mut [f32]) {}
     fn inverse(&self, _: &mut [f32]) {}
+    fn inverse_chunk(&self, _: &mut [f32]) {}
 }
 impl DemosaicTransfer for SrgbTransfer {
     fn builtin(&self) -> Option<BuiltinTransfer> {
@@ -109,6 +115,9 @@ impl DemosaicTransfer for SrgbTransfer {
     }
     fn inverse(&self, s: &mut [f32]) {
         s.par_iter_mut().for_each(|v| *v = decode(*v));
+    }
+    fn inverse_chunk(&self, s: &mut [f32]) {
+        s.iter_mut().for_each(|v| *v = decode(*v));
     }
 }
 pub fn encode_bayer(

@@ -4,7 +4,8 @@ use vkraw_core::{
         processing,
     },
     highlight::{self, HighlightReconstruction},
-    image::{Linear, Plane, RgbImage, Size},
+    image::{Interpolation, Linear, Plane, RgbImage, Size},
+    transfer,
 };
 
 fn image(size: Size) -> RgbImage<Linear> {
@@ -105,6 +106,55 @@ fn parallel_and_fused_validation_reject_nonfinite_in_every_plane() {
             assert!(
                 processing::apply(&mut image, [1.; 3], [1.; 3], &highlight::OFF, IDENTITY).is_err()
             );
+        }
+    }
+}
+#[test]
+fn fused_inverse_transfer_matches_decode_then_colour_bit_for_bit() {
+    let matrix = [
+        [1.123456789, -0.2, 0.15],
+        [-0.03, 0.97, 0.06],
+        [0.11, -0.31, 1.21],
+    ];
+    let color = processing::PixelColor::new([2., 1., 1.5], matrix);
+    // Chunk-sized and odd frames, so chunk tails are covered.
+    for (w, h) in [(1, 1), (64, 64), (4099, 3)] {
+        for curve in transfer::REGISTRY {
+            let size = Size::new(w, h).unwrap();
+            let planes = image(size).into_planes();
+            let encoded = RgbImage::<Interpolation>::from_planes(planes.clone()).unwrap();
+            let mut expected = transfer::decode_rgb(
+                RgbImage::<Interpolation>::from_planes(planes).unwrap(),
+                curve,
+            );
+            color.apply(&mut expected).unwrap();
+            let actual = color.apply_encoded(encoded, curve).unwrap();
+            for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                assert!(
+                    a.data()
+                        .iter()
+                        .zip(b.data())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{} {w}x{h}",
+                    curve.name()
+                );
+            }
+        }
+    }
+}
+#[test]
+fn fused_inverse_transfer_rejects_nonfinite_in_every_plane() {
+    let size = Size::new(257, 193).unwrap();
+    let color = processing::PixelColor::new([1.; 3], IDENTITY);
+    for curve in transfer::REGISTRY {
+        for c in 0..3 {
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut planes =
+                    std::array::from_fn(|_| Plane::new(size, vec![0.2; size.pixels()]).unwrap());
+                planes[c].data_mut()[size.pixels() - 1] = value;
+                let image = RgbImage::<Interpolation>::from_planes(planes).unwrap();
+                assert!(color.apply_encoded(image, curve).is_err());
+            }
         }
     }
 }

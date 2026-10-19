@@ -2,7 +2,8 @@
 use super::matrix::Matrix;
 use crate::{
     highlight::HighlightReconstruction,
-    image::{Linear, RgbImage},
+    image::{Interpolation, Linear, Plane, RgbImage},
+    transfer::DemosaicTransfer,
 };
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -26,13 +27,29 @@ impl PixelColor {
     }
     /// Apply this step to every pixel of `image`, rejecting nonfinite output.
     pub fn apply(&self, image: &mut RgbImage<Linear>) -> Result<()> {
+        self.sweep(&mut image.planes, |_| {})
+    }
+    /// Invert the demosaic transfer and apply this step in one traversal:
+    /// each chunk is decoded while it is still in cache. Samples equal
+    /// [`crate::transfer::decode_rgb`] followed by [`Self::apply`].
+    pub fn apply_encoded(
+        &self,
+        mut image: RgbImage<Interpolation>,
+        curve: &dyn DemosaicTransfer,
+    ) -> Result<RgbImage<Linear>> {
+        self.sweep(&mut image.planes, |samples| curve.inverse_chunk(samples))?;
+        Ok(image.into_domain())
+    }
+    fn sweep(&self, [r, g, b]: &mut [Plane; 3], decode: impl Fn(&mut [f32]) + Sync) -> Result<()> {
         let Self { gains, matrix } = *self;
-        let [r, g, b] = &mut image.planes;
         r.data_mut()
             .par_chunks_mut(4096)
             .zip(g.data_mut().par_chunks_mut(4096))
             .zip(b.data_mut().par_chunks_mut(4096))
             .try_for_each(|((r, g), b)| -> Result<()> {
+                decode(r);
+                decode(g);
+                decode(b);
                 for i in 0..r.len() {
                     // Retain the FP32 gain materialization boundary; folding
                     // gains into the matrix would change rounding/order.

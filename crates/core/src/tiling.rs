@@ -531,21 +531,23 @@ impl<'a> MemoryLimitedBackend<'a> {
             {
                 return Ok(half);
             }
-            let mut rgb = match self
+            let rgb = match self
                 .inner
                 .try_demosaic_with_transfer(algorithm, &tile, curve)?
             {
-                Some(rgb) => rgb,
+                Some(mut rgb) => {
+                    color.apply(&mut rgb)?;
+                    rgb
+                }
                 None => {
                     ensure!(
                         self.inner.working_bytes(source, algorithm)? <= planned,
                         BackendChanged
                     );
                     let encoded = crate::transfer::encode_bayer(tile, curve);
-                    crate::transfer::decode_rgb(self.inner.demosaic(algorithm, &encoded)?, curve)
+                    color.apply_encoded(self.inner.demosaic(algorithm, &encoded)?, curve)?
                 }
             };
-            color.apply(&mut rgb)?;
             Ok(HalfRgbImage::from_rgb(&rgb))
         };
         self.run_plan(
