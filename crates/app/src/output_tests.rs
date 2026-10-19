@@ -1,4 +1,4 @@
-use super::{discover, jobs};
+use crate::{discovery::discover, output::jobs};
 use std::{
     fs,
     path::{Path, PathBuf},

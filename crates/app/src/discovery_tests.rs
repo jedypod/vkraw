@@ -1,4 +1,4 @@
-use super::discovery::discover;
+use crate::discovery::discover;
 use std::{
     fs,
     path::{Path, PathBuf},

@@ -910,11 +910,24 @@ dependencies = [
  "clap",
  "ctrlc",
  "exr",
+ "vkraw-app",
+ "vkraw-core",
+ "tempfile",
+]
+
+[[package]]
+name = "vkraw-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "exr",
  "glob",
  "vkraw-core",
  "vkraw-vulkan",
  "rayon",
+ "serde",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
