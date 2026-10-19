@@ -4,8 +4,10 @@
 //! here depends on a windowing toolkit.
 pub mod backend;
 pub mod discovery;
+pub mod import;
 pub mod naming;
 pub mod output;
+pub mod queue;
 pub mod registry;
 pub mod schema;
 pub mod settings;
