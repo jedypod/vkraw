@@ -434,7 +434,8 @@ How vkraw picks tile sizes:
   work. Each tile also has a fixed overhead (allocation, copying, GPU dispatch),
   measured at the equivalent of roughly 30,000–80,000 pixels. vkraw prices each
   candidate layout as *repeated halo work + 65,536 pixels per tile* and picks
-  the cheapest.
+  the cheapest. The CPU and the GPU each have their own figure, currently the
+  same.
 - **A ceiling on waste.** A layout that would cost more than about eight whole
   frames of work is refused. The frame waits for memory or fails with its real
   requirement rather than running hundreds of times slower.
