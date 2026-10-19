@@ -28,6 +28,7 @@ serde.workspace = true
 winit = { version = "=0.30.13", default-features = false, features = ["x11", "wayland"] }
 
 [dev-dependencies]
+egui_kittest = { version = "=0.33.3", features = ["eframe", "wgpu"] }
 pollster = "=0.4.0"
 tempfile.workspace = true
 

@@ -7,6 +7,8 @@ mod numeric;
 mod queue_ui;
 mod render;
 mod settings_ui;
+#[cfg(test)]
+mod ui_tests;
 mod viewer_ui;
 
 use eframe::egui;

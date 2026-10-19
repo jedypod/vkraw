@@ -254,6 +254,11 @@ impl ImageRenderer {
     pub fn srgb_target(&self) -> bool {
         self.srgb_target
     }
+    /// Tiles drawn in the last prepared frame.
+    #[cfg(test)]
+    pub fn draw_count(&self) -> usize {
+        self.draws.len()
+    }
     /// Bytes of resident display textures.
     pub fn resident_bytes(&self) -> usize {
         self.tiles.values().map(|t| t.bytes).sum()
