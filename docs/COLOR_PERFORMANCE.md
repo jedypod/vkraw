@@ -18,7 +18,9 @@ Final matrix coefficients are converted once to FP32 for pixel calculations.
 White balance, highlight and gamut pixels already used FP32 on the CPU; this
 optimization changes neither arithmetic precision nor the constructed matrices.
 These historical timings predate the fixed float32 transfer; transfer work is
-charged to `demosaic`, not `color`.
+charged to `demosaic`, not `color`. Since then the CPU path inverts the transfer inside
+the colour pass (one traversal instead of two), so on the CPU `color` now
+includes the inverse transfer; GPU transfer work is still charged to `demosaic`.
 
 ## Measured cost and retained changes
 

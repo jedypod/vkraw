@@ -192,15 +192,15 @@ bands of the image with the Rayon work-stealing pool.
 flowchart LR
     M[Linear mosaic] --> T1["encode_bayer<br/>(forward transfer)"]
     T1 --> A["Algorithm on CPU<br/>rows split across workers"]
-    A --> T2["decode_rgb<br/>(inverse transfer)"]
-    T2 --> C["Fused colour pass<br/>WB × matrix × finite check"]
+    A --> C["Fused colour pass<br/>inverse transfer × WB × matrix × finite check"]
     C --> RGB[Linear RGB f32]
 ```
 
 Design choices on the CPU side:
 
-- **One fused colour pass.** White balance, the gamut matrix and the check for
-  invalid values (NaN/∞) run in a single sweep over the image instead of four.
+- **One fused colour pass.** The inverse transfer, white balance, the gamut
+  matrix and the check for invalid values (NaN/∞) run in a single sweep over
+  the image instead of five. On the CPU the `color` timer covers all four.
   Each separate pass reads and writes three large planes, so fusing them cut
   the colour stage from about 106–114 ms to about 23–25 ms on a 24.5 MP frame,
   with byte-identical output ([COLOR_PERFORMANCE.md](COLOR_PERFORMANCE.md)).
