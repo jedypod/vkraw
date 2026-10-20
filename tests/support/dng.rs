@@ -23,6 +23,16 @@ pub fn fixture_with_crop(
     origin: [u32; 2],
     crop_size: [u32; 2],
 ) -> Vec<u8> {
+    fixture_with_orientation(width, height, origin, crop_size, 6)
+}
+/// [`fixture_with_crop`] recording EXIF `orientation` (1–8) instead of 6.
+pub fn fixture_with_orientation(
+    width: u32,
+    height: u32,
+    origin: [u32; 2],
+    crop_size: [u32; 2],
+    orientation: u16,
+) -> Vec<u8> {
     assert!(width > 1 && height > 1);
     let delta_h = if width == 5 {
         rationals(&[(0, 4), (1, 4), (-1, 4), (2, 4)])
@@ -44,7 +54,7 @@ pub fn fixture_with_crop(
         (271, 2, 10, b"Synthetic\0".to_vec()),
         (272, 2, 6, b"Bayer\0".to_vec()),
         (273, 4, 1, longs(&[0])),
-        (274, 3, 1, words(&[6])),
+        (274, 3, 1, words(&[orientation])),
         (315, 2, 12, b"Test Artist\0".to_vec()),
         (277, 3, 1, words(&[1])),
         (278, 4, 1, longs(&[height])),

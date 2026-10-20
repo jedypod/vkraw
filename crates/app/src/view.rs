@@ -1,11 +1,12 @@
 //! Float images for the viewer, in export coordinates.
 //!
-//! A developed frame becomes display-oriented, cropped float32 RGB exactly as
-//! the EXR adapter would write it (before half rounding and compression):
-//! CFA exports become the sparse RGB the adapter stores at each site. A box
-//! pyramid of the same linear data serves downsampled views, so filtering
-//! happens before display encoding. Pixel inspection maps display
-//! coordinates back through orientation and crop to sensor coordinates.
+//! A developed frame, already oriented at decode, becomes cropped float32 RGB
+//! exactly as the EXR adapter would write it (before half rounding and
+//! compression): CFA exports become the sparse RGB the adapter stores at each
+//! site. A box pyramid of the same linear data serves downsampled views, so
+//! filtering happens before display encoding. Pixel inspection maps display
+//! coordinates back through crop and the applied orientation to sensor
+//! coordinates.
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use vkraw_core::{
@@ -57,10 +58,13 @@ pub struct ViewImage {
     pub height: usize,
     /// levels[k] is downsampled by 2^k; levels[0] is full resolution.
     pub levels: Vec<Level>,
+    /// The crop, in the developed (already oriented) frame.
     crop: Rect,
+    /// The orientation applied at decode.
     orientation: Orientation,
-    crop_size: Size,
-    /// Sensor-coordinate CFA pattern for CFA exports.
+    /// The decoded sensor size, before orientation.
+    sensor_size: Size,
+    /// The developed frame's CFA pattern, for CFA exports.
     sensor_pattern: Option<BayerPattern>,
     pub mosaic: Option<Mosaic>,
     /// NaN or infinite samples in level 0.
@@ -85,30 +89,27 @@ pub struct Inspection {
 impl ViewImage {
     pub fn from_developed(frame: DevelopedFrame) -> Result<Self> {
         ensure!(
-            (1..=8).contains(&frame.orientation.0),
+            (1..=8).contains(&frame.applied_orientation.0),
             "invalid EXIF orientation"
         );
         let crop = frame.crop;
-        let crop_size = Size::new(crop.width, crop.height)?;
-        let orientation = frame.orientation;
-        let out = orientation.output_size(crop_size);
+        let out = Size::new(crop.width, crop.height)?;
+        let orientation = frame.applied_orientation;
         let mut rgb = vec![[0f32; 3]; out.pixels()];
-        let (sensor_pattern, mosaic) = match &frame.pixels {
+        let (frame_size, sensor_pattern, mosaic) = match &frame.pixels {
             DevelopedPixels::Rgb(image) => {
                 crop.validate(image.size())?;
                 fill(&mut rgb, out.width, |x, y| {
-                    let (sx, sy) = orientation.source_pixel(x, y, crop_size);
-                    image.get(crop.x + sx, crop.y + sy)
+                    image.get(crop.x + x, crop.y + y)
                 });
-                (None, None)
+                (image.size(), None, None)
             }
             DevelopedPixels::RgbHalf(image) => {
                 crop.validate(image.size())?;
                 fill(&mut rgb, out.width, |x, y| {
-                    let (sx, sy) = orientation.source_pixel(x, y, crop_size);
-                    image.get(crop.x + sx, crop.y + sy).map(half_to_f32)
+                    image.get(crop.x + x, crop.y + y).map(half_to_f32)
                 });
-                (None, None)
+                (image.size(), None, None)
             }
             DevelopedPixels::Bayer {
                 plane,
@@ -118,17 +119,15 @@ impl ViewImage {
                 crop.validate(plane.size())?;
                 let matrix = matrix.map(|row| row.map(|v| v as f32));
                 fill(&mut rgb, out.width, |x, y| {
-                    let (sx, sy) = orientation.source_pixel(x, y, crop_size);
-                    let (px, py) = (crop.x + sx, crop.y + sy);
+                    let (px, py) = (crop.x + x, crop.y + y);
                     let (c, v) = (pattern.channel(px, py), plane.get(px, py));
                     [matrix[0][c] * v, matrix[1][c] * v, matrix[2][c] * v]
                 });
                 (
+                    plane.size(),
                     Some(*pattern),
                     Some(Mosaic {
-                        pattern: pattern
-                            .shifted(crop.x, crop.y)
-                            .oriented(orientation, crop_size),
+                        pattern: pattern.shifted(crop.x, crop.y),
                     }),
                 )
             }
@@ -156,7 +155,7 @@ impl ViewImage {
             levels,
             crop,
             orientation,
-            crop_size,
+            sensor_size: orientation.inverse().output_size(frame_size),
             sensor_pattern,
             mosaic,
             nonfinite,
@@ -164,13 +163,15 @@ impl ViewImage {
             xyz,
         })
     }
-    /// The recorded EXIF orientation applied to the display (1–8).
+    /// The orientation applied at decode (1–8): the recorded one, or 1 when
+    /// it is ignored.
     pub fn orientation(&self) -> u8 {
         self.orientation.0
     }
     /// The crop, in decoded sensor coordinates, before orientation.
     pub fn crop(&self) -> Rect {
-        self.crop
+        let frame = self.orientation.output_size(self.sensor_size);
+        self.orientation.inverse().rect(self.crop, frame)
     }
     /// Host bytes retained by every level.
     pub fn bytes(&self) -> usize {
@@ -188,15 +189,15 @@ impl ViewImage {
         if x >= self.width || y >= self.height {
             return None;
         }
-        let (sx, sy) = self.orientation.source_pixel(x, y, self.crop_size);
-        let (source_x, source_y) = (self.crop.x + sx, self.crop.y + sy);
+        let (fx, fy) = (self.crop.x + x, self.crop.y + y);
+        let (source_x, source_y) = self.orientation.source_pixel(fx, fy, self.sensor_size);
         Some(Inspection {
             x,
             y,
             source_x,
             source_y,
             rgb: self.levels[0].get(x, y),
-            site: self.sensor_pattern.map(|p| p.channel(source_x, source_y)),
+            site: self.sensor_pattern.map(|p| p.channel(fx, fy)),
         })
     }
 }
@@ -232,7 +233,7 @@ mod tests {
         DevelopedFrame {
             pixels,
             crop,
-            orientation: Orientation(orientation),
+            applied_orientation: Orientation(orientation),
             metadata: Metadata::new(),
             output_gamut: None,
             demosaic_time: Duration::ZERO,
@@ -249,21 +250,23 @@ mod tests {
     #[test]
     fn crop_orientation_and_inspection_match_export_coordinates() {
         let size = Size::new(7, 5).unwrap();
-        let crop = Rect {
+        let sensor_crop = Rect {
             x: 1,
             y: 1,
             width: 5,
             height: 3,
         };
         for orientation in 1..=8 {
-            let image = rgb(size);
-            let expected = |x, y| {
-                let (sx, sy) =
-                    Orientation(orientation).source_pixel(x, y, Size::new(5, 3).unwrap());
-                image.get(1 + sx, 1 + sy)
-            };
+            // Frames arrive oriented at decode, with the crop moved alike.
+            let o = Orientation(orientation);
+            let sensor = rgb(size);
+            let oriented = RgbImage::from_planes(std::array::from_fn(|c| {
+                Plane::from_fn_oriented(size, o, |x, y| sensor.planes()[c].get(x, y))
+            }))
+            .unwrap();
+            let crop = o.rect(sensor_crop, size);
             let view = ViewImage::from_developed(developed(
-                DevelopedPixels::Rgb(rgb(size)),
+                DevelopedPixels::Rgb(oriented),
                 crop,
                 orientation,
             ))
@@ -273,10 +276,14 @@ mod tests {
                 (view.width, view.height),
                 if rotated { (3, 5) } else { (5, 3) }
             );
+            assert_eq!(view.orientation(), orientation);
+            assert_eq!(view.crop(), sensor_crop);
             for y in 0..view.height {
                 for x in 0..view.width {
                     let i = view.inspect(x, y).unwrap();
-                    assert_eq!(i.rgb, expected(x, y));
+                    // The export gathers through orientation within the crop.
+                    let (sx, sy) = o.source_pixel(x, y, Size::new(5, 3).unwrap());
+                    assert_eq!(i.rgb, sensor.get(1 + sx, 1 + sy));
                     // Sensor coordinates encode the sample value.
                     assert_eq!(i.rgb[0], (i.source_y * 7 + i.source_x) as f32);
                 }

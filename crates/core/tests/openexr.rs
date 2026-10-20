@@ -1,6 +1,6 @@
 use vkraw_core::{
     encoding::{self, ExrCompression, ExrSettings, Metadata},
-    image::{Orientation, Plane, Rect, RgbImage, Size},
+    image::{Plane, Rect, RgbImage, Size},
 };
 #[test]
 fn reference_openexr_interoperability() {
@@ -41,7 +41,6 @@ fn reference_openexr_interoperability() {
             &path,
             &image,
             Rect::full(size),
-            Orientation(1),
             &ExrSettings {
                 compression,
                 ..Default::default()
@@ -68,7 +67,8 @@ fn reference_openexr_interoperability() {
 }
 
 #[test]
-fn crop_and_orientation_are_applied_once() {
+/// Orientation is applied at decode; the writer only crops.
+fn crops_are_applied_once() {
     let dir = tempfile::tempdir().unwrap();
     let size = Size::new(4, 3).unwrap();
     let image = RgbImage::from_planes(std::array::from_fn(|_| {
@@ -85,7 +85,6 @@ fn crop_and_orientation_are_applied_once() {
             width: 3,
             height: 2,
         },
-        Orientation(6),
         &ExrSettings {
             compression: ExrCompression::Zip,
             ..Default::default()
@@ -97,15 +96,15 @@ fn crop_and_orientation_are_applied_once() {
     let decoded = exr::prelude::read_first_rgba_layer_from_file(
         path,
         |size, _| {
-            assert_eq!(size, exr::prelude::Vec2(2, 3));
+            assert_eq!(size, exr::prelude::Vec2(3, 2));
             vec![0.; 6]
         },
-        |v: &mut Vec<f32>, p, (r, _, _, _): (f32, f32, f32, f32)| v[p.y() * 2 + p.x()] = r,
+        |v: &mut Vec<f32>, p, (r, _, _, _): (f32, f32, f32, f32)| v[p.y() * 3 + p.x()] = r,
     )
     .unwrap();
     assert_eq!(
         decoded.layer_data.channel_data.pixels,
-        [9., 5., 10., 6., 11., 7.]
+        [5., 6., 7., 9., 10., 11.]
     );
 }
 #[test]
@@ -121,7 +120,6 @@ fn failed_publication_leaves_destination_and_no_temporary() {
             &destination,
             &image,
             Rect::full(size),
-            Orientation(1),
             &ExrSettings {
                 overwrite: true,
                 ..Default::default()
@@ -136,21 +134,30 @@ fn failed_publication_leaves_destination_and_no_temporary() {
 }
 
 #[test]
-fn bounded_parallel_encoding_preserves_serial_bytes_for_all_codecs_and_orientations() {
+fn bounded_parallel_encoding_preserves_serial_bytes_for_all_codecs_and_shapes() {
     let dir = tempfile::tempdir().unwrap();
     let size = Size::new(37, 135).unwrap();
-    let image = RgbImage::from_planes(std::array::from_fn(|c| {
-        Plane::from_fn(size, |x, y| {
-            ((x * 19 + y * 13 + c * 7) % 101) as f32 / 41. - 0.5
-        })
-    }))
-    .unwrap();
-    let crop = Rect {
-        x: 1,
-        y: 2,
-        width: 35,
-        height: 131,
-    };
+    // Tall and wide frames, as quarter-turn orientations produce.
+    let shapes = [false, true].map(|wide| {
+        let size = if wide {
+            Size::new(size.height, size.width).unwrap()
+        } else {
+            size
+        };
+        let image = RgbImage::from_planes(std::array::from_fn(|c| {
+            Plane::from_fn(size, |x, y| {
+                ((x * 19 + y * 13 + c * 7) % 101) as f32 / 41. - 0.5
+            })
+        }))
+        .unwrap();
+        let crop = Rect {
+            x: 1,
+            y: 2,
+            width: size.width - 2,
+            height: size.height - 4,
+        };
+        (image, crop)
+    });
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(3)
         .build()
@@ -161,16 +168,16 @@ fn bounded_parallel_encoding_preserves_serial_bytes_for_all_codecs_and_orientati
         ExrCompression::Zip,
         ExrCompression::Zips,
     ] {
-        for orientation in 1..=8 {
+        for (shape, (image, crop)) in shapes.iter().enumerate() {
+            let crop = *crop;
             let serial = dir.path().join("serial.exr");
             let parallel = dir.path().join("parallel.exr");
             for (path, parallel_blocks) in [(&serial, Some(1)), (&parallel, None)] {
                 pool.install(|| {
                     encoding::write(
                         path,
-                        &image,
+                        image,
                         crop,
-                        Orientation(orientation),
                         &ExrSettings {
                             compression,
                             parallel_blocks,
@@ -186,7 +193,7 @@ fn bounded_parallel_encoding_preserves_serial_bytes_for_all_codecs_and_orientati
             assert_eq!(
                 std::fs::read(&serial).unwrap(),
                 std::fs::read(&parallel).unwrap(),
-                "{} orientation {orientation}",
+                "{} shape {shape}",
                 compression.name()
             );
         }
@@ -206,7 +213,6 @@ fn invalid_block_limits_and_samples_do_not_create_files() {
                 &dir.path().join("invalid.exr"),
                 &image,
                 Rect::full(size),
-                Orientation(1),
                 &ExrSettings::default(),
                 &Metadata::new(),
                 None
@@ -221,7 +227,6 @@ fn invalid_block_limits_and_samples_do_not_create_files() {
             &dir.path().join("invalid.exr"),
             &image,
             Rect::full(size),
-            Orientation(1),
             &ExrSettings {
                 parallel_blocks: Some(0),
                 ..Default::default()

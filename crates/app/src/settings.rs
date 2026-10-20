@@ -44,6 +44,22 @@ pub enum WhiteBalanceMode {
     Gains,
     Kelvin,
 }
+/// How recorded orientation is applied. A group, so later flip, flop and
+/// rotate settings append without migrating saved files; an absent field
+/// means its default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct OrientationSettings {
+    /// Write the image as the sensor stored it, ignoring recorded orientation.
+    pub ignore_metadata: bool,
+}
+impl OrientationSettings {
+    pub fn core(&self) -> vkraw_core::image::OrientOptions {
+        vkraw_core::image::OrientOptions {
+            ignore_metadata: self.ignore_metadata,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct WhiteBalanceSettings {
@@ -184,6 +200,7 @@ pub struct Settings {
     pub white_balance: WhiteBalanceSettings,
     pub gamut: GamutSettings,
     pub crop: Crop,
+    pub orientation: OrientationSettings,
     /// Bayer layout name (RGGB, GRBG, GBRG, BGGR); None keeps the source's.
     pub cfa_layout: Option<String>,
     pub cfa_clip_normalize: bool,
@@ -218,6 +235,7 @@ impl Default for Settings {
             white_balance: WhiteBalanceSettings::default(),
             gamut: GamutSettings::default(),
             crop: Crop::Active,
+            orientation: OrientationSettings::default(),
             cfa_layout: None,
             cfa_clip_normalize: false,
             sample_type: SampleType::Half,
@@ -564,6 +582,10 @@ impl Settings {
             None
         };
         record("crop", self.crop.id().into());
+        record(
+            "ignore-orientation",
+            self.orientation.ignore_metadata.to_string(),
+        );
         let mut cfa_layout = None;
         let mut cfa_clip_normalize = false;
         if let Some(mode) = cfa {
@@ -696,6 +718,7 @@ impl Settings {
                 highlight,
                 gamut,
                 crop: self.crop.core(),
+                orient: self.orientation.core(),
             },
             exr: ExrSettings {
                 sample_type,
@@ -730,6 +753,25 @@ mod tests {
         settings
             .resolve(&Registries::BUILTIN)
             .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+    #[test]
+    fn ignoring_orientation_reaches_develop_and_changes_the_processing_key() {
+        let mut s = Settings::default();
+        let before = resolved(&s).processing_key();
+        assert!(!resolved(&s).develop.orient.ignore_metadata);
+        s.orientation.ignore_metadata = true;
+        assert!(resolved(&s).develop.orient.ignore_metadata);
+        assert_ne!(resolved(&s).processing_key(), before);
+        // Saved settings without the group, or with an empty one, keep the
+        // default; later fields can join the group the same way.
+        let old: Settings = toml::from_str("crop = \"active\"").unwrap();
+        assert_eq!(old.orientation, OrientationSettings::default());
+        let empty: Settings = toml::from_str("[orientation]").unwrap();
+        assert_eq!(empty.orientation, OrientationSettings::default());
+        let saved = toml::to_string(&s).unwrap();
+        assert!(saved.contains("[orientation]\nignore-metadata = true"));
+        let loaded: Settings = toml::from_str(&saved).unwrap();
+        assert_eq!(loaded, s);
     }
     #[test]
     fn defaults_match_the_command_line() {
@@ -774,7 +816,13 @@ mod tests {
         let ids: Vec<_> = e.processing.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
             ids,
-            ["mode", "crop", "cfa-layout", "cfa-clip-normalize"],
+            [
+                "mode",
+                "crop",
+                "ignore-orientation",
+                "cfa-layout",
+                "cfa-clip-normalize"
+            ],
             "only applicable settings describe the result"
         );
         assert!(s.inactive("wb-kelvin").is_some());

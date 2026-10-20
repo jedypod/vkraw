@@ -199,8 +199,11 @@ selectable calculation precision. [Transfer implementation](docs/DEMOSAIC_TRANSF
 explains the shared CPU/GPU curve definitions.
 
 Only one-component 2×2 RGB Bayer sensors are supported. Signed values and
-headroom are preserved without clamping. Demosaic uses every decoded sensor
-pixel; the selected crop is applied afterwards, before EXIF orientation:
+headroom are preserved without clamping. Normalization writes the mosaic in the
+recorded EXIF orientation, so every later stage works in output orientation;
+`--ignore-orientation` keeps the sensor layout (the recorded value stays in the
+`source-orientation` metadata, with the applied one in `applied-orientation`).
+Demosaic uses every decoded sensor pixel; the selected crop is applied afterwards:
 
 | `-c` / `--crop` | Output rectangle |
 | --- | --- |
@@ -322,7 +325,7 @@ standard EXR chromaticities.
 
 `--cfa N` exports the CFA as an RGB EXR instead of demosaicing: each sensor site
 is written to its CFA color channel (for RGGB, the R, G and B grids) and the other
-channels are zero there. It bypasses demosaic; crop and EXIF orientation are
+channels are zero there. It bypasses demosaic; orientation and crop are
 applied exactly as for demosaiced output, and the `cfa-pattern` metadata records
 the CFA phase of the cropped, oriented image. `N` selects how far the pipeline
 runs, each level adding to the previous:

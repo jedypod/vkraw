@@ -54,13 +54,11 @@ fn cfa_layout_crops_the_oriented_output_to_the_requested_pattern() {
             };
             // Only the crop changes; samples are never resampled.
             assert_eq!(plane.data(), expected);
-            let size = Size::new(frame.crop.width, frame.crop.height).unwrap();
-            let out = frame.orientation.output_size(size);
-            for y in 0..out.height {
-                for x in 0..out.width {
-                    let (sx, sy) = frame.orientation.source_pixel(x, y, size);
+            // The frame is already oriented: the crop starts with `layout`.
+            for y in 0..frame.crop.height {
+                for x in 0..frame.crop.width {
                     assert_eq!(
-                        pattern.channel(sx + frame.crop.x, sy + frame.crop.y),
+                        pattern.channel(x + frame.crop.x, y + frame.crop.y),
                         layout.channel(x, y)
                     );
                 }
@@ -87,8 +85,9 @@ fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
                 ..Default::default()
             };
             let frame = develop::develop(raw, &options, &UnusedBackend).unwrap();
-            assert_eq!(frame.orientation.0, 6);
+            assert_eq!(frame.applied_orientation.0, 6);
             assert_eq!(frame.metadata["source-orientation"], "6");
+            assert_eq!(frame.metadata["applied-orientation"], "6");
             let output_pattern = BayerPattern::ALL
                 .into_iter()
                 .find(|p| p.name() == frame.metadata["cfa-pattern"])
@@ -124,7 +123,6 @@ fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
                     pattern,
                     matrix,
                     frame.crop,
-                    frame.orientation,
                     &settings,
                     &frame.metadata,
                     frame.output_gamut.as_ref(),
@@ -151,13 +149,11 @@ fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
                         }
                     })
                     .collect();
-                let crop_size = Size::new(frame.crop.width, frame.crop.height).unwrap();
-                let out = frame.orientation.output_size(crop_size);
+                let out = Size::new(frame.crop.width, frame.crop.height).unwrap();
                 assert_eq!(decoded.layer_data.size.x(), out.width);
                 for y in 0..out.height {
                     for x in 0..out.width {
-                        let (sx, sy) = frame.orientation.source_pixel(x, y, crop_size);
-                        let (sx, sy) = (sx + frame.crop.x, sy + frame.crop.y);
+                        let (sx, sy) = (x + frame.crop.x, y + frame.crop.y);
                         let v = plane.get(sx, sy);
                         let site = pattern.channel(sx, sy);
                         // The recorded pattern describes the oriented output.
@@ -233,7 +229,8 @@ fn cfa_clip_normalize_divides_by_the_lowest_estimated_clip_level() {
         mosaic: BayerImage::new(Plane::from_fn(size, sample), pattern).unwrap(),
         crop: Rect::full(size),
         active_area: Rect::full(size),
-        orientation: Orientation(1),
+        source_orientation: Orientation(1),
+        applied_orientation: Orientation(1),
         clipping: [1.; 3],
         white_level: 1.,
         metadata: raw::CameraMetadata::default(),
@@ -307,7 +304,6 @@ fn half_storage_requires_finite_range() {
             BayerPattern::Rggb,
             IDENTITY,
             Rect::full(plane.size()),
-            Orientation(1),
             &ExrSettings::default(),
             &Metadata::new(),
             None
@@ -321,7 +317,6 @@ fn half_storage_requires_finite_range() {
         BayerPattern::Rggb,
         IDENTITY,
         Rect::full(plane.size()),
-        Orientation(1),
         &ExrSettings {
             sample_type: ExrSampleType::Float,
             compression: ExrCompression::Zip,

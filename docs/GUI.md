@@ -146,9 +146,10 @@ frames or cancels exports.
 
 The viewer develops the frame in memory through the production pipeline to
 scene-linear float32, labelled **Live float preview**: EXR half rounding and
-lossy compression are not shown. Crop, CFA layout trimming and recorded
-orientation match the export; orientation and crop are shown in the status
-line. A CFA export shows the sparse RGB mosaic the EXR would contain; inspect
+lossy compression are not shown. Crop, CFA layout trimming and the
+applied orientation match the export; the status line shows the orientation
+actually applied (1 when **Ignore orientation** is on) and the crop. The pixel
+inspector reports decoded sensor coordinates. A CFA export shows the sparse RGB mosaic the EXR would contain; inspect
 it at 100%, since zooming out averages neighbouring photosites.
 
 Changing a processing setting re-renders the frame: after about 150 ms of

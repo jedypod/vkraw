@@ -34,12 +34,12 @@ saves the result as an OpenEXR file.
 
 ```mermaid
 flowchart LR
-    A["RAW file<br/>(DNG, CR3, NEF, ARW…)"] --> B["Decode &<br/>normalize"]
+    A["RAW file<br/>(DNG, CR3, NEF, ARW…)"] --> B["Decode, normalize<br/>& orient"]
     B --> C["Sensor cleanup<br/>(optional hot pixels)"]
     C --> D["Highlight<br/>reconstruction"]
     D --> E["Demosaic<br/>(mosaic → RGB)"]
     E --> F["White balance<br/>& output gamut"]
-    F --> G["Crop &<br/>orientation"]
+    F --> G["Crop"]
     G --> H["EXR encode<br/>& atomic save"]
 
     classDef cpu fill:#dbeafe,stroke:#2563eb,color:#000
@@ -64,7 +64,7 @@ produces the same pixels in either.
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
 | 1 | **Decode** | Reads the RAW file with the `rawler` decoder and unpacks sensor values | CPU |
-| 2 | **Normalize** | Subtracts the black level and scales so the white level is 1.0. Signed values (below black) and values above white are kept | CPU |
+| 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU, or GPU with `--backend gpu` |
 | 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
 | 5 | **Highlight reconstruction** | Fills clipped photosites with plausible colour (default `rhi`) | CPU builds the problem; GPU or CPU solves it |
@@ -72,7 +72,7 @@ produces the same pixels in either.
 | 7 | **Demosaic** | Estimates the two missing colours at every photosite (default `dwi`) | GPU or CPU |
 | 8 | **Inverse transfer** | Undoes step 6, back to linear | GPU or CPU |
 | 9 | **White balance + gamut** | Applies the camera's (or your) white balance, then converts camera RGB to the output colour space | CPU, or fused into the GPU readback (see below) |
-| 10 | **Crop + orientation** | Selects the active area or default crop and applies the EXIF rotation | CPU, during encoding |
+| 10 | **Crop** | Selects the active area or default crop, already in output orientation | CPU, during encoding |
 | 11 | **Encode + publish** | Compresses to EXR in parallel, writes a temporary file, then renames it into place | CPU |
 
 Some details that affect the result:

@@ -14,7 +14,8 @@ fn frame() -> RgbFrame {
         .unwrap(),
         crop: Rect::full(size),
         active_area: Rect::full(size),
-        orientation: Orientation(6),
+        source_orientation: Orientation(6),
+        applied_orientation: Orientation(6),
         white_level: 1.,
         metadata: CameraMetadata::default(),
     }
@@ -29,7 +30,7 @@ fn demosaiced_sources_bypass_demosaic_and_highlights_but_keep_color_and_orientat
     let developed = develop::develop_rgb(frame(), &options).unwrap();
     assert!(developed.warnings[0].contains("highlight reconstruction"));
     assert_eq!(developed.metadata["highlight"], "bypass");
-    assert_eq!(developed.orientation.0, 6);
+    assert_eq!(developed.applied_orientation.0, 6);
     let DevelopedPixels::Rgb(rgb) = developed.pixels else {
         panic!("expected RGB");
     };

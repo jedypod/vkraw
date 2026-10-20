@@ -112,6 +112,40 @@ impl Plane {
             });
         Self { size, data }
     }
+    /// [`Self::from_fn`] in output orientation: `f` receives source
+    /// coordinates in a source of `source` size. Quarter turns visit the
+    /// source in cache-sized blocks rather than one column per output row.
+    pub fn from_fn_oriented(
+        source: Size,
+        orientation: Orientation,
+        f: impl Fn(usize, usize) -> f32 + Sync,
+    ) -> Self {
+        let size = orientation.output_size(source);
+        if !(5..=8).contains(&orientation.0) {
+            return Self::from_fn(size, |x, y| {
+                let (sx, sy) = orientation.source_pixel(x, y, source);
+                f(sx, sy)
+            });
+        }
+        const BLOCK: usize = 64;
+        let mut data = vec![0.; size.pixels()];
+        data.par_chunks_mut(size.width * BLOCK)
+            .enumerate()
+            .for_each(|(band, rows)| {
+                let top = band * BLOCK;
+                let height = rows.len() / size.width;
+                for left in (0..size.width).step_by(BLOCK) {
+                    let right = (left + BLOCK).min(size.width);
+                    for y in 0..height {
+                        for x in left..right {
+                            let (sx, sy) = orientation.source_pixel(x, top + y, source);
+                            rows[y * size.width + x] = f(sx, sy);
+                        }
+                    }
+                }
+            });
+        Self { size, data }
+    }
     pub fn size(&self) -> Size {
         self.size
     }
@@ -337,9 +371,32 @@ impl Rect {
 }
 
 /// EXIF orientations 1–8; mapping is from output back to sensor coordinates.
-#[derive(Debug, Clone, Copy)]
+/// They are the eight symmetries of a rectangle, so user flips and rotations
+/// can later compose with the recorded value into another orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Orientation(pub u8);
+
+/// User orientation settings. [`Self::resolve`] is the only place that
+/// interprets them: recorded metadata first (unless ignored), then any user
+/// transforms, which compose with it when they are added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OrientOptions {
+    /// Write the image as the sensor stored it, ignoring recorded orientation.
+    pub ignore_metadata: bool,
+}
+impl OrientOptions {
+    /// The orientation applied at normalize, from the recorded one.
+    pub fn resolve(self, recorded: Orientation) -> Orientation {
+        if self.ignore_metadata {
+            Orientation::IDENTITY
+        } else {
+            recorded
+        }
+    }
+}
+
 impl Orientation {
+    pub const IDENTITY: Self = Self(1);
     pub fn output_size(self, s: Size) -> Size {
         if self.0 >= 5 && self.0 <= 8 {
             Size {
@@ -361,6 +418,41 @@ impl Orientation {
             7 => (w - 1 - y, h - 1 - x),
             8 => (w - 1 - y, x),
             _ => (x, y),
+        }
+    }
+    /// The output pixel showing source pixel `(x, y)`: the inverse of
+    /// [`Self::source_pixel`]. `s` is the source size.
+    pub fn output_pixel(self, x: usize, y: usize, s: Size) -> (usize, usize) {
+        let (w, h) = (s.width, s.height);
+        match self.0 {
+            2 => (w - 1 - x, y),
+            3 => (w - 1 - x, h - 1 - y),
+            4 => (x, h - 1 - y),
+            5 => (y, x),
+            6 => (h - 1 - y, x),
+            7 => (h - 1 - y, w - 1 - x),
+            8 => (y, w - 1 - x),
+            _ => (x, y),
+        }
+    }
+    /// The orientation that undoes this one: quarter turns swap, the rest
+    /// are their own inverses.
+    pub fn inverse(self) -> Self {
+        match self.0 {
+            6 => Self(8),
+            8 => Self(6),
+            o => Self(o),
+        }
+    }
+    /// A source rectangle expressed in output coordinates.
+    pub fn rect(self, r: Rect, s: Size) -> Rect {
+        let (ax, ay) = self.output_pixel(r.x, r.y, s);
+        let (bx, by) = self.output_pixel(r.x + r.width - 1, r.y + r.height - 1, s);
+        Rect {
+            x: ax.min(bx),
+            y: ay.min(by),
+            width: ax.abs_diff(bx) + 1,
+            height: ay.abs_diff(by) + 1,
         }
     }
 }
@@ -419,6 +511,71 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn output_pixels_and_rects_invert_source_pixels() {
+        for (w, h) in [(1, 1), (3, 2), (5, 7), (70, 131)] {
+            let s = Size::new(w, h).unwrap();
+            for o in (1..=8).map(Orientation) {
+                let out = o.output_size(s);
+                for y in 0..out.height {
+                    for x in 0..out.width {
+                        let (a, b) = o.source_pixel(x, y, s);
+                        assert_eq!(o.output_pixel(a, b, s), (x, y), "{o:?} {w}x{h}");
+                    }
+                }
+                let r = Rect {
+                    x: w / 3,
+                    y: h / 4,
+                    width: w - w / 3,
+                    height: (h - h / 4).max(1),
+                };
+                let mapped = o.rect(r, s);
+                mapped.validate(out).unwrap();
+                assert_eq!(o.inverse().rect(mapped, out), r, "{o:?} {w}x{h}");
+                let inside = |sx: usize, sy: usize| {
+                    sx >= r.x && sx < r.x + r.width && sy >= r.y && sy < r.y + r.height
+                };
+                for y in 0..out.height {
+                    for x in 0..out.width {
+                        let (a, b) = o.source_pixel(x, y, s);
+                        let mapped_in = x >= mapped.x
+                            && x < mapped.x + mapped.width
+                            && y >= mapped.y
+                            && y < mapped.y + mapped.height;
+                        assert_eq!(mapped_in, inside(a, b), "{o:?} {w}x{h}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn oriented_planes_gather_every_source_pixel() {
+        for (w, h) in [(1, 1), (3, 2), (65, 130), (200, 70)] {
+            let s = Size::new(w, h).unwrap();
+            let value = |x: usize, y: usize| (y * w + x) as f32;
+            for o in (1..=8).map(Orientation) {
+                let plane = Plane::from_fn_oriented(s, o, value);
+                let out = o.output_size(s);
+                assert_eq!(plane.size(), out);
+                for y in 0..out.height {
+                    for x in 0..out.width {
+                        let (a, b) = o.source_pixel(x, y, s);
+                        assert_eq!(plane.data()[y * out.width + x], value(a, b));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn ignoring_metadata_resolves_to_the_sensor_layout() {
+        for o in (1..=8).map(Orientation) {
+            assert_eq!(OrientOptions::default().resolve(o), o);
+            let ignore = OrientOptions {
+                ignore_metadata: true,
+            };
+            assert_eq!(ignore.resolve(o), Orientation::IDENTITY);
         }
     }
     #[test]

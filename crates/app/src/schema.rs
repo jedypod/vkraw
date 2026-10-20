@@ -511,13 +511,23 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
         "crop",
         "Crop",
         Group::Geometry,
-        "Image area to keep. Recorded orientation is always applied.",
+        "Image area to keep, in output orientation.",
         Kind::Choice(
             Crop::ALL
                 .iter()
                 .map(|c| choice(c.id(), c.core().label(), ""))
                 .collect(),
         ),
+        "",
+        Processing,
+        false,
+    );
+    add(
+        "ignore-orientation",
+        "Ignore orientation",
+        Group::Geometry,
+        "Write the image as the sensor stored it, ignoring the camera's recorded orientation: no rotation or mirroring. The recorded value is still saved in the EXR metadata.",
+        Kind::Bool,
         "",
         Processing,
         false,
@@ -776,6 +786,7 @@ impl Settings {
             "gamut-primaries" => Value::Floats(self.gamut.primaries.to_vec()),
             "gamut-matrix" => Value::Floats(self.gamut.matrix.to_vec()),
             "crop" => Value::Choice(self.crop.id().into()),
+            "ignore-orientation" => Value::Bool(self.orientation.ignore_metadata),
             "cfa-layout" => Value::Choice(self.cfa_layout.clone().unwrap_or("source".into())),
             "cfa-clip-normalize" => Value::Bool(self.cfa_clip_normalize),
             "sample-type" => Value::Choice(
@@ -896,6 +907,10 @@ impl Settings {
             }
             "cfa-clip-normalize" => match value {
                 Value::Bool(b) => self.cfa_clip_normalize = b,
+                _ => return Err(mismatch()),
+            },
+            "ignore-orientation" => match value {
+                Value::Bool(b) => self.orientation.ignore_metadata = b,
                 _ => return Err(mismatch()),
             },
             "sample-type" => {
