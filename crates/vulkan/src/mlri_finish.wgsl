@@ -14,15 +14,15 @@ fn reflect(i:i32,n:u32)->i32 {
     let k=abs(i)%period;
     return select(period-k,k,k<i32(n));
 }
-fn coord(p:vec2<i32>)->vec2<i32> {
+fn reflected_coord(p:vec2<i32>)->vec2<i32> {
     return vec2(reflect(p.x,params.width),reflect(p.y,params.height));
 }
 fn index(p:vec2<i32>)->u32 {
-    let q=coord(p);
+    let q=reflected_coord(p);
     return u32(q.y)*params.width+u32(q.x);
 }
 fn channel(p:vec2<i32>)->u32 {
-    let q=vec2<u32>(coord(p));
+    let q=vec2<u32>(reflected_coord(p));
     if(q.x%2==params.red_x && q.y%2==params.red_y) {
         return 0;
     }
@@ -36,7 +36,7 @@ fn step()->vec2<i32> {
 }
 fn line_color(p:vec2<i32>)->u32 {
     let c=channel(p);
-    return select(c,channel(coord(p)+step()),c==1);
+    return select(c,channel(reflected_coord(p)+step()),c==1);
 }
 fn q(p:vec2<i32>,which:u32)->f32 {
     let i=index(p);
@@ -84,7 +84,7 @@ fn directional_residual(p:vec2<i32>,color:u32,green_sample:bool)->f32 {
     var v=0.0;
     for(var dy=-1;dy<=1;dy+=1) {
         for(var dx=-1;dx<=1;dx+=1) {
-            let center=coord(p+vec2(dx,dy));
+            let center=reflected_coord(p+vec2(dx,dy));
             h+=abs(q0[index(center-vec2(1,0))]-q0[index(center+vec2(1,0))]);
             v+=abs(q1[index(center-vec2(0,1))]-q1[index(center+vec2(0,1))]);
         }
