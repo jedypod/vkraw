@@ -10,10 +10,10 @@ uses GitHub's built-in token, with release write access only in the publish job.
 
 | Target | Archive | Build environment |
 | --- | --- | --- |
-| Linux x64 | `vkraw-vVERSION-x86_64-unknown-linux-gnu.tar.gz` | Ubuntu 22.04; glibc 2.35 or newer |
+| Linux x64 | `vkraw-vVERSION-x86_64-unknown-linux-gnu.tar.xz` | Ubuntu 22.04; glibc 2.35 or newer |
 | Windows x64 | `vkraw-vVERSION-x86_64-pc-windows-msvc.zip` | Windows Server 2022, native MSVC |
-| macOS Intel | `vkraw-vVERSION-x86_64-apple-darwin.tar.gz` | macOS 15 Intel, deployment target 13.0 |
-| macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.gz` | macOS 15 ARM64, deployment target 13.0 |
+| macOS Intel | `vkraw-vVERSION-x86_64-apple-darwin.tar.xz` | macOS 15 Intel, deployment target 13.0 |
+| macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.xz` | macOS 15 ARM64, deployment target 13.0 |
 
 The default build includes CPU and Vulkan support. No Vulkan library is needed
 for CPU use; GPU mode needs a system driver, with MoltenVK/loader installation on

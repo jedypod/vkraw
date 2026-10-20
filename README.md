@@ -35,6 +35,12 @@ Build with `cargo build --release --locked` and copy `target/release/vkraw`
 onto your `PATH`. The CPU backend needs nothing else. `--backend gpu` needs a
 Vulkan driver: Linux and Windows GPU drivers normally provide one.
 
+`scripts/build-release.sh [OUTPUT_DIR]` builds both `vkraw` and `vkraw-gui` with
+the release profile and copies them into `OUTPUT_DIR` (default `dist/`),
+replacing any existing binaries there. Pass `--cli` or `--gui` to build only
+one, `--no-vulkan` for a CPU-only build, or `--compress` to also write a
+`.tar.xz` archive of each binary.
+
 ### macOS
 
 macOS has no native Vulkan, so `--backend gpu` runs through
@@ -154,8 +160,9 @@ completely and `MVK_CONFIG_LOG_LEVEL=3` restores the full report for bug reports
 
 The [release workflow](.github/workflows/release.yml) builds Linux x64, Windows
 x64, Intel macOS and Apple silicon macOS binaries when a version tag is pushed.
-Archives include the CPU and Vulkan backends, documentation, license notices
-and build details. A separate source bundle includes the locked dependencies
+Linux and macOS archives are `.tar.xz` (`tar -xf` extracts them); Windows
+archives are `.zip`. Archives include the CPU and Vulkan backends,
+documentation, license notices and build details. A separate source bundle includes the locked dependencies
 for offline builds, and `SHA256SUMS` covers every archive. GPU use still requires
 the driver setup described above; macOS packages do not bundle MoltenVK.
 See [RELEASING.md](RELEASING.md) for supported systems and how to publish a release.

@@ -98,7 +98,8 @@ class ReleaseTests(unittest.TestCase):
         output = self.root / "dist"
         archive_path = release.package("v1.2.3", target, output, binary, self.root)
         stem = f"vkraw-v1.2.3-{target}"
-        with tarfile.open(archive_path) as archive:
+        self.assertEqual(archive_path.name, f"{stem}.tar.xz")
+        with tarfile.open(archive_path, "r:xz") as archive:
             self.assertEqual(archive.getmember(f"{stem}/vkraw").mode & 0o777, 0o755)
             archive.extractall(self.root / "extracted", filter="data")
         payload = self.root / "extracted" / stem

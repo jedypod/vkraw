@@ -14,10 +14,10 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {
-    "x86_64-unknown-linux-gnu": "tar.gz",
+    "x86_64-unknown-linux-gnu": "tar.xz",
     "x86_64-pc-windows-msvc": "zip",
-    "x86_64-apple-darwin": "tar.gz",
-    "aarch64-apple-darwin": "tar.gz",
+    "x86_64-apple-darwin": "tar.xz",
+    "aarch64-apple-darwin": "tar.xz",
 }
 NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIERS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
@@ -106,7 +106,7 @@ def package(tag, target, output, binary=None, root=ROOT):
         if extension == "zip":
             shutil.make_archive(str(output / stem), "zip", scratch, stem)
         else:
-            with tarfile.open(output / archive_name(tag, target), "w:gz") as archive:
+            with tarfile.open(output / archive_name(tag, target), "w:xz", preset=9) as archive:
                 archive.add(payload, arcname=stem)
     return output / archive_name(tag, target)
 

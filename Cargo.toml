@@ -30,9 +30,40 @@ mimalloc = { version = "=0.1.52", default-features = false }
 [profile.dev.package."*"]
 opt-level = 3
 
+# Release favours size, except the crates on the per-pixel decode, develop and
+# EXR encode path, which keep full speed optimisation. Per-package overrides
+# apply to code each crate compiles itself, so generic code instantiated in
+# vkraw-core is also optimised for speed.
 [profile.release]
-lto = "thin"
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
+strip = true
+
+[profile.release.package.vkraw-core]
+opt-level = 3
+
+[profile.release.package.rawler]
+opt-level = 3
+
+[profile.release.package.exr]
+opt-level = 3
+
+[profile.release.package.half]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.rayon]
+opt-level = 3
+
+[profile.release.package.rayon-core]
+opt-level = 3
+
+# The global allocator's C code is built at its package's opt-level.
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
