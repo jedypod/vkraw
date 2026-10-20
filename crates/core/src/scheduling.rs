@@ -291,10 +291,9 @@ impl Budget {
     fn ceiling(&self, limits: Limits, s: &State) -> usize {
         limits.limit.min(match limits.policy {
             MemoryPolicy::Fixed(n) => n,
-            MemoryPolicy::Auto => (self.available)()
-                .map_or(crate::memory::FALLBACK_BYTES, |n| {
-                    crate::memory::headroom(n.saturating_add(s.retained), 20)
-                }),
+            MemoryPolicy::Auto => (self.available)().map_or(crate::memory::FALLBACK_BYTES, |n| {
+                crate::memory::headroom(n.saturating_add(s.retained), 20)
+            }),
         })
     }
     fn set_cache(&self, bytes: usize) {
