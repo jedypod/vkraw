@@ -945,3 +945,38 @@ fn half_size_demosaic_writes_half_resolution_linear_output() {
         assert_eq!(attribute("vkraw/backend"), text("cpu"));
     }
 }
+#[test]
+fn explicit_gpu_reports_device_failures_while_auto_falls_back() {
+    if !cfg!(feature = "vulkan") {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    raw(d.path(), "frame.DNG");
+    let develop = |backend: &str| {
+        let output = d.path().join(format!("{backend}.exr"));
+        let result = run(&[
+            d.path().join("frame.DNG").as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "--backend".as_ref(),
+            backend.as_ref(),
+            "--gpu-memory-limit".as_ref(),
+            "100".as_ref(),
+        ]);
+        let log = String::from_utf8_lossy(&result.stderr).into_owned()
+            + &String::from_utf8_lossy(&result.stdout);
+        (result.status.success(), output.is_file(), log)
+    };
+    let (ok, written, log) = develop("gpu");
+    if log.contains("no Vulkan adapter") {
+        assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{log}");
+        return;
+    }
+    // No CPU fallback: the frame fails with the device's memory error.
+    assert!(!ok && !written, "{log}");
+    assert!(log.contains("warning:") && log.contains("GPU"), "{log}");
+    assert!(log.contains("1 frame errors"), "{log}");
+    // Auto develops the same frame on the CPU.
+    let (ok, written, log) = develop("auto");
+    assert!(ok && written, "{log}");
+}

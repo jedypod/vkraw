@@ -232,7 +232,7 @@ pub(crate) const HALF_FRAME_BUFFER_BYTES_PER_PIXEL: usize = 10;
 /// What tiles assemble: f32 RGB, or binary16 RGB with the pointwise colour
 /// step applied per tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TileOutput {
+pub enum TileOutput {
     F32,
     Half,
 }
@@ -246,12 +246,15 @@ impl TileOutput {
     }
 }
 
-enum Plan {
+/// How a frame is developed: whole, or in tiles, with the workspace it needs.
+/// Admission sizes frames by these plans, and fallback executors run them.
+#[derive(Debug)]
+pub enum Plan {
     Full(usize),
     Tiles(TileLayout, usize, TileOutput),
 }
 impl Plan {
-    fn working_bytes(&self) -> usize {
+    pub fn working_bytes(&self) -> usize {
         match *self {
             Self::Full(bytes) | Self::Tiles(_, bytes, _) => bytes,
         }
@@ -617,19 +620,8 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         if !self.inner.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
-        let route = Route::Transfer(curve);
-        let plan = self.f32_plan(input.size(), algorithm, route)?;
-        match self.run_plan(algorithm, input.size(), plan, route, |layout| {
-            let render = |tile: &BayerImage<Linear>| {
-                self.inner
-                    .try_demosaic_with_transfer(algorithm, tile, curve)?
-                    .ok_or_else(|| TransferUnavailable.into())
-            };
-            match layout {
-                None => render(input),
-                Some(layout) => layout.render(input, render),
-            }
-        }) {
+        let plan = self.f32_plan(input.size(), algorithm, Route::Transfer(curve))?;
+        match self.transfer_with(plan, algorithm, input, curve) {
             Ok(rgb) => Ok(Some(rgb)),
             // The caller re-plans the host route with its own costs.
             Err(error) if error.downcast_ref::<TransferUnavailable>().is_some() => Ok(None),
@@ -707,62 +699,79 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         input: &BayerImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
         let plan = self.f32_plan(input.size(), algorithm, Route::Generic)?;
-        self.run_plan(algorithm, input.size(), plan, Route::Generic, |layout| {
-            let render = |tile: &BayerImage<Interpolation>| self.inner.demosaic(algorithm, tile);
+        self.demosaic_with(plan, algorithm, input)
+    }
+}
+
+impl MemoryLimitedBackend<'_> {
+    /// Tiles for a frame the inner backend could not fit whole: the
+    /// tallest efficient tiles within this allowance and the device's live
+    /// limits, each side at most half the frame's. `curve` selects the
+    /// transfer route. Executors run the plan with the `*_with` methods.
+    pub fn retry_plan(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: Option<&dyn DemosaicTransfer>,
+    ) -> Result<Plan> {
+        self.retry_route_plan(
+            size,
+            algorithm,
+            curve.map_or(Route::Generic, Route::Transfer),
+        )
+    }
+    /// [`ComputeBackend::try_develop`] by `plan`, each tile coloured as it
+    /// completes.
+    pub fn develop_with(
+        &self,
+        plan: Plan,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &PixelColor,
+    ) -> Result<Developed> {
+        self.develop_tiles(algorithm, input, curve, color, plan)
+    }
+    /// [`ComputeBackend::try_demosaic_with_transfer`] by `plan`.
+    pub fn transfer_with(
+        &self,
+        plan: Plan,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+    ) -> Result<RgbImage<Linear>> {
+        let route = Route::Transfer(curve);
+        self.run_plan(algorithm, input.size(), plan, route, |layout| {
+            let render = |tile: &BayerImage<Linear>| {
+                self.inner
+                    .try_demosaic_with_transfer(algorithm, tile, curve)?
+                    .ok_or_else(|| TransferUnavailable.into())
+            };
             match layout {
                 None => render(input),
                 Some(layout) => layout.render(input, render),
             }
         })
     }
-}
-
-impl MemoryLimitedBackend<'_> {
-    /// Force a reduced GPU attempt after an allocation failure. Automatic
-    /// backends call this before disabling the GPU and retrying the same input
-    /// on CPU, without enlarging the original frame's reservation.
-    pub fn retry_tiled_with_transfer(
+    /// [`ComputeBackend::demosaic`] by `plan`.
+    pub fn demosaic_with(
         &self,
-        algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
-        curve: &dyn DemosaicTransfer,
-    ) -> Result<RgbImage<Linear>> {
-        let route = Route::Transfer(curve);
-        let plan = self.retry_plan(input.size(), algorithm, route)?;
-        self.run_plan(algorithm, input.size(), plan, route, |layout| {
-            layout.context("retries use tiles")?.render(input, |tile| {
-                self.inner
-                    .try_demosaic_with_transfer(algorithm, tile, curve)?
-                    .ok_or_else(|| TransferUnavailable.into())
-            })
-        })
-    }
-    /// [`ComputeBackend::try_develop`] in f32 tiles after the inner backend
-    /// ran out of memory on the whole frame: each tile is coloured as it
-    /// completes.
-    pub fn retry_tiled_develop(
-        &self,
-        algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
-        curve: &dyn DemosaicTransfer,
-        color: &PixelColor,
-    ) -> Result<Developed> {
-        let plan = self.retry_plan(input.size(), algorithm, Route::Transfer(curve))?;
-        self.develop_tiles(algorithm, input, curve, color, plan)
-    }
-    pub fn retry_tiled(
-        &self,
+        plan: Plan,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
-        let plan = self.retry_plan(input.size(), algorithm, Route::Generic)?;
-        self.run_plan(algorithm, input.size(), plan, Route::Generic, |layout| {
-            layout
-                .context("retries use tiles")?
-                .render(input, |tile| self.inner.demosaic(algorithm, tile))
-        })
+        self.run_plan(
+            algorithm,
+            input.size(),
+            plan,
+            Route::Generic,
+            |layout| match layout {
+                None => self.inner.demosaic(algorithm, input),
+                Some(layout) => layout.render(input, |tile| self.inner.demosaic(algorithm, tile)),
+            },
+        )
     }
-    fn retry_plan(
+    fn retry_route_plan(
         &self,
         size: Size,
         algorithm: &dyn DemosaicAlgorithm,

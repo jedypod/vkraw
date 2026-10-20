@@ -297,28 +297,37 @@ Two things follow:
 ## Automatic backend and fallback
 
 `--backend auto` (the default) tries the GPU and falls back safely. A GPU
-problem should never cost you a frame.
+problem should never cost you a frame. Each frame walks a short list of plans,
+cheapest first: the whole frame on the GPU, then GPU tiles, then the CPU. One
+set of rules decides how to move down the list, whether the frame is being
+developed, transferred or demosaiced.
 
 ```mermaid
 flowchart TD
-    S([Develop frame]) --> V{Vulkan device found<br/>at start-up?}
+    S([Develop frame]) --> V{GPU enabled and<br/>implements the method?}
     V -- no --> CPU[Run on CPU]
-    V -- yes --> G[Try whole frame on GPU]
+    V -- yes --> G[Plan 1: whole frame on GPU]
     G --> OK1{Succeeded?}
     OK1 -- yes --> Done([Done])
-    OK1 -- "out of GPU memory" --> TL[Release cached buffers,<br/>retry in smaller GPU tiles]
+    OK1 -- "out of GPU memory" --> TL[Release cached buffers, measure free<br/>memory, plan 2: GPU tiles that fit]
     TL --> OK2{Succeeded?}
     OK2 -- yes --> Done
-    OK2 -- no --> DIS
+    OK2 -- "out of memory again" --> CPU
     OK1 -- "other device error" --> DIS[Disable GPU for the<br/>rest of the batch]
+    OK2 -- "other device error" --> DIS
     DIS --> CPU
     CPU --> Done
 ```
 
-- Out-of-memory errors are recoverable, so vkraw retries with smaller tiles
-  before giving up on the GPU.
+- Out-of-memory errors are recoverable. vkraw re-plans tiles from a fresh
+  measurement of free GPU memory (tiles also shrink further if an allocation
+  still fails). If nothing fits, only that frame runs on the CPU; the GPU stays
+  on for the next one.
 - Any other device error (driver fault, unsupported limit) turns the GPU off for
   the rest of the run, so it does not fail again on every frame.
+- A frame error, such as a value too bright for half-float output, is reported
+  on every route rather than retried.
+- A method with no GPU implementation (such as `half`) simply runs on the CPU.
 - Fallback reuses the original linear mosaic, which vkraw keeps until the GPU
   finishes, so a CPU retry gives the same result as if the CPU had been used
   from the start.

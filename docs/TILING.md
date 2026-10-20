@@ -22,8 +22,10 @@ account for every allocation made by drivers or other programs.
 
 The GPU cap covers device buffers, readback and fixed allocations. CPU-only builds
 reject it. `--backend auto` preserves CPU fallback when the GPU or minimum useful
-halo is unavailable. Runtime allocation failures release retained storage and retry
-smaller tiles before CPU fallback. GPU processing remains serialized.
+halo is unavailable. Runtime allocation failures release retained storage and re-plan
+tiles from a fresh device memory sample before CPU fallback; an allocation
+failure costs only that frame the GPU, while other device errors disable it for
+the run. GPU processing remains serialized.
 
 wgpu's native 90% allocation guard is enabled for integrated/software adapters.
 The pinned Vulkan implementation checks every eligible heap: on this RTX 3060,
