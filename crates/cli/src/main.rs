@@ -603,6 +603,10 @@ fn normalized_cli_args(
     }
     out
 }
+/// Retains freed frame-sized buffers for reuse instead of returning them
+/// to the kernel, which re-faults them page by page (notably on macOS).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
     if cli.paths.is_empty() {

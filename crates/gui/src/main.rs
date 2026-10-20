@@ -24,6 +24,10 @@ Nothing is processed until you submit.
                  when one is available so drops work.
   --help         Show this message.";
 
+/// Retains freed frame-sized buffers for reuse instead of returning them
+/// to the kernel, which re-faults them page by page (notably on macOS).
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> eframe::Result<()> {
     let mut wayland = false;
     let mut paths = Vec::new();
