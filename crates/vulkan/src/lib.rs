@@ -30,7 +30,7 @@ use vkraw_core::{
     color::processing::PixelColor,
     encoding::ExrSampleType,
     image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
-    tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, TileCost},
+    tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, Plan, TileCost},
 };
 
 /// What follows demosaicing on the device: the optional inverse transfer and
@@ -310,6 +310,15 @@ impl VulkanBackend {
         *self.laplacian.lock().expect("laplacian pool lock") = None;
         // Completed submissions can leave resource destruction deferred.
         let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+    /// Take a fresh device memory sample, so the next plan sees the free
+    /// memory measured now rather than a cached reading.
+    fn refresh_memory(&self) {
+        if self.memory_limit.is_none() {
+            let _ = self
+                .memory
+                .limit(self.memory_policy, self.retained_bytes(), true);
+        }
     }
     fn retained_bytes(&self) -> usize {
         // Drop each guard before taking the other: highlight solves own the
@@ -992,6 +1001,71 @@ impl AutoBackend {
         }
     }
 }
+/// One device step of a frame's plan list; the host route always ends it.
+#[derive(Debug)]
+enum Step {
+    /// The whole frame on the device.
+    Device,
+    /// The device in tiles, planned after the whole frame ran out of memory.
+    DeviceTiles(Plan),
+}
+impl AutoBackend {
+    /// The enabled device, if it implements `algorithm`.
+    fn device_for(&self, algorithm: &dyn DemosaicAlgorithm) -> Option<&VulkanBackend> {
+        self.gpu
+            .as_ref()
+            .filter(|gpu| !self.disabled.load(Ordering::Relaxed) && gpu.supports(algorithm))
+    }
+    /// Walk a frame's plans, cheapest first: the whole frame on the device,
+    /// then device tiles, then the host. Out of memory replans tiles from a
+    /// fresh memory sample and, failing that, leaves this frame to the host;
+    /// any other device error disables the device for the rest of the run.
+    /// A frame error (a sample beyond binary16) is the frame's on every route
+    /// and is returned. `route` names the work in messages; `curve` selects
+    /// the tiles' transfer route.
+    fn run_plans<T>(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        size: Size,
+        curve: Option<&dyn vkraw_core::transfer::DemosaicTransfer>,
+        route: &str,
+        mut attempt: impl FnMut(&VulkanBackend, Step) -> Result<Option<T>>,
+        host: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let Some(gpu) = self.device_for(algorithm) else {
+            return host();
+        };
+        let mut steps = std::collections::VecDeque::from([Step::Device]);
+        while let Some(step) = steps.pop_front() {
+            let whole = matches!(step, Step::Device);
+            let error = match attempt(gpu, step) {
+                Ok(output) => return Ok(output),
+                Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => {
+                    return Err(error);
+                }
+                Err(error) => error,
+            };
+            gpu.release_workspace();
+            if !gpu.is_memory_error(&error) {
+                self.disabled.store(true, Ordering::Relaxed);
+                eprintln!("Vulkan {route} failed ({error:#}); using CPU");
+                break;
+            }
+            if whole && algorithm.tiling_radius().is_some() {
+                gpu.refresh_memory();
+                let plan = gpu.working_bytes(size, algorithm).and_then(|limit| {
+                    MemoryLimitedBackend::new(gpu, limit).retry_plan(size, algorithm, curve)
+                });
+                if let Ok(plan) = plan {
+                    steps.push_back(Step::DeviceTiles(plan));
+                    continue;
+                }
+            }
+            eprintln!("Vulkan {route} out of memory ({error:#}); this frame uses CPU");
+        }
+        host()
+    }
+}
 impl Default for AutoBackend {
     fn default() -> Self {
         Self::new()
@@ -1041,28 +1115,24 @@ impl ComputeBackend for AutoBackend {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
-        let gpu = self.gpu.as_ref().unwrap();
-        match gpu.try_demosaic_with_transfer(algorithm, input, curve) {
-            Ok(output) => Ok(output),
-            Err(error) => {
-                if gpu.is_memory_error(&error) && algorithm.tiling_radius().is_some() {
-                    gpu.release_workspace();
-                    let tiled =
-                        gpu.working_bytes(input.size(), algorithm)
-                            .and_then(|workspace_limit| {
-                                MemoryLimitedBackend::new(gpu, workspace_limit)
-                                    .retry_tiled_with_transfer(algorithm, input, curve)
-                            });
-                    if let Ok(output) = tiled {
-                        return Ok(Some(output));
-                    }
-                }
-                self.disabled.store(true, Ordering::Relaxed);
-                gpu.release_workspace();
-                eprintln!("Vulkan transfer failed ({error:#}); retrying with CPU transfer");
-                Ok(None)
-            }
-        }
+        let size = input.size();
+        self.run_plans(
+            algorithm,
+            size,
+            Some(curve),
+            "transfer",
+            |gpu, step| match step {
+                Step::Device => gpu.try_demosaic_with_transfer(algorithm, input, curve),
+                Step::DeviceTiles(plan) => gpu
+                    .working_bytes(size, algorithm)
+                    .and_then(|limit| {
+                        MemoryLimitedBackend::new(gpu, limit)
+                            .transfer_with(plan, algorithm, input, curve)
+                    })
+                    .map(Some),
+            },
+            || Ok(None),
+        )
     }
     fn try_develop(
         &self,
@@ -1075,32 +1145,25 @@ impl ComputeBackend for AutoBackend {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
-        let gpu = self.gpu.as_ref().unwrap();
-        match gpu.try_develop(algorithm, input, curve, color, sample_type) {
-            Ok(output) => Ok(output),
-            // A sample beyond binary16 is the frame's, as on the host path.
-            Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => Err(error),
-            Err(error) => {
-                gpu.release_workspace();
-                // Out of memory: retry in device tiles, colour included.
-                if gpu.is_memory_error(&error) && algorithm.tiling_radius().is_some() {
-                    let tiled =
-                        gpu.working_bytes(input.size(), algorithm)
-                            .and_then(|workspace_limit| {
-                                MemoryLimitedBackend::new(gpu, workspace_limit)
-                                    .retry_tiled_develop(algorithm, input, curve, color)
-                            });
-                    if let Ok(output) = tiled {
-                        return Ok(Some(output));
-                    }
-                    gpu.release_workspace();
-                } else {
-                    eprintln!("Vulkan develop failed ({error:#}); using the f32 path");
-                }
-                // The f32 path retries, then falls back to the CPU.
-                Ok(None)
-            }
-        }
+        let size = input.size();
+        self.run_plans(
+            algorithm,
+            size,
+            Some(curve),
+            "develop",
+            |gpu, step| match step {
+                Step::Device => gpu.try_develop(algorithm, input, curve, color, sample_type),
+                Step::DeviceTiles(plan) => gpu
+                    .working_bytes(size, algorithm)
+                    .and_then(|limit| {
+                        MemoryLimitedBackend::new(gpu, limit)
+                            .develop_with(plan, algorithm, input, curve, color)
+                    })
+                    .map(Some),
+            },
+            // The caller's host path reuses the untouched linear mosaic.
+            || Ok(None),
+        )
     }
     fn name(&self) -> &'static str {
         if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
@@ -1213,34 +1276,27 @@ impl ComputeBackend for AutoBackend {
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
-        if let Some(gpu) = &self.gpu
-            && !self.disabled.load(Ordering::Relaxed)
-            && gpu.supports(algorithm)
-        {
-            match gpu.demosaic(algorithm, input) {
-                Ok(out) => return Ok(out),
-                Err(e) => {
-                    if gpu.is_memory_error(&e) && algorithm.tiling_radius().is_some() {
-                        gpu.release_workspace();
-                        let tiled = gpu.working_bytes(input.size(), algorithm).and_then(
-                            |workspace_limit| {
-                                MemoryLimitedBackend::new(gpu, workspace_limit)
-                                    .retry_tiled(algorithm, input)
-                            },
-                        );
-                        if let Ok(out) = tiled {
-                            return Ok(out);
-                        }
-                    }
-                    self.disabled.store(true, Ordering::Relaxed);
-                    gpu.release_workspace();
-                    eprintln!("Vulkan failed ({e:#}); retrying on CPU");
-                }
-            }
-        }
-        // An algorithm or curve without a device route runs on the CPU
-        // without disabling the GPU for later frames.
-        CpuBackend.demosaic(algorithm, input)
+        let size = input.size();
+        let host = || CpuBackend.demosaic(algorithm, input).map(Some);
+        self.run_plans(
+            algorithm,
+            size,
+            None,
+            "demosaic",
+            |gpu, step| match step {
+                Step::Device => gpu.demosaic(algorithm, input).map(Some),
+                Step::DeviceTiles(plan) => gpu
+                    .working_bytes(size, algorithm)
+                    .and_then(|limit| {
+                        MemoryLimitedBackend::new(gpu, limit).demosaic_with(plan, algorithm, input)
+                    })
+                    .map(Some),
+            },
+            // An algorithm or curve without a device route runs on the CPU
+            // without disabling the GPU for later frames.
+            host,
+        )
+        .map(|rgb| rgb.expect("the host route always demosaics"))
     }
 }
 
@@ -1377,6 +1433,170 @@ mod tests {
         assert_eq!(rgb.size(), Size::new(5, 4).unwrap());
         assert_eq!(auto.name(), "gpu");
     }
+    fn plan_input() -> BayerImage<Linear> {
+        BayerImage::new(
+            Plane::from_fn(Size::new(241, 233).unwrap(), |x, y| {
+                ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05
+            }),
+            BayerPattern::Grbg,
+        )
+        .unwrap()
+    }
+    fn auto(gpu: VulkanBackend) -> AutoBackend {
+        AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        }
+    }
+    fn rgb(developed: Developed) -> RgbImage<Linear> {
+        match developed {
+            Developed::Rgb(rgb) => rgb,
+            Developed::Half(_) => panic!("float output"),
+        }
+    }
+    /// A whole frame that runs out of device memory is replanned as device
+    /// tiles from a fresh memory sample; the GPU stays enabled.
+    #[test]
+    fn out_of_memory_replans_device_tiles_and_stays_on_the_gpu() {
+        let Some(roomy) = test_gpu() else { return };
+        let input = plan_input();
+        let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+        let expected = rgb(roomy
+            .try_develop(&DWI, &input, &SRGB, &color, ExrSampleType::Float)
+            .unwrap()
+            .unwrap());
+        let whole = device_working_bytes(input.size(), &DWI, false).unwrap();
+        let tight = auto(
+            VulkanBackend::new()
+                .unwrap()
+                .with_memory_limit(whole / 3)
+                .unwrap(),
+        );
+        let actual = rgb(tight
+            .try_develop(&DWI, &input, &SRGB, &color, ExrSampleType::Float)
+            .unwrap()
+            .expect("device tiles"));
+        assert_eq!(tight.name(), "gpu");
+        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+            for (a, b) in a.data().iter().zip(b.data()) {
+                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.), "{a} {b}");
+            }
+        }
+        let transfer = tight
+            .try_demosaic_with_transfer(&DWI, &input, &SRGB)
+            .unwrap()
+            .expect("device tiles");
+        assert_eq!(transfer.size(), input.size());
+        assert_eq!(tight.name(), "gpu");
+    }
+    /// When even tiles do not fit, only this frame goes to the host, which
+    /// matches a CPU-only run exactly; the GPU stays enabled for later frames.
+    #[test]
+    fn repeated_out_of_memory_leaves_one_frame_to_the_host() {
+        if test_gpu().is_none() {
+            return;
+        }
+        let input = plan_input();
+        let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+        let starved = auto(VulkanBackend::new().unwrap().with_memory_limit(1).unwrap());
+        assert!(
+            starved
+                .try_develop(&DWI, &input, &SRGB, &color, ExrSampleType::Float)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            starved
+                .try_demosaic_with_transfer(&DWI, &input, &SRGB)
+                .unwrap()
+                .is_none()
+        );
+        let encoded = transfer::encode_bayer(
+            BayerImage::new(
+                Plane::new(input.size(), input.samples().to_vec()).unwrap(),
+                input.pattern,
+            )
+            .unwrap(),
+            &SRGB,
+        );
+        let actual = starved.demosaic(&DWI, &encoded).unwrap();
+        let expected = CpuBackend.demosaic(&DWI, &encoded).unwrap();
+        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+            assert_eq!(a.data(), b.data());
+        }
+        assert_eq!(starved.name(), "gpu");
+    }
+    /// A device error other than memory disables the GPU for the run, on
+    /// every route.
+    #[test]
+    fn device_errors_disable_the_gpu_for_the_run() {
+        let gpu = match pollster::block_on(VulkanBackend::initialize(Some(64))) {
+            Ok(g) => g,
+            Err(e) => {
+                assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
+                return;
+            }
+        };
+        let broken = auto(gpu);
+        let input = plan_input();
+        let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+        assert_eq!(broken.name(), "gpu");
+        assert!(
+            broken
+                .try_develop(&GDWI, &input, &SRGB, &color, ExrSampleType::Half)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(broken.name(), "cpu");
+        assert!(!broken.supports_transfer(&GDWI, &SRGB));
+    }
+    /// CPU fallback develops the retained linear mosaic exactly as a CPU-only
+    /// run does, through the whole develop pipeline.
+    #[test]
+    fn cpu_fallback_reuses_the_linear_mosaic_and_matches_a_cpu_run() {
+        if test_gpu().is_none() {
+            return;
+        }
+        let frame = || vkraw_core::raw::RawFrame {
+            mosaic: plan_input(),
+            crop: vkraw_core::image::Rect::full(Size::new(241, 233).unwrap()),
+            active_area: vkraw_core::image::Rect::full(Size::new(241, 233).unwrap()),
+            source_orientation: vkraw_core::image::Orientation(1),
+            applied_orientation: vkraw_core::image::Orientation(1),
+            clipping: [1.; 3],
+            white_level: 1.,
+            metadata: Default::default(),
+        };
+        let options = DevelopOptions {
+            white_balance: vkraw_core::color::camera::WhiteBalance::None,
+            highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+            ..Default::default()
+        };
+        let starved = auto(VulkanBackend::new().unwrap().with_memory_limit(1).unwrap());
+        for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+            let actual =
+                vkraw_core::develop::develop_for_output(frame(), &options, &starved, sample_type)
+                    .unwrap();
+            let expected = vkraw_core::develop::develop_for_output(
+                frame(),
+                &options,
+                &CpuBackend,
+                sample_type,
+            )
+            .unwrap();
+            let (
+                vkraw_core::develop::DevelopedPixels::Rgb(a),
+                vkraw_core::develop::DevelopedPixels::Rgb(b),
+            ) = (&actual.pixels, &expected.pixels)
+            else {
+                panic!("host RGB")
+            };
+            for (a, b) in a.planes().iter().zip(b.planes()) {
+                assert_eq!(a.data(), b.data());
+            }
+        }
+        assert_eq!(starved.name(), "gpu");
+    }
     #[test]
     fn transfer_admission_failure_keeps_original_input() {
         let gpu = match VulkanBackend::new() {
@@ -1402,7 +1622,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(auto.name(), "cpu");
+        // Out of memory costs only this frame the GPU.
+        assert_eq!(auto.name(), "gpu");
         assert_eq!(
             input
                 .samples()
@@ -1592,7 +1813,8 @@ mod tests {
         let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
         let limited = MemoryLimitedBackend::new(&auto, 1024 * 1024);
         let actual = limited.demosaic(&RI, &input).unwrap();
-        assert_eq!(auto.name(), "cpu");
+        // Out of memory costs only this frame the GPU.
+        assert_eq!(auto.name(), "gpu");
         assert_eq!(actual.get(2, 2), [0.5; 3]);
     }
     impl ComputeBackend for ResidualAdmission {
