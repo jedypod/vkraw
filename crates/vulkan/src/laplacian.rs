@@ -133,7 +133,13 @@ impl Pipelines {
                     layout: Some(&pl),
                     module: &shader,
                     entry_point: Some(name),
-                    compilation_options: Default::default(),
+                    // Every lane stores its reduction slot before the first
+                    // barrier. Skip native zero initialisation that some
+                    // MoltenVK versions cannot translate (`gl_WorkGroupSize`).
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: false,
+                        ..Default::default()
+                    },
                     cache: None,
                 })
             })
