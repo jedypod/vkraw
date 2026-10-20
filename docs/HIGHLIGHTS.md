@@ -113,8 +113,8 @@ EXR metadata keeps `sensor-clipping` for normalization-derived references and
 records `highlight-clipping`, `highlight-clipping-source` (R G B),
 `highlight-clipping-estimator=spatial-plateau-v1` and
 `highlight-clipping-phase-evidence` separately. Phase evidence is in uncropped
-sensor-coordinate order (0,0), (1,0), (0,1), (1,1); crop/orientation do not alter
-the analysis. Timing is excluded from EXR metadata to keep it reproducible.
+frame-coordinate order (0,0), (1,0), (0,1), (1,1), after the orientation applied
+at decode; crop does not alter the analysis. Timing is excluded from EXR metadata to keep it reproducible.
 
 ## Budgets and backend
 

@@ -525,8 +525,8 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     }
     fs::write(&source, file).unwrap();
     let mut frame = raw::load(&source).unwrap();
+    // Frames are oriented at decode, as the CLI writes them.
     let size = frame.mosaic.size();
-    let orientation = frame.orientation;
     let before = frame.mosaic.samples().to_vec();
     let gains = [2., 1., 1.5];
     GAINMATCH
@@ -573,7 +573,6 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     }
     let actual = rgb_channels(&gainmatch);
     assert_ne!(actual, rgb_channels(&off));
-    let out_size = orientation.output_size(size);
     for (channel, pixels) in actual {
         let c = match channel.as_str() {
             "R" => 0,
@@ -582,8 +581,7 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
             _ => panic!("RGB channel expected"),
         };
         for (i, a) in pixels.into_iter().enumerate() {
-            let (x, y) = orientation.source_pixel(i % out_size.width, i / out_size.width, size);
-            let b = expected.get(x, y)[c];
+            let b = expected.get(i % size.width, i / size.width)[c];
             assert_eq!(a, b);
         }
     }
@@ -844,4 +842,65 @@ fn gpu_runs_do_not_print_moltenvk_device_reports() {
         !log.contains("[mvk-info]") && !log.contains("VK_KHR_"),
         "{log}"
     );
+}
+#[test]
+fn ignore_orientation_writes_the_sensor_layout_for_every_recorded_orientation() {
+    let root = tempfile::tempdir().unwrap();
+    let mut ignored = Vec::new();
+    for recorded in 1..=8u16 {
+        let source = root.path().join(format!("o{recorded}.DNG"));
+        fs::write(
+            &source,
+            dng::fixture_with_orientation(7, 5, [0, 0], [6, 4], recorded),
+        )
+        .unwrap();
+        for ignore in [false, true] {
+            let output = root.path().join(format!("o{recorded}-{ignore}.exr"));
+            let mut args = vec![
+                source.as_os_str(),
+                "-o".as_ref(),
+                output.as_os_str(),
+                "--backend".as_ref(),
+                "cpu".as_ref(),
+                "--sample-type".as_ref(),
+                "float".as_ref(),
+            ];
+            if ignore {
+                args.push("--ignore-orientation".as_ref());
+            }
+            let result = run(&args);
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
+            let size = image.layer_data.size;
+            let attribute = |key: &str| {
+                image.layer_data.attributes.other[&exr::prelude::Text::from(key)].clone()
+            };
+            let text = |v: &str| exr::prelude::AttributeValue::Text(exr::prelude::Text::from(v));
+            assert_eq!(
+                attribute("vkraw/source-orientation"),
+                text(&recorded.to_string())
+            );
+            let applied = if ignore { 1 } else { recorded };
+            assert_eq!(
+                attribute("vkraw/applied-orientation"),
+                text(&applied.to_string())
+            );
+            // The active area is 6x4 photosites; quarter turns swap it.
+            let rotated = !ignore && recorded >= 5;
+            assert_eq!(
+                (size.x(), size.y()),
+                if rotated { (4, 6) } else { (6, 4) },
+                "orientation {recorded}, ignore {ignore}"
+            );
+            if ignore {
+                ignored.push(rgb_channels(&output));
+            }
+        }
+    }
+    // Ignoring the metadata gives the same pixels for every recorded value.
+    assert!(ignored.windows(2).all(|w| w[0] == w[1]));
 }

@@ -9,7 +9,9 @@ use crate::{
     },
     encoding::{ExrSampleType, Metadata},
     highlight,
-    image::{BayerPattern, HalfRgbImage, Linear, Orientation, Plane, Rect, RgbImage, Size},
+    image::{
+        BayerPattern, HalfRgbImage, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
+    },
     raw::{RawFrame, RgbFrame},
     transfer::{self, DemosaicTransfer},
 };
@@ -121,6 +123,8 @@ pub struct DevelopOptions {
     pub highlight: highlight::Method,
     pub gamut: Option<Gamut>,
     pub crop: CropMode,
+    /// How the recorded orientation is applied at decode.
+    pub orient: OrientOptions,
 }
 impl Default for DevelopOptions {
     fn default() -> Self {
@@ -135,6 +139,7 @@ impl Default for DevelopOptions {
             highlight: std::sync::Arc::new(highlight::RHI),
             gamut: None,
             crop: CropMode::ActiveArea,
+            orient: OrientOptions::default(),
         }
     }
 }
@@ -142,7 +147,8 @@ pub enum DevelopedPixels {
     Rgb(RgbImage<Linear>),
     /// Output RGB already rounded to EXR half precision on the device.
     RgbHalf(HalfRgbImage),
-    /// Sensor-coordinate samples; `pattern` maps plane coordinates to colors.
+    /// Mosaic samples in output orientation; `pattern` maps plane
+    /// coordinates to colors.
     Bayer {
         plane: Plane,
         pattern: BayerPattern,
@@ -151,9 +157,11 @@ pub enum DevelopedPixels {
     },
 }
 pub struct DevelopedFrame {
+    /// Already in output orientation; `crop` is in the same coordinates.
     pub pixels: DevelopedPixels,
     pub crop: Rect,
-    pub orientation: Orientation,
+    /// The orientation applied at decode, for display.
+    pub applied_orientation: Orientation,
     pub metadata: Metadata,
     pub output_gamut: Option<Gamut>,
     pub demosaic_time: Duration,
@@ -275,10 +283,26 @@ pub(crate) fn develop_prepared(
         frame.active_area,
         frame.crop,
     )?;
+    // Metadata keeps reporting rectangles in sensor coordinates.
+    let (applied, size) = (frame.applied_orientation, frame.mosaic.size());
+    let sensor = move |r: Rect| applied.inverse().rect(r, size);
     if let Some(mode) = options.cfa {
         let source_crop = crop;
         let crop = match options.cfa_layout {
-            Some(layout) => conform_crop(crop, frame.mosaic.pattern, frame.orientation, layout)?,
+            Some(layout) => {
+                // Conform in sensor coordinates, as before orientation moved to
+                // decode, so equal trims keep their sensor-space tie-break.
+                let applied = frame.applied_orientation;
+                let size = frame.mosaic.size();
+                let sensor = applied.inverse();
+                let conformed = conform_crop(
+                    sensor.rect(crop, size),
+                    frame.mosaic.pattern.oriented(sensor, size),
+                    applied,
+                    layout,
+                )?;
+                applied.rect(conformed, sensor.output_size(size))
+            }
             None => crop,
         };
         let CfaColor {
@@ -353,13 +377,7 @@ pub(crate) fn develop_prepared(
             ),
             (
                 "cfa-pattern",
-                frame
-                    .mosaic
-                    .pattern
-                    .shifted(crop.x, crop.y)
-                    .oriented(frame.orientation, Size::new(crop.width, crop.height)?)
-                    .name()
-                    .into(),
+                frame.mosaic.pattern.shifted(crop.x, crop.y).name().into(),
             ),
             ("output-transfer", "linear".into()),
             ("demosaic-transfer", "bypass".into()),
@@ -387,16 +405,27 @@ pub(crate) fn develop_prepared(
             ),
             ("camera-to-output", numbers(matrix.into_iter().flatten())),
             ("sensor-clipping", format!("{:?}", frame.clipping)),
-            ("source-orientation", frame.orientation.0.to_string()),
-            ("source-crop", format!("{:?}", frame.crop)),
-            ("source-active-area", format!("{:?}", frame.active_area)),
+            ("source-orientation", frame.source_orientation.0.to_string()),
+            (
+                "applied-orientation",
+                frame.applied_orientation.0.to_string(),
+            ),
+            ("source-crop", format!("{:?}", sensor(frame.crop))),
+            (
+                "source-active-area",
+                format!("{:?}", sensor(frame.active_area)),
+            ),
             ("output-crop-mode", options.crop.name().into()),
-            ("output-crop", format!("{crop:?}")),
+            ("output-crop", format!("{:?}", sensor(crop))),
             (
                 "cfa-layout",
                 match options.cfa_layout {
                     Some(layout) => {
-                        format!("{} enforced; trimmed from {source_crop:?}", layout.name())
+                        format!(
+                            "{} enforced; trimmed from {:?}",
+                            layout.name(),
+                            sensor(source_crop)
+                        )
                     }
                     None => "source".into(),
                 },
@@ -422,7 +451,7 @@ pub(crate) fn develop_prepared(
                 matrix,
             },
             crop,
-            orientation: frame.orientation,
+            applied_orientation: frame.applied_orientation,
             metadata,
             output_gamut,
             demosaic_time: Duration::ZERO,
@@ -556,11 +585,18 @@ pub(crate) fn develop_prepared(
             }
             .into(),
         ),
-        ("source-orientation", frame.orientation.0.to_string()),
-        ("source-crop", format!("{:?}", frame.crop)),
-        ("source-active-area", format!("{:?}", frame.active_area)),
+        ("source-orientation", frame.source_orientation.0.to_string()),
+        (
+            "applied-orientation",
+            frame.applied_orientation.0.to_string(),
+        ),
+        ("source-crop", format!("{:?}", sensor(frame.crop))),
+        (
+            "source-active-area",
+            format!("{:?}", sensor(frame.active_area)),
+        ),
         ("output-crop-mode", options.crop.name().into()),
-        ("output-crop", format!("{crop:?}")),
+        ("output-crop", format!("{:?}", sensor(crop))),
     ] {
         metadata.insert(key.into(), value);
     }
@@ -585,7 +621,7 @@ pub(crate) fn develop_prepared(
     Ok(DevelopedFrame {
         pixels,
         crop,
-        orientation: frame.orientation,
+        applied_orientation: frame.applied_orientation,
         metadata,
         output_gamut: options.gamut.clone().or(color.camera_gamut),
         demosaic_time,
@@ -606,6 +642,8 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
         frame.active_area,
         frame.crop,
     )?;
+    let (applied, size) = (frame.applied_orientation, frame.rgb.size());
+    let sensor = move |r: Rect| applied.inverse().rect(r, size);
     let mut warnings = Vec::new();
     let (gains, matrix, native, output_gamut, white_balance, gamut_name) = match options.cfa {
         Some(mode) => {
@@ -701,11 +739,18 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
             }
             .into(),
         ),
-        ("source-orientation", frame.orientation.0.to_string()),
-        ("source-crop", format!("{:?}", frame.crop)),
-        ("source-active-area", format!("{:?}", frame.active_area)),
+        ("source-orientation", frame.source_orientation.0.to_string()),
+        (
+            "applied-orientation",
+            frame.applied_orientation.0.to_string(),
+        ),
+        ("source-crop", format!("{:?}", sensor(frame.crop))),
+        (
+            "source-active-area",
+            format!("{:?}", sensor(frame.active_area)),
+        ),
         ("output-crop-mode", options.crop.name().into()),
-        ("output-crop", format!("{crop:?}")),
+        ("output-crop", format!("{:?}", sensor(crop))),
         (
             "raw-linearization",
             if options.cfa == Some(CfaMode::Raw) {
@@ -735,7 +780,7 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
     Ok(DevelopedFrame {
         pixels: DevelopedPixels::Rgb(frame.rgb),
         crop,
-        orientation: frame.orientation,
+        applied_orientation: frame.applied_orientation,
         metadata,
         output_gamut,
         demosaic_time: Duration::ZERO,

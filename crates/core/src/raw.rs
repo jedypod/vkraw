@@ -1,7 +1,9 @@
 //! rawler adapter. No white balance, clipping, or implicit exposure scaling.
 mod dimensions;
 
-use crate::image::{BayerImage, BayerPattern, Linear, Orientation, Plane, Rect, RgbImage, Size};
+use crate::image::{
+    BayerImage, BayerPattern, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
+};
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
     RawImageData,
@@ -30,12 +32,17 @@ pub struct CameraMetadata {
     /// Decoded source EXIF, including rational values and GPS fields.
     pub exif: crate::encoding::Metadata,
 }
+/// A decoded frame, already in output orientation: the mosaic, pattern and
+/// rectangles are expressed after `applied_orientation`.
 pub struct RawFrame {
     pub mosaic: BayerImage<Linear>,
     /// Camera default crop, retained as source metadata.
     pub crop: Rect,
     pub active_area: Rect,
-    pub orientation: Orientation,
+    /// The orientation the camera recorded.
+    pub source_orientation: Orientation,
+    /// The orientation applied at decode; see [`OrientOptions::resolve`].
+    pub applied_orientation: Orientation,
     pub clipping: [f32; 3],
     /// Largest decoded white level, in sensor code values. Unnormalized
     /// mosaics are divided by it, so a clipped site reads 1.
@@ -44,11 +51,13 @@ pub struct RawFrame {
 }
 /// A source the camera stored already demosaiced (Canon sRAW/mRAW and
 /// LinearRaw DNG): one linear camera-RGB triple per pixel.
+/// Like [`RawFrame`], already in output orientation.
 pub struct RgbFrame {
     pub rgb: RgbImage<Linear>,
     pub crop: Rect,
     pub active_area: Rect,
-    pub orientation: Orientation,
+    pub source_orientation: Orientation,
+    pub applied_orientation: Orientation,
     /// Largest decoded white level, in sensor code values.
     pub white_level: f32,
     pub metadata: CameraMetadata,
@@ -132,14 +141,16 @@ pub fn load(path: &Path) -> Result<RawFrame> {
 /// floats in [0, 1] rather than integer codes; clipping margins are still
 /// normalized.
 pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
-    match decode(path, normalize)? {
+    match decode(path, normalize, OrientOptions::default())? {
         Decoded::Bayer(frame) => Ok(frame),
         Decoded::Rgb(_) => bail!("unsupported multichannel sensor"),
     }
 }
 /// [`load_with`], also accepting sources stored as linear RGB. Those are
 /// normalized the same way, with one black and white level per channel.
-pub fn decode(path: &Path, normalize: bool) -> Result<Decoded> {
+/// The frame is written in the orientation `orient` resolves from the
+/// recorded one, in the same pass that normalizes it.
+pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Decoded> {
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
     let raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
@@ -148,7 +159,7 @@ pub fn decode(path: &Path, normalize: bool) -> Result<Decoded> {
         "unsupported rotated sensor"
     );
     if raw.cpp == 3 && matches!(raw.photometric, RawPhotometricInterpretation::LinearRaw) {
-        return decode_rgb(&source, &*decoder, &raw, normalize).map(Decoded::Rgb);
+        return decode_rgb(&source, &*decoder, &raw, normalize, orient).map(Decoded::Rgb);
     }
     ensure!(raw.cpp == 1, "unsupported multichannel sensor");
     let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
@@ -169,6 +180,8 @@ pub fn decode(path: &Path, normalize: bool) -> Result<Decoded> {
         .context("invalid RGB Bayer pattern")?;
     let (size, active, crop) = areas(&raw)?;
     let mut metadata = camera_metadata(decoder.as_ref(), &raw)?;
+    let source_orientation = orientation(decoder.as_ref(), &source, &raw, &mut metadata)?;
+    let applied = orient.resolve(source_orientation);
     let black = &raw.blacklevel;
     ensure!(
         black.cpp == 1
@@ -220,23 +233,25 @@ pub fn decode(path: &Path, normalize: bool) -> Result<Decoded> {
         scale.is_finite() && scale > 0. && white_level > 0.,
         "invalid normalization scale"
     );
+    // Everything after normalize works in output orientation: the samples are
+    // gathered in it, and the sensor-space geometry is transformed with them.
     let plane = match (&raw.data, normalize) {
-        (RawImageData::Integer(v), true) => normalization.apply(size, v, scale),
-        (RawImageData::Float(v), true) => normalization.apply(size, v, scale),
-        (RawImageData::Integer(v), false) => {
-            Plane::from_fn(size, |x, y| v[y * size.width + x] as f32 / white_level)
-        }
+        (RawImageData::Integer(v), true) => normalization.apply(size, v, scale, applied),
+        (RawImageData::Float(v), true) => normalization.apply(size, v, scale, applied),
+        (RawImageData::Integer(v), false) => Plane::from_fn_oriented(size, applied, |x, y| {
+            v[y * size.width + x] as f32 / white_level
+        }),
         (RawImageData::Float(v), false) => {
-            Plane::from_fn(size, |x, y| v[y * size.width + x] / white_level)
+            Plane::from_fn_oriented(size, applied, |x, y| v[y * size.width + x] / white_level)
         }
     };
     let clipping = statistics.margins.map(|v| v / scale);
-    let orientation = orientation(decoder.as_ref(), &source, &raw, &mut metadata)?;
     Ok(Decoded::Bayer(RawFrame {
-        mosaic: BayerImage::new(plane, pattern)?,
-        crop,
-        active_area: active,
-        orientation,
+        mosaic: BayerImage::new(plane, pattern.oriented(applied, size))?,
+        crop: applied.rect(crop, size),
+        active_area: applied.rect(active, size),
+        source_orientation,
+        applied_orientation: applied,
         clipping,
         white_level,
         metadata,
@@ -247,6 +262,7 @@ fn decode_rgb(
     decoder: &dyn Decoder,
     raw: &rawler::RawImage,
     normalize: bool,
+    orient: OrientOptions,
 ) -> Result<RgbFrame> {
     let (size, active, crop) = areas(raw)?;
     let mut metadata = camera_metadata(decoder, raw)?;
@@ -291,8 +307,10 @@ fn decode_rgb(
         RawImageData::Integer(v) => v[i] as f32,
         RawImageData::Float(v) => v[i],
     };
+    let source_orientation = orientation(decoder, source, raw, &mut metadata)?;
+    let applied = orient.resolve(source_orientation);
     let planes = std::array::from_fn(|c| {
-        Plane::from_fn(size, |x, y| {
+        Plane::from_fn_oriented(size, applied, |x, y| {
             let v = sample((y * size.width + x) * 3 + c);
             if normalize {
                 normalize_sample(v, black_at(x, y, c), scale)
@@ -307,12 +325,12 @@ fn decode_rgb(
             .all(|p: &Plane| p.data().iter().all(|v| v.is_finite())),
         "nonfinite raw sample"
     );
-    let orientation = orientation(decoder, source, raw, &mut metadata)?;
     Ok(RgbFrame {
         rgb: RgbImage::from_planes(planes)?,
-        crop,
-        active_area: active,
-        orientation,
+        crop: applied.rect(crop, size),
+        active_area: applied.rect(active, size),
+        source_orientation,
+        applied_orientation: applied,
         white_level,
         metadata,
     })
@@ -514,13 +532,20 @@ impl Normalization<'_> {
         ensure!(stats.valid, "white level is not above black level");
         Ok(stats)
     }
-    fn apply<T: Copy + Into<f32> + Sync>(&self, size: Size, samples: &[T], scale: f32) -> Plane {
+    /// Normalize `samples` (sensor layout) into a plane in `orientation`.
+    fn apply<T: Copy + Into<f32> + Sync>(
+        &self,
+        size: Size,
+        samples: &[T],
+        scale: f32,
+        orientation: Orientation,
+    ) -> Plane {
         if self.dh.is_none() && self.dv.is_none() && self.black.width <= 2 && self.black.height <= 2
         {
             // Convert rationals and resolve the active-area phase only once.
             // This covers scalar and ordinary 2x2 Bayer black levels.
             let levels: [f32; 4] = std::array::from_fn(|i| self.black_at(i % 2, i / 2));
-            Plane::from_fn(size, |x, y| {
+            Plane::from_fn_oriented(size, orientation, |x, y| {
                 normalize_sample(
                     samples[y * size.width + x].into(),
                     levels[(y & 1) * 2 + (x & 1)],
@@ -528,7 +553,7 @@ impl Normalization<'_> {
                 )
             })
         } else {
-            Plane::from_fn(size, |x, y| {
+            Plane::from_fn_oriented(size, orientation, |x, y| {
                 normalize_sample(
                     samples[y * size.width + x].into(),
                     self.black_at(x, y),
@@ -609,8 +634,8 @@ mod tests {
                             (0..size.pixels()).map(|i| (i * 2) as u16).collect();
                         let floats: Vec<f32> = samples.iter().map(|&v| v as f32 + 0.25).collect();
                         for (plane, offset) in [
-                            (n.apply(size, &samples, scale), 0.),
-                            (n.apply(size, &floats, scale), 0.25),
+                            (n.apply(size, &samples, scale, Orientation::IDENTITY), 0.),
+                            (n.apply(size, &floats, scale, Orientation::IDENTITY), 0.25),
                         ] {
                             for y in 0..size.height {
                                 for x in 0..size.width {

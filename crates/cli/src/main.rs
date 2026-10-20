@@ -22,8 +22,9 @@ use vkraw_core::{
     version,
     about = "Develop camera RAW files into scene-linear OpenEXR images",
     after_help = "By default RHI (ratio harmonic infill) restores clipped Bayer samples before demosaicing. \
-        Frames are then demosaiced, white balanced, converted to the output gamut, \
-        cropped and rotated to the recorded orientation. --cfa bypasses \
+        Frames are rotated to the recorded orientation as they are decoded \
+        (--ignore-orientation keeps the sensor layout), then demosaiced, white \
+        balanced, converted to the output gamut and cropped. --cfa bypasses \
         reconstruction and demosaicing.",
     arg_required_else_help = true,
     next_line_help = true,
@@ -56,6 +57,12 @@ struct Cli {
         help_heading = "Output",
         help="Image area to keep: none keeps every decoded pixel; active keeps the sensor's active area; default uses the camera's suggested crop")]
     crop: String,
+    #[arg(
+        long,
+        help_heading = "Output",
+        help = "Write the image as the sensor stored it, ignoring the camera's recorded orientation (no rotation or mirroring); the recorded value is still saved in the EXR metadata"
+    )]
+    ignore_orientation: bool,
     #[arg(short = 'a', long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
         help="Demosaic algorithm; docs/ALGORITHMS.md compares them")]
@@ -151,7 +158,7 @@ struct Cli {
     cfa: Option<CfaMode>,
     #[arg(long, value_name = "LAYOUT", requires = "cfa", value_parser = cfa_layout,
         help_heading = "CFA export",
-        help = "Conform every --cfa output to this Bayer layout: RGGB, GRBG, GBRG or BGGR. Up to one photosite is cropped from each edge, after orientation is taken into account; samples are never resampled")]
+        help = "Conform every --cfa output to this Bayer layout: RGGB, GRBG, GBRG or BGGR. Up to one photosite is cropped from each edge, in output orientation; samples are never resampled")]
     cfa_layout: Option<BayerPattern>,
     #[arg(
         long,
@@ -304,6 +311,9 @@ fn settings(c: &Cli) -> Result<Settings> {
             "none" => app::Crop::Full,
             "default" => app::Crop::Default,
             _ => app::Crop::Active,
+        },
+        orientation: app::OrientationSettings {
+            ignore_metadata: c.ignore_orientation,
         },
         cfa_layout: c.cfa_layout.map(|l| l.name().into()),
         cfa_clip_normalize: c.cfa_clip_normalize,

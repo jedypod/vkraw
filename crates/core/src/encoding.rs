@@ -1,7 +1,7 @@
 //! EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
     color::{gamut::Gamut, matrix::Matrix},
-    image::{BayerPattern, HalfRgbImage, Linear, Orientation, Plane, Rect, RgbImage, Size},
+    image::{BayerPattern, HalfRgbImage, Linear, Plane, Rect, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
 use exr::{
@@ -180,23 +180,23 @@ impl PendingFile {
     }
 }
 
+/// Write `crop` of `image`, which is already in output orientation: the
+/// recorded orientation is applied when the frame is decoded.
 pub fn write(
     path: &Path,
     image: &RgbImage<Linear>,
     crop: Rect,
-    orientation: Orientation,
     settings: &ExrSettings,
     metadata: &Metadata,
     gamut: Option<&Gamut>,
 ) -> Result<()> {
-    write_pending(path, image, crop, orientation, settings, metadata, gamut)?.finish()
+    write_pending(path, image, crop, settings, metadata, gamut)?.finish()
 }
 /// [`write`] without the final sync and publication.
 pub fn write_pending(
     path: &Path,
     image: &RgbImage<Linear>,
     crop: Rect,
-    orientation: Orientation,
     settings: &ExrSettings,
     metadata: &Metadata,
     gamut: Option<&Gamut>,
@@ -206,7 +206,6 @@ pub fn write_pending(
         settings.parallel_blocks != Some(0),
         "parallel EXR block limit must be positive"
     );
-    ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
     ensure!(
         settings.dwa_level.is_finite() && settings.dwa_level >= 0.,
         "DWAA level must be finite and nonnegative"
@@ -220,8 +219,7 @@ pub fn write_pending(
             .all(|p| p.data().par_iter().all(|v| settings.sample_type.valid(*v))),
         "RGB sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
-    let crop_size = Size::new(crop.width, crop.height)?;
-    let size = orientation.output_size(crop_size);
+    let size = Size::new(crop.width, crop.height)?;
     let channels = SpecificChannels::new(
         (
             ChannelDescription::named("R", settings.sample_type.exr()),
@@ -229,8 +227,7 @@ pub fn write_pending(
             ChannelDescription::named("B", settings.sample_type.exr()),
         ),
         |p: Vec2<usize>| {
-            let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
-            let [r, g, b] = image.get(crop.x + x, crop.y + y);
+            let [r, g, b] = image.get(crop.x + p.x(), crop.y + p.y());
             (r, g, b)
         },
     );
@@ -248,19 +245,17 @@ pub fn write_half(
     path: &Path,
     image: &HalfRgbImage,
     crop: Rect,
-    orientation: Orientation,
     settings: &ExrSettings,
     metadata: &Metadata,
     gamut: Option<&Gamut>,
 ) -> Result<()> {
-    write_half_pending(path, image, crop, orientation, settings, metadata, gamut)?.finish()
+    write_half_pending(path, image, crop, settings, metadata, gamut)?.finish()
 }
 /// [`write_half`] without the final sync and publication.
 pub fn write_half_pending(
     path: &Path,
     image: &HalfRgbImage,
     crop: Rect,
-    orientation: Orientation,
     settings: &ExrSettings,
     metadata: &Metadata,
     gamut: Option<&Gamut>,
@@ -270,7 +265,6 @@ pub fn write_half_pending(
         settings.sample_type == ExrSampleType::Half,
         "half RGB requires half EXR samples"
     );
-    ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
     // Producers reject out-of-range samples; never write an infinity or NaN.
     ensure!(
         image
@@ -279,8 +273,7 @@ pub fn write_half_pending(
             .all(|p| p.par_iter().all(|&v| v & 0x7c00 != 0x7c00)),
         "RGB sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
-    let crop_size = Size::new(crop.width, crop.height)?;
-    let size = orientation.output_size(crop_size);
+    let size = Size::new(crop.width, crop.height)?;
     let channels = SpecificChannels::new(
         (
             ChannelDescription::named("R", SampleType::F16),
@@ -288,9 +281,8 @@ pub fn write_half_pending(
             ChannelDescription::named("B", SampleType::F16),
         ),
         |p: Vec2<usize>| {
-            let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
             let [r, g, b] = image
-                .get(crop.x + x, crop.y + y)
+                .get(crop.x + p.x(), crop.y + p.y())
                 .map(exr::prelude::f16::from_bits);
             (r, g, b)
         },
@@ -319,7 +311,7 @@ fn set_chromaticities(attributes: &mut ImageAttributes, gamut: Option<&Gamut>) {
 /// CFA export as RGB: each Bayer site is written as its CFA color's column of
 /// `matrix` (the camera-to-output transform) times the sample, so the default
 /// identity leaves the other two channels zero. `pattern` is relative to the
-/// plane origin. Crop and orientation are applied as in [`write`].
+/// plane origin. Crop is applied as in [`write`].
 #[allow(clippy::too_many_arguments)]
 pub fn write_bayer(
     path: &Path,
@@ -327,21 +319,12 @@ pub fn write_bayer(
     pattern: BayerPattern,
     matrix: Matrix,
     crop: Rect,
-    orientation: Orientation,
     settings: &ExrSettings,
     metadata: &Metadata,
     gamut: Option<&Gamut>,
 ) -> Result<()> {
     write_bayer_pending(
-        path,
-        plane,
-        pattern,
-        matrix,
-        crop,
-        orientation,
-        settings,
-        metadata,
-        gamut,
+        path, plane, pattern, matrix, crop, settings, metadata, gamut,
     )?
     .finish()
 }
@@ -353,13 +336,11 @@ pub fn write_bayer_pending(
     pattern: BayerPattern,
     matrix: Matrix,
     crop: Rect,
-    orientation: Orientation,
     settings: &ExrSettings,
     metadata: &Metadata,
     gamut: Option<&Gamut>,
 ) -> Result<PendingFile> {
     crop.validate(plane.size())?;
-    ensure!((1..=8).contains(&orientation.0), "invalid EXIF orientation");
     let matrix = matrix.map(|row| row.map(|v| v as f32));
     let site = |x: usize, y: usize| {
         let (c, v) = (pattern.channel(x, y), plane.get(x, y));
@@ -373,18 +354,14 @@ pub fn write_bayer_pending(
         }),
         "CFA sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
-    let crop_size = Size::new(crop.width, crop.height)?;
-    let size = orientation.output_size(crop_size);
+    let size = Size::new(crop.width, crop.height)?;
     let channels = SpecificChannels::new(
         (
             ChannelDescription::named("R", settings.sample_type.exr()),
             ChannelDescription::named("G", settings.sample_type.exr()),
             ChannelDescription::named("B", settings.sample_type.exr()),
         ),
-        |p: Vec2<usize>| {
-            let (x, y) = orientation.source_pixel(p.x(), p.y(), crop_size);
-            site(crop.x + x, crop.y + y)
-        },
+        |p: Vec2<usize>| site(crop.x + p.x(), crop.y + p.y()),
     );
     let mut output = Image::from_layer(Layer::new(
         (size.width, size.height),
@@ -522,7 +499,6 @@ mod tests {
                 &path,
                 &image,
                 Rect::full(size),
-                Orientation(1),
                 &settings,
                 &Metadata::new(),
                 None,
@@ -550,7 +526,6 @@ mod tests {
                     &path,
                     &image,
                     Rect::full(size),
-                    Orientation(1),
                     &settings,
                     &Metadata::new(),
                     None
@@ -590,7 +565,6 @@ mod tests {
                             &path,
                             &image,
                             Rect::full(size),
-                            Orientation(6),
                             &settings,
                             &Metadata::new(),
                             None,
@@ -609,7 +583,6 @@ mod tests {
                 &path,
                 &image,
                 Rect::full(size),
-                Orientation(1),
                 &ExrSettings::default(),
                 &Metadata::new(),
                 None,
@@ -638,7 +611,6 @@ mod tests {
             &path,
             &image,
             Rect::full(size),
-            Orientation(1),
             &ExrSettings::default(),
             &Metadata::new(),
             None,

@@ -761,8 +761,13 @@ fn decode_frame(
     on_stage(Stage::Decoding);
     let start = Instant::now();
     let pool = shared.pool();
-    let mut frame =
-        pool.install(|| raw::decode(input, options.cfa != Some(develop::CfaMode::Raw)))?;
+    let mut frame = pool.install(|| {
+        raw::decode(
+            input,
+            options.cfa != Some(develop::CfaMode::Raw),
+            options.orient,
+        )
+    })?;
     let (highlights, resources) = match &mut frame {
         raw::Decoded::Bayer(frame) => {
             // Wait for device serialization outside the Rayon pool.
@@ -1181,7 +1186,6 @@ fn run_with_events_and_probe(
                             &job.output,
                             rgb,
                             frame.crop,
-                            frame.orientation,
                             &frame_settings,
                             &frame.metadata,
                             frame.output_gamut.as_ref(),
@@ -1190,7 +1194,6 @@ fn run_with_events_and_probe(
                             &job.output,
                             rgb,
                             frame.crop,
-                            frame.orientation,
                             &frame_settings,
                             &frame.metadata,
                             frame.output_gamut.as_ref(),
@@ -1205,7 +1208,6 @@ fn run_with_events_and_probe(
                             *pattern,
                             *matrix,
                             frame.crop,
-                            frame.orientation,
                             &frame_settings,
                             &frame.metadata,
                             frame.output_gamut.as_ref(),
@@ -1976,7 +1978,14 @@ mod tests {
                     report.peak_reserved_bytes,
                     if unknown { limit } else { 10_684_928 }
                 );
-                let mut expected = vec![Event::Trim(3072, size), Event::Cache(0), Event::Demosaic];
+                // The fixture records orientation 6: the decoded frame, and
+                // so the workspace trim, is already turned.
+                let oriented = crate::image::Orientation(6).output_size(size);
+                let mut expected = vec![
+                    Event::Trim(3072, oriented),
+                    Event::Cache(0),
+                    Event::Demosaic,
+                ];
                 // Ordinary failures update retained cache; caught panics preserve
                 // the existing early unwind past the second cache query.
                 if outcome != Outcome::Panic {

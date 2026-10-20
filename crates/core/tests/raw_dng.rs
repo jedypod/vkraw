@@ -1,10 +1,22 @@
 //! A hand-written uncompressed DNG fixture, independent of rawler's writer.
 //! Exercises linearization, odd sensor size, active-area CFA origin, repeating
 //! black levels, black deltas, as-shot neutral, crop and EXIF orientation.
-use vkraw_core::{image::BayerPattern, raw};
+use vkraw_core::{
+    image::{BayerPattern, OrientOptions, Orientation, Rect, Size},
+    raw,
+};
 #[path = "../../../tests/support/dng.rs"]
 mod dng;
-use dng::fixture;
+use dng::{fixture, fixture_with_orientation};
+fn sensor_layout(path: &std::path::Path) -> raw::RawFrame {
+    let ignore = OrientOptions {
+        ignore_metadata: true,
+    };
+    match raw::decode(path, true, ignore).unwrap() {
+        raw::Decoded::Bayer(frame) => frame,
+        raw::Decoded::Rgb(_) => panic!("Bayer fixture"),
+    }
+}
 #[test]
 fn dimension_probe_uses_dng_contents_without_decoding_samples() {
     let dir = tempfile::tempdir().unwrap();
@@ -27,9 +39,11 @@ fn decode_dng_preserves_linear_samples_and_metadata() {
     std::fs::write(&path, fixture()).unwrap();
     let size = raw::probe(&path).unwrap().unwrap();
     assert_eq!((size.width, size.height), (5, 5));
-    let frame = raw::load(&path).unwrap();
+    // Sensor layout: the recorded orientation is ignored.
+    let frame = sensor_layout(&path);
     assert_eq!(frame.mosaic.pattern, BayerPattern::Bggr);
-    assert_eq!(frame.orientation.0, 6);
+    assert_eq!(frame.source_orientation.0, 6);
+    assert_eq!(frame.applied_orientation, Orientation::IDENTITY);
     assert_eq!(
         (
             frame.crop.x,
@@ -59,6 +73,78 @@ fn decode_dng_preserves_linear_samples_and_metadata() {
     assert!(frame.mosaic.samples()[0] < 0.);
     assert!(frame.mosaic.samples()[24] > 1.);
     assert_eq!(frame.metadata.tags[&50728], [0.5, 1., 2. / 3.]);
+    // By default normalize writes the recorded orientation in the same pass:
+    // samples, pattern and rectangles all move together.
+    let oriented = raw::load(&path).unwrap();
+    let o = Orientation(6);
+    let size = Size::new(5, 5).unwrap();
+    assert_eq!(oriented.applied_orientation, o);
+    assert_eq!(
+        oriented.mosaic.pattern,
+        frame.mosaic.pattern.oriented(o, size)
+    );
+    assert_eq!(oriented.crop, o.rect(frame.crop, size));
+    assert_eq!(oriented.active_area, o.rect(frame.active_area, size));
+    for y in 0..5 {
+        for x in 0..5 {
+            let (sx, sy) = o.source_pixel(x, y, size);
+            assert_eq!(
+                oriented.mosaic.samples()[y * 5 + x],
+                frame.mosaic.samples()[sy * 5 + sx]
+            );
+        }
+    }
+}
+
+#[test]
+fn every_recorded_orientation_is_applied_at_decode_or_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let size = Size::new(7, 5).unwrap();
+    let mut reference = None;
+    for recorded in 1..=8 {
+        let path = dir.path().join(format!("o{recorded}.DNG"));
+        std::fs::write(
+            &path,
+            fixture_with_orientation(7, 5, [0, 0], [6, 4], recorded),
+        )
+        .unwrap();
+        let sensor = sensor_layout(&path);
+        // Ignoring the metadata gives the same frame for every recorded value.
+        let reference = reference.get_or_insert_with(|| {
+            (
+                sensor.mosaic.samples().to_vec(),
+                sensor.mosaic.pattern,
+                sensor.crop,
+                sensor.active_area,
+            )
+        });
+        assert_eq!(sensor.mosaic.samples(), reference.0.as_slice());
+        assert_eq!(
+            (sensor.mosaic.pattern, sensor.crop, sensor.active_area),
+            (reference.1, reference.2, reference.3)
+        );
+        let o = Orientation(recorded as u8);
+        let frame = raw::load(&path).unwrap();
+        assert_eq!(frame.source_orientation, o);
+        assert_eq!(frame.mosaic.size(), o.output_size(size));
+        assert_eq!(
+            frame.mosaic.pattern,
+            sensor.mosaic.pattern.oriented(o, size)
+        );
+        assert_eq!(frame.crop, o.rect(sensor.crop, size));
+        assert_eq!(frame.active_area, o.rect(sensor.active_area, size));
+        assert_eq!(frame.clipping, sensor.clipping);
+        let out = o.output_size(size);
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let (sx, sy) = o.source_pixel(x, y, size);
+                assert_eq!(
+                    frame.mosaic.samples()[y * out.width + x],
+                    sensor.mosaic.samples()[sy * size.width + sx]
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -66,36 +152,33 @@ fn export_coverage_supports_full_and_active_area_after_demosaic() {
     use vkraw_core::{
         develop::{self, CropMode, DevelopOptions},
         encoding::{self, ExrCompression, ExrSettings},
-        image::{Orientation, Size},
     };
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("synthetic.DNG");
-    std::fs::write(&path, fixture()).unwrap();
     for orientation in 1..=8 {
+        let path = dir.path().join(format!("synthetic-{orientation}.DNG"));
+        std::fs::write(
+            &path,
+            fixture_with_orientation(5, 5, [0, 0], [4, 4], orientation),
+        )
+        .unwrap();
+        let o = Orientation(orientation as u8);
         let mut options = DevelopOptions {
             crop: CropMode::Full,
             ..Default::default()
         };
-        let mut full_frame = raw::load(&path).unwrap();
-        full_frame.orientation = Orientation(orientation);
+        let full_frame = raw::load(&path).unwrap();
         let full = develop::develop_cpu(full_frame, &options).unwrap();
-        assert_eq!(
-            full.crop,
-            vkraw_core::image::Rect::full(Size::new(5, 5).unwrap())
-        );
+        assert_eq!(full.crop, Rect::full(Size::new(5, 5).unwrap()));
         options.crop = CropMode::ActiveArea;
-        let mut active_frame = raw::load(&path).unwrap();
-        active_frame.orientation = Orientation(orientation);
+        let active_frame = raw::load(&path).unwrap();
         let active = develop::develop_cpu(active_frame, &options).unwrap();
-        assert_eq!(
-            (
-                active.crop.x,
-                active.crop.y,
-                active.crop.width,
-                active.crop.height
-            ),
-            (1, 1, 4, 4)
-        );
+        let sensor_active = Rect {
+            x: 1,
+            y: 1,
+            width: 4,
+            height: 4,
+        };
+        assert_eq!(active.crop, o.rect(sensor_active, Size::new(5, 5).unwrap()));
         for c in 0..3 {
             assert_eq!(
                 rgb(&full).planes()[c].data(),
@@ -108,7 +191,6 @@ fn export_coverage_supports_full_and_active_area_after_demosaic() {
                 &output,
                 rgb(&frame),
                 frame.crop,
-                frame.orientation,
                 &ExrSettings {
                     compression: ExrCompression::Zip,
                     ..Default::default()

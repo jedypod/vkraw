@@ -516,7 +516,7 @@ mod tests {
         ViewImage::from_developed(DevelopedFrame {
             pixels: DevelopedPixels::Rgb(RgbImage::from_planes(planes).unwrap()),
             crop: Rect::full(size),
-            orientation: Orientation(1),
+            applied_orientation: Orientation(1),
             metadata: Metadata::new(),
             output_gamut: None,
             demosaic_time: Default::default(),
@@ -745,7 +745,7 @@ mod tests {
         let view = ViewImage::from_developed(DevelopedFrame {
             pixels: DevelopedPixels::Rgb(RgbImage::from_planes(planes).unwrap()),
             crop: Rect::full(size),
-            orientation: Orientation(1),
+            applied_orientation: Orientation(1),
             metadata: Metadata::new(),
             output_gamut: None,
             demosaic_time: Default::default(),

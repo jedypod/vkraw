@@ -102,7 +102,8 @@ fn frame(size: Size) -> RawFrame {
         .unwrap(),
         crop: Rect::full(size),
         active_area: Rect::full(size),
-        orientation: Orientation(1),
+        source_orientation: Orientation(1),
+        applied_orientation: Orientation(1),
         clipping: [1.; 3],
         white_level: 1.,
         metadata: CameraMetadata::default(),
@@ -154,7 +155,6 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
             &path,
             &half,
             Rect::full(size),
-            Orientation(1),
             &ExrSettings {
                 compression: ExrCompression::Zips,
                 ..Default::default()
@@ -176,7 +176,6 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
                 &dir.path().join("float.exr"),
                 &half,
                 Rect::full(size),
-                Orientation(1),
                 &ExrSettings {
                     sample_type: ExrSampleType::Float,
                     ..Default::default()
