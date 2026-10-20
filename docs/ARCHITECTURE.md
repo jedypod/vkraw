@@ -503,7 +503,9 @@ flowchart TB
   frame.
 - **Highlight-solver buffers** are pooled across the three colour fields and
   across frames. When memory is short, the solver takes priority over the
-  retained demosaic workspace.
+  retained demosaic workspace: a solve releases the idle workspace and keeps
+  a pool it can reuse, and a demosaic releases the solver pool before its own
+  workspace. Each step releases only what is needed to fit.
 
 ---
 

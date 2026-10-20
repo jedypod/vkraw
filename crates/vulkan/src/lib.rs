@@ -68,7 +68,57 @@ pub(crate) struct DeviceState {
 pub(crate) type State = std::cell::RefCell<DeviceState>;
 impl DeviceState {
     fn retained(&self) -> usize {
-        self.workspace.reserved + self.laplacian.as_ref().map_or(0, laplacian::Pool::bytes)
+        Retained::ORDER.iter().map(|&entry| self.bytes(entry)).sum()
+    }
+    fn bytes(&self, entry: Retained) -> usize {
+        match entry {
+            Retained::Workspace => self.workspace.reserved,
+            Retained::Laplacian => self.laplacian.as_ref().map_or(0, laplacian::Pool::bytes),
+        }
+    }
+    fn evict(&mut self, entry: Retained) {
+        match entry {
+            // The MHC frame lives in the workspace's storage.
+            Retained::Workspace => {
+                self.workspace = workspace::Workspace::default();
+                self.mhc = None;
+            }
+            Retained::Laplacian => self.laplacian = None,
+        }
+    }
+}
+/// Storage kept in [`DeviceState`] between executions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Retained {
+    Workspace,
+    Laplacian,
+}
+impl Retained {
+    /// Eviction priority, first evicted first: an idle demosaic workspace is
+    /// rebuilt cheaply by the next frame, while the solver pool is sized by
+    /// the largest solve seen and only reused when it still fits.
+    const ORDER: [Self; 2] = [Self::Workspace, Self::Laplacian];
+    /// The entries to evict so that `keep` can hold `demand` bytes within
+    /// `limit`: others in priority order until the rest fits, then `keep`
+    /// itself only when its demand alone does not.
+    fn evictions(
+        held: impl Fn(Self) -> usize,
+        keep: Self,
+        demand: usize,
+        limit: usize,
+    ) -> Vec<Self> {
+        let mut total = demand;
+        let others = Self::ORDER.into_iter().filter(|&entry| entry != keep);
+        total += others.clone().map(&held).sum::<usize>();
+        let mut evicted = Vec::new();
+        for entry in others.chain([keep]) {
+            if total <= limit {
+                break;
+            }
+            total -= if entry == keep { demand } else { held(entry) };
+            evicted.push(entry);
+        }
+        evicted
     }
 }
 
@@ -340,6 +390,23 @@ impl VulkanBackend {
         self.retained
             .store(state.borrow().retained(), Ordering::Relaxed);
     }
+    /// Evict retained storage, lowest priority first, until `keep` can hold
+    /// `demand` bytes within `limit`.
+    fn make_room(&self, state: &State, keep: Retained, demand: usize, limit: usize) {
+        let evicted = {
+            let held = state.borrow();
+            Retained::evictions(|entry| held.bytes(entry), keep, demand, limit)
+        };
+        if evicted.is_empty() {
+            return;
+        }
+        for entry in evicted {
+            state.borrow_mut().evict(entry);
+        }
+        self.publish(state);
+        // Completed submissions can leave resource destruction deferred.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+    }
     fn discard_workspace(&self, state: &State) {
         state.replace(DeviceState::default());
         self.publish(state);
@@ -440,9 +507,9 @@ impl VulkanBackend {
         if required > limit {
             return Err(memory::AdmissionError(required, limit).into());
         }
-        if retained > limit {
-            self.discard_workspace(state);
-        }
+        // The workspace is about to hold `required`, or keeps a larger reuse.
+        let demand = required.max(state.borrow().workspace.reserved);
+        self.make_room(state, Retained::Workspace, demand, limit);
         // Workspace slots are positional: the colour epilogue adds slots and
         // half output allocates different readback slots, so keep each apart.
         let key = format!("{}:{curve:?}:{}:{half}", algorithm.name(), color.is_some());
@@ -2404,6 +2471,40 @@ mod tests {
         gpu.release_workspace();
         assert_eq!(gpu.cached_workspace_bytes(), 0);
         assert_eq!(restore(), first);
+    }
+    fn held(entry: Retained) -> usize {
+        match entry {
+            Retained::Workspace => 40,
+            Retained::Laplacian => 30,
+        }
+    }
+    #[test]
+    fn eviction_keeps_everything_that_fits() {
+        assert!(Retained::evictions(held, Retained::Workspace, 40, 70).is_empty());
+        assert!(Retained::evictions(held, Retained::Laplacian, 30, 70).is_empty());
+    }
+    #[test]
+    fn solves_evict_the_idle_workspace_before_their_own_pool() {
+        assert_eq!(
+            Retained::evictions(held, Retained::Laplacian, 30, 60),
+            [Retained::Workspace]
+        );
+        // A solve whose own pool cannot fit loses everything.
+        assert_eq!(
+            Retained::evictions(held, Retained::Laplacian, 80, 60),
+            [Retained::Workspace, Retained::Laplacian]
+        );
+    }
+    #[test]
+    fn demosaics_evict_the_solver_pool_before_their_own_workspace() {
+        assert_eq!(
+            Retained::evictions(held, Retained::Workspace, 50, 60),
+            [Retained::Laplacian]
+        );
+        assert_eq!(
+            Retained::evictions(held, Retained::Workspace, 70, 60),
+            [Retained::Laplacian, Retained::Workspace]
+        );
     }
     #[test]
     fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {

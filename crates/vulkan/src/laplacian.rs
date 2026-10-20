@@ -275,18 +275,16 @@ impl super::VulkanBackend {
         }
         // Keep a retained demosaic workspace unless this solve needs its
         // storage: the frame's demosaic follows and would rebuild it.
-        let (workspace, retained, bytes) = {
+        let (retained, bytes) = {
             let held = state.borrow();
             let reusable = held.laplacian.as_ref().filter(|p| sizes.fits(p.sizes));
             let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
-            (held.workspace.reserved, held.retained(), bytes)
+            (held.retained(), bytes)
         };
         let limit = self
             .memory_limit
             .unwrap_or_else(|| self.memory.limit(self.memory_policy, retained, true));
-        if workspace + bytes > limit {
-            self.discard_workspace(state);
-        }
+        self.make_room(state, super::Retained::Laplacian, bytes, limit);
         // The pool leaves the device state while it is used.
         let mut pool = state.borrow_mut().laplacian.take();
         if bytes > limit {

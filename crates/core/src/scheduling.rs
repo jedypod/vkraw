@@ -91,6 +91,46 @@ struct State {
     /// admissions alternate, so neither can starve the other.
     last_preview: bool,
 }
+/// One lease's charge: its own host bytes and its share of the workspace that
+/// leases reuse in turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Share {
+    host: usize,
+    workspace: usize,
+}
+impl Share {
+    fn total(self) -> usize {
+        self.host + self.workspace
+    }
+}
+impl State {
+    /// Shared storage is charged once: the largest active workspace or the
+    /// idle backend cache, whichever is larger.
+    fn shared(&self) -> usize {
+        self.active().max(self.cache_bytes)
+    }
+    fn active(&self) -> usize {
+        self.workspaces.last_key_value().map_or(0, |(n, _)| *n)
+    }
+    /// Move one lease's charge from `from` to `to`; `None` admits a new lease
+    /// or releases one. Admission, resize, retention and drop all go through
+    /// here, so a reverse move restores the reservation exactly.
+    fn reshare(&mut self, from: Option<Share>, to: Option<Share>) {
+        let previous = self.shared();
+        if let Some(from) = from {
+            let count = self.workspaces.get_mut(&from.workspace).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                self.workspaces.remove(&from.workspace);
+            }
+        }
+        if let Some(to) = to {
+            *self.workspaces.entry(to.workspace).or_default() += 1;
+        }
+        let host = |share: Option<Share>| share.map_or(0, |s| s.host);
+        self.bytes = self.bytes + host(to) + self.shared() - host(from) - previous;
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Limits {
     limit: usize,
@@ -109,9 +149,8 @@ struct Budget {
 }
 struct Lease {
     budget: Arc<Budget>,
-    bytes: usize,
+    share: Share,
     exclusive: bool,
-    workspace: usize,
     /// Cancellation of the request that owns this lease.
     cancel: Arc<AtomicBool>,
     /// Processing leases count against the in-flight limit; retained results
@@ -139,7 +178,10 @@ impl Lease {
             "{}",
             floor_error("decoded frame", bytes, limits.limit)
         );
-        let host = bytes - workspace;
+        let resized = Share {
+            host: bytes - workspace,
+            workspace,
+        };
         let mut s = self.budget.state.lock().unwrap();
         loop {
             ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
@@ -150,33 +192,14 @@ impl Lease {
                         crate::memory::headroom(n, 20)
                     }),
             });
-            let previous = s
-                .workspaces
-                .last_key_value()
-                .map_or(0, |(n, _)| *n)
-                .max(s.cache_bytes);
-            let others = s
-                .workspaces
-                .iter()
-                .rev()
-                .find_map(|(&n, &count)| (n != self.workspace || count > 1).then_some(n))
-                .unwrap_or(0);
-            let retained = others.max(workspace).max(s.cache_bytes);
-            let next = s.bytes - self.bytes - previous + host + retained;
-            if next <= limit {
-                let count = s.workspaces.get_mut(&self.workspace).unwrap();
-                *count -= 1;
-                if *count == 0 {
-                    s.workspaces.remove(&self.workspace);
-                }
-                *s.workspaces.entry(workspace).or_default() += 1;
-                s.bytes = next;
-                s.peak_bytes = s.peak_bytes.max(next);
-                self.bytes = host;
-                self.workspace = workspace;
+            s.reshare(Some(self.share), Some(resized));
+            if s.bytes <= limit {
+                s.peak_bytes = s.peak_bytes.max(s.bytes);
+                self.share = resized;
                 self.budget.changed.notify_all();
                 return Ok(());
             }
+            s.reshare(Some(resized), Some(self.share));
             // With this decoder as the sole lease, backend cache is idle.
             if s.count == 1 && s.cache_bytes > 0 {
                 drop(s);
@@ -206,7 +229,7 @@ impl Lease {
         ensure!(self.exclusive, "frame reservation is not exclusive");
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         ensure!(
-            bytes <= self.bytes + self.workspace,
+            bytes <= self.share.total(),
             "resolved frame exceeds its decode reservation"
         );
         let mut s = self.budget.state.lock().unwrap();
@@ -215,18 +238,10 @@ impl Lease {
             host <= s.bytes.saturating_sub(workspace.max(s.cache_bytes)),
             "resolved frame and retained cache exceed the decode reservation"
         );
-        let previous = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
-        let count = s.workspaces.get_mut(&self.workspace).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            s.workspaces.remove(&self.workspace);
-        }
-        *s.workspaces.entry(workspace).or_default() += 1;
-        let retained = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
-        s.bytes = s.bytes - self.bytes - previous + host + retained;
+        let resolved = Share { host, workspace };
+        s.reshare(Some(self.share), Some(resolved));
         s.exclusive = false;
-        self.bytes = host;
-        self.workspace = workspace;
+        self.share = resolved;
         self.exclusive = false;
         self.budget.changed.notify_all();
         Ok(())
@@ -239,21 +254,16 @@ impl Lease {
     fn into_retention(mut self, bytes: usize) -> Result<Retention> {
         ensure!(!self.exclusive, "frame reservation is still exclusive");
         let mut s = self.budget.state.lock().unwrap();
-        let bytes = bytes.min(self.bytes + self.workspace);
-        let previous = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
-        let count = s.workspaces.get_mut(&self.workspace).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            s.workspaces.remove(&self.workspace);
-        }
-        *s.workspaces.entry(0).or_default() += 1;
-        let retained = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
-        s.bytes = s.bytes - self.bytes - previous + bytes + retained;
+        let bytes = bytes.min(self.share.total());
+        let retained = Share {
+            host: bytes,
+            workspace: 0,
+        };
+        s.reshare(Some(self.share), Some(retained));
         if self.counted {
             s.count -= 1;
         }
-        self.bytes = bytes;
-        self.workspace = 0;
+        self.share = retained;
         self.counted = false;
         self.budget.changed.notify_all();
         drop(s);
@@ -267,7 +277,7 @@ pub struct Retention {
 }
 impl Retention {
     pub fn bytes(&self) -> usize {
-        self._lease.bytes
+        self._lease.share.host
     }
 }
 impl Budget {
@@ -282,8 +292,8 @@ impl Budget {
     /// the reservation above the hard limit.
     fn retain_cache(&self, bytes: usize, release: impl FnOnce()) {
         let mut s = self.state.lock().unwrap();
-        let active = s.workspaces.last_key_value().map_or(0, |(n, _)| *n);
-        let previous = active.max(s.cache_bytes);
+        let active = s.active();
+        let previous = s.shared();
         if s.bytes - previous + active.max(bytes) <= self.limits().limit {
             self.charge_cache(&mut s, bytes);
             return;
@@ -293,8 +303,8 @@ impl Budget {
         self.set_cache(0);
     }
     fn charge_cache(&self, s: &mut State, bytes: usize) {
-        let active = s.workspaces.last_key_value().map_or(0, |(n, _)| *n);
-        let previous = active.max(s.cache_bytes);
+        let active = s.active();
+        let previous = s.shared();
         s.cache_bytes = bytes;
         let current = active.max(bytes);
         s.bytes = s.bytes - previous + current;
@@ -376,12 +386,7 @@ impl Budget {
                 bytes
             };
             let workspace = workspace.min(bytes);
-            let retained = s
-                .workspaces
-                .last_key_value()
-                .map_or(0, |(n, _)| *n)
-                .max(s.cache_bytes);
-            let additional = bytes - workspace + workspace.saturating_sub(retained);
+            let additional = bytes - workspace + workspace.saturating_sub(s.shared());
             if s.count == 0
                 && s.cache_bytes > 0
                 && (exclusive || additional > available_limit.saturating_sub(s.bytes))
@@ -453,22 +458,19 @@ impl Budget {
         self.changed.notify_all();
         let (bytes, workspace) = admitted?;
         s.last_preview = preview;
-        let retained = s
-            .workspaces
-            .last_key_value()
-            .map_or(0, |(n, _)| *n)
-            .max(s.cache_bytes);
-        s.bytes += bytes - workspace + workspace.saturating_sub(retained);
-        *s.workspaces.entry(workspace).or_default() += 1;
+        let share = Share {
+            host: bytes - workspace,
+            workspace,
+        };
+        s.reshare(None, Some(share));
         s.count += 1;
         s.exclusive = exclusive;
         s.peak_bytes = s.peak_bytes.max(s.bytes);
         s.peak_count = s.peak_count.max(s.count);
         Ok(Lease {
             budget: self.clone(),
-            bytes: bytes - workspace,
+            share,
             exclusive,
-            workspace,
             cancel: cancel.clone(),
             counted: true,
         })
@@ -477,18 +479,7 @@ impl Budget {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut s = self.budget.state.lock().unwrap();
-        let previous = (*s.workspaces.last_key_value().unwrap().0).max(s.cache_bytes);
-        let count = s.workspaces.get_mut(&self.workspace).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            s.workspaces.remove(&self.workspace);
-        }
-        let retained = s
-            .workspaces
-            .last_key_value()
-            .map_or(0, |(n, _)| *n)
-            .max(s.cache_bytes);
-        s.bytes -= self.bytes + previous - retained;
+        s.reshare(Some(self.share), None);
         if self.counted {
             s.count -= 1;
         }
@@ -776,17 +767,13 @@ fn decode_frame(
         raw::Decoded::Bayer(frame) => {
             develop::prepare_sensor(frame, options, Some(&pool))?;
             let highlights = pool.install(|| develop::prepare_highlights(frame, options))?;
-            let resources = plan.after_decode_raw(
-                frame,
-                highlights.clipping,
-                lease.bytes + lease.workspace,
-                backend,
-            )?;
+            let resources =
+                plan.after_decode_raw(frame, highlights.clipping, lease.share.total(), backend)?;
             (Some(highlights), resources)
         }
         raw::Decoded::Rgb(frame) => {
             let resources =
-                plan.after_decode_rgb(frame.rgb.size(), lease.bytes + lease.workspace, backend)?;
+                plan.after_decode_rgb(frame.rgb.size(), lease.share.total(), backend)?;
             (None, resources)
         }
     };
@@ -1341,6 +1328,40 @@ mod tests {
     }
 
     #[test]
+    fn reshare_charges_shared_storage_once_and_reverses_exactly() {
+        // An idle backend cache, already charged.
+        let mut s = State {
+            bytes: 25,
+            cache_bytes: 25,
+            ..State::default()
+        };
+        let a = Share {
+            host: 10,
+            workspace: 30,
+        };
+        let b = Share {
+            host: 5,
+            workspace: 20,
+        };
+        s.reshare(None, Some(a));
+        s.reshare(None, Some(b));
+        // Hosts plus the largest of the workspaces and the cache.
+        assert_eq!(s.bytes, 10 + 5 + 30);
+        let grown = Share {
+            host: 40,
+            workspace: 50,
+        };
+        s.reshare(Some(b), Some(grown));
+        assert_eq!(s.bytes, 10 + 40 + 50);
+        s.reshare(Some(grown), Some(b));
+        assert_eq!(s.bytes, 10 + 5 + 30);
+        s.reshare(Some(a), None);
+        assert_eq!(s.bytes, 5 + 25);
+        s.reshare(Some(b), None);
+        assert_eq!(s.bytes, 25);
+        assert!(s.workspaces.is_empty());
+    }
+    #[test]
     fn decoded_resize_waits_for_prior_frames_without_releasing_its_cfa() {
         let budget = Arc::new(Budget {
             state: Mutex::new(State::default()),
@@ -1358,7 +1379,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             decoded.resize_decoded(110, 40, || {}).unwrap();
-            tx.send((decoded.bytes, decoded.workspace)).unwrap();
+            tx.send((decoded.share.host, decoded.share.workspace))
+                .unwrap();
             decoded
         });
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
@@ -1428,10 +1450,13 @@ mod tests {
                     request.exclusive,
                 )
                 .expect("unknown-size placeholder must adapt to the live ceiling");
-            let granted = lease.bytes + lease.workspace;
+            let granted = lease.share.total();
             assert_eq!(granted, 32 * mib);
             assert!(lease.exclusive);
-            assert_eq!(lease.workspace, if cfa.is_some() { 0 } else { granted });
+            assert_eq!(
+                lease.share.workspace,
+                if cfa.is_some() { 0 } else { granted }
+            );
             let resources = plan
                 .after_decode(size, granted, &CpuBackend)
                 .expect("encoder blocks and tiles must fit the granted allowance");
@@ -1527,8 +1552,8 @@ mod tests {
             *CHECKED.lock().unwrap() = None;
             let lease = admitted.expect("unknown admission stalled").unwrap();
             assert_eq!(released.load(Ordering::Relaxed), 1);
-            assert_eq!(lease.bytes + lease.workspace, 72);
-            assert_eq!(lease.workspace, if workspace == 0 { 0 } else { 72 });
+            assert_eq!(lease.share.total(), 72);
+            assert_eq!(lease.share.workspace, if workspace == 0 { 0 } else { 72 });
             assert_eq!(b.state.lock().unwrap().bytes, 72);
             assert_eq!(b.state.lock().unwrap().peak_bytes, 120);
             drop(lease);

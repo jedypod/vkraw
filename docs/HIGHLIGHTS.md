@@ -163,7 +163,7 @@ PCG stages in one compute pass and one submission, fuses its reductions into
 the residual, final smoothing and `A p` kernels, and downloads the final
 ratios once per field. Its buffers are pooled across solves and counted as
 retained device storage; a retained demosaic workspace is released only when
-the solve would not otherwise fit. The three color fields are independent:
+the solve would not otherwise fit, and a reusable pool is kept. The three color fields are independent:
 one field's solve overlaps the next field's assembly. CPU fallback remains
 available for an unavailable/limited device; strict Vulkan propagates
 device/resource failures.
