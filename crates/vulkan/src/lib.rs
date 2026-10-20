@@ -1276,6 +1276,45 @@ mod tests {
         transfer::{self, DemosaicTransfer, LINEAR, SRGB},
     };
 
+    /// Every per-algorithm estimate, pinned before the descriptor refactor:
+    /// halo, then (CPU working, GPU device, GPU frame) bytes for 1x1, 241x233
+    /// and 6064x4042 frames.
+    #[test]
+    fn per_algorithm_estimates_are_pinned() {
+        let sizes = [(1, 1), (241, 233), (6064, 4042)];
+        type Bytes = [(usize, usize, usize); 3];
+        #[rustfmt::skip]
+        let expected: [(&str, usize, Bytes); 6] = [
+            ("dwi", 6, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
+            ("gdwi", 7, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
+            ("mlri", 27, [(240, 2204, 2220), (13476720, 7863484, 8761932), (5882565120, 3431498384, 3823669392)]),
+            ("mhc", 2, [(16, 74, 90), (898448, 1909242, 2807690), (392171008, 833363432, 1225534440)]),
+            ("ri", 28, [(240, 8340, 8356), (13476720, 7420404, 8318852), (5882565120, 3235419024, 3627590032)]),
+            ("ari", 320, [(400, 68860, 68876), (22461200, 13501980, 14400428), (9804275200, 5788470928, 6180641936)]),
+        ];
+        for (name, halo, bytes) in expected {
+            let algorithm = vkraw_core::algorithms::lookup(name).unwrap();
+            assert_eq!(algorithm.tiling_radius(), Some(halo), "{name}");
+            for ((w, h), (cpu, device, frame)) in sizes.into_iter().zip(bytes) {
+                let size = Size::new(w, h).unwrap();
+                assert_eq!(
+                    CpuBackend.working_bytes(size, algorithm).unwrap(),
+                    cpu,
+                    "{name}"
+                );
+                assert_eq!(
+                    device_working_bytes(size, algorithm, false).unwrap(),
+                    device,
+                    "{name}"
+                );
+                assert_eq!(
+                    frame_working_bytes(size, algorithm, false).unwrap(),
+                    frame,
+                    "{name}"
+                );
+            }
+        }
+    }
     #[test]
     fn transfer_admission_failure_keeps_original_input() {
         let gpu = match VulkanBackend::new() {
