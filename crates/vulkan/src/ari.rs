@@ -92,6 +92,7 @@ impl ChromaPipelines {
     }
     pub fn encode(
         &self,
+        state: &crate::State,
         backend: &VulkanBackend,
         encoder: &mut CommandEncoder,
         frame: Frame<'_>,
@@ -149,12 +150,14 @@ impl ChromaPipelines {
         }
         stages.push((4, 0, last));
         let uniform = backend.workspace_upload(
+            state,
             "ARI uniform arena",
             bytemuck::cast_slice(&parameters),
             wgpu::BufferUsages::UNIFORM,
         );
         let filter = group(
             backend,
+            state,
             &self.layouts[0],
             &uniform,
             &[
@@ -169,6 +172,7 @@ impl ChromaPipelines {
         );
         let fit = group(
             backend,
+            state,
             &self.layouts[4],
             &uniform,
             &[
@@ -183,6 +187,7 @@ impl ChromaPipelines {
         );
         let evaluation = group(
             backend,
+            state,
             &self.layouts[1],
             &uniform,
             &[
@@ -199,6 +204,7 @@ impl ChromaPipelines {
         let finishes = [
             group(
                 backend,
+                state,
                 &self.layouts[2],
                 &uniform,
                 &[
@@ -214,6 +220,7 @@ impl ChromaPipelines {
             ),
             group(
                 backend,
+                state,
                 &self.layouts[2],
                 &uniform,
                 &[
@@ -230,6 +237,7 @@ impl ChromaPipelines {
         ];
         let output = group(
             backend,
+            state,
             &self.layouts[3],
             &uniform,
             &[frame.base, frame.raw, frame.red, frame.blue],

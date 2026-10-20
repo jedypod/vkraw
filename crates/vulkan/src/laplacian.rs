@@ -256,10 +256,8 @@ impl super::VulkanBackend {
         if system.rhs.is_empty() {
             return Ok(Vec::new());
         }
-        let _serial = self
-            .serial
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = self.lock_state();
+        let state: &crate::State = &guard;
         let limits = self.device.limits();
         let stride = (std::mem::size_of::<Params>() as u64)
             .next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
@@ -277,19 +275,20 @@ impl super::VulkanBackend {
         }
         // Keep a retained demosaic workspace unless this solve needs its
         // storage: the frame's demosaic follows and would rebuild it.
-        let mut pool = self.laplacian.lock().expect("laplacian pool lock");
-        let reusable = pool.as_ref().filter(|p| sizes.fits(p.sizes));
-        let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
-        let workspace = self.workspace.lock().expect("workspace lock").reserved;
-        let retained = workspace + pool.as_ref().map_or(0, Pool::bytes);
+        let (workspace, retained, bytes) = {
+            let held = state.borrow();
+            let reusable = held.laplacian.as_ref().filter(|p| sizes.fits(p.sizes));
+            let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
+            (held.workspace.reserved, held.retained(), bytes)
+        };
         let limit = self
             .memory_limit
             .unwrap_or_else(|| self.memory.limit(self.memory_policy, retained, true));
         if workspace + bytes > limit {
-            drop(pool);
-            self.discard_workspace();
-            pool = self.laplacian.lock().expect("laplacian pool lock");
+            self.discard_workspace(state);
         }
+        // The pool leaves the device state while it is used.
+        let mut pool = state.borrow_mut().laplacian.take();
         if bytes > limit {
             return Err(super::memory::AdmissionError(bytes, limit).into());
         }
@@ -304,15 +303,17 @@ impl super::VulkanBackend {
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         if !pool.as_ref().is_some_and(|p| sizes.fits(p.sizes)) {
             // Release the smaller pool before allocating its replacement.
-            *pool = None;
-            *pool = Some(Pool::new(&self.device, sizes));
+            drop(pool.take());
+            pool = Some(Pool::new(&self.device, sizes));
         }
         let execution = self.execute_laplacian(pool.as_ref().unwrap(), system, budget, stride);
         let validation = pollster::block_on(self.device.pop_error_scope());
         let allocation = pollster::block_on(self.device.pop_error_scope());
         if allocation.is_some() || validation.is_some() {
-            *pool = None;
+            pool = None;
         }
+        state.borrow_mut().laplacian = pool;
+        self.publish(state);
         if let Some(error) = allocation {
             return Err(error.into());
         }

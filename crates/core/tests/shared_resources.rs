@@ -14,7 +14,7 @@ use vkraw_core::{
     encoding::ExrSettings,
     memory::MemoryPolicy,
     scheduling::{
-        self, DevelopGate, Event, Job, Priority, ScheduleOptions, SharedResources, Stage,
+        self, DevelopSlot, Event, Job, Priority, ScheduleOptions, SharedResources, Stage,
     },
 };
 
@@ -162,24 +162,24 @@ fn shared_batch_reports_observed_stages_in_order_and_releases_everything() {
 }
 
 #[test]
-fn development_gate_alternates_when_both_kinds_wait() {
-    let gate = Arc::new(DevelopGate::default());
+fn development_slot_alternates_when_both_kinds_wait() {
+    let slot = Arc::new(DevelopSlot::default());
     let never = AtomicBool::new(false);
-    let held = gate.enter(Priority::Batch, &never).unwrap();
+    let held = slot.enter(Priority::Batch, &never).unwrap();
     let order = Arc::new(Mutex::new(Vec::new()));
     let mut threads = Vec::new();
-    // Two batch entries and two preview entries queue while the gate is held.
+    // Two batch entries and two preview entries queue while the slot is held.
     for (priority, delay) in [
         (Priority::Batch, 0),
         (Priority::Batch, 10),
         (Priority::Preview, 20),
         (Priority::Preview, 30),
     ] {
-        let (gate, order) = (gate.clone(), order.clone());
+        let (slot, order) = (slot.clone(), order.clone());
         threads.push(std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay));
             let never = AtomicBool::new(false);
-            let _entered = gate.enter(priority, &never).unwrap();
+            let _entered = slot.enter(priority, &never).unwrap();
             order.lock().unwrap().push(priority);
             std::thread::sleep(Duration::from_millis(20));
         }));
@@ -204,15 +204,123 @@ fn development_gate_alternates_when_both_kinds_wait() {
 }
 
 #[test]
-fn cancelled_gate_wait_returns_an_error() {
-    let gate = DevelopGate::default();
+fn cancelled_slot_wait_returns_an_error() {
+    let slot = DevelopSlot::default();
     let never = AtomicBool::new(false);
-    let _held = gate.enter(Priority::Batch, &never).unwrap();
+    let _held = slot.enter(Priority::Batch, &never).unwrap();
     let cancel = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let waiter = scope.spawn(|| gate.enter(Priority::Preview, &cancel).is_err());
+        let waiter = scope.spawn(|| slot.enter(Priority::Preview, &cancel).is_err());
         std::thread::sleep(Duration::from_millis(50));
         cancel.store(true, Ordering::Relaxed);
         assert!(waiter.join().unwrap());
     });
+}
+
+/// Batch frames and previews requested at the same time take turns in the
+/// development slot: every preview develops while the batch still runs, and
+/// two previews never develop back to back while a batch frame waits.
+#[test]
+fn previews_and_batch_frames_take_turns_under_simultaneous_demand() {
+    use vkraw_core::{
+        backend::{ComputeBackend, DemosaicAlgorithm},
+        image::{BayerImage, Interpolation, RgbImage, Size},
+    };
+    /// The CPU, slowed down and logging which kind of frame developed.
+    struct Logged(Mutex<Vec<&'static str>>);
+    impl ComputeBackend for Logged {
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+        fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+            true
+        }
+        fn working_bytes(&self, s: Size, a: &dyn DemosaicAlgorithm) -> anyhow::Result<usize> {
+            CpuBackend.working_bytes(s, a)
+        }
+        fn demosaic(
+            &self,
+            a: &dyn DemosaicAlgorithm,
+            i: &BayerImage<Interpolation>,
+        ) -> anyhow::Result<RgbImage<Interpolation>> {
+            // Batch frames (41x31) and previews (25x19) differ in size.
+            let kind = if i.size().pixels() > 1000 {
+                "batch"
+            } else {
+                "preview"
+            };
+            self.0.lock().unwrap().push(kind);
+            std::thread::sleep(Duration::from_millis(40));
+            CpuBackend.demosaic(a, i)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let jobs: Vec<_> = (0..6)
+        .map(|i| {
+            let input = dir.path().join(format!("batch{i}.DNG"));
+            std::fs::write(&input, dng::fixture_with_size(41, 31)).unwrap();
+            Job {
+                input,
+                output: dir.path().join(format!("batch{i}.exr")),
+            }
+        })
+        .collect();
+    let preview_input = dir.path().join("preview.DNG");
+    std::fs::write(&preview_input, dng::fixture_with_size(25, 19)).unwrap();
+    let schedule = schedule();
+    let shared = SharedResources::new(&schedule).unwrap();
+    let backend = Logged(Mutex::new(Vec::new()));
+    std::thread::scope(|scope| {
+        let batch = scope.spawn(|| {
+            scheduling::run_with_events(
+                &jobs,
+                &DevelopOptions::default(),
+                &ExrSettings::default(),
+                &schedule,
+                &backend,
+                Some(&shared),
+                |_| {},
+            )
+            .unwrap()
+        });
+        // Wait for the batch to start developing, then ask for previews.
+        while backend.0.lock().unwrap().is_empty() {
+            std::thread::yield_now();
+        }
+        // Three viewers ask at once, so previews and batch frames wait together.
+        let previews: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    scheduling::develop_preview(
+                        &preview_input,
+                        &DevelopOptions::default(),
+                        &ExrSettings::default(),
+                        &schedule,
+                        &backend,
+                        &shared,
+                        &cancel,
+                        |frame| Ok((frame.crop, 4096)),
+                        |_| {},
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for preview in previews {
+            preview.join().unwrap();
+        }
+        let report = batch.join().unwrap();
+        assert!(report.frames.iter().all(|f| f.result.is_ok()));
+    });
+    let log = backend.0.lock().unwrap().clone();
+    assert_eq!(log.iter().filter(|k| **k == "preview").count(), 3);
+    // The last preview developed before the last batch frame.
+    let last_preview = log.iter().rposition(|k| *k == "preview").unwrap();
+    assert!(last_preview < log.len() - 1, "{log:?}");
+    // Previews never ran back to back while batch frames remained.
+    assert!(
+        !log.windows(2).any(|w| w == ["preview", "preview"]),
+        "{log:?}"
+    );
 }
