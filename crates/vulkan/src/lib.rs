@@ -26,18 +26,20 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
     color::processing::PixelColor,
+    encoding::ExrSampleType,
     image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, TileCost},
 };
 
-/// What follows demosaicing on the device: the optional inverse transfer and,
-/// for half-float output, the fused colour and binary16 packing stage.
+/// What follows demosaicing on the device: the optional inverse transfer and
+/// the colour epilogue, which for half-float output also packs binary16.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Tail<'a> {
     pub transfer: Option<&'a transfer::Frame>,
-    pub half: Option<&'a PixelColor>,
+    pub color: Option<&'a PixelColor>,
+    pub half: bool,
 }
 pub(crate) enum Readback {
     Rgb(RgbImage<Interpolation>),
@@ -375,7 +377,8 @@ impl VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<D>,
         curve: Option<vkraw_core::transfer::BuiltinTransfer>,
-        half: Option<&PixelColor>,
+        color: Option<&PixelColor>,
+        half: bool,
     ) -> Result<Readback> {
         let _serial = self
             .serial
@@ -402,8 +405,9 @@ impl VulkanBackend {
         if retained > limit {
             self.discard_workspace();
         }
-        // Half output allocates different readback slots: keep it separate.
-        let key = format!("{}:{curve:?}:{}", algorithm.name(), half.is_some());
+        // Workspace slots are positional: the colour epilogue adds slots and
+        // half output allocates different readback slots, so keep each apart.
+        let key = format!("{}:{curve:?}:{}:{half}", algorithm.name(), color.is_some());
         let extended_pixels = if algorithm.name() == "ari" {
             (size.width + 6) * (size.height + 6)
         } else {
@@ -438,6 +442,7 @@ impl VulkanBackend {
             });
             let tail = Tail {
                 transfer: transfer.as_ref(),
+                color,
                 half,
             };
             if algorithm.name() == "mhc" {
@@ -592,10 +597,16 @@ impl VulkanBackend {
                 self.dispatch_transfer(&mut encoder, plane, parameters, size, true);
             }
         }
-        let packed = tail
-            .half
-            .map(|color| self.dispatch_half(&mut encoder, planes, size, color))
-            .transpose()?;
+        let packed = match tail.color {
+            Some(color) if tail.half => {
+                Some(self.dispatch_half(&mut encoder, planes, size, color)?)
+            }
+            Some(color) => {
+                self.dispatch_color(&mut encoder, planes, size, color)?;
+                None
+            }
+            None => None,
+        };
         // Half output downloads its packed planes instead of three f32 planes.
         let download = packed
             .as_ref()
@@ -775,33 +786,36 @@ impl ComputeBackend for VulkanBackend {
         let program = curve
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
-        let output = self.execute(algorithm, input, program, None)?.rgb();
+        let output = self.execute(algorithm, input, program, None, false)?.rgb();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
-    fn try_develop_half(
+    fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-    ) -> Result<Option<HalfRgbImage>> {
+        sample_type: ExrSampleType,
+    ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
         let limits = self.device.limits();
-        if output::packed_bytes(input.size())
-            > u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
-        {
-            return Ok(None);
-        }
+        // Packed half planes are bound as one buffer; beyond the binding
+        // limit, round on the host instead.
+        let half = sample_type == ExrSampleType::Half
+            && output::packed_bytes(input.size())
+                <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         let program = curve
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
-        match self.execute(algorithm, input, program, Some(color))? {
-            Readback::Half(half) => Ok(Some(half)),
-            Readback::Rgb(_) => unreachable!("half readback requested"),
-        }
+        Ok(Some(
+            match self.execute(algorithm, input, program, Some(color), half)? {
+                Readback::Half(half) => Developed::Half(half),
+                Readback::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
+            },
+        ))
     }
     fn name(&self) -> &'static str {
         "gpu"
@@ -882,7 +896,7 @@ impl ComputeBackend for VulkanBackend {
             algorithm.name()
         );
         self.validate_frame(input.size(), algorithm)?;
-        Ok(self.execute(algorithm, input, None, None)?.rgb())
+        Ok(self.execute(algorithm, input, None, None, false)?.rgb())
     }
 }
 
@@ -1061,27 +1075,40 @@ impl ComputeBackend for AutoBackend {
             }
         }
     }
-    fn try_develop_half(
+    fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-    ) -> Result<Option<HalfRgbImage>> {
+        sample_type: ExrSampleType,
+    ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
         let gpu = self.gpu.as_ref().unwrap();
-        match gpu.try_develop_half(algorithm, input, curve, color) {
+        match gpu.try_develop(algorithm, input, curve, color, sample_type) {
             Ok(output) => Ok(output),
             // A sample beyond binary16 is the frame's, as on the host path.
             Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => Err(error),
-            // The f32 path retries with tiling, then CPU, as for any frame.
             Err(error) => {
                 gpu.release_workspace();
-                if !gpu.is_memory_error(&error) {
-                    eprintln!("Vulkan half output failed ({error:#}); using the f32 path");
+                // Out of memory: retry in device tiles, colour included.
+                if gpu.is_memory_error(&error) && algorithm.tiling_radius().is_some() {
+                    let tiled =
+                        gpu.working_bytes(input.size(), algorithm)
+                            .and_then(|workspace_limit| {
+                                MemoryLimitedBackend::new(gpu, workspace_limit)
+                                    .retry_tiled_develop(algorithm, input, curve, color)
+                            });
+                    if let Ok(output) = tiled {
+                        return Ok(Some(output));
+                    }
+                    gpu.release_workspace();
+                } else {
+                    eprintln!("Vulkan develop failed ({error:#}); using the f32 path");
                 }
+                // The f32 path retries, then falls back to the CPU.
                 Ok(None)
             }
         }
@@ -1778,9 +1805,10 @@ mod tests {
         // ARI's 320-pixel halo exceeds this frame; it cannot tile here.
         for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
             let whole = gpu
-                .try_develop_half(algorithm, &input, &SRGB, &color)
+                .try_develop(algorithm, &input, &SRGB, &color, ExrSampleType::Half)
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .into_half();
             let tile = auto
                 .working_bytes(Size::new(160, 120).unwrap(), algorithm)
                 .unwrap();
@@ -1792,9 +1820,10 @@ mod tests {
             };
             assert!(limited.writes_half_tiles(size, algorithm).unwrap());
             let tiled = limited
-                .try_develop_half(algorithm, &input, &SRGB, &color)
+                .try_develop(algorithm, &input, &SRGB, &color, ExrSampleType::Half)
                 .unwrap()
-                .unwrap();
+                .unwrap()
+                .into_half();
             assert_eq!(auto.name(), "gpu");
             // Seams may move f32 samples within tile tolerance (3e-4 for MLRI,
             // below two binary16 steps), so compare in sign-aware steps.
@@ -1813,6 +1842,61 @@ mod tests {
                         "{}: {a:#06x} vs {b:#06x}",
                         algorithm.name()
                     );
+                }
+            }
+        }
+    }
+    #[test]
+    fn float_output_matches_the_host_colour_path_for_every_algorithm() {
+        let Some(gpu) = test_gpu() else { return };
+        let color = PixelColor {
+            gains: [2.1, 1., 1.6],
+            matrix: [
+                [1.62, -0.48, -0.14],
+                [-0.21, 1.37, -0.16],
+                [0.04, -0.33, 1.29],
+            ],
+        };
+        for algorithm in [
+            &DWI as &dyn DemosaicAlgorithm,
+            &GDWI,
+            &MHC,
+            &MLRI,
+            &RI,
+            &ARI,
+        ] {
+            if !gpu.supports(algorithm) {
+                continue;
+            }
+            for curve in [&SRGB as &dyn DemosaicTransfer, &LINEAR] {
+                let size = Size::new(67, 45).unwrap();
+                let input = BayerImage::<Linear>::new(
+                    Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
+                    BayerPattern::Grbg,
+                )
+                .unwrap();
+                let Developed::Rgb(device) = gpu
+                    .try_develop(algorithm, &input, curve, &color, ExrSampleType::Float)
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("float output is f32 RGB")
+                };
+                let mut host = gpu
+                    .try_demosaic_with_transfer(algorithm, &input, curve)
+                    .unwrap()
+                    .unwrap();
+                color.apply(&mut host).unwrap();
+                // The same products and sums; only FMA contraction may move
+                // a sample, by a few rounding steps of its largest term.
+                for (a, b) in device.planes().iter().zip(host.planes()) {
+                    for (&a, &b) in a.data().iter().zip(b.data()) {
+                        assert!(
+                            (a - b).abs() <= 1e-5 * b.abs().max(1.),
+                            "{}: {a} {b}",
+                            algorithm.name()
+                        );
+                    }
                 }
             }
         }
@@ -1848,9 +1932,10 @@ mod tests {
                     )
                     .unwrap();
                     let half = gpu
-                        .try_develop_half(algorithm, &input, curve, &color)
+                        .try_develop(algorithm, &input, curve, &color, ExrSampleType::Half)
                         .unwrap()
-                        .unwrap();
+                        .unwrap()
+                        .into_half();
                     let mut rgb = gpu
                         .try_demosaic_with_transfer(algorithm, &input, curve)
                         .unwrap()
@@ -1897,16 +1982,18 @@ mod tests {
         )
         .unwrap();
         let error = gpu
-            .try_develop_half(&DWI, &bright, &LINEAR, &color)
-            .unwrap_err();
+            .try_develop(&DWI, &bright, &LINEAR, &color, ExrSampleType::Half)
+            .err()
+            .expect("out of range");
         assert!(error.downcast_ref::<SampleRangeError>().is_some());
         let auto = AutoBackend {
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
         };
         let error = auto
-            .try_develop_half(&DWI, &bright, &LINEAR, &color)
-            .unwrap_err();
+            .try_develop(&DWI, &bright, &LINEAR, &color, ExrSampleType::Half)
+            .err()
+            .expect("out of range");
         assert!(error.downcast_ref::<SampleRangeError>().is_some());
         assert_eq!(auto.name(), "gpu");
     }

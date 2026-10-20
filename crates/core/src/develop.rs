@@ -1,7 +1,7 @@
 //! The ordered development pipeline. Only the demosaic stages see encoded data.
 use crate::{
     algorithms,
-    backend::{ComputeBackend, CpuBackend},
+    backend::{ComputeBackend, CpuBackend, Developed},
     color::{
         camera::{self, WhiteBalance},
         gamut::Gamut,
@@ -455,24 +455,28 @@ pub(crate) fn develop_prepared(
     };
     let clipping = std::array::from_fn(|i| highlights.clipping[i] * gains[i]);
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
-    // Half output without an RGB highlight stage lets the backend finish
-    // white balance, gamut and binary16 rounding as it demosaics: fused into
-    // a device readback, or per tile.
-    let half = if pixel_highlight.rgb_identity() && sample_type == ExrSampleType::Half {
-        backend.try_develop_half(
+    // Without an RGB highlight stage, colour is a fixed epilogue of develop:
+    // the backend applies white balance and gamut (and binary16 rounding for
+    // half output) in its readback, or per tile.
+    let developed = if pixel_highlight.rgb_identity() {
+        backend.try_develop(
             options.algorithm,
             &frame.mosaic,
             options.demosaic_transfer,
             &pixel_color,
+            sample_type,
         )?
     } else {
         None
     };
-    let (pixels, demosaic_time, color_time) = if let Some(half) = half {
+    let (pixels, demosaic_time, color_time) = if let Some(developed) = developed {
         drop(frame.mosaic);
         // Colour is part of the readback or each tile; it has no separate time.
         (
-            DevelopedPixels::RgbHalf(half),
+            match developed {
+                Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
+                Developed::Half(half) => DevelopedPixels::RgbHalf(half),
+            },
             start.elapsed(),
             Duration::ZERO,
         )

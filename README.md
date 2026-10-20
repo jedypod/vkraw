@@ -232,14 +232,15 @@ approaches, advantages, limitations, paper authors and source links.
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
 uses CPU. All six algorithms support bounded halo tiling. GPU processing uses
 one Bayer upload and one RGB readback per frame or tile. GPU transfers share
-that submission. For half-float output of an untiled frame, with a Bayer
-highlight method or none, white balance and gamut conversion are fused into the
-GPU readback: samples are rounded to binary16 exactly as the EXR writer would
-(round to nearest even) and downloaded at 6 instead of 12 bytes per pixel, and
-the `color` time is then zero. Float output, tiled frames and CPU
-processing apply white balance and gamut conversion on CPU. On the CPU path the
-inverse demosaic transfer joins that same pass, so `color` covers the inverse
-transfer, white balance, gamut conversion and the finite check. EXR encoding runs on CPU. The default
+that submission. With a Bayer highlight method or none, white balance and gamut
+conversion are a fixed epilogue of GPU development, whole frame or tile, half or
+float: half output is also rounded to binary16 exactly as the EXR writer would
+(round to nearest even) and downloaded at 6 instead of 12 bytes per pixel; float
+output is coloured in place and downloaded at 12. The `color` time is then zero,
+as it is for tiled frames, which finish colour per tile. Whole-frame CPU
+processing applies white balance and gamut conversion in one host pass that also
+inverts the demosaic transfer, so `color` covers the inverse transfer, white
+balance, gamut conversion and the finite check. EXR encoding runs on CPU. The default
 RHI method prepares compact ratio graphs on CPU and solves them on Vulkan
 when selected; it adds one compact upload/readback phase per repaired color field. [Tiling](docs/TILING.md) describes memory accounting and limitations.
 

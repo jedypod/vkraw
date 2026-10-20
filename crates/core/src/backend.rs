@@ -133,6 +133,22 @@ pub struct ResourceEstimate {
     pub device_bytes: usize,
 }
 
+/// Output RGB from [`ComputeBackend::try_develop`], colour applied.
+pub enum Developed {
+    Rgb(RgbImage<Linear>),
+    /// Already rounded to EXR binary16.
+    Half(crate::image::HalfRgbImage),
+}
+impl Developed {
+    /// Binary16 samples, rounding f32 output as the EXR writer would.
+    pub fn into_half(self) -> crate::image::HalfRgbImage {
+        match self {
+            Self::Rgb(rgb) => crate::image::HalfRgbImage::from_rgb(&rgb),
+            Self::Half(half) => half,
+        }
+    }
+}
+
 pub trait ComputeBackend: Send + Sync {
     /// Peak prepass bytes per sensor site, including its input and output.
     /// Transient device/readback storage is reserved here as well, since this
@@ -179,20 +195,22 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<Option<RgbImage<Linear>>> {
         Ok(None)
     }
-    /// Linear Bayer to half-float output RGB, fusing the pointwise colour
-    /// step: demosaic transfer, demosaic, inverse transfer, `color`, then EXR
-    /// binary16 rounding. Callers use it only when the RGB highlight stage is
-    /// pointwise; a backend that fuses only an identity highlight returns None
-    /// for others. Samples must be finite and within the binary16 range, or
-    /// the call fails with the same errors as the host path. None requests the
-    /// ordinary f32 path, which also handles whole-frame CPU fallback.
-    fn try_develop_half(
+    /// Linear Bayer to output RGB with the pointwise colour step as a fixed
+    /// epilogue: demosaic transfer, demosaic, inverse transfer, then `color`
+    /// (white balance and gamut). Half output may also be rounded to EXR
+    /// binary16 here, returning [`Developed::Half`]; otherwise the writer
+    /// rounds. Callers use it only when the RGB highlight stage is pointwise.
+    /// Samples must be finite (and, when rounded here, within the binary16
+    /// range), or the call fails with the same errors as the host path. None
+    /// requests the host path, which also handles whole-frame CPU fallback.
+    fn try_develop(
         &self,
         _: &dyn DemosaicAlgorithm,
         _: &BayerImage<Linear>,
         _: &dyn crate::transfer::DemosaicTransfer,
         _: &crate::color::processing::PixelColor,
-    ) -> Result<Option<crate::image::HalfRgbImage>> {
+        _: crate::encoding::ExrSampleType,
+    ) -> Result<Option<Developed>> {
         Ok(None)
     }
     fn name(&self) -> &'static str;
@@ -201,7 +219,7 @@ pub trait ComputeBackend: Send + Sync {
     /// fallback it runs on the same input.
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize>;
     /// Working set of the transfer route ([`Self::try_demosaic_with_transfer`]
-    /// and [`Self::try_develop_half`]) for `curve`. A backend whose transfer
+    /// and [`Self::try_develop`]) for `curve`. A backend whose transfer
     /// route falls back returns None instead of running the fallback on the
     /// same input, so callers re-plan host work within their allowance.
     fn transfer_working_bytes(

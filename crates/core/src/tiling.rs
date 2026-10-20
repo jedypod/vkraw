@@ -1,7 +1,8 @@
 //! Sequential, phase-correct halo tiles shared by all compute backends.
 use crate::{
-    backend::{ComputeBackend, DemosaicAlgorithm, ResourceEstimate},
+    backend::{ComputeBackend, DemosaicAlgorithm, Developed, ResourceEstimate},
     color::processing::PixelColor,
+    encoding::ExrSampleType,
     image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     transfer::DemosaicTransfer,
 };
@@ -159,18 +160,24 @@ impl TileLayout {
         input: &BayerImage<I>,
         mut render: impl FnMut(&BayerImage<I>) -> Result<RgbImage<O>>,
     ) -> Result<RgbImage<O>> {
+        let rgb = self.render_checked(input, |tile| render(&tile))?;
+        rgb.ensure_finite()?;
+        Ok(rgb)
+    }
+    /// [`Self::render`] for tiles whose samples were already checked finite.
+    fn render_checked<I: Sync, O>(
+        self,
+        input: &BayerImage<I>,
+        mut render: impl FnMut(BayerImage<I>) -> Result<RgbImage<O>>,
+    ) -> Result<RgbImage<O>> {
         let planes = self.assemble(input, |tile| {
-            let rgb = render(&tile)?;
-            ensure!(
-                rgb.size() == tile.size(),
-                "backend returned wrong tile dimensions"
-            );
+            let size = tile.size();
+            let rgb = render(tile)?;
+            ensure!(rgb.size() == size, "backend returned wrong tile dimensions");
             Ok(rgb.into_planes().map(Plane::into_data))
         })?;
         let size = self.image_size;
-        let rgb = RgbImage::from_planes(planes.map(|p| Plane::new(size, p).expect("tile output")))?;
-        rgb.ensure_finite()?;
-        Ok(rgb)
+        RgbImage::from_planes(planes.map(|p| Plane::new(size, p).expect("tile output")))
     }
     /// [`Self::render`] for tiles already rounded to binary16.
     pub fn render_half<I: Sync>(
@@ -280,8 +287,8 @@ pub struct MemoryLimitedBackend<'a> {
     pub inner: &'a dyn ComputeBackend,
     /// Whole frames and f32 tiles: mosaic, f32 RGB and backend workspace.
     pub workspace_limit: usize,
-    /// When set, frames that do not fit whole are developed by
-    /// [`ComputeBackend::try_develop_half`] in tiles that write binary16 RGB:
+    /// When set, half output that does not fit whole is developed by
+    /// [`ComputeBackend::try_develop`] in tiles that write binary16 RGB:
     /// the mosaic, half RGB and tile workspace must fit this allowance.
     pub half_tiles: Option<usize>,
     /// The curve frames are developed through. Resource queries then size
@@ -501,21 +508,23 @@ impl<'a> MemoryLimitedBackend<'a> {
         );
         Ok(plan)
     }
-    /// Half tiles for [`ComputeBackend::try_develop_half`]. A tile the inner
-    /// backend's transfer route declines falls back to host demosaic, unless
-    /// that costs more than the plan allowed: the caller then re-plans.
-    fn develop_half_tiles(
+    /// Tiles for [`ComputeBackend::try_develop`]. Each tile finishes its
+    /// colour, and binary16 rounding for half tiles, as it completes: on the
+    /// device where the inner backend can, otherwise on the host. A tile the
+    /// inner backend's transfer route declines falls back to host demosaic,
+    /// unless that costs more than the plan allowed: the caller then re-plans.
+    fn develop_tiles(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
         plan: Plan,
-    ) -> Result<HalfRgbImage> {
-        let Plan::Tiles(layout, bytes, TileOutput::Half) = plan else {
-            anyhow::bail!("half output is assembled from tiles");
+    ) -> Result<Developed> {
+        let Plan::Tiles(layout, bytes, output) = plan else {
+            anyhow::bail!("tiled output is assembled from tiles");
         };
-        let limit = self.limit(TileOutput::Half);
+        let limit = self.limit(output);
         ensure!(
             bytes <= limit,
             "frame workspace {bytes} exceeds workspace limit {limit}"
@@ -524,31 +533,36 @@ impl<'a> MemoryLimitedBackend<'a> {
         let planned = self
             .inner
             .transfer_working_bytes(source, algorithm, curve)?;
-        let render = |tile: BayerImage<Linear>| -> Result<HalfRgbImage> {
-            if let Some(half) = self
-                .inner
-                .try_develop_half(algorithm, &tile, curve, color)?
+        let sample_type = match output {
+            TileOutput::F32 => ExrSampleType::Float,
+            TileOutput::Half => ExrSampleType::Half,
+        };
+        let render = |tile: BayerImage<Linear>| -> Result<Developed> {
+            if let Some(developed) =
+                self.inner
+                    .try_develop(algorithm, &tile, curve, color, sample_type)?
             {
-                return Ok(half);
+                return Ok(developed);
             }
-            let rgb = match self
-                .inner
-                .try_demosaic_with_transfer(algorithm, &tile, curve)?
-            {
-                Some(mut rgb) => {
-                    color.apply(&mut rgb)?;
-                    rgb
-                }
-                None => {
-                    ensure!(
-                        self.inner.working_bytes(source, algorithm)? <= planned,
-                        BackendChanged
-                    );
-                    let encoded = crate::transfer::encode_bayer(tile, curve);
-                    color.apply_encoded(self.inner.demosaic(algorithm, &encoded)?, curve)?
-                }
-            };
-            Ok(HalfRgbImage::from_rgb(&rgb))
+            Ok(Developed::Rgb(
+                match self
+                    .inner
+                    .try_demosaic_with_transfer(algorithm, &tile, curve)?
+                {
+                    Some(mut rgb) => {
+                        color.apply(&mut rgb)?;
+                        rgb
+                    }
+                    None => {
+                        ensure!(
+                            self.inner.working_bytes(source, algorithm)? <= planned,
+                            BackendChanged
+                        );
+                        let encoded = crate::transfer::encode_bayer(tile, curve);
+                        color.apply_encoded(self.inner.demosaic(algorithm, &encoded)?, curve)?
+                    }
+                },
+            ))
         };
         self.run_plan(
             algorithm,
@@ -556,9 +570,18 @@ impl<'a> MemoryLimitedBackend<'a> {
             plan,
             Route::Transfer(curve),
             |layout| {
-                layout
-                    .context("half output is assembled from tiles")?
-                    .render_half(input, render)
+                let layout = layout.context("tiled output is assembled from tiles")?;
+                Ok(match output {
+                    TileOutput::F32 => Developed::Rgb(layout.render_checked(input, |tile| {
+                        match render(tile)? {
+                            Developed::Rgb(rgb) => Ok(rgb),
+                            Developed::Half(_) => anyhow::bail!("f32 tile returned half samples"),
+                        }
+                    })?),
+                    TileOutput::Half => Developed::Half(
+                        layout.render_half(input, |tile| Ok(render(tile)?.into_half()))?,
+                    ),
+                })
             },
         )
     }
@@ -613,35 +636,39 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
             Err(error) => Err(error),
         }
     }
-    /// Whole frames use the inner backend's fused path, if any. Tiles, when
-    /// enabled, finish each tile's colour and binary16 rounding, on the device
-    /// where the inner backend can and otherwise on the host.
-    fn try_develop_half(
+    /// Whole frames use the inner backend's fused path, if any. Tiles finish
+    /// each tile's colour, and binary16 rounding for half tiles, as it
+    /// completes.
+    fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &BayerImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
-    ) -> Result<Option<HalfRgbImage>> {
+        sample_type: ExrSampleType,
+    ) -> Result<Option<Developed>> {
+        let half = sample_type == ExrSampleType::Half;
         // A device failure mid-frame changes the inner backend's costs; plan
         // once more for the host route within the same allowance.
         for retry in [false, true] {
-            let plan = self.plan(input.size(), algorithm, true, Route::Transfer(curve))?;
+            let plan = self.plan(input.size(), algorithm, half, Route::Transfer(curve))?;
             match plan {
-                Plan::Full(_) => {
-                    if !self.inner.supports_transfer(algorithm, curve) {
+                Plan::Full(bytes) => {
+                    // A whole frame over the limit is only a reported floor:
+                    // the f32 path fails it with the workspace check.
+                    if bytes > self.workspace_limit
+                        || !self.inner.supports_transfer(algorithm, curve)
+                    {
                         return Ok(None);
                     }
-                    return self.inner.try_develop_half(algorithm, input, curve, color);
+                    return self
+                        .inner
+                        .try_develop(algorithm, input, curve, color, sample_type);
                 }
-                Plan::Tiles(_, _, TileOutput::F32) => return Ok(None),
-                Plan::Tiles(_, _, TileOutput::Half) => {
-                    match self.develop_half_tiles(algorithm, input, curve, color, plan) {
-                        Err(error)
-                            if !retry && error.downcast_ref::<BackendChanged>().is_some() => {}
-                        result => return result.map(Some),
-                    }
-                }
+                Plan::Tiles(..) => match self.develop_tiles(algorithm, input, curve, color, plan) {
+                    Err(error) if !retry && error.downcast_ref::<BackendChanged>().is_some() => {}
+                    result => return result.map(Some),
+                },
             }
         }
         unreachable!("the second attempt returns")
@@ -709,6 +736,19 @@ impl MemoryLimitedBackend<'_> {
                     .ok_or_else(|| TransferUnavailable.into())
             })
         })
+    }
+    /// [`ComputeBackend::try_develop`] in f32 tiles after the inner backend
+    /// ran out of memory on the whole frame: each tile is coloured as it
+    /// completes.
+    pub fn retry_tiled_develop(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &BayerImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &PixelColor,
+    ) -> Result<Developed> {
+        let plan = self.retry_plan(input.size(), algorithm, Route::Transfer(curve))?;
+        self.develop_tiles(algorithm, input, curve, color, plan)
     }
     pub fn retry_tiled(
         &self,
