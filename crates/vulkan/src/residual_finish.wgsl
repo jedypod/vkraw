@@ -19,15 +19,15 @@ fn reflect(i:i32,n:u32)->i32 {
     let k=abs(i)%period;
     return select(period-k,k,k<i32(n));
 }
-fn coord(p:vec2<i32>)->vec2<i32> {
+fn reflected_coord(p:vec2<i32>)->vec2<i32> {
     return vec2(reflect(p.x,params.width),reflect(p.y,params.height));
 }
 fn index(p:vec2<i32>)->u32 {
-    let q=coord(p);
+    let q=reflected_coord(p);
     return u32(q.y)*params.width+u32(q.x);
 }
 fn channel(p:vec2<i32>)->u32 {
-    let q=vec2<u32>(coord(p));
+    let q=vec2<u32>(reflected_coord(p));
     if(q.x%2==params.red_x && q.y%2==params.red_y) {
         return 0;
     }
@@ -38,7 +38,7 @@ fn channel(p:vec2<i32>)->u32 {
 }
 fn step()->vec2<i32> { return select(vec2(1,0),vec2(0,1),params.direction==1); }
 fn refined(p:vec2<i32>,green:bool)->f32 {
-    let q=coord(p); let i=index(q);
+    let q=reflected_coord(p); let i=index(q);
     if((channel(q)==1)==green) { return mosaic[i]; }
     let c=select(1u,0u,green); let s=step();
     let left=index(q-s); let right=index(q+s);
@@ -73,7 +73,7 @@ fn gradient(p:vec2<i32>)->f32 {
         let q=p+vec2(i32(k)-2,0);
         m=pair_add(m,pack(GAUSS[k]*f32(auxiliary[index(q)].z)));
         // Reflect the gradient's coordinate before taking its neighbors.
-        d=pair_add(d,pack(GAUSS[k]*f32(gradient(coord(q)))));
+        d=pair_add(d,pack(GAUSS[k]*f32(gradient(reflected_coord(q)))));
     }
     scratch[i]=vec4(m,d);
 }
@@ -113,7 +113,7 @@ fn gradient(p:vec2<i32>)->f32 {
     auxiliary[i][params.direction]=d;
 }
 fn dif_gradient(p:vec2<i32>)->vec2<f32> {
-    let q=coord(p);
+    let q=reflected_coord(p);
     return abs(vec2(auxiliary[index(q-vec2(1,0))].x-auxiliary[index(q+vec2(1,0))].x,
         auxiliary[index(q-vec2(0,1))].y-auxiliary[index(q+vec2(0,1))].y));
 }
@@ -152,7 +152,7 @@ const TAPS:array<f32,5>=array<f32,5>(0.5703496647219384,0.3459345584106765,0.077
     state[i]=vec2(g,0.0); output[i]=g;
 }
 fn residual(p:vec2<i32>)->f32 {
-    let q=coord(p); let i=index(q);
+    let q=reflected_coord(p); let i=index(q);
     return select(0.0,mosaic[i]-estimates[i].y,channel(q)==params.color);
 }
 @compute @workgroup_size(16,16) fn chroma_finish(@builtin(global_invocation_id) id:vec3<u32>) {

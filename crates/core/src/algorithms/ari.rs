@@ -72,7 +72,7 @@ impl DemosaicAlgorithm for Ari {
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
-        let green = ari_green::green(input, 11, EPS);
+        let green = ari_green::green(input, 11, EPS)?;
         let base = [0, 2].map(|c| {
             Plane::from_fn(input.size(), |x, y| {
                 if input.pattern.channel(x, y) == c {
@@ -82,8 +82,8 @@ impl DemosaicAlgorithm for Ari {
                 }
             })
         });
-        let diagonal = Stage::new(input, &green, true).run(&base);
-        let [red, blue] = Stage::new(input, &green, false).run(&diagonal);
+        let diagonal = Stage::new(input, &green, true).run(&base)?;
+        let [red, blue] = Stage::new(input, &green, false).run(&diagonal)?;
         RgbImage::from_planes([red, green, blue])
     }
 }
@@ -254,7 +254,7 @@ impl<'a> Stage<'a> {
         );
         std::array::from_fn(|c| Plane::from_fn(size, |x, y| estimates[y * size.width + x][c]))
     }
-    fn run(&self, base: &[Plane; 2]) -> [Plane; 2] {
+    fn run(&self, base: &[Plane; 2]) -> Result<[Plane; 2]> {
         let size = self.input.size();
         // Both RI directions have identical radii; retain only the six guide
         // fields that they actually reuse. MLRI moments live for one iteration.
@@ -292,6 +292,7 @@ impl<'a> Stage<'a> {
                 let mut best = vec![f32::INFINITY; size.pixels()];
                 let lg = mlri.then(|| Self::lap(&self.guide, step));
                 for k in 0..2 {
+                    crate::cancel::check()?;
                     let (a, b) = if mlri { (2 + k, k) } else { (2 + k, 2 + k) };
                     let (rx, ry) = if direction == 0 { (a, b) } else { (b, a) };
                     let window = Window {
@@ -338,7 +339,7 @@ impl<'a> Stage<'a> {
                 runs.push((selected, best));
             }
         }
-        std::array::from_fn(|c| {
+        Ok(std::array::from_fn(|c| {
             Plane::from_fn(size, |x, y| {
                 if !self.target(2 * c, x, y) {
                     return base[c].get(x, y);
@@ -352,6 +353,6 @@ impl<'a> Stage<'a> {
                 }
                 (sum / (total + COMBINE_GUARD)) as f32
             })
-        })
+        }))
     }
 }

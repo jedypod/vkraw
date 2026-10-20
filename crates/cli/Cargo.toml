@@ -10,6 +10,7 @@ license.workspace = true
 vkraw-core = { path = "../core" }
 vkraw-app = { path = "../app", default-features = false }
 anyhow.workspace = true
+mimalloc.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 

@@ -38,15 +38,15 @@ fn reflect(i:i32,n:u32)->i32 {
     let k=abs(i)%period;
     return select(period-k,k,k<i32(n));
 }
-fn coord(p:vec2<i32>)->vec2<i32> {
+fn reflected_coord(p:vec2<i32>)->vec2<i32> {
     return vec2(reflect(p.x,params.width),reflect(p.y,params.height));
 }
 fn index(p:vec2<i32>)->u32 {
-    let q=coord(p);
+    let q=reflected_coord(p);
     return u32(q.y)*params.width+u32(q.x);
 }
 fn channel(p:vec2<i32>)->u32 {
-    let q=vec2<u32>(coord(p));
+    let q=vec2<u32>(reflected_coord(p));
     if(q.x%2==params.red_x && q.y%2==params.red_y) {
         return 0;
     }
@@ -61,7 +61,7 @@ fn step()->vec2<i32> {
 // Fully interpolated guide, sparse sample, sparse mask. Reflect each stage's
 // coordinates independently, matching materialized CPU guide planes at borders.
 fn source(p:vec2<i32>)->vec3<f32> {
-    let q=coord(p);
+    let q=reflected_coord(p);
     let c=channel(q);
     let raw=mosaic[index(q)];
     if(params.direction==2) {

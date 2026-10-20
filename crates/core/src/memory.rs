@@ -55,7 +55,20 @@ pub fn host_available() -> Option<usize> {
     if let Some(nested) = linux_cgroup_available() {
         cgroup = Some(cgroup.map_or(nested, |n| n.min(nested)));
     }
-    available_with_cgroup(system.available_memory(), cgroup)
+    available_with_cgroup(available_memory(&system), cgroup)
+}
+/// sysinfo's macOS `available_memory` subtracts compressor-occupied pages from
+/// free + inactive + purgeable, though those pages were never in that sum; on a
+/// long-running Mac it reports a fraction of what the kernel considers free.
+/// `used_memory` is active + wired + compressor + speculative, so the remainder
+/// is the free and inactive (reclaimable) pages.
+#[cfg(target_os = "macos")]
+fn available_memory(system: &System) -> u64 {
+    system.total_memory().saturating_sub(system.used_memory())
+}
+#[cfg(not(target_os = "macos"))]
+fn available_memory(system: &System) -> u64 {
+    system.available_memory()
 }
 fn available_with_cgroup(available: u64, cgroup_free: Option<u64>) -> Option<usize> {
     if available == 0 {

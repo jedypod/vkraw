@@ -15,6 +15,7 @@ path = "src/main.rs"
 vkraw-core = { path = "../core" }
 vkraw-app = { path = "../app", default-features = false }
 anyhow.workspace = true
+mimalloc.workspace = true
 # One compatible set: eframe/egui/egui-wgpu 0.33.3 need Rust 1.88 and use the
 # same wgpu 27.0.1 as vkraw-vulkan. Newer eframe needs Rust 1.92+ and wgpu 29.
 eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "wgpu", "persistence"] }
