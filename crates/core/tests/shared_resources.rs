@@ -52,7 +52,8 @@ fn preview_develops_float_rgb_in_memory_and_retains_a_charge() {
         |stage| stages.push(stage),
     )
     .unwrap();
-    assert_eq!((preview.value.width, preview.value.height), (31, 23));
+    // The fixture records orientation 6; frames are oriented at decode.
+    assert_eq!((preview.value.width, preview.value.height), (23, 31));
     assert_eq!(
         stages,
         [Stage::Waiting, Stage::Decoding, Stage::Developing],

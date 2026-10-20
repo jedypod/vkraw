@@ -203,7 +203,14 @@ fn three_crops_have_distinct_rectangles_and_identical_demosaic_pixels() {
             },
         )
         .unwrap();
-        assert_eq!(frame.crop, expected);
+        // The fixture records orientation 6: the developed crop is in output
+        // orientation, while metadata keeps sensor coordinates.
+        let sensor = vkraw_core::image::Size::new(9, 7).unwrap();
+        assert_eq!(
+            frame.crop,
+            vkraw_core::image::Orientation(6).rect(expected, sensor)
+        );
+        assert_eq!(frame.metadata["output-crop"], format!("{expected:?}"));
         let DevelopedPixels::Rgb(rgb) = frame.pixels else {
             panic!("RGB")
         };
