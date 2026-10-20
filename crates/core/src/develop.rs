@@ -200,32 +200,28 @@ pub fn develop_for_output(
     backend: &dyn ComputeBackend,
     sample_type: ExrSampleType,
 ) -> Result<DevelopedFrame> {
-    prepare_sensor(&mut frame, options, backend, None)?;
+    prepare_sensor(&mut frame, options, None)?;
     let highlights = prepare_highlights(&frame, options)?;
     develop_prepared(frame, options, backend, sample_type, highlights)
 }
 
 /// The scheduler invokes this once, under the decode reservation, before
 /// clipping analysis and scratch measurement. Raw CFA exports bypass repair.
+/// It always runs on the CPU: clipping analysis needs the host plane next,
+/// and a device upload and readback cost more than the filter.
 pub(crate) fn prepare_sensor(
     frame: &mut RawFrame,
     options: &DevelopOptions,
-    backend: &dyn ComputeBackend,
     cpu_pool: Option<&rayon::ThreadPool>,
 ) -> Result<()> {
     if let Some(settings) = options.hot_pixels {
         settings.validate()?;
         if options.cfa != Some(CfaMode::Raw) {
-            frame.mosaic.plane = match backend.try_filter_hot_pixels(&frame.mosaic, settings)? {
-                Some(plane) => plane,
-                None => {
-                    let filter = || crate::hot_pixels::filter(&frame.mosaic, settings);
-                    match cpu_pool {
-                        Some(pool) => pool.install(filter),
-                        None => filter(),
-                    }?
-                }
-            };
+            let filter = || crate::hot_pixels::filter(&frame.mosaic, settings);
+            frame.mosaic.plane = match cpu_pool {
+                Some(pool) => pool.install(filter),
+                None => filter(),
+            }?;
         }
     }
     Ok(())

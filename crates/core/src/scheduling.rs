@@ -770,9 +770,7 @@ fn decode_frame(
     })?;
     let (highlights, resources) = match &mut frame {
         raw::Decoded::Bayer(frame) => {
-            // Wait for device serialization outside the Rayon pool.
-            // CPU fallback alone enters the frame's worker pool.
-            develop::prepare_sensor(frame, options, backend, Some(&pool))?;
+            develop::prepare_sensor(frame, options, Some(&pool))?;
             let highlights = pool.install(|| develop::prepare_highlights(frame, options))?;
             let resources = plan.after_decode_raw(
                 frame,

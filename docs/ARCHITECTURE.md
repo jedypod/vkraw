@@ -65,7 +65,7 @@ produces the same pixels in either.
 |---|---|---|---|
 | 1 | **Decode** | Reads the RAW file with the `rawler` decoder and unpacks sensor values | CPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
-| 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU, or GPU with `--backend gpu` |
+| 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
 | 5 | **Highlight reconstruction** | Fills clipped photosites with plausible colour (default `rhi`) | CPU builds the problem; GPU or CPU solves it |
 | 6 | **Forward transfer** | Bends values onto a signed sRGB-like curve so interpolation behaves better | GPU or CPU |

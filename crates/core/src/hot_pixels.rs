@@ -7,6 +7,8 @@ use rayon::prelude::*;
 pub const TOOLTIP: &str = "Repair isolated hot and cold sensor pixels before highlight reconstruction and demosaicing. May be useful for older sensors with hot pixels. Green uses its 4 diagonal and 4 axial neighbours; red and blue use a colour-difference guide to preserve detail supported by nearby green samples. Disabled by default. Very small stars or glints can still be affected.";
 pub const THRESHOLD_TOOLTIP: &str = "Minimum difference in square-root sensor values before a pixel is repaired (black-subtracted, white = 1). Default 0.02. Lower values repair more pixels and may remove fine detail; higher values preserve more pixels. Flagged values are clamped to the guided neighbour bounds.";
 
+/// Peak bytes per sensor site of the prepass: its input and output planes.
+pub(crate) const BYTES_PER_PIXEL: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
     pub threshold: f32,

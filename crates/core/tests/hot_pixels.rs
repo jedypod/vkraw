@@ -192,43 +192,12 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         atomic::{AtomicUsize, Ordering},
     };
     use vkraw_core::{
-        backend::{ComputeBackend, DemosaicAlgorithm},
+        backend::ComputeBackend,
         encoding::ExrSettings,
         highlight::{self, HighlightReconstruction},
-        image::{Interpolation, RgbImage},
+        image::RgbImage,
         scheduling,
     };
-    struct Backend(AtomicUsize);
-    impl ComputeBackend for Backend {
-        fn name(&self) -> &'static str {
-            "test"
-        }
-        fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
-            true
-        }
-        fn working_bytes(&self, s: Size, a: &dyn DemosaicAlgorithm) -> anyhow::Result<usize> {
-            CpuBackend.working_bytes(s, a)
-        }
-        fn try_filter_hot_pixels(
-            &self,
-            input: &BayerImage<Linear>,
-            s: Settings,
-        ) -> anyhow::Result<Option<Plane>> {
-            assert!(
-                rayon::current_thread_index().is_none(),
-                "device serialization must wait outside the shared worker pool"
-            );
-            self.0.fetch_add(1, Ordering::SeqCst);
-            hot_pixels::filter(input, s).map(Some)
-        }
-        fn demosaic(
-            &self,
-            a: &dyn DemosaicAlgorithm,
-            i: &BayerImage<Interpolation>,
-        ) -> anyhow::Result<RgbImage<Interpolation>> {
-            CpuBackend.demosaic(a, i)
-        }
-    }
     struct Observe {
         expected: Vec<f32>,
         clipping: [f32; 3],
@@ -274,7 +243,6 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         .unwrap()
         .levels;
     let calls = Arc::new(AtomicUsize::new(0));
-    let backend = Backend(AtomicUsize::new(0));
     let options = DevelopOptions {
         hot_pixels: Some(Settings::default()),
         white_balance: WhiteBalance::None,
@@ -293,7 +261,7 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         &options,
         &ExrSettings::default(),
         &scheduling::ScheduleOptions::default(),
-        &backend,
+        &vkraw_core::backend::CpuBackend,
     )
     .unwrap();
     assert!(
@@ -301,6 +269,5 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         "{:?}",
         report.frames[0].result
     );
-    assert_eq!(backend.0.load(Ordering::SeqCst), 1);
     assert!(calls.load(Ordering::SeqCst) >= 2);
 }

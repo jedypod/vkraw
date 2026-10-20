@@ -1,7 +1,6 @@
 //! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari_green;
-mod hot_pixels;
 mod laplacian;
 mod memory;
 mod mhc;
@@ -58,7 +57,6 @@ pub struct VulkanBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
-    hot_pixels_pipeline: OnceLock<hot_pixels::Pipeline>,
     basic: OnceLock<shader::BasicPipelines>,
     transfer: Mutex<HashMap<vkraw_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: OnceLock<mlri::MlriPipelines>,
@@ -207,7 +205,6 @@ impl VulkanBackend {
             device,
             queue,
             layout,
-            hot_pixels_pipeline: OnceLock::new(),
             basic,
             transfer: Mutex::new(HashMap::new()),
             mlri,
@@ -766,17 +763,6 @@ impl VulkanBackend {
     }
 }
 impl ComputeBackend for VulkanBackend {
-    fn hot_pixel_bytes_per_pixel(&self) -> usize {
-        28
-    }
-    fn try_filter_hot_pixels(
-        &self,
-        input: &BayerImage<Linear>,
-        settings: vkraw_core::hot_pixels::Settings,
-    ) -> Result<Option<Plane>> {
-        self.hot_pixels_device(input, settings)
-    }
-
     fn solve_laplacian(
         &self,
         system: &vkraw_core::laplacian::Hierarchy,
@@ -1072,9 +1058,6 @@ impl Default for AutoBackend {
     }
 }
 impl ComputeBackend for AutoBackend {
-    // Keep sensor cleanup on the CPU in auto mode: clipping analysis needs
-    // the host plane next, so a GPU prepass adds an upload and readback. The
-    // explicit Vulkan backend provides the device implementation when desired.
     fn solve_laplacian(
         &self,
         system: &vkraw_core::laplacian::Hierarchy,
