@@ -352,7 +352,7 @@ fn limited_backend<'b>(
         half_tiles: half_tiles(options, settings)
             .then(|| allowance(Output::HalfTiles))
             .transpose()?,
-        transfer: options.cfa.is_none().then_some(options.demosaic_transfer),
+        transfer: options.cfa.is_none().then(|| options.transfer()),
     })
 }
 
@@ -428,7 +428,7 @@ fn host_bytes(
             } else {
                 0
             },
-            options.demosaic_transfer.scratch_bytes_per_pixel(),
+            options.transfer().scratch_bytes_per_pixel(),
         )
     };
     let frame_buffers = output.frame_buffers(size)?;

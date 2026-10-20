@@ -1050,7 +1050,7 @@ mod tests {
         };
         assert_eq!(
             choices("algorithm"),
-            ["dwi", "gdwi", "mlri", "mhc", "ri", "ari"]
+            ["dwi", "gdwi", "mlri", "mhc", "ri", "ari", "half"]
         );
         assert_eq!(choices("highlight"), ["rhi", "gainmatch", "off"]);
         assert_eq!(choices("demosaic-transfer"), ["srgb", "linear"]);

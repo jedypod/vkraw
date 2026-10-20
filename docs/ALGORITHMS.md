@@ -129,12 +129,26 @@ Facciolo, "A Mathematical Analysis and Implementation of Residual Interpolation
 Demosaicking Algorithms," IPOL, 2021.
 [Analysis and code](https://www.ipol.im/pub/art/2021/358/).
 
+## half — Half-size Bayer blocks
+
+Each 2×2 Bayer block becomes one output pixel: its red and blue photosites
+and the mean of its two greens, in scene-linear values (the interpolation
+transfer is bypassed). Nothing is interpolated, so it is the fastest method
+and never invents detail or colour fringes, but the EXR is half the width and
+height of the sensor (rounded up; an odd last row or column reuses the
+same-colour photosite two sites back). Crops are rounded outward to whole
+blocks and the EXR records `output-scale` = 1/2. It runs on the CPU at about
+memory speed and is never tiled. Useful for previews, proxies and dailies.
+
+Source: [vkdt half-size demosaic](https://github.com/hanatos/vkdt/blob/master/src/pipe/modules/demosaic/halfsize.comp) (Bayer branch).
+
 ## Choosing and comparing
 
 Start with dwi. Try gdwi around oblique edges, and compare ri, mlri and ari
 on difficult detail. Use mhc as a compact fixed-filter baseline. These are
 qualitative tradeoffs, not measured speed or quality rankings. Runtime depends
-on image size, CPU/GPU, memory caps and tiling. All six support CPU and Vulkan.
+on image size, CPU/GPU, memory caps and tiling. The seven full-resolution
+methods support CPU and Vulkan; use half when a half-resolution image is enough.
 
 Inspect fabric, foliage, thin lines and high-contrast edges at 100% in the same
 color-managed viewer. Look for false colors, zippering (alternating edge pixels),

@@ -835,7 +835,7 @@ fn develop_frame(
         inner: backend,
         workspace_limit,
         half_tiles,
-        transfer: options.cfa.is_none().then_some(options.demosaic_transfer),
+        transfer: options.cfa.is_none().then(|| options.transfer()),
     };
     let developed = shared.pool().install(|| match (frame, highlights) {
         (raw::Decoded::Bayer(frame), Some(highlights)) => develop::develop_prepared(

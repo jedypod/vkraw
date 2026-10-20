@@ -22,8 +22,9 @@ fn table(text: &str, header: &str) -> Vec<Vec<String>> {
         })
         .collect()
 }
-fn number(cell: &str) -> usize {
-    cell.trim_end_matches(" px").parse().unwrap()
+/// A number, or None for "—".
+fn number(cell: &str) -> Option<usize> {
+    (cell != "—").then(|| cell.trim_end_matches(" px").parse().unwrap())
 }
 
 #[test]
@@ -36,15 +37,15 @@ fn tiling_table_matches_every_descriptor() {
             .iter()
             .find(|row| row[0].eq_ignore_ascii_case(algorithm.name()))
             .unwrap_or_else(|| panic!("TILING.md lacks {}", algorithm.name()));
-        assert_eq!(Some(number(&row[1])), d.halo, "{} halo", algorithm.name());
+        assert_eq!(number(&row[1]), d.halo, "{} halo", algorithm.name());
         assert_eq!(
             number(&row[2]),
-            d.scratch_bytes_per_pixel,
+            Some(d.scratch_bytes_per_pixel),
             "{} scratch",
             algorithm.name()
         );
         assert_eq!(
-            Some(number(&row[3])),
+            number(&row[3]),
             d.device.map(|device| device.bytes_per_pixel),
             "{} device bytes",
             algorithm.name()
@@ -62,7 +63,7 @@ fn architecture_halo_table_matches_every_descriptor() {
             .find(|row| row[0] == algorithm.name())
             .unwrap_or_else(|| panic!("ARCHITECTURE.md lacks {}", algorithm.name()));
         assert_eq!(
-            Some(number(&row[1])),
+            number(&row[1]),
             algorithm.descriptor().halo,
             "{}",
             algorithm.name()

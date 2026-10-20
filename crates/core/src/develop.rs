@@ -126,6 +126,17 @@ pub struct DevelopOptions {
     /// How the recorded orientation is applied at decode.
     pub orient: OrientOptions,
 }
+impl DevelopOptions {
+    /// The interpolation transfer frames are demosaiced through: the selected
+    /// one, or linear for algorithms that must see scene-linear samples.
+    pub fn transfer(&self) -> &'static dyn DemosaicTransfer {
+        if self.algorithm.descriptor().linear {
+            &transfer::LINEAR
+        } else {
+            self.demosaic_transfer
+        }
+    }
+}
 impl Default for DevelopOptions {
     fn default() -> Self {
         Self {
@@ -491,7 +502,7 @@ pub(crate) fn develop_prepared(
         backend.try_develop(
             options.algorithm,
             &frame.mosaic,
-            options.demosaic_transfer,
+            options.transfer(),
             &pixel_color,
             sample_type,
         )?
@@ -509,18 +520,16 @@ pub(crate) fn develop_prepared(
             start.elapsed(),
             Duration::ZERO,
         )
-    } else if let Some(mut rgb) = backend.try_demosaic_with_transfer(
-        options.algorithm,
-        &frame.mosaic,
-        options.demosaic_transfer,
-    )? {
+    } else if let Some(mut rgb) =
+        backend.try_demosaic_with_transfer(options.algorithm, &frame.mosaic, options.transfer())?
+    {
         drop(frame.mosaic);
         let demosaic_time = start.elapsed();
         let start = Instant::now();
         crate::color::processing::apply(&mut rgb, gains, clipping, pixel_highlight, matrix)?;
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     } else {
-        let encoded = transfer::encode_bayer(frame.mosaic, options.demosaic_transfer);
+        let encoded = transfer::encode_bayer(frame.mosaic, options.transfer());
         let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
         drop(encoded);
         let demosaic_time = start.elapsed();
@@ -528,9 +537,9 @@ pub(crate) fn develop_prepared(
         // inverse transfer joins the colour traversal when it can.
         let start = Instant::now();
         let rgb = if pixel_highlight.rgb_identity() {
-            pixel_color.apply_encoded(encoded_rgb, options.demosaic_transfer)?
+            pixel_color.apply_encoded(encoded_rgb, options.transfer())?
         } else {
-            let mut rgb = transfer::decode_rgb(encoded_rgb, options.demosaic_transfer);
+            let mut rgb = transfer::decode_rgb(encoded_rgb, options.transfer());
             crate::color::processing::apply(&mut rgb, gains, clipping, pixel_highlight, matrix)?;
             rgb
         };
@@ -546,11 +555,21 @@ pub(crate) fn develop_prepared(
         ("camera/make", frame.metadata.make),
         ("camera/model", frame.metadata.model),
         ("algorithm", options.algorithm.name().into()),
-        ("backend", backend.name().into()),
-        ("demosaic-transfer", options.demosaic_transfer.name().into()),
+        (
+            "backend",
+            // An algorithm without a device implementation always ran on the
+            // CPU, even when the GPU stays enabled for other frames.
+            if options.algorithm.descriptor().device.is_some() {
+                backend.name()
+            } else {
+                "cpu"
+            }
+            .into(),
+        ),
+        ("demosaic-transfer", options.transfer().name().into()),
         (
             "demosaic-transfer-revision",
-            options.demosaic_transfer.revision().to_string(),
+            options.transfer().revision().to_string(),
         ),
         ("demosaic-transfer-precision", "float32".into()),
         ("output-transfer", "linear".into()),
@@ -618,9 +637,13 @@ pub(crate) fn develop_prepared(
             metadata.insert("output-gamut_primaries".into(), numbers(primaries));
         }
     }
+    let scale = options.algorithm.descriptor().downsample;
+    if scale > 1 {
+        metadata.insert("output-scale".into(), format!("1/{scale}"));
+    }
     Ok(DevelopedFrame {
         pixels,
-        crop,
+        crop: downsampled(crop, scale),
         applied_orientation: frame.applied_orientation,
         metadata,
         output_gamut: options.gamut.clone().or(color.camera_gamut),
@@ -790,6 +813,17 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
     })
 }
 
+/// `crop` in the pixels of an output downsampled by `scale`: every output
+/// pixel any of whose source block lies inside the crop.
+fn downsampled(crop: Rect, scale: usize) -> Rect {
+    let (x, y) = (crop.x / scale, crop.y / scale);
+    Rect {
+        x,
+        y,
+        width: (crop.x + crop.width).div_ceil(scale) - x,
+        height: (crop.y + crop.height).div_ceil(scale) - y,
+    }
+}
 fn output_crop(mode: CropMode, size: Size, active: Rect, default: Rect) -> Result<Rect> {
     let crop = match mode {
         CropMode::Full => Rect::full(size),

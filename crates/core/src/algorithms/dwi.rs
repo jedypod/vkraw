@@ -32,6 +32,8 @@ impl DemosaicAlgorithm for Dwi {
                 fixed_bytes: 16,
                 padding: None,
             }),
+            downsample: 1,
+            linear: false,
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {

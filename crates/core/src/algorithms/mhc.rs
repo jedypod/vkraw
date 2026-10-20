@@ -31,6 +31,8 @@ impl DemosaicAlgorithm for Mhc {
                 fixed_bytes: 24,
                 padding: None,
             }),
+            downsample: 1,
+            linear: false,
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
