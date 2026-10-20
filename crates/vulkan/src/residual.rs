@@ -90,6 +90,7 @@ impl ResidualPipelines {
     }
     pub(crate) fn execute<D>(
         &self,
+        state: &crate::State,
         backend: &VulkanBackend,
         input: &BayerImage<D>,
         bytes: u64,
@@ -224,17 +225,20 @@ impl ResidualPipelines {
             }
         }
         let uniform = backend.workspace_upload(
+            state,
             "RI/ARI uniform arena",
             bytemuck::cast_slice(&parameters),
             wgpu::BufferUsages::UNIFORM,
         );
         let mosaic = backend.workspace_upload(
+            state,
             "RI/ARI Bayer",
             bytemuck::cast_slice(input.samples()),
             wgpu::BufferUsages::STORAGE,
         );
         let buffer = |label, length| {
             backend.workspace_buffer(
+                state,
                 label,
                 length,
                 wgpu::BufferUsages::STORAGE
@@ -242,7 +246,7 @@ impl ResidualPipelines {
                     | wgpu::BufferUsages::COPY_DST,
             )
         };
-        let state = buffer("RI/ARI state", bytes * 2);
+        let state_buffer = buffer("RI/ARI state", bytes * 2);
         let padded = (size.width as u64 + 6) * (size.height as u64 + 6) * 16;
         let estimates = buffer("RI/ARI estimates", if ari { padded } else { bytes * 4 });
         let scratch: [wgpu::Buffer; 8] = std::array::from_fn(|i| {
@@ -282,15 +286,18 @@ impl ResidualPipelines {
                     size: NonZeroU64::new(48),
                 }),
             });
-            backend.workspace_group(&wgpu::BindGroupDescriptor {
-                label: Some("RI/ARI frame"),
-                layout: &self.layout,
-                entries: &entries,
-            })
+            backend.workspace_group(
+                state,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("RI/ARI frame"),
+                    layout: &self.layout,
+                    entries: &entries,
+                },
+            )
         };
         let filters = group([
             &mosaic,
-            &state,
+            &state_buffer,
             &scratch[0],
             &scratch[1],
             &scratch[2],
@@ -300,7 +307,7 @@ impl ResidualPipelines {
         ]);
         let evaluation = group([
             &mosaic,
-            &state,
+            &state_buffer,
             &scratch[0],
             &scratch[1],
             &scratch[2],
@@ -313,7 +320,7 @@ impl ResidualPipelines {
             .map(|out| {
                 group([
                     &mosaic,
-                    &state,
+                    &state_buffer,
                     &estimates,
                     ri_differences.as_ref().unwrap_or(&scratch[2]),
                     if ari { &scratch[3] } else { &scratch[4] },
@@ -330,7 +337,7 @@ impl ResidualPipelines {
                 .map(|out| {
                     group([
                         &mosaic,
-                        &state,
+                        &state_buffer,
                         &estimates,
                         &scratch[4],
                         &scratch[3],
@@ -353,15 +360,16 @@ impl ResidualPipelines {
         let paired_groups = paired.map(|p| {
             p.groups(
                 backend,
+                state,
                 &uniform,
-                &state,
+                &state_buffer,
                 laps.as_ref().unwrap(),
                 &scratch,
                 &estimates,
             )
         });
         backend.begin_profiled_encoder(&mut encoder);
-        backend.forward_transfer(&mut encoder, &mosaic, size, tail.transfer);
+        backend.forward_transfer(state, &mut encoder, &mosaic, size, tail.transfer);
         if ari {
             encoder.clear_buffer(&accumulation, 0, Some(bytes * 4));
         }
@@ -460,12 +468,13 @@ impl ResidualPipelines {
                 .get_or_init(|| super::ari::ChromaPipelines::new(device));
             backend.record_profile_allocation(allocating);
             chroma.encode(
+                state,
                 backend,
                 &mut encoder,
                 super::ari::Frame {
                     raw: &mosaic,
                     green: &rgb[1],
-                    base: &state,
+                    base: &state_buffer,
                     state: &scratch[7],
                     estimates: &estimates,
                     scratch: &scratch,
@@ -478,6 +487,13 @@ impl ResidualPipelines {
                 base,
             );
         }
-        backend.read_rgb(encoder, [&rgb[0], &rgb[1], &rgb[2]], size, bytes, tail)
+        backend.read_rgb(
+            state,
+            encoder,
+            [&rgb[0], &rgb[1], &rgb[2]],
+            size,
+            bytes,
+            tail,
+        )
     }
 }

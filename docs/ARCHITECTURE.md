@@ -557,9 +557,11 @@ flowchart TB
 processed numbers with only exposure and a simple gamma applied.
 
 - **Previews share the batch's resources.** A preview goes through the same
-  memory admission and the same develop gate as batch frames. When both are
-  waiting, they take turns, so a long batch cannot starve the viewer and the
-  viewer cannot push memory past your limit.
+  memory admission and the same development slot as batch frames. When both
+  are waiting, they take turns, so a long batch cannot starve the viewer and
+  the viewer cannot push memory past your limit. A turn owns the shared
+  workspace and the GPU for its whole development; inside, the GPU has a single
+  lock, so there is no lock order that could deadlock.
 - **Superseded previews are dropped.** If you change a setting while a preview
   is pending, the older request is replaced instead of queuing behind it.
 - **Display is separate.** Exposure, gamma and channel view only redraw the

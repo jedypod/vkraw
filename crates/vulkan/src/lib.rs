@@ -20,7 +20,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -53,6 +53,25 @@ impl Readback {
     }
 }
 
+/// Device storage retained between executions, behind [`VulkanBackend`]'s
+/// single lock.
+#[derive(Default)]
+pub(crate) struct DeviceState {
+    pub workspace: workspace::Workspace,
+    /// Pooled Laplacian solve buffers, counted as retained device storage.
+    pub laplacian: Option<laplacian::Pool>,
+    /// The retained MHC frame.
+    pub mhc: Option<mhc::Frame>,
+}
+/// The device state as seen by the holder of the device lock: kernels share
+/// it through closures and each helper borrows it only for its own call.
+pub(crate) type State = std::cell::RefCell<DeviceState>;
+impl DeviceState {
+    fn retained(&self) -> usize {
+        self.workspace.reserved + self.laplacian.as_ref().map_or(0, laplacian::Pool::bytes)
+    }
+}
+
 pub struct VulkanBackend {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -63,16 +82,17 @@ pub struct VulkanBackend {
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
-    /// Pooled Laplacian solve buffers, counted as retained device storage.
-    laplacian: Mutex<Option<laplacian::Pool>>,
-    mhc_workspace: Mutex<Option<mhc::Frame>>,
+    /// The one device lock: everything a device execution owns. Holding it
+    /// serializes executions, so there is no lock order to get wrong.
+    state: Mutex<State>,
+    /// Retained device bytes, mirrored from `state` whenever they change, so
+    /// cache accounting never waits for a running execution.
+    retained: AtomicUsize,
     adapter_name: String,
-    serial: Mutex<()>,
     profiling: bool,
     memory_limit: Option<usize>,
     memory_policy: vkraw_core::memory::MemoryPolicy,
     memory: memory::DeviceMemory,
-    workspace: Mutex<workspace::Workspace>,
     profile_frame: Mutex<Option<profile::Frame>>,
     last_profile: Mutex<Option<BenchmarkProfile>>,
 }
@@ -211,13 +231,11 @@ impl VulkanBackend {
             residual: OnceLock::new(),
             output: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
-            laplacian: Mutex::new(None),
-            mhc_workspace: Mutex::new(None),
+            state: Mutex::new(State::default()),
+            retained: AtomicUsize::new(0),
             memory: memory::DeviceMemory::new(&info),
             memory_policy: Default::default(),
-            workspace: Mutex::new(workspace::Workspace::default()),
             adapter_name: info.name,
-            serial: Mutex::new(()),
             profiling,
             memory_limit: None,
             profile_frame: Mutex::new(None),
@@ -275,19 +293,27 @@ impl VulkanBackend {
             }
         }
     }
-    fn workspace_buffer(&self, label: &str, bytes: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        self.workspace
-            .lock()
-            .expect("workspace lock")
+    fn workspace_buffer(
+        &self,
+        state: &State,
+        label: &str,
+        bytes: u64,
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        state
+            .borrow_mut()
+            .workspace
             .buffer(&self.device, label, bytes, usage)
     }
     fn workspace_upload(
         &self,
+        state: &State,
         label: &str,
         data: &[u8],
         usage: wgpu::BufferUsages,
     ) -> wgpu::Buffer {
         let buffer = self.workspace_buffer(
+            state,
             label,
             data.len() as u64,
             usage | wgpu::BufferUsages::COPY_DST,
@@ -295,16 +321,28 @@ impl VulkanBackend {
         self.queue.write_buffer(&buffer, 0, data);
         buffer
     }
-    fn workspace_group(&self, descriptor: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
-        self.workspace
-            .lock()
-            .expect("workspace lock")
-            .group(&self.device, descriptor)
+    fn workspace_group(
+        &self,
+        state: &State,
+        descriptor: &wgpu::BindGroupDescriptor<'_>,
+    ) -> wgpu::BindGroup {
+        state.borrow_mut().workspace.group(&self.device, descriptor)
     }
-    fn discard_workspace(&self) {
-        self.release_mhc_workspace();
-        *self.workspace.lock().expect("workspace lock") = Default::default();
-        *self.laplacian.lock().expect("laplacian pool lock") = None;
+    /// The device lock, recovering from a panicked holder: a discarded or
+    /// partly built workspace is safe to reuse or rebuild.
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// Mirror the retained bytes for lock-free cache accounting.
+    fn publish(&self, state: &State) {
+        self.retained
+            .store(state.borrow().retained(), Ordering::Relaxed);
+    }
+    fn discard_workspace(&self, state: &State) {
+        state.replace(DeviceState::default());
+        self.publish(state);
         // Completed submissions can leave resource destruction deferred.
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
@@ -318,17 +356,7 @@ impl VulkanBackend {
         }
     }
     fn retained_bytes(&self) -> usize {
-        // Drop each guard before taking the other: highlight solves own the
-        // Laplacian pool while reading the demosaic workspace. A single sum
-        // expression would keep the workspace guard alive across both reads.
-        let workspace = self.workspace.lock().expect("workspace lock").reserved;
-        let laplacian = self
-            .laplacian
-            .lock()
-            .expect("laplacian pool lock")
-            .as_ref()
-            .map_or(0, laplacian::Pool::bytes);
-        workspace + laplacian
+        self.retained.load(Ordering::Relaxed)
     }
     fn validate_size(&self, size: Size) -> Result<u64> {
         let bytes = u64::try_from(size.pixels())?
@@ -392,10 +420,8 @@ impl VulkanBackend {
         color: Option<&PixelColor>,
         half: bool,
     ) -> Result<Readback> {
-        let _serial = self
-            .serial
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Vulkan backend lock poisoned"))?;
+        let guard = self.lock_state();
+        let state: &State = &guard;
         ensure!(
             self.supports(algorithm),
             "GPU algorithm is unavailable: {}",
@@ -403,10 +429,10 @@ impl VulkanBackend {
         );
         let size = input.size();
         if kernel(algorithm) != Some(DeviceKernel::Mhc) {
-            self.release_mhc_workspace();
+            state.borrow_mut().mhc = None;
         }
         let bytes = self.validate_algorithm_size(size, algorithm)?;
-        let retained = self.retained_bytes();
+        let retained = state.borrow().retained();
         let required = device_working_bytes(size, algorithm, self.profiling)?;
         let limit = self
             .memory_limit
@@ -415,7 +441,7 @@ impl VulkanBackend {
             return Err(memory::AdmissionError(required, limit).into());
         }
         if retained > limit {
-            self.discard_workspace();
+            self.discard_workspace(state);
         }
         // Workspace slots are positional: the colour epilogue adds slots and
         // half output allocates different readback slots, so keep each apart.
@@ -424,15 +450,15 @@ impl VulkanBackend {
             Some(padding) => (size.width + 2 * padding.border) * (size.height + 2 * padding.border),
             None => 0,
         };
-        let reused = self.workspace.lock().expect("workspace lock").begin(
-            &key,
-            size.pixels(),
-            extended_pixels,
-            required,
-        );
+        let reused =
+            state
+                .borrow_mut()
+                .workspace
+                .begin(&key, size.pixels(), extended_pixels, required);
         if !reused && kernel(algorithm) == Some(DeviceKernel::Mhc) {
-            self.release_mhc_workspace();
+            state.borrow_mut().mhc = None;
         }
+        self.publish(state);
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
             let mut frame = profile::Frame::new(&self.device);
@@ -446,6 +472,7 @@ impl VulkanBackend {
             let transfer = curve.map(|curve| transfer::Frame {
                 curve,
                 parameters: self.workspace_upload(
+                    state,
                     "demosaic transfer dimensions",
                     bytemuck::cast_slice(&[size.width as u32, size.height as u32, 0u32, 0u32]),
                     wgpu::BufferUsages::UNIFORM,
@@ -457,13 +484,13 @@ impl VulkanBackend {
                 half,
             };
             if kernel(algorithm) == Some(DeviceKernel::Mhc) {
-                return self.execute_mhc(input, bytes, tail);
+                return self.execute_mhc(state, input, bytes, tail);
             }
             if kernel(algorithm) == Some(DeviceKernel::Mlri) {
                 return self
                     .mlri
                     .get_or_init(|| mlri::MlriPipelines::new(&self.device))
-                    .execute(self, input, bytes, tail);
+                    .execute(state, self, input, bytes, tail);
             }
             if matches!(
                 kernel(algorithm),
@@ -474,15 +501,17 @@ impl VulkanBackend {
                     .residual
                     .get_or_init(|| residual::ResidualPipelines::new(&self.device));
                 let ari = kernel(algorithm) == Some(DeviceKernel::Ari);
-                return pipelines.execute(self, input, bytes, ari, tail);
+                return pipelines.execute(state, self, input, bytes, ari, tail);
             }
             let input_buffer = self.workspace_upload(
+                state,
                 "Bayer",
                 bytemuck::cast_slice(input.samples()),
                 wgpu::BufferUsages::STORAGE,
             );
             let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
                 self.workspace_buffer(
+                    state,
                     "demosaic plane",
                     bytes,
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
@@ -499,6 +528,7 @@ impl VulkanBackend {
                 red_origin.1 as u32,
             ];
             let uniform = self.workspace_upload(
+                state,
                 "dimensions and CFA",
                 bytemuck::cast_slice(&parameters),
                 wgpu::BufferUsages::UNIFORM,
@@ -520,18 +550,21 @@ impl VulkanBackend {
                     resource: b.as_entire_binding(),
                 })
                 .collect();
-            let bindings = self.workspace_group(&wgpu::BindGroupDescriptor {
-                label: Some("demosaic frame"),
-                layout: &self.layout,
-                entries: &entries,
-            });
+            let bindings = self.workspace_group(
+                state,
+                &wgpu::BindGroupDescriptor {
+                    label: Some("demosaic frame"),
+                    layout: &self.layout,
+                    entries: &entries,
+                },
+            );
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("demosaic stages"),
                 });
             self.begin_profiled_encoder(&mut encoder);
-            self.forward_transfer(&mut encoder, &input_buffer, size, tail.transfer);
+            self.forward_transfer(state, &mut encoder, &input_buffer, size, tail.transfer);
             let pipelines: &[wgpu::ComputePipeline] = {
                 let basic = self
                     .basic
@@ -556,6 +589,7 @@ impl VulkanBackend {
                 );
             }
             self.read_rgb(
+                state,
                 encoder,
                 [&planes[3], &planes[0], &planes[4]],
                 size,
@@ -571,7 +605,8 @@ impl VulkanBackend {
             && let Some(mut frame) = self.profile_frame.lock().expect("profile lock").take()
         {
             frame.profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
-            let workspace = self.workspace.lock().expect("workspace lock");
+            let state = state.borrow();
+            let workspace = &state.workspace;
             frame.profile.allocations = workspace.allocations;
             frame.profile.reuses = workspace.reuses;
             frame.profile.cached_bytes = workspace.reserved;
@@ -580,26 +615,29 @@ impl VulkanBackend {
         // Failed allocations can also invalidate downstream bindings. Keep
         // the typed memory error so tiling can reduce the failed workspace.
         if let Some(e) = memory.or(validation) {
-            self.discard_workspace();
+            self.discard_workspace(state);
             return Err(anyhow::Error::new(e).context("Vulkan execution failed"));
         }
         if operation.is_err() {
-            self.discard_workspace();
+            self.discard_workspace(state);
         }
         operation
     }
     fn read_rgb(
         &self,
+        state: &crate::State,
         encoder: wgpu::CommandEncoder,
         planes: [&wgpu::Buffer; 3],
         size: Size,
         bytes: u64,
         tail: Tail<'_>,
     ) -> Result<Readback> {
-        self.read_rgb_buffer(encoder, planes, size, bytes, None, tail)
+        self.read_rgb_buffer(state, encoder, planes, size, bytes, None, tail)
     }
+    #[allow(clippy::too_many_arguments)]
     fn read_rgb_buffer(
         &self,
+        state: &crate::State,
         mut encoder: wgpu::CommandEncoder,
         planes: [&wgpu::Buffer; 3],
         size: Size,
@@ -609,15 +647,15 @@ impl VulkanBackend {
     ) -> Result<Readback> {
         if let Some(parameters) = tail.transfer {
             for plane in planes {
-                self.dispatch_transfer(&mut encoder, plane, parameters, size, true);
+                self.dispatch_transfer(state, &mut encoder, plane, parameters, size, true);
             }
         }
         let packed = match tail.color {
             Some(color) if tail.half => {
-                Some(self.dispatch_half(&mut encoder, planes, size, color)?)
+                Some(self.dispatch_half(state, &mut encoder, planes, size, color)?)
             }
             Some(color) => {
-                self.dispatch_color(&mut encoder, planes, size, color)?;
+                self.dispatch_color(state, &mut encoder, planes, size, color)?;
                 None
             }
             None => None,
@@ -629,6 +667,7 @@ impl VulkanBackend {
         let allocation = Instant::now();
         let owned = cached.is_none().then(|| {
             self.workspace_buffer(
+                state,
                 "RGB readback",
                 download,
                 wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -856,11 +895,7 @@ impl ComputeBackend for VulkanBackend {
         }
     }
     fn release_workspace(&self) {
-        let _serial = self
-            .serial
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.discard_workspace();
+        self.discard_workspace(&self.lock_state());
     }
     fn validate_frame(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<()> {
         ensure!(
@@ -1370,20 +1405,10 @@ mod tests {
                 gpu.try_develop(algorithm, &input, &SRGB, &color, sample_type)
                     .unwrap()
                     .unwrap();
-                let workspace: u64 = gpu
-                    .workspace
-                    .lock()
-                    .unwrap()
-                    .buffers
-                    .iter()
-                    .map(wgpu::Buffer::size)
-                    .sum();
-                let mhc = gpu
-                    .mhc_workspace
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map_or(0, mhc::Frame::bytes);
+                let held = gpu.lock_state();
+                let held = held.borrow();
+                let workspace: u64 = held.workspace.buffers.iter().map(wgpu::Buffer::size).sum();
+                let mhc = held.mhc.as_ref().map_or(0, mhc::Frame::bytes);
                 let allocated = (workspace + mhc) as usize;
                 // Parameter uniforms may exceed the fixed allowance by a few
                 // bytes; MHC reserves 6 B/px for half output that the
@@ -1933,7 +1958,7 @@ mod tests {
             .unwrap();
             let expected = CpuBackend.demosaic(&MHC, &input).unwrap();
             let actual = gpu.demosaic(&MHC, &input).unwrap();
-            assert!(gpu.mhc_workspace.lock().unwrap().is_some());
+            assert!(gpu.lock_state().borrow().mhc.is_some());
             for (a, b) in actual
                 .planes()
                 .iter()
@@ -1958,13 +1983,13 @@ mod tests {
             );
         }
         gpu.working_bytes(size, &MHC).unwrap();
-        assert!(gpu.mhc_workspace.lock().unwrap().is_some());
+        assert!(gpu.lock_state().borrow().mhc.is_some());
         gpu.release_workspace();
-        assert!(gpu.mhc_workspace.lock().unwrap().is_none());
+        assert!(gpu.lock_state().borrow().mhc.is_none());
         let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.4), BayerPattern::Rggb).unwrap();
         gpu.demosaic(&MHC, &input).unwrap();
         gpu.demosaic(&GDWI, &input).unwrap();
-        assert!(gpu.mhc_workspace.lock().unwrap().is_none());
+        assert!(gpu.lock_state().borrow().mhc.is_none());
     }
     fn test_gpu() -> Option<VulkanBackend> {
         match VulkanBackend::new() {
@@ -1995,15 +2020,18 @@ mod tests {
         // Fresh slots per call: cached bind groups refer to these buffers.
         static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let call = CALLS.fetch_add(1, Ordering::Relaxed);
-        gpu.workspace
-            .lock()
-            .unwrap()
+        let guard = gpu.lock_state();
+        let state: &State = &guard;
+        state
+            .borrow_mut()
+            .workspace
             .begin(&format!("output test {call}"), red.len(), 0, 0);
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let packed = gpu
             .dispatch_half(
+                state,
                 &mut encoder,
                 [&planes[0], &planes[1], &planes[2]],
                 size,
@@ -2304,7 +2332,7 @@ mod tests {
         assert_eq!(auto.name(), "gpu");
     }
     #[test]
-    fn cache_accounting_does_not_hold_workspace_while_waiting_for_laplacian() {
+    fn cache_accounting_never_waits_for_the_device() {
         use std::{sync::mpsc, time::Duration};
         let gpu = match VulkanBackend::new() {
             Ok(g) => g,
@@ -2313,42 +2341,20 @@ mod tests {
                 return;
             }
         };
-        // A highlight solve owns the Laplacian pool before it reads the
-        // demosaic workspace. Concurrent scheduler accounting must leave that
-        // workspace accessible while it waits for the pool.
-        let pool = gpu.laplacian.lock().unwrap();
+        // A highlight solve or demosaic holds the one device lock. The
+        // scheduler's cache accounting must still answer at once, so it can
+        // never take part in a lock cycle with the device's holder.
+        let held = gpu.lock_state();
         std::thread::scope(|scope| {
-            let (started_tx, started_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
             let gpu = &gpu;
-            let reader = scope.spawn(move || {
-                started_tx.send(()).unwrap();
-                gpu.cached_workspace_bytes()
+            scope.spawn(move || {
+                done_tx.send(gpu.cached_workspace_bytes()).unwrap();
             });
-            started_rx.recv().unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_millis(200);
-            let mut workspace_available = true;
-            let mut blocked_since = None;
-            while std::time::Instant::now() < deadline {
-                if gpu.workspace.try_lock().is_ok() {
-                    blocked_since = None;
-                } else {
-                    // A brief lock for the counter read is fine. A lock held
-                    // while waiting for the pool remains unavailable.
-                    let blocked = blocked_since.get_or_insert_with(std::time::Instant::now);
-                    if blocked.elapsed() >= Duration::from_millis(50) {
-                        workspace_available = false;
-                        break;
-                    }
-                }
-                std::thread::yield_now();
-            }
+            let answered = done_rx.recv_timeout(Duration::from_secs(1));
             // Release before asserting so a regression fails without hanging.
-            drop(pool);
-            assert_eq!(reader.join().unwrap(), 0);
-            assert!(
-                workspace_available,
-                "cache accounting blocked the highlight workspace"
-            );
+            drop(held);
+            assert_eq!(answered.expect("cache accounting waited for the device"), 0);
         });
     }
     #[test]
@@ -2380,12 +2386,18 @@ mod tests {
         };
         gpu.demosaic(&DWI, &BayerImage::new(raw.clone(), pattern).unwrap())
             .unwrap();
-        let workspace = gpu.workspace.lock().unwrap().reserved;
+        let reserved = || gpu.lock_state().borrow().workspace.reserved;
+        let workspace = reserved();
         assert!(workspace > 0);
         let first = restore();
-        let pooled = gpu.laplacian.lock().unwrap().as_ref().map(|p| p.bytes());
+        let pooled = gpu
+            .lock_state()
+            .borrow()
+            .laplacian
+            .as_ref()
+            .map(|p| p.bytes());
         assert!(pooled.is_some_and(|b| b > 0));
-        assert_eq!(gpu.workspace.lock().unwrap().reserved, workspace);
+        assert_eq!(reserved(), workspace);
         assert_eq!(gpu.cached_workspace_bytes(), workspace + pooled.unwrap());
         // Pooled buffers produce the same bits as freshly allocated ones.
         assert_eq!(restore(), first);

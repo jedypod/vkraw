@@ -42,6 +42,7 @@ pub(crate) fn stage_layout(device: &Device, read_only: &[bool]) -> BindGroupLayo
 }
 pub(crate) fn group(
     backend: &crate::VulkanBackend,
+    state: &crate::State,
     layout: &BindGroupLayout,
     uniform: &Buffer,
     buffers: &[&Buffer],
@@ -62,11 +63,14 @@ pub(crate) fn group(
             size: NonZeroU64::new(48),
         }),
     });
-    backend.workspace_group(&wgpu::BindGroupDescriptor {
-        label: Some("ARI stage"),
-        layout,
-        entries: &entries,
-    })
+    backend.workspace_group(
+        state,
+        &wgpu::BindGroupDescriptor {
+            label: Some("ARI stage"),
+            layout,
+            entries: &entries,
+        },
+    )
 }
 impl GreenFilters {
     pub fn new(device: &Device) -> Self {
@@ -128,9 +132,11 @@ impl GreenFilters {
         });
         Self { layouts, pipelines }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn groups(
         &self,
         backend: &crate::VulkanBackend,
+        device_state: &crate::State,
         uniform: &Buffer,
         state: &Buffer,
         lap: &Buffer,
@@ -175,6 +181,14 @@ impl GreenFilters {
             ],
             vec![state, lap],
         ];
-        std::array::from_fn(|i| group(backend, &self.layouts[i], uniform, &buffers[i]))
+        std::array::from_fn(|i| {
+            group(
+                backend,
+                device_state,
+                &self.layouts[i],
+                uniform,
+                &buffers[i],
+            )
+        })
     }
 }

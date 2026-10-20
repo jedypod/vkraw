@@ -145,6 +145,7 @@ impl super::VulkanBackend {
     /// output planes.
     pub(crate) fn dispatch_color(
         &self,
+        state: &crate::State,
         encoder: &mut wgpu::CommandEncoder,
         planes: [&wgpu::Buffer; 3],
         size: Size,
@@ -168,6 +169,7 @@ impl super::VulkanBackend {
             matrix: color.matrix.map(row),
         };
         let uniform = self.workspace_upload(
+            state,
             "float output parameters",
             bytemuck::bytes_of(&params),
             wgpu::BufferUsages::UNIFORM,
@@ -181,11 +183,14 @@ impl super::VulkanBackend {
                 resource: b.as_entire_binding(),
             })
             .collect();
-        let bindings = self.workspace_group(&wgpu::BindGroupDescriptor {
-            label: Some("float output"),
-            layout: &pipelines.color_layout,
-            entries: &entries,
-        });
+        let bindings = self.workspace_group(
+            state,
+            &wgpu::BindGroupDescriptor {
+                label: Some("float output"),
+                layout: &pipelines.color_layout,
+                entries: &entries,
+            },
+        );
         let stage = self.profile_stage_started(encoder, || "output/float".into());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -203,6 +208,7 @@ impl super::VulkanBackend {
     /// the packed buffer; its first word must be zero before the dispatch.
     pub(crate) fn dispatch_half(
         &self,
+        state: &crate::State,
         encoder: &mut wgpu::CommandEncoder,
         planes: [&wgpu::Buffer; 3],
         size: Size,
@@ -228,11 +234,13 @@ impl super::VulkanBackend {
             matrix: color.matrix.map(row),
         };
         let uniform = self.workspace_upload(
+            state,
             "half output parameters",
             bytemuck::bytes_of(&params),
             wgpu::BufferUsages::UNIFORM,
         );
         let packed = self.workspace_buffer(
+            state,
             "half RGB",
             packed_bytes(size),
             wgpu::BufferUsages::STORAGE
@@ -248,11 +256,14 @@ impl super::VulkanBackend {
                 resource: b.as_entire_binding(),
             })
             .collect();
-        let bindings = self.workspace_group(&wgpu::BindGroupDescriptor {
-            label: Some("half output"),
-            layout: &pipelines.layout,
-            entries: &entries,
-        });
+        let bindings = self.workspace_group(
+            state,
+            &wgpu::BindGroupDescriptor {
+                label: Some("half output"),
+                layout: &pipelines.layout,
+                entries: &entries,
+            },
+        );
         encoder.clear_buffer(&packed, 0, Some(4));
         let stage = self.profile_stage_started(encoder, || "output/half".into());
         {

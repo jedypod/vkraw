@@ -41,17 +41,19 @@ impl Pipelines {
 impl super::VulkanBackend {
     pub(crate) fn forward_transfer(
         &self,
+        state: &crate::State,
         encoder: &mut wgpu::CommandEncoder,
         data: &wgpu::Buffer,
         size: vkraw_core::image::Size,
         parameters: Option<&Frame>,
     ) {
         if let Some(parameters) = parameters {
-            self.dispatch_transfer(encoder, data, parameters, size, false);
+            self.dispatch_transfer(state, encoder, data, parameters, size, false);
         }
     }
     pub(crate) fn dispatch_transfer(
         &self,
+        state: &crate::State,
         encoder: &mut wgpu::CommandEncoder,
         data: &wgpu::Buffer,
         parameters: &Frame,
@@ -66,20 +68,23 @@ impl super::VulkanBackend {
             .entry(parameters.curve)
             .or_insert_with(|| Arc::new(Pipelines::new(&self.device, parameters.curve)))
             .clone();
-        let bindings = self.workspace_group(&wgpu::BindGroupDescriptor {
-            label: Some("demosaic transfer"),
-            layout: &pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: data.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: parameters.parameters.as_entire_binding(),
-                },
-            ],
-        });
+        let bindings = self.workspace_group(
+            state,
+            &wgpu::BindGroupDescriptor {
+                label: Some("demosaic transfer"),
+                layout: &pipelines.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: data.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: parameters.parameters.as_entire_binding(),
+                    },
+                ],
+            },
+        );
         self.record_profile_allocation(allocation);
         let stage = self.profile_stage_started(encoder, || {
             format!(

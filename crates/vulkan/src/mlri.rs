@@ -66,6 +66,7 @@ pub(super) fn pipelines<const N: usize>(
 }
 fn group(
     backend: &VulkanBackend,
+    state: &crate::State,
     layout: &wgpu::BindGroupLayout,
     buffers: &[&wgpu::Buffer],
 ) -> wgpu::BindGroup {
@@ -77,11 +78,14 @@ fn group(
             resource: buffer.as_entire_binding(),
         })
         .collect();
-    backend.workspace_group(&wgpu::BindGroupDescriptor {
-        label: Some("MLRI stage"),
-        layout,
-        entries: &entries,
-    })
+    backend.workspace_group(
+        state,
+        &wgpu::BindGroupDescriptor {
+            label: Some("MLRI stage"),
+            layout,
+            entries: &entries,
+        },
+    )
 }
 fn dispatch(
     encoder: &mut wgpu::CommandEncoder,
@@ -144,6 +148,7 @@ impl MlriPipelines {
     }
     pub(crate) fn execute<D>(
         &self,
+        state: &crate::State,
         backend: &VulkanBackend,
         input: &BayerImage<D>,
         bytes: u64,
@@ -153,12 +158,14 @@ impl MlriPipelines {
         let width = size.width as u32;
         let height = size.height as u32;
         let mosaic = backend.workspace_upload(
+            state,
             "MLRI Bayer",
             bytemuck::cast_slice(input.samples()),
             wgpu::BufferUsages::STORAGE,
         );
         let buffer = |multiple| {
             backend.workspace_buffer(
+                state,
                 "MLRI scratch",
                 bytes * multiple,
                 wgpu::BufferUsages::STORAGE
@@ -181,6 +188,7 @@ impl MlriPipelines {
             .unwrap();
         let uniform = |direction, color, sample_green, radius| {
             backend.workspace_upload(
+                state,
                 "MLRI parameters",
                 bytemuck::cast_slice(&[
                     width,
@@ -201,7 +209,7 @@ impl MlriPipelines {
                 label: Some("MLRI stages"),
             });
         backend.begin_profiled_encoder(&mut encoder);
-        backend.forward_transfer(&mut encoder, &mosaic, size, tail.transfer);
+        backend.forward_transfer(state, &mut encoder, &mosaic, size, tail.transfer);
         let filter = |encoder: &mut wgpu::CommandEncoder,
                       direction,
                       color,
@@ -212,6 +220,7 @@ impl MlriPipelines {
             let uniform = uniform(direction, color, sample_green, radius);
             let bindings = group(
                 backend,
+                state,
                 &self.filter_layout,
                 &[
                     &mosaic,
@@ -247,6 +256,7 @@ impl MlriPipelines {
             let uniform = uniform(direction, 0, 0, 3);
             let bindings = group(
                 backend,
+                state,
                 &self.finish_layout,
                 &[
                     &mosaic,
@@ -265,6 +275,7 @@ impl MlriPipelines {
         let parameters = uniform(0, 0, 0, 3);
         let bindings = group(
             backend,
+            state,
             &self.finish_layout,
             &[
                 &mosaic,
@@ -285,6 +296,7 @@ impl MlriPipelines {
             let uniform = uniform(2, color, 0, 5);
             let bindings = group(
                 backend,
+                state,
                 &self.finish_layout,
                 &[
                     &mosaic,
@@ -299,6 +311,6 @@ impl MlriPipelines {
             backend.record_profile_allocation(allocating);
             dispatch(&mut encoder, &self.finish[3], &bindings, width, height);
         }
-        backend.read_rgb(encoder, [&red, &green, &blue], size, bytes, tail)
+        backend.read_rgb(state, encoder, [&red, &green, &blue], size, bytes, tail)
     }
 }

@@ -30,7 +30,10 @@ fn paired_flat_guide_statistics() {
             values.extend([hi, (moment - f64::from(hi)) as f32]);
         }
     }
+    let guard = gpu.lock_state();
+    let state: &crate::State = &guard;
     let input = gpu.workspace_upload(
+        state,
         "paired moments",
         bytemuck::cast_slice(&values),
         wgpu::BufferUsages::STORAGE,
@@ -43,6 +46,7 @@ fn paired_flat_guide_statistics() {
         mapped_at_creation: false,
     });
     let parameters = gpu.workspace_upload(
+        state,
         "paired parameters",
         bytemuck::cast_slice(&[128_u32, 0, 0, 0]),
         wgpu::BufferUsages::UNIFORM,

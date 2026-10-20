@@ -556,10 +556,13 @@ enum Message {
     Stage(usize, Stage),
     Done(FrameReport),
 }
-/// Serializes development by batch and preview work that share one backend
-/// and its processing workspace.
+/// The one development slot: batch frames and previews take turns in it,
+/// alternating when both wait, and a turn owns the shared processing
+/// workspace and the compute device for its whole development. Device
+/// backends keep a single internal lock that a turn's development is the only
+/// contender for. Waits for a turn can be cancelled.
 #[derive(Default)]
-pub struct DevelopGate {
+pub struct DevelopSlot {
     state: Mutex<GateState>,
     changed: Condvar,
 }
@@ -570,11 +573,12 @@ struct GateState {
     preview_waiting: usize,
     last_preview: bool,
 }
-pub struct GateGuard<'a> {
-    gate: &'a DevelopGate,
+/// A development turn; dropping it hands the slot to the next waiter.
+pub struct DevelopTurn<'a> {
+    slot: &'a DevelopSlot,
 }
-impl DevelopGate {
-    pub fn enter(&self, priority: Priority, cancel: &AtomicBool) -> Result<GateGuard<'_>> {
+impl DevelopSlot {
+    pub fn enter(&self, priority: Priority, cancel: &AtomicBool) -> Result<DevelopTurn<'_>> {
         let preview = priority == Priority::Preview;
         let mut s = self.state.lock().unwrap();
         if preview {
@@ -611,13 +615,13 @@ impl DevelopGate {
         }
         self.changed.notify_all();
         ensure!(entered, "cancelled");
-        Ok(GateGuard { gate: self })
+        Ok(DevelopTurn { slot: self })
     }
 }
-impl Drop for GateGuard<'_> {
+impl Drop for DevelopTurn<'_> {
     fn drop(&mut self) {
-        self.gate.state.lock().unwrap().busy = false;
-        self.gate.changed.notify_all();
+        self.slot.state.lock().unwrap().busy = false;
+        self.slot.changed.notify_all();
     }
 }
 /// One memory admission, compute pool and development stage shared by
@@ -626,7 +630,7 @@ impl Drop for GateGuard<'_> {
 pub struct SharedResources {
     budget: Arc<Budget>,
     pool: Mutex<(usize, Arc<rayon::ThreadPool>)>,
-    gate: DevelopGate,
+    slot: DevelopSlot,
 }
 impl SharedResources {
     pub fn new(schedule: &ScheduleOptions) -> Result<Self> {
@@ -649,7 +653,7 @@ impl SharedResources {
                 cancel: Arc::new(AtomicBool::new(false)),
             }),
             pool: Mutex::new((schedule.threads, Arc::new(pool))),
-            gate: DevelopGate::default(),
+            slot: DevelopSlot::default(),
         })
     }
     /// Whether these resources implement `schedule`'s limits. An automatic
@@ -815,7 +819,7 @@ fn develop_frame(
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<develop::DevelopedFrame> {
     ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-    let _stage = shared.gate.enter(priority, cancel)?;
+    let _stage = shared.slot.enter(priority, cancel)?;
     on_stage(Stage::Developing);
     let workspace_limit = resources.processing_allowance;
     let half_tiles = resources.half_tile_allowance;

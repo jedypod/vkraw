@@ -81,36 +81,29 @@ impl Frame {
     }
 }
 impl VulkanBackend {
-    pub(crate) fn release_mhc_workspace(&self) {
-        if let Ok(mut cache) = self.mhc_workspace.lock() {
-            cache.take();
-        }
-    }
     pub(crate) fn execute_mhc<D>(
         &self,
+        state: &crate::State,
         input: &BayerImage<D>,
         bytes: u64,
         tail: super::Tail<'_>,
     ) -> Result<super::Readback> {
         let size = input.size();
-        let mut cache = self
-            .mhc_workspace
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MHC cache lock poisoned"))?;
-        if cache
-            .as_ref()
-            .is_some_and(|f| f.size.pixels() < size.pixels())
-        {
-            cache.take();
-        }
-        let reused = cache.is_some();
+        // Take the retained frame out of the device state while it is used;
+        // it is retained again only if this execution succeeds.
+        let cached = state
+            .borrow_mut()
+            .mhc
+            .take()
+            .filter(|f| f.size.pixels() >= size.pixels());
+        let reused = cached.is_some();
         {
             // Eight buffers and one binding group form the retained MHC frame.
-            let mut workspace = self.workspace.lock().expect("workspace lock");
+            let workspace = &mut state.borrow_mut().workspace;
             workspace.allocations += if reused { 0 } else { 9 };
             workspace.reuses += if reused { 9 } else { 0 };
         }
-        let frame = cache.get_or_insert_with(|| Frame::new(self, size, bytes));
+        let frame = cached.unwrap_or_else(|| Frame::new(self, size, bytes));
         self.queue
             .write_buffer(&frame.mosaic, 0, bytemuck::cast_slice(input.samples()));
         let (rx, ry) = (0..2)
@@ -126,7 +119,7 @@ impl VulkanBackend {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("MHC") });
         self.begin_profiled_encoder(&mut encoder);
-        self.forward_transfer(&mut encoder, &frame.mosaic, size, tail.transfer);
+        self.forward_transfer(state, &mut encoder, &frame.mosaic, size, tail.transfer);
         let stage = self.profile_stage_started(&mut encoder, || "mhc/stencil".into());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -145,13 +138,16 @@ impl VulkanBackend {
             );
         }
         self.profile_stage_finished(&mut encoder, stage);
-        self.read_rgb_buffer(
+        let readback = self.read_rgb_buffer(
+            state,
             encoder,
             [&frame.planes[3], &frame.planes[0], &frame.planes[4]],
             size,
             bytes,
             Some(&frame.readback),
             tail,
-        )
+        )?;
+        state.borrow_mut().mhc = Some(frame);
+        Ok(readback)
     }
 }
