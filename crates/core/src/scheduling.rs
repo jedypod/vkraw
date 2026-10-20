@@ -84,6 +84,9 @@ struct State {
     peak_count: usize,
     workspaces: std::collections::BTreeMap<usize, usize>,
     cache_bytes: usize,
+    /// Host bytes charged to retained results. They are already allocated, so
+    /// a live reading of available memory has subtracted them once already.
+    retained: usize,
     /// Requests blocked in admission, by priority.
     batch_waiting: usize,
     preview_waiting: usize,
@@ -185,13 +188,7 @@ impl Lease {
         let mut s = self.budget.state.lock().unwrap();
         loop {
             ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
-            let limit = limits.limit.min(match limits.policy {
-                MemoryPolicy::Fixed(n) => n,
-                MemoryPolicy::Auto => (self.budget.available)()
-                    .map_or(crate::memory::FALLBACK_BYTES, |n| {
-                        crate::memory::headroom(n, 20)
-                    }),
-            });
+            let limit = self.budget.ceiling(limits, &s);
             s.reshare(Some(self.share), Some(resized));
             if s.bytes <= limit {
                 s.peak_bytes = s.peak_bytes.max(s.bytes);
@@ -262,7 +259,10 @@ impl Lease {
         s.reshare(Some(self.share), Some(retained));
         if self.counted {
             s.count -= 1;
+        } else {
+            s.retained -= self.share.host;
         }
+        s.retained += bytes;
         self.share = retained;
         self.counted = false;
         self.budget.changed.notify_all();
@@ -283,6 +283,19 @@ impl Retention {
 impl Budget {
     fn limits(&self) -> Limits {
         *self.limits.lock().unwrap()
+    }
+    /// The ceiling that `s.bytes` is charged against. An automatic policy
+    /// re-reads host memory; retained results are both charged and absent from
+    /// that reading, so they are added back rather than counted twice.
+    /// In-flight leases stay counted twice, since they may not have allocated.
+    fn ceiling(&self, limits: Limits, s: &State) -> usize {
+        limits.limit.min(match limits.policy {
+            MemoryPolicy::Fixed(n) => n,
+            MemoryPolicy::Auto => (self.available)()
+                .map_or(crate::memory::FALLBACK_BYTES, |n| {
+                    crate::memory::headroom(n.saturating_add(s.retained), 20)
+                }),
+        })
     }
     fn set_cache(&self, bytes: usize) {
         let mut s = self.state.lock().unwrap();
@@ -370,13 +383,7 @@ impl Budget {
             }
             // Refresh before commitments. All pending reservations remain charged
             // against this ceiling, so two decoder admissions cannot spend it twice.
-            let available_limit = limits.limit.min(match limits.policy {
-                MemoryPolicy::Fixed(n) => n,
-                MemoryPolicy::Auto => (self.available)()
-                    .map_or(crate::memory::FALLBACK_BYTES, |n| {
-                        crate::memory::headroom(n, 20)
-                    }),
-            });
+            let available_limit = self.ceiling(limits, &s);
             // Exclusive decode uses a ceiling placeholder, not an estimate of
             // the unknown frame. Refresh it after every wait/cache eviction.
             // Known-size requirements remain immutable actual estimates.
@@ -482,6 +489,8 @@ impl Drop for Lease {
         s.reshare(Some(self.share), None);
         if self.counted {
             s.count -= 1;
+        } else {
+            s.retained -= self.share.host;
         }
         if self.exclusive {
             s.exclusive = false;
@@ -1608,6 +1617,30 @@ mod tests {
         drop(t.join().unwrap());
         FREE.store(10, Ordering::SeqCst);
         assert!(b.acquire(30, false).is_err());
+    }
+    #[test]
+    fn automatic_admission_does_not_charge_retained_results_twice() {
+        use std::sync::atomic::AtomicUsize;
+        static FREE: AtomicUsize = AtomicUsize::new(100);
+        let b = Arc::new(Budget {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            limits: Mutex::new(Limits {
+                limit: 1000,
+                inflight: 3,
+                policy: MemoryPolicy::Auto,
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            available: || Some(FREE.load(Ordering::SeqCst)),
+        });
+        let retained = b.acquire(50, false).unwrap().into_retention(50).unwrap();
+        // The host reading now excludes the retained result's allocation.
+        FREE.store(50, Ordering::SeqCst);
+        // Ceiling: 80% of (50 + 50) = 80, of which 50 is charged.
+        drop(b.acquire(30, false).unwrap());
+        assert!(b.acquire(31, false).is_err());
+        drop(retained);
+        assert_eq!(b.state.lock().unwrap().retained, 0);
     }
     #[test]
     fn retained_cache_is_charged_after_output_completion() {
