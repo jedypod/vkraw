@@ -66,7 +66,12 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
         let path = dir.path().join(format!("o{recorded}.DNG"));
         std::fs::write(&path, scene(w, h, recorded)).unwrap();
         let o = Orientation(recorded as u8);
-        for algorithm in algorithms::REGISTRY {
+        // Half-size output is checked on even frames below: on odd frames
+        // its 2x2 blocks do not map onto blocks under rotation.
+        for algorithm in algorithms::REGISTRY
+            .into_iter()
+            .filter(|a| a.descriptor().downsample == 1)
+        {
             for crop in [CropMode::Full, CropMode::ActiveArea, CropMode::Default] {
                 let options = DevelopOptions {
                     algorithm,
@@ -115,7 +120,11 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
             }
         }
     }
-    for name in algorithms::REGISTRY.map(|a| a.name()) {
+    for name in algorithms::REGISTRY
+        .into_iter()
+        .filter(|a| a.descriptor().downsample == 1)
+        .map(|a| a.name())
+    {
         let max = worst
             .iter()
             .filter(|w| w.2 == name)
@@ -133,6 +142,41 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
             max <= max_bound && rms <= rms_bound,
             "{name}: max {max:.3e} rms {rms:.3e}"
         );
+    }
+}
+
+/// On even frames every 2x2 block maps onto a block under all eight
+/// orientations, so half-size output rotated first is exact.
+#[test]
+fn half_size_output_is_exact_under_every_orientation_on_even_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = DevelopOptions {
+        algorithm: &algorithms::HALF,
+        crop: CropMode::Full,
+        ..Default::default()
+    };
+    for recorded in 1..=8u16 {
+        let path = dir.path().join(format!("o{recorded}.DNG"));
+        std::fs::write(&path, scene(60, 46, recorded)).unwrap();
+        let o = Orientation(recorded as u8);
+        let after = develop::develop_cpu(load(&path, IGNORE), &options).unwrap();
+        let first = develop::develop_cpu(load(&path, OrientOptions::default()), &options).unwrap();
+        assert_eq!((after.crop.width, after.crop.height), (30, 23));
+        let out = o.output_size(Size::new(30, 23).unwrap());
+        assert_eq!(
+            (first.crop.width, first.crop.height),
+            (out.width, out.height)
+        );
+        assert_eq!(first.metadata["output-scale"], "1/2");
+        for y in 0..out.height {
+            for x in 0..out.width {
+                assert_eq!(
+                    rgb(&first).get(x, y),
+                    rotated_after(&after, o, x, y),
+                    "o{recorded} ({x},{y})"
+                );
+            }
+        }
     }
 }
 

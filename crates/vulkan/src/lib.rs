@@ -1233,14 +1233,13 @@ impl ComputeBackend for AutoBackend {
                         }
                     }
                     self.disabled.store(true, Ordering::Relaxed);
+                    gpu.release_workspace();
                     eprintln!("Vulkan failed ({e:#}); retrying on CPU");
                 }
             }
         }
-        self.disabled.store(true, Ordering::Relaxed);
-        if let Some(gpu) = &self.gpu {
-            gpu.release_workspace();
-        }
+        // An algorithm or curve without a device route runs on the CPU
+        // without disabling the GPU for later frames.
         CpuBackend.demosaic(algorithm, input)
     }
 }
@@ -1317,6 +1316,9 @@ mod tests {
                 "{}",
                 algorithm.name()
             );
+            if !gpu.supports(algorithm) {
+                continue;
+            }
             let size = Size::new(241, 233).unwrap();
             let input = BayerImage::<Linear>::new(
                 Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23.),
@@ -1354,6 +1356,26 @@ mod tests {
                 );
             }
         }
+    }
+    /// An algorithm without a device route runs on the CPU and leaves the
+    /// GPU enabled for later frames.
+    #[test]
+    fn cpu_only_algorithms_do_not_disable_the_gpu() {
+        let Some(gpu) = test_gpu() else { return };
+        let auto = AutoBackend {
+            gpu: Some(gpu),
+            disabled: AtomicBool::new(false),
+        };
+        let input = BayerImage::<Interpolation>::new(
+            Plane::from_fn(Size::new(9, 7).unwrap(), |x, y| (x + y) as f32 / 16.),
+            BayerPattern::Rggb,
+        )
+        .unwrap();
+        let half = &vkraw_core::algorithms::HALF;
+        assert!(!auto.supports_transfer(half, &SRGB));
+        let rgb = auto.demosaic(half, &input).unwrap();
+        assert_eq!(rgb.size(), Size::new(5, 4).unwrap());
+        assert_eq!(auto.name(), "gpu");
     }
     #[test]
     fn transfer_admission_failure_keeps_original_input() {

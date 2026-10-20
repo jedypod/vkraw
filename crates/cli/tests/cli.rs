@@ -904,3 +904,44 @@ fn ignore_orientation_writes_the_sensor_layout_for_every_recorded_orientation() 
     // Ignoring the metadata gives the same pixels for every recorded value.
     assert!(ignored.windows(2).all(|w| w[0] == w[1]));
 }
+#[test]
+fn half_size_demosaic_writes_half_resolution_linear_output() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("half.DNG");
+    // 9x7 sensor, active area 8x6 from (1, 1), recorded orientation 6.
+    fs::write(&source, dng::fixture_with_crop(9, 7, [1, 1], [6, 4])).unwrap();
+    // In the oriented 7x9 frame the active area is (0, 1, 6, 8) and the
+    // default crop (1, 2, 4, 6); both round outward to whole blocks.
+    for (crop, size) in [("none", (4, 5)), ("active", (3, 5)), ("default", (3, 3))] {
+        let output = root.path().join(format!("half-{crop}.exr"));
+        let result = run(&[
+            source.as_os_str(),
+            "-o".as_ref(),
+            output.as_os_str(),
+            "-a".as_ref(),
+            "half".as_ref(),
+            "-c".as_ref(),
+            crop.as_ref(),
+            "--sample-type".as_ref(),
+            "float".as_ref(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
+        // Oriented 7x9 frame; crops round outward to whole 2x2 blocks.
+        assert_eq!(
+            (image.layer_data.size.x(), image.layer_data.size.y()),
+            size,
+            "{crop}"
+        );
+        let attribute =
+            |key: &str| image.layer_data.attributes.other[&exr::prelude::Text::from(key)].clone();
+        let text = |v: &str| exr::prelude::AttributeValue::Text(exr::prelude::Text::from(v));
+        assert_eq!(attribute("vkraw/output-scale"), text("1/2"));
+        assert_eq!(attribute("vkraw/demosaic-transfer"), text("linear"));
+        assert_eq!(attribute("vkraw/backend"), text("cpu"));
+    }
+}

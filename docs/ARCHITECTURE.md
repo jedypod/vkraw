@@ -428,6 +428,7 @@ Each algorithm declares how far its influence reaches:
 | `mlri` | 27 px | Guided filters stacked over several passes |
 | `ri` | 28 px | Guided filters stacked over several passes |
 | `ari` | 320 px | Eleven growing iterations plus chroma refinement |
+| `half` | — | Half-size output; never tiled |
 
 How vkraw picks tile sizes:
 

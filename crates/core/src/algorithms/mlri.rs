@@ -67,6 +67,8 @@ impl DemosaicAlgorithm for Mlri {
                 fixed_bytes: 2048,
                 padding: None,
             }),
+            downsample: 1,
+            linear: false,
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {

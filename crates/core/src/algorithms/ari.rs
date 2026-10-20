@@ -67,6 +67,8 @@ impl DemosaicAlgorithm for Ari {
                     bytes_per_pixel: 64,
                 }),
             }),
+            downsample: 1,
+            linear: false,
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {

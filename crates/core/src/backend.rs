@@ -115,6 +115,12 @@ pub struct Descriptor {
     pub patterns: &'static [BayerPattern],
     /// The device implementation, if there is one.
     pub device: Option<DeviceLayout>,
+    /// Output pixels per input pixel along each axis, as 1/n: 1 for full
+    /// resolution, 2 when each 2x2 Bayer block becomes one RGB pixel.
+    pub downsample: usize,
+    /// Whether the algorithm must see scene-linear samples: the
+    /// interpolation transfer is then bypassed.
+    pub linear: bool,
 }
 
 /// A device implementation: its shader set and the storage it allocates.

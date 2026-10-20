@@ -57,6 +57,7 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 | MLRI | 27 | 224 | 140 | Guided filters, residuals and GBTF/chroma reconstruction |
 | RI | 28 | 224 | 132 | Guided filters, residuals and GBTF/chroma reconstruction |
 | ARI | 320 | 384 | 236 | Adaptive green followed by diagonal and axial chroma refinement |
+| HALF | — | 0 | — | Half-size output from whole 2×2 blocks; CPU only, never tiled |
 
 Each algorithm declares these figures once, in its `Descriptor`
 (`vkraw_core::backend`): the halo, host scratch beyond the 16 B/px mosaic and RGB,
