@@ -285,17 +285,9 @@ fn estimate_with_scratch(
     backend: &dyn ComputeBackend,
     scratch: Option<usize>,
 ) -> Result<usize> {
-    host_bytes(
-        size,
-        file_bytes,
-        options,
-        settings,
-        scratch,
-        Output::F32,
-        backend,
-    )?
-    .checked_add(shared_workspace(size, options, backend, Output::F32)?)
-    .context("resource estimate overflows")
+    host_bytes(size, file_bytes, options, settings, scratch, Output::F32)?
+        .checked_add(shared_workspace(size, options, backend, Output::F32)?)
+        .context("resource estimate overflows")
 }
 
 /// How a frame holds its demosaiced output.
@@ -339,9 +331,7 @@ fn limited_backend<'b>(
     scratch: Option<usize>,
 ) -> Result<MemoryLimitedBackend<'b>> {
     let allowance = |output: Output| -> Result<usize> {
-        let host = host_bytes(
-            size, file_bytes, options, settings, scratch, output, backend,
-        )?;
+        let host = host_bytes(size, file_bytes, options, settings, scratch, output)?;
         Ok(total
             .saturating_sub(host)
             .saturating_add(output.frame_buffers(size)?))
@@ -397,7 +387,6 @@ fn host_bytes(
     settings: &ExrSettings,
     scratch: Option<usize>,
     output: Output,
-    backend: &dyn ComputeBackend,
 ) -> Result<usize> {
     // Scheduled settings are already resolved: do not initialize Rayon's global
     // pool from the decoder/control thread while estimating their reservation.
@@ -434,12 +423,11 @@ fn host_bytes(
     let frame_buffers = output.frame_buffers(size)?;
     let phases = || -> Option<[usize; 6]> {
         let pixels = |bytes: usize| size.pixels().checked_mul(bytes);
-        // Include host input/output, transient Vulkan input/output/readback,
-        // upload staging and a conservative extra copy. This prepass runs
-        // after decoding, before clipping, under the same frame reservation.
+        // The CPU prepass holds its input and output planes. It runs after
+        // decoding, before clipping, under the same frame reservation.
         let prepass =
             if options.hot_pixels.is_some() && options.cfa != Some(crate::develop::CfaMode::Raw) {
-                backend.hot_pixel_bytes_per_pixel()
+                crate::hot_pixels::BYTES_PER_PIXEL
             } else {
                 0
             };
@@ -514,7 +502,6 @@ fn resolve_frame_settings(
             &with_blocks(blocks),
             scratch,
             output,
-            &backend,
         )
     };
     let shared = shared_workspace(size, options, &backend, output)?;

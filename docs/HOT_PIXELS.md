@@ -28,15 +28,11 @@ it. Output metadata records the filter and threshold. Its time is included in
 the sensor preparation/decode timing.
 
 Rust runs rows in parallel and calculates the red/blue guide only when the
-initial neighbour test flags a candidate. Vulkan uses one compute pass, with
-the same early rejection and no extra green-estimate plane. The prepass shares
-the backend's serialization lock. When binding, dispatch or device-memory
-limits prevent the prepass, CPU repair leaves the demosaic backend available.
-Automatic backend selection uses CPU cleanup: clipping analysis needs the host
-plane immediately afterwards, making a separate upload/readback costly. Explicit
-`--backend gpu` uses the Vulkan prepass when it fits. The scheduler reserves the
-transient prepass peak before preparing the sensor; CPU cleanup fits within the
-existing decoder peak.
+initial neighbour test flags a candidate. The prepass always runs on the CPU,
+whatever the demosaic backend: clipping analysis needs the host plane
+immediately afterwards, and on a 24.5 MP frame the CPU filter took about 32 ms
+where a device pass with its upload and readback took about 350 ms. It fits
+within the existing decoder peak.
 
 ## GUI integration
 
@@ -56,7 +52,5 @@ threshold control while the checkbox is off; retain its value for re-enabling.
 Validate settings with `Settings::validate()`. Quincunx green and the R/B guide
 are fixed features of this method, so they need no additional GUI controls.
 
-CPU defect, phase, border, threshold and export checks live in
-`crates/core/tests/hot_pixels.rs`; actual device parity and memory-limit fallback
-are tested in `crates/vulkan/src/hot_pixels.rs`. Set `VKRAW_REQUIRE_VULKAN=1`
-when running device tests to require a Vulkan adapter rather than allow a skip.
+Defect, phase, border, threshold, ordering and export checks live in
+`crates/core/tests/hot_pixels.rs`.
