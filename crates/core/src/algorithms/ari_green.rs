@@ -368,7 +368,7 @@ fn process(
     filter: Filter,
     itnum: usize,
     eps: f64,
-) -> (Plane, Vec<f32>) {
+) -> anyhow::Result<(Plane, Vec<f32>)> {
     let dir = Direction::new(mosaic, step);
     let masks = Masks::new(&dir);
     let gauss = gaussian_5x5();
@@ -377,6 +377,7 @@ fn process(
     let mut best = vec![f32::INFINITY; selected.data().len()];
     let width = mosaic.size().width;
     for k in 0..itnum {
+        crate::cancel::check()?;
         let (green, chroma) = estimates(&dir, &masks, &state, filter, k, eps);
         let c = criterion(&dir, &state, &green, &chroma, &gauss);
         let next = dir.refine_with(&green, &chroma);
@@ -394,12 +395,16 @@ fn process(
             });
         state = next;
     }
-    (selected, best)
+    Ok((selected, best))
 }
 
 /// Steps (i)–(iii): the full green plane.
-pub(super) fn green(mosaic: &BayerImage<Interpolation>, itnum: usize, eps: f64) -> Plane {
-    let runs: Vec<(Plane, Vec<f32>)> = [
+pub(super) fn green(
+    mosaic: &BayerImage<Interpolation>,
+    itnum: usize,
+    eps: f64,
+) -> anyhow::Result<Plane> {
+    let runs = [
         (Filter::Ri, (1, 0)),
         (Filter::Ri, (0, 1)),
         (Filter::Mlri, (1, 0)),
@@ -407,9 +412,9 @@ pub(super) fn green(mosaic: &BayerImage<Interpolation>, itnum: usize, eps: f64) 
     ]
     .into_iter()
     .map(|(filter, step)| process(mosaic, step, filter, itnum, eps))
-    .collect();
+    .collect::<anyhow::Result<Vec<_>>>()?;
     // Eq. 11–12: weights 1/c.
-    Plane::from_fn(mosaic.size(), |x, y| {
+    Ok(Plane::from_fn(mosaic.size(), |x, y| {
         if mosaic.pattern.channel(x, y) == 1 {
             return mosaic.plane.get(x, y);
         }
@@ -421,5 +426,5 @@ pub(super) fn green(mosaic: &BayerImage<Interpolation>, itnum: usize, eps: f64) 
             total += w;
         }
         (sum / (total + COMBINE_GUARD)) as f32
-    })
+    }))
 }
