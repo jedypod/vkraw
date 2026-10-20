@@ -1622,7 +1622,8 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(auto.name(), "cpu");
+        // Out of memory costs only this frame the GPU.
+        assert_eq!(auto.name(), "gpu");
         assert_eq!(
             input
                 .samples()
@@ -1812,7 +1813,8 @@ mod tests {
         let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
         let limited = MemoryLimitedBackend::new(&auto, 1024 * 1024);
         let actual = limited.demosaic(&RI, &input).unwrap();
-        assert_eq!(auto.name(), "cpu");
+        // Out of memory costs only this frame the GPU.
+        assert_eq!(auto.name(), "gpu");
         assert_eq!(actual.get(2, 2), [0.5; 3]);
     }
     impl ComputeBackend for ResidualAdmission {
