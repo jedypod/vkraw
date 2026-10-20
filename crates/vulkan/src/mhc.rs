@@ -12,6 +12,15 @@ pub(crate) struct Frame {
     readback: wgpu::Buffer,
 }
 impl Frame {
+    /// Device bytes this frame holds.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        [&self.mosaic, &self.uniform, &self.readback]
+            .into_iter()
+            .chain(&self.planes)
+            .map(wgpu::Buffer::size)
+            .sum()
+    }
     fn new(backend: &VulkanBackend, size: Size, bytes: u64) -> Self {
         let buffer = |label, length, usage| {
             backend.device.create_buffer(&wgpu::BufferDescriptor {

@@ -4,7 +4,7 @@
 //! See docs/ARI.md for the floating-raw adaptations.
 use super::{ari_green, ari_window::Window};
 use crate::{
-    backend::{DemosaicAlgorithm, Parameter, Requirements},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Padding, Parameter},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
@@ -44,15 +44,29 @@ impl DemosaicAlgorithm for Ari {
     fn parameters(&self) -> &'static [Parameter] {
         &PARAMETERS
     }
-    fn requirements(&self) -> Requirements {
-        // Chroma stages are sequential and use less
-        // scratch than green: two cached RI guide moment sets, at most one
-        // MLRI set, six f64 model fields and bounded band caches.
-        Requirements {
-            radius: 256,
-            local: false,
+    fn descriptor(&self) -> Descriptor {
+        // Chroma stages are sequential and use less scratch than green: two
+        // cached RI guide moment sets, at most one MLRI set, six f64 model
+        // fields and bounded band caches. ARI green reaches 234. Each chroma
+        // stage has two refinements; diagonal windows reach rx+ry, with two
+        // window reductions, a two-pixel Laplacian, residual neighbours and
+        // criterion smoothing. Conservative composition: green 234 + diagonal
+        // 26 + axial 19 = 279; 320 leaves headroom. No stage performs a
+        // global reduction.
+        Descriptor {
+            halo: Some(320),
             scratch_bytes_per_pixel: 384,
             patterns: &BayerPattern::ALL,
+            device: Some(DeviceLayout {
+                // Four padded f32x4 buffers carry the 3-pixel row/column halo.
+                kernel: DeviceKernel::Ari,
+                bytes_per_pixel: 236,
+                fixed_bytes: 65536,
+                padding: Some(Padding {
+                    border: 3,
+                    bytes_per_pixel: 64,
+                }),
+            }),
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
@@ -69,14 +83,6 @@ impl DemosaicAlgorithm for Ari {
         let diagonal = Stage::new(input, &green, true).run(&base);
         let [red, blue] = Stage::new(input, &green, false).run(&diagonal);
         RgbImage::from_planes([red, green, blue])
-    }
-    fn tiling_radius(&self) -> Option<usize> {
-        // ARI green reaches 234. Each chroma stage has two refinements;
-        // diagonal windows reach rx+ry, with two window reductions, a
-        // two-pixel Laplacian, residual neighbours and criterion smoothing.
-        // Conservative composition: green 234 + diagonal 26 + axial 19 = 279.
-        // 320 leaves additional headroom; no stage performs global reduction.
-        Some(320)
     }
 }
 

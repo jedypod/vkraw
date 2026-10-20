@@ -9,7 +9,7 @@ use super::{
     mlri_residual::{self, Direction},
 };
 use crate::{
-    backend::{DemosaicAlgorithm, Parameter, Requirements},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Parameter},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
@@ -54,13 +54,19 @@ impl DemosaicAlgorithm for Mlri {
     fn parameters(&self) -> &'static [Parameter] {
         &PARAMETERS
     }
-    fn requirements(&self) -> Requirements {
+    fn descriptor(&self) -> Descriptor {
         // Includes live directional estimates and banded f64 filter moments.
-        Requirements {
-            radius: 27,
-            local: true,
+        Descriptor {
+            halo: Some(27),
             scratch_bytes_per_pixel: 224,
             patterns: &BayerPattern::ALL,
+            device: Some(DeviceLayout {
+                // 128 B/px of device buffers plus the 12 B/px readback.
+                kernel: DeviceKernel::Mlri,
+                bytes_per_pixel: 140,
+                fixed_bytes: 2048,
+                padding: None,
+            }),
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {

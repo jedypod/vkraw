@@ -4,7 +4,7 @@
 //! photosites survive and both CPU and Vulkan use the same local stages.
 use super::gdwi::{AXIAL, chroma, sample};
 use crate::{
-    backend::{DemosaicAlgorithm, Requirements},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
@@ -20,12 +20,18 @@ impl DemosaicAlgorithm for Dwi {
     fn description(&self) -> &'static str {
         "Directional weighted interpolation: compact and local; a good general default."
     }
-    fn requirements(&self) -> Requirements {
-        Requirements {
-            radius: 6,
-            local: true,
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            halo: Some(6),
             scratch_bytes_per_pixel: 8,
             patterns: &BayerPattern::ALL,
+            device: Some(DeviceLayout {
+                // Bayer, five planes and the RGB readback.
+                kernel: DeviceKernel::Dwi,
+                bytes_per_pixel: 36,
+                fixed_bytes: 16,
+                padding: None,
+            }),
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {

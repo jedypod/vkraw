@@ -225,7 +225,7 @@ fn candidate_widths(size: Size, max_side: usize) -> Vec<usize> {
 }
 
 /// Full-frame f32 mosaic and RGB, which every working set includes.
-pub(crate) const FRAME_BUFFER_BYTES_PER_PIXEL: usize = 16;
+pub const FRAME_BUFFER_BYTES_PER_PIXEL: usize = 16;
 /// Full-frame f32 mosaic and binary16 RGB, for half tiles.
 pub(crate) const HALF_FRAME_BUFFER_BYTES_PER_PIXEL: usize = 10;
 

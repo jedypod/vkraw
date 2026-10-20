@@ -10,7 +10,7 @@ use vkraw_app::{
 };
 use vkraw_core::{
     algorithms,
-    backend::{DemosaicAlgorithm, Requirements, Setting, SettingKind, check_settings},
+    backend::{DemosaicAlgorithm, Descriptor, Setting, SettingKind, check_settings},
     color::gamut::Gamut,
     encoding::ExrCompression,
     highlight::{self, HighlightReconstruction, Method},
@@ -23,8 +23,12 @@ impl DemosaicAlgorithm for Nearest {
     fn name(&self) -> &'static str {
         "test-nearest"
     }
-    fn requirements(&self) -> Requirements {
-        algorithms::DWI.requirements()
+    fn descriptor(&self) -> Descriptor {
+        // DWI's footprint, without a device implementation.
+        Descriptor {
+            device: None,
+            ..algorithms::DWI.descriptor()
+        }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         algorithms::DWI.run_cpu(input)

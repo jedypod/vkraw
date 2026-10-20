@@ -5,7 +5,7 @@ use super::{
     ri_filter::rect_guided_filter,
 };
 use crate::{
-    backend::{DemosaicAlgorithm, Parameter, Requirements},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Parameter},
     image::{BayerImage, BayerPattern, Interpolation, RgbImage},
 };
 use anyhow::Result;
@@ -38,12 +38,17 @@ impl DemosaicAlgorithm for Ri {
     fn parameters(&self) -> &'static [Parameter] {
         &PARAMETERS
     }
-    fn requirements(&self) -> Requirements {
-        Requirements {
-            radius: 28,
-            local: true,
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            halo: Some(28),
             scratch_bytes_per_pixel: 224,
             patterns: &BayerPattern::ALL,
+            device: Some(DeviceLayout {
+                kernel: DeviceKernel::Ri,
+                bytes_per_pixel: 132,
+                fixed_bytes: 8192,
+                padding: None,
+            }),
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
