@@ -102,6 +102,77 @@ pub struct Requirements {
     pub patterns: &'static [BayerPattern],
 }
 
+/// Every per-algorithm fact the planners, backends and documentation use,
+/// declared once. Admission estimates, tile layouts and device workspace are
+/// derived from it.
+#[derive(Debug, Clone, Copy)]
+pub struct Descriptor {
+    /// Complete dependency radius each tile adds per side, including chained
+    /// passes and iteration selection. None keeps the algorithm untiled.
+    pub halo: Option<usize>,
+    /// Host scratch per pixel beyond the mosaic and the RGB output.
+    pub scratch_bytes_per_pixel: usize,
+    pub patterns: &'static [BayerPattern],
+    /// The device implementation, if there is one.
+    pub device: Option<DeviceLayout>,
+}
+
+/// A device implementation: its shader set and the storage it allocates.
+/// Tiles need no alignment beyond the Bayer phase, which tiling carries in
+/// each tile's pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceLayout {
+    pub kernel: DeviceKernel,
+    /// Device storage per pixel, including the RGB readback.
+    pub bytes_per_pixel: usize,
+    /// Fixed device storage: parameter blocks and placeholder bindings.
+    pub fixed_bytes: usize,
+    /// Buffers padded by a border on every side, if any.
+    pub padding: Option<Padding>,
+}
+
+/// Device buffers allocated with `border` extra rows and columns on each side;
+/// `bytes_per_pixel` is their combined size per padded pixel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Padding {
+    pub border: usize,
+    pub bytes_per_pixel: usize,
+}
+
+/// The shader set a device implementation runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKernel {
+    Dwi,
+    Gdwi,
+    Mhc,
+    Mlri,
+    Ri,
+    Ari,
+}
+
+impl DeviceLayout {
+    /// Device storage for a frame of `size`, excluding profiling.
+    pub fn bytes(&self, size: Size) -> Option<usize> {
+        let padding = match self.padding {
+            None => 0,
+            Some(Padding {
+                border,
+                bytes_per_pixel,
+            }) => {
+                let padded = size
+                    .width
+                    .checked_add(2 * border)?
+                    .checked_mul(size.height.checked_add(2 * border)?)?;
+                (padded - size.pixels()).checked_mul(bytes_per_pixel)?
+            }
+        };
+        size.pixels()
+            .checked_mul(self.bytes_per_pixel)?
+            .checked_add(padding)?
+            .checked_add(self.fixed_bytes)
+    }
+}
+
 pub trait DemosaicAlgorithm: Send + Sync {
     /// Stable identifier.
     fn name(&self) -> &'static str;
@@ -116,12 +187,22 @@ pub trait DemosaicAlgorithm: Send + Sync {
     fn parameters(&self) -> &'static [Parameter] {
         &[]
     }
-    fn requirements(&self) -> Requirements;
+    /// The algorithm's single declaration of halo, scratch and device layout.
+    fn descriptor(&self) -> Descriptor;
+    /// Derived from [`Self::descriptor`].
+    fn requirements(&self) -> Requirements {
+        let d = self.descriptor();
+        Requirements {
+            radius: d.halo.unwrap_or(0),
+            local: d.halo.is_some(),
+            scratch_bytes_per_pixel: d.scratch_bytes_per_pixel,
+            patterns: d.patterns,
+        }
+    }
     /// Complete dependency radius, including chained passes and iteration
     /// selection. Algorithms without a proven finite bound remain untiled.
     fn tiling_radius(&self) -> Option<usize> {
-        let requirements = self.requirements();
-        requirements.local.then_some(requirements.radius)
+        self.descriptor().halo
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>>;
 }
@@ -274,8 +355,8 @@ impl ComputeBackend for CpuBackend {
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         // Mosaic + RGB + declared scratch. Includes scratch for both chroma planes.
-        let per_pixel = 16usize
-            .checked_add(algorithm.requirements().scratch_bytes_per_pixel)
+        let per_pixel = crate::tiling::FRAME_BUFFER_BYTES_PER_PIXEL
+            .checked_add(algorithm.descriptor().scratch_bytes_per_pixel)
             .ok_or_else(|| anyhow::anyhow!("working set size overflow"))?;
         size.pixels()
             .checked_mul(per_pixel)
@@ -284,7 +365,7 @@ impl ComputeBackend for CpuBackend {
     fn resources(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<ResourceEstimate> {
         let host_bytes = size
             .pixels()
-            .checked_mul(16)
+            .checked_mul(crate::tiling::FRAME_BUFFER_BYTES_PER_PIXEL)
             .ok_or_else(|| anyhow::anyhow!("host size overflow"))?;
         Ok(ResourceEstimate {
             host_bytes,

@@ -1,7 +1,7 @@
 //! GDWI: Wang & Jeon (2015) green with Lu & Tan (2003) directional chroma.
 //! Ported from Jed Smith's demosaic-rs (gdwi.rs, mdwi_gf.rs and dwi.rs).
 use crate::{
-    backend::{DemosaicAlgorithm, Requirements},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Window},
 };
 use anyhow::Result;
@@ -126,12 +126,18 @@ impl DemosaicAlgorithm for Gdwi {
     fn description(&self) -> &'static str {
         "Eight-direction gradient-weighted green, including diagonals, with Lu–Tan red/blue."
     }
-    fn requirements(&self) -> Requirements {
-        Requirements {
-            radius: 7,
-            local: true,
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            halo: Some(7),
             scratch_bytes_per_pixel: 8,
             patterns: &BayerPattern::ALL,
+            device: Some(DeviceLayout {
+                // Bayer, five planes and the RGB readback.
+                kernel: DeviceKernel::Gdwi,
+                bytes_per_pixel: 36,
+                fixed_bytes: 16,
+                padding: None,
+            }),
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {

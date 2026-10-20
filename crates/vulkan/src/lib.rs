@@ -26,11 +26,11 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, DeviceKernel},
     color::processing::PixelColor,
     encoding::ExrSampleType,
     image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
-    tiling::{MemoryLimitedBackend, TileCost},
+    tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, TileCost},
 };
 
 /// What follows demosaicing on the device: the optional inverse transfer and
@@ -352,9 +352,12 @@ impl VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
     ) -> Result<u64> {
         let bytes = self.validate_size(size)?;
-        if matches!(algorithm.name(), "mlri" | "ri" | "ari") {
+        if matches!(
+            kernel(algorithm),
+            Some(DeviceKernel::Mlri | DeviceKernel::Ri | DeviceKernel::Ari)
+        ) {
             mlri::MlriPipelines::validate_size(&self.device, bytes)?;
-            if algorithm.name() == "ari" {
+            if kernel(algorithm) == Some(DeviceKernel::Ari) {
                 let padded = (size.width as u64 + 6) * (size.height as u64 + 6) * 16;
                 ensure!(
                     padded <= u64::from(self.device.limits().max_storage_buffer_binding_size)
@@ -362,7 +365,10 @@ impl VulkanBackend {
                     "ARI extended rows exceed Vulkan storage limit"
                 );
             }
-            if matches!(algorithm.name(), "ri" | "ari") {
+            if matches!(
+                kernel(algorithm),
+                Some(DeviceKernel::Ri | DeviceKernel::Ari)
+            ) {
                 let maximum = self.device.limits().max_compute_workgroups_per_dimension as usize;
                 ensure!(
                     size.width.div_ceil(2) <= maximum && size.height.div_ceil(2) <= maximum,
@@ -390,7 +396,7 @@ impl VulkanBackend {
             algorithm.name()
         );
         let size = input.size();
-        if algorithm.name() != "mhc" {
+        if kernel(algorithm) != Some(DeviceKernel::Mhc) {
             self.release_mhc_workspace();
         }
         let bytes = self.validate_algorithm_size(size, algorithm)?;
@@ -408,10 +414,9 @@ impl VulkanBackend {
         // Workspace slots are positional: the colour epilogue adds slots and
         // half output allocates different readback slots, so keep each apart.
         let key = format!("{}:{curve:?}:{}:{half}", algorithm.name(), color.is_some());
-        let extended_pixels = if algorithm.name() == "ari" {
-            (size.width + 6) * (size.height + 6)
-        } else {
-            0
+        let extended_pixels = match algorithm.descriptor().device.and_then(|d| d.padding) {
+            Some(padding) => (size.width + 2 * padding.border) * (size.height + 2 * padding.border),
+            None => 0,
         };
         let reused = self.workspace.lock().expect("workspace lock").begin(
             &key,
@@ -419,7 +424,7 @@ impl VulkanBackend {
             extended_pixels,
             required,
         );
-        if !reused && algorithm.name() == "mhc" {
+        if !reused && kernel(algorithm) == Some(DeviceKernel::Mhc) {
             self.release_mhc_workspace();
         }
         if self.profiling {
@@ -445,21 +450,25 @@ impl VulkanBackend {
                 color,
                 half,
             };
-            if algorithm.name() == "mhc" {
+            if kernel(algorithm) == Some(DeviceKernel::Mhc) {
                 return self.execute_mhc(input, bytes, tail);
             }
-            if algorithm.name() == "mlri" {
+            if kernel(algorithm) == Some(DeviceKernel::Mlri) {
                 return self
                     .mlri
                     .get_or_init(|| mlri::MlriPipelines::new(&self.device))
                     .execute(self, input, bytes, tail);
             }
-            if matches!(algorithm.name(), "ri" | "ari") {
+            if matches!(
+                kernel(algorithm),
+                Some(DeviceKernel::Ri | DeviceKernel::Ari)
+            ) {
                 // Keep fast methods free of ARI shader compilation at startup.
                 let pipelines = self
                     .residual
                     .get_or_init(|| residual::ResidualPipelines::new(&self.device));
-                return pipelines.execute(self, input, bytes, algorithm.name() == "ari", tail);
+                let ari = kernel(algorithm) == Some(DeviceKernel::Ari);
+                return pipelines.execute(self, input, bytes, ari, tail);
             }
             let input_buffer = self.workspace_upload(
                 "Bayer",
@@ -521,7 +530,7 @@ impl VulkanBackend {
                 let basic = self
                     .basic
                     .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
-                if algorithm.name() == "dwi" {
+                if kernel(algorithm) == Some(DeviceKernel::Dwi) {
                     &basic.dwi
                 } else {
                     &basic.gdwi
@@ -821,10 +830,7 @@ impl ComputeBackend for VulkanBackend {
         "gpu"
     }
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        matches!(
-            algorithm.name(),
-            "dwi" | "gdwi" | "mlri" | "mhc" | "ri" | "ari"
-        )
+        kernel(algorithm).is_some()
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         frame_working_bytes(size, algorithm, self.profiling)
@@ -848,7 +854,9 @@ impl ComputeBackend for VulkanBackend {
         self.retained_bytes()
     }
     fn trim_workspace(&self, limit: usize, size: Size) {
-        if self.retained_bytes() > limit.saturating_sub(size.pixels() * 16) {
+        if self.retained_bytes()
+            > limit.saturating_sub(size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL)
+        {
             self.release_workspace();
         }
     }
@@ -916,7 +924,7 @@ fn frame_working_bytes(
     let gpu = device_working_bytes(size, algorithm, profiling)?;
     let host = size
         .pixels()
-        .checked_mul(16)
+        .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
         .context("GPU host estimate overflow")?;
     gpu.checked_add(host).context("GPU workspace overflow")
 }
@@ -926,42 +934,23 @@ fn device_working_bytes(
     algorithm: &dyn DemosaicAlgorithm,
     profiling: bool,
 ) -> Result<usize> {
-    let gpu = size
-        .pixels()
-        .checked_mul(match algorithm.name() {
-            "mlri" => 140,
-            "ri" => 132,
-            "ari" => 236,
-            // MHC retains its own readback; half output adds 6 B/px packed.
-            "mhc" => 34,
-            _ => 36,
-        })
-        .context("GPU storage estimate overflow")?;
+    let layout = algorithm
+        .descriptor()
+        .device
+        .with_context(|| format!("GPU algorithm is unavailable: {}", algorithm.name()))?;
     let profile_bytes = if profiling {
         profile::RESERVED_BYTES
     } else {
         0
     };
-    let fixed = match algorithm.name() {
-        "ri" => 8192,
-        "ari" => 65536,
-        "mlri" => 2048,
-        "mhc" => 24, // CFA uniform and two four-byte dummy bindings.
-        _ => 16,
-    };
-    let padding = if algorithm.name() == "ari" {
-        size.width
-            .checked_add(size.height)
-            .and_then(|n| n.checked_mul(6))
-            .and_then(|n| n.checked_add(36))
-            .and_then(|n| n.checked_mul(64))
-            .context("ARI halo storage overflow")?
-    } else {
-        0
-    };
-    gpu.checked_add(padding)
-        .and_then(|n| n.checked_add(fixed + 16 + profile_bytes))
+    layout
+        .bytes(size)
+        .and_then(|n| n.checked_add(16 + profile_bytes))
         .context("GPU workspace overflow")
+}
+/// The device shader set for `algorithm`, from its descriptor.
+fn kernel(algorithm: &dyn DemosaicAlgorithm) -> Option<DeviceKernel> {
+    algorithm.descriptor().device.map(|d| d.kernel)
 }
 /// Automatic fallback also handles device loss and oversized GPU bindings.
 /// After a runtime failure this process uses CPU for the remaining frames.
@@ -1276,6 +1265,96 @@ mod tests {
         transfer::{self, DemosaicTransfer, LINEAR, SRGB},
     };
 
+    /// Every per-algorithm estimate, pinned before the descriptor refactor:
+    /// halo, then (CPU working, GPU device, GPU frame) bytes for 1x1, 241x233
+    /// and 6064x4042 frames.
+    #[test]
+    fn per_algorithm_estimates_are_pinned() {
+        let sizes = [(1, 1), (241, 233), (6064, 4042)];
+        type Bytes = [(usize, usize, usize); 3];
+        #[rustfmt::skip]
+        let expected: [(&str, usize, Bytes); 6] = [
+            ("dwi", 6, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
+            ("gdwi", 7, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
+            ("mlri", 27, [(240, 2204, 2220), (13476720, 7863484, 8761932), (5882565120, 3431498384, 3823669392)]),
+            ("mhc", 2, [(16, 74, 90), (898448, 1909242, 2807690), (392171008, 833363432, 1225534440)]),
+            ("ri", 28, [(240, 8340, 8356), (13476720, 7420404, 8318852), (5882565120, 3235419024, 3627590032)]),
+            ("ari", 320, [(400, 68860, 68876), (22461200, 13501980, 14400428), (9804275200, 5788470928, 6180641936)]),
+        ];
+        for (name, halo, bytes) in expected {
+            let algorithm = vkraw_core::algorithms::lookup(name).unwrap();
+            assert_eq!(algorithm.tiling_radius(), Some(halo), "{name}");
+            for ((w, h), (cpu, device, frame)) in sizes.into_iter().zip(bytes) {
+                let size = Size::new(w, h).unwrap();
+                assert_eq!(
+                    CpuBackend.working_bytes(size, algorithm).unwrap(),
+                    cpu,
+                    "{name}"
+                );
+                assert_eq!(
+                    device_working_bytes(size, algorithm, false).unwrap(),
+                    device,
+                    "{name}"
+                );
+                assert_eq!(
+                    frame_working_bytes(size, algorithm, false).unwrap(),
+                    frame,
+                    "{name}"
+                );
+            }
+        }
+    }
+    /// The device allocates what each algorithm's descriptor declares, and
+    /// supports exactly the algorithms that declare a device layout.
+    #[test]
+    fn device_allocations_match_algorithm_descriptors() {
+        let Some(gpu) = test_gpu() else { return };
+        let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+        for algorithm in vkraw_core::algorithms::REGISTRY {
+            assert_eq!(
+                gpu.supports(algorithm),
+                algorithm.descriptor().device.is_some(),
+                "{}",
+                algorithm.name()
+            );
+            let size = Size::new(241, 233).unwrap();
+            let input = BayerImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23.),
+                BayerPattern::Rggb,
+            )
+            .unwrap();
+            let estimate = device_working_bytes(size, algorithm, false).unwrap();
+            for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+                gpu.release_workspace();
+                gpu.try_develop(algorithm, &input, &SRGB, &color, sample_type)
+                    .unwrap()
+                    .unwrap();
+                let workspace: u64 = gpu
+                    .workspace
+                    .lock()
+                    .unwrap()
+                    .buffers
+                    .iter()
+                    .map(wgpu::Buffer::size)
+                    .sum();
+                let mhc = gpu
+                    .mhc_workspace
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0, mhc::Frame::bytes);
+                let allocated = (workspace + mhc) as usize;
+                // Parameter uniforms may exceed the fixed allowance by a few
+                // bytes; MHC reserves 6 B/px for half output that the
+                // smaller half readback offsets.
+                assert!(
+                    allocated <= estimate + 128 && allocated * 5 >= estimate * 4,
+                    "{} {sample_type:?}: allocated {allocated}, descriptor {estimate}",
+                    algorithm.name()
+                );
+            }
+        }
+    }
     #[test]
     fn transfer_admission_failure_keeps_original_input() {
         let gpu = match VulkanBackend::new() {

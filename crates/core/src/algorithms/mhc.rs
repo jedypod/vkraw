@@ -1,7 +1,7 @@
 //! Malvar, He & Cutler, ICASSP 2004, Fig. 2 (DOI 10.1109/ICASSP.2004.1326587).
 //! Fixed alpha=1/2, beta=5/8, gamma=3/4; Bayer-preserving reflected borders.
 use crate::{
-    backend::{DemosaicAlgorithm, Requirements},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
@@ -18,12 +18,19 @@ impl DemosaicAlgorithm for Mhc {
     fn description(&self) -> &'static str {
         "Malvar–He–Cutler fixed 5×5 filters; a fast, compact baseline."
     }
-    fn requirements(&self) -> Requirements {
-        Requirements {
-            radius: 2,
-            local: true,
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            halo: Some(2),
             scratch_bytes_per_pixel: 0,
             patterns: &BayerPattern::ALL,
+            device: Some(DeviceLayout {
+                // MHC retains its own readback; half output adds 6 B/px packed. Fixed:
+                // the CFA uniform and two four-byte dummy bindings.
+                kernel: DeviceKernel::Mhc,
+                bytes_per_pixel: 34,
+                fixed_bytes: 24,
+                padding: None,
+            }),
         }
     }
     fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {

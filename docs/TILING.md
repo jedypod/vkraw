@@ -49,20 +49,24 @@ to its source origin, including odd offsets. Algorithms apply their existing
 reflections at true borders; internal tile borders are outside the dependency
 radius of every copied interior pixel. Only interiors are stitched into RGB.
 
-| Algorithm | Halo on each side | Bound |
-| --- | ---: | --- |
-| MHC | 2 | Direct stencil |
-| DWI | 6 | Directional interpolation chain |
-| GDWI | 7 | Green, chroma and median chain |
-| MLRI | 27 | Guided filters, residuals and GBTF/chroma reconstruction |
-| RI | 28 | Guided filters, residuals and GBTF/chroma reconstruction |
-| ARI | 320 | Adaptive green followed by diagonal and axial chroma refinement |
+| Algorithm | Halo on each side | CPU scratch B/px | GPU B/px | Bound |
+| --- | ---: | ---: | ---: | --- |
+| MHC | 2 | 0 | 34 | Direct stencil |
+| DWI | 6 | 8 | 36 | Directional interpolation chain |
+| GDWI | 7 | 8 | 36 | Green, chroma and median chain |
+| MLRI | 27 | 224 | 140 | Guided filters, residuals and GBTF/chroma reconstruction |
+| RI | 28 | 224 | 132 | Guided filters, residuals and GBTF/chroma reconstruction |
+| ARI | 320 | 384 | 236 | Adaptive green followed by diagonal and axial chroma refinement |
 
-ARI retains its historical `Requirements::local = false` classification,
-but explicitly declare their proven finite `tiling_radius`. Its selections and
-blending are per-pixel rather than whole-image reductions. New algorithms default
-to their local declared radius; an algorithm without a proven bound remains
-untiled. Do not assume a single-pass window radius covers chained filters.
+Each algorithm declares these figures once, in its `Descriptor`
+(`vkraw_core::backend`): the halo, host scratch beyond the 16 B/px mosaic and RGB,
+and its device layout (storage per pixel including the readback, fixed bytes,
+padded buffers and shader set). Admission, tile planning and GPU workspace are
+derived from it, and a test checks this table against the descriptors. ARI also
+pads four 16 B/px device buffers by 3 pixels on each side. An algorithm without
+a proven halo declares none and remains untiled. Selections and blending are
+per-pixel rather than whole-image reductions. Do not assume a single-pass window
+radius covers chained filters.
 
 ARI green starts at radius 1. Eleven MLRI refinements reach radius 232;
 criterion gradients and Gaussian smoothing reach 234. The diagonal and axial
