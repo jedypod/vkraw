@@ -16,9 +16,6 @@ impl MemoryPolicy {
             Self::Auto => host_available().map_or(FALLBACK_BYTES, |bytes| headroom(bytes, 20)),
         }
     }
-    pub fn is_auto(self) -> bool {
-        self == Self::Auto
-    }
 }
 /// Human-readable size in the units `--memory-limit` accepts (powers of 1024),
 /// e.g. `250M` or `1.56G`: at most two decimals, trailing zeros dropped.

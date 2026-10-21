@@ -34,7 +34,9 @@ pub struct Job {
 }
 #[derive(Clone)]
 pub struct ScheduleOptions {
-    /// Resolved initial ceiling. Explicit values remain a hard cap.
+    /// Ceiling resolved when the options were made. Admission enforces
+    /// `memory_policy`, and frames are planned with the shared budget's
+    /// current limit; explicit values remain a hard cap.
     pub memory_limit: usize,
     pub memory_policy: MemoryPolicy,
     pub max_inflight: usize,
@@ -134,9 +136,10 @@ impl State {
         self.bytes = self.bytes + host(to) + self.shared() - host(from) - previous;
     }
 }
+/// A fixed policy is a hard cap; an automatic one is read live by
+/// [`Budget::ceiling`], so no stale measurement is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Limits {
-    limit: usize,
     inflight: usize,
     policy: MemoryPolicy,
 }
@@ -176,11 +179,13 @@ impl Lease {
         }
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         let limits = self.budget.limits();
-        ensure!(
-            bytes <= limits.limit,
-            "{}",
-            floor_error("decoded frame", bytes, limits.limit)
-        );
+        if let MemoryPolicy::Fixed(limit) = limits.policy {
+            ensure!(
+                bytes <= limit,
+                "{}",
+                floor_error("decoded frame", bytes, limit)
+            );
+        }
         let resized = Share {
             host: bytes - workspace,
             workspace,
@@ -188,7 +193,7 @@ impl Lease {
         let mut s = self.budget.state.lock().unwrap();
         loop {
             ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
-            let limit = self.budget.ceiling(limits, &s);
+            let limit = self.budget.ceiling(limits, &s, self.share.total());
             s.reshare(Some(self.share), Some(resized));
             if s.bytes <= limit {
                 s.peak_bytes = s.peak_bytes.max(s.bytes);
@@ -287,14 +292,16 @@ impl Budget {
     /// The ceiling that `s.bytes` is charged against. An automatic policy
     /// re-reads host memory; retained results are both charged and absent from
     /// that reading, so they are added back rather than counted twice.
-    /// In-flight leases stay counted twice, since they may not have allocated.
-    fn ceiling(&self, limits: Limits, s: &State) -> usize {
-        limits.limit.min(match limits.policy {
+    /// In-flight leases stay counted twice, since they may not have allocated,
+    /// except `own`: the requesting lease's share, which a resizing decoder
+    /// has allocated and must not be charged against itself.
+    fn ceiling(&self, limits: Limits, s: &State, own: usize) -> usize {
+        match limits.policy {
             MemoryPolicy::Fixed(n) => n,
             MemoryPolicy::Auto => (self.available)().map_or(crate::memory::FALLBACK_BYTES, |n| {
-                crate::memory::headroom(n.saturating_add(s.retained), 20)
+                crate::memory::headroom(n.saturating_add(s.retained).saturating_add(own), 20)
             }),
-        })
+        }
     }
     fn set_cache(&self, bytes: usize) {
         let mut s = self.state.lock().unwrap();
@@ -306,7 +313,7 @@ impl Budget {
         let mut s = self.state.lock().unwrap();
         let active = s.active();
         let previous = s.shared();
-        if s.bytes - previous + active.max(bytes) <= self.limits().limit {
+        if s.bytes - previous + active.max(bytes) <= self.ceiling(self.limits(), &s, 0) {
             self.charge_cache(&mut s, bytes);
             return;
         }
@@ -364,11 +371,10 @@ impl Budget {
     ) -> Result<Lease> {
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         let limits = self.limits();
-        ensure!(
-            bytes <= limits.limit,
-            "{}",
-            floor_error("frame", bytes, limits.limit)
-        );
+        // An exclusive request's bytes are a placeholder, clamped below.
+        if let (MemoryPolicy::Fixed(limit), false) = (limits.policy, exclusive) {
+            ensure!(bytes <= limit, "{}", floor_error("frame", bytes, limit));
+        }
         let mut s = self.state.lock().unwrap();
         let preview = priority == Priority::Preview;
         if preview {
@@ -382,12 +388,13 @@ impl Budget {
             }
             // Refresh before commitments. All pending reservations remain charged
             // against this ceiling, so two decoder admissions cannot spend it twice.
-            let available_limit = self.ceiling(limits, &s);
-            // Exclusive decode uses a ceiling placeholder, not an estimate of
-            // the unknown frame. Refresh it after every wait/cache eviction.
-            // Known-size requirements remain immutable actual estimates.
+            let available_limit = self.ceiling(limits, &s, 0);
+            // Exclusive decode uses a placeholder for the room left under the
+            // ceiling, not an estimate of the unknown frame. Refresh it after
+            // every wait/cache eviction. Known-size requirements remain
+            // immutable actual estimates.
             let bytes = if exclusive {
-                bytes.min(available_limit)
+                bytes.min(available_limit.saturating_sub(s.bytes))
             } else {
                 bytes
             };
@@ -408,10 +415,15 @@ impl Budget {
                 s = self.state.lock().unwrap();
                 continue;
             }
-            if exclusive && s.count == 0 && available_limit == 0 {
-                break Err(anyhow::anyhow!(
-                    "no available memory budget for unknown-size decode"
-                ));
+            if exclusive && s.count == 0 && bytes == 0 {
+                break Err(if s.bytes > 0 {
+                    anyhow::anyhow!(
+                        "no available memory budget for unknown-size decode with {} retained by previews",
+                        format_bytes(s.bytes)
+                    )
+                } else {
+                    anyhow::anyhow!("no available memory budget for unknown-size decode")
+                });
             }
             if s.count == 0 && bytes > available_limit {
                 break Err(anyhow::anyhow!(
@@ -643,7 +655,6 @@ impl SharedResources {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
                 limits: Mutex::new(Limits {
-                    limit: schedule.memory_limit,
                     inflight: schedule.max_inflight,
                     policy: schedule.memory_policy,
                 }),
@@ -656,11 +667,10 @@ impl SharedResources {
         })
     }
     /// Whether these resources implement `schedule`'s limits. An automatic
-    /// policy matches regardless of the ceiling measured when it was set.
+    /// policy is measured live, so `schedule.memory_limit` is not compared.
     pub fn matches(&self, schedule: &ScheduleOptions) -> bool {
         let limits = self.budget.limits();
-        (limits.limit == schedule.memory_limit || schedule.memory_policy.is_auto())
-            && limits.inflight == schedule.max_inflight
+        limits.inflight == schedule.max_inflight
             && limits.policy == schedule.memory_policy
             && self.pool.lock().unwrap().0 == schedule.threads
     }
@@ -681,7 +691,6 @@ impl SharedResources {
             *pool = (schedule.threads, Arc::new(build_pool(schedule.threads)?));
         }
         *self.budget.limits.lock().unwrap() = Limits {
-            limit: schedule.memory_limit,
             inflight: schedule.max_inflight,
             policy: schedule.memory_policy,
         };
@@ -693,8 +702,11 @@ impl SharedResources {
     pub fn pool(&self) -> Arc<rayon::ThreadPool> {
         self.pool.lock().unwrap().1.clone()
     }
+    /// The fixed limit, or the automatic ceiling measured now.
     pub fn memory_limit(&self) -> usize {
-        self.budget.limits().limit
+        let limits = self.budget.limits();
+        let s = self.budget.state.lock().unwrap();
+        self.budget.ceiling(limits, &s, 0)
     }
     /// Currently charged bytes, including retained previews and idle cache.
     pub fn reserved_bytes(&self) -> usize {
@@ -742,6 +754,11 @@ fn decode_frame(
     ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
     let file_bytes = usize::try_from(std::fs::metadata(input)?.len())?;
     let size = probe(input)?;
+    // Plan against the limit admission enforces, not the caller's reading.
+    let schedule = &ScheduleOptions {
+        memory_limit: shared.memory_limit(),
+        ..schedule.clone()
+    };
     let plan = planning::FrameResourcePlan::prepare(
         size,
         file_bytes,
@@ -880,8 +897,11 @@ pub fn develop_preview<T>(
     keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
     mut on_stage: impl FnMut(Stage),
 ) -> Result<Preview<T>> {
+    // Nothing is encoded: plan one encoder block rather than spending the
+    // budget on compression workers.
     let settings = ExrSettings {
         sample_type: encoding::ExrSampleType::Float,
+        parallel_blocks: Some(1),
         ..settings.clone()
     };
     guarded(|| {
@@ -1274,7 +1294,6 @@ mod tests {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             limits: Mutex::new(Limits {
-                limit,
                 inflight: count,
                 policy: MemoryPolicy::Fixed(limit),
             }),
@@ -1377,7 +1396,6 @@ mod tests {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             limits: Mutex::new(Limits {
-                limit: 120,
                 inflight: 4,
                 policy: MemoryPolicy::Fixed(120),
             }),
@@ -1433,7 +1451,6 @@ mod tests {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
                 limits: Mutex::new(Limits {
-                    limit: schedule.memory_limit,
                     inflight: 4,
                     policy: MemoryPolicy::Auto,
                 }),
@@ -1523,7 +1540,6 @@ mod tests {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
                 limits: Mutex::new(Limits {
-                    limit: 120,
                     inflight: 4,
                     policy: MemoryPolicy::Auto,
                 }),
@@ -1577,7 +1593,6 @@ mod tests {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             limits: Mutex::new(Limits {
-                limit: 120,
                 inflight: 4,
                 policy: MemoryPolicy::Auto,
             }),
@@ -1596,7 +1611,6 @@ mod tests {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             limits: Mutex::new(Limits {
-                limit: 100,
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
@@ -1627,7 +1641,6 @@ mod tests {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             limits: Mutex::new(Limits {
-                limit: 1000,
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
@@ -1642,6 +1655,144 @@ mod tests {
         assert!(b.acquire(31, false).is_err());
         drop(retained);
         assert_eq!(b.state.lock().unwrap().retained, 0);
+    }
+    #[test]
+    fn automatic_ceiling_follows_memory_freed_after_construction() {
+        use std::sync::atomic::AtomicUsize;
+        static FREE: AtomicUsize = AtomicUsize::new(125);
+        // Constructed when 80% of available memory was 100.
+        let b = Arc::new(Budget {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            limits: Mutex::new(Limits {
+                inflight: 3,
+                policy: MemoryPolicy::Auto,
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            available: || Some(FREE.load(Ordering::SeqCst)),
+        });
+        FREE.store(250, Ordering::SeqCst);
+        // Ceiling: 80% of 250 = 200.
+        drop(b.acquire(160, false).unwrap());
+        drop(b.acquire_workspace(200, 200, true).unwrap());
+        assert!(b.acquire(201, false).is_err());
+    }
+    #[test]
+    fn automatic_resize_does_not_charge_the_lease_its_own_allocation() {
+        use std::sync::atomic::AtomicUsize;
+        static FREE: AtomicUsize = AtomicUsize::new(125);
+        let b = Arc::new(Budget {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+            limits: Mutex::new(Limits {
+                inflight: 3,
+                policy: MemoryPolicy::Auto,
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            available: || Some(FREE.load(Ordering::SeqCst)),
+        });
+        // Ceiling at admission: 80% of 125 = 100.
+        let mut lease = b.acquire(40, false).unwrap();
+        // The decoder has allocated its own 40 bytes.
+        FREE.store(85, Ordering::SeqCst);
+        assert!(lease.resize_decoded(101, 0, || {}).is_err());
+        lease.resize_decoded(80, 0, || {}).unwrap();
+        assert_eq!(b.state.lock().unwrap().count, 1);
+        assert_eq!(lease.share.total(), 80);
+    }
+    #[test]
+    fn unknown_size_placeholder_is_clamped_to_a_fixed_cap() {
+        let b = budget(100, 4);
+        let lease = b.acquire_workspace(160, 160, true).unwrap();
+        assert_eq!(lease.share.total(), 100);
+    }
+    #[test]
+    fn unknown_size_placeholder_fits_beside_retained_results() {
+        let b = budget(100, 4);
+        let watchdog = {
+            let b = b.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(1));
+                b.cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        let retained = b.acquire(50, false).unwrap().into_retention(50).unwrap();
+        let lease = b.acquire_workspace(100, 100, true).unwrap();
+        assert!(lease.share.total() <= 50);
+        drop(lease);
+        // No room at all is an error, not a wait.
+        let full = b.acquire(50, false).unwrap().into_retention(50).unwrap();
+        let error = b.acquire_workspace(100, 100, true).err().unwrap();
+        assert!(
+            error.to_string().contains("retained by previews"),
+            "{error}"
+        );
+        drop((retained, full));
+        watchdog.join().unwrap();
+    }
+    #[test]
+    fn shared_run_plans_with_the_shared_limit_not_the_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("frame.DNG");
+        let size = Size::new(1024, 8).unwrap();
+        std::fs::write(&input, test_dng::fixture_with_size(1024, 8)).unwrap();
+        let file_bytes = std::fs::metadata(&input).unwrap().len() as usize;
+        let options = DevelopOptions {
+            demosaic_transfer: &crate::transfer::LINEAR,
+            highlight: std::sync::Arc::new(crate::highlight::OFF),
+            ..Default::default()
+        };
+        let settings = ExrSettings {
+            compression: encoding::ExrCompression::Zips,
+            overwrite: true,
+            ..Default::default()
+        };
+        let one_block = ExrSettings {
+            parallel_blocks: Some(1),
+            ..settings.clone()
+        };
+        let limit =
+            estimate(size, file_bytes, &options, &one_block, &CpuBackend).unwrap() + 1024 * 1024;
+        let many_blocks = ExrSettings {
+            parallel_blocks: Some(32),
+            ..settings.clone()
+        };
+        // Planned against twice the limit, automatic blocks would not fit.
+        assert!(estimate(size, file_bytes, &options, &many_blocks, &CpuBackend).unwrap() > limit);
+        let shared = SharedResources::new(&ScheduleOptions {
+            memory_limit: limit,
+            memory_policy: MemoryPolicy::Fixed(limit),
+            threads: 32,
+            ..Default::default()
+        })
+        .unwrap();
+        // As when a batch is running and a new limit cannot be applied yet.
+        let stale = ScheduleOptions {
+            memory_limit: 2 * limit,
+            memory_policy: MemoryPolicy::Fixed(2 * limit),
+            threads: 32,
+            ..Default::default()
+        };
+        for unknown in [false, true] {
+            let report = run_with_events_and_probe(
+                &[Job {
+                    input: input.clone(),
+                    output: dir.path().join("frame.exr"),
+                }],
+                &options,
+                &settings,
+                &stale,
+                &CpuBackend,
+                Some(&shared),
+                |_| {},
+                |_| Ok((!unknown).then_some(size)),
+            )
+            .unwrap();
+            if let Err(e) = &report.frames[0].result {
+                panic!("unknown size {unknown}: {e:#}");
+            }
+            assert!(report.peak_reserved_bytes <= limit);
+        }
     }
     #[test]
     fn retained_cache_is_charged_after_output_completion() {
@@ -1698,7 +1849,6 @@ mod tests {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
                 limits: Mutex::new(Limits {
-                    limit: 120,
                     inflight: 4,
                     policy: MemoryPolicy::Auto,
                 }),

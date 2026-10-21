@@ -11,7 +11,8 @@ use std::{
 use vkraw_core::{
     backend::CpuBackend,
     develop::{self, DevelopOptions},
-    encoding::ExrSettings,
+    encoding::{ExrSampleType, ExrSettings},
+    image::Size,
     memory::MemoryPolicy,
     scheduling::{
         self, DevelopSlot, Event, Job, Priority, ScheduleOptions, SharedResources, Stage,
@@ -79,6 +80,47 @@ fn preview_develops_float_rgb_in_memory_and_retains_a_charge() {
     assert_eq!(shared.reserved_bytes(), 4096);
     drop(preview);
     assert_eq!(shared.reserved_bytes(), 0);
+}
+
+#[test]
+fn preview_reserves_one_encoder_block() {
+    let d = tempfile::tempdir().unwrap();
+    let input = d.path().join("frame.dng");
+    std::fs::write(&input, dng::fixture_with_size(1024, 8)).unwrap();
+    let file_bytes = std::fs::metadata(&input).unwrap().len() as usize;
+    let options = DevelopOptions {
+        demosaic_transfer: &vkraw_core::transfer::LINEAR,
+        highlight: Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        threads: 32,
+        ..schedule()
+    };
+    let shared = SharedResources::new(&schedule).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let preview = scheduling::develop_preview(
+        &input,
+        &options,
+        &ExrSettings::default(),
+        &schedule,
+        &CpuBackend,
+        &shared,
+        &cancel,
+        // The processing reservation is still held here.
+        |_| Ok((shared.reserved_bytes(), 0)),
+        |_| {},
+    )
+    .unwrap();
+    let one_block = ExrSettings {
+        sample_type: ExrSampleType::Float,
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let size = Size::new(1024, 8).unwrap();
+    let estimate =
+        scheduling::estimate(size, file_bytes, &options, &one_block, &CpuBackend).unwrap();
+    assert!(preview.value <= estimate, "{} > {estimate}", preview.value);
 }
 
 #[test]
