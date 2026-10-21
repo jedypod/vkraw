@@ -30,39 +30,48 @@ mimalloc = { version = "=0.1.52", default-features = false }
 [profile.dev.package."*"]
 opt-level = 3
 
-# Release favours size, except the crates on the per-pixel decode, develop and
-# EXR encode path, which keep full speed optimisation. Per-package overrides
-# apply to code each crate compiles itself, so generic code instantiated in
-# vkraw-core is also optimised for speed.
+# Release is for local builds and tests: full speed optimisation without fat
+# LTO, with parallel and incremental codegen, so rebuilds stay quick.
 [profile.release]
+incremental = true
+strip = true
+
+# Optimized is for distributed binaries (`./build --optimized` and the release
+# workflow). It favours size, except the crates on the per-pixel decode,
+# develop and EXR encode path, which keep full speed optimisation. Per-package
+# overrides apply to code each crate compiles itself, so generic code
+# instantiated in vkraw-core is also optimised for speed. Fat LTO with one
+# codegen unit makes it much slower to compile than release.
+[profile.optimized]
+inherits = "release"
 opt-level = "s"
 lto = "fat"
 codegen-units = 1
-strip = true
+incremental = false
 
-[profile.release.package.vkraw-core]
+[profile.optimized.package.vkraw-core]
 opt-level = 3
 
-[profile.release.package.rawler]
+[profile.optimized.package.rawler]
 opt-level = 3
 
-[profile.release.package.exr]
+[profile.optimized.package.exr]
 opt-level = 3
 
-[profile.release.package.half]
+[profile.optimized.package.half]
 opt-level = 3
 
-[profile.release.package.miniz_oxide]
+[profile.optimized.package.miniz_oxide]
 opt-level = 3
 
-[profile.release.package.rayon]
+[profile.optimized.package.rayon]
 opt-level = 3
 
-[profile.release.package.rayon-core]
+[profile.optimized.package.rayon-core]
 opt-level = 3
 
 # The global allocator's C code is built at its package's opt-level.
-[profile.release.package.libmimalloc-sys]
+[profile.optimized.package.libmimalloc-sys]
 opt-level = 3
 
 [workspace.lints.rust]

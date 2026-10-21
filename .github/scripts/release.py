@@ -78,7 +78,7 @@ def package(tag, target, output, binary=None, root=ROOT):
     extension = TARGETS[target]
     exe = "vkraw.exe" if extension == "zip" else "vkraw"
     if binary is None:
-        binary = root / "target" / target / "release" / exe
+        binary = root / "target" / target / "optimized" / exe
     output.mkdir(parents=True, exist_ok=True)
     stem = f"vkraw-{tag}-{target}"
     with tempfile.TemporaryDirectory() as scratch:

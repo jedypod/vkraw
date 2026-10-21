@@ -35,11 +35,13 @@ Build with `cargo build --release --locked` and copy `target/release/vkraw`
 onto your `PATH`. The CPU backend needs nothing else. `--backend gpu` needs a
 Vulkan driver: Linux and Windows GPU drivers normally provide one.
 
-`scripts/build-release.sh [OUTPUT_DIR]` builds both `vkraw` and `vkraw-gui` with
-the release profile and copies them into `OUTPUT_DIR` (default `dist/`),
-replacing any existing binaries there. Pass `--cli` or `--gui` to build only
-one, `--no-vulkan` for a CPU-only build, or `--compress` to also write a
-`.tar.xz` archive of each binary.
+`./build [OUTPUT_DIR]` builds both `vkraw` and `vkraw-gui` and copies them into
+`OUTPUT_DIR` (default `dist/`), replacing any existing binaries there. By
+default it uses the quick-compiling release profile for local testing; pass
+`--optimized` for the smaller, slower-to-compile binaries the release workflow
+ships. Pass `--cli` or `--gui` to build only one, `--no-vulkan` for a CPU-only
+build, or `--compress` to also write a `.tar.xz` archive of each binary.
+Intermediate build files stay in `target/`.
 
 ### macOS
 

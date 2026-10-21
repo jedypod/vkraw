@@ -1,26 +1,33 @@
 #!/bin/sh
-# Build optimised release binaries and copy them into an output folder.
+# Build vkraw binaries and copy them into an output folder.
 #
-#   scripts/build-release.sh [--cli | --gui] [--no-vulkan] [--compress] [OUTPUT_DIR]
+#   ./build [--optimized] [--cli | --gui] [--no-vulkan] [--compress] [OUTPUT_DIR]
 #
 # Builds vkraw and vkraw-gui by default into OUTPUT_DIR (default: dist in the
-# repository root), replacing any binaries already there. --compress also
-# writes NAME.tar.xz next to each binary. Uses the workspace release profile
-# (fat LTO, stripped, size-optimised except the per-pixel crates), the same
-# profile the release workflow uses. Respects CARGO_TARGET_DIR.
+# repository root), replacing any binaries already there. By default it uses
+# the release profile (full optimisation, quick to compile, larger binaries)
+# for local testing. --optimized uses the optimized profile (fat LTO,
+# size-optimised except the per-pixel crates), the same profile the release
+# workflow uses; it compiles much more slowly.
+# --compress also writes NAME.tar.xz next to each binary.
+#
+# Intermediate build files stay in the cargo target folder (target, or
+# CARGO_TARGET_DIR); only the finished binaries are copied to OUTPUT_DIR.
 set -eu
 
 usage() {
-    echo "usage: $0 [--cli | --gui] [--no-vulkan] [--compress] [OUTPUT_DIR]" >&2
+    echo "usage: $0 [--optimized] [--cli | --gui] [--no-vulkan] [--compress] [OUTPUT_DIR]" >&2
     exit 2
 }
 
 binaries="vkraw vkraw-gui"
+profile=release
 features=""
 compress=false
 output=""
 for arg in "$@"; do
     case $arg in
+        --optimized) profile=optimized ;;
         --cli) binaries="vkraw" ;;
         --gui) binaries="vkraw-gui" ;;
         --no-vulkan) features="--no-default-features" ;;
@@ -31,7 +38,7 @@ for arg in "$@"; do
     esac
 done
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$(dirname "$0")" && pwd)
 # Resolve the output folder before leaving the caller's directory.
 mkdir -p "${output:=$root/dist}"
 output=$(cd "$output" && pwd)
@@ -41,12 +48,12 @@ cd "$root"
 # which would give the CLI the GUI's extra wgpu backends.
 for name in $binaries; do
     # shellcheck disable=SC2086 # features is deliberately split
-    cargo build --release --locked -p "$name" $features
+    cargo build --profile "$profile" --locked -p "$name" $features
 done
 
 target_dir=${CARGO_TARGET_DIR:-$root/target}
 for name in $binaries; do
-    binary="$target_dir/release/$name"
+    binary="$target_dir/$profile/$name"
     [ -f "$binary" ] || binary="$binary.exe"
     file=$(basename "$binary")
     # Copy then rename, so an existing binary is replaced even while it runs.

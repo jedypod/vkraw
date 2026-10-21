@@ -33,7 +33,7 @@ source replacement configuration. With Rust and the platform's build toolchain
 installed, it builds without fetching dependencies:
 
 ```sh
-cargo build -p vkraw --release --locked --offline
+cargo build -p vkraw --profile optimized --locked --offline
 ```
 
 ## Create a version tag
@@ -56,11 +56,12 @@ cargo build -p vkraw --release --locked --offline
    version `0.2.0-rc.1` and produces a GitHub prerelease. Invalid/mismatched tags
    or commits outside main history fail before the four builds start.
 3. Watch Actions → Release. The workflow builds each native executable with
-   `cargo build --release --locked`, checks its version/help output, packages it,
-   bundles locked source dependencies and generates checksums. It creates a draft,
-   uploads every asset, then publishes the release with generated release notes.
-   If any platform fails, no release is published. Temporary Actions artifacts
-   expire after one day; the release assets remain available.
+   `cargo build --profile optimized --locked`, checks its version/help output,
+   packages it, bundles locked source dependencies and generates checksums. It
+   creates a draft, uploads every asset, then publishes the release with
+   generated release notes. If any platform fails, no release is published.
+   Temporary Actions artifacts expire after one day; the release assets remain
+   available.
 
 ## Retry
 
