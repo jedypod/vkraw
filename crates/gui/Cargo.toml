@@ -19,7 +19,9 @@ mimalloc.workspace = true
 # One compatible set: eframe/egui/egui-wgpu 0.33.3 need Rust 1.88 and use the
 # same wgpu 27.0.1 as vkraw-vulkan. Newer eframe needs Rust 1.92+ and wgpu 29.
 eframe = { version = "=0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "wgpu", "persistence"] }
-egui-wgpu = "=0.33.3"
+# Without default features: its macos-window-resize-jitter-fix toggles
+# presentsWithTransaction around resizes and can leave the viewer blank.
+egui-wgpu = { version = "=0.33.3", default-features = false }
 wgpu = "=27.0.1"
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 rfd = "=0.15.4"

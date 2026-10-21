@@ -199,6 +199,9 @@ float image. They are kept across frames and sessions.
 Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,
 or Ctrl+left-drag or Alt+middle-drag: right or up zooms in, around where the
 drag started. Any other left drag pans, with or without Alt.
+**Fit window** (Ctrl+Shift+R; Cmd+Shift+R on macOS) resizes the viewer window
+to the image at the current zoom, keeping it within the monitor and
+correcting once if the toolbar or status line rewraps at the new width.
 Left and Right show the previous or next frame in the queue's listed order,
 continuing into the next folder; the queue selection follows the viewer, and
 the queue scrolls to it when it is off screen. At 100% one image pixel covers one physical display pixel on
@@ -274,6 +277,34 @@ still work there. Native dialogs use the XDG desktop portal.
 CPU processing always works. On macOS, GPU processing needs MoltenVK as for
 the command line; without it Auto uses the CPU and reports why. The window
 itself is drawn with Metal on macOS and with Vulkan or DirectX 12 on Windows.
+
+### macOS
+
+- **Shortcuts use Cmd.** egui's `Modifiers::COMMAND` is Cmd on macOS and Ctrl
+  elsewhere, so Ctrl+Shift+R does nothing there; Fit window is Cmd+Shift+R.
+- **Blank viewer after a programmatic resize.** egui-wgpu's default feature
+  `macos-window-resize-jitter-fix` turns on the Metal layer's
+  `presentsWithTransaction` when a window reports a resize and turns it off at
+  the window's next other event. After Fit window resized the viewer, the
+  viewer intermittently stayed blank — title bar only — while it kept
+  rendering correctly sized frames, until the user resized it by hand. Moving
+  the pointer over it or clicking did not help. vkraw-gui therefore depends on
+  egui-wgpu with `default-features = false` (Metal comes from its direct
+  `wgpu` dependency). The cost is a slight flicker while drag-resizing.
+  Re-check this when upgrading eframe/egui-wgpu before re-enabling defaults.
+- **Window placement.** egui reports the monitor's size but not its origin, so
+  Fit window only moves the viewer to keep it on screen when the window lies
+  within (0, 0) to the monitor size, taken to be the primary monitor; on any
+  other monitor it is limited to the monitor's size but not moved. Negative
+  saved positions are valid (a monitor left of the primary) and are restored
+  as saved; the restored size is limited to the current monitor. macOS
+  itself keeps windows below the menu bar, so a programmatic move or resize
+  may land a little away from the requested position.
+- **Investigating window bugs.** System Events keystrokes reach winit without
+  their modifiers (Cmd+Shift+R arrives as a plain R), and its synthetic
+  clicks are unreliable. Post real events with `CGEvent` instead, for example
+  from a small Swift script. Capturing the screen needs Screen Recording
+  permission for the terminal or editor running the session.
 
 ## Validation status
 

@@ -52,6 +52,14 @@ pub struct ViewerShared {
     zoom_anchor: Option<[f32; 2]>,
     /// Resize the native window to the image at the current zoom.
     resize_window: bool,
+    /// A resize requested by `resize_window` that has not landed yet.
+    pending_fit: Option<PendingFit>,
+}
+/// Inner window sizes (points) before and as requested by a window fit.
+#[derive(Clone, Copy)]
+struct PendingFit {
+    before: egui::Vec2,
+    requested: egui::Vec2,
 }
 impl ViewerShared {
     pub fn new() -> Self {
@@ -80,6 +88,7 @@ impl ViewerShared {
             native: false,
             zoom_anchor: None,
             resize_window: false,
+            pending_fit: None,
         };
         shared.sync_display_text();
         shared
@@ -105,9 +114,12 @@ pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
         if std::mem::take(&mut s.fresh) {
             match s.geometry {
                 Some(g) if g.width > 100. && g.height > 100. => {
-                    builder = builder
-                        .with_position(pos2(g.x, g.y))
-                        .with_inner_size(vec2(g.width, g.height));
+                    // A size saved on a larger monitor would open off-screen.
+                    let size = vec2(g.width, g.height);
+                    let size = ctx
+                        .input(|i| i.viewport().monitor_size)
+                        .map_or(size, |m| size.min(m));
+                    builder = builder.with_position(pos2(g.x, g.y)).with_inner_size(size);
                 }
                 _ => builder = builder.with_inner_size([1000., 760.]),
             }
@@ -245,7 +257,11 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         if s.native
             && ui
                 .button("⛶ Fit window")
-                .on_hover_text("Resize the window to the image at the current zoom (Ctrl+Shift+R)")
+                .on_hover_text(if cfg!(target_os = "macos") {
+                    "Resize the window to the image at the current zoom (Cmd+Shift+R)"
+                } else {
+                    "Resize the window to the image at the current zoom (Ctrl+Shift+R)"
+                })
                 .clicked()
         {
             s.resize_window = true;
@@ -398,8 +414,57 @@ fn exposure_slider(ui: &mut Ui, exposure: &mut f32) -> bool {
     }
     false
 }
+/// Resize the window so its image `area` becomes `image` (points), and move
+/// it if needed to stay on the monitor. None when nothing was requested.
+fn fit_window(ctx: &egui::Context, area: egui::Vec2, image: egui::Vec2) -> Option<PendingFit> {
+    let (inner, outer, monitor) = ctx.input(|i| {
+        let v = i.viewport();
+        (v.inner_rect, v.outer_rect, v.monitor_size)
+    });
+    let inner = inner?;
+    let (size, position) = fit_geometry(inner, outer.unwrap_or(inner), monitor, area, image);
+    if let Some(position) = position {
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+    }
+    if (size - inner.size()).abs().max_elem() < 0.5 {
+        return None;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    Some(PendingFit {
+        before: inner.size(),
+        requested: size,
+    })
+}
+/// The inner size (points) that makes the image `area` show `image`, no
+/// larger than the monitor, and a new outer position when the window must
+/// move to keep it on screen. The monitor's origin is unknown, so a window
+/// lying within (0, 0)–monitor is taken to be on the primary monitor; on any
+/// other monitor it stays put.
+fn fit_geometry(
+    inner: egui::Rect,
+    outer: egui::Rect,
+    monitor: Option<egui::Vec2>,
+    area: egui::Vec2,
+    image: egui::Vec2,
+) -> (egui::Vec2, Option<egui::Pos2>) {
+    let chrome = outer.size() - inner.size();
+    let size = inner.size() - area + image;
+    let Some(monitor) = monitor else {
+        return (size.max(vec2(420., 300.)), None);
+    };
+    let size = size.min(monitor - chrome).max(vec2(420., 300.));
+    let on_primary = egui::Rect::from_min_size(egui::Pos2::ZERO, monitor).contains_rect(outer);
+    let position = outer
+        .min
+        .min((monitor - chrome - size).to_pos2())
+        .max(egui::Pos2::ZERO);
+    (
+        size,
+        (on_primary && position != outer.min).then_some(position),
+    )
+}
 /// Viewer keys: R/G/B toggle a channel, Shift+R resets exposure, gamma and
-/// channels, Ctrl+Shift+R resizes the window to the image, Left/Right step
+/// channels, Ctrl+Shift+R (Cmd on macOS) fits the window to the image, Left/Right step
 /// through the queue, F or 0 fits, 1–4 zoom to 100–400%, +/− double or halve.
 fn keys(ui: &Ui, s: &mut ViewerShared) {
     let toggle = |s: &mut ViewerShared, c: Channels| {
@@ -606,20 +671,21 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let [left, top] = px(rect.min);
     let [right, bottom] = px(rect.max);
     let centre_px = [(left + right) / 2., (top + bottom) / 2.];
+    let image_size = vec2(w, h) * s.zoom / ppp;
     if std::mem::take(&mut s.resize_window) {
-        // Window chrome = viewport minus image area; size in points.
-        let (inner, monitor) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.inner_rect.map(|r| r.size()), v.monitor_size)
-        });
-        if let Some(inner) = inner {
-            let mut size = inner - rect.size() + vec2(w, h) * s.zoom / ppp;
-            if let Some(monitor) = monitor {
-                size = size.min(monitor);
+        s.pending_fit = fit_window(&ctx, rect.size(), image_size);
+        s.fit = false;
+        s.center = [w / 2., h / 2.];
+    } else if let Some(pending) = s.pending_fit {
+        // Once the resize lands the toolbar and status bar may wrap
+        // differently; correct once for the new chrome. Any other size
+        // change (the user, or the system refusing) drops the request.
+        let inner = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        if inner != Some(pending.before) {
+            s.pending_fit = None;
+            if inner.is_some_and(|i| (i - pending.requested).abs().max_elem() < 1.) {
+                fit_window(&ctx, rect.size(), image_size);
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.max(vec2(420., 300.))));
-            s.fit = false;
-            s.center = [w / 2., h / 2.];
         }
     }
     if s.fit {
@@ -784,5 +850,76 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             );
             painter.galley(at + vec2(6., 4.), galley, Color32::WHITE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::Rect;
+
+    const MONITOR: egui::Vec2 = vec2(2624., 1640.);
+    /// A window with a 28-point title bar whose inner area starts at `at`.
+    fn window(at: egui::Pos2, inner: egui::Vec2) -> (Rect, Rect) {
+        let inner = Rect::from_min_size(at, inner);
+        let outer = Rect::from_min_max(inner.min - vec2(0., 28.), inner.max);
+        (inner, outer)
+    }
+
+    #[test]
+    fn growing_past_the_monitor_stays_on_it() {
+        let (inner, outer) = window(pos2(363., 53.), vec2(1000., 800.));
+        let (size, position) = fit_geometry(
+            inner,
+            outer,
+            Some(MONITOR),
+            vec2(1000., 700.),
+            vec2(3520., 2344.),
+        );
+        assert_eq!(size, vec2(2624., 1612.));
+        let position = position.expect("moved to fit");
+        assert!(position.x >= 0. && position.y >= 0.);
+        assert!(position.x + size.x <= MONITOR.x && position.y + 28. + size.y <= MONITOR.y);
+    }
+
+    #[test]
+    fn shrinking_keeps_the_window_where_it_is() {
+        let (inner, outer) = window(pos2(300., 128.), vec2(1500., 700.));
+        let (size, position) = fit_geometry(
+            inner,
+            outer,
+            Some(MONITOR),
+            vec2(1500., 600.),
+            vec2(800., 600.),
+        );
+        assert_eq!(size, vec2(800., 700.));
+        assert_eq!(position, None);
+    }
+
+    #[test]
+    fn a_window_off_the_primary_monitor_is_not_moved() {
+        let (inner, outer) = window(pos2(-1500., 100.), vec2(1000., 800.));
+        let (size, position) = fit_geometry(
+            inner,
+            outer,
+            Some(MONITOR),
+            vec2(1000., 700.),
+            vec2(3520., 2344.),
+        );
+        assert_eq!(size, vec2(2624., 1612.));
+        assert_eq!(position, None);
+    }
+
+    #[test]
+    fn the_minimum_window_size_holds() {
+        let (inner, outer) = window(pos2(100., 128.), vec2(600., 500.));
+        let (size, _) = fit_geometry(
+            inner,
+            outer,
+            Some(MONITOR),
+            vec2(600., 400.),
+            vec2(50., 40.),
+        );
+        assert_eq!(size, vec2(420., 300.));
     }
 }
