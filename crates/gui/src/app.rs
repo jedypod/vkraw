@@ -151,10 +151,9 @@ pub struct VKrawApp {
 impl VKrawApp {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>, startup: Startup) -> Self {
         let mut render_info = "wgpu renderer unavailable".to_owned();
-        let mut srgb_target = false;
         if let Some(render) = &cc.wgpu_render_state {
             let renderer = ImageRenderer::new(&render.device, render.target_format);
-            srgb_target = renderer.srgb_target();
+            let srgb_target = renderer.srgb_target();
             render.renderer.write().callback_resources.insert(renderer);
             let info = render.adapter.get_info();
             render_info = format!(
@@ -199,7 +198,7 @@ impl VKrawApp {
             scan: ScanStatus::default(),
             log: Vec::new(),
             show_log: false,
-            viewer: Arc::new(Mutex::new(ViewerShared::new(srgb_target))),
+            viewer: Arc::new(Mutex::new(ViewerShared::new())),
             dialogs: Dialogs::new(),
             details: None,
             about: false,
@@ -870,19 +869,13 @@ impl VKrawApp {
         if step != 0 {
             self.step_viewer(step);
         }
-        let (drops, render, closed) = {
+        let (drops, closed) = {
             let mut viewer = self.viewer.lock().unwrap();
             let closed = std::mem::take(&mut viewer.close_requested);
             if closed {
                 viewer.state.close();
             }
-            (
-                std::mem::take(&mut viewer.drops),
-                std::mem::take(&mut viewer.render_this)
-                    .then(|| viewer.state.target().map(|t| t.frame))
-                    .flatten(),
-                closed,
-            )
+            (std::mem::take(&mut viewer.drops), closed)
         };
         if closed {
             // Release retained pixels and pending work; queue and exports stay.
@@ -900,9 +893,6 @@ impl VKrawApp {
         }
         if !drops.is_empty() {
             self.import(drops, false, true);
-        }
-        if let Some(frame) = render {
-            self.submit(RunKind::Selection, vec![frame]);
         }
         let _ = ctx;
     }

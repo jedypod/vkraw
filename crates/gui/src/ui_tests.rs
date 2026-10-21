@@ -9,7 +9,10 @@ use crate::{
     render::ImageRenderer,
 };
 use eframe::egui;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -287,6 +290,39 @@ fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
     assert_eq!(rhi["dome"], 2.5);
 }
 
+#[test]
+fn typing_an_output_folder_sets_it_and_clearing_unsets_it() {
+    let d = tempfile::tempdir().unwrap();
+    let out = d.path().join("out");
+    let Some(mut h) = harness(&out) else {
+        return;
+    };
+    h.step();
+    let shown = out.display().to_string();
+    fn field<'h>(h: &'h Harness<'static, VKrawApp>, shown: &'h str) -> egui_kittest::Node<'h> {
+        h.query_all_by_value(shown)
+            .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+            .unwrap()
+    }
+    field(&h, &shown).focus();
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    let typed = d.path().join("typed");
+    field(&h, &shown).type_text(&format!("\"{}\"", typed.display()));
+    h.step();
+    h.step();
+    assert_eq!(h.state().output_directory.as_deref(), Some(typed.as_path()));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.key_press(egui::Key::Backspace);
+    h.step();
+    h.step();
+    assert_eq!(h.state().output_directory, None);
+    assert!(
+        h.query_by_label_contains("Choose an output folder before exporting")
+            .is_some()
+    );
+}
+
 /// Main-window frame time with a 10,000-frame queue (synthetic paths, no
 /// files). Run with `cargo test --release -p vkraw-gui -- --ignored --nocapture`.
 #[test]
@@ -402,9 +438,9 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
             assert_eq!(x0.fract(), 0., "whole physical pixels at 100%");
         }
         let image = h.render().expect("render");
-        // The image area's neutral background is grey 96; the clipped
+        // The image area's background is black; the clipped
         // image (exposure +6, gamma 1) is 0 or 255 per channel.
-        let background = |x: f32, y: f32| image.get_pixel(x as u32, y as u32).0[..3] == [96; 3];
+        let background = |x: f32, y: f32| image.get_pixel(x as u32, y as u32).0[..3] == [0; 3];
         let (cx, cy) = ((x0 + x1) / 2., (y0 + y1) / 2.);
         assert!(!background(cx, cy), "image at its placed centre");
         assert!(!background(x0 + 0.5, y0 + 0.5) && !background(x1 - 0.5, y1 - 0.5));

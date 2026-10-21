@@ -8,6 +8,7 @@ use crate::{
 };
 use eframe::egui::{self, RichText, Ui};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use vkraw_app::{
     output::Action,
     registry::Registries,
@@ -678,35 +679,54 @@ fn size(
 }
 fn destination(app: &mut VKrawApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Folder").strong());
-        match &app.output_directory {
-            Some(dir) => {
-                ui.label(
-                    RichText::new(dir.display().to_string())
-                        .monospace()
-                        .size(15.),
-                );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Path").strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .button("📁 Browse…")
+                .on_hover_text(
+                    "Required before exporting; vkraw never writes to the launch folder implicitly",
+                )
+                .clicked()
+            {
+                let start = app.output_directory.clone().or(app.last_directory.clone());
+                app.dialogs
+                    .open(&ctx, Request::OutputDirectory, start, None);
             }
-            None => {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    RichText::new("⚠ Choose an output folder before exporting").size(15.),
-                );
+            let id = ui.id().with("output_directory_text");
+            let mut text = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+            let focused = ui.memory(|m| m.has_focus(id));
+            if !focused {
+                text = app
+                    .output_directory
+                    .as_ref()
+                    .map(|dir| dir.display().to_string())
+                    .unwrap_or_default();
             }
-        }
-        if ui
-            .button("📁 Choose…")
-            .on_hover_text(
-                "Required before exporting; vkraw never writes to the launch folder implicitly",
-            )
-            .clicked()
-        {
-            let start = app.output_directory.clone().or(app.last_directory.clone());
-            app.dialogs
-                .open(&ctx, Request::OutputDirectory, start, None);
-        }
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut text)
+                    .id(id)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Paste or choose an output folder")
+                    .desired_width(ui.available_width().max(120.)),
+            );
+            if response.changed() {
+                let trimmed = text.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                app.output_directory = (!trimmed.is_empty()).then(|| {
+                    let path = PathBuf::from(trimmed);
+                    std::path::absolute(&path).unwrap_or(path)
+                });
+                app.session_dirty = true;
+            }
+            ui.data_mut(|d| d.insert_temp(id, text));
+        });
     });
+    if app.output_directory.is_none() {
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            RichText::new("⚠ Choose an output folder before exporting").size(15.),
+        );
+    }
 }
 fn plan(app: &mut VKrawApp, ui: &mut Ui) {
     match &app.plan.outcome {

@@ -31,7 +31,6 @@ pub struct ViewerShared {
     /// Paths dropped on the viewer, for the main window to import.
     pub drops: Vec<PathBuf>,
     pub import_note: Option<String>,
-    pub render_this: bool,
     pub close_requested: bool,
     pub geometry: Option<Geometry>,
     /// Restore geometry when the window is created.
@@ -40,7 +39,6 @@ pub struct ViewerShared {
     gamma_text: String,
     exposure_error: Option<String>,
     gamma_error: Option<String>,
-    pub srgb_target: bool,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub display_changed: bool,
     /// The image area (framebuffer pixels: left, top, right, bottom) and
@@ -52,9 +50,11 @@ pub struct ViewerShared {
     native: bool,
     /// Screen point a modifier zoom keeps fixed while it lasts.
     zoom_anchor: Option<[f32; 2]>,
+    /// Resize the native window to the image at the current zoom.
+    resize_window: bool,
 }
 impl ViewerShared {
-    pub fn new(srgb_target: bool) -> Self {
+    pub fn new() -> Self {
         let mut shared = Self {
             state: ViewerState::default(),
             fit: true,
@@ -66,7 +66,6 @@ impl ViewerShared {
             mode_label: String::new(),
             drops: Vec::new(),
             import_note: None,
-            render_this: false,
             close_requested: false,
             geometry: None,
             fresh: true,
@@ -74,13 +73,13 @@ impl ViewerShared {
             gamma_text: String::new(),
             exposure_error: None,
             gamma_error: None,
-            srgb_target,
             render_state: None,
             display_changed: false,
             last_layout: None,
             step: 0,
             native: false,
             zoom_anchor: None,
+            resize_window: false,
         };
         shared.sync_display_text();
         shared
@@ -134,15 +133,10 @@ pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
         } else {
             viewport(ctx, &mut s);
         }
-        // Requests for the main window (queue steps, drops, renders, display
+        // Requests for the main window (queue steps, drops, display
         // changes) are handled in its update, which input to this window
         // alone does not run.
-        if s.step != 0
-            || !s.drops.is_empty()
-            || s.render_this
-            || s.close_requested
-            || s.display_changed
-        {
+        if s.step != 0 || !s.drops.is_empty() || s.close_requested || s.display_changed {
             ctx.request_repaint_of(ViewportId::ROOT);
         }
     });
@@ -231,29 +225,12 @@ fn body(ui: &mut Ui, s: &mut ViewerShared) {
     egui::TopBottomPanel::top("viewer-controls").show_inside(ui, |ui| controls(ui, s));
     egui::TopBottomPanel::bottom("viewer-status").show_inside(ui, |ui| status(ui, s));
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(Color32::from_gray(96)))
+        .frame(egui::Frame::NONE.fill(Color32::BLACK))
         .show_inside(ui, |ui| image_area(ui, s));
 }
 fn controls(ui: &mut Ui, s: &mut ViewerShared) {
     ui.add_space(3.);
     ui.horizontal_wrapped(|ui| {
-        let name = s
-            .state
-            .target()
-            .map_or("Select a RAW frame".into(), |t| t.name.clone());
-        ui.strong(name);
-        ui.label(RichText::new("Live float preview").strong())
-            .on_hover_text("Scene-linear float32 development. EXR half rounding and lossy compression are not shown.");
-        ui.separator();
-        let can_render = s.state.target().is_some();
-        if ui
-            .add_enabled(can_render, egui::Button::new("▶ Render this frame"))
-            .on_hover_text("Write this frame's EXR with the current settings")
-            .clicked()
-        {
-            s.render_this = true;
-        }
-        ui.separator();
         if ui.button("Fit").on_hover_text("Fit to window (F)").clicked() {
             s.fit = true;
         }
@@ -265,11 +242,18 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.fit = false;
             s.zoom = 1.;
         }
+        if s.native
+            && ui
+                .button("⛶ Fit window")
+                .on_hover_text("Resize the window to the image at the current zoom (Ctrl+Shift+R)")
+                .clicked()
+        {
+            s.resize_window = true;
+        }
         ui.label(format!("{:.0}%", s.zoom * 100.));
-    });
-    ui.horizontal_wrapped(|ui| {
+        ui.separator();
         ui.label("Exposure").on_hover_text(
-            "Stops applied before the gamma power: X = L·2^E. Display only; exports are unchanged.",
+            "Stops applied before the gamma power: X = L·2^E. Display only; exports are unchanged. Ctrl-click the slider or value to reset to 0 EV.",
         );
         let mut e = s.state.display.exposure;
         if exposure_slider(ui, &mut e) {
@@ -286,7 +270,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
         let r = edit
             .response
-            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets");
+            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets to 0 EV");
         if edit.reset {
             s.state.display.exposure = 0.;
             s.sync_display_text();
@@ -305,14 +289,9 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.exposure_text = format!("{:+.2}", s.state.display.exposure);
         }
         ui.label("EV");
-        if ui.small_button("0").on_hover_text("Reset exposure to 0 EV").clicked() {
-            s.state.display.exposure = 0.;
-            s.sync_display_text();
-            s.display_changed = true;
-        }
         ui.separator();
         ui.label("Gamma").on_hover_text(
-            "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer.",
+            "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
         );
         let mut g = s.state.display.gamma;
         let r = ui
@@ -339,7 +318,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
         let r = edit
             .response
-            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets");
+            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets to 2.2");
         if edit.reset {
             s.state.display.gamma = display::GAMMA_DEFAULT;
             s.sync_display_text();
@@ -356,11 +335,6 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         }
         if r.lost_focus() && s.gamma_error.is_none() {
             s.gamma_text = format!("{:.2}", s.state.display.gamma);
-        }
-        if ui.small_button("2.2").on_hover_text("Reset gamma to 2.2").clicked() {
-            s.state.display.gamma = display::GAMMA_DEFAULT;
-            s.sync_display_text();
-            s.display_changed = true;
         }
         ui.separator();
         for c in Channels::ALL {
@@ -389,27 +363,6 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             format!("⚠ {error} (last valid value kept)"),
         );
     }
-    let gamut = s
-        .state
-        .image()
-        .map_or("…".to_owned(), |i| i.view.gamut.clone());
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "Gamma {:.2} only · {gamut}",
-                s.state.display.gamma
-            ))
-            .strong(),
-        )
-        .on_hover_text(
-            "No sRGB curve, tone map, display-gamut conversion or LUT. Channel values are shown as numbers \
-             through clamp(L·2^E)^(1/G); wide-gamut and XYZ data will not look like a colour-managed photograph.",
-        );
-        ui.label("· Settings apply to all queued frames");
-        if s.srgb_target {
-            ui.weak("· sRGB swapchain compensated");
-        }
-    });
     ui.add_space(2.);
 }
 /// The exposure slider: u in [-1, 1] maps to stops with finer control near
@@ -446,8 +399,8 @@ fn exposure_slider(ui: &mut Ui, exposure: &mut f32) -> bool {
     false
 }
 /// Viewer keys: R/G/B toggle a channel, Shift+R resets exposure, gamma and
-/// channels, Left/Right step through the queue, F or 0 fits, 1–4 zoom to
-/// 100–400%, +/− double or halve.
+/// channels, Ctrl+Shift+R resizes the window to the image, Left/Right step
+/// through the queue, F or 0 fits, 1–4 zoom to 100–400%, +/− double or halve.
 fn keys(ui: &Ui, s: &mut ViewerShared) {
     let toggle = |s: &mut ViewerShared, c: Channels| {
         s.state.display.channels = if s.state.display.channels == c {
@@ -462,6 +415,12 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
             s.state.display = display::Display::default();
             s.sync_display_text();
             s.display_changed = true;
+        }
+        if i.modifiers
+            .matches_exact(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
+            && i.key_pressed(egui::Key::R)
+        {
+            s.resize_window = s.native;
         }
         if i.modifiers.any() {
             return;
@@ -530,11 +489,16 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
             format!("⚠ Settings are invalid; the preview is not updated: {error}"),
         );
     }
-    if let Some(image) = s.state.image() {
+    let image = s.state.image();
+    if let Some(target) = s.state.target() {
         ui.horizontal_wrapped(|ui| {
+            ui.strong(&target.name);
+            let Some(image) = image else {
+                return;
+            };
             let crop = image.view.crop();
             ui.label(format!(
-                "{}×{} · orientation {} ({}) · crop {}×{} at {},{} · r{} · {} · decode {} · develop {}",
+                "{}×{} · orientation {} ({}) · crop {}×{} at {},{} · r{} · {}",
                 image.view.width,
                 image.view.height,
                 image.view.orientation(),
@@ -555,11 +519,24 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
                 crop.y,
                 image.revision,
                 image.backend,
-                crate::app::duration(image.timings.decode),
-                crate::app::duration(
-                    image.timings.demosaic + image.timings.highlight.unwrap_or_default() + image.timings.color
-                ),
             ));
+            ui.label("|");
+            let t = &image.timings;
+            let highlight = t.highlight.map_or(String::new(), |h| {
+                format!(" · highlight {}", crate::app::duration(h))
+            });
+            ui.label(
+                RichText::new(format!(
+                    "decode {} · demosaic {}{highlight} · color {} · total {}",
+                    crate::app::duration(t.decode),
+                    crate::app::duration(t.demosaic),
+                    crate::app::duration(t.color),
+                    crate::app::duration(
+                        t.decode + t.demosaic + t.highlight.unwrap_or_default() + t.color
+                    ),
+                ))
+                .strong(),
+            );
             if image.view.nonfinite > 0 {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
@@ -573,6 +550,8 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("⚠ {warning}"));
             }
         });
+    } else {
+        ui.strong("Select a RAW frame");
     }
 }
 fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
@@ -627,6 +606,22 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let [left, top] = px(rect.min);
     let [right, bottom] = px(rect.max);
     let centre_px = [(left + right) / 2., (top + bottom) / 2.];
+    if std::mem::take(&mut s.resize_window) {
+        // Window chrome = viewport minus image area; size in points.
+        let (inner, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect.map(|r| r.size()), v.monitor_size)
+        });
+        if let Some(inner) = inner {
+            let mut size = inner - rect.size() + vec2(w, h) * s.zoom / ppp;
+            if let Some(monitor) = monitor {
+                size = size.min(monitor);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.max(vec2(420., 300.))));
+            s.fit = false;
+            s.center = [w / 2., h / 2.];
+        }
+    }
     if s.fit {
         s.zoom = ((right - left) / w).min((bottom - top) / h).min(8.);
         s.center = [w / 2., h / 2.];
@@ -679,8 +674,11 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             s.display_changed = true;
         }
     }
-    // Any other left drag pans, with or without Alt.
-    if response.dragged_by(egui::PointerButton::Primary) && !ctrl && !adjusting {
+    // Any other left drag pans, with or without Alt; so does a middle drag
+    // without Alt (with Alt it zooms).
+    let pan_left = response.dragged_by(egui::PointerButton::Primary) && !ctrl && !adjusting;
+    let pan_middle = response.dragged_by(egui::PointerButton::Middle) && !modifiers.alt;
+    if pan_left || pan_middle {
         let d = response.drag_delta();
         s.center[0] -= d.x * ppp / s.zoom;
         s.center[1] -= d.y * ppp / s.zoom;
