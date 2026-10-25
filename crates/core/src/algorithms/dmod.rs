@@ -71,7 +71,7 @@ const DTRI: [f32; 2] = [2. / 3., 1. / 3.];
 const EPS: f32 = 1e-6;
 /// Texture prior: the diagonals' weight halves at this relative pixel-scale
 /// contrast (tuned under the log transfer; 0.03 under sRGB).
-const DTEX: f32 = 0.015;
+const DTEX: f32 = 0.02;
 /// Half-width of the texture-density window.
 const DTEXR: usize = 4;
 /// Green photosites in any 9x9 window centred on a chroma site, times the

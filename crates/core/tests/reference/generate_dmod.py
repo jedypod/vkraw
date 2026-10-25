@@ -10,11 +10,11 @@ Input is a synthetic mosaic in float64 with the linear (identity) transfer:
 exactly zero roughness along the diagonals, so its diagonal blend is decided by ε
 and float32 rounding; the quadratic terms give every candidate a real roughness. Three variants: the unfiltered
 reconstruction with and without the diagonal candidates, and the default
-(diag on, lowpass on, sharpen 0.2), which also freezes the post-filter.
+(diag on, lowpass on, the default sharpen), which also freezes the post-filter.
 """
 import numpy as np
 import demosaic as dm
-from demosaic_dmod.dmod import post_taps
+from demosaic.post import SHARPEN, post_taps
 
 VARIANTS = {
     "diag": "dmod:lowpass=0",
@@ -23,7 +23,7 @@ VARIANTS = {
 }
 print("# demosaic_dmod reference (float64); input=((3x^2+5y^2+7xy+17x+31y)%97)/63-0.3; linear transfer")
 print("# variant,pattern,width,height,x,y,r,g,b")
-print("# post_taps(0.2)=" + ",".join(f"{t:.10g}" for t in post_taps(0.2)))
+print(f"# post_taps({SHARPEN})=" + ",".join(f"{t:.10g}" for t in post_taps(SHARPEN)))
 for variant, spec in VARIANTS.items():
     for pattern in ("RGGB", "GRBG", "GBRG", "BGGR"):
         for w, h in ((5, 5), (33, 31)):

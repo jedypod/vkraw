@@ -679,7 +679,7 @@ fn settings_resets_cfa_checkbox_and_output_pane() {
         .click_modifiers(egui::Modifiers::CTRL);
     h.step();
     h.step();
-    assert_eq!(h.state().settings.highlight_settings["rhi"]["dome"], 0.);
+    assert_eq!(h.state().settings.highlight_settings["rhi"]["dome"], 1.);
 
     assert!(h.query_by_label("Processing mode").is_none());
     h.set_size(egui::vec2(1500., 2400.));
@@ -732,15 +732,15 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     // A person presses keys at least a frame after focusing.
     h.step();
     h.step();
-    // "0" with the cursor at the end: Up steps the units digit.
+    // "1" (the default) with the cursor at the end: Up steps the units digit.
     h.key_press(egui::Key::ArrowUp);
     h.step();
     h.key_press(egui::Key::ArrowUp);
     h.step();
-    assert_eq!(dome(&h), 2.);
+    assert_eq!(dome(&h), 3.);
     h.key_press(egui::Key::ArrowDown);
     h.step();
-    assert_eq!(dome(&h), 1.);
+    assert_eq!(dome(&h), 2.);
     h.key_press(egui::Key::Escape);
     h.step();
     // Alt+drag right by 13 px: two steps of the digit under the pointer.
@@ -771,12 +771,12 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     });
     h.input_mut().modifiers = egui::Modifiers::NONE;
     h.step();
-    assert_eq!(dome(&h), 3.);
+    assert_eq!(dome(&h), 4.);
     // Ctrl+click restores the default.
     field(&h).click_modifiers(egui::Modifiers::CTRL);
     h.step();
     h.step();
-    assert_eq!(dome(&h), 0.);
+    assert_eq!(dome(&h), 1.);
     // The wheel over the focused field steps it: a notch per step, and
     // touchpad travel accumulates. The panel does not scroll.
     field(&h).focus();
@@ -793,11 +793,11 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
         h.step();
     };
     wheel(&mut h, egui::MouseWheelUnit::Line, 2.);
-    assert_eq!(dome(&h), 2.);
+    assert_eq!(dome(&h), 3.);
+    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
+    assert_eq!(dome(&h), 3.);
     wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
     assert_eq!(dome(&h), 2.);
-    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
-    assert_eq!(dome(&h), 1.);
     for _ in 0..10 {
         h.step();
     }

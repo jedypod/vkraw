@@ -853,7 +853,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.algorithm, "dmod");
         assert!(s.lowpass);
-        assert_eq!(s.sharpen, 0.2);
+        assert_eq!(s.sharpen, 0.15);
         assert_eq!(s.demosaic_transfer, "log");
         assert_eq!(s.highlight, "rhi");
         assert_eq!(s.compression, "zips");
@@ -872,7 +872,7 @@ mod tests {
         assert_eq!(e.develop.algorithm.setting_values(), [1.]);
         assert_eq!(
             e.develop.algorithm.post_filter(),
-            Some(vkraw_core::postfilter::PostFilter { sharpen: 0.2 })
+            Some(vkraw_core::postfilter::PostFilter { sharpen: 0.15 })
         );
     }
     #[test]
@@ -896,7 +896,7 @@ mod tests {
         s.sharpen = 1.5;
         let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
         assert_eq!(issues[0].field, "sharpen");
-        s.sharpen = 0.2;
+        s.sharpen = 0.15;
         s.set_algorithm_value("dmod", "diag", 0.5);
         let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
         assert_eq!(issues[0].field, "algorithm.dmod.diag");

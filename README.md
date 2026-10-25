@@ -224,7 +224,7 @@ The default signed log interpolation transfer (toe 0.004) is inverted before all
 linear colour processing. The hidden `--demosaic-transfer linear` option bypasses
 it for algorithm reference comparisons. All algorithms preserve measured
 photosites; the lowpass/sharpen post-filter that follows every full-resolution
-algorithm by default does not (`--no-lowpass` disables it, `--sharpen K` sets its
+algorithm by default does not (`--lowpass off` disables it, `--sharpen K` sets its
 strength, default 0.2).
 
 | `-a` / `--algorithm` | Method |
@@ -278,8 +278,8 @@ Each clipped region's solve starts at its own donor mean and regions of at most
 256 unknowns are solved exactly (`--highlight-iterations 8 --highlight-start global
 --highlight-exact-max 0` restore the previous model). `--highlight-dome STOPS`
 optionally continues the brightness slope into areas where every channel clipped,
-as a smooth dome whose peak is at most STOPS above the clip level; it is off by
-default, and 2 is a good starting value.
+as a smooth dome whose peak is at most STOPS above the clip level; the default
+is 1 stop, and 0 disables it.
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 

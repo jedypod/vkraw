@@ -24,7 +24,7 @@ pub struct PostFilter {
 /// The 9 taps as float32, shared by the CPU filter and the device shader.
 pub type Taps = [f32; 9];
 impl PostFilter {
-    pub const DEFAULT: Self = Self { sharpen: 0.2 };
+    pub const DEFAULT: Self = Self { sharpen: 0.15 };
     /// Dependency radius each pass adds per side.
     pub const RADIUS: usize = 4;
     /// Where the raised cosine starts and ends, in cycles per pixel.
@@ -108,18 +108,18 @@ impl PostFilter {
 pub static SHARPEN: Setting = Setting {
     id: "sharpen",
     label: "Sharpen",
-    help: "Gain of the post-filter's two-pixel unsharp term, 0..1; 0 is the low-pass alone, 0.2 is the default by eye, 0.6–0.9 is strong.",
+    help: "Gain of the lowpass filter's two-pixel sharpen term, 0 (off) to 0.5; 0 is the low-pass alone.",
     kind: SettingKind::Float {
         min: 0.,
         max: 1.,
         min_exclusive: false,
         log: false,
     },
-    default: 0.2,
+    default: 0.15,
     unit: "",
-    slider: Some((0., 1.)),
+    slider: Some((0., 0.5)),
 };
-pub const LOWPASS_HELP: &str = "Separable lowpass/sharpen post-filter on every channel after interpolation: a low-pass that zeroes the 2x2 Bayer-grid frequency (zipper, green imbalance) plus the sharpen term. Measured photosites change when it is on.";
+pub const LOWPASS_HELP: &str = "Post-demosaic filter on every channel, two parts: a Bayer-grid lowpass that removes zipper and maze artifacts, plus the sharpen term. Applied in the log transfer domain. Measured photosites change when it is on.";
 
 /// An algorithm followed by the post-filter. Everything is forwarded; the
 /// halo grows by the filter radius and both backends' working sets by one
@@ -198,7 +198,7 @@ mod tests {
             0.04205042506,
             9.655672211e-18,
         ];
-        let taps = PostFilter::DEFAULT.taps();
+        let taps = PostFilter::new(0.2).unwrap().taps();
         for (t, e) in taps.iter().zip(expected) {
             assert!((f64::from(*t) - e).abs() < 1e-7, "{t} vs {e}");
         }

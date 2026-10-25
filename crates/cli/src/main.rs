@@ -69,14 +69,18 @@ struct Cli {
     algorithm: String,
     #[arg(
         long,
+        value_name = "BOOL",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
         help_heading = "Demosaic",
         conflicts_with = "cfa",
-        help = "Skip the lowpass/sharpen post-filter that follows every full-resolution algorithm (a low-pass that zeroes the 2x2 Bayer-grid frequency plus the sharpen term)"
+        help = "Post-demosaic lowpass filter on every channel, on or off. Two parts: a Bayer-grid lowpass that removes zipper and maze artifacts, plus the sharpen term (--sharpen). Applied in the log transfer domain, before the inverse transfer"
     )]
-    no_lowpass: bool,
+    lowpass: bool,
     #[arg(long, value_name = "K", default_value_t = vkraw_core::backend::widen(vkraw_core::postfilter::PostFilter::DEFAULT.sharpen), value_parser = sharpen,
         help_heading = "Demosaic", conflicts_with = "cfa",
-        help = "Post-filter sharpen gain, 0..1: 0 is the low-pass alone, 0.2 is the default by eye, 0.6-0.9 is strong")]
+        help = "Sharpen gain of the lowpass filter, 0 (off) to 0.5: 0 is the lowpass alone")]
     sharpen: f64,
     #[arg(long, hide = true, default_value = "log", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
@@ -150,7 +154,7 @@ struct Cli {
         value_name = "STOPS",
         conflicts_with = "cfa",
         help_heading = "Color",
-        help = "RHI tone dome: where every channel clipped, continue the brightness slope inward as a smooth dome instead of a flat plateau. Each clipped area keeps its natural dome shape, scaled down if its peak would exceed STOPS above the clip level, in [0, 8]; default 0 (off), 2 is a good starting value"
+        help = "RHI tone dome: where every channel clipped, continue the brightness slope inward as a smooth dome instead of a flat plateau. Each clipped area keeps its natural dome shape, scaled down if its peak would exceed STOPS above the clip level, in [0, 8]; default 1, 0 disables"
     )]
     highlight_dome: Option<f32>,
     #[arg(
@@ -408,7 +412,7 @@ fn settings(c: &Cli) -> Result<Settings> {
         },
         cfa_level: c.cfa.unwrap_or(CfaMode::Normalized).number(),
         algorithm: spec.name,
-        lowpass: !c.no_lowpass,
+        lowpass: c.lowpass,
         sharpen: c.sharpen,
         demosaic_transfer: c.demosaic_transfer.clone(),
         highlight: c.highlight.clone(),
@@ -905,7 +909,6 @@ mod tests {
                 "overwrite" => "existing",
                 "tint" => "wb-tint",
                 "cfa" => "cfa-level",
-                "no_lowpass" => "lowpass",
                 "highlight_iterations" => "highlight.rhi.iterations",
                 "highlight_tolerance" => "highlight.rhi.tolerance",
                 "highlight_edge_floor" => "highlight.rhi.edge-floor",
@@ -934,8 +937,8 @@ mod tests {
     fn scheduling_defaults_and_overrides_parse() {
         let defaults = Cli::try_parse_from(["vkraw", "frame.DNG"]).unwrap();
         assert_eq!(defaults.algorithm, "dmod");
-        assert!(!defaults.no_lowpass);
-        assert_eq!(defaults.sharpen, 0.2);
+        assert!(defaults.lowpass);
+        assert_eq!(defaults.sharpen, 0.15);
         assert_eq!(defaults.crop, "active");
         assert_eq!(defaults.gamut, "native");
         assert_eq!(defaults.sample_type, "half");
@@ -1035,7 +1038,8 @@ mod tests {
             "dmod:diag=off",
             "--sharpen",
             "0.5",
-            "--no-lowpass",
+            "--lowpass",
+            "off",
         ])
         .unwrap();
         let s = settings(&spec).unwrap();
@@ -1054,7 +1058,7 @@ mod tests {
         assert_eq!(on.develop.algorithm.setting_values(), [1.]);
         assert_eq!(
             on.develop.algorithm.post_filter().map(|f| f.sharpen),
-            Some(0.2)
+            Some(0.15)
         );
         assert!(Cli::try_parse_from(["vkraw", "--cfa", "--sharpen", "0.3", "frame.DNG"]).is_err());
         let error = Cli::try_parse_from(["vkraw"]).err().unwrap();
@@ -1231,7 +1235,7 @@ mod tests {
         assert_eq!(settings.edge_floor, 0.01);
         assert_eq!(settings.start, highlight::rhi::Start::Component);
         assert_eq!(settings.exact_max, 256);
-        assert_eq!(settings.dome_peak, 0.);
+        assert_eq!(settings.dome_peak, 1.);
         let cli = Cli::try_parse_from([
             "vkraw",
             "--highlight-iterations",

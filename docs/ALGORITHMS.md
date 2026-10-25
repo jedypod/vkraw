@@ -46,7 +46,7 @@ Limitations: the diagonals can bead very dense periodic texture near the Bayer
 pitch when the texture prior does not catch it (`-a dmod:diag=0` disables them);
 chroma edges sharper than the five-pixel runs are blurred slightly. Fixed
 constants: SPAN 4, 7 taps, roughness power 2, diagonal span 1, texture prior
-0.015 under the log transfer.
+0.02 under the log transfer.
 
 Source: this project's method (demosaic-dev/SCD_v1, 2026-10-23), ported from its
 Python reference; `crates/core/tests/data/dmod-linear.csv` freezes that reference.
@@ -181,10 +181,10 @@ Every full-resolution method is followed by default by a separable 9-tap
 lowpass/sharpen filter on each channel, applied in the interpolation transfer
 domain before the inverse transfer. It is the sum of two parts: a raised-cosine
 low-pass flat to 0.25 cycles/pixel and zero at 0.5, the 2×2 Bayer-grid frequency
-where zipper and green imbalance live, plus `sharpen` (0..1, default 0.2, chosen
-by eye; 0.6–0.9 is strong) times a zero-sum second difference over the two-pixel
+where zipper and maze artifacts live, plus `sharpen` (0 to 0.5, default 0.15; 0 is
+the low-pass alone) times a zero-sum second difference over the two-pixel
 same-colour pitch that gives the mid band back. Measured photosites change when
-it is on; `--no-lowpass` gives the unfiltered reconstruction and `--sharpen K`
+it is on; `--lowpass off` gives the unfiltered reconstruction and `--sharpen K`
 sets the strength (there is no sharpening without the low-pass). The filter adds
 4 pixels to the algorithm's tiling halo and one plane to its working set. `half`
 output has no Bayer-grid frequency and is never filtered. Designed with DMOD and
@@ -194,7 +194,7 @@ available to every algorithm here, in demosaic-py and in dcraw_dmod.
 
 Start with dmod. Try dwi or gdwi for the plain directional interpolations, and
 compare ri, mlri and ari on difficult detail. Use mhc as a compact fixed-filter
-baseline. Compare with the post-filter off (`--no-lowpass`) to see each method's
+baseline. Compare with the post-filter off (`--lowpass off`) to see each method's
 own reconstruction. These are qualitative tradeoffs, not measured speed or
 quality rankings. Runtime depends on image size, CPU/GPU, memory caps and tiling.
 The seven full-resolution methods support CPU and Vulkan; use half when a
@@ -213,9 +213,9 @@ comparing the implementation with paper equations. EXRs remain scene-linear.
 Float storage and lossless compression help isolate demosaic differences:
 
     vkraw frame.DNG -a dmod -o dmod.exr --sample-type float
-    vkraw frame.DNG -a dmod:diag=0 --no-lowpass -o dmod-plain.exr --sample-type float
+    vkraw frame.DNG -a dmod:diag=0 --lowpass off -o dmod-plain.exr --sample-type float
     vkraw frame.DNG -a ri -o ri.exr --sample-type float
     vkraw frame.DNG -a ari -o ari-linear.exr --sample-type float \
-      --demosaic-transfer linear --highlight off -w none --no-lowpass
+      --demosaic-transfer linear --highlight off -w none --lowpass off
 
 All commands above use the default lossless ZIPS compression.

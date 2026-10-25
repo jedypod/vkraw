@@ -365,7 +365,7 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
     );
     add(
         "lowpass",
-        "Post-filter",
+        "Lowpass",
         Group::Demosaic,
         vkraw_core::postfilter::LOWPASS_HELP,
         Kind::Bool,
