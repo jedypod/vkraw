@@ -2,10 +2,10 @@
 //! targets, which preview request is current, and what may be shown.
 //!
 //! Only the most recently requested revision is accepted, so a slow older
-//! result can never replace a newer one. A frame change drops the previous
-//! frame's image at once; until the new frame's pixels arrive a placeholder
-//! names the new frame. A same-frame settings change keeps the last good
-//! image, marked as showing previous settings, until the current one arrives.
+//! result can never replace a newer one. Navigation keeps the last completed
+//! image while developing the new target; image_target identifies those
+//! displayed pixels separately from the requested target. Clearing or closing
+//! the viewer releases the image.
 use crate::{
     coordinator::{PreviewEvent, PreviewImage, PreviewRequest},
     display::Display,
@@ -37,11 +37,11 @@ pub enum Presentation {
     /// The target could not be developed and no image of it is held.
     Error { name: String, message: String },
     Image {
-        /// Developed with the current settings.
+        /// The requested frame, developed with the current settings.
         current: bool,
-        /// A newer request for this frame is pending or developing.
+        /// A newer frame or settings request is pending or developing.
         updating: bool,
-        /// The latest request for this frame failed; the image is older.
+        /// The latest request failed; the displayed image is older.
         error: Option<String>,
         stage: Option<Stage>,
     },
@@ -54,6 +54,7 @@ pub struct ViewerState {
     next_revision: u64,
     requested: Option<Requested>,
     image: Option<Arc<PreviewImage>>,
+    image_target: Option<ViewTarget>,
     error: Option<(u64, String)>,
     stage: Option<(u64, Stage, bool)>,
 }
@@ -64,8 +65,12 @@ impl ViewerState {
     pub fn image(&self) -> Option<&Arc<PreviewImage>> {
         self.image.as_ref()
     }
-    /// Target `frame`. Returns true when it changed; the old frame's image is
-    /// released immediately and display controls are kept.
+    /// The source whose pixels are displayed, which may precede the target.
+    pub fn image_target(&self) -> Option<&ViewTarget> {
+        self.image_target.as_ref()
+    }
+    /// Target `frame`. Returns true when it changed. Keep the last completed
+    /// image until its replacement arrives; None releases it immediately.
     pub fn set_target(&mut self, target: Option<ViewTarget>) -> bool {
         if self.target.as_ref().map(|t| t.frame) == target.as_ref().map(|t| t.frame) {
             if let (Some(current), Some(new)) = (&mut self.target, target) {
@@ -74,7 +79,10 @@ impl ViewerState {
             return false;
         }
         self.target = target;
-        self.image = None;
+        if self.target.is_none() {
+            self.image = None;
+            self.image_target = None;
+        }
         self.error = None;
         self.stage = None;
         self.requested = None;
@@ -126,6 +134,7 @@ impl ViewerState {
             }
             PreviewEvent::Ready(image) if self.latest(image.revision, image.frame) => {
                 self.image = Some(image);
+                self.image_target = self.target.clone();
                 self.stage = None;
                 self.error = None;
                 return true;
@@ -153,9 +162,11 @@ impl ViewerState {
         };
         let stage = self.stage();
         match &self.image {
-            Some(image) if image.frame == target.frame => {
-                let current = processing_key == Some(image.processing_key);
-                let updating = self.requested.is_some_and(|r| r.revision != image.revision)
+            Some(image) => {
+                let same_frame = image.frame == target.frame;
+                let current = same_frame && processing_key == Some(image.processing_key);
+                let updating = (!same_frame
+                    || self.requested.is_some_and(|r| r.revision != image.revision))
                     && self.error.is_none();
                 Presentation::Image {
                     current,
@@ -180,6 +191,7 @@ impl ViewerState {
     pub fn close(&mut self) {
         self.open = false;
         self.image = None;
+        self.image_target = None;
         self.requested = None;
         self.stage = None;
         self.error = None;

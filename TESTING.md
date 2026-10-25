@@ -238,7 +238,10 @@ check that exposure/tonescale/gamma changes issue no processing request, process
 queue (including collapsed rows), skip existing outputs, remove a folder and
 undo, and type invalid and out-of-range values. Sequence UI coverage selects
 a group, scrubs across a gap, toggles detection without losing selection, and
-exports every member with its original filename. CLI integration compares
+exports every member with its original filename. Viewer regressions check
+retaining old pixels while a new frame loads or fails, stale-result rejection,
+zoom/pan continuity within sequences, and one/ten-frame keyboard navigation
+(including slider focus and bounds). CLI integration compares
 exports with detection enabled and disabled. A glyph test checks that every
 interface symbol exists in egui's bundled fonts. Without a GPU adapter these
 tests skip unless `VKRAW_REQUIRE_VULKAN=1`. Native drag-and-drop, dialogs,

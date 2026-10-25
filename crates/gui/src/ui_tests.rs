@@ -286,6 +286,12 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         slider.width() > (right - left) * 0.5,
         "timeline uses the viewer width: {slider:?}"
     );
+    {
+        let mut viewer = h.state().viewer.lock().unwrap();
+        viewer.fit = false;
+        viewer.zoom = 4.;
+        viewer.center = [13., 11.];
+    }
     // Arrow on the slider advances one existing frame, crossing the gap 1 -> 3.
     h.get_by_label("Sequence frame").focus();
     h.step();
@@ -303,6 +309,12 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         h.state().queue_view.selected_frames(&h.state().queue).len(),
         3
     );
+    {
+        let viewer = h.state().viewer.lock().unwrap();
+        assert!(!viewer.fit, "sequence navigation preserves manual zoom/pan");
+        assert_eq!(viewer.zoom, 4.);
+        assert_eq!(viewer.center, [13., 11.]);
+    }
     assert!(!out.exists(), "scrubbing is preview only");
     h.state_mut().queue_view.filter.text = "no-matching-frame".into();
     h.step();
@@ -354,6 +366,75 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     assert_eq!((run.submitted, run.succeeded, run.failed), (3, 3, 0));
     for stem in ["take_000001", "take_3", "take_000010"] {
         assert!(out.join("sequence").join(format!("{stem}.exr")).is_file());
+    }
+}
+
+#[test]
+fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("sequence");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..13 {
+        std::fs::write(
+            root.join(format!("take_{i:06}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().pending_view = Some(root.join("take_000000.DNG").canonicalize().unwrap());
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "sequence preview", |a| {
+        a.viewer.lock().unwrap().state.image().is_some()
+    });
+    let sequence = h.state().queue.sequences()[0].clone();
+    {
+        let mut viewer = h.state().viewer.lock().unwrap();
+        viewer.fit = false;
+        viewer.zoom = 3.;
+        viewer.center = [12., 11.];
+    }
+    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (l + r) / 2.,
+            (t + b) / 2.,
+        )));
+    h.step();
+    for (key, modifiers, index, slider_focus) in [
+        (egui::Key::ArrowRight, egui::Modifiers::SHIFT, 10, false),
+        (egui::Key::ArrowLeft, egui::Modifiers::SHIFT, 0, false),
+        (egui::Key::ArrowRight, egui::Modifiers::NONE, 1, false),
+        (egui::Key::ArrowRight, egui::Modifiers::SHIFT, 11, true),
+        (egui::Key::ArrowRight, egui::Modifiers::SHIFT, 12, true),
+        (egui::Key::ArrowLeft, egui::Modifiers::SHIFT, 2, true),
+        (egui::Key::ArrowLeft, egui::Modifiers::SHIFT, 0, true),
+        (egui::Key::ArrowLeft, egui::Modifiers::NONE, 0, true),
+    ] {
+        if slider_focus {
+            h.get_by_label("Sequence frame").focus();
+            h.step();
+        }
+        h.key_press_modifiers(modifiers, key);
+        until(&mut h, "sequence keyboard navigation", |a| {
+            let viewer = a.viewer.lock().unwrap();
+            viewer
+                .state
+                .target()
+                .is_some_and(|t| t.frame == sequence.members[index].id)
+                && viewer
+                    .state
+                    .image()
+                    .is_some_and(|i| i.frame == sequence.members[index].id)
+        });
+        let viewer = h.state().viewer.lock().unwrap();
+        assert!(!viewer.fit);
+        assert_eq!(viewer.zoom, 3.);
+        assert_eq!(viewer.center, [12., 11.]);
     }
 }
 

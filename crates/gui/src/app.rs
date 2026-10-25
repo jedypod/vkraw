@@ -771,9 +771,8 @@ impl VKrawApp {
         let mut viewer = self.viewer.lock().unwrap();
         let was_open = viewer.state.open;
         viewer.state.open = true;
-        if viewer.state.set_target(target) {
-            viewer.fit = true;
-        }
+        let sequence = self.queue.sequence_for(frame).cloned();
+        viewer.set_target(target, sequence);
         drop(viewer);
         if was_open {
             ctx.send_viewport_cmd_to(viewer_ui::id(), egui::ViewportCommand::Focus);
@@ -811,7 +810,7 @@ impl VKrawApp {
         if let Some(target) = viewer.state.target().map(|t| t.frame)
             && self.queue.frame(target).is_none()
         {
-            viewer.state.set_target(None);
+            viewer.set_target(None, None);
         }
         if viewer.state.open
             && let Some(active) = active
@@ -823,9 +822,7 @@ impl VKrawApp {
                 name: f.name(),
                 path: f.path.clone(),
             };
-            if viewer.state.set_target(Some(target)) {
-                viewer.fit = true;
-            }
+            viewer.set_target(Some(target), self.queue.sequence_for(active).cloned());
         }
         // Whatever changed the viewer's frame, the queue then shows it
         // selected. Only on a change, so a later folder selection stays.

@@ -188,10 +188,13 @@ it at 100%, since zooming out averages neighbouring photosites.
 
 Changing a processing setting re-renders the frame: after about 150 ms of
 continuous editing, or as soon as the edit ends. Until the new result arrives
-the previous image stays, marked *Updating — previous settings*. A new frame
-shows a placeholder with its own name until its pixels arrive; an older
-frame's image is never shown under a newer name. Encoder settings do not
-re-render.
+the previous image stays, marked *Updating — previous settings*. When changing
+frames, the last completed image stays visible while the new target decodes and
+develops. The title and timeline name the requested frame; an overlay identifies
+the displayed previous frame, and the status and pixel inspector describe those
+retained pixels. If loading fails, the previous image stays with an error.
+The first preview uses a placeholder until its pixels arrive. Encoder settings
+do not re-render.
 
 ### Display contract
 
@@ -244,7 +247,11 @@ drag started. Any other left drag pans, with or without Alt.
 to the image at the current zoom, keeping it within the monitor and
 correcting once if the toolbar or status line rewraps at the new width.
 Left and Right show the previous or next frame in the queue's listed order,
-continuing into the next folder; the queue selection follows the viewer, and
+continuing into the next folder; **Shift+Left/Right** moves ten frames, clamped
+at the ends. The shortcut also works when the sequence slider has focus.
+Zoom, pan and Fit mode are preserved while navigating within the same detected
+sequence; switching to an unrelated frame or sequence resets to Fit.
+The queue selection follows the viewer, and
 the queue scrolls to it when it is off screen. At 100% one image pixel covers one physical display pixel on
 HiDPI displays, sampled nearest-neighbour; zoomed-out views filter the linear
 data (a box pyramid and bilinear sampling) before display encoding. Hovering

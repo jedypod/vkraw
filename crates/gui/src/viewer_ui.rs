@@ -11,7 +11,7 @@ use vkraw_app::{
     persist::Geometry,
     queue::FrameId,
     sequence::Sequence,
-    viewer::{Presentation, ViewerState},
+    viewer::{Presentation, ViewTarget, ViewerState},
 };
 use vkraw_core::scheduling::Stage;
 
@@ -46,7 +46,7 @@ pub struct ViewerShared {
     /// The image area (framebuffer pixels: left, top, right, bottom) and
     /// placement of the last drawn frame.
     pub last_layout: Option<([f32; 4], Placement)>,
-    /// Move the viewer to the previous (−1) or next (+1) queued frame.
+    /// Move the viewer by this many queued frames.
     pub step: i32,
     pub sequence: Option<Arc<Sequence<FrameId>>>,
     pub requested_frame: Option<FrameId>,
@@ -98,6 +98,23 @@ impl ViewerShared {
         };
         shared.sync_display_text();
         shared
+    }
+    /// Keep the view transform when the next target belongs to this sequence.
+    pub fn set_target(
+        &mut self,
+        target: Option<ViewTarget>,
+        sequence: Option<Arc<Sequence<FrameId>>>,
+    ) {
+        let same_sequence = self.state.target().is_some()
+            && self
+                .sequence
+                .as_ref()
+                .zip(sequence.as_ref())
+                .is_some_and(|(a, b)| a.key == b.key);
+        if self.state.set_target(target) && !same_sequence {
+            self.fit = true;
+        }
+        self.sequence = sequence;
     }
     pub fn sync_display_text(&mut self) {
         self.exposure_text = format!("{:+.2}", self.state.display.exposure);
@@ -169,6 +186,7 @@ fn title(s: &ViewerShared) -> String {
         return "vkraw viewer — Select a RAW frame".into();
     };
     let state = match s.state.presentation(s.processing_key) {
+        Presentation::Image { error: Some(_), .. } => "update failed".into(),
         Presentation::Image {
             current: true,
             updating: false,
@@ -289,6 +307,7 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         .x;
     let track_width = (ui.available_width() - label_width - ui.spacing().item_spacing.x).max(40.);
     ui.spacing_mut().slider_width = track_width;
+    let original_index = index;
     let slider = egui::Slider::new(&mut index, 0..=sequence.members.len() - 1)
         .show_value(false)
         .step_by(1.)
@@ -296,9 +315,25 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         .custom_formatter(|v, _| sequence.members[v.round() as usize].number.to_string());
     // The slider visits only existing frames, including across gaps.
     let response = ui.add(slider).on_hover_text(
-        "Choose an existing sequence frame for inspection. Gaps are skipped; no realtime playback.",
+        "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. No realtime playback.",
     );
-    if response.changed() {
+    let jump = if response.has_focus() {
+        ui.input(|i| {
+            if i.modifiers.matches_exact(egui::Modifiers::SHIFT) {
+                10 * (i32::from(i.key_pressed(egui::Key::ArrowRight))
+                    - i32::from(i.key_pressed(egui::Key::ArrowLeft)))
+            } else {
+                0
+            }
+        })
+    } else {
+        0
+    };
+    if jump != 0 {
+        index = (original_index as i64 + i64::from(jump))
+            .clamp(0, sequence.members.len() as i64 - 1) as usize;
+    }
+    if response.changed() || jump != 0 {
         s.requested_frame = Some(sequence.members[index].id);
     }
 }
@@ -535,7 +570,7 @@ fn fit_geometry(
 }
 /// Viewer keys: R/G/B toggle a channel, Shift+R resets exposure, gamma and
 /// channels, Ctrl+Shift+R (Cmd on macOS) fits the window to the image, Left/Right step
-/// through the queue, F or 0 fits, 1–4 zoom to 100–400%, +/− double or halve.
+/// through the queue (Shift jumps ten), F or 0 fits, 1–4 zoom to 100–400%, +/− double or halve.
 fn keys(ui: &Ui, s: &mut ViewerShared) {
     let toggle = |s: &mut ViewerShared, c: Channels| {
         s.state.display.channels = if s.state.display.channels == c {
@@ -557,6 +592,15 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         {
             s.resize_window = s.native;
         }
+        if i.modifiers.is_none() || i.modifiers.matches_exact(egui::Modifiers::SHIFT) {
+            let step = if i.modifiers.shift { 10 } else { 1 };
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                s.step -= step;
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                s.step += step;
+            }
+        }
         if i.modifiers.any() {
             return;
         }
@@ -568,12 +612,6 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         }
         if i.key_pressed(egui::Key::G) {
             toggle(s, Channels::Green);
-        }
-        if i.key_pressed(egui::Key::ArrowLeft) {
-            s.step -= 1;
-        }
-        if i.key_pressed(egui::Key::ArrowRight) {
-            s.step += 1;
         }
         if i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::Num0) {
             s.fit = true;
@@ -627,7 +665,8 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
     let image = s.state.image();
     if let Some(target) = s.state.target() {
         ui.horizontal_wrapped(|ui| {
-            ui.strong(&target.name);
+            // Metadata and inspector values describe the displayed pixels.
+            ui.strong(&s.state.image_target().unwrap_or(target).name);
             let Some(image) = image else {
                 return;
             };
@@ -876,13 +915,24 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     {
         ctx.request_repaint();
     }
-    // Overlays: never present an older frame under a newer name.
+    // Label retained pixels separately from the requested frame.
+    let previous_frame = s
+        .state
+        .image_target()
+        .filter(|shown| s.state.target().is_some_and(|t| t.frame != shown.frame));
     let overlay = match presentation {
+        Presentation::Image { error: Some(e), .. } => Some(format!("Update failed: {e}")),
+        Presentation::Image { .. } if previous_frame.is_some() => {
+            let shown = previous_frame.map_or("previous frame", |t| t.name.as_str());
+            Some(format!(
+                "{} — showing {shown}",
+                stage_label(s.state.stage().map(|(stage, _)| stage), s.batch_active)
+            ))
+        }
         Presentation::Image { updating: true, .. } => {
             Some("Updating — previous settings".to_owned())
         }
         Presentation::Image { current: false, .. } => Some("Showing previous settings".to_owned()),
-        Presentation::Image { error: Some(e), .. } => Some(format!("Update failed: {e}")),
         _ => None,
     };
     if let Some(text) = overlay {
