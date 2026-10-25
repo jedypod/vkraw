@@ -4,7 +4,7 @@
 //! saturation: v1 only raises the supplied reference after finding a spatially
 //! flat, populated upper cluster with a shoulder and very little higher data.
 //! All decisions use linear camera-space CFA, before transfer or white balance.
-use crate::image::{CfaImage, Linear, Rect};
+use crate::image::{CfaImage, CfaKind, Linear, Rect};
 use anyhow::{Result, ensure};
 
 const BINS: usize = 2048;
@@ -69,6 +69,10 @@ impl Estimate {
 /// Both greens must independently agree before the shared green is changed.
 pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> Result<Estimate> {
     active.validate(image.size())?;
+    ensure!(
+        image.pattern.kind() == CfaKind::Bayer,
+        "clipping estimation needs a Bayer sensor"
+    );
     ensure!(
         fallback.iter().all(|v| v.is_finite() && *v > 0.),
         "invalid clipping references"

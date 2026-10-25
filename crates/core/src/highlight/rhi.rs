@@ -681,6 +681,10 @@ fn restore(
 ) -> Result<()> {
     settings.validate()?;
     ensure!(
+        image.pattern.kind() == CfaKind::Bayer,
+        "rhi needs a Bayer sensor"
+    );
+    ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
         "invalid rhi sensor clipping levels"
     );
@@ -1317,6 +1321,10 @@ pub(crate) fn scratch_bytes(
     clipping: [f32; 3],
     settings: Settings,
 ) -> Result<usize> {
+    ensure!(
+        image.pattern.kind() == CfaKind::Bayer,
+        "rhi needs a Bayer sensor"
+    );
     ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
         "invalid rhi sensor clipping levels"

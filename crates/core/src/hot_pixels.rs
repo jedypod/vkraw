@@ -1,6 +1,6 @@
 //! Pre-clipping, sensor-linear hot/cold photosite repair. Port of the project's
 //! HotPixelFilter_v4 / hot_pixel_v3.h experiment: quincunx green, guided R/B.
-use crate::image::{CfaImage, Linear, Plane};
+use crate::image::{CfaImage, CfaKind, Linear, Plane};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
@@ -137,6 +137,10 @@ fn guided<const EDGE: bool>(rows: &[&[f32]; 7], x: usize, threshold: f32) -> f32
 /// 8x8 pass through: the prototype's opposite-neighbour rule needs this extent.
 pub fn filter(input: &CfaImage<Linear>, settings: Settings) -> Result<Plane> {
     settings.validate()?;
+    ensure!(
+        input.pattern.kind() == CfaKind::Bayer,
+        "hot pixel repair needs a Bayer sensor"
+    );
     let size = input.size();
     if size.width < 8 || size.height < 8 {
         return Plane::new(size, input.samples().to_vec());

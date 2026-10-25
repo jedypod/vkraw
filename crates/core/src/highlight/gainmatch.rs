@@ -150,6 +150,10 @@ impl HighlightReconstruction for GainMatch {
         _: &dyn ComputeBackend,
     ) -> Result<bool> {
         self.settings.validate()?;
+        ensure!(
+            image.pattern.kind() == CfaKind::Bayer,
+            "gainmatch needs a Bayer sensor"
+        );
         let model = Model::new(clipping, gains, self.settings)?;
         let size = image.size();
         let (w, h) = (size.width, size.height);
