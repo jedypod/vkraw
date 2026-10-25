@@ -27,7 +27,7 @@ use crate::{
     backend::{
         Algorithm, DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Setting, SettingKind,
     },
-    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Size, reflect},
+    image::{BayerPattern, CfaImage, CfaKind, Interpolation, Plane, RgbImage, Size, reflect},
 };
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -113,7 +113,7 @@ impl DemosaicAlgorithm for Dmod {
             halo: Some(9),
             // Texture row sums: two planes.
             scratch_bytes_per_pixel: 8,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
                 // Mosaic, two texture planes, RGB and the readback.
                 kernel: DeviceKernel::Dmod,

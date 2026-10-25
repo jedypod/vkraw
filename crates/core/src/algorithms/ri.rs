@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Parameter},
-    image::{BayerPattern, CfaImage, Interpolation, RgbImage},
+    image::{CfaImage, CfaKind, Interpolation, RgbImage},
 };
 use anyhow::Result;
 pub struct Ri;
@@ -42,7 +42,7 @@ impl DemosaicAlgorithm for Ri {
         Descriptor {
             halo: Some(28),
             scratch_bytes_per_pixel: 224,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
                 kernel: DeviceKernel::Ri,
                 bytes_per_pixel: 132,

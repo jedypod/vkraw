@@ -6,7 +6,7 @@
 //! is bypassed.
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor},
-    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Size},
+    image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage, Size},
 };
 use anyhow::Result;
 use rayon::prelude::*;
@@ -29,7 +29,7 @@ impl DemosaicAlgorithm for Half {
             // tiling would never be needed to save memory.
             halo: None,
             scratch_bytes_per_pixel: 0,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: None,
             downsample: 2,
             linear: true,
@@ -68,6 +68,7 @@ impl DemosaicAlgorithm for Half {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::BayerPattern;
     #[test]
     fn each_block_keeps_red_blue_and_the_mean_of_its_greens() {
         for pattern in BayerPattern::ALL {

@@ -1,7 +1,7 @@
 //! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
 use crate::{
     backend::{ComputeBackend, Parameter, Requirements, Setting},
-    image::{BayerPattern, CfaImage, Linear, Rect, RgbImage},
+    image::{CfaImage, CfaKind, Linear, Rect, RgbImage},
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -47,7 +47,7 @@ pub trait HighlightReconstruction: Send + Sync {
             radius: 0,
             local: true,
             scratch_bytes_per_pixel: 0,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
         }
     }
     fn apply(&self, image: &mut RgbImage<Linear>, clipping: [f32; 3]) -> Result<()>;

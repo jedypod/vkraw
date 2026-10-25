@@ -16,7 +16,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{self, BayerPattern, CfaImage, Linear, RgbImage},
+    image::{self, CfaImage, CfaKind, Linear, RgbImage},
     laplacian::{self, Hierarchy, Row},
 };
 use anyhow::{Context, Result, ensure};
@@ -273,7 +273,7 @@ impl HighlightReconstruction for Rhi {
             // Fallback for size-only callers. Live scheduler scans decoded
             // samples and uses scratch_bytes() instead of this dense allowance.
             scratch_bytes_per_pixel: 192,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
         }
     }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
@@ -1425,7 +1425,7 @@ pub(crate) fn scratch_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{Plane, Size};
+    use crate::image::{BayerPattern, Plane, Size};
     fn sparse(size: Size, pattern: BayerPattern) -> CfaImage<Linear> {
         CfaImage::<Linear>::new(
             Plane::from_fn(size, |x, y| if x % 31 < 5 && y % 29 < 5 { 1. } else { 0.5 }),

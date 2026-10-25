@@ -5,7 +5,7 @@
 use super::{ari_green, ari_window::Window};
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Padding, Parameter},
-    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage},
+    image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
 
@@ -56,7 +56,7 @@ impl DemosaicAlgorithm for Ari {
         Descriptor {
             halo: Some(320),
             scratch_bytes_per_pixel: 384,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
                 // Four padded f32x4 buffers carry the 3-pixel row/column halo.
                 kernel: DeviceKernel::Ari,

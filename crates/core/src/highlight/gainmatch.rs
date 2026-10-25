@@ -12,7 +12,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{BayerPattern, CfaImage, Linear, Plane, RgbImage},
+    image::{CfaImage, CfaKind, Linear, Plane, RgbImage},
 };
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
@@ -121,7 +121,7 @@ impl HighlightReconstruction for GainMatch {
             local: true,
             // One f32 output mosaic; every estimate reads the original input.
             scratch_bytes_per_pixel: 4,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
         }
     }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
@@ -321,7 +321,10 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{backend::CpuBackend, image::Size};
+    use crate::{
+        backend::CpuBackend,
+        image::{BayerPattern, Size},
+    };
 
     /// Independent transcription of the pointwise Nuke kernel (GainMatch.cpp),
     /// on unbalanced RGB normalized to sensor white.

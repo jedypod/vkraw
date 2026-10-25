@@ -18,7 +18,7 @@ pub trait DemosaicTransfer: Send + Sync {
             radius: 0,
             local: true,
             scratch_bytes_per_pixel: self.scratch_bytes_per_pixel(),
-            patterns: &crate::image::BayerPattern::ALL,
+            cfa: crate::image::CfaKind::Bayer,
         }
     }
     /// Stable identifier.

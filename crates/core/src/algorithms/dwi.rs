@@ -5,7 +5,7 @@
 use super::gdwi::{AXIAL, chroma, sample};
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
-    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage},
+    image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
 pub struct Dwi;
@@ -24,7 +24,7 @@ impl DemosaicAlgorithm for Dwi {
         Descriptor {
             halo: Some(6),
             scratch_bytes_per_pixel: 8,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
                 // Bayer, five planes and the RGB readback.
                 kernel: DeviceKernel::Dwi,

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Parameter},
-    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage},
+    image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
 pub struct Mlri;
@@ -59,7 +59,7 @@ impl DemosaicAlgorithm for Mlri {
         Descriptor {
             halo: Some(27),
             scratch_bytes_per_pixel: 224,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
                 // 128 B/px of device buffers plus the 12 B/px readback.
                 kernel: DeviceKernel::Mlri,

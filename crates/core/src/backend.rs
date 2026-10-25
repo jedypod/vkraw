@@ -1,5 +1,5 @@
 //! Backend contracts: algorithms declare their working set before admission.
-use crate::image::{BayerPattern, CfaImage, Interpolation, Linear, RgbImage, Size};
+use crate::image::{CfaImage, CfaKind, Interpolation, Linear, RgbImage, Size};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -107,7 +107,8 @@ pub struct Requirements {
     pub radius: usize,
     pub local: bool,
     pub scratch_bytes_per_pixel: usize,
-    pub patterns: &'static [BayerPattern],
+    /// The colour filter array kind whose geometry the method assumes.
+    pub cfa: CfaKind,
 }
 
 /// Every per-algorithm fact the planners, backends and documentation use,
@@ -120,7 +121,9 @@ pub struct Descriptor {
     pub halo: Option<usize>,
     /// Host scratch per pixel beyond the mosaic and the RGB output.
     pub scratch_bytes_per_pixel: usize,
-    pub patterns: &'static [BayerPattern],
+    /// The colour filter array kind the algorithm demosaics; frames of the
+    /// other kind run that kind's default algorithm instead.
+    pub cfa: CfaKind,
     /// The device implementation, if there is one.
     pub device: Option<DeviceLayout>,
     /// Output pixels per input pixel along each axis, as 1/n: 1 for full
@@ -235,7 +238,7 @@ pub trait DemosaicAlgorithm: Send + Sync {
             radius: d.halo.unwrap_or(0),
             local: d.halo.is_some(),
             scratch_bytes_per_pixel: d.scratch_bytes_per_pixel,
-            patterns: d.patterns,
+            cfa: d.cfa,
         }
     }
     /// Complete dependency radius, including chained passes and iteration
@@ -399,11 +402,10 @@ impl ComputeBackend for CpuBackend {
         input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
         anyhow::ensure!(
-            input
-                .pattern
-                .bayer()
-                .is_some_and(|p| algorithm.requirements().patterns.contains(&p)),
-            "algorithm does not support this CFA"
+            algorithm.descriptor().cfa == input.pattern.kind(),
+            "{} does not support a {:?} CFA",
+            algorithm.name(),
+            input.pattern.kind()
         );
         let out = algorithm.run_cpu(input)?;
         out.ensure_finite()?;

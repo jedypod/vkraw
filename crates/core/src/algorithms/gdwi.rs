@@ -2,7 +2,7 @@
 //! Ported from Jed Smith's demosaic-rs (gdwi.rs, mdwi_gf.rs and dwi.rs).
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
-    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Window},
+    image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage, Window},
 };
 use anyhow::Result;
 
@@ -130,7 +130,7 @@ impl DemosaicAlgorithm for Gdwi {
         Descriptor {
             halo: Some(7),
             scratch_bytes_per_pixel: 8,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
                 // Bayer, five planes and the RGB readback.
                 kernel: DeviceKernel::Gdwi,
@@ -159,7 +159,7 @@ impl DemosaicAlgorithm for Gdwi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::Size;
+    use crate::image::{BayerPattern, Size};
     #[test]
     fn samples_and_flat_fields_including_small_odd_borders() {
         for pattern in BayerPattern::ALL {
