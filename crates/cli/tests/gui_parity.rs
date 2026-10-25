@@ -167,3 +167,54 @@ fn command_line_and_gui_exports_decode_identically() {
         assert_eq!(cli_meta, gui_meta, "{name} metadata");
     }
 }
+
+#[test]
+fn sequence_detection_and_bypass_export_identical_frames_with_original_names() {
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("take");
+    std::fs::create_dir(&source).unwrap();
+    let names = ["clip_000001", "clip_3", "clip_000010"];
+    for name in names {
+        std::fs::write(
+            source.join(format!("{name}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    for enabled in [true, false] {
+        let output = d.path().join(if enabled { "enabled" } else { "disabled" });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vkraw"));
+        command.arg(&source).arg("-o").arg(&output).args([
+            "--backend",
+            "cpu",
+            "--threads",
+            "2",
+            "--cfa=2",
+            "--sample-type",
+            "float",
+            "--compression",
+            "piz",
+        ]);
+        if !enabled {
+            command.arg("--no-sequences");
+        }
+        let result = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert_eq!(
+            stderr.contains("Detected 1 image sequence(s), 3 frames"),
+            enabled,
+            "{stderr}"
+        );
+        for name in names {
+            assert!(output.join("take").join(format!("{name}.exr")).is_file());
+        }
+    }
+    for name in names {
+        let relative = format!("take/{name}.exr");
+        assert_eq!(
+            read(&d.path().join("enabled").join(&relative)),
+            read(&d.path().join("disabled").join(&relative))
+        );
+    }
+}

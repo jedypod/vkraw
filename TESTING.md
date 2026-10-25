@@ -210,8 +210,10 @@ cancellation, queue identity/reparenting/removal/undo/filters, pure output
 planning with strict collisions and no writes, frozen submissions, single-frame
 renders, skip/cancel terminal counts, stale-preview rejection, preview pixels
 equal to a float EXR export, exposure mapping and the display formula,
-incremental import and cancellation within a large folder, presets/sessions
-with lossless paths, and identical CLI and GUI EXR pixels and
+sequence detection (padding, separators, gaps, duplicates, native names and
+symlink names), grouping through filtering/removal/undo, incremental import and
+cancellation within a large folder, presets/sessions with lossless paths,
+and identical CLI and GUI EXR pixels and
 metadata. Core tests cover shared admission with preview/batch alternation,
 the development gate, retention charges and in-place reconfiguration.
 `raw::dng_probe::tests` checks DNG sensor-IFD selection against rawler and
@@ -234,7 +236,10 @@ they also check channel replication and linear-light
 downsampling. `ui_tests` import, open the viewer, retarget it by selection,
 check that exposure/tonescale/gamma changes issue no processing request, process the
 queue (including collapsed rows), skip existing outputs, remove a folder and
-undo, and type invalid and out-of-range values. A glyph test checks that every
+undo, and type invalid and out-of-range values. Sequence UI coverage selects
+a group, scrubs across a gap, toggles detection without losing selection, and
+exports every member with its original filename. CLI integration compares
+exports with detection enabled and disabled. A glyph test checks that every
 interface symbol exists in egui's bundled fonts. Without a GPU adapter these
 tests skip unless `VKRAW_REQUIRE_VULKAN=1`. Native drag-and-drop, dialogs,
 multi-monitor/DPI behaviour and non-Linux platforms need the manual checks in

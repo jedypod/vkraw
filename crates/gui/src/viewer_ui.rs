@@ -9,6 +9,8 @@ use vkraw_app::{
     coordinator::PreviewEvent,
     display::{self, Channels},
     persist::Geometry,
+    queue::FrameId,
+    sequence::Sequence,
     viewer::{Presentation, ViewerState},
 };
 use vkraw_core::scheduling::Stage;
@@ -46,6 +48,8 @@ pub struct ViewerShared {
     pub last_layout: Option<([f32; 4], Placement)>,
     /// Move the viewer to the previous (−1) or next (+1) queued frame.
     pub step: i32,
+    pub sequence: Option<Arc<Sequence<FrameId>>>,
+    pub requested_frame: Option<FrameId>,
     /// The viewer is its own native window (keys apply whenever it has focus).
     native: bool,
     /// Screen point a modifier zoom keeps fixed while it lasts.
@@ -85,6 +89,8 @@ impl ViewerShared {
             display_changed: false,
             last_layout: None,
             step: 0,
+            sequence: None,
+            requested_frame: None,
             native: false,
             zoom_anchor: None,
             resize_window: false,
@@ -148,7 +154,12 @@ pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
         // Requests for the main window (queue steps, drops, display
         // changes) are handled in its update, which input to this window
         // alone does not run.
-        if s.step != 0 || !s.drops.is_empty() || s.close_requested || s.display_changed {
+        if s.step != 0
+            || s.requested_frame.is_some()
+            || !s.drops.is_empty()
+            || s.close_requested
+            || s.display_changed
+        {
             ctx.request_repaint_of(ViewportId::ROOT);
         }
     });
@@ -236,9 +247,60 @@ fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
 fn body(ui: &mut Ui, s: &mut ViewerShared) {
     egui::TopBottomPanel::top("viewer-controls").show_inside(ui, |ui| controls(ui, s));
     egui::TopBottomPanel::bottom("viewer-status").show_inside(ui, |ui| status(ui, s));
+    if s.sequence.is_some() {
+        egui::TopBottomPanel::bottom("viewer-sequence")
+            .show_inside(ui, |ui| sequence_slider(ui, s));
+    }
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(Color32::BLACK))
         .show_inside(ui, |ui| image_area(ui, s));
+}
+fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
+    let Some(sequence) = &s.sequence else {
+        return;
+    };
+    let current = s
+        .requested_frame
+        .or_else(|| s.state.target().map(|t| t.frame));
+    let Some(mut index) = sequence.members.iter().position(|m| Some(m.id) == current) else {
+        return;
+    };
+    ui.horizontal(|ui| {
+        let member = &sequence.members[index];
+        ui.label(format!(
+            "Frame {:0width$} · {} / {}",
+            member.number,
+            index + 1,
+            sequence.members.len(),
+            width = member.padding
+        ));
+        let first = &sequence.members[0];
+        let last = &sequence.members[sequence.members.len() - 1];
+        ui.label(format!("Range {}–{}", first.number, last.number));
+    });
+    let label_width = ui
+        .painter()
+        .layout_no_wrap(
+            "Sequence frame".into(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            ui.visuals().text_color(),
+        )
+        .size()
+        .x;
+    let track_width = (ui.available_width() - label_width - ui.spacing().item_spacing.x).max(40.);
+    ui.spacing_mut().slider_width = track_width;
+    let slider = egui::Slider::new(&mut index, 0..=sequence.members.len() - 1)
+        .show_value(false)
+        .step_by(1.)
+        .text("Sequence frame")
+        .custom_formatter(|v, _| sequence.members[v.round() as usize].number.to_string());
+    // The slider visits only existing frames, including across gaps.
+    let response = ui.add(slider).on_hover_text(
+        "Choose an existing sequence frame for inspection. Gaps are skipped; no realtime playback.",
+    );
+    if response.changed() {
+        s.requested_frame = Some(sequence.members[index].id);
+    }
 }
 fn controls(ui: &mut Ui, s: &mut ViewerShared) {
     ui.add_space(3.);

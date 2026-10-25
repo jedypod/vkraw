@@ -50,6 +50,8 @@ fn harness_scaled(output: &Path, scale: f32) -> Option<Harness<'static, VKrawApp
                 Startup {
                     output: Some(output),
                     ephemeral: true,
+                    // Legacy flat-queue tests; sequence behavior has its own test.
+                    detect_sequences: Some(false),
                     ..Default::default()
                 },
             );
@@ -236,6 +238,123 @@ fn queue_curation_processing_and_the_single_viewer() {
             .frames()
             .all(|f| matches!(f.status, Status::Skipped))
     );
+}
+
+#[test]
+fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_member() {
+    use vkraw_app::queue::NodeKey;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("sequence");
+    let out = d.path().join("out");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["take_000001.DNG", "take_3.DNG", "take_000010.DNG"] {
+        std::fs::write(root.join(name), dng::fixture_with_size(40, 30)).unwrap();
+    }
+    let Some(mut h) = harness(&out) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "sequence import", |a| {
+        !a.scanning() && a.queue.len() == 3
+    });
+    let group = h.state().queue.sequences()[0].clone();
+    let key = NodeKey::Sequence(group.key.clone());
+    h.get_by_label(&group.label()).click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "first sequence preview", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.frame == group.members[0].id)
+    });
+    assert!(h.state().queue_view.selected.contains(&key));
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3
+    );
+    let slider = h.get_by_label("Sequence frame").rect();
+    let [left, _, right, bottom] = h.state().viewer.lock().unwrap().last_layout.unwrap().0;
+    assert!(
+        slider.top() >= bottom - 1.,
+        "sequence slider is below the image"
+    );
+    assert!(
+        slider.width() > (right - left) * 0.5,
+        "timeline uses the viewer width: {slider:?}"
+    );
+    // Arrow on the slider advances one existing frame, crossing the gap 1 -> 3.
+    h.get_by_label("Sequence frame").focus();
+    h.step();
+    h.key_press(egui::Key::ArrowRight);
+    until(&mut h, "gap-crossing sequence preview", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.frame == group.members[1].id)
+    });
+    assert!(h.state().queue_view.selected.contains(&key));
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3
+    );
+    assert!(!out.exists(), "scrubbing is preview only");
+    h.state_mut().queue_view.filter.text = "no-matching-frame".into();
+    h.step();
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3,
+        "fully filtered sequence selections retain every member"
+    );
+    h.state_mut().queue_view.filter.text.clear();
+    h.step();
+    let revision = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .revision;
+    // Toggling grouping preserves selection, image and all export paths.
+    h.get_by_label("Detect image sequences").click_accesskit();
+    h.step();
+    h.step();
+    assert!(!h.state().queue.detect_sequences());
+    assert!(h.state().viewer.lock().unwrap().sequence.is_none());
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3
+    );
+    assert_eq!(
+        h.state()
+            .viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .unwrap()
+            .revision,
+        revision
+    );
+    h.get_by_label("Detect image sequences").click_accesskit();
+    h.step();
+    assert!(h.state().viewer.lock().unwrap().sequence.is_some());
+    h.get_by_label("▶ Render selection").click_accesskit();
+    until(&mut h, "sequence export", |a| {
+        a.run.as_ref().is_some_and(|r| r.finished.is_some())
+    });
+    let run = h.state().run.as_ref().unwrap();
+    assert_eq!((run.submitted, run.succeeded, run.failed), (3, 3, 0));
+    for stem in ["take_000001", "take_3", "take_000010"] {
+        assert!(out.join("sequence").join(format!("{stem}.exr")).is_file());
+    }
 }
 
 #[test]

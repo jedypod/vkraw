@@ -13,12 +13,13 @@ mod viewer_ui;
 
 use eframe::egui;
 
-const USAGE: &str = "vkraw-gui [--output DIR] [--view FILE] [--wayland] [PATH...]
+const USAGE: &str = "vkraw-gui [--output DIR] [--view FILE] [--no-sequences] [--wayland] [PATH...]
 
 Paths are added to the queue on start (files and folders, recursively).
 Nothing is processed until you submit.
   --output DIR   Use DIR as the output folder.
   --view FILE    Add FILE and open it in the viewer.
+  --no-sequences Treat numbered RAW files as individual images.
   --wayland      Use native Wayland. File drag-and-drop is unavailable there
                  (winit 0.30); by default an X11 (XWayland) connection is used
                  when one is available so drops work.
@@ -36,6 +37,7 @@ fn main() -> eframe::Result<()> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--wayland") => wayland = true,
+            Some("--no-sequences") => startup.detect_sequences = Some(false),
             Some(flag @ ("--output" | "--view")) => {
                 let Some(value) = args.next().map(std::path::PathBuf::from) else {
                     eprintln!("{flag} needs a path\n\n{USAGE}");

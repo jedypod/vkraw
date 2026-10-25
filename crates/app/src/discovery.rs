@@ -12,6 +12,8 @@ use vkraw_core::raw;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredInput {
+    /// Imported location, preserving a file symlink's own name.
+    pub located: PathBuf,
     /// Canonical source path, the frame's identity.
     pub path: PathBuf,
     /// Output path relative to the destination directory, with `.exr`.
@@ -58,6 +60,7 @@ fn add(path: &Path, root: Option<&Root>, inputs: &mut Vec<DiscoveredInput>) -> R
     };
     relative.set_extension("exr");
     inputs.push(DiscoveredInput {
+        located,
         path: canonical,
         relative_output: relative,
         root: root.map(|r| r.path.clone()),

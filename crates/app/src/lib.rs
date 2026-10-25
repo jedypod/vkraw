@@ -13,6 +13,7 @@ pub mod persist;
 pub mod queue;
 pub mod registry;
 pub mod schema;
+pub mod sequence;
 pub mod settings;
 pub mod units;
 pub mod view;

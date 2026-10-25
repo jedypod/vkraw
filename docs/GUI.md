@@ -18,6 +18,7 @@ target/release/vkraw-gui --output renders --view frame.DNG
 | `PATH...` | Add files and folders to the queue. Nothing is processed until you submit. |
 | `--output DIR` | Use `DIR` as the output folder. |
 | `--view FILE` | Add `FILE` and open it in the viewer. |
+| `--no-sequences` | Disable sequence grouping, overriding the restored session preference. |
 | `--wayland` | Use native Wayland (see [Linux](#linux-wayland-and-x11)). |
 
 A plain `cargo build` builds only the command line; GUI dependencies are not
@@ -67,6 +68,39 @@ the viewer are added to the queue without changing the viewer's frame.
   Keyboard: Up/Down move, Left/Right collapse/expand, Enter opens the viewer
   or toggles a folder, Delete removes, Ctrl/Cmd+Z undoes. Double-click opens
   a frame in the viewer or toggles a folder.
+
+### Image sequences
+
+**Detect image sequences** is enabled by default in the main toolbar and saved
+with the session. Files in the same directory form a sequence when their
+basenames have the same prefix followed by a final decimal frame number and
+the same extension (case-insensitive). For example,
+`A002_998_20261017_000001.DNG` through `A002_998_20261017_000190.DNG`
+form one sequence. Any separator, or none, is accepted; padding may vary.
+Different folders and extensions stay separate. Detection uses the files you
+import; opening a single numbered RAW does not import its siblings.
+
+Sequences require at least two frames. Gaps stay in one sequence. Duplicate
+numbers such as `take1.dng` and `take01.dng` make that candidate group ambiguous,
+so its files stay individual images. Numeric suffixes beyond the unsigned
+64-bit range also stay individual images.
+
+A sequence row shows its frame range and aggregate status. Click its triangle
+to expand individual frames; double-click or press Enter to open the sequence
+in the viewer. Selecting a sequence includes all of its frames for **Render
+selection** and **Remove from queue**, including children hidden by a filter.
+Individual children can still be selected separately. Each frame keeps its own
+status, source identity and output filename. **Process queue** includes every
+queued frame with grouping either on or off.
+
+The viewer shows a bottom **Sequence frame** slider for the current sequence,
+along with the source frame number, position/count and range. Scrubbing visits
+existing frames in numeric order and skips gaps; it requests an ordinary
+preview, with no playback or frame-rate assumptions. The selected sequence
+stays selected while scrubbing, so exporting the selection still exports the
+whole sequence. Disabling detection hides the slider and restores individual
+queue rows while preserving the inspected frame and selected member frames.
+
 
 ### Settings
 

@@ -267,6 +267,11 @@ enum StoredKey {
     Root(u32),
     Folder(u32, StoredPath),
     Loose,
+    Sequence {
+        directory: StoredPath,
+        prefix: StoredPath,
+        extension: StoredPath,
+    },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -284,6 +289,8 @@ struct SessionFile {
     platform: String,
     #[serde(default)]
     output_directory: Option<StoredPath>,
+    #[serde(default = "sequences_default")]
+    detect_sequences: bool,
     #[serde(default)]
     display: Display,
     #[serde(default)]
@@ -301,6 +308,10 @@ struct SessionFile {
     removed: Vec<StoredPath>,
     settings: toml::Value,
 }
+fn sequences_default() -> bool {
+    true
+}
+
 /// Everything a session restores. Missing sources stay visible as missing.
 pub struct Session {
     pub settings: Settings,
@@ -339,6 +350,7 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
         version: VERSION,
         platform: platform().into(),
         output_directory: session.output_directory.map(StoredPath::new),
+        detect_sequences: session.queue.detect_sequences(),
         display: session.display,
         viewer: session.viewer,
         viewer_open: session.viewer_open,
@@ -349,6 +361,11 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
                 NodeKey::Root(r) => Some(StoredKey::Root(*r)),
                 NodeKey::Folder(r, p) => Some(StoredKey::Folder(*r, StoredPath::new(p))),
                 NodeKey::Loose => Some(StoredKey::Loose),
+                NodeKey::Sequence(k) => Some(StoredKey::Sequence {
+                    directory: StoredPath::new(&k.directory),
+                    prefix: StoredPath::from_os(&k.prefix),
+                    extension: StoredPath::from_os(&k.extension),
+                }),
                 NodeKey::Frame(_) => None,
             })
             .collect(),
@@ -400,6 +417,7 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
         }
     };
     let mut queue = Queue::new();
+    queue.set_detect_sequences(file.detect_sequences);
     for root in &file.roots {
         if let (Some(p), Ok(namespace)) = (path(&root.path, &mut info), root.namespace.os()) {
             queue.restore_root(Root {
@@ -448,6 +466,15 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             StoredKey::Root(r) => Some(NodeKey::Root(*r)),
             StoredKey::Folder(r, p) => p.path().ok().map(|p| NodeKey::Folder(*r, p)),
             StoredKey::Loose => Some(NodeKey::Loose),
+            StoredKey::Sequence {
+                directory,
+                prefix,
+                extension,
+            } => Some(NodeKey::Sequence(crate::sequence::Key {
+                directory: directory.path().ok()?,
+                prefix: prefix.os().ok()?,
+                extension: extension.os().ok()?,
+            })),
         })
         .collect();
     Ok(Loaded {
@@ -554,7 +581,16 @@ mod tests {
             Status::Stage(vkraw_core::scheduling::Stage::Encoding);
         queue.frame_mut(ids[1]).unwrap().status = Status::Failed("bad".into());
         std::fs::remove_file(root.join("2.dng")).unwrap();
-        let expanded = [NodeKey::Root(0), NodeKey::Folder(0, "a".into())];
+        queue.set_detect_sequences(false);
+        let expanded = [
+            NodeKey::Root(0),
+            NodeKey::Folder(0, "a".into()),
+            NodeKey::Sequence(crate::sequence::Key {
+                directory: root.clone(),
+                prefix: "clip_".into(),
+                extension: "dng".into(),
+            }),
+        ];
         let display = Display {
             exposure: -1.5,
             gamma: 1.8,
@@ -580,6 +616,15 @@ mod tests {
         assert!(loaded.notes.is_empty());
         assert_eq!(loaded.info, ["1 queued source file(s) are missing"]);
         let s = loaded.value;
+        assert!(!s.queue.detect_sequences());
+        let legacy = text.replace("detect-sequences = false\n", "");
+        assert!(
+            parse_session(&legacy, &Registries::BUILTIN)
+                .unwrap()
+                .value
+                .queue
+                .detect_sequences()
+        );
         assert_eq!(s.queue.ordered().len(), 2);
         assert_eq!(s.queue.frame(ids[0]).unwrap().status, Status::Interrupted);
         assert!(s.queue.frame(ids[1]).unwrap().missing);

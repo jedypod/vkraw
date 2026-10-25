@@ -77,6 +77,7 @@ struct Scan {
 /// Command-line choices applied once the window starts.
 #[derive(Default)]
 pub struct Startup {
+    pub detect_sequences: Option<bool>,
     pub output: Option<PathBuf>,
     pub view: Option<PathBuf>,
     /// Session file; None uses the platform data folder.
@@ -223,6 +224,10 @@ impl VKrawApp {
             synced_target: None,
         };
         app.restore_session();
+        if let Some(enabled) = startup.detect_sequences {
+            app.queue.set_detect_sequences(enabled);
+            app.session_dirty = true;
+        }
         if let Some(output) = startup.output {
             app.output_directory = Some(std::path::absolute(&output).unwrap_or(output));
         }
@@ -231,6 +236,17 @@ impl VKrawApp {
             app.import(paths, false, false);
         }
         app
+    }
+    pub fn set_detect_sequences(&mut self, enabled: bool) {
+        if enabled == self.queue.detect_sequences() {
+            return;
+        }
+        if !enabled {
+            let frames = self.queue_view.selected_frames(&self.queue);
+            self.queue_view.selected = frames.into_iter().map(NodeKey::Frame).collect();
+        }
+        self.queue.set_detect_sequences(enabled);
+        self.session_dirty = true;
     }
     pub fn info(&mut self, level: Level, text: impl Into<String>) {
         self.log.push(LogEntry {
@@ -776,8 +792,7 @@ impl VKrawApp {
         let next = (index as i64 + step as i64).clamp(0, order.len() as i64 - 1) as usize;
         if next != index {
             let frame = order[next];
-            self.queue_view.reveal(&self.queue, frame);
-            self.queue_view.select_frame(frame);
+            self.queue_view.navigate(&self.queue, frame);
         }
     }
     fn view_target(&self, frame: FrameId) -> Option<ViewTarget> {
@@ -819,6 +834,9 @@ impl VKrawApp {
             .open
             .then(|| viewer.state.target().map(|t| t.frame))
             .flatten();
+        viewer.sequence = target
+            .and_then(|frame| self.queue.sequence_for(frame))
+            .cloned();
         drop(viewer);
         if target == self.synced_target {
             return;
@@ -827,8 +845,7 @@ impl VKrawApp {
         if let Some(frame) = target
             && !self.queue_view.selected.contains(&NodeKey::Frame(frame))
         {
-            self.queue_view.reveal(&self.queue, frame);
-            self.queue_view.select_frame(frame);
+            self.queue_view.navigate(&self.queue, frame);
         }
     }
     /// Request a preview when the target or effective processing changed:
@@ -865,6 +882,12 @@ impl VKrawApp {
         }
     }
     fn viewer_commands(&mut self, ctx: &egui::Context) {
+        let requested = self.viewer.lock().unwrap().requested_frame.take();
+        if let Some(frame) = requested
+            && self.queue.frame(frame).is_some()
+        {
+            self.queue_view.navigate(&self.queue, frame);
+        }
         let step = std::mem::take(&mut self.viewer.lock().unwrap().step);
         if step != 0 {
             self.step_viewer(step);
@@ -1198,6 +1221,14 @@ impl VKrawApp {
                     .clicked()
                 {
                     self.glob_entry = Some(String::new());
+                }
+                ui.separator();
+                let mut detect = self.queue.detect_sequences();
+                if ui.checkbox(&mut detect, "Detect image sequences")
+                    .on_hover_text("Group imported files with a common basename and trailing frame numbers. Disable to treat each RAW as an individual image. Does not add unselected sibling files.")
+                    .changed()
+                {
+                    self.set_detect_sequences(detect);
                 }
                 ui.separator();
                 let blocker = self.submit_blocker();
