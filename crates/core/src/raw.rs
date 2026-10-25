@@ -2,7 +2,7 @@
 mod dimensions;
 
 use crate::image::{
-    BayerImage, BayerPattern, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
+    BayerPattern, CfaImage, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
@@ -35,7 +35,7 @@ pub struct CameraMetadata {
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.
 pub struct RawFrame {
-    pub mosaic: BayerImage<Linear>,
+    pub mosaic: CfaImage<Linear>,
     /// Camera default crop, retained as source metadata.
     pub crop: Rect,
     pub active_area: Rect,
@@ -63,13 +63,13 @@ pub struct RgbFrame {
     pub metadata: CameraMetadata,
 }
 pub enum Decoded {
-    Bayer(RawFrame),
+    Cfa(RawFrame),
     Rgb(RgbFrame),
 }
 impl Decoded {
     pub fn size(&self) -> Size {
         match self {
-            Self::Bayer(frame) => frame.mosaic.size(),
+            Self::Cfa(frame) => frame.mosaic.size(),
             Self::Rgb(frame) => frame.rgb.size(),
         }
     }
@@ -142,7 +142,7 @@ pub fn load(path: &Path) -> Result<RawFrame> {
 /// normalized.
 pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
     match decode(path, normalize, OrientOptions::default())? {
-        Decoded::Bayer(frame) => Ok(frame),
+        Decoded::Cfa(frame) => Ok(frame),
         Decoded::Rgb(_) => bail!("unsupported multichannel sensor"),
     }
 }
@@ -246,8 +246,8 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
         }
     };
     let clipping = statistics.margins.map(|v| v / scale);
-    Ok(Decoded::Bayer(RawFrame {
-        mosaic: BayerImage::new(plane, pattern.oriented(applied, size))?,
+    Ok(Decoded::Cfa(RawFrame {
+        mosaic: CfaImage::new(plane, pattern.oriented(applied, size))?,
         crop: applied.rect(crop, size),
         active_area: applied.rect(active, size),
         source_orientation,

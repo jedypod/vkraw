@@ -2,7 +2,7 @@
 //! Fixed alpha=1/2, beta=5/8, gamma=3/4; Bayer-preserving reflected borders.
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
+    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
 use rayon::prelude::*;
@@ -35,7 +35,7 @@ impl DemosaicAlgorithm for Mhc {
             linear: false,
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
         let [mut red, mut green, mut blue] = std::array::from_fn(|_| {
             Plane::new(size, vec![0.; size.pixels()]).expect("RGB dimensions")

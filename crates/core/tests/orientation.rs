@@ -19,7 +19,7 @@ const IGNORE: OrientOptions = OrientOptions {
 
 fn load(path: &std::path::Path, orient: OrientOptions) -> raw::RawFrame {
     match raw::decode(path, true, orient).unwrap() {
-        raw::Decoded::Bayer(frame) => frame,
+        raw::Decoded::Cfa(frame) => frame,
         raw::Decoded::Rgb(_) => panic!("Bayer fixture"),
     }
 }
@@ -233,10 +233,8 @@ fn cfa_exports_keep_their_layout_and_pattern() {
                         "{key} o{recorded}"
                     );
                 }
-                let (
-                    DevelopedPixels::Bayer { plane: a, .. },
-                    DevelopedPixels::Bayer { plane: b, .. },
-                ) = (&first.pixels, &after.pixels)
+                let (DevelopedPixels::Cfa { plane: a, .. }, DevelopedPixels::Cfa { plane: b, .. }) =
+                    (&first.pixels, &after.pixels)
                 else {
                     panic!("CFA exports")
                 };

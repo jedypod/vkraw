@@ -1,7 +1,7 @@
 //! Reversible demosaic-only transfers. Dispatch occurs once per buffer.
 use crate::{
     backend::Parameter,
-    image::{BayerImage, Interpolation, Linear, RgbImage},
+    image::{CfaImage, Interpolation, Linear, RgbImage},
 };
 mod formula;
 use anyhow::Result;
@@ -121,9 +121,9 @@ impl DemosaicTransfer for LogTransfer {
     }
 }
 pub fn encode_bayer(
-    mut image: BayerImage<Linear>,
+    mut image: CfaImage<Linear>,
     curve: &dyn DemosaicTransfer,
-) -> BayerImage<Interpolation> {
+) -> CfaImage<Interpolation> {
     curve.forward(image.plane.data_mut());
     image.into_domain()
 }
@@ -200,7 +200,7 @@ mod tests {
                 let size = Size::new(13, 17).unwrap();
                 let samples: Vec<_> = (0..size.pixels()).map(|i| i as f32 / 31. - 0.1).collect();
                 let input =
-                    BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
+                    CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
                 let encoded = encode_bayer(input, curve);
                 let output = decode_rgb(GDWI.run_cpu(&encoded).unwrap(), curve);
                 for y in 0..size.height {

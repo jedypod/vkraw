@@ -1,7 +1,7 @@
 //! One retained MHC frame; replace or drop it before incompatible work/fallback.
 use crate::VulkanBackend;
 use anyhow::Result;
-use vkraw_core::image::{BayerImage, Size};
+use vkraw_core::image::{CfaImage, Size};
 
 pub(crate) struct Frame {
     pub size: Size,
@@ -84,7 +84,7 @@ impl VulkanBackend {
     pub(crate) fn execute_mhc<D>(
         &self,
         state: &crate::State,
-        input: &BayerImage<D>,
+        input: &CfaImage<D>,
         bytes: u64,
         tail: super::Tail<'_>,
     ) -> Result<super::Readback> {

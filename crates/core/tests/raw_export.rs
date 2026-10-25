@@ -6,7 +6,7 @@ use vkraw_core::{
     color::{camera::WhiteBalance, gamut::Gamut, matrix::IDENTITY},
     develop::{self, CfaMode, CropMode, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
-    image::{BayerImage, BayerPattern, Interpolation, Orientation, Plane, Rect, RgbImage, Size},
+    image::{BayerPattern, CfaImage, Interpolation, Orientation, Plane, Rect, RgbImage, Size},
     raw,
 };
 struct UnusedBackend;
@@ -23,7 +23,7 @@ impl ComputeBackend for UnusedBackend {
     fn demosaic(
         &self,
         _: &dyn DemosaicAlgorithm,
-        _: &BayerImage<Interpolation>,
+        _: &CfaImage<Interpolation>,
     ) -> anyhow::Result<RgbImage<Interpolation>> {
         panic!("raw demosaic")
     }
@@ -49,7 +49,7 @@ fn cfa_layout_crops_the_oriented_output_to_the_requested_pattern() {
             let frame = develop::develop(raw, &options, &UnusedBackend).unwrap();
             assert_eq!(frame.metadata["cfa-pattern"], layout.name());
             assert!(frame.metadata["cfa-layout"].starts_with(layout.name()));
-            let DevelopedPixels::Bayer { plane, pattern, .. } = frame.pixels else {
+            let DevelopedPixels::Cfa { plane, pattern, .. } = frame.pixels else {
                 panic!("expected Bayer")
             };
             // Only the crop changes; samples are never resampled.
@@ -93,7 +93,7 @@ fn bayer_bypasses_color_and_backend_and_follows_output_orientation() {
                 .find(|p| p.name() == frame.metadata["cfa-pattern"])
                 .unwrap();
             assert!(frame.demosaic_time.is_zero() && frame.color_time.is_zero());
-            let DevelopedPixels::Bayer {
+            let DevelopedPixels::Cfa {
                 plane,
                 pattern,
                 matrix,
@@ -205,7 +205,7 @@ fn cfa_mode_three_applies_white_balance() {
         frame.metadata["rgb-gains"],
         format!("{:?}", [2f32, 1., 1.5])
     );
-    let DevelopedPixels::Bayer { plane, .. } = frame.pixels else {
+    let DevelopedPixels::Cfa { plane, .. } = frame.pixels else {
         panic!("expected Bayer")
     };
     for y in 0..size.height {
@@ -226,7 +226,7 @@ fn cfa_clip_normalize_divides_by_the_lowest_estimated_clip_level() {
         ramp.min(levels[pattern.channel(x, y)]) + 0.001 * (((n >> 8) % 17) as f32 / 16. - 0.5)
     };
     let frame = || raw::RawFrame {
-        mosaic: BayerImage::new(Plane::from_fn(size, sample), pattern).unwrap(),
+        mosaic: CfaImage::new(Plane::from_fn(size, sample), pattern).unwrap(),
         crop: Rect::full(size),
         active_area: Rect::full(size),
         source_orientation: Orientation(1),
@@ -258,7 +258,7 @@ fn cfa_clip_normalize_divides_by_the_lowest_estimated_clip_level() {
             .parse()
             .unwrap();
         assert!((divisor - 1.08).abs() < 0.001, "{divisor}");
-        let DevelopedPixels::Bayer { plane, .. } = frame.pixels else {
+        let DevelopedPixels::Cfa { plane, .. } = frame.pixels else {
             panic!("expected Bayer")
         };
         for y in 0..size.height {
@@ -369,7 +369,7 @@ fn cfa_mode_one_scales_raw_values_by_white_level_and_mode_four_applies_the_gamut
     let frame = develop::develop(raw_frame, &options, &UnusedBackend).unwrap();
     assert_eq!(frame.metadata["bayer"], "raw");
     assert!(frame.metadata["raw-linearization"].contains(&format!("white level {white}")));
-    let DevelopedPixels::Bayer { plane, matrix, .. } = frame.pixels else {
+    let DevelopedPixels::Cfa { plane, matrix, .. } = frame.pixels else {
         panic!("expected Bayer")
     };
     assert_eq!(plane.data(), expected);
@@ -385,7 +385,7 @@ fn cfa_mode_one_scales_raw_values_by_white_level_and_mode_four_applies_the_gamut
     let frame = develop::develop(normalized, &options, &UnusedBackend).unwrap();
     assert_eq!(frame.metadata["bayer"], "gamut");
     assert_eq!(frame.metadata["output-gamut_name"], "egamut2");
-    let DevelopedPixels::Bayer { matrix, .. } = frame.pixels else {
+    let DevelopedPixels::Cfa { matrix, .. } = frame.pixels else {
         panic!("expected Bayer")
     };
     assert_ne!(matrix, IDENTITY);

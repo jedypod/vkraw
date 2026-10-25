@@ -11,7 +11,7 @@
 //! algorithms' (phase-preserving reflection).
 use crate::{
     backend::{Algorithm, DemosaicAlgorithm, Descriptor, Parameter, Setting, SettingKind},
-    image::{BayerImage, Interpolation, Plane, RgbImage, reflect},
+    image::{CfaImage, Interpolation, Plane, RgbImage, reflect},
 };
 use anyhow::Result;
 use rayon::prelude::*;
@@ -175,7 +175,7 @@ impl DemosaicAlgorithm for Filtered {
         }
         d
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         Ok(self.filter.apply_rgb(self.inner.run_cpu(input)?))
     }
 }

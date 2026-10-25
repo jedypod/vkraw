@@ -3,7 +3,7 @@ use std::{path::Path, time::Instant};
 use vkraw_core::{
     algorithms,
     backend::{ComputeBackend, CpuBackend},
-    image::{BayerImage, BayerPattern, Plane, Size},
+    image::{BayerPattern, CfaImage, Plane, Size},
     raw,
     transfer::{self, LOG},
 };
@@ -29,7 +29,7 @@ fn main() -> anyhow::Result<()> {
     };
     let input = if source == "synthetic" {
         let pattern = BayerPattern::Rggb;
-        BayerImage::new(
+        CfaImage::new(
             Plane::from_fn(Size::new(1024, 768)?, |x, y| {
                 let edge = if x > y * 4 / 3 { 0.4 } else { 0.05 };
                 edge + [0.1, 0.2, 0.3][pattern.channel(x, y)]

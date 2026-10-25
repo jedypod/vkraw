@@ -5,7 +5,7 @@ use vkraw_core::{
     algorithms::{DMOD, Dmod},
     backend::{Algorithm, ComputeBackend, CpuBackend},
     encoding::ExrSampleType,
-    image::{BayerImage, BayerPattern, Plane, Size},
+    image::{BayerPattern, CfaImage, Plane, Size},
     postfilter::{Filtered, PostFilter},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
@@ -44,10 +44,10 @@ fn dmod_device_parity_settings_post_filter_tiling_and_half_output() {
                     1 => -0.01,
                     _ => ((3 * x * x + 5 * y * y + 7 * x * y + x * 17 + y * 31) % 97) as f32 / 49.,
                 });
-                let input = BayerImage::new(plane.clone(), pattern).unwrap();
+                let input = CfaImage::new(plane.clone(), pattern).unwrap();
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let encoded = transfer::encode_bayer(
-                        BayerImage::new(plane.clone(), pattern).unwrap(),
+                        CfaImage::new(plane.clone(), pattern).unwrap(),
                         curve,
                     );
                     let expected = transfer::decode_rgb(

@@ -5,7 +5,7 @@
 use super::gdwi::{AXIAL, chroma, sample};
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
+    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
 pub struct Dwi;
@@ -36,7 +36,7 @@ impl DemosaicAlgorithm for Dwi {
             linear: false,
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         let green = Plane::from_fn(input.size(), |x, y| {
             if input.pattern.channel(x, y) == 1 {
                 return input.plane.get(x, y);

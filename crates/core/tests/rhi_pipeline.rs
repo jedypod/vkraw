@@ -5,7 +5,7 @@ use vkraw_core::{
     encoding::ExrSettings,
     highlight::{HighlightReconstruction, OFF, RHI},
     image::{
-        BayerImage, BayerPattern, Interpolation, Linear, Orientation, Plane, Rect, RgbImage, Size,
+        BayerPattern, CfaImage, Interpolation, Linear, Orientation, Plane, Rect, RgbImage, Size,
     },
     raw::{CameraMetadata, RawFrame},
     scheduling,
@@ -29,7 +29,7 @@ impl ComputeBackend for ObservingBackend {
     fn try_demosaic_with_transfer(
         &self,
         _: &dyn DemosaicAlgorithm,
-        image: &BayerImage<Linear>,
+        image: &CfaImage<Linear>,
         _: &dyn DemosaicTransfer,
     ) -> anyhow::Result<Option<RgbImage<Linear>>> {
         assert_eq!(image.samples(), &self.expected);
@@ -43,7 +43,7 @@ impl ComputeBackend for ObservingBackend {
     fn demosaic(
         &self,
         _: &dyn DemosaicAlgorithm,
-        image: &BayerImage<Interpolation>,
+        image: &CfaImage<Interpolation>,
     ) -> anyhow::Result<RgbImage<Interpolation>> {
         assert!(!self.device_transfer);
         let mut expected = self.expected.clone();
@@ -61,7 +61,7 @@ impl ComputeBackend for ObservingBackend {
 fn frame(size: Size) -> RawFrame {
     let pattern = BayerPattern::Bggr;
     RawFrame {
-        mosaic: BayerImage::new(
+        mosaic: CfaImage::new(
             Plane::from_fn(size, |x, y| {
                 ((0.2 + 2.5 * x as f32 / (size.width - 1) as f32)
                     * [1., 0.5, 0.2][pattern.channel(x, y)])
@@ -160,7 +160,7 @@ fn scheduler_reserves_rhi_scratch_and_bayer_export_bypasses_it() {
     let original = raw.mosaic.samples().to_vec();
     let developed = develop::develop(raw, &options, &CpuBackend).unwrap();
     assert_eq!(developed.metadata["highlight"], "bypass");
-    let DevelopedPixels::Bayer { plane, .. } = developed.pixels else {
+    let DevelopedPixels::Cfa { plane, .. } = developed.pixels else {
         panic!("expected Bayer")
     };
     assert_eq!(plane.data(), &original);
@@ -176,7 +176,7 @@ impl HighlightReconstruction for CheckingClipping {
     }
     fn apply_bayer(
         &self,
-        _: &mut BayerImage<Linear>,
+        _: &mut CfaImage<Linear>,
         clipping: [f32; 3],
         gains: [f32; 3],
         _: &dyn ComputeBackend,
@@ -191,7 +191,7 @@ impl HighlightReconstruction for CheckingClipping {
 fn plateau_references_reach_reconstruction_without_rescaling_cfa_or_normalization_metadata() {
     let size = Size::new(513, 511).unwrap();
     let mut raw = frame(size);
-    raw.mosaic = BayerImage::new(
+    raw.mosaic = CfaImage::new(
         Plane::from_fn(size, |x, y| {
             (0.15 + 1.9 * x as f32 / 512. + 0.3 * y as f32 / 510.).min(1.3)
         }),

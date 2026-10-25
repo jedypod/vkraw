@@ -4,10 +4,10 @@ use vkraw_core::{
         HighlightReconstruction, RHI,
         rhi::{Rhi, Settings},
     },
-    image::{BayerImage, BayerPattern, Linear, Plane, Rect, Size},
+    image::{BayerPattern, CfaImage, Linear, Plane, Rect, Size},
 };
-fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> BayerImage<Linear> {
-    BayerImage::new(Plane::new(Size::new(w, h).unwrap(), data).unwrap(), pattern).unwrap()
+fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> CfaImage<Linear> {
+    CfaImage::new(Plane::new(Size::new(w, h).unwrap(), data).unwrap(), pattern).unwrap()
 }
 #[test]
 // Float32 cannot promise bit-identical trajectories to this float64 reference.
@@ -87,9 +87,9 @@ fn zero_and_one_iteration_are_finite_previews_and_settings_are_validated() {
             [0.7, 0.5, 0.3][BayerPattern::Rggb.channel(x, y)]
         }
     });
-    let raw = BayerImage::<Linear>::new(plane, BayerPattern::Rggb).unwrap();
+    let raw = CfaImage::<Linear>::new(plane, BayerPattern::Rggb).unwrap();
     for max_iterations in [0, 1, 8, 32] {
-        let mut out = BayerImage::<Linear>::new(
+        let mut out = CfaImage::<Linear>::new(
             Plane::new(raw.size(), raw.samples().to_vec()).unwrap(),
             raw.pattern,
         )
@@ -138,7 +138,7 @@ fn no_donors_and_nonpositive_min_remain_exact() {
                 _ => -0.,
             }
         });
-        let mut dark = BayerImage::<Linear>::new(plane, pattern).unwrap();
+        let mut dark = CfaImage::<Linear>::new(plane, pattern).unwrap();
         let bits: Vec<_> = dark.samples().iter().map(|v| v.to_bits()).collect();
         RHI.apply_bayer(&mut dark, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
@@ -157,8 +157,8 @@ fn white_balance_does_not_change_raw_reconstruction_and_channel_clips_are_honore
     let plane = Plane::from_fn(Size::new(41, 29).unwrap(), |x, y| {
         (0.2 + 1.8 * x as f32 / 40.).min(1.) * [1., 0.8, 0.5][pattern.channel(x, y)]
     });
-    let mut a = BayerImage::<Linear>::new(plane, pattern).unwrap();
-    let mut b = BayerImage::<Linear>::new(
+    let mut a = CfaImage::<Linear>::new(plane, pattern).unwrap();
+    let mut b = CfaImage::<Linear>::new(
         Plane::new(a.size(), a.samples().to_vec()).unwrap(),
         a.pattern,
     )
@@ -229,15 +229,15 @@ fn only_the_active_area_informs_or_receives_repairs() {
                 sky
             }
         });
-        let full = BayerImage::<Linear>::new(plane, pattern).unwrap();
-        let mut within = BayerImage::<Linear>::new(
+        let full = CfaImage::<Linear>::new(plane, pattern).unwrap();
+        let mut within = CfaImage::<Linear>::new(
             Plane::new(full.size(), full.samples().to_vec()).unwrap(),
             pattern,
         )
         .unwrap();
         RHI.apply_bayer_within(&mut within, area, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
-        let mut cropped = BayerImage::<Linear>::new(
+        let mut cropped = CfaImage::<Linear>::new(
             Plane::from_fn(Size::new(area.width, area.height).unwrap(), |x, y| {
                 full.samples()[(area.y + y) * w + area.x + x]
             }),
@@ -271,7 +271,7 @@ fn only_the_active_area_informs_or_receives_repairs() {
                 .zip(full.samples())
                 .any(|(a, b)| a > b)
         );
-        let mut unrestricted = BayerImage::<Linear>::new(
+        let mut unrestricted = CfaImage::<Linear>::new(
             Plane::new(full.size(), full.samples().to_vec()).unwrap(),
             pattern,
         )

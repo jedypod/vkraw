@@ -1,7 +1,7 @@
 //! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
 use crate::{
     backend::{ComputeBackend, Parameter, Requirements, Setting},
-    image::{BayerImage, BayerPattern, Linear, Rect, RgbImage},
+    image::{BayerPattern, CfaImage, Linear, Rect, RgbImage},
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -57,7 +57,7 @@ pub trait HighlightReconstruction: Send + Sync {
     /// the pipeline skips RGB reconstruction.
     fn apply_bayer(
         &self,
-        _: &mut BayerImage<Linear>,
+        _: &mut CfaImage<Linear>,
         _: [f32; 3],
         _: [f32; 3],
         _: &dyn ComputeBackend,
@@ -69,7 +69,7 @@ pub trait HighlightReconstruction: Send + Sync {
     /// Methods that work per photosite may ignore it.
     fn apply_bayer_within(
         &self,
-        image: &mut BayerImage<Linear>,
+        image: &mut CfaImage<Linear>,
         _area: Rect,
         clipping: [f32; 3],
         gains: [f32; 3],
@@ -83,13 +83,13 @@ pub trait HighlightReconstruction: Send + Sync {
         false
     }
     /// Bayer-stage host scratch for this decoded frame (`measures_scratch`).
-    fn scratch_bytes(&self, _: &BayerImage<Linear>, _: [f32; 3]) -> Result<usize> {
+    fn scratch_bytes(&self, _: &CfaImage<Linear>, _: [f32; 3]) -> Result<usize> {
         Ok(0)
     }
     /// [`Self::scratch_bytes`] for [`Self::apply_bayer_within`].
     fn scratch_bytes_within(
         &self,
-        image: &BayerImage<Linear>,
+        image: &CfaImage<Linear>,
         _area: Rect,
         clipping: [f32; 3],
     ) -> Result<usize> {

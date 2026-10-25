@@ -3,7 +3,7 @@ use crate::{
     backend::{ComputeBackend, DemosaicAlgorithm, Developed, ResourceEstimate},
     color::processing::PixelColor,
     encoding::ExrSampleType,
-    image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     transfer::DemosaicTransfer,
 };
 use anyhow::{Context, Result, ensure};
@@ -110,8 +110,8 @@ impl TileLayout {
     /// the source tile and returns its full-tile output planes.
     fn assemble<I: Sync, T: Copy + Default + Send + Sync>(
         self,
-        input: &BayerImage<I>,
-        mut planes: impl FnMut(BayerImage<I>) -> Result<[Vec<T>; 3]>,
+        input: &CfaImage<I>,
+        mut planes: impl FnMut(CfaImage<I>) -> Result<[Vec<T>; 3]>,
     ) -> Result<[Vec<T>; 3]> {
         let layout = Self::new(self.image_size, self.interior, self.halo)?;
         ensure!(
@@ -134,7 +134,7 @@ impl TileLayout {
                     let start = (tile.top + row) * width + tile.left;
                     destination.copy_from_slice(&input.samples()[start..start + tile.width]);
                 });
-            let source = BayerImage::new(
+            let source = CfaImage::new(
                 Plane::new(size, samples)?,
                 input.pattern.shifted(tile.left, tile.top),
             )?;
@@ -157,8 +157,8 @@ impl TileLayout {
     }
     pub fn render<I: Sync, O>(
         self,
-        input: &BayerImage<I>,
-        mut render: impl FnMut(&BayerImage<I>) -> Result<RgbImage<O>>,
+        input: &CfaImage<I>,
+        mut render: impl FnMut(&CfaImage<I>) -> Result<RgbImage<O>>,
     ) -> Result<RgbImage<O>> {
         let rgb = self.render_checked(input, |tile| render(&tile))?;
         rgb.ensure_finite()?;
@@ -167,8 +167,8 @@ impl TileLayout {
     /// [`Self::render`] for tiles whose samples were already checked finite.
     fn render_checked<I: Sync, O>(
         self,
-        input: &BayerImage<I>,
-        mut render: impl FnMut(BayerImage<I>) -> Result<RgbImage<O>>,
+        input: &CfaImage<I>,
+        mut render: impl FnMut(CfaImage<I>) -> Result<RgbImage<O>>,
     ) -> Result<RgbImage<O>> {
         let planes = self.assemble(input, |tile| {
             let size = tile.size();
@@ -182,8 +182,8 @@ impl TileLayout {
     /// [`Self::render`] for tiles already rounded to binary16.
     pub fn render_half<I: Sync>(
         self,
-        input: &BayerImage<I>,
-        mut render: impl FnMut(BayerImage<I>) -> Result<HalfRgbImage>,
+        input: &CfaImage<I>,
+        mut render: impl FnMut(CfaImage<I>) -> Result<HalfRgbImage>,
     ) -> Result<HalfRgbImage> {
         let planes = self.assemble(input, |tile| {
             let size = tile.size();
@@ -519,7 +519,7 @@ impl<'a> MemoryLimitedBackend<'a> {
     fn develop_tiles(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
         plan: Plan,
@@ -540,7 +540,7 @@ impl<'a> MemoryLimitedBackend<'a> {
             TileOutput::F32 => ExrSampleType::Float,
             TileOutput::Half => ExrSampleType::Half,
         };
-        let render = |tile: BayerImage<Linear>| -> Result<Developed> {
+        let render = |tile: CfaImage<Linear>| -> Result<Developed> {
             if let Some(developed) =
                 self.inner
                     .try_develop(algorithm, &tile, curve, color, sample_type)?
@@ -610,7 +610,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn try_demosaic_with_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.inner.supports_transfer(algorithm, curve) {
@@ -630,7 +630,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
         sample_type: ExrSampleType,
@@ -692,7 +692,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
         let plan = self.f32_plan(input.size(), algorithm, Route::Generic)?;
         self.demosaic_with(plan, algorithm, input)
@@ -722,7 +722,7 @@ impl MemoryLimitedBackend<'_> {
         &self,
         plan: Plan,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
     ) -> Result<Developed> {
@@ -733,12 +733,12 @@ impl MemoryLimitedBackend<'_> {
         &self,
         plan: Plan,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
     ) -> Result<RgbImage<Linear>> {
         let route = Route::Transfer(curve);
         self.run_plan(algorithm, input.size(), plan, route, |layout| {
-            let render = |tile: &BayerImage<Linear>| {
+            let render = |tile: &CfaImage<Linear>| {
                 self.inner
                     .try_demosaic_with_transfer(algorithm, tile, curve)?
                     .ok_or_else(|| TransferUnavailable.into())
@@ -754,7 +754,7 @@ impl MemoryLimitedBackend<'_> {
         &self,
         plan: Plan,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
         self.run_plan(
             algorithm,
@@ -887,7 +887,7 @@ mod geometry_tests {
         fn demosaic(
             &self,
             _: &dyn DemosaicAlgorithm,
-            _: &BayerImage<Interpolation>,
+            _: &CfaImage<Interpolation>,
         ) -> Result<RgbImage<Interpolation>> {
             unreachable!("geometry only")
         }
@@ -929,7 +929,7 @@ mod geometry_tests {
         assert!(needed > tiny.workspace_limit);
         assert!(needed < DeviceLimit.working_bytes(size, &ARI).unwrap());
         assert_eq!(tiny.working_bytes(size, &ARI).unwrap(), needed);
-        let input = BayerImage::new(
+        let input = CfaImage::new(
             Plane::new(size, vec![0.5; size.pixels()]).unwrap(),
             crate::image::BayerPattern::Rggb,
         )
@@ -976,7 +976,7 @@ mod geometry_tests {
         fn demosaic(
             &self,
             _: &dyn DemosaicAlgorithm,
-            _: &BayerImage<Interpolation>,
+            _: &CfaImage<Interpolation>,
         ) -> Result<RgbImage<Interpolation>> {
             unreachable!("geometry only")
         }

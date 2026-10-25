@@ -1,7 +1,7 @@
 use vkraw_core::{
     algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
-    image::{BayerImage, BayerPattern, Plane, Size},
+    image::{BayerPattern, CfaImage, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
 use vkraw_vulkan::{AutoBackend, VulkanBackend};
@@ -39,11 +39,10 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                     })
                     .collect();
                 let input =
-                    BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
+                    CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let encoded = transfer::encode_bayer(
-                        BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
-                            .unwrap(),
+                        CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
                         curve,
                     );
                     let expected =
@@ -138,11 +137,10 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
             let samples: Vec<_> = (0..size.pixels())
                 .map(|i| ((i * 17 + i / size.width * 31) % 97) as f32 / 40. - 0.2)
                 .collect();
-            let input =
-                BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
+            let input = CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
             for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                 let encoded = transfer::encode_bayer(
-                    BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
+                    CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
                     curve,
                 );
                 let expected =
@@ -190,7 +188,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                     } else {
                         Size::new(157, 151).unwrap()
                     };
-                    let input = BayerImage::new(
+                    let input = CfaImage::new(
                         Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 40. - 0.2),
                         pattern,
                     )
@@ -259,7 +257,7 @@ fn mhc_large_download_preserves_pixels_across_worker_counts() {
         (Size::new(1031, 509).unwrap(), BayerPattern::Gbrg),
     ] {
         let input = transfer::encode_bayer(
-            BayerImage::new(
+            CfaImage::new(
                 Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37. - 0.2),
                 pattern,
             )
@@ -339,8 +337,7 @@ fn parity() {
                         .map(|i| ((i * 17 + i / w * 31) % 97) as f32 / 37. - 0.2)
                         .collect();
                     let input = transfer::encode_bayer(
-                        BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
-                            .unwrap(),
+                        CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
                         curve,
                     );
                     let expected = transfer::decode_rgb(
@@ -407,7 +404,7 @@ fn stress() {
         }
         for pattern in BayerPattern::ALL {
             for kind in 0..7 {
-                let input = BayerImage::new(
+                let input = CfaImage::new(
                     Plane::from_fn(size, |x, y| {
                         if kind == 0 {
                             [-0.1, 0.6, 1.3][pattern.channel(x, y)]
@@ -492,11 +489,9 @@ fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
                     .collect();
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let input =
-                        BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
-                            .unwrap();
+                        CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
                     let encoded = transfer::encode_bayer(
-                        BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
-                            .unwrap(),
+                        CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
                         curve,
                     );
                     for algorithm in [&ARI as &dyn DemosaicAlgorithm] {

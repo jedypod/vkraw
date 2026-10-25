@@ -10,12 +10,13 @@ use crate::{
     encoding::{ExrSampleType, Metadata},
     highlight,
     image::{
-        BayerPattern, HalfRgbImage, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
+        BayerPattern, CfaPattern, HalfRgbImage, Linear, OrientOptions, Orientation, Plane, Rect,
+        RgbImage, Size,
     },
     raw::{RawFrame, RgbFrame},
     transfer::{self, DemosaicTransfer},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
 
@@ -164,9 +165,9 @@ pub enum DevelopedPixels {
     RgbHalf(HalfRgbImage),
     /// Mosaic samples in output orientation; `pattern` maps plane
     /// coordinates to colors.
-    Bayer {
+    Cfa {
         plane: Plane,
-        pattern: BayerPattern,
+        pattern: CfaPattern,
         /// Camera-to-output matrix; each site contributes its column.
         matrix: Matrix,
     },
@@ -301,6 +302,11 @@ pub(crate) fn develop_prepared(
         let source_crop = crop;
         let crop = match options.cfa_layout {
             Some(layout) => {
+                let pattern = frame
+                    .mosaic
+                    .pattern
+                    .bayer()
+                    .context("CFA layout conformance needs a Bayer sensor")?;
                 // Conform in sensor coordinates, as before orientation moved to
                 // decode, so equal trims keep their sensor-space tie-break.
                 let applied = frame.applied_orientation;
@@ -308,7 +314,7 @@ pub(crate) fn develop_prepared(
                 let sensor = applied.inverse();
                 let conformed = conform_crop(
                     sensor.rect(crop, size),
-                    frame.mosaic.pattern.oriented(sensor, size),
+                    pattern.oriented(sensor, size),
                     applied,
                     layout,
                 )?;
@@ -388,7 +394,7 @@ pub(crate) fn develop_prepared(
             ),
             (
                 "cfa-pattern",
-                frame.mosaic.pattern.shifted(crop.x, crop.y).name().into(),
+                frame.mosaic.pattern.shifted(crop.x, crop.y).name(),
             ),
             ("output-transfer", "linear".into()),
             ("demosaic-transfer", "bypass".into()),
@@ -456,7 +462,7 @@ pub(crate) fn develop_prepared(
             metadata.insert(key.into(), value);
         }
         return Ok(DevelopedFrame {
-            pixels: DevelopedPixels::Bayer {
+            pixels: DevelopedPixels::Cfa {
                 pattern: frame.mosaic.pattern,
                 plane: frame.mosaic.plane,
                 matrix,

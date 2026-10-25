@@ -265,7 +265,7 @@ fn every_cfa_level_bypasses_demosaic_transfer_and_highlight_storage() {
 #[test]
 fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
     use crate::backend::{DemosaicAlgorithm, ResourceEstimate};
-    use crate::image::{BayerImage, Interpolation, RgbImage};
+    use crate::image::{CfaImage, Interpolation, RgbImage};
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct ChangingBackend(AtomicUsize);
     impl ComputeBackend for ChangingBackend {
@@ -289,7 +289,7 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
         fn demosaic(
             &self,
             algorithm: &dyn DemosaicAlgorithm,
-            input: &BayerImage<Interpolation>,
+            input: &CfaImage<Interpolation>,
         ) -> Result<RgbImage<Interpolation>> {
             CpuBackend.demosaic(algorithm, input)
         }

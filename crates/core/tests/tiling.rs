@@ -3,7 +3,7 @@ use vkraw_core::{
     algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
     encoding::ExrSampleType,
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size},
+    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, TileLayout},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
@@ -17,7 +17,7 @@ fn compare_tiles(
     near_flat: bool,
 ) {
     let input = transfer::encode_bayer(
-        BayerImage::new(
+        CfaImage::new(
             Plane::from_fn(size, |x, y| {
                 if near_flat {
                     0.5 + ((x * 17 + y * 31) % 7) as f32 * 1e-7
@@ -160,7 +160,7 @@ impl ComputeBackend for LimitedDevice {
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> anyhow::Result<RgbImage<Interpolation>> {
         self.calls.lock().unwrap().push(input.size());
         self.validate_frame(input.size(), algorithm)?;
@@ -170,8 +170,8 @@ impl ComputeBackend for LimitedDevice {
         CpuBackend.demosaic(algorithm, input)
     }
 }
-fn input(size: Size) -> BayerImage<Interpolation> {
-    BayerImage::new(
+fn input(size: Size) -> CfaImage<Interpolation> {
+    CfaImage::new(
         Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37. - 0.2),
         BayerPattern::Gbrg,
     )
@@ -247,7 +247,7 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
     };
     let size = Size::new(203, 151).unwrap();
     let linear = || {
-        BayerImage::<Linear>::new(
+        CfaImage::<Linear>::new(
             Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37.),
             BayerPattern::Grbg,
         )
@@ -344,7 +344,7 @@ impl ComputeBackend for FailingDevice {
     fn try_demosaic_with_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<vkraw_core::image::Linear>,
+        input: &CfaImage<vkraw_core::image::Linear>,
         curve: &dyn DemosaicTransfer,
     ) -> anyhow::Result<Option<RgbImage<vkraw_core::image::Linear>>> {
         use std::sync::atomic::Ordering;
@@ -354,7 +354,7 @@ impl ComputeBackend for FailingDevice {
             return Ok(None);
         }
         let encoded = transfer::encode_bayer(
-            BayerImage::new(
+            CfaImage::new(
                 Plane::new(input.size(), input.samples().to_vec())?,
                 input.pattern,
             )?,
@@ -368,7 +368,7 @@ impl ComputeBackend for FailingDevice {
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> anyhow::Result<RgbImage<Interpolation>> {
         self.host_tiles.lock().unwrap().push(input.size());
         CpuBackend.demosaic(algorithm, input)
@@ -380,7 +380,7 @@ fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
     use vkraw_core::{color::processing::PixelColor, image::HalfRgbImage};
     let size = Size::new(203, 151).unwrap();
     let linear = || {
-        BayerImage::new(
+        CfaImage::new(
             Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37.),
             BayerPattern::Rggb,
         )

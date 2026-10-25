@@ -3,7 +3,7 @@ use vkraw_core::{
     color::camera::WhiteBalance,
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
     hot_pixels::{self, Settings},
-    image::{BayerImage, BayerPattern, Linear, Orientation, Plane, Rect, Size},
+    image::{BayerPattern, CfaImage, Linear, Orientation, Plane, Rect, Size},
     raw::{CameraMetadata, RawFrame},
 };
 
@@ -11,8 +11,8 @@ fn image(
     size: Size,
     pattern: BayerPattern,
     f: impl Fn(usize, usize) -> f32 + Sync,
-) -> BayerImage<Linear> {
-    BayerImage::new(Plane::from_fn(size, f), pattern).unwrap()
+) -> CfaImage<Linear> {
+    CfaImage::new(Plane::from_fn(size, f), pattern).unwrap()
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn normalized_exports_filter_once_raw_exports_and_default_remain_unchanged() {
                 ..Default::default()
             };
             let result = develop::develop(raw, &options, &CpuBackend).unwrap();
-            let DevelopedPixels::Bayer { plane, .. } = result.pixels else {
+            let DevelopedPixels::Cfa { plane, .. } = result.pixels else {
                 panic!("CFA export")
             };
             assert_eq!(
@@ -210,7 +210,7 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         fn measures_scratch(&self) -> bool {
             true
         }
-        fn scratch_bytes(&self, i: &BayerImage<Linear>, c: [f32; 3]) -> anyhow::Result<usize> {
+        fn scratch_bytes(&self, i: &CfaImage<Linear>, c: [f32; 3]) -> anyhow::Result<usize> {
             assert_eq!(i.samples(), self.expected);
             assert_eq!(c, self.clipping);
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -218,7 +218,7 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         }
         fn apply_bayer(
             &self,
-            i: &mut BayerImage<Linear>,
+            i: &mut CfaImage<Linear>,
             c: [f32; 3],
             _: [f32; 3],
             _: &dyn ComputeBackend,
@@ -238,7 +238,7 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
     let raw = vkraw_core::raw::load(&path).unwrap();
     let filtered = hot_pixels::filter(&raw.mosaic, Settings::default()).unwrap();
     assert_ne!(filtered.data(), raw.mosaic.samples());
-    let reference = BayerImage::new(filtered, raw.mosaic.pattern).unwrap();
+    let reference = CfaImage::new(filtered, raw.mosaic.pattern).unwrap();
     let clipping = highlight::clipping::estimate(&reference, raw.active_area, raw.clipping)
         .unwrap()
         .levels;

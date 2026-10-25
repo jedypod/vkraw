@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Parameter},
-    image::{BayerImage, BayerPattern, Interpolation, RgbImage},
+    image::{BayerPattern, CfaImage, Interpolation, RgbImage},
 };
 use anyhow::Result;
 pub struct Ri;
@@ -53,7 +53,7 @@ impl DemosaicAlgorithm for Ri {
             linear: false,
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         let [dh, dv] = Direction::BOTH.map(|direction| {
             mlri_residual::directional_differences(
                 input,

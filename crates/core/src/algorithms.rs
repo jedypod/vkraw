@@ -61,7 +61,7 @@ impl DemosaicAlgorithm for Static {
     }
     fn run_cpu(
         &self,
-        input: &crate::image::BayerImage<crate::image::Interpolation>,
+        input: &crate::image::CfaImage<crate::image::Interpolation>,
     ) -> Result<crate::image::RgbImage<crate::image::Interpolation>> {
         self.0.run_cpu(input)
     }

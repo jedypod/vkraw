@@ -174,11 +174,33 @@ pub enum CfaPattern {
     Bayer(BayerPattern),
     XTrans(XTransPattern),
 }
+impl From<BayerPattern> for CfaPattern {
+    fn from(p: BayerPattern) -> Self {
+        Self::Bayer(p)
+    }
+}
+impl PartialEq<BayerPattern> for CfaPattern {
+    fn eq(&self, other: &BayerPattern) -> bool {
+        *self == Self::Bayer(*other)
+    }
+}
+impl From<XTransPattern> for CfaPattern {
+    fn from(p: XTransPattern) -> Self {
+        Self::XTrans(p)
+    }
+}
 impl CfaPattern {
     pub fn kind(self) -> CfaKind {
         match self {
             Self::Bayer(_) => CfaKind::Bayer,
             Self::XTrans(_) => CfaKind::XTrans,
+        }
+    }
+    /// The Bayer layout, if this is a Bayer pattern.
+    pub fn bayer(self) -> Option<BayerPattern> {
+        match self {
+            Self::Bayer(p) => Some(p),
+            Self::XTrans(_) => None,
         }
     }
     /// The tile period along each axis: 2 or 6.
@@ -341,19 +363,28 @@ impl Window<'_> {
     }
 }
 
+/// A colour filter array mosaic: one sample per photosite, its colour given
+/// by `pattern` anchored at the image origin.
 #[derive(Debug)]
-pub struct BayerImage<D> {
+pub struct CfaImage<D> {
     pub(crate) plane: Plane,
-    pub pattern: BayerPattern,
+    pub pattern: CfaPattern,
     domain: PhantomData<D>,
 }
-impl<D> BayerImage<D> {
-    pub fn new(plane: Plane, pattern: BayerPattern) -> Result<Self> {
+impl<D> CfaImage<D> {
+    pub fn new(plane: Plane, pattern: impl Into<CfaPattern>) -> Result<Self> {
+        let pattern = pattern.into();
         let s = plane.size();
-        ensure!(
-            s.width >= 2 && s.height >= 2,
-            "Bayer images must be at least 2x2"
-        );
+        match pattern {
+            CfaPattern::Bayer(_) => ensure!(
+                s.width >= 2 && s.height >= 2,
+                "Bayer images must be at least 2x2"
+            ),
+            CfaPattern::XTrans(_) => ensure!(
+                s.width >= 6 && s.height >= 6,
+                "X-Trans images must be at least 6x6"
+            ),
+        }
         ensure!(
             plane.data().iter().all(|x| x.is_finite()),
             "nonfinite raw sample"
@@ -370,8 +401,8 @@ impl<D> BayerImage<D> {
     pub fn samples(&self) -> &[f32] {
         self.plane.data()
     }
-    pub(crate) fn into_domain<T>(self) -> BayerImage<T> {
-        BayerImage {
+    pub(crate) fn into_domain<T>(self) -> CfaImage<T> {
+        CfaImage {
             plane: self.plane,
             pattern: self.pattern,
             domain: PhantomData,

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use vkraw_core::{
     algorithms::{ARI, MHC, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
-    image::{BayerImage, BayerPattern, Plane, Size},
+    image::{BayerPattern, CfaImage, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
 fn matches_reference(algorithm: &dyn DemosaicAlgorithm, csv: &str) {
@@ -20,7 +20,7 @@ fn matches_reference(algorithm: &dyn DemosaicAlgorithm, csv: &str) {
             let size = Size::new(w, h).unwrap();
             algorithm
                 .run_cpu(
-                    &BayerImage::new(
+                    &CfaImage::new(
                         Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 63. - 0.3),
                         pattern,
                     )
@@ -59,7 +59,7 @@ fn mhc_reproduces_independent_colour_affine_ramps_in_the_interior() {
         ]
     };
     for pattern in BayerPattern::ALL {
-        let input = BayerImage::new(
+        let input = CfaImage::new(
             Plane::from_fn(size, |x, y| rgb(x, y)[pattern.channel(x, y)]),
             pattern,
         )
@@ -88,7 +88,7 @@ fn new_algorithms_preserve_samples_and_signed_flat_fields() {
                             _ => 0.5 + ((x * 17 + y * 31) % 7) as f32 * 1e-7,
                         };
                         let input = transfer::encode_bayer(
-                            BayerImage::new(Plane::from_fn(size, sample), pattern).unwrap(),
+                            CfaImage::new(Plane::from_fn(size, sample), pattern).unwrap(),
                             curve,
                         );
                         let output =

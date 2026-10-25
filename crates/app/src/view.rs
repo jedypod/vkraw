@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use vkraw_core::{
     develop::{DevelopedFrame, DevelopedPixels},
-    image::{BayerPattern, Orientation, Rect, Size},
+    image::{CfaPattern, Orientation, Rect, Size},
 };
 
 /// One level of the pyramid: interleaved RGB rows.
@@ -51,7 +51,7 @@ impl Level {
 #[derive(Clone, Copy, Debug)]
 pub struct Mosaic {
     /// Pattern of the displayed (cropped, oriented) image's origin.
-    pub pattern: BayerPattern,
+    pub pattern: CfaPattern,
 }
 pub struct ViewImage {
     pub width: usize,
@@ -65,7 +65,7 @@ pub struct ViewImage {
     /// The decoded sensor size, before orientation.
     sensor_size: Size,
     /// The developed frame's CFA pattern, for CFA exports.
-    sensor_pattern: Option<BayerPattern>,
+    sensor_pattern: Option<CfaPattern>,
     pub mosaic: Option<Mosaic>,
     /// NaN or infinite samples in level 0.
     pub nonfinite: usize,
@@ -111,7 +111,7 @@ impl ViewImage {
                 });
                 (image.size(), None, None)
             }
-            DevelopedPixels::Bayer {
+            DevelopedPixels::Cfa {
                 plane,
                 pattern,
                 matrix,
@@ -227,7 +227,7 @@ mod tests {
     use vkraw_core::{
         color::matrix::IDENTITY,
         encoding::Metadata,
-        image::{Plane, RgbImage},
+        image::{BayerPattern, Plane, RgbImage},
     };
     fn developed(pixels: DevelopedPixels, crop: Rect, orientation: u8) -> DevelopedFrame {
         DevelopedFrame {
@@ -302,9 +302,9 @@ mod tests {
             height: 4,
         };
         let view = ViewImage::from_developed(developed(
-            DevelopedPixels::Bayer {
+            DevelopedPixels::Cfa {
                 plane,
-                pattern: BayerPattern::Rggb,
+                pattern: BayerPattern::Rggb.into(),
                 matrix: IDENTITY,
             },
             crop,

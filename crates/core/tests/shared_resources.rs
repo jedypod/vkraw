@@ -266,7 +266,7 @@ fn cancelled_slot_wait_returns_an_error() {
 fn previews_and_batch_frames_take_turns_under_simultaneous_demand() {
     use vkraw_core::{
         backend::{ComputeBackend, DemosaicAlgorithm},
-        image::{BayerImage, Interpolation, RgbImage, Size},
+        image::{CfaImage, Interpolation, RgbImage, Size},
     };
     /// The CPU, slowed down and logging which kind of frame developed.
     struct Logged(Mutex<Vec<&'static str>>);
@@ -283,7 +283,7 @@ fn previews_and_batch_frames_take_turns_under_simultaneous_demand() {
         fn demosaic(
             &self,
             a: &dyn DemosaicAlgorithm,
-            i: &BayerImage<Interpolation>,
+            i: &CfaImage<Interpolation>,
         ) -> anyhow::Result<RgbImage<Interpolation>> {
             // Batch frames (41x31) and previews (25x19) differ in size.
             let kind = if i.size().pixels() > 1000 {

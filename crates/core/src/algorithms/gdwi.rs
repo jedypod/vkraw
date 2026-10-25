@@ -2,7 +2,7 @@
 //! Ported from Jed Smith's demosaic-rs (gdwi.rs, mdwi_gf.rs and dwi.rs).
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Window},
+    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Window},
 };
 use anyhow::Result;
 
@@ -102,7 +102,7 @@ fn chroma_at(c: Window<'_>, g: Window<'_>, diagonal: bool) -> f32 {
     }
     sum / total
 }
-pub(super) fn chroma(input: &BayerImage<Interpolation>, green: &Plane, channel: usize) -> Plane {
+pub(super) fn chroma(input: &CfaImage<Interpolation>, green: &Plane, channel: usize) -> Plane {
     let diagonal = Plane::from_fn(input.size(), |x, y| match input.pattern.channel(x, y) {
         c if c == channel => input.plane.get(x, y),
         1 => 0.,
@@ -142,7 +142,7 @@ impl DemosaicAlgorithm for Gdwi {
             linear: false,
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         let green = Plane::from_fn(input.size(), |x, y| {
             if input.pattern.channel(x, y) == 1 {
                 input.plane.get(x, y)
@@ -173,7 +173,7 @@ mod tests {
                             ((x * 17 + y * 31) % 97) as f32 / 63. - 0.3
                         }
                     });
-                    let input = BayerImage::new(plane, pattern).unwrap();
+                    let input = CfaImage::new(plane, pattern).unwrap();
                     let out = GDWI.run_cpu(&input).unwrap();
                     out.ensure_finite().unwrap();
                     for y in 0..h {
@@ -198,7 +198,7 @@ mod tests {
             let value = |x: usize, y: usize, c: usize| {
                 0.01 * x as f32 + 0.003 * y as f32 + [0.1, 0.2, 0.3][c]
             };
-            let input = BayerImage::new(
+            let input = CfaImage::new(
                 Plane::from_fn(size, |x, y| value(x, y, pattern.channel(x, y))),
                 pattern,
             )

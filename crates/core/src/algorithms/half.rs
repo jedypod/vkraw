@@ -6,7 +6,7 @@
 //! is bypassed.
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor},
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size},
+    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Size},
 };
 use anyhow::Result;
 use rayon::prelude::*;
@@ -35,7 +35,7 @@ impl DemosaicAlgorithm for Half {
             linear: true,
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
         let out = Size::new(size.width.div_ceil(2), size.height.div_ceil(2))?;
         let pattern = input.pattern;
@@ -73,7 +73,7 @@ mod tests {
         for pattern in BayerPattern::ALL {
             for (w, h) in [(2, 2), (4, 6), (5, 3), (7, 7)] {
                 let size = Size::new(w, h).unwrap();
-                let input = BayerImage::<Interpolation>::new(
+                let input = CfaImage::<Interpolation>::new(
                     Plane::from_fn(size, |x, y| (y * w + x) as f32),
                     pattern,
                 )

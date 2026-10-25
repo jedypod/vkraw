@@ -5,7 +5,7 @@
 use super::{ari_green, ari_window::Window};
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Padding, Parameter},
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage},
+    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
 
@@ -71,7 +71,7 @@ impl DemosaicAlgorithm for Ari {
             linear: false,
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         let green = ari_green::green(input, 11, EPS)?;
         let base = [0, 2].map(|c| {
             Plane::from_fn(input.size(), |x, y| {
@@ -89,13 +89,13 @@ impl DemosaicAlgorithm for Ari {
 }
 
 struct Stage<'a> {
-    input: &'a BayerImage<Interpolation>,
+    input: &'a CfaImage<Interpolation>,
     guide: Plane,
     diagonal: bool,
     normalization: Option<Vec<f64>>,
 }
 impl<'a> Stage<'a> {
-    fn new(input: &'a BayerImage<Interpolation>, green: &Plane, diagonal: bool) -> Self {
+    fn new(input: &'a CfaImage<Interpolation>, green: &Plane, diagonal: bool) -> Self {
         let mask = Plane::from_fn(input.size(), |x, y| {
             if !diagonal || input.pattern.channel(x, y) != 1 {
                 1.

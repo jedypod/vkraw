@@ -16,7 +16,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{self, BayerImage, BayerPattern, Linear, RgbImage},
+    image::{self, BayerPattern, CfaImage, Linear, RgbImage},
     laplacian::{self, Hierarchy, Row},
 };
 use anyhow::{Context, Result, ensure};
@@ -281,7 +281,7 @@ impl HighlightReconstruction for Rhi {
     }
     fn apply_bayer(
         &self,
-        image: &mut BayerImage<Linear>,
+        image: &mut CfaImage<Linear>,
         clipping: [f32; 3],
         gains: [f32; 3],
         backend: &dyn ComputeBackend,
@@ -291,7 +291,7 @@ impl HighlightReconstruction for Rhi {
     }
     fn apply_bayer_within(
         &self,
-        image: &mut BayerImage<Linear>,
+        image: &mut CfaImage<Linear>,
         area: image::Rect,
         clipping: [f32; 3],
         _: [f32; 3],
@@ -306,7 +306,7 @@ impl HighlightReconstruction for Rhi {
     fn rgb_identity(&self) -> bool {
         true
     }
-    fn scratch_bytes(&self, image: &BayerImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
+    fn scratch_bytes(&self, image: &CfaImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
         scratch_bytes(
             image,
             image::Rect::full(image.size()),
@@ -316,7 +316,7 @@ impl HighlightReconstruction for Rhi {
     }
     fn scratch_bytes_within(
         &self,
-        image: &BayerImage<Linear>,
+        image: &CfaImage<Linear>,
         area: image::Rect,
         clipping: [f32; 3],
     ) -> Result<usize> {
@@ -370,7 +370,7 @@ struct View<'a> {
     phase: [[usize; 2]; 2],
 }
 impl<'a> View<'a> {
-    fn new(image: &'a BayerImage<Linear>, area: image::Rect) -> Self {
+    fn new(image: &'a CfaImage<Linear>, area: image::Rect) -> Self {
         let (left, top, h) = (area.x, area.y, area.height);
         Self {
             raw: image.samples(),
@@ -673,7 +673,7 @@ struct Field {
 }
 
 fn restore(
-    image: &mut BayerImage<Linear>,
+    image: &mut CfaImage<Linear>,
     area: image::Rect,
     clipping: [f32; 3],
     backend: &dyn ComputeBackend,
@@ -1312,7 +1312,7 @@ fn dome(
 /// clipped samples, and its hierarchy by the same per-level rule on the
 /// full-resolution window.
 pub(crate) fn scratch_bytes(
-    image: &BayerImage<Linear>,
+    image: &CfaImage<Linear>,
     area: image::Rect,
     clipping: [f32; 3],
     settings: Settings,
@@ -1426,8 +1426,8 @@ pub(crate) fn scratch_bytes(
 mod tests {
     use super::*;
     use crate::image::{Plane, Size};
-    fn sparse(size: Size, pattern: BayerPattern) -> BayerImage<Linear> {
-        BayerImage::<Linear>::new(
+    fn sparse(size: Size, pattern: BayerPattern) -> CfaImage<Linear> {
+        CfaImage::<Linear>::new(
             Plane::from_fn(size, |x, y| if x % 31 < 5 && y % 29 < 5 { 1. } else { 0.5 }),
             pattern,
         )
@@ -1437,7 +1437,7 @@ mod tests {
     fn sparse_disconnected_highlights_have_a_bounded_hierarchy_and_no_clip_is_free() {
         let size = Size::new(513, 389).unwrap();
         for pattern in BayerPattern::ALL {
-            let clean = BayerImage::<Linear>::new(
+            let clean = CfaImage::<Linear>::new(
                 Plane::new(size, vec![0.5; size.pixels()]).unwrap(),
                 pattern,
             )
@@ -1460,7 +1460,7 @@ mod tests {
             // even when sparse levels shrink slowly.
             assert!(resident(&sparse) < bound);
             // A dense clipped block: vertices, not windows, dominate.
-            let block = BayerImage::<Linear>::new(
+            let block = CfaImage::<Linear>::new(
                 Plane::from_fn(size, |x, y| {
                     if (100..400).contains(&x) && (80..300).contains(&y) {
                         1.
@@ -1482,7 +1482,7 @@ mod tests {
     }
     /// MIN, each field's phase index and its hierarchy at the documented
     /// per-row costs, for the two largest fields.
-    fn resident(image: &BayerImage<Linear>) -> usize {
+    fn resident(image: &CfaImage<Linear>) -> usize {
         let view = View::new(image, image::Rect::full(image.size()));
         let full = Rect {
             x: [0, view.w - 1],
@@ -1506,8 +1506,8 @@ mod tests {
     }
     /// Colored, varying background; many small clipped lights of different
     /// colors and one large one.
-    fn lights(size: Size, pattern: BayerPattern) -> BayerImage<Linear> {
-        BayerImage::<Linear>::new(
+    fn lights(size: Size, pattern: BayerPattern) -> CfaImage<Linear> {
+        CfaImage::<Linear>::new(
             Plane::from_fn(size, |x, y| {
                 let c = pattern.channel(x, y);
                 let (fx, fy) = (x as f32, y as f32);
@@ -1522,8 +1522,8 @@ mod tests {
         )
         .unwrap()
     }
-    fn develop(image: &BayerImage<Linear>, settings: Settings) -> Vec<f32> {
-        let mut out = BayerImage::<Linear>::new(
+    fn develop(image: &CfaImage<Linear>, settings: Settings) -> Vec<f32> {
+        let mut out = CfaImage::<Linear>::new(
             Plane::new(image.size(), image.samples().to_vec()).unwrap(),
             image.pattern,
         )
@@ -1622,11 +1622,9 @@ mod tests {
             (1. - r2 / 400.).exp2()
         };
         for pattern in BayerPattern::ALL {
-            let image = BayerImage::<Linear>::new(
-                Plane::from_fn(size, |x, y| truth(x, y).min(1.)),
-                pattern,
-            )
-            .unwrap();
+            let image =
+                CfaImage::<Linear>::new(Plane::from_fn(size, |x, y| truth(x, y).min(1.)), pattern)
+                    .unwrap();
             let off = Settings {
                 dome_peak: 0.,
                 ..Settings::DEFAULT
@@ -1695,7 +1693,7 @@ mod tests {
         for pattern in BayerPattern::ALL {
             for (w, h) in [(7, 5), (8, 6), (64, 41), (65, 40)] {
                 let size = Size::new(w, h).unwrap();
-                let image = BayerImage::<Linear>::new(
+                let image = CfaImage::<Linear>::new(
                     Plane::from_fn(size, |x, y| {
                         let r = (x * 7 + y * 13) % 17;
                         if (w / 3..w * 2 / 3).contains(&x) && (h / 4..h * 3 / 4).contains(&y) {

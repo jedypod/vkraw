@@ -11,7 +11,7 @@ use vkraw_core::{
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
     highlight::{HighlightReconstruction, OFF, RHI},
     image::{
-        BayerImage, BayerPattern, HalfRgbImage, Interpolation, Linear, Orientation, Plane, Rect,
+        BayerPattern, CfaImage, HalfRgbImage, Interpolation, Linear, Orientation, Plane, Rect,
         RgbImage, Size,
     },
     raw::{CameraMetadata, RawFrame},
@@ -39,7 +39,7 @@ impl ComputeBackend for HalfBackend {
     fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
         sample_type: ExrSampleType,
@@ -50,7 +50,7 @@ impl ComputeBackend for HalfBackend {
         self.calls.fetch_add(1, Ordering::Relaxed);
         *self.color.lock().unwrap() = Some(*color);
         let encoded = vkraw_core::transfer::encode_bayer(
-            BayerImage::new(
+            CfaImage::new(
                 Plane::new(input.size(), input.samples().to_vec())?,
                 input.pattern,
             )?,
@@ -83,7 +83,7 @@ impl ComputeBackend for HalfBackend {
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> anyhow::Result<RgbImage<Interpolation>> {
         CpuBackend.demosaic(algorithm, input)
     }
@@ -92,7 +92,7 @@ impl ComputeBackend for HalfBackend {
 fn frame(size: Size) -> RawFrame {
     let pattern = BayerPattern::Rggb;
     RawFrame {
-        mosaic: BayerImage::new(
+        mosaic: CfaImage::new(
             Plane::from_fn(size, |x, y| {
                 (0.05 + 1.4 * ((x * 7 + y * 3) % 23) as f32 / 22.)
                     * [0.9, 0.6, 0.4][pattern.channel(x, y)]
