@@ -88,6 +88,132 @@ impl BayerPattern {
     }
 }
 
+/// The Fujifilm X-Trans colour filter array: a 6x6 tile with 20 green, 8 red
+/// and 8 blue photosites, every row and column holding all three colours. The
+/// tile is stored as it appears at the image origin; `name` is its 36 letters
+/// read row by row, the convention of rawler and of the DMOD-X reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XTransPattern {
+    /// Channel (0 red, 1 green, 2 blue) at tile position `y * 6 + x`.
+    tile: [u8; 36],
+}
+impl XTransPattern {
+    pub const PERIOD: usize = 6;
+    /// `channel(x, y)` gives the channel of each tile position.
+    pub fn new(channel: impl Fn(usize, usize) -> usize) -> Result<Self> {
+        let mut tile = [0u8; 36];
+        for (i, t) in tile.iter_mut().enumerate() {
+            let c = channel(i % 6, i / 6);
+            ensure!(c < 3, "X-Trans tile has a channel index {c}");
+            *t = c as u8;
+        }
+        let count = |c: u8| tile.iter().filter(|&&t| t == c).count();
+        ensure!(
+            (count(0), count(1), count(2)) == (8, 20, 8),
+            "X-Trans tile must have 8 red, 20 green and 8 blue photosites"
+        );
+        let holds_all = |line: [u8; 6]| (0..3).all(|c| line.contains(&c));
+        ensure!(
+            (0..6).all(|y| holds_all(std::array::from_fn(|x| tile[y * 6 + x])))
+                && (0..6).all(|x| holds_all(std::array::from_fn(|y| tile[y * 6 + x]))),
+            "every row and column of an X-Trans tile holds all three colours"
+        );
+        Ok(Self { tile })
+    }
+    /// The tile named by its 36 letters, row by row.
+    pub fn from_name(name: &str) -> Result<Self> {
+        let letters: Vec<u8> = name.bytes().collect();
+        ensure!(
+            letters.len() == 36,
+            "an X-Trans layout is 36 letters R, G, B"
+        );
+        Self::new(|x, y| match letters[y * 6 + x] {
+            b'R' => 0,
+            b'G' => 1,
+            b'B' => 2,
+            _ => 3,
+        })
+    }
+    pub fn channel(self, x: usize, y: usize) -> usize {
+        usize::from(self.tile[(y % 6) * 6 + x % 6])
+    }
+    /// The pattern seen from `(x, y)` of this one.
+    pub fn shifted(self, x: usize, y: usize) -> Self {
+        Self {
+            tile: std::array::from_fn(|i| self.tile[((i / 6 + y) % 6) * 6 + (i % 6 + x) % 6]),
+        }
+    }
+    /// The pattern at the origin of a `size` image (anchored at this pattern)
+    /// after `orientation` is applied. The image is at least 6x6.
+    pub fn oriented(self, orientation: Orientation, size: Size) -> Self {
+        Self {
+            tile: std::array::from_fn(|i| {
+                let (x, y) = orientation.source_pixel(i % 6, i / 6, size);
+                self.tile[(y % 6) * 6 + x % 6]
+            }),
+        }
+    }
+    pub fn name(self) -> String {
+        self.tile
+            .iter()
+            .map(|&c| ['R', 'G', 'B'][usize::from(c)])
+            .collect()
+    }
+}
+
+/// The kind of colour filter array a method or frame has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfaKind {
+    Bayer,
+    XTrans,
+}
+
+/// A frame's colour filter array, anchored at the image origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfaPattern {
+    Bayer(BayerPattern),
+    XTrans(XTransPattern),
+}
+impl CfaPattern {
+    pub fn kind(self) -> CfaKind {
+        match self {
+            Self::Bayer(_) => CfaKind::Bayer,
+            Self::XTrans(_) => CfaKind::XTrans,
+        }
+    }
+    /// The tile period along each axis: 2 or 6.
+    pub fn period(self) -> usize {
+        match self {
+            Self::Bayer(_) => 2,
+            Self::XTrans(_) => XTransPattern::PERIOD,
+        }
+    }
+    pub fn channel(self, x: usize, y: usize) -> usize {
+        match self {
+            Self::Bayer(p) => p.channel(x, y),
+            Self::XTrans(p) => p.channel(x, y),
+        }
+    }
+    pub fn shifted(self, x: usize, y: usize) -> Self {
+        match self {
+            Self::Bayer(p) => Self::Bayer(p.shifted(x, y)),
+            Self::XTrans(p) => Self::XTrans(p.shifted(x, y)),
+        }
+    }
+    pub fn oriented(self, orientation: Orientation, size: Size) -> Self {
+        match self {
+            Self::Bayer(p) => Self::Bayer(p.oriented(orientation, size)),
+            Self::XTrans(p) => Self::XTrans(p.oriented(orientation, size)),
+        }
+    }
+    pub fn name(self) -> String {
+        match self {
+            Self::Bayer(p) => p.name().into(),
+            Self::XTrans(p) => p.name(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Plane {
     size: Size,
@@ -173,6 +299,28 @@ impl Plane {
     }
 }
 
+/// Mirror index `i` into `0..n` keeping a `period` tile phase: the plain
+/// reflection moved to the nearest inside index congruent to `i` modulo
+/// `period` (inwards on a tie), so every outside photosite copies an inside
+/// one of the same colour. Plain reflection keeps a period-2 phase by itself;
+/// a period of 6 needs this. `n` is at least `period`.
+pub(crate) fn reflect_phase(i: isize, n: usize, period: usize) -> usize {
+    debug_assert!(n >= period);
+    let q = reflect(i, n) as isize;
+    let p = period as isize;
+    let mut best = (q, isize::MAX);
+    for d in (0..=p - 1).flat_map(|k| [-k, k]) {
+        let candidate = q + d;
+        if candidate >= 0
+            && candidate < n as isize
+            && (candidate - i).rem_euclid(p) == 0
+            && d.abs() < best.1
+        {
+            best = (candidate, d.abs());
+        }
+    }
+    best.0 as usize
+}
 pub(crate) fn reflect(i: isize, n: usize) -> usize {
     if n == 1 {
         return 0;
@@ -583,5 +731,65 @@ mod tests {
         assert!(Size::new(0, 2).is_err());
         assert!(Size::new(usize::MAX, 2).is_err());
         assert!(Plane::new(Size::new(2, 2).unwrap(), vec![0.; 3]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod xtrans_tests {
+    use super::*;
+    const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
+    #[test]
+    fn the_fujifilm_tile_round_trips_its_name_and_rejects_others() {
+        let p = XTransPattern::from_name(FUJI).unwrap();
+        assert_eq!(p.name(), FUJI);
+        assert_eq!(p.channel(0, 0), 1);
+        assert_eq!(p.channel(1, 0), 2);
+        assert_eq!(p.channel(4, 0), 0);
+        assert_eq!(p.channel(6, 6), p.channel(0, 0));
+        assert!(XTransPattern::from_name("RGGB").is_err());
+        assert!(XTransPattern::from_name(&"G".repeat(36)).is_err());
+    }
+    #[test]
+    fn shifts_compose_and_orientation_matches_the_moved_image() {
+        let p = XTransPattern::from_name(FUJI).unwrap();
+        for (x, y) in [(1, 0), (0, 5), (4, 3), (6, 12)] {
+            let s = p.shifted(x, y);
+            for j in 0..6 {
+                for i in 0..6 {
+                    assert_eq!(s.channel(i, j), p.channel(i + x, j + y));
+                }
+            }
+        }
+        let size = Size::new(13, 8).unwrap();
+        for o in 1..=8u8 {
+            let orientation = Orientation(o);
+            let out = orientation.output_size(size);
+            let q = p.oriented(orientation, size);
+            for y in 0..out.height {
+                for x in 0..out.width {
+                    let (sx, sy) = orientation.source_pixel(x, y, size);
+                    assert_eq!(
+                        q.channel(x, y),
+                        p.channel(sx, sy),
+                        "orientation {o} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn phase_reflection_keeps_the_colour_of_every_outside_index() {
+        let p = XTransPattern::from_name(FUJI).unwrap();
+        for n in [6, 7, 13, 30] {
+            for i in -40..(n as isize + 40) {
+                let r = reflect_phase(i, n, 6);
+                assert!(r < n);
+                assert_eq!(r as isize % 6, i.rem_euclid(6), "n {n} i {i} -> {r}");
+                assert_eq!(p.channel(r, 0), p.channel(i.rem_euclid(6) as usize, 0));
+                if (0..n as isize).contains(&i) {
+                    assert_eq!(r as isize, i);
+                }
+            }
+        }
     }
 }
