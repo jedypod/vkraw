@@ -777,7 +777,7 @@ mod tests {
     fn defaults_match_the_command_line() {
         let s = Settings::default();
         assert_eq!(s.algorithm, "dwi");
-        assert_eq!(s.demosaic_transfer, "srgb");
+        assert_eq!(s.demosaic_transfer, "log");
         assert_eq!(s.highlight, "rhi");
         assert_eq!(s.compression, "zips");
         assert_eq!(s.dwa_level, 45.);

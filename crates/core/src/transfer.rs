@@ -49,7 +49,7 @@ pub trait DemosaicTransfer: Send + Sync {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinTransfer {
     Linear,
-    Srgb,
+    Log,
 }
 impl BuiltinTransfer {
     /// GPU program generated from the same float32 scalar expressions as the CPU evaluator.
@@ -57,16 +57,16 @@ impl BuiltinTransfer {
     pub fn wgsl(self) -> Option<String> {
         match self {
             Self::Linear => None,
-            Self::Srgb => Some(formula::srgb_wgsl()),
+            Self::Log => Some(formula::log_wgsl()),
         }
     }
 }
 
 pub struct LinearTransfer;
-pub struct SrgbTransfer;
+pub struct LogTransfer;
 pub static LINEAR: LinearTransfer = LinearTransfer;
-pub static SRGB: SrgbTransfer = SrgbTransfer;
-pub static REGISTRY: [&dyn DemosaicTransfer; 2] = [&SRGB, &LINEAR];
+pub static LOG: LogTransfer = LogTransfer;
+pub static REGISTRY: [&dyn DemosaicTransfer; 2] = [&LOG, &LINEAR];
 pub fn lookup(name: &str) -> Result<&'static dyn DemosaicTransfer> {
     REGISTRY
         .iter()
@@ -94,18 +94,18 @@ impl DemosaicTransfer for LinearTransfer {
     fn inverse(&self, _: &mut [f32]) {}
     fn inverse_chunk(&self, _: &mut [f32]) {}
 }
-impl DemosaicTransfer for SrgbTransfer {
+impl DemosaicTransfer for LogTransfer {
     fn builtin(&self) -> Option<BuiltinTransfer> {
-        Some(BuiltinTransfer::Srgb)
+        Some(BuiltinTransfer::Log)
     }
     fn name(&self) -> &'static str {
-        "srgb"
+        "log"
     }
     fn label(&self) -> &'static str {
-        "Signed sRGB"
+        "Signed log"
     }
     fn description(&self) -> &'static str {
-        "Interpolate through a signed, extended sRGB curve, inverted afterwards."
+        "Interpolate through a signed log curve with a 0.004 toe, inverted afterwards."
     }
     fn revision(&self) -> u32 {
         1
@@ -148,30 +148,34 @@ mod tests {
         assert!((a - b).abs() <= 1e-6 * b.abs().max(1.), "{a} != {b}");
     }
 
+    /// One float32 ulp of the encoded value is amplified about 8x (log2(251)) by the
+    /// decode exponent, so round trips are checked at 4e-6 rather than the 1e-6 of
+    /// direct reference values.
+    fn near_roundtrip(a: f32, b: f32) {
+        assert!((a - b).abs() <= 4e-6 * b.abs().max(1.), "{a} != {b}");
+    }
+
     #[test]
-    fn reference_values_and_boundaries() {
+    fn reference_values_and_toe() {
         for (x, y) in [
             (0., 0.),
-            (0.0031308, 0.040449936),
-            (0.18, 0.46135613),
+            (0.004, 0.125_446_22),
+            (0.01, 0.226_725_84),
+            (0.18, 0.692_909_96),
             (1., 1.),
-            (4., 1.8247963),
+            (4., 1.250_351),
+            (16., 1.501_107_6),
         ] {
             near(encode(x), y);
             near(encode(-x), -y);
-            near(decode(y), x);
+            near_roundtrip(decode(y), x);
         }
-        for b in [0.0031308f32, 0.04045] {
-            for x in [
-                f32::from_bits(b.to_bits() - 1),
-                b,
-                f32::from_bits(b.to_bits() + 1),
-            ] {
-                near(decode(encode(x)), x);
-                near(encode(decode(x)), x);
-            }
+        for x in [1e-7f32, 0.002, 0.004, 0.006] {
+            near_roundtrip(decode(encode(x)), x);
+            near_roundtrip(decode(encode(-x)), -x);
         }
         assert!(encode(-0.).is_sign_negative());
+        assert!(decode(-0.).is_sign_negative());
     }
     #[test]
     fn monotonic_roundtrips_negative_and_headroom() {
@@ -181,14 +185,18 @@ mod tests {
             let y = encode(x);
             assert!(y >= previous);
             previous = y;
-            near(decode(y), x);
-            near(encode(decode(x)), x);
+            near_roundtrip(decode(y), x);
+        }
+        // Encoded values beyond ±2 decode past float32 range; the curve is not used there.
+        for i in 0..=100_000 {
+            let y = -2. + 4. * i as f32 / 100_000.;
+            near_roundtrip(encode(decode(y)), y);
         }
     }
     #[test]
     fn measured_photosites_survive_both_domains() {
         for pattern in BayerPattern::ALL {
-            for curve in [&SRGB as &dyn DemosaicTransfer, &LINEAR] {
+            for curve in [&LOG as &dyn DemosaicTransfer, &LINEAR] {
                 let size = Size::new(13, 17).unwrap();
                 let samples: Vec<_> = (0..size.pixels()).map(|i| i as f32 / 31. - 0.1).collect();
                 let input =
@@ -197,7 +205,7 @@ mod tests {
                 let output = decode_rgb(GDWI.run_cpu(&encoded).unwrap(), curve);
                 for y in 0..size.height {
                     for x in 0..size.width {
-                        near(
+                        near_roundtrip(
                             output.get(x, y)[pattern.channel(x, y)],
                             samples[y * size.width + x],
                         );

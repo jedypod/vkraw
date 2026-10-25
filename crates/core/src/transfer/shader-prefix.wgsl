@@ -6,5 +6,3 @@ struct Params { width:u32, height:u32, reserved0:u32, reserved1:u32 }
 fn restore_sign(v:f32, x:f32)->f32 {
     return bitcast<f32>(bitcast<u32>(v) | (bitcast<u32>(x) & 0x80000000u));
 }
-
-fn transfer_pow(a:Calc, b:Calc)->Calc { return pow(a,b); }

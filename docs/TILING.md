@@ -154,7 +154,7 @@ done; constrained containers should allow for this headroom.
 ## Validation
 
 `crates/core/tests/tiling.rs` compares full versus tiled CPU results for every
-algorithm and Bayer pattern, linear/sRGB transfer, odd tile phases, true borders,
+algorithm and Bayer pattern, linear/log transfer, odd tile phases, true borders,
 near-flat windows, signed/HDR input and diagonal detail. ARI seam tests use
 wide and tall frames exceeding their halos. Encoded photosites must be exact;
 scene-linear RGB must agree within `1e-5 * max(1, abs(reference))`.

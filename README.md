@@ -220,7 +220,7 @@ Demosaic uses every decoded sensor pixel; the selected crop is applied afterward
 | `active` (default) | ActiveArea only; ignores DefaultCropOrigin/DefaultCropSize |
 | `default` | Metadata default crop relative to ActiveArea; falls back to active when absent |
 
-The default signed extended sRGB interpolation transfer is inverted before all
+The default signed log interpolation transfer (toe 0.004) is inverted before all
 linear colour processing. The hidden `--demosaic-transfer linear` option bypasses
 it for algorithm reference comparisons. All algorithms preserve measured photosites.
 

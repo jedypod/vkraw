@@ -145,7 +145,7 @@ impl Default for DevelopOptions {
             cfa_clip_normalize: false,
             hot_pixels: None,
             algorithm: &algorithms::DWI,
-            demosaic_transfer: &transfer::SRGB,
+            demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
             highlight: std::sync::Arc::new(highlight::RHI),
             gamut: None,

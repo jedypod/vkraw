@@ -7,7 +7,7 @@ disable publishing.
 - DWI interpolation (equations 1–13, `post=0`) and GDWI are ported from Jed Smith's demosaic-rs `gdwi.rs`, `mdwi_gf.rs`, and
   `dwi.rs`. Green follows Wang & Jeon (2015), DOI 10.1109/LSP.2015.2458934;
   chroma follows Lu & Tan (2003), DOI 10.1109/TIP.2003.816004. Reference parity
-  uses the linear demosaic transfer. The default sRGB wrapper changes the result.
+  uses the linear demosaic transfer. The default log wrapper changes the result.
 - MLRI is ported from Jed Smith's demosaic-rs `mlri.rs`, `residual.rs` and
   `guided_filter.rs`, following Kiku, Monno, Tanaka & Okutomi (2016),
   DOI 10.1109/TIP.2016.2518082 (weighted MLRI2). The source's documented

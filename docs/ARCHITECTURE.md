@@ -68,7 +68,7 @@ produces the same pixels in either.
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
 | 5 | **Highlight reconstruction** | Fills clipped photosites with plausible colour (default `rhi`) | CPU builds the problem; GPU or CPU solves it |
-| 6 | **Forward transfer** | Bends values onto a signed sRGB-like curve so interpolation behaves better | GPU or CPU |
+| 6 | **Forward transfer** | Bends values onto a signed log curve so interpolation behaves better | GPU or CPU |
 | 7 | **Demosaic** | Estimates the two missing colours at every photosite (default `dwi`) | GPU or CPU |
 | 8 | **Inverse transfer** | Undoes step 6, back to linear | GPU or CPU |
 | 9 | **White balance + gamut** | Applies the camera's (or your) white balance, then converts camera RGB to the output colour space | CPU, or fused into the GPU readback (see below) |
