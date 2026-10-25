@@ -68,6 +68,7 @@ No remote Actions run is required for local development.
 
 | Tests | Coverage |
 | --- | --- |
+| Core `dmod_reference`, `data/dmod-linear.csv`, `reference/generate_dmod.py`, `postfilter` unit tests, Vulkan `dmod` | DMOD against its float64 Python reference (diag on/off and the default post-filter; maximum error 7e-7), post-filter taps and Bayer-grid zero, CPU/GPU parity for every setting, tiled and half output |
 | Core `dwi_reference`, `gdwi_reference`, `mlri_reference`, `residual_reference` | Independent interpolation references, signed data and exact photosites |
 | Core `ari_reference`, `data/ari-linear.csv`, `reference/ari.py` | Extended Sensors 2017 ARI, adapted MATLAB/IPOL oracle, all Bayer phases, flat/near-flat/detail/HDR input; CPU maximum error 2e-5 |
 | Core `color_reference`, `color_processing` | Independent DNG matrix references, fused colour pixel equality and nonfinite rejection |

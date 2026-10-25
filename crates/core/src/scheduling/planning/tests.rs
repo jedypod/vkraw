@@ -8,6 +8,8 @@ use crate::{
 fn known_frame_keeps_coherent_reservation_and_processing_allowance() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
+        // Pinned planning figures assume the unfiltered DWI working set.
+        algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
         demosaic_transfer: &transfer::LINEAR,
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
@@ -51,6 +53,8 @@ fn known_frame_keeps_coherent_reservation_and_processing_allowance() {
 fn unknown_frame_resolves_a_smaller_reservation_before_processing() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
+        // Pinned planning figures assume the unfiltered DWI working set.
+        algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
         demosaic_transfer: &transfer::LINEAR,
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
@@ -86,6 +90,8 @@ fn known_auto_choice_stays_capped_after_decode_and_keeps_the_admission_allowance
     let probed = Size::new(256, 256).unwrap();
     let decoded = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
+        // Pinned planning figures assume the unfiltered DWI working set.
+        algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
         demosaic_transfer: &transfer::LINEAR,
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
@@ -135,6 +141,8 @@ fn known_auto_choice_stays_capped_after_decode_and_keeps_the_admission_allowance
 fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles() {
     let size = Size::new(64, 64).unwrap();
     let options = DevelopOptions {
+        // Pinned planning figures assume the unfiltered DWI working set.
+        algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
         demosaic_transfer: &transfer::LINEAR,
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
@@ -289,6 +297,8 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
     let backend = ChangingBackend(AtomicUsize::new(16));
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
+        // Pinned planning figures assume the unfiltered DWI working set.
+        algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
         demosaic_transfer: &transfer::LINEAR,
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
@@ -400,6 +410,8 @@ fn overflow_and_larger_decoded_dimensions_keep_existing_errors() {
 fn public_estimate_keeps_unresolved_blocks_tied_to_the_calling_rayon_pool() {
     let size = Size::new(16, 8).unwrap();
     let options = DevelopOptions {
+        // Pinned planning figures assume the unfiltered DWI working set.
+        algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
         demosaic_transfer: &transfer::LINEAR,
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
@@ -482,7 +494,7 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
         .unwrap();
     assert_eq!(resolved.parallel_blocks, Some(32));
     let shared = CpuBackend
-        .resources(size, options.algorithm)
+        .resources(size, options.algorithm.as_ref())
         .unwrap()
         .workspace_bytes;
     // Three overlapped frames each hold their own phases; demosaic scratch
@@ -641,7 +653,7 @@ fn infeasible_frames_report_a_sufficient_tiled_floor() {
     let size = Size::new(6000, 4000).unwrap();
     let file_bytes = 30_000_000;
     let options = DevelopOptions {
-        algorithm: &crate::algorithms::MLRI,
+        algorithm: crate::algorithms::configure(&crate::algorithms::MLRI, &[]).unwrap(),
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
@@ -698,7 +710,7 @@ fn sequential_phases_reserve_their_largest_not_their_sum() {
     let size = Size::new(6064, 4042).unwrap();
     let file = 26 * 1024 * 1024;
     let options = DevelopOptions {
-        algorithm: &crate::algorithms::MLRI,
+        algorithm: crate::algorithms::configure(&crate::algorithms::MLRI, &[]).unwrap(),
         ..Default::default()
     };
     let settings = ExrSettings {
@@ -722,7 +734,7 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
     let size = Size::new(6064, 4042).unwrap();
     let file = 26 * 1024 * 1024;
     let mut options = DevelopOptions {
-        algorithm: &crate::algorithms::MLRI,
+        algorithm: crate::algorithms::configure(&crate::algorithms::MLRI, &[]).unwrap(),
         highlight: std::sync::Arc::new(highlight::OFF),
         ..Default::default()
     };
@@ -740,7 +752,11 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
     let total = host(Output::HalfTiles) + 64 * 1024 * 1024;
     let limited =
         limited_backend(&CpuBackend, total, size, file, &options, &settings, None).unwrap();
-    assert!(limited.writes_half_tiles(size, options.algorithm).unwrap());
+    assert!(
+        limited
+            .writes_half_tiles(size, options.algorithm.as_ref())
+            .unwrap()
+    );
     assert_eq!(output(size, &options, &limited).unwrap(), Output::HalfTiles);
     let workspace = shared_workspace(size, &options, &limited, Output::HalfTiles).unwrap();
     assert!(workspace > 0 && host(Output::HalfTiles) + workspace <= total);

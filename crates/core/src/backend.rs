@@ -1,6 +1,7 @@
 //! Backend contracts: algorithms declare their working set before admission.
 use crate::image::{BayerImage, BayerPattern, Interpolation, Linear, RgbImage, Size};
 use anyhow::Result;
+use std::sync::Arc;
 
 /// A fixed internal constant of a method, recorded for reference.
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +40,8 @@ pub enum SettingKind {
         log: bool,
     },
     Choice(&'static [&'static str]),
+    /// On or off, carried as 1 or 0.
+    Bool,
 }
 impl Setting {
     /// Range and type check only; methods validate combinations themselves.
@@ -70,6 +73,11 @@ impl Setting {
                 "{} must be one of {}",
                 self.label,
                 options.join(", ")
+            ),
+            SettingKind::Bool => anyhow::ensure!(
+                value == 0. || value == 1.,
+                "{} must be on (1) or off (0)",
+                self.label
             ),
         }
         Ok(())
@@ -154,6 +162,7 @@ pub enum DeviceKernel {
     Mlri,
     Ri,
     Ari,
+    Dmod,
 }
 
 impl DeviceLayout {
@@ -179,6 +188,9 @@ impl DeviceLayout {
     }
 }
 
+/// A configured algorithm, possibly wrapped by the post-filter.
+pub type Algorithm = Arc<dyn DemosaicAlgorithm>;
+
 pub trait DemosaicAlgorithm: Send + Sync {
     /// Stable identifier.
     fn name(&self) -> &'static str;
@@ -192,6 +204,27 @@ pub trait DemosaicAlgorithm: Send + Sync {
     }
     fn parameters(&self) -> &'static [Parameter] {
         &[]
+    }
+    /// Adjustable settings, in the order [`Self::configure`] takes values.
+    fn settings(&self) -> &'static [Setting] {
+        &[]
+    }
+    /// This instance's setting values, in [`Self::settings`] order.
+    fn setting_values(&self) -> Vec<f64> {
+        self.settings().iter().map(|s| s.default).collect()
+    }
+    /// A configured instance from validated `values` ([`Self::settings`]
+    /// order). Algorithms with settings implement it; the others are shared
+    /// statics that [`crate::algorithms::configure`] wraps.
+    fn configure(&self, values: &[f64]) -> Result<Algorithm> {
+        check_settings(self.settings(), values)?;
+        anyhow::bail!("demosaic algorithm {} has no settings", self.name())
+    }
+    /// The lowpass/sharpen post-filter this instance applies after
+    /// interpolation, if any ([`crate::postfilter::Filtered`]). Backends that
+    /// implement the filter themselves consult it; `run_cpu` already includes it.
+    fn post_filter(&self) -> Option<crate::postfilter::PostFilter> {
+        None
     }
     /// The algorithm's single declaration of halo, scratch and device layout.
     fn descriptor(&self) -> Descriptor;

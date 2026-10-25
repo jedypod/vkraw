@@ -74,7 +74,8 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
         {
             for crop in [CropMode::Full, CropMode::ActiveArea, CropMode::Default] {
                 let options = DevelopOptions {
-                    algorithm,
+                    algorithm: algorithms::configure(algorithm, &algorithm.setting_values())
+                        .unwrap(),
                     crop,
                     ..Default::default()
                 };
@@ -151,7 +152,7 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
 fn half_size_output_is_exact_under_every_orientation_on_even_frames() {
     let dir = tempfile::tempdir().unwrap();
     let options = DevelopOptions {
-        algorithm: &algorithms::HALF,
+        algorithm: algorithms::configure(&algorithms::HALF, &[]).unwrap(),
         crop: CropMode::Full,
         ..Default::default()
     };

@@ -160,7 +160,9 @@ fn unknown_keys(found: &toml::Table, known: &toml::Table, prefix: &str, notes: &
         let id = format!("{prefix}{key}");
         match known.get(key) {
             None => notes.push(format!("unknown setting {id} was ignored")),
-            Some(toml::Value::Table(inner)) if key != "highlight-settings" => {
+            Some(toml::Value::Table(inner))
+                if key != "highlight-settings" && key != "algorithm-settings" =>
+            {
                 if let toml::Value::Table(value) = value {
                     unknown_keys(value, inner, &format!("{id}."), notes);
                 }
@@ -198,6 +200,22 @@ fn settings_from(raw: toml::Value, registries: &Registries) -> Result<(Settings,
             "built-in gamut '{}' is not available in this build",
             settings.gamut.builtin
         ));
+    }
+    for (algorithm, values) in &settings.algorithm_settings {
+        match registries.algorithm(algorithm) {
+            None => notes.push(format!(
+                "settings for unavailable demosaic algorithm '{algorithm}' were kept"
+            )),
+            Some(a) => {
+                for id in values.keys() {
+                    if !a.settings().iter().any(|s| s.id == id) {
+                        notes.push(format!(
+                            "unknown setting algorithm.{algorithm}.{id} was ignored"
+                        ));
+                    }
+                }
+            }
+        }
     }
     for (method, values) in &settings.highlight_settings {
         match registries.highlight(method) {
@@ -485,14 +503,14 @@ mod tests {
     #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
         let text = format!(
-            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\nsharpen = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
+            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
         );
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
         let (_, settings) = &loaded.value;
         assert_eq!(settings.algorithm, "amaze", "never substituted");
         let notes = loaded.notes.join("\n");
         for expected in [
-            "unknown setting sharpen",
+            "unknown setting grain",
             "unknown setting white-balance.hue",
             "algorithm 'amaze'",
             "highlight.rhi.smoothing",

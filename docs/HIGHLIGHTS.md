@@ -44,7 +44,7 @@ red ones stayed tinted). On five clipped camera frames, the mean distance of the
 for bit. The default budget is 16 iterations (formerly 8); the tolerance still stops
 earlier where it is met.
 
-**Tone dome** (`--highlight-dome STOPS`, off by default; 2 is a good starting value). Where every channel
+**Tone dome** (`--highlight-dome STOPS`, default 1 stop; 0 disables it). Where every channel
 clipped, MIN itself is flat at the clip level and so is the reconstruction. The
 dome continues log2 MIN's outward slope into such cores: `u = H[u_ring] + H[s/τ]·τ`,
 with `τ` the torsion function of the core (`−∇²τ = 1`, zero on its one-pixel

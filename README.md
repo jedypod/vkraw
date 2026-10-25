@@ -222,11 +222,15 @@ Demosaic uses every decoded sensor pixel; the selected crop is applied afterward
 
 The default signed log interpolation transfer (toe 0.004) is inverted before all
 linear colour processing. The hidden `--demosaic-transfer linear` option bypasses
-it for algorithm reference comparisons. All algorithms preserve measured photosites.
+it for algorithm reference comparisons. All algorithms preserve measured
+photosites; the lowpass/sharpen post-filter that follows every full-resolution
+algorithm by default does not (`--lowpass off` disables it, `--sharpen K` sets its
+strength, default 0.2).
 
 | `-a` / `--algorithm` | Method |
 | --- | --- |
-| `dwi` (default) | Lu–Tan directional interpolation, without median post-processing |
+| `dmod` (default) | Demodulation of the colour difference with a blend of four sides and four diagonals (`-a dmod:diag=0` turns the diagonals off); this project's method |
+| `dwi` | Lu–Tan directional interpolation, without median post-processing |
 | `gdwi` | Wang–Jeon gradient directional interpolation |
 | `mhc` | Malvar–He–Cutler fixed 5×5 stencil |
 | `ri` | Residual interpolation, ICIP 2013 |
@@ -274,8 +278,8 @@ Each clipped region's solve starts at its own donor mean and regions of at most
 256 unknowns are solved exactly (`--highlight-iterations 8 --highlight-start global
 --highlight-exact-max 0` restore the previous model). `--highlight-dome STOPS`
 optionally continues the brightness slope into areas where every channel clipped,
-as a smooth dome whose peak is at most STOPS above the clip level; it is off by
-default, and 2 is a good starting value.
+as a smooth dome whose peak is at most STOPS above the clip level; the default
+is 1 stop, and 0 disables it.
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 

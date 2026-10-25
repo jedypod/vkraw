@@ -65,13 +65,14 @@ impl Settings {
         edge_floor: 0.01,
         start: Start::Component,
         exact_max: 256,
-        dome_peak: 0.,
+        dome_peak: 1.,
     };
     /// The original model: 8 iterations, global start, no exact solves, no dome.
     pub const ORIGINAL: Self = Self {
         max_iterations: 8,
         start: Start::Global,
         exact_max: 0,
+        dome_peak: 0.,
         ..Self::DEFAULT
     };
     pub fn validate(self) -> Result<()> {
@@ -206,14 +207,14 @@ static SETTINGS: [crate::backend::Setting; 6] = {
         Setting {
             id: "dome",
             label: "Tone dome",
-            help: "Synthesizes tone where every channel clipped: continues the brightness slope inward as a dome, capped this many stops above the clip. 0 is off; 2 is a good start.",
+            help: "Synthesizes tone where every channel clipped: continues the brightness slope inward as a dome, capped this many stops above the clip. 0 is off; the default is 1 stop.",
             kind: SettingKind::Float {
                 min: 0.,
                 max: 8.,
                 min_exclusive: false,
                 log: false,
             },
-            default: 0.,
+            default: 1.,
             unit: "stops",
             slider: Some((0., 8.)),
         },
@@ -1574,7 +1575,8 @@ mod tests {
             );
             assert!(relative(&component, &converged) < 1e-4, "{pattern:?}");
             // Under the cap, the defaults are at least as close to it as the
-            // original global start without exact regions.
+            // original global start without exact regions (the dome, tested on
+            // its own below, is off so only the solver differs).
             let error = |s: Settings| {
                 let out = develop(&image, s);
                 out.iter()
@@ -1585,6 +1587,7 @@ mod tests {
             for max_iterations in [1, 8] {
                 let new = error(Settings {
                     max_iterations,
+                    dome_peak: 0.,
                     ..Settings::DEFAULT
                 });
                 let old = error(Settings {
@@ -1624,7 +1627,11 @@ mod tests {
                 pattern,
             )
             .unwrap();
-            let plain = develop(&image, Settings::DEFAULT);
+            let off = Settings {
+                dome_peak: 0.,
+                ..Settings::DEFAULT
+            };
+            let plain = develop(&image, off);
             // A 2-stop peak leaves this disc's natural dome (about 1 stop) unscaled.
             let domed = develop(
                 &image,
@@ -1667,15 +1674,20 @@ mod tests {
             for (f, s) in full.iter().zip(&small) {
                 assert!((s - f * fraction).abs() < 0.01, "{pattern:?} {f} {s}");
             }
-            // Off is exactly the default.
-            let off = develop(
-                &image,
-                Settings {
-                    dome_peak: 0.,
-                    ..Settings::DEFAULT
-                },
+            // The dome is on by default, at a 1-stop peak.
+            assert_eq!(Settings::DEFAULT.dome_peak, 1.);
+            let default = develop(&image, Settings::DEFAULT);
+            assert_ne!(default, plain);
+            assert_eq!(
+                default,
+                develop(
+                    &image,
+                    Settings {
+                        dome_peak: 1.,
+                        ..off
+                    }
+                )
             );
-            assert_eq!(off, plain);
         }
     }
     #[test]
