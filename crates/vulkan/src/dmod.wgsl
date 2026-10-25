@@ -32,12 +32,20 @@ fn m(p:vec2<i32>)->f32 {return mosaic[index(p)];}
 // Reflection keeps the Bayer phase, so parity of the unreflected coordinate decides.
 fn is_green(p:vec2<i32>)->bool {return ((p.x+p.y)&1)!=i32((params.red_x+params.red_y)&1u);}
 fn is_red_row(p:vec2<i32>)->bool {return (p.y&1)==i32(params.red_y);}
+// Workgroup cache for the green pass: the 16x16 tile plus its 8-pixel halo
+// (the strips' reach), 32x32 mosaic values loaded once per workgroup with the
+// border reflected during the fill. Every site read is then a plain index.
+const TILE:i32 = 32;
+const HALO:i32 = 8;
+var<workgroup> tile:array<f32,1024>;
+// Mosaic value `o` from the site at tile position `l`.
+fn t(l:vec2<i32>,o:vec2<i32>)->f32 {return tile[u32((l.y+o.y)*TILE+l.x+o.x)];}
 // The 17 mosaic samples along a row or column through a chroma site, loaded
 // once per site: every demodulated value a side needs is a window of them.
-fn strip(p:vec2<i32>,vertical:bool)->array<f32,17> {
+fn strip(l:vec2<i32>,vertical:bool)->array<f32,17> {
     var s:array<f32,17>;
     for(var i=0;i<17;i++) {
-        if vertical {s[i]=m(p+vec2(0,i-8));} else {s[i]=m(p+vec2(i-8,0));}
+        if vertical {s[i]=t(l,vec2(0,i-8));} else {s[i]=t(l,vec2(i-8,0));}
     }
     return s;
 }
@@ -57,10 +65,10 @@ fn lvl_at(q:vec2<i32>)->f32 {
     return abs(m(q));
 }
 // Δ of the diagonal run (two own-colour sites) seen from `o`, direction `s`.
-fn diag_delta(p:vec2<i32>,o:vec2<i32>,s:vec2<i32>)->vec2<f32> {
-    let d0=m(p+o)-(m(p+o+vec2(s.x,0))+m(p+o+vec2(0,s.y)))/2.;
+fn diag_delta(l:vec2<i32>,o:vec2<i32>,s:vec2<i32>)->vec2<f32> {
+    let d0=t(l,o)-(t(l,o+vec2(s.x,0))+t(l,o+vec2(0,s.y)))/2.;
     let q=o+2*s;
-    let d1=m(p+q)-(m(p+q+vec2(s.x,0))+m(p+q+vec2(0,s.y)))/2.;
+    let d1=t(l,q)-(t(l,q+vec2(s.x,0))+t(l,q+vec2(0,s.y)))/2.;
     return vec2(d0,d1);
 }
 @compute @workgroup_size(16,16)
@@ -76,14 +84,25 @@ fn texture_pass(@builtin(global_invocation_id) id:vec3<u32>) {
     lap_rows[idx]=ls; lvl_rows[idx]=vs;
 }
 @compute @workgroup_size(16,16)
-fn green_pass(@builtin(global_invocation_id) id:vec3<u32>) {
+fn green_pass(@builtin(global_invocation_id) id:vec3<u32>,
+              @builtin(local_invocation_id) local_id:vec3<u32>,
+              @builtin(local_invocation_index) local_index:u32,
+              @builtin(workgroup_id) group:vec3<u32>) {
+    // Cooperative fill, four cells per thread, before any thread may leave:
+    // the barrier needs uniform control flow.
+    let origin=vec2<i32>(group.xy)*16-vec2(HALO);
+    for(var k=i32(local_index);k<TILE*TILE;k+=256) {
+        tile[k]=m(origin+vec2(k%TILE,k/TILE));
+    }
+    workgroupBarrier();
     if id.x>=params.width || id.y>=params.height {return;}
     let p=vec2<i32>(id.xy); let idx=index(p);
     if is_green(p) {green[idx]=mosaic[idx]; return;}
-    let c=mosaic[idx];
+    let l=vec2<i32>(local_id.xy)+vec2(HALO);
+    let c=t(l,vec2(0,0));
     var est:array<f32,8>; var rough:array<f32,8>;
-    var column=strip(p,true);
-    var row=strip(p,false);
+    var column=strip(l,true);
+    var row=strip(l,false);
     for(var d=0;d<4;d++) {
         let sign=select(1,-1,(d&1)==0);
         var here:f32;
@@ -115,13 +134,13 @@ fn green_pass(@builtin(global_invocation_id) id:vec3<u32>) {
         }
         for(var d=0;d<4;d++) {
             let s=DIAGS[d];
-            let dd=diag_delta(p,vec2(0,0),s);
+            let dd=diag_delta(l,vec2(0,0),s);
             est[4+d]=c-(DTRI0*dd.x+DTRI1*dd.y);
             var z=0.;
             for(var a=0;a<3;a++) {
                 var column=0.;
                 for(var b=0;b<3;b++) {
-                    let q=diag_delta(p,vec2(nx[a],ny[b]),s);
+                    let q=diag_delta(l,vec2(nx[a],ny[b]),s);
                     column+=abs(q.y-q.x);
                 }
                 z+=column;
