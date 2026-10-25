@@ -193,6 +193,12 @@ pub struct Settings {
     /// CFA export level 1–4, retained while developing.
     pub cfa_level: u8,
     pub algorithm: String,
+    /// Algorithm id → setting id → value. Missing entries use the default.
+    pub algorithm_settings: BTreeMap<String, BTreeMap<String, f64>>,
+    /// The lowpass/sharpen post-filter after interpolation.
+    pub lowpass: bool,
+    /// The post-filter's sharpen gain, 0..1.
+    pub sharpen: f64,
     pub demosaic_transfer: String,
     pub highlight: String,
     /// Method id → setting id → value. Missing entries use the default.
@@ -229,6 +235,15 @@ impl Default for Settings {
             mode: Mode::Developed,
             cfa_level: CfaMode::Normalized.number(),
             algorithm: develop.algorithm.name().into(),
+            algorithm_settings: BTreeMap::new(),
+            lowpass: develop.algorithm.post_filter().is_some(),
+            sharpen: vkraw_core::backend::widen(
+                develop
+                    .algorithm
+                    .post_filter()
+                    .unwrap_or(vkraw_core::postfilter::PostFilter::DEFAULT)
+                    .sharpen,
+            ),
             demosaic_transfer: develop.demosaic_transfer.name().into(),
             highlight: develop.highlight.name().into(),
             highlight_settings: BTreeMap::new(),
@@ -335,8 +350,21 @@ impl Settings {
     pub fn inactive(&self, field: &str) -> Inactive {
         let cfa = self.cfa();
         match field {
-            "algorithm" | "demosaic-transfer" | "highlight" if !self.developed() => {
+            "algorithm" | "demosaic-transfer" | "highlight" | "lowpass" | "sharpen"
+                if !self.developed() =>
+            {
                 Some("CFA export bypasses demosaicing and highlight reconstruction")
+            }
+            "lowpass" | "sharpen" if self.algorithm == "half" => {
+                Some("Half-size output has no post-filter")
+            }
+            "sharpen" if !self.lowpass => Some("Enable the post-filter to use"),
+            f if f.starts_with("algorithm.") => {
+                if !self.developed() {
+                    return Some("CFA export bypasses demosaicing");
+                }
+                let algorithm = f["algorithm.".len()..].split('.').next().unwrap_or("");
+                (algorithm != self.algorithm).then_some("Only configures its own algorithm")
             }
             f if f.starts_with("highlight.") => {
                 if !self.developed() {
@@ -390,6 +418,20 @@ impl Settings {
     }
     fn compression_is_dwaa(&self) -> bool {
         ExrCompression::parse(&self.compression).is_ok_and(|c| c.uses_level())
+    }
+    /// The stored value of an algorithm setting, or its default.
+    pub fn algorithm_value(&self, algorithm: &str, setting: &vkraw_core::backend::Setting) -> f64 {
+        self.algorithm_settings
+            .get(algorithm)
+            .and_then(|values| values.get(setting.id))
+            .copied()
+            .unwrap_or(setting.default)
+    }
+    pub fn set_algorithm_value(&mut self, algorithm: &str, setting: &str, value: f64) {
+        self.algorithm_settings
+            .entry(algorithm.into())
+            .or_default()
+            .insert(setting.into(), value);
     }
     /// The stored value of a method setting, or its default.
     pub fn highlight_value(&self, method: &str, setting: &vkraw_core::backend::Setting) -> f64 {
@@ -448,7 +490,40 @@ impl Settings {
         let mut highlight = defaults.highlight.clone();
         if self.developed() {
             match registries.algorithm(&self.algorithm) {
-                Some(found) => algorithm = found,
+                Some(found) => {
+                    let mut values = Vec::new();
+                    let mut valid = true;
+                    for setting in found.settings() {
+                        let value = self.algorithm_value(&self.algorithm, setting);
+                        let id = format!("algorithm.{}.{}", self.algorithm, setting.id);
+                        if let Err(e) = setting.check(value) {
+                            issue(&id, format!("{e:#}"));
+                            valid = false;
+                        }
+                        record(&id, value.to_string());
+                        values.push(value);
+                    }
+                    if valid {
+                        match vkraw_core::algorithms::configure(found, &values) {
+                            Ok(configured) => algorithm = configured,
+                            Err(e) => issue("algorithm", format!("{e:#}")),
+                        }
+                    }
+                    // The post-filter follows every full-resolution algorithm.
+                    if found.descriptor().downsample == 1 {
+                        record("lowpass", self.lowpass.to_string());
+                        if self.lowpass {
+                            match vkraw_core::postfilter::PostFilter::new(self.sharpen as f32) {
+                                Ok(filter) => {
+                                    record("sharpen", self.sharpen.to_string());
+                                    algorithm =
+                                        vkraw_core::postfilter::Filtered::wrap(algorithm, filter);
+                                }
+                                Err(e) => issue("sharpen", format!("{e:#}")),
+                            }
+                        }
+                    }
+                }
                 None => issue(
                     "algorithm",
                     format!("unknown demosaic algorithm: {}", self.algorithm),
@@ -776,7 +851,9 @@ mod tests {
     #[test]
     fn defaults_match_the_command_line() {
         let s = Settings::default();
-        assert_eq!(s.algorithm, "dwi");
+        assert_eq!(s.algorithm, "dmod");
+        assert!(s.lowpass);
+        assert_eq!(s.sharpen, 0.2);
         assert_eq!(s.demosaic_transfer, "log");
         assert_eq!(s.highlight, "rhi");
         assert_eq!(s.compression, "zips");
@@ -792,6 +869,47 @@ mod tests {
         assert!(!e.exr.overwrite);
         assert_eq!(e.memory_policy, MemoryPolicy::Auto);
         assert_eq!(e.develop.highlight.setting_values()[0], 16.);
+        assert_eq!(e.develop.algorithm.setting_values(), [1.]);
+        assert_eq!(
+            e.develop.algorithm.post_filter(),
+            Some(vkraw_core::postfilter::PostFilter { sharpen: 0.2 })
+        );
+    }
+    #[test]
+    fn algorithm_settings_and_the_post_filter_resolve_and_validate() {
+        let mut s = Settings::default();
+        s.set_algorithm_value("dmod", "diag", 0.);
+        s.sharpen = 0.6;
+        let e = resolved(&s);
+        assert_eq!(e.develop.algorithm.setting_values(), [0.]);
+        assert_eq!(
+            e.develop.algorithm.post_filter().map(|f| f.sharpen),
+            Some(0.6)
+        );
+        assert_eq!(e.develop.algorithm.descriptor().halo, Some(13));
+        s.lowpass = false;
+        let e = resolved(&s);
+        assert_eq!(e.develop.algorithm.post_filter(), None);
+        assert_eq!(e.develop.algorithm.descriptor().halo, Some(9));
+        assert!(s.inactive("sharpen").is_some());
+        s.lowpass = true;
+        s.sharpen = 1.5;
+        let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+        assert_eq!(issues[0].field, "sharpen");
+        s.sharpen = 0.2;
+        s.set_algorithm_value("dmod", "diag", 0.5);
+        let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+        assert_eq!(issues[0].field, "algorithm.dmod.diag");
+        // Other algorithms keep their own stored values inactive.
+        s.set_algorithm_value("dmod", "diag", 1.);
+        s.algorithm = "dwi".into();
+        assert!(s.inactive("algorithm.dmod.diag").is_some());
+        let e = resolved(&s);
+        assert_eq!(e.develop.algorithm.name(), "dwi");
+        assert!(e.develop.algorithm.post_filter().is_some());
+        s.algorithm = "half".into();
+        assert!(s.inactive("lowpass").is_some());
+        assert_eq!(resolved(&s).develop.algorithm.post_filter(), None);
     }
     #[test]
     fn inactive_values_are_retained_but_never_validated_or_applied() {

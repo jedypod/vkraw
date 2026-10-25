@@ -222,11 +222,15 @@ Demosaic uses every decoded sensor pixel; the selected crop is applied afterward
 
 The default signed log interpolation transfer (toe 0.004) is inverted before all
 linear colour processing. The hidden `--demosaic-transfer linear` option bypasses
-it for algorithm reference comparisons. All algorithms preserve measured photosites.
+it for algorithm reference comparisons. All algorithms preserve measured
+photosites; the lowpass/sharpen post-filter that follows every full-resolution
+algorithm by default does not (`--no-lowpass` disables it, `--sharpen K` sets its
+strength, default 0.2).
 
 | `-a` / `--algorithm` | Method |
 | --- | --- |
-| `dwi` (default) | Lu–Tan directional interpolation, without median post-processing |
+| `dmod` (default) | Demodulation of the colour difference with a blend of four sides and four diagonals (`-a dmod:diag=0` turns the diagonals off); this project's method |
+| `dwi` | Lu–Tan directional interpolation, without median post-processing |
 | `gdwi` | Wang–Jeon gradient directional interpolation |
 | `mhc` | Malvar–He–Cutler fixed 5×5 stencil |
 | `ri` | Residual interpolation, ICIP 2013 |

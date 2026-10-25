@@ -1,0 +1,229 @@
+//! The lowpass/sharpen post-filter, a separable 9-tap filter applied to every
+//! channel after interpolation, in the interpolation transfer domain.
+//!
+//! Designed with DMOD (demosaic-dev/SCD_v1) and available to every algorithm:
+//! a raised-cosine low-pass flat to 0.25 cycles/pixel and zero at 0.5, the
+//! 2x2 Bayer-grid frequency where zipper and green imbalance live, plus
+//! `sharpen` (k, 0..1) times sin²(2πf), a zero-sum second difference over the
+//! two-pixel same-colour pitch (taps −k/4, k/2, −k/4 at −2, 0, +2) that gives
+//! the mid band back. Rows then columns, so the 2-D kernel is the outer
+//! product. Measured photosites change when it is on. Borders mirror like the
+//! algorithms' (phase-preserving reflection).
+use crate::{
+    backend::{Algorithm, DemosaicAlgorithm, Descriptor, Parameter, Setting, SettingKind},
+    image::{BayerImage, Interpolation, Plane, RgbImage, reflect},
+};
+use anyhow::Result;
+use rayon::prelude::*;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostFilter {
+    /// Gain of the two-pixel unsharp term, 0..1; 0 is the low-pass alone.
+    pub sharpen: f32,
+}
+/// The 9 taps as float32, shared by the CPU filter and the device shader.
+pub type Taps = [f32; 9];
+impl PostFilter {
+    pub const DEFAULT: Self = Self { sharpen: 0.2 };
+    /// Dependency radius each pass adds per side.
+    pub const RADIUS: usize = 4;
+    /// Where the raised cosine starts and ends, in cycles per pixel.
+    const F1: f64 = 0.25;
+    const F2: f64 = 0.5;
+    pub fn new(sharpen: f32) -> Result<Self> {
+        SHARPEN.check(f64::from(sharpen))?;
+        Ok(Self { sharpen })
+    }
+    /// The filter taps for offsets −4..4, computed in f64 and rounded once.
+    pub fn taps(&self) -> Taps {
+        let (fm, w) = ((Self::F1 + Self::F2) / 2., Self::F2 - Self::F1);
+        let sinc = |x: f64| {
+            if x == 0. {
+                1.
+            } else {
+                (std::f64::consts::PI * x).sin() / (std::f64::consts::PI * x)
+            }
+        };
+        let mut low = [0f64; 9];
+        for (i, tap) in low.iter_mut().enumerate() {
+            let m = i as f64 - 4.;
+            let den = 1. - (2. * w * m).powi(2);
+            *tap = if den.abs() < 1e-9 {
+                2. * fm * sinc(2. * fm * m) * std::f64::consts::PI / 4.
+            } else {
+                2. * fm * sinc(2. * fm * m) * (std::f64::consts::PI * w * m).cos() / den
+            };
+        }
+        let sum: f64 = low.iter().sum();
+        let mut h = low.map(|t| t / sum);
+        let k = f64::from(self.sharpen);
+        h[4] += k / 2.;
+        h[2] -= k / 4.;
+        h[6] -= k / 4.;
+        h.map(|t| t as f32)
+    }
+    /// The filter over one plane: rows into a temporary plane, then columns.
+    pub fn apply(&self, plane: &Plane) -> Plane {
+        let taps = self.taps();
+        let size = plane.size();
+        let (w, h, r) = (size.width, size.height, Self::RADIUS);
+        let mut rows = vec![0f32; w * h];
+        rows.par_chunks_mut(w)
+            .zip(plane.data().par_chunks(w))
+            .for_each_init(
+                || vec![0f32; w + 2 * r],
+                |pad, (out, row)| {
+                    for (i, p) in pad.iter_mut().enumerate() {
+                        *p = row[reflect(i as isize - r as isize, w)];
+                    }
+                    for (x, o) in out.iter_mut().enumerate() {
+                        *o = taps
+                            .iter()
+                            .zip(&pad[x..x + 9])
+                            .fold(0., |acc, (t, v)| acc + t * v);
+                    }
+                },
+            );
+        let mut out = vec![0f32; w * h];
+        out.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+            for (k, t) in taps.iter().enumerate() {
+                let sy = reflect(y as isize + k as isize - r as isize, h);
+                for (d, s) in dst.iter_mut().zip(&rows[sy * w..(sy + 1) * w]) {
+                    *d += t * s;
+                }
+            }
+        });
+        Plane::new(size, out).expect("filtered plane size")
+    }
+    pub fn apply_rgb(&self, rgb: RgbImage<Interpolation>) -> RgbImage<Interpolation> {
+        RgbImage::from_planes(rgb.planes().each_ref().map(|p| self.apply(p)))
+            .expect("filtered RGB size")
+    }
+    /// The value recorded in output metadata.
+    pub fn describe(&self) -> String {
+        format!("lowpass; sharpen={}", crate::backend::widen(self.sharpen))
+    }
+}
+/// The user-facing description of the strength setting.
+pub static SHARPEN: Setting = Setting {
+    id: "sharpen",
+    label: "Sharpen",
+    help: "Gain of the post-filter's two-pixel unsharp term, 0..1; 0 is the low-pass alone, 0.2 is the default by eye, 0.6–0.9 is strong.",
+    kind: SettingKind::Float {
+        min: 0.,
+        max: 1.,
+        min_exclusive: false,
+        log: false,
+    },
+    default: 0.2,
+    unit: "",
+    slider: Some((0., 1.)),
+};
+pub const LOWPASS_HELP: &str = "Separable lowpass/sharpen post-filter on every channel after interpolation: a low-pass that zeroes the 2x2 Bayer-grid frequency (zipper, green imbalance) plus the sharpen term. Measured photosites change when it is on.";
+
+/// An algorithm followed by the post-filter. Everything is forwarded; the
+/// halo grows by the filter radius and both backends' working sets by one
+/// plane, so tiling and admission see the filter without further changes.
+pub struct Filtered {
+    inner: Algorithm,
+    filter: PostFilter,
+}
+impl Filtered {
+    /// `inner` followed by `filter`; algorithms whose output is not at sensor
+    /// resolution (`half`) have no Bayer-grid frequency to remove and are
+    /// returned unchanged.
+    pub fn wrap(inner: Algorithm, filter: PostFilter) -> Algorithm {
+        if inner.descriptor().downsample != 1 {
+            return inner;
+        }
+        std::sync::Arc::new(Self { inner, filter })
+    }
+}
+impl DemosaicAlgorithm for Filtered {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+    fn description(&self) -> &'static str {
+        self.inner.description()
+    }
+    fn parameters(&self) -> &'static [Parameter] {
+        self.inner.parameters()
+    }
+    fn settings(&self) -> &'static [Setting] {
+        self.inner.settings()
+    }
+    fn setting_values(&self) -> Vec<f64> {
+        self.inner.setting_values()
+    }
+    fn configure(&self, values: &[f64]) -> Result<Algorithm> {
+        Ok(Self::wrap(self.inner.configure(values)?, self.filter))
+    }
+    fn post_filter(&self) -> Option<PostFilter> {
+        Some(self.filter)
+    }
+    fn descriptor(&self) -> Descriptor {
+        let mut d = self.inner.descriptor();
+        d.halo = d.halo.map(|h| h + PostFilter::RADIUS);
+        d.scratch_bytes_per_pixel += 4;
+        if let Some(device) = &mut d.device {
+            // One scratch plane and the taps.
+            device.bytes_per_pixel += 4;
+            device.fixed_bytes += 64;
+        }
+        d
+    }
+    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+        Ok(self.filter.apply_rgb(self.inner.run_cpu(input)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::Size;
+    #[test]
+    fn taps_match_the_reference_and_sum_to_one() {
+        // demosaic_dmod.dmod.post_taps(0.2) in float64.
+        let expected = [
+            9.655672211e-18,
+            0.04205042506,
+            -0.1738487248,
+            0.2102521253,
+            0.8430923488,
+            0.2102521253,
+            -0.1738487248,
+            0.04205042506,
+            9.655672211e-18,
+        ];
+        let taps = PostFilter::DEFAULT.taps();
+        for (t, e) in taps.iter().zip(expected) {
+            assert!((f64::from(*t) - e).abs() < 1e-7, "{t} vs {e}");
+        }
+        for sharpen in [0., 0.2, 1.] {
+            let sum: f32 = PostFilter::new(sharpen).unwrap().taps().iter().sum();
+            assert!((sum - 1.).abs() < 1e-6, "{sharpen}: {sum}");
+        }
+        assert!(PostFilter::new(1.1).is_err());
+        assert!(PostFilter::new(-0.1).is_err());
+    }
+    #[test]
+    fn flat_planes_pass_and_the_bayer_grid_frequency_is_removed() {
+        let size = Size::new(23, 17).unwrap();
+        let flat = PostFilter::DEFAULT.apply(&Plane::from_fn(size, |_, _| 0.7));
+        assert!(flat.data().iter().all(|v| (v - 0.7).abs() < 1e-6));
+        // The 2x2 grid modulation: (−1)^(x+y) around a mean. Nine taps hold
+        // the zero at 0.5 cycles/pixel to about 1e-4 of the modulation.
+        let grid = Plane::from_fn(size, |x, y| {
+            0.5 + 0.1 * if (x + y) % 2 == 0 { 1. } else { -1. }
+        });
+        let out = PostFilter { sharpen: 0.6 }.apply(&grid);
+        for y in 4..13 {
+            for x in 4..19 {
+                assert!((out.get(x, y) - 0.5).abs() < 2e-5, "{}", out.get(x, y));
+            }
+        }
+    }
+}

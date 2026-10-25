@@ -1738,6 +1738,8 @@ mod tests {
         std::fs::write(&input, test_dng::fixture_with_size(1024, 8)).unwrap();
         let file_bytes = std::fs::metadata(&input).unwrap().len() as usize;
         let options = DevelopOptions {
+            // Pinned planning figures assume the unfiltered DWI working set.
+            algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
             demosaic_transfer: &crate::transfer::LINEAR,
             highlight: std::sync::Arc::new(crate::highlight::OFF),
             ..Default::default()
@@ -2141,6 +2143,8 @@ mod tests {
         std::fs::write(&input, &bytes).unwrap();
         let output = dir.path().join("frame.exr");
         let options = DevelopOptions {
+            // Pinned planning figures assume the unfiltered DWI working set.
+            algorithm: crate::algorithms::configure(&crate::algorithms::DWI, &[]).unwrap(),
             demosaic_transfer: &crate::transfer::LINEAR,
             highlight: std::sync::Arc::new(crate::highlight::OFF),
             ..Default::default()

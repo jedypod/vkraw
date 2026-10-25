@@ -69,7 +69,8 @@ produces the same pixels in either.
 | 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
 | 5 | **Highlight reconstruction** | Fills clipped photosites with plausible colour (default `rhi`) | CPU builds the problem; GPU or CPU solves it |
 | 6 | **Forward transfer** | Bends values onto a signed log curve so interpolation behaves better | GPU or CPU |
-| 7 | **Demosaic** | Estimates the two missing colours at every photosite (default `dwi`) | GPU or CPU |
+| 7 | **Demosaic** | Estimates the two missing colours at every photosite (default `dmod`) | GPU or CPU |
+| 7b | **Post-filter** *(on by default)* | Separable lowpass/sharpen on every channel: removes the Bayer-grid frequency, gives the mid band back | GPU or CPU, with the demosaic |
 | 8 | **Inverse transfer** | Undoes step 6, back to linear | GPU or CPU |
 | 9 | **White balance + gamut** | Applies the camera's (or your) white balance, then converts camera RGB to the output colour space | CPU, or fused into the GPU readback (see below) |
 | 10 | **Crop** | Selects the active area or default crop, already in output orientation | CPU, during encoding |
@@ -432,6 +433,7 @@ Each algorithm declares how far its influence reaches:
 | Algorithm | Halo per side | Why |
 |---|---:|---|
 | `mhc` | 2 px | Fixed 5×5 filter |
+| `dmod` | 9 px | Demodulation, one-sided runs and chroma |
 | `dwi` | 6 px | Short directional chain |
 | `gdwi` | 7 px | Green, chroma and median chain |
 | `mlri` | 27 px | Guided filters stacked over several passes |

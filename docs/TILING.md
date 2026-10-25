@@ -54,6 +54,7 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 | Algorithm | Halo on each side | CPU scratch B/px | GPU B/px | Bound |
 | --- | ---: | ---: | ---: | --- |
 | MHC | 2 | 0 | 34 | Direct stencil |
+| DMOD | 9 | 8 | 36 | Demodulation reach 3 + one-sided runs 5, chroma 1 |
 | DWI | 6 | 8 | 36 | Directional interpolation chain |
 | GDWI | 7 | 8 | 36 | Green, chroma and median chain |
 | MLRI | 27 | 224 | 140 | Guided filters, residuals and GBTF/chroma reconstruction |
@@ -65,7 +66,9 @@ Each algorithm declares these figures once, in its `Descriptor`
 (`vkraw_core::backend`): the halo, host scratch beyond the 16 B/px mosaic and RGB,
 and its device layout (storage per pixel including the readback, fixed bytes,
 padded buffers and shader set). Admission, tile planning and GPU workspace are
-derived from it, and a test checks this table against the descriptors. ARI also
+derived from it, and a test checks this table against the descriptors. The
+lowpass/sharpen post-filter (on by default) wraps the algorithm and adds 4 to its
+halo and 4 B/px to both working sets. ARI also
 pads four 16 B/px device buffers by 3 pixels on each side. An algorithm without
 a proven halo declares none and remains untiled. Selections and blending are
 per-pixel rather than whole-image reductions. Do not assume a single-pass window

@@ -349,7 +349,7 @@ fn limited_backend<'b>(
 /// How `backend` develops this frame.
 fn output(size: Size, options: &DevelopOptions, backend: &MemoryLimitedBackend) -> Result<Output> {
     Ok(
-        if options.cfa.is_none() && backend.writes_half_tiles(size, options.algorithm)? {
+        if options.cfa.is_none() && backend.writes_half_tiles(size, options.algorithm.as_ref())? {
             Output::HalfTiles
         } else {
             Output::F32
@@ -370,7 +370,7 @@ fn shared_workspace(
         return Ok(0);
     }
     Ok(backend
-        .working_bytes(size, options.algorithm)?
+        .working_bytes(size, options.algorithm.as_ref())?
         .saturating_sub(output.frame_buffers(size)?))
 }
 

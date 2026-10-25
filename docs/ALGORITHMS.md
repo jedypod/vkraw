@@ -3,7 +3,8 @@
 A Bayer sensor measures one color at each pixel: red, green, or blue. Half of
 the pixels measure green; a quarter each measure red and blue. Demosaicing
 estimates the two missing colors so that every pixel has a complete RGB value.
-All six methods here retain the measured color samples during demosaicing.
+All seven full-resolution methods here retain the measured color samples during
+demosaicing; the post-filter that follows them by default does not (see below).
 Later white balance and color processing can change those values.
 
 An edge is a sudden brightness or color change. Averaging across it can blur
@@ -18,7 +19,39 @@ back. A guided filter fits a local relationship between the guide and a color
 channel. A Laplacian measures changes in slope: reducing it makes a signal
 smoother and potentially easier to interpolate.
 
-## dwi — Directional weighted interpolation (default)
+## dmod — Demodulation of the colour difference (default)
+
+Approach: along any row or column of a Bayer mosaic the colours alternate, so
+the colour difference between the line's chroma colour and green rides on the
+Nyquist carrier (−1)^x. Multiplying by the carrier and low-passing with a 7-tap
+binomial recovers that difference at every pixel, along rows and down columns.
+At each red and blue photosite, four one-sided triangular means of the
+difference (towards N, S, W and E over five pixels) are green candidates,
+weighted by the inverse square of their roughness, the sum of absolute first
+differences over the run: a side that crosses an edge of any kind is rough and
+loses its vote. Four diagonal candidates (the `diag` setting, on by default)
+follow thin lines near 45° that both the row and column estimates straddle; a
+texture prior, the relative pixel-scale contrast in a 9×9 window, holds them
+back where dense texture would alias through them. Red and blue are green plus
+the colour difference interpolated linearly on its own lattice, so all of their
+high frequencies are green's.
+
+Advantages: zipper and false colour are treated at their source, the leak of
+luminance near Nyquist through the demodulation filter, instead of being
+repaired afterwards; the one-sided runs let a pixel beside an edge take the side
+that does not cross it. Every stage is separable or pointwise, so it is about as
+fast as DWI on both CPU and GPU with a small working set.
+
+Limitations: the diagonals can bead very dense periodic texture near the Bayer
+pitch when the texture prior does not catch it (`-a dmod:diag=0` disables them);
+chroma edges sharper than the five-pixel runs are blurred slightly. Fixed
+constants: SPAN 4, 7 taps, roughness power 2, diagonal span 1, texture prior
+0.015 under the log transfer.
+
+Source: this project's method (demosaic-dev/SCD_v1, 2026-10-23), ported from its
+Python reference; `crates/core/tests/data/dmod-linear.csv` freezes that reference.
+
+## dwi — Directional weighted interpolation
 
 Approach: estimate green from four axial directions, favoring directions with
 smaller local changes. Reconstruct red and blue using directional color
@@ -142,13 +175,30 @@ memory speed and is never tiled. Useful for previews, proxies and dailies.
 
 Source: [vkdt half-size demosaic](https://github.com/hanatos/vkdt/blob/master/src/pipe/modules/demosaic/halfsize.comp) (Bayer branch).
 
+## Post-filter: lowpass and sharpen
+
+Every full-resolution method is followed by default by a separable 9-tap
+lowpass/sharpen filter on each channel, applied in the interpolation transfer
+domain before the inverse transfer. It is the sum of two parts: a raised-cosine
+low-pass flat to 0.25 cycles/pixel and zero at 0.5, the 2×2 Bayer-grid frequency
+where zipper and green imbalance live, plus `sharpen` (0..1, default 0.2, chosen
+by eye; 0.6–0.9 is strong) times a zero-sum second difference over the two-pixel
+same-colour pitch that gives the mid band back. Measured photosites change when
+it is on; `--no-lowpass` gives the unfiltered reconstruction and `--sharpen K`
+sets the strength (there is no sharpening without the low-pass). The filter adds
+4 pixels to the algorithm's tiling halo and one plane to its working set. `half`
+output has no Bayer-grid frequency and is never filtered. Designed with DMOD and
+available to every algorithm here, in demosaic-py and in dcraw_dmod.
+
 ## Choosing and comparing
 
-Start with dwi. Try gdwi around oblique edges, and compare ri, mlri and ari
-on difficult detail. Use mhc as a compact fixed-filter baseline. These are
-qualitative tradeoffs, not measured speed or quality rankings. Runtime depends
-on image size, CPU/GPU, memory caps and tiling. The seven full-resolution
-methods support CPU and Vulkan; use half when a half-resolution image is enough.
+Start with dmod. Try dwi or gdwi for the plain directional interpolations, and
+compare ri, mlri and ari on difficult detail. Use mhc as a compact fixed-filter
+baseline. Compare with the post-filter off (`--no-lowpass`) to see each method's
+own reconstruction. These are qualitative tradeoffs, not measured speed or
+quality rankings. Runtime depends on image size, CPU/GPU, memory caps and tiling.
+The seven full-resolution methods support CPU and Vulkan; use half when a
+half-resolution image is enough.
 
 Inspect fabric, foliage, thin lines and high-contrast edges at 100% in the same
 color-managed viewer. Look for false colors, zippering (alternating edge pixels),
@@ -162,9 +212,10 @@ inverted before linear color processing. Use --demosaic-transfer linear when
 comparing the implementation with paper equations. EXRs remain scene-linear.
 Float storage and lossless compression help isolate demosaic differences:
 
-    vkraw frame.DNG -a dwi -o dwi.exr --sample-type float
+    vkraw frame.DNG -a dmod -o dmod.exr --sample-type float
+    vkraw frame.DNG -a dmod:diag=0 --no-lowpass -o dmod-plain.exr --sample-type float
     vkraw frame.DNG -a ri -o ri.exr --sample-type float
     vkraw frame.DNG -a ari -o ari-linear.exr --sample-type float \
-      --demosaic-transfer linear --highlight off -w none
+      --demosaic-transfer linear --highlight off -w none --no-lowpass
 
 All commands above use the default lossless ZIPS compression.

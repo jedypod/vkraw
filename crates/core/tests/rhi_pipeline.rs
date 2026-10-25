@@ -139,7 +139,7 @@ fn scheduler_reserves_rhi_scratch_and_bayer_export_bypasses_it() {
     options.highlight = std::sync::Arc::new(RHI);
     let rhi = scheduling::estimate(large, 1234, &options, &settings, &CpuBackend).unwrap();
     let workspace = CpuBackend
-        .resources(large, options.algorithm)
+        .resources(large, options.algorithm.as_ref())
         .unwrap()
         .workspace_bytes;
     assert!(rhi > baseline);

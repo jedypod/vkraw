@@ -1,9 +1,9 @@
 //! Toolkit-independent descriptions of every user-facing setting.
 //!
-//! Choices come from the registries, and highlight-method settings from each
-//! method's own [`vkraw_core::backend::Setting`] list, so a newly registered
-//! algorithm or method setting gets a generic control without front-end
-//! changes. [`Settings::get`] and [`Settings::set`] bind descriptors to the
+//! Choices come from the registries, and algorithm and highlight-method
+//! settings from each one's own [`vkraw_core::backend::Setting`] list, so a
+//! newly registered algorithm or method setting gets a generic control without
+//! front-end changes. [`Settings::get`] and [`Settings::set`] bind descriptors to the
 //! typed model.
 use crate::{
     registry::Registries,
@@ -177,6 +177,65 @@ fn fallback(id: &str, label: &str) -> String {
 /// Settings front ends do not show: they mirror hidden command-line options.
 pub const HIDDEN: &[&str] = &["demosaic-transfer"];
 /// Every setting, in presentation order.
+/// A method or algorithm setting's control.
+fn setting_kind(setting: &vkraw_core::backend::Setting) -> Kind {
+    match setting.kind {
+        SettingKind::Integer { min, max } => Kind::Integer {
+            min,
+            max,
+            auto: None,
+            slider: setting.slider,
+        },
+        SettingKind::Float {
+            min,
+            max,
+            min_exclusive,
+            log,
+        } => Kind::Float {
+            min,
+            max,
+            min_exclusive,
+            log,
+            slider: setting.slider,
+        },
+        SettingKind::Choice(options) => Kind::Choice(
+            options
+                .iter()
+                .map(|o| choice(o, &fallback(o, ""), ""))
+                .collect(),
+        ),
+        SettingKind::Bool => Kind::Bool,
+    }
+}
+/// A stored f64 setting value as the control's value.
+fn setting_value(setting: &vkraw_core::backend::Setting, value: f64) -> Value {
+    match setting.kind {
+        SettingKind::Integer { .. } => Value::Integer(Some(value as u64)),
+        SettingKind::Float { .. } => Value::Float(value),
+        SettingKind::Choice(options) => {
+            Value::Choice(options.get(value as usize).copied().unwrap_or("").into())
+        }
+        SettingKind::Bool => Value::Bool(value != 0.),
+    }
+}
+/// A control's value as the stored f64, or the mismatch/unknown-choice message.
+fn setting_number(
+    id: &str,
+    setting: &vkraw_core::backend::Setting,
+    value: Value,
+) -> Result<f64, String> {
+    Ok(match (setting.kind, value) {
+        (SettingKind::Integer { .. }, Value::Integer(Some(n))) => n as f64,
+        (SettingKind::Float { .. }, Value::Float(v)) => v,
+        (SettingKind::Choice(options), Value::Choice(c)) => options
+            .iter()
+            .position(|o| *o == c)
+            .ok_or_else(|| format!("unknown choice {c} for {id}"))?
+            as f64,
+        (SettingKind::Bool, Value::Bool(b)) => f64::from(u8::from(b)),
+        _ => return Err(format!("wrong value type for {id}")),
+    })
+}
 pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
     let defaults = Settings::default();
     let mut list = Vec::new();
@@ -304,34 +363,53 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
         Processing,
         false,
     );
+    add(
+        "lowpass",
+        "Post-filter",
+        Group::Demosaic,
+        vkraw_core::postfilter::LOWPASS_HELP,
+        Kind::Bool,
+        "",
+        Processing,
+        false,
+    );
+    add(
+        "sharpen",
+        vkraw_core::postfilter::SHARPEN.label,
+        Group::Demosaic,
+        vkraw_core::postfilter::SHARPEN.help,
+        setting_kind(&vkraw_core::postfilter::SHARPEN),
+        "",
+        Processing,
+        false,
+    );
+    for algorithm in registries.algorithms {
+        for setting in algorithm.settings() {
+            let id = format!("algorithm.{}.{}", algorithm.name(), setting.id);
+            let label = format!(
+                "{} {}",
+                fallback(algorithm.name(), algorithm.label()),
+                setting.label.to_lowercase()
+            );
+            list.push(Descriptor {
+                default: Settings::default()
+                    .get(registries, &id)
+                    .expect("algorithm binding"),
+                id,
+                label,
+                group: Group::Demosaic,
+                help: setting.help.into(),
+                kind: setting_kind(setting),
+                unit: setting.unit,
+                invalidation: Processing,
+                advanced: false,
+                hidden: false,
+            });
+        }
+    }
     for method in registries.highlights {
         for setting in method.settings() {
-            let kind = match setting.kind {
-                SettingKind::Integer { min, max } => Kind::Integer {
-                    min,
-                    max,
-                    auto: None,
-                    slider: setting.slider,
-                },
-                SettingKind::Float {
-                    min,
-                    max,
-                    min_exclusive,
-                    log,
-                } => Kind::Float {
-                    min,
-                    max,
-                    min_exclusive,
-                    log,
-                    slider: setting.slider,
-                },
-                SettingKind::Choice(options) => Kind::Choice(
-                    options
-                        .iter()
-                        .map(|o| choice(o, &fallback(o, ""), ""))
-                        .collect(),
-                ),
-            };
+            let kind = setting_kind(setting);
             let id = format!("highlight.{}.{}", method.name(), setting.id);
             let label = format!(
                 "{} {}",
@@ -759,6 +837,8 @@ impl Settings {
             "mode" => Value::Bool(self.mode == Mode::Cfa),
             "cfa-level" => Value::Choice(self.cfa_level.to_string()),
             "algorithm" => Value::Choice(self.algorithm.clone()),
+            "lowpass" => Value::Bool(self.lowpass),
+            "sharpen" => Value::Float(self.sharpen),
             "demosaic-transfer" => Value::Choice(self.demosaic_transfer.clone()),
             "highlight" => Value::Choice(self.highlight.clone()),
             "white-balance" => Value::Choice(
@@ -806,18 +886,20 @@ impl Settings {
             "gpu-memory-limit" => Value::Gpu(self.gpu_memory_limit),
             "encoder-blocks" => Value::Integer(self.encoder_blocks.map(|n| n as u64)),
             id => {
+                if let Some((algorithm, setting)) = id
+                    .strip_prefix("algorithm.")
+                    .and_then(|r| r.split_once('.'))
+                {
+                    let s = registries
+                        .algorithm(algorithm)
+                        .and_then(|a| a.settings().iter().find(|s| s.id == setting).copied())?;
+                    return Some(setting_value(&s, self.algorithm_value(algorithm, &s)));
+                }
                 let (method, setting) = id.strip_prefix("highlight.")?.split_once('.')?;
                 let s = registries
                     .highlight(method)
                     .and_then(|m| m.settings().iter().find(|s| s.id == setting).copied())?;
-                let value = self.highlight_value(method, &s);
-                match s.kind {
-                    SettingKind::Integer { .. } => Value::Integer(Some(value as u64)),
-                    SettingKind::Float { .. } => Value::Float(value),
-                    SettingKind::Choice(options) => {
-                        Value::Choice(options.get(value as usize).copied().unwrap_or("").into())
-                    }
-                }
+                setting_value(&s, self.highlight_value(method, &s))
             }
         })
     }
@@ -861,6 +943,11 @@ impl Settings {
                     .ok_or_else(|| unknown(&c))?;
             }
             "algorithm" => self.algorithm = choice(&value)?,
+            "lowpass" => match value {
+                Value::Bool(on) => self.lowpass = on,
+                _ => return Err(mismatch()),
+            },
+            "sharpen" => self.sharpen = float(&value)?,
             "demosaic-transfer" => self.demosaic_transfer = choice(&value)?,
             "highlight" => self.highlight = choice(&value)?,
             "white-balance" => {
@@ -952,6 +1039,18 @@ impl Settings {
                 _ => return Err(mismatch()),
             },
             id => {
+                if let Some((algorithm, setting)) = id
+                    .strip_prefix("algorithm.")
+                    .and_then(|r| r.split_once('.'))
+                {
+                    let found = registries
+                        .algorithm(algorithm)
+                        .and_then(|a| a.settings().iter().find(|s| s.id == setting).copied())
+                        .ok_or_else(|| format!("unknown setting {id}"))?;
+                    let number = setting_number(id, &found, value)?;
+                    self.set_algorithm_value(algorithm, setting, number);
+                    return Ok(());
+                }
                 let (method, setting) = id
                     .strip_prefix("highlight.")
                     .and_then(|rest| rest.split_once('.'))
@@ -960,16 +1059,7 @@ impl Settings {
                     .highlight(method)
                     .and_then(|m| m.settings().iter().find(|s| s.id == setting).copied())
                     .ok_or_else(|| format!("unknown setting {id}"))?;
-                let number = match (found.kind, value) {
-                    (SettingKind::Integer { .. }, Value::Integer(Some(n))) => n as f64,
-                    (SettingKind::Float { .. }, Value::Float(v)) => v,
-                    (SettingKind::Choice(options), Value::Choice(c)) => options
-                        .iter()
-                        .position(|o| *o == c)
-                        .ok_or_else(|| unknown(&c))?
-                        as f64,
-                    _ => return Err(mismatch()),
-                };
+                let number = setting_number(id, &found, value)?;
                 self.set_highlight_value(method, setting, number);
             }
         }
@@ -1050,13 +1140,16 @@ mod tests {
         };
         assert_eq!(
             choices("algorithm"),
-            ["dwi", "gdwi", "mlri", "mhc", "ri", "ari", "half"]
+            ["dmod", "dwi", "gdwi", "mlri", "mhc", "ri", "ari", "half"]
         );
         assert_eq!(choices("highlight"), ["rhi", "gainmatch", "off"]);
         assert_eq!(choices("demosaic-transfer"), ["log", "linear"]);
         assert_eq!(choices("compression"), ["dwaa", "piz", "zips", "zip"]);
         assert_eq!(choices("gamut-builtin").len(), Gamut::BUILTIN_NAMES.len());
         for id in [
+            "lowpass",
+            "sharpen",
+            "algorithm.dmod.diag",
             "highlight.rhi.iterations",
             "highlight.rhi.tolerance",
             "highlight.rhi.edge-floor",

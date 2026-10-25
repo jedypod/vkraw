@@ -63,10 +63,21 @@ struct Cli {
         help = "Write the image as the sensor stored it, ignoring the camera's recorded orientation (no rotation or mirroring); the recorded value is still saved in the EXR metadata"
     )]
     ignore_orientation: bool,
-    #[arg(short = 'a', long, default_value = "dwi", value_parser = PossibleValuesParser::new(algorithms::REGISTRY.iter().map(|a| a.name()).collect::<Vec<_>>()),
+    #[arg(short = 'a', long, default_value = "dmod", value_name = "SPEC", value_parser = algorithm_spec,
         help_heading = "Demosaic",
-        help="Demosaic algorithm; docs/ALGORITHMS.md compares them")]
+        help = algorithm_help())]
     algorithm: String,
+    #[arg(
+        long,
+        help_heading = "Demosaic",
+        conflicts_with = "cfa",
+        help = "Skip the lowpass/sharpen post-filter that follows every full-resolution algorithm (a low-pass that zeroes the 2x2 Bayer-grid frequency plus the sharpen term)"
+    )]
+    no_lowpass: bool,
+    #[arg(long, value_name = "K", default_value_t = vkraw_core::backend::widen(vkraw_core::postfilter::PostFilter::DEFAULT.sharpen), value_parser = sharpen,
+        help_heading = "Demosaic", conflicts_with = "cfa",
+        help = "Post-filter sharpen gain, 0..1: 0 is the low-pass alone, 0.2 is the default by eye, 0.6-0.9 is strong")]
+    sharpen: f64,
     #[arg(long, hide = true, default_value = "log", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
         help = "Curve the mosaic is interpolated through: log (signed log, toe 0.004, inverted afterwards) or linear (none)")]
@@ -247,6 +258,116 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
 /// The shared application settings these arguments request. Conflicts the
 /// command line reports explicitly are checked first; the shared resolver
 /// then validates and builds the effective configuration.
+/// `-a` help: the registered algorithms and their settings.
+fn algorithm_help() -> String {
+    let mut help = String::from(
+        "Demosaic algorithm, with optional settings as NAME:key=value,...; docs/ALGORITHMS.md compares them. Algorithms: ",
+    );
+    help.push_str(
+        &algorithms::REGISTRY
+            .iter()
+            .map(|a| {
+                let settings: Vec<String> = a
+                    .settings()
+                    .iter()
+                    .map(|s| format!("{}={}", s.id, setting_default(s)))
+                    .collect();
+                if settings.is_empty() {
+                    a.name().to_string()
+                } else {
+                    format!("{} ({})", a.name(), settings.join(", "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    help
+}
+fn setting_default(setting: &vkraw_core::backend::Setting) -> String {
+    match setting.kind {
+        vkraw_core::backend::SettingKind::Bool => {
+            if setting.default != 0. { "on" } else { "off" }.into()
+        }
+        vkraw_core::backend::SettingKind::Choice(options) => {
+            options[setting.default as usize].into()
+        }
+        _ => setting.default.to_string(),
+    }
+}
+/// A parsed `-a` specification: the algorithm and its setting values by id.
+struct AlgorithmSpec {
+    name: String,
+    values: Vec<(&'static str, f64)>,
+}
+fn parse_algorithm_spec(spec: &str) -> std::result::Result<AlgorithmSpec, String> {
+    let (name, rest) = spec.split_once(':').unwrap_or((spec, ""));
+    let algorithm = algorithms::lookup(name).map_err(|_| {
+        format!(
+            "unknown demosaic algorithm '{name}'; choose one of {}",
+            algorithms::REGISTRY
+                .iter()
+                .map(|a| a.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })?;
+    let mut values = Vec::new();
+    for pair in rest.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("algorithm setting '{pair}' must be key=value"))?;
+        let setting = algorithm
+            .settings()
+            .iter()
+            .find(|s| s.id == key.trim())
+            .ok_or_else(|| {
+                let known: Vec<_> = algorithm.settings().iter().map(|s| s.id).collect();
+                if known.is_empty() {
+                    format!("{name} has no settings")
+                } else {
+                    format!(
+                        "{name} has no setting '{key}'; its settings are {}",
+                        known.join(", ")
+                    )
+                }
+            })?;
+        let value = value.trim();
+        let number = match setting.kind {
+            vkraw_core::backend::SettingKind::Bool => match value {
+                "1" | "on" | "true" | "yes" => 1.,
+                "0" | "off" | "false" | "no" => 0.,
+                _ => return Err(format!("{name}:{key} must be on or off, not '{value}'")),
+            },
+            vkraw_core::backend::SettingKind::Choice(options) => options
+                .iter()
+                .position(|o| *o == value)
+                .map(|i| i as f64)
+                .or_else(|| value.parse().ok())
+                .ok_or_else(|| format!("{name}:{key} must be one of {}", options.join(", ")))?,
+            _ => value
+                .parse()
+                .map_err(|_| format!("{name}:{key} must be a number, not '{value}'"))?,
+        };
+        setting.check(number).map_err(|e| format!("{e:#}"))?;
+        values.push((setting.id, number));
+    }
+    Ok(AlgorithmSpec {
+        name: name.into(),
+        values,
+    })
+}
+fn algorithm_spec(spec: &str) -> std::result::Result<String, String> {
+    parse_algorithm_spec(spec).map(|_| spec.to_string())
+}
+fn sharpen(text: &str) -> std::result::Result<f64, String> {
+    let value: f64 = text
+        .parse()
+        .map_err(|_| format!("sharpen must be a number, not '{text}'"))?;
+    vkraw_core::postfilter::SHARPEN
+        .check(value)
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(value)
+}
 fn settings(c: &Cli) -> Result<Settings> {
     // Bayer export is unbalanced unless a white balance is requested.
     if let Some(mode) = c.cfa {
@@ -276,6 +397,7 @@ fn settings(c: &Cli) -> Result<Settings> {
         c.gpu_memory_limit.is_none() || c.backend != "cpu",
         "--gpu-memory-limit requires auto or gpu backend"
     );
+    let spec = parse_algorithm_spec(&c.algorithm).map_err(|e| anyhow::anyhow!(e))?;
     let mut settings = Settings {
         hot_pixels: c.hot_pixels,
         hot_pixel_threshold: c.hot_pixel_threshold,
@@ -285,7 +407,9 @@ fn settings(c: &Cli) -> Result<Settings> {
             app::Mode::Developed
         },
         cfa_level: c.cfa.unwrap_or(CfaMode::Normalized).number(),
-        algorithm: c.algorithm.clone(),
+        algorithm: spec.name,
+        lowpass: !c.no_lowpass,
+        sharpen: c.sharpen,
         demosaic_transfer: c.demosaic_transfer.clone(),
         highlight: c.highlight.clone(),
         white_balance: match white_balance {
@@ -348,6 +472,9 @@ fn settings(c: &Cli) -> Result<Settings> {
         encoder_blocks: None,
         ..Default::default()
     };
+    for (id, value) in spec.values {
+        settings.set_algorithm_value(&settings.algorithm.clone(), id, value);
+    }
     if c.highlight == "rhi" {
         let values = highlight::Rhi { settings: rhi }.setting_values();
         let method = highlight::RHI.settings();
@@ -778,6 +905,7 @@ mod tests {
                 "overwrite" => "existing",
                 "tint" => "wb-tint",
                 "cfa" => "cfa-level",
+                "no_lowpass" => "lowpass",
                 "highlight_iterations" => "highlight.rhi.iterations",
                 "highlight_tolerance" => "highlight.rhi.tolerance",
                 "highlight_edge_floor" => "highlight.rhi.edge-floor",
@@ -805,7 +933,9 @@ mod tests {
     #[test]
     fn scheduling_defaults_and_overrides_parse() {
         let defaults = Cli::try_parse_from(["vkraw", "frame.DNG"]).unwrap();
-        assert_eq!(defaults.algorithm, "dwi");
+        assert_eq!(defaults.algorithm, "dmod");
+        assert!(!defaults.no_lowpass);
+        assert_eq!(defaults.sharpen, 0.2);
         assert_eq!(defaults.crop, "active");
         assert_eq!(defaults.gamut, "native");
         assert_eq!(defaults.sample_type, "half");
@@ -883,6 +1013,50 @@ mod tests {
             assert!(!help.contains(removed), "help contains {removed}");
         }
         assert!(Cli::try_parse_from(["vkraw", "frame.DNG", "--algorithm", "invalid"]).is_err());
+        for bad in [
+            "dmod:diag",
+            "dmod:diag=2",
+            "dmod:blur=1",
+            "dwi:diag=0",
+            "dmod:diag=maybe",
+        ] {
+            assert!(
+                Cli::try_parse_from(["vkraw", "frame.DNG", "-a", bad]).is_err(),
+                "{bad}"
+            );
+        }
+        for bad in ["-0.1", "1.5", "x"] {
+            assert!(Cli::try_parse_from(["vkraw", "frame.DNG", "--sharpen", bad]).is_err());
+        }
+        let spec = Cli::try_parse_from([
+            "vkraw",
+            "frame.DNG",
+            "-a",
+            "dmod:diag=off",
+            "--sharpen",
+            "0.5",
+            "--no-lowpass",
+        ])
+        .unwrap();
+        let s = settings(&spec).unwrap();
+        assert_eq!(s.algorithm, "dmod");
+        assert_eq!(s.algorithm_settings["dmod"]["diag"], 0.);
+        assert!(!s.lowpass);
+        assert_eq!(s.sharpen, 0.5);
+        let e = s.resolve(&Registries::BUILTIN).unwrap();
+        assert_eq!(e.develop.algorithm.setting_values(), [0.]);
+        assert!(e.develop.algorithm.post_filter().is_none());
+        let on =
+            settings(&Cli::try_parse_from(["vkraw", "frame.DNG", "-a", "dmod:diag=1"]).unwrap())
+                .unwrap()
+                .resolve(&Registries::BUILTIN)
+                .unwrap();
+        assert_eq!(on.develop.algorithm.setting_values(), [1.]);
+        assert_eq!(
+            on.develop.algorithm.post_filter().map(|f| f.sharpen),
+            Some(0.2)
+        );
+        assert!(Cli::try_parse_from(["vkraw", "--cfa", "--sharpen", "0.3", "frame.DNG"]).is_err());
         let error = Cli::try_parse_from(["vkraw"]).err().unwrap();
         assert!(error.to_string().contains("--algorithm"));
         let hidden =

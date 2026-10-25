@@ -116,7 +116,8 @@ pub struct DevelopOptions {
     pub cfa_clip_normalize: bool,
     /// Optional sensor-linear defect repair; None leaves samples untouched.
     pub hot_pixels: Option<crate::hot_pixels::Settings>,
-    pub algorithm: &'static dyn crate::backend::DemosaicAlgorithm,
+    /// The configured algorithm, wrapped in the post-filter when it is on.
+    pub algorithm: crate::backend::Algorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
     /// Highlight method and its settings.
@@ -144,7 +145,10 @@ impl Default for DevelopOptions {
             cfa_layout: None,
             cfa_clip_normalize: false,
             hot_pixels: None,
-            algorithm: &algorithms::DWI,
+            algorithm: crate::postfilter::Filtered::wrap(
+                std::sync::Arc::new(algorithms::DMOD),
+                crate::postfilter::PostFilter::DEFAULT,
+            ),
             demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
             highlight: std::sync::Arc::new(highlight::RHI),
@@ -496,7 +500,7 @@ pub(crate) fn develop_prepared(
     // half output) in its readback, or per tile.
     let developed = if pixel_highlight.rgb_identity() {
         backend.try_develop(
-            options.algorithm,
+            options.algorithm.as_ref(),
             &frame.mosaic,
             options.transfer(),
             &pixel_color,
@@ -516,9 +520,11 @@ pub(crate) fn develop_prepared(
             start.elapsed(),
             Duration::ZERO,
         )
-    } else if let Some(mut rgb) =
-        backend.try_demosaic_with_transfer(options.algorithm, &frame.mosaic, options.transfer())?
-    {
+    } else if let Some(mut rgb) = backend.try_demosaic_with_transfer(
+        options.algorithm.as_ref(),
+        &frame.mosaic,
+        options.transfer(),
+    )? {
         drop(frame.mosaic);
         let demosaic_time = start.elapsed();
         let start = Instant::now();
@@ -526,7 +532,7 @@ pub(crate) fn develop_prepared(
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     } else {
         let encoded = transfer::encode_bayer(frame.mosaic, options.transfer());
-        let encoded_rgb = backend.demosaic(options.algorithm, &encoded)?;
+        let encoded_rgb = backend.demosaic(options.algorithm.as_ref(), &encoded)?;
         drop(encoded);
         let demosaic_time = start.elapsed();
         // On the host, colour starts from the transfer-encoded RGB: the
@@ -551,6 +557,24 @@ pub(crate) fn develop_prepared(
         ("camera/make", frame.metadata.make),
         ("camera/model", frame.metadata.model),
         ("algorithm", options.algorithm.name().into()),
+        (
+            "algorithm-settings",
+            options
+                .algorithm
+                .settings()
+                .iter()
+                .zip(options.algorithm.setting_values())
+                .map(|(s, v)| format!("{}={v}", s.id))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        (
+            "post-filter",
+            options
+                .algorithm
+                .post_filter()
+                .map_or_else(|| "off".into(), |f| f.describe()),
+        ),
         (
             "backend",
             // An algorithm without a device implementation always ran on the

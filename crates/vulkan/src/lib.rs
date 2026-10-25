@@ -1,4 +1,4 @@
-//! Vulkan MHC, DWI/GDWI, RI, MLRI and ARI. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan DMOD, MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari_green;
 mod laplacian;
@@ -6,6 +6,7 @@ mod memory;
 mod mhc;
 mod mlri;
 mod output;
+mod postfilter;
 mod profile;
 mod readback;
 mod residual;
@@ -37,6 +38,8 @@ use vkraw_core::{
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Tail<'a> {
     pub transfer: Option<&'a transfer::Frame>,
+    /// The lowpass/sharpen post-filter, before the inverse transfer.
+    pub post: Option<vkraw_core::postfilter::PostFilter>,
     pub color: Option<&'a PixelColor>,
     pub half: bool,
 }
@@ -127,6 +130,8 @@ pub struct VulkanBackend {
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
     basic: OnceLock<shader::BasicPipelines>,
+    dmod: OnceLock<[wgpu::ComputePipeline; 3]>,
+    post: OnceLock<postfilter::Pipelines>,
     transfer: Mutex<HashMap<vkraw_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
@@ -276,6 +281,8 @@ impl VulkanBackend {
             queue,
             layout,
             basic,
+            dmod: OnceLock::new(),
+            post: OnceLock::new(),
             transfer: Mutex::new(HashMap::new()),
             mlri,
             residual: OnceLock::new(),
@@ -512,7 +519,13 @@ impl VulkanBackend {
         self.make_room(state, Retained::Workspace, demand, limit);
         // Workspace slots are positional: the colour epilogue adds slots and
         // half output allocates different readback slots, so keep each apart.
-        let key = format!("{}:{curve:?}:{}:{half}", algorithm.name(), color.is_some());
+        let post = algorithm.post_filter();
+        let key = format!(
+            "{}:{curve:?}:{}:{half}:{}",
+            algorithm.name(),
+            color.is_some(),
+            post.is_some()
+        );
         let extended_pixels = match algorithm.descriptor().device.and_then(|d| d.padding) {
             Some(padding) => (size.width + 2 * padding.border) * (size.height + 2 * padding.border),
             None => 0,
@@ -547,6 +560,7 @@ impl VulkanBackend {
             });
             let tail = Tail {
                 transfer: transfer.as_ref(),
+                post,
                 color,
                 half,
             };
@@ -588,12 +602,18 @@ impl VulkanBackend {
                 .flat_map(|y| (0..2).map(move |x| (x, y)))
                 .find(|&(x, y)| input.pattern.channel(x, y) == 0)
                 .unwrap();
-            let parameters = [
+            let mut parameters = vec![
                 size.width as u32,
                 size.height as u32,
                 red_origin.0 as u32,
                 red_origin.1 as u32,
             ];
+            if kernel(algorithm) == Some(DeviceKernel::Dmod) {
+                // The diagonal candidates are the one setting; the shader
+                // reads it from the parameter block.
+                let diag = algorithm.setting_values().first().is_some_and(|v| *v != 0.);
+                parameters.extend([u32::from(diag), 0, 0, 0]);
+            }
             let uniform = self.workspace_upload(
                 state,
                 "dimensions and CFA",
@@ -632,16 +652,26 @@ impl VulkanBackend {
                 });
             self.begin_profiled_encoder(&mut encoder);
             self.forward_transfer(state, &mut encoder, &input_buffer, size, tail.transfer);
-            let pipelines: &[wgpu::ComputePipeline] = {
-                let basic = self
-                    .basic
-                    .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
-                if kernel(algorithm) == Some(DeviceKernel::Dwi) {
-                    &basic.dwi
+            let pipelines: &[wgpu::ComputePipeline] =
+                if kernel(algorithm) == Some(DeviceKernel::Dmod) {
+                    self.dmod.get_or_init(|| {
+                        mlri::pipelines(
+                            &self.device,
+                            &self.layout,
+                            include_str!("dmod.wgsl"),
+                            ["texture_pass", "green_pass", "chroma_pass"],
+                        )
+                    })
                 } else {
-                    &basic.gdwi
-                }
-            };
+                    let basic = self
+                        .basic
+                        .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
+                    if kernel(algorithm) == Some(DeviceKernel::Dwi) {
+                        &basic.dwi
+                    } else {
+                        &basic.gdwi
+                    }
+                };
             for pipeline in pipelines {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("demosaic"),
@@ -712,6 +742,9 @@ impl VulkanBackend {
         cached: Option<&wgpu::Buffer>,
         tail: Tail<'_>,
     ) -> Result<Readback> {
+        if let Some(filter) = tail.post {
+            self.dispatch_post_filter(state, &mut encoder, planes, size, bytes, filter);
+        }
         if let Some(parameters) = tail.transfer {
             for plane in planes {
                 self.dispatch_transfer(state, &mut encoder, plane, parameters, size, true);
@@ -1413,7 +1446,8 @@ mod tests {
         let sizes = [(1, 1), (241, 233), (6064, 4042)];
         type Bytes = [(usize, usize, usize); 3];
         #[rustfmt::skip]
-        let expected: [(&str, usize, Bytes); 6] = [
+        let expected: [(&str, usize, Bytes); 7] = [
+            ("dmod", 9, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
             ("dwi", 6, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
             ("gdwi", 7, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
             ("mlri", 27, [(240, 2204, 2220), (13476720, 7863484, 8761932), (5882565120, 3431498384, 3823669392)]),
@@ -1777,8 +1811,12 @@ mod tests {
             }
         }
     }
-    fn crate_algorithm(algorithm: &dyn DemosaicAlgorithm) -> &'static dyn DemosaicAlgorithm {
-        vkraw_core::algorithms::lookup(algorithm.name()).unwrap()
+    fn crate_algorithm(algorithm: &dyn DemosaicAlgorithm) -> vkraw_core::backend::Algorithm {
+        vkraw_core::algorithms::configure(
+            vkraw_core::algorithms::lookup(algorithm.name()).unwrap(),
+            &[],
+        )
+        .unwrap()
     }
     #[test]
     fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
@@ -1923,7 +1961,7 @@ mod tests {
         // Demosaic admission only: RHI's size-only estimate would add its
         // 192-byte-per-pixel graph allowance, so disable highlight reconstruction.
         let options = DevelopOptions {
-            algorithm: &RI,
+            algorithm: vkraw_core::algorithms::configure(&RI, &[]).unwrap(),
             highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
             ..Default::default()
         };
