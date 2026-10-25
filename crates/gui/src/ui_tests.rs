@@ -140,6 +140,10 @@ fn queue_curation_processing_and_the_single_viewer() {
         .image()
         .unwrap()
         .revision;
+    assert!(h.state().viewer.lock().unwrap().state.display.tonescale);
+    h.get_by_label("tonescale").click_accesskit();
+    h.step();
+    assert!(!h.state().viewer.lock().unwrap().state.display.tonescale);
     h.state().viewer.lock().unwrap().state.display.exposure = -2.;
     h.state().viewer.lock().unwrap().state.display.gamma = 1.;
     for _ in 0..5 {
@@ -183,7 +187,8 @@ fn queue_curation_processing_and_the_single_viewer() {
             .image()
             .is_some_and(|i| i.revision > shown)
     });
-    // Exposure and gamma were kept across frames and updates.
+    // Display preferences were kept across frames and updates.
+    assert!(!h.state().viewer.lock().unwrap().state.display.tonescale);
     assert_eq!(h.state().viewer.lock().unwrap().state.display.exposure, -2.);
 
     // Process queue exports every frame, including collapsed rows.
@@ -402,6 +407,7 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
         // Clip every positive sample to white so the image is easy to find.
         let mut v = h.state().viewer.lock().unwrap();
         v.state.display.exposure = 6.;
+        v.state.display.tonescale = false;
         v.state.display.gamma = 1.;
     }
     let size = |h: &Harness<'static, VKrawApp>| {

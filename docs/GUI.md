@@ -166,17 +166,20 @@ gamma `G` (0.2–4.0, default 2.2):
 
 ```text
 X = L × 2^E
-D = min(1, max(0, X))^(1/G)
+T = X                           if tonescale is off or X < 0.18
+T = 0.6724 / (-0.64 - X) + 1    otherwise
+D = min(1, max(0, T))^(1/G)
 ```
 
 `D` is the value written to the window's framebuffer. There is no piecewise
-sRGB curve, tone mapping, highlight roll-off, display-gamut conversion,
-chromatic adaptation, LUT or automatic exposure. The selected processing gamut
+sRGB curve, display-gamut conversion, chromatic adaptation, LUT or automatic
+exposure. The selected processing gamut
 is part of development; nothing further is converted for display, so
 camera-native, wide-gamut and XYZ data appear as numbers, not as a
-colour-managed photograph. The label *Gamma G only · gamut* states this.
-Negative values show black, values above the display range white until
-exposure is reduced, and NaN/infinite samples a magenta/black checker (their
+colour-managed photograph.
+Negative values show black. The default-on tonescale compresses highlights
+smoothly toward white; disabling it clips values above the display range.
+NaN/infinite samples show a magenta/black checker (their
 count is in the status line).
 
 - **Exposure**: −6 to +6 EV, default 0. The first half of the slider's travel
@@ -184,17 +187,21 @@ count is in the status line).
   +2, +6). Type an exact value; Ctrl+click or double-click the slider, or
   press *0*, to reset. Hold **E** and drag over the image: left darkens,
   right brightens.
+- **tonescale**: on by default. Compresses highlights to help with preview
+  and evaluation, after exposure and before gamma. Values below 0.18 pass
+  through unchanged; the hyperbolic branch uses precomputed coefficients.
 - **Gamma**: a linear slider from 0.2 to 4.0, default 2.2; type an exact value,
   Ctrl+click or press *2.2* to reset. Hold **Y** and drag horizontally over
   the image to adjust. Increasing G lightens mid-tones. This
   is separate from the demosaic interpolation transfer.
-- **Channels**: RGB, or R, G or B replicated to grey before exposure and gamma.
+- **Channels**: RGB, or R, G or B replicated to grey before exposure, tonescale
+  and gamma.
   Press **R**, **G** or **B** to show that channel and again to return to RGB.
-- **Reset display** (**Shift+R**) restores 0 EV, gamma 2.2 and RGB.
+- **Reset display** (**Shift+R**) restores 0 EV, tonescale on, gamma 2.2 and RGB.
 
-Exposure, gamma and channels are display preferences only: they never change
-processing, exports or metadata, and changing them only redraws the resident
-float image. They are kept across frames and sessions.
+Exposure, tonescale, gamma and channels are display preferences only: they
+never change processing, exports or metadata, and changing them only redraws
+the resident float image. They are kept across frames and sessions.
 
 Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,
 or Ctrl+left-drag or Alt+middle-drag: right or up zooms in, around where the

@@ -337,7 +337,7 @@ impl ImageRenderer {
                 scale: display.scale(),
                 inv_gamma: 1. / display.gamma,
                 channels: display.channels.index(),
-                flags: u32::from(self.srgb_target),
+                flags: u32::from(self.srgb_target) | (u32::from(display.tonescale) << 1),
             }),
         );
         // The coarsest level is a single tile; keep it resident as fallback.
@@ -686,35 +686,38 @@ mod tests {
         ] {
             for gamma in [0.2f32, 1., 2.2, 4.] {
                 for exposure in [0f32, -2., 1.] {
-                    let display = Display {
-                        exposure,
-                        gamma,
-                        channels: vkraw_app::display::Channels::Rgb,
-                    };
-                    let pixels = readback(
-                        &device,
-                        &queue,
-                        format,
-                        &view,
-                        display,
-                        at_100,
-                        [samples.len() as u32, 1],
-                    );
-                    for (x, &l) in samples.iter().enumerate() {
-                        let p = pixels[x];
-                        if !l.is_finite() {
-                            assert!(p[0] == p[2] && p[1] == 0, "marker for NaN at {x}: {p:?}");
-                            continue;
+                    for tonescale in [false, true] {
+                        let display = Display {
+                            exposure,
+                            gamma,
+                            channels: vkraw_app::display::Channels::Rgb,
+                            tonescale,
+                        };
+                        let pixels = readback(
+                            &device,
+                            &queue,
+                            format,
+                            &view,
+                            display,
+                            at_100,
+                            [samples.len() as u32, 1],
+                        );
+                        for (x, &l) in samples.iter().enumerate() {
+                            let p = pixels[x];
+                            if !l.is_finite() {
+                                assert!(p[0] == p[2] && p[1] == 0, "marker for NaN at {x}: {p:?}");
+                                continue;
+                            }
+                            let d = display.encode(l).unwrap();
+                            let expected = (d * 255.).round() as i32;
+                            for &v in &p[..3] {
+                                assert!(
+                                    (v as i32 - expected).abs() <= 1,
+                                    "{format:?} tonescale={tonescale} G={gamma} E={exposure} L={l}: got {v} want {expected}"
+                                );
+                            }
+                            assert_eq!(p[3], 255, "opaque");
                         }
-                        let d = display.encode(l).unwrap();
-                        let expected = (d * 255.).round() as i32;
-                        for &v in &p[..3] {
-                            assert!(
-                                (v as i32 - expected).abs() <= 1,
-                                "{format:?} G={gamma} E={exposure} L={l}: got {v} want {expected}"
-                            );
-                        }
-                        assert_eq!(p[3], 255, "opaque");
                     }
                 }
             }
@@ -756,6 +759,7 @@ mod tests {
         .unwrap();
         let display = Display {
             gamma: 1.,
+            tonescale: false,
             channels: vkraw_app::display::Channels::Green,
             ..Default::default()
         };

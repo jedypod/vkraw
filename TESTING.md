@@ -229,9 +229,10 @@ cargo test --release -p vkraw-gui --locked -- --ignored --nocapture   # 10,000-f
 `render::tests` render known samples (negative, 0.001, 0.18, HDR, NaN) through
 the viewer pipeline into Rgba8Unorm, Bgra8Unorm and sRGB-encoding targets for
 gamma 0.2/1/2.2/4 and several exposures and compare the framebuffer with
-`clamp(L·2^E)^(1/G)`; they also check channel replication and linear-light
+`clamp(T(L·2^E))^(1/G)` with the preview tonescale both on and off;
+they also check channel replication and linear-light
 downsampling. `ui_tests` import, open the viewer, retarget it by selection,
-check that exposure/gamma changes issue no processing request, process the
+check that exposure/tonescale/gamma changes issue no processing request, process the
 queue (including collapsed rows), skip existing outputs, remove a folder and
 undo, and type invalid and out-of-range values. A glyph test checks that every
 interface symbol exists in egui's bundled fonts. Without a GPU adapter these

@@ -1,4 +1,4 @@
-// Float image presentation: D = clamp(L * 2^E, 0, 1)^(1/G) per channel.
+// Float image presentation: exposure, optional tonescale, clamp, gamma per channel.
 // Tiles hold scene-linear RGB with a one-texel apron; alpha 0 marks a
 // nonfinite source sample. Samples are read with textureLoad: nearest at
 // 100% and above, manual bilinear on the box pyramid below 100%.
@@ -9,8 +9,13 @@ struct Display {
     // 0 RGB, 1 R, 2 G, 3 B (replicated to grey).
     channels: u32,
     // Bit 0: the target sRGB-encodes on write, so emit the sRGB EOTF of D.
+    // Bit 1: enable the preview tonescale.
     flags: u32,
 };
+const TONESCALE_T0: f32 = 0.18;
+const TONESCALE_A: f32 = (TONESCALE_T0 - 1.0) * (TONESCALE_T0 - 1.0);
+const TONESCALE_B: f32 = 2.0 * TONESCALE_T0 - 1.0;
+
 @group(0) @binding(0) var<uniform> display: Display;
 @group(1) @binding(0) var tile: texture_2d<f32>;
 
@@ -36,6 +41,13 @@ fn vs_main(
 fn load(p: vec2<i32>) -> vec4<f32> {
     let size = vec2<i32>(textureDimensions(tile));
     return textureLoad(tile, clamp(p, vec2<i32>(0, 0), size - vec2<i32>(1, 1)), 0);
+}
+
+fn tonescale(x: f32) -> f32 {
+    if (x < TONESCALE_T0) {
+        return x;
+    }
+    return TONESCALE_A / (TONESCALE_B - x) + 1.0;
 }
 
 fn power(x: f32) -> f32 {
@@ -75,7 +87,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     } else if (display.channels == 3u) {
         rgb = vec3<f32>(rgb.b);
     }
-    let x = clamp(rgb * display.scale, vec3<f32>(0.0), vec3<f32>(1.0));
+    var x = rgb * display.scale;
+    if ((display.flags & 2u) != 0u) {
+        x = vec3<f32>(tonescale(x.r), tonescale(x.g), tonescale(x.b));
+    }
+    x = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));
     var d = vec3<f32>(power(x.r), power(x.g), power(x.b));
     if ((display.flags & 1u) != 0u) {
         d = vec3<f32>(srgb_eotf(d.r), srgb_eotf(d.g), srgb_eotf(d.b));

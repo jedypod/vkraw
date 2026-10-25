@@ -269,7 +269,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         ui.label(format!("{:.0}%", s.zoom * 100.));
         ui.separator();
         ui.label("Exposure").on_hover_text(
-            "Stops applied before the gamma power: X = L·2^E. Display only; exports are unchanged. Ctrl-click the slider or value to reset to 0 EV.",
+            "Stops applied before tonescale and gamma: X = L·2^E. Display only; exports are unchanged. Ctrl-click the slider or value to reset to 0 EV.",
         );
         let mut e = s.state.display.exposure;
         if exposure_slider(ui, &mut e) {
@@ -305,6 +305,14 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.exposure_text = format!("{:+.2}", s.state.display.exposure);
         }
         ui.label("EV");
+        ui.separator();
+        if ui
+            .checkbox(&mut s.state.display.tonescale, "tonescale")
+            .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.")
+            .changed()
+        {
+            s.display_changed = true;
+        }
         ui.separator();
         ui.label("Gamma").on_hover_text(
             "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
@@ -356,7 +364,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         for c in Channels::ALL {
             if ui
                 .selectable_label(s.state.display.channels == c, c.label())
-                .on_hover_text("Channel shown; a single channel is replicated to grey before exposure and gamma")
+                .on_hover_text("Channel shown; a single channel is replicated to grey before exposure, tonescale and gamma")
                 .clicked()
             {
                 s.state.display.channels = c;
@@ -365,7 +373,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         }
         if ui
             .button("Reset display")
-            .on_hover_text("Exposure 0 EV, gamma 2.2, RGB (Shift+R)")
+            .on_hover_text("Exposure 0 EV, tonescale on, gamma 2.2, RGB (Shift+R)")
             .clicked()
         {
             s.state.display = display::Display::default();

@@ -20,8 +20,9 @@ vkraw frame.DNG -o comparison.exr --crop none --highlight off \
 
 `vkraw-gui` queues files and folders by drag-and-drop or dialogs, edits every
 setting, previews the output tree, exports one frame or the whole queue, and
-inspects a developed frame in a float viewer with exposure and pure power-law
-gamma. It uses the same library, defaults and validation as the command line.
+inspects a developed frame in a float viewer with exposure, optional highlight
+compression and pure power-law gamma. It uses the same library, defaults and
+validation as the command line.
 See [docs/GUI.md](docs/GUI.md).
 
 ```sh
