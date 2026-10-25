@@ -133,6 +133,9 @@ pub struct Frame<'a> {
     pub screen: [u32; 2],
     pub view: &'a ViewImage,
     pub image_id: u64,
+    /// Other comparison preview to retain. Comparison source switches present
+    /// complete visible tiles, even if the other preview was evicted.
+    pub comparison_image: Option<u64>,
     pub quads: &'a [Quad],
     pub display: Display,
 }
@@ -145,8 +148,8 @@ pub struct ImageRenderer {
     vertices: Option<wgpu::Buffer>,
     srgb_target: bool,
     image: Option<u64>,
-    tiles: HashMap<(usize, usize, usize), Tile>,
-    draws: Vec<((usize, usize, usize), u32)>,
+    tiles: HashMap<(u64, usize, usize, usize), Tile>,
+    draws: Vec<((u64, usize, usize, usize), u32)>,
     frame: u64,
     budget: usize,
     /// Visible tiles still waiting for upload; draw again soon.
@@ -275,9 +278,9 @@ impl ImageRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view: &ViewImage,
-        key: (usize, usize, usize),
+        key: (u64, usize, usize, usize),
     ) {
-        let (width, height, texels) = tile_texels(view, key.0, key.1, key.2);
+        let (width, height, texels) = tile_texels(view, key.1, key.2, key.3);
         let texture = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -322,14 +325,22 @@ impl ImageRenderer {
             screen,
             view,
             image_id,
+            comparison_image,
             quads,
             display,
         } = frame;
         self.frame += 1;
-        if self.image != Some(image_id) {
-            self.tiles.clear();
-            self.image = Some(image_id);
-        }
+        let switched = self.image != Some(image_id);
+        self.image = Some(image_id);
+        self.tiles
+            .retain(|key, _| key.0 == image_id || Some(key.0) == comparison_image);
+        // Progressive loading is useful for panning and ordinary previews,
+        // but exposing a partially loaded comparison produces flashing blocks.
+        let upload_limit = if switched && comparison_image.is_some() {
+            usize::MAX
+        } else {
+            UPLOADS_PER_FRAME
+        };
         queue.write_buffer(
             &self.uniforms,
             0,
@@ -341,7 +352,7 @@ impl ImageRenderer {
             }),
         );
         // The coarsest level is a single tile; keep it resident as fallback.
-        let top = (view.levels.len() - 1, 0, 0);
+        let top = (image_id, view.levels.len() - 1, 0, 0);
         if !self.tiles.contains_key(&top) {
             self.upload(device, queue, view, top);
         }
@@ -356,9 +367,9 @@ impl ImageRenderer {
             ]
         };
         for quad in quads {
-            let mut key = (quad.level, quad.tx, quad.ty);
+            let mut key = (image_id, quad.level, quad.tx, quad.ty);
             if !self.tiles.contains_key(&key) {
-                if uploads < UPLOADS_PER_FRAME {
+                if uploads < upload_limit {
                     self.upload(device, queue, view, key);
                     uploads += 1;
                 } else {
@@ -367,7 +378,7 @@ impl ImageRenderer {
                     key = (quad.level + 1..view.levels.len())
                         .map(|l| {
                             let shift = l - quad.level;
-                            (l, quad.tx >> shift, quad.ty >> shift)
+                            (image_id, l, quad.tx >> shift, quad.ty >> shift)
                         })
                         .find(|k| self.tiles.contains_key(k))
                         .unwrap_or(top);
@@ -375,10 +386,10 @@ impl ImageRenderer {
             }
             let tile = self.tiles.get_mut(&key).expect("resident tile");
             tile.used = self.frame;
-            let factor = (1u32 << (key.0 - quad.level)) as f32;
-            let origin = [(key.1 * TILE) as f32, (key.2 * TILE) as f32];
+            let factor = (1u32 << (key.1 - quad.level)) as f32;
+            let origin = [(key.2 * TILE) as f32, (key.3 * TILE) as f32];
             let texel = |x: f32, y: f32| [x / factor - origin[0] + 1., y / factor - origin[1] + 1.];
-            let nearest = u32::from(key.0 == 0 && self.nearest_level0(quad));
+            let nearest = u32::from(key.1 == 0 && self.nearest_level0(quad));
             let [sx0, sy0, sx1, sy1] = quad.source;
             let [x0, y0, x1, y1] = quad.screen;
             let corners = [
@@ -462,6 +473,7 @@ impl ImageRenderer {
 /// The viewer's paint callback.
 pub struct ImageCallback {
     pub image: std::sync::Arc<vkraw_app::coordinator::PreviewImage>,
+    pub comparison_image: Option<u64>,
     pub quads: Vec<Quad>,
     pub display: Display,
 }
@@ -482,6 +494,7 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
                     screen: screen.size_in_pixels,
                     view: &self.image.view,
                     image_id: self.image.revision,
+                    comparison_image: self.comparison_image,
                     quads: &self.quads,
                     display: self.display,
                 },
@@ -594,10 +607,21 @@ mod tests {
                 screen: size,
                 view,
                 image_id: 1,
+                comparison_image: None,
                 quads: &quads,
                 display,
             },
         );
+        read_prepared(device, queue, format, &renderer, size)
+    }
+    /// Read the currently prepared renderer without creating a new tile cache.
+    fn read_prepared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        renderer: &ImageRenderer,
+        size: [u32; 2],
+    ) -> Vec<[u8; 4]> {
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -665,6 +689,116 @@ mod tests {
             }
         }
         pixels
+    }
+    #[test]
+    fn snapshot_switch_first_frame_matches_fully_prepared_pixels() {
+        let Some((device, queue, _)) = device() else {
+            return;
+        };
+        // 20 visible full-resolution tiles exceed one upload pass. A one-pixel
+        // checker makes a coarse fallback visibly different from the image.
+        let (width, height) = (TILE * 5, TILE * 4);
+        let a = view(
+            width,
+            height,
+            |x, y| if (x + y) % 2 == 0 { 0.125 } else { 0.875 },
+        );
+        let b = view(
+            width,
+            height,
+            |x, y| if (x + y) % 2 == 0 { 0.25 } else { 0.75 },
+        );
+        let size = [width as u32, height as u32];
+        let placement = Placement {
+            origin: [0., 0.],
+            zoom: 1.,
+        };
+        let quads = layout(&a, placement, [0., 0., width as f32, height as f32]);
+        let display = Display {
+            gamma: 1.,
+            tonescale: false,
+            ..Default::default()
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = ImageRenderer::new(&device, format);
+        let prepare = |renderer: &mut ImageRenderer, view, image_id| {
+            renderer.prepare(
+                &device,
+                &queue,
+                Frame {
+                    screen: size,
+                    view,
+                    image_id,
+                    comparison_image: Some(if image_id == 1 { 2 } else { 1 }),
+                    quads: &quads,
+                    display,
+                },
+            );
+        };
+        for (view, id) in [(&a, 1), (&b, 2)] {
+            for _ in 0..3 {
+                prepare(&mut renderer, view, id);
+                if !renderer.pending {
+                    break;
+                }
+            }
+            assert!(
+                !renderer.pending,
+                "fixture must finish loading before comparing"
+            );
+            if id == 1 {
+                // Establish a GPU reference, not just expected cache bookkeeping.
+                let pixels = read_prepared(&device, &queue, format, &renderer, size);
+                assert!(pixels.iter().all(|p| p[0] == 32 || p[0] == 223));
+            }
+        }
+        // Switching back to the previously displayed image must be complete
+        // on the first presentation, rather than revealing coarse tile blocks.
+        prepare(&mut renderer, &a, 1);
+        let pixels = read_prepared(&device, &queue, format, &renderer, size);
+        let coarse_pixels = pixels.iter().filter(|p| p[0] != 32 && p[0] != 223).count();
+        assert_eq!(
+            coarse_pixels, 0,
+            "first snapshot frame exposes coarse blocks; pending={}",
+            renderer.pending
+        );
+        // Force room for only one complete preview. Comparisons must still
+        // draw complete first frames after the inactive tiles are evicted.
+        renderer.budget = renderer.resident_bytes() / 2;
+        prepare(&mut renderer, &a, 1);
+        assert!(renderer.resident_bytes() <= renderer.budget);
+        for (view, id, low, high) in [(&b, 2, 64, 191), (&a, 1, 32, 223)] {
+            prepare(&mut renderer, view, id);
+            assert!(
+                !renderer.pending,
+                "cold comparison must finish before presentation"
+            );
+            assert!(renderer.resident_bytes() <= renderer.budget);
+            let pixels = read_prepared(&device, &queue, format, &renderer, size);
+            let incorrect = pixels
+                .iter()
+                .filter(|p| p[0] != low && p[0] != high)
+                .count();
+            assert_eq!(
+                incorrect, 0,
+                "cold comparison {id} exposes partial or wrong-image tiles"
+            );
+        }
+        // Ordinary first previews keep the bounded progressive upload path.
+        renderer.clear();
+        renderer.prepare(
+            &device,
+            &queue,
+            Frame {
+                screen: size,
+                view: &a,
+                image_id: 3,
+                comparison_image: None,
+                quads: &quads,
+                display,
+            },
+        );
+        assert!(renderer.pending);
     }
     #[test]
     fn presented_framebuffer_values_follow_the_display_formula() {

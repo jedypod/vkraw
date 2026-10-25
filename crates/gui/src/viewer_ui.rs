@@ -304,15 +304,14 @@ fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
     }
 }
 fn body(ui: &mut Ui, s: &mut ViewerShared) {
-    // Consume Space before focused buttons see it, so one press toggles once.
-    // Text edits keep Space for entry; other controls can recall the snapshot.
+    // T recalls the snapshot across viewer controls; text edits keep it for entry.
     let typing = ui
         .memory(|m| m.focused())
         .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
     if (s.native || ui.rect_contains_pointer(ui.max_rect()))
         && !typing
         && ui.input_mut(|i| {
-            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::T)
         })
     {
         s.toggle_snapshot();
@@ -399,7 +398,7 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         if ui.add_enabled(
             s.snapshot.is_some() || s.state.image().is_some(),
             egui::Button::new(label).min_size(vec2(120., 0.)).selected(s.showing_snapshot().is_some()),
-        ).on_hover_text("Capture the current float image. Once stored, click or press Space to toggle between the snapshot and live preview using the current zoom, pan and display controls. Ctrl-click clears the snapshot. Kept in memory until cleared or the application exits.")
+        ).on_hover_text("Capture the current float image. Once stored, click or press T to toggle between the snapshot and live preview using the current zoom, pan and display controls. Ctrl-click clears the snapshot. Kept in memory until cleared or the application exits.")
             .clicked()
         {
             if ui.input(|i| i.modifiers.ctrl) {
@@ -980,6 +979,15 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         rect,
         ImageCallback {
             image: image.clone(),
+            comparison_image: s.snapshot.as_ref().map(|snapshot| {
+                if snapshot.showing {
+                    s.state
+                        .image()
+                        .map_or(snapshot.image.revision, |live| live.revision)
+                } else {
+                    snapshot.image.revision
+                }
+            }),
             quads,
             display: s.state.display,
         },

@@ -518,20 +518,20 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         snapshot.get_pixel(snapshot_at.0, snapshot_at.1),
         live.get_pixel(live_at.0, live_at.1)
     );
-    // Space uses the same toggle, even if the button still has keyboard focus.
+    // T uses the same toggle, even if the button still has keyboard focus.
     h.input_mut()
         .events
         .push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
     h.get_by_label("Toggle Snapshot").focus();
     h.step();
-    h.key_press(egui::Key::Space);
+    h.key_press(egui::Key::T);
     h.step();
     let recalled = h.render().unwrap();
     {
         let v = h.state().viewer.lock().unwrap();
         assert!(
             Arc::ptr_eq(v.displayed_image().unwrap(), &original),
-            "Space recalls the stored float image; shown r{} live r{}",
+            "T recalls the stored float image; shown r{} live r{}",
             v.displayed_image().unwrap().revision,
             v.state.image().unwrap().revision
         );
@@ -550,11 +550,20 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.step();
     h.key_press(egui::Key::Space);
     h.step();
+    assert!(
+        Arc::ptr_eq(
+            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+            &original
+        ),
+        "Space is no longer the snapshot shortcut"
+    );
+    h.key_press(egui::Key::T);
+    h.step();
     assert!(!Arc::ptr_eq(
         h.state().viewer.lock().unwrap().displayed_image().unwrap(),
         &original
     ));
-    h.key_press(egui::Key::Space);
+    h.key_press(egui::Key::T);
     h.step();
     assert!(Arc::ptr_eq(
         h.state().viewer.lock().unwrap().displayed_image().unwrap(),
@@ -565,14 +574,14 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         .unwrap()
         .focus();
     h.step();
-    h.key_press(egui::Key::Space);
+    h.key_press(egui::Key::T);
     h.step();
     assert!(
         Arc::ptr_eq(
             h.state().viewer.lock().unwrap().displayed_image().unwrap(),
             &original
         ),
-        "Space while editing does not toggle"
+        "T while editing does not toggle"
     );
     h.get_by_label("Toggle Snapshot")
         .click_modifiers(egui::Modifiers::CTRL);

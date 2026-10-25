@@ -200,8 +200,11 @@ do not re-render.
 
 Click **Snapshot** at the top of the viewer to store the currently displayed
 full float image. The button becomes **Toggle Snapshot**; click it or press
-**Space** to switch between that snapshot and the latest live preview. The
+**T** to switch between that snapshot and the latest live preview. The
 button is highlighted and an overlay labels the snapshot when it is displayed.
+Comparison switches present the complete visible image, including when its
+textures need reloading. Live and snapshot textures share the existing display
+cache budget.
 **Ctrl-click** the button to clear it and return to live view, then capture a new
 snapshot if needed. The tooltip explains these actions.
 
@@ -210,7 +213,7 @@ tonescale, gamma and channel selection. Both views use the current display
 controls, zoom and pan, so adjustments apply equally while comparing. Toggling
 a differently sized snapshot also preserves the live image's Fit view. The
 status, source metadata and pixel inspector describe the image being displayed.
-Space works over the viewer's controls, including the sequence slider, while
+T works over the viewer's controls, including the sequence slider, while
 text entry keeps its normal keyboard input.
 
 Processing and frame navigation continue while a snapshot is displayed. Only
@@ -218,7 +221,7 @@ one snapshot is stored, in memory, until cleared or the application exits;
 closing and reopening the viewer keeps it. It is not saved with the session or
 written to exports. The immutable float preview is retained without copying
 its buffers, and stays charged against the existing processing memory budget.
-Capture is disabled until a completed preview is available; Space without a
+Capture is disabled until a completed preview is available; T without a
 snapshot has no effect.
 
 
