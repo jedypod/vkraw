@@ -439,6 +439,217 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
 }
 
 #[test]
+fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
+    use std::sync::Arc;
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    std::fs::write(root.join("f1.dng"), dng::fixture_with_size(32, 24)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().pending_view = Some(root.join("f0.dng").canonicalize().unwrap());
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "preview", |a| {
+        a.viewer.lock().unwrap().state.image().is_some()
+    });
+    let original = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .clone();
+    h.get_by_label("Snapshot").click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("Toggle Snapshot");
+    // Develop a visibly different live result while the captured float image stays fixed.
+    h.state_mut().settings.white_balance.mode = WhiteBalanceMode::Gains;
+    h.state_mut().settings.white_balance.gains = [0.1, 1., 0.1];
+    h.state_mut().settings_changed();
+    until(&mut h, "new live result", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.revision > original.revision)
+    });
+    {
+        let mut viewer = h.state().viewer.lock().unwrap();
+        viewer.fit = false;
+        viewer.zoom = 4.;
+        viewer.center = [20., 15.];
+        viewer.state.display.exposure = -1.;
+        viewer.state.display.gamma = 1.8;
+        viewer.sync_display_text();
+    }
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    let viewer = h.state().viewer.lock().unwrap();
+    assert!(Arc::ptr_eq(viewer.displayed_image().unwrap(), &original));
+    assert_eq!(viewer.state.display.exposure, -1.);
+    assert_eq!(viewer.state.display.gamma, 1.8);
+    assert!(!viewer.fit);
+    assert_eq!(viewer.zoom, 4.);
+    assert_eq!(viewer.center, [20., 15.]);
+    drop(viewer);
+    // The captured and live images must produce different pixels through the same renderer.
+    let sample_at = |h: &Harness<'static, VKrawApp>| {
+        let (_, placement) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+        (
+            (placement.origin[0] + 20.5 * placement.zoom).round() as u32,
+            (placement.origin[1] + 15.5 * placement.zoom).round() as u32,
+        )
+    };
+    let snapshot = h.render().unwrap();
+    let snapshot_at = sample_at(&h);
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    let live = h.render().unwrap();
+    let live_at = sample_at(&h);
+    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    let x = ((l + r) / 2.).round() as u32;
+    let y = ((t + b) / 2.).round() as u32;
+    assert_ne!(
+        snapshot.get_pixel(snapshot_at.0, snapshot_at.1),
+        live.get_pixel(live_at.0, live_at.1)
+    );
+    // Space uses the same toggle, even if the button still has keyboard focus.
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
+    h.get_by_label("Toggle Snapshot").focus();
+    h.step();
+    h.key_press(egui::Key::Space);
+    h.step();
+    let recalled = h.render().unwrap();
+    {
+        let v = h.state().viewer.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(v.displayed_image().unwrap(), &original),
+            "Space recalls the stored float image; shown r{} live r{}",
+            v.displayed_image().unwrap().revision,
+            v.state.image().unwrap().revision
+        );
+        assert_eq!((v.zoom, v.center), (4., [20., 15.]));
+        assert_eq!(
+            (v.state.display.exposure, v.state.display.gamma),
+            (-1., 1.8)
+        );
+    }
+    let recalled_at = sample_at(&h);
+    assert_eq!(
+        snapshot.get_pixel(snapshot_at.0, snapshot_at.1),
+        recalled.get_pixel(recalled_at.0, recalled_at.1)
+    );
+    h.get_by_label("Sequence frame").focus();
+    h.step();
+    h.key_press(egui::Key::Space);
+    h.step();
+    assert!(!Arc::ptr_eq(
+        h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+        &original
+    ));
+    h.key_press(egui::Key::Space);
+    h.step();
+    assert!(Arc::ptr_eq(
+        h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+        &original
+    ));
+    h.query_all_by_value("1.80")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+        .unwrap()
+        .focus();
+    h.step();
+    h.key_press(egui::Key::Space);
+    h.step();
+    assert!(
+        Arc::ptr_eq(
+            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+            &original
+        ),
+        "Space while editing does not toggle"
+    );
+    h.get_by_label("Toggle Snapshot")
+        .click_modifiers(egui::Modifiers::CTRL);
+    h.step();
+    h.step();
+    h.get_by_label("Snapshot");
+    let cleared = h.render().unwrap();
+    let cleared_at = sample_at(&h);
+    assert_eq!(
+        live.get_pixel(live_at.0, live_at.1),
+        cleared.get_pixel(cleared_at.0, cleared_at.1)
+    );
+    assert!(!Arc::ptr_eq(
+        h.state().viewer.lock().unwrap().state.image().unwrap(),
+        &original
+    ));
+    assert!(!d.path().join("out").exists());
+    let full = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .clone();
+    h.get_by_label("Snapshot").click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    h.state_mut().settings.algorithm = "half".into();
+    h.state_mut().settings_changed();
+    until(&mut h, "half-sized live preview", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.revision > full.revision)
+    });
+    assert!(
+        Arc::ptr_eq(
+            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+            &full
+        ),
+        "processing continues while showing the snapshot"
+    );
+    h.state().viewer.lock().unwrap().fit = true;
+    h.step();
+    let pose = {
+        let v = h.state().viewer.lock().unwrap();
+        (v.zoom, v.center)
+    };
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    {
+        let v = h.state().viewer.lock().unwrap();
+        assert_eq!((v.zoom, v.center), pose);
+        assert!(!Arc::ptr_eq(v.displayed_image().unwrap(), &full));
+    }
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    let v = h.state().viewer.lock().unwrap();
+    assert!(Arc::ptr_eq(v.displayed_image().unwrap(), &full));
+    assert_ne!(
+        v.displayed_image().unwrap().view.width,
+        v.state.image().unwrap().view.width
+    );
+    assert_eq!(
+        (v.zoom, v.center),
+        pose,
+        "Fit stays anchored to the live image when toggling a differently sized snapshot"
+    );
+}
+
+#[test]
 fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
     let d = tempfile::tempdir().unwrap();
     let root = shoot(d.path(), 1);

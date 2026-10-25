@@ -898,7 +898,7 @@ impl VKrawApp {
             (std::mem::take(&mut viewer.drops), closed)
         };
         if closed {
-            // Release retained pixels and pending work; queue and exports stay.
+            // Release the live preview and pending work; an explicit snapshot stays.
             self.coordinator.cancel_preview();
             if let Some(render) = self.render_state.as_ref()
                 && let Some(r) = render

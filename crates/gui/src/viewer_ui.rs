@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use vkraw_app::{
-    coordinator::PreviewEvent,
+    coordinator::{PreviewEvent, PreviewImage},
     display::{self, Channels},
     persist::Geometry,
     queue::FrameId,
@@ -18,8 +18,15 @@ use vkraw_core::scheduling::Stage;
 pub fn id() -> ViewportId {
     ViewportId::from_hash_of("vkraw-viewer")
 }
+/// An immutable float preview; its existing retention keeps memory accounted.
+struct Snapshot {
+    image: Arc<PreviewImage>,
+    target: ViewTarget,
+    showing: bool,
+}
 pub struct ViewerShared {
     pub state: ViewerState,
+    snapshot: Option<Snapshot>,
     /// Fit the frame to the window; set for each newly targeted frame.
     pub fit: bool,
     /// Framebuffer pixels per image pixel.
@@ -69,6 +76,7 @@ impl ViewerShared {
     pub fn new() -> Self {
         let mut shared = Self {
             state: ViewerState::default(),
+            snapshot: None,
             fit: true,
             zoom: 1.,
             center: [0., 0.],
@@ -98,6 +106,33 @@ impl ViewerShared {
         };
         shared.sync_display_text();
         shared
+    }
+    fn showing_snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.as_ref().filter(|snapshot| snapshot.showing)
+    }
+    pub fn displayed_image(&self) -> Option<&Arc<PreviewImage>> {
+        self.showing_snapshot()
+            .map(|snapshot| &snapshot.image)
+            .or_else(|| self.state.image())
+    }
+    fn displayed_target(&self) -> Option<&ViewTarget> {
+        self.showing_snapshot()
+            .map(|snapshot| &snapshot.target)
+            .or_else(|| self.state.image_target())
+    }
+    fn capture_snapshot(&mut self) {
+        if let (Some(image), Some(target)) = (self.state.image(), self.state.image_target()) {
+            self.snapshot = Some(Snapshot {
+                image: image.clone(),
+                target: target.clone(),
+                showing: false,
+            });
+        }
+    }
+    fn toggle_snapshot(&mut self) {
+        if let Some(snapshot) = &mut self.snapshot {
+            snapshot.showing = !snapshot.showing;
+        }
     }
     /// Keep the view transform when the next target belongs to this sequence.
     pub fn set_target(
@@ -182,6 +217,12 @@ pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
     });
 }
 fn title(s: &ViewerShared) -> String {
+    if let Some(snapshot) = s.showing_snapshot() {
+        return format!(
+            "vkraw viewer — Snapshot · {} · {} · r{}",
+            snapshot.target.name, snapshot.image.view.gamut, snapshot.image.revision
+        );
+    }
     let Some(target) = s.state.target() else {
         return "vkraw viewer — Select a RAW frame".into();
     };
@@ -263,6 +304,20 @@ fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
     }
 }
 fn body(ui: &mut Ui, s: &mut ViewerShared) {
+    // Consume Space before focused buttons see it, so one press toggles once.
+    // Text edits keep Space for entry; other controls can recall the snapshot.
+    let typing = ui
+        .memory(|m| m.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+    if (s.native || ui.rect_contains_pointer(ui.max_rect()))
+        && !typing
+        && ui.input_mut(|i| {
+            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        })
+    {
+        s.toggle_snapshot();
+        ui.ctx().request_repaint_of(ViewportId::ROOT);
+    }
     egui::TopBottomPanel::top("viewer-controls").show_inside(ui, |ui| controls(ui, s));
     egui::TopBottomPanel::bottom("viewer-status").show_inside(ui, |ui| status(ui, s));
     if s.sequence.is_some() {
@@ -340,6 +395,23 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
 fn controls(ui: &mut Ui, s: &mut ViewerShared) {
     ui.add_space(3.);
     ui.horizontal_wrapped(|ui| {
+        let label = if s.snapshot.is_some() { "Toggle Snapshot" } else { "Snapshot" };
+        if ui.add_enabled(
+            s.snapshot.is_some() || s.state.image().is_some(),
+            egui::Button::new(label).min_size(vec2(120., 0.)).selected(s.showing_snapshot().is_some()),
+        ).on_hover_text("Capture the current float image. Once stored, click or press Space to toggle between the snapshot and live preview using the current zoom, pan and display controls. Ctrl-click clears the snapshot. Kept in memory until cleared or the application exits.")
+            .clicked()
+        {
+            if ui.input(|i| i.modifiers.ctrl) {
+                s.snapshot = None;
+            } else if s.snapshot.is_some() {
+                s.toggle_snapshot();
+            } else {
+                s.capture_snapshot();
+            }
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
+        ui.separator();
         if ui.button("Fit").on_hover_text("Fit to window (F)").clicked() {
             s.fit = true;
         }
@@ -662,11 +734,11 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
             format!("⚠ Settings are invalid; the preview is not updated: {error}"),
         );
     }
-    let image = s.state.image();
-    if let Some(target) = s.state.target() {
+    let image = s.displayed_image();
+    if let Some(target) = s.displayed_target().or_else(|| s.state.target()) {
         ui.horizontal_wrapped(|ui| {
             // Metadata and inspector values describe the displayed pixels.
-            ui.strong(&s.state.image_target().unwrap_or(target).name);
+            ui.strong(&target.name);
             let Some(image) = image else {
                 return;
             };
@@ -747,30 +819,34 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         keys(ui, s);
     }
     let presentation = s.state.presentation(s.processing_key);
-    let image = match presentation {
-        Presentation::Empty => {
-            message("Select a RAW frame", Color32::from_gray(230));
-            return;
+    let image = if let Some(snapshot) = s.showing_snapshot() {
+        snapshot.image.clone()
+    } else {
+        match presentation {
+            Presentation::Empty => {
+                message("Select a RAW frame", Color32::from_gray(230));
+                return;
+            }
+            Presentation::Loading { name, stage } => {
+                let (stage, batch) = s
+                    .state
+                    .stage()
+                    .map_or((stage, false), |(st, b)| (Some(st), b));
+                message(
+                    &format!("{name}\n{}…", stage_label(stage, batch || s.batch_active)),
+                    Color32::from_gray(230),
+                );
+                return;
+            }
+            Presentation::Error { name, message: m } => {
+                message(
+                    &format!("{name}\nCould not develop: {m}"),
+                    Color32::from_rgb(255, 200, 200),
+                );
+                return;
+            }
+            Presentation::Image { .. } => s.state.image().cloned().unwrap(),
         }
-        Presentation::Loading { name, stage } => {
-            let (stage, batch) = s
-                .state
-                .stage()
-                .map_or((stage, false), |(st, b)| (Some(st), b));
-            message(
-                &format!("{name}\n{}…", stage_label(stage, batch || s.batch_active)),
-                Color32::from_gray(230),
-            );
-            return;
-        }
-        Presentation::Error { name, message: m } => {
-            message(
-                &format!("{name}\nCould not develop: {m}"),
-                Color32::from_rgb(255, 200, 200),
-            );
-            return;
-        }
-        Presentation::Image { .. } => s.state.image().cloned().unwrap(),
     };
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
@@ -798,8 +874,11 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         }
     }
     if s.fit {
-        s.zoom = ((right - left) / w).min((bottom - top) / h).min(8.);
-        s.center = [w / 2., h / 2.];
+        // Toggling a differently sized snapshot must keep the live view's Fit.
+        let reference = s.state.image().unwrap_or(&image);
+        let (fit_w, fit_h) = (reference.view.width as f32, reference.view.height as f32);
+        s.zoom = ((right - left) / fit_w).min((bottom - top) / fit_h).min(8.);
+        s.center = [fit_w / 2., fit_h / 2.];
     }
     // Zoom to cursor and pan.
     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -920,20 +999,29 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         .state
         .image_target()
         .filter(|shown| s.state.target().is_some_and(|t| t.frame != shown.frame));
-    let overlay = match presentation {
-        Presentation::Image { error: Some(e), .. } => Some(format!("Update failed: {e}")),
-        Presentation::Image { .. } if previous_frame.is_some() => {
-            let shown = previous_frame.map_or("previous frame", |t| t.name.as_str());
-            Some(format!(
-                "{} — showing {shown}",
-                stage_label(s.state.stage().map(|(stage, _)| stage), s.batch_active)
-            ))
+    let overlay = if let Some(snapshot) = s.showing_snapshot() {
+        Some(format!(
+            "Snapshot — {} · r{}",
+            snapshot.target.name, snapshot.image.revision
+        ))
+    } else {
+        match presentation {
+            Presentation::Image { error: Some(e), .. } => Some(format!("Update failed: {e}")),
+            Presentation::Image { .. } if previous_frame.is_some() => {
+                let shown = previous_frame.map_or("previous frame", |t| t.name.as_str());
+                Some(format!(
+                    "{} — showing {shown}",
+                    stage_label(s.state.stage().map(|(stage, _)| stage), s.batch_active)
+                ))
+            }
+            Presentation::Image { updating: true, .. } => {
+                Some("Updating — previous settings".to_owned())
+            }
+            Presentation::Image { current: false, .. } => {
+                Some("Showing previous settings".to_owned())
+            }
+            _ => None,
         }
-        Presentation::Image { updating: true, .. } => {
-            Some("Updating — previous settings".to_owned())
-        }
-        Presentation::Image { current: false, .. } => Some("Showing previous settings".to_owned()),
-        _ => None,
     };
     if let Some(text) = overlay {
         let galley = painter.layout_no_wrap(text, egui::FontId::proportional(15.), Color32::WHITE);
