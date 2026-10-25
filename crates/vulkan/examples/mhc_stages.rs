@@ -1,5 +1,5 @@
 //! Split MHC's CLI demosaic interval into forward, backend and inverse work.
-//! Usage: mhc_stages cpu|gpu frame.DNG [repeats=5] [threads=32] [srgb|linear] [device|host]
+//! Usage: mhc_stages cpu|gpu frame.DNG [repeats=5] [threads=32] [log|linear] [device|host]
 use std::{hint::black_box, path::Path, time::Instant};
 use vkraw_core::{algorithms::MHC, backend::ComputeBackend, raw, transfer};
 use vkraw_vulkan::VulkanBackend;
@@ -8,7 +8,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     anyhow::ensure!(
         args.len() >= 2,
-        "usage: cpu|gpu frame.DNG [repeats] [threads] [srgb|linear] [device|host]"
+        "usage: cpu|gpu frame.DNG [repeats] [threads] [log|linear] [device|host]"
     );
     let repeats = args.get(2).map_or(Ok(5), |v| v.parse::<usize>())?;
     let threads = args.get(3).map_or(Ok(32), |v| v.parse::<usize>())?;
@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global()?;
-    let curve = transfer::lookup(args.get(4).map_or("srgb", String::as_str))?;
+    let curve = transfer::lookup(args.get(4).map_or("log", String::as_str))?;
     let gpu = match args[0].as_str() {
         "cpu" => None,
         "gpu" => Some(VulkanBackend::new_profiled()?),

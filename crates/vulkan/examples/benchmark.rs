@@ -5,7 +5,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend},
     image::{BayerImage, BayerPattern, Plane, Size},
     raw,
-    transfer::{self, SRGB},
+    transfer::{self, LOG},
 };
 use vkraw_vulkan::VulkanBackend;
 
@@ -40,9 +40,9 @@ fn main() -> anyhow::Result<()> {
     } else {
         raw::load(Path::new(source))?.mosaic
     };
-    let input = transfer::encode_bayer(input, &SRGB);
+    let input = transfer::encode_bayer(input, &LOG);
     eprintln!(
-        "{}; {}x{}; sRGB; {repeats} warm repetitions",
+        "{}; {}x{}; log; {repeats} warm repetitions",
         gpu.adapter_name(),
         input.size().width,
         input.size().height
@@ -72,7 +72,7 @@ fn main() -> anyhow::Result<()> {
         let cold = gpu.demosaic(algorithm, &input)?;
         let gpu_cold = start.elapsed().as_secs_f64() * 1000.;
         if gpu_only {
-            let linear = transfer::decode_rgb(cold, &SRGB);
+            let linear = transfer::decode_rgb(cold, &LOG);
             if let Some(path) = dump {
                 let values: Vec<f32> = linear
                     .planes()
@@ -106,9 +106,9 @@ fn main() -> anyhow::Result<()> {
             if let Some(profile) = gpu.last_benchmark_profile() {
                 eprintln!("PROFILE warm {name} {profile:?}");
             }
-            let expected = expected.map(|v| transfer::decode_rgb(v, &SRGB));
+            let expected = expected.map(|v| transfer::decode_rgb(v, &LOG));
             let expected = expected.as_ref().or(reference.as_ref()).unwrap();
-            let actual = transfer::decode_rgb(actual, &SRGB);
+            let actual = transfer::decode_rgb(actual, &LOG);
             for (a, b) in actual
                 .planes()
                 .iter()

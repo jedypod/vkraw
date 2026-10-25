@@ -157,7 +157,7 @@ recover detail the sensor did not sample, and these methods are not dedicated
 denoisers. Keep white balance, highlights, output gamut and display settings
 the same when comparing algorithms.
 
-The default signed sRGB demosaic transfer changes interpolation values and is
+The default signed log demosaic transfer changes interpolation values and is
 inverted before linear color processing. Use --demosaic-transfer linear when
 comparing the implementation with paper equations. EXRs remain scene-linear.
 Float storage and lossless compression help isolate demosaic differences:

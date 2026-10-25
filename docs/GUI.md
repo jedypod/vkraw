@@ -74,7 +74,7 @@ Settings apply to all queued frames; there are no per-frame overrides.
 Controls, choices, ranges, defaults and help come from shared descriptors
 (`vkraw-app`'s `schema`), so every registered algorithm, highlight method,
 transfer, gamut and compression appears without GUI changes. Defaults match
-the command line (DWI, signed sRGB transfer, RHI, camera white balance,
+the command line (DWI, signed log transfer, RHI, camera white balance,
 camera-native gamut, active-area crop, half ZIPS EXR, skip existing).
 
 Settings that the command line hides (currently the demosaic interpolation

@@ -110,8 +110,8 @@ black levels, colour calibration, orientation and EXIF fields.
 ## Profiling and camera batches
 
 ```sh
-cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- cpu /path/to/frame.DNG 5 32 srgb
-cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- gpu /path/to/frame.DNG 5 32 srgb device
+cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- cpu /path/to/frame.DNG 5 32 log
+cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- gpu /path/to/frame.DNG 5 32 log device
 cargo run --release --locked -p vkraw-vulkan --example benchmark -- ari /path/to/frame.DNG 5 --profile
 ```
 

@@ -2,7 +2,7 @@ use vkraw_core::{
     algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Plane, Size},
-    transfer::{self, DemosaicTransfer, LINEAR, SRGB},
+    transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
 use vkraw_vulkan::{AutoBackend, VulkanBackend};
 #[test]
@@ -40,7 +40,7 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                     .collect();
                 let input =
                     BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let encoded = transfer::encode_bayer(
                         BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
                             .unwrap(),
@@ -63,7 +63,7 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                             }
                             let a = actual.get(x, y)[pattern.channel(x, y)];
                             let b = samples[y * w + x];
-                            assert!((a - b).abs() < 1e-6 * b.abs().max(1.), "sample {a} vs {b}");
+                            assert!((a - b).abs() < 4e-6 * b.abs().max(1.), "sample {a} vs {b}");
                             if b == 0. {
                                 assert_eq!(a.to_bits(), b.to_bits());
                             }
@@ -132,7 +132,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
         &RI,
         &ARI,
     ] {
-        assert!(gpu.supports_transfer(algorithm, &SRGB));
+        assert!(gpu.supports_transfer(algorithm, &LOG));
         for pattern in BayerPattern::ALL {
             let size = Size::new(35, 31).unwrap();
             let samples: Vec<_> = (0..size.pixels())
@@ -140,7 +140,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                 .collect();
             let input =
                 BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
-            for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+            for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                 let encoded = transfer::encode_bayer(
                     BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
                     curve,
@@ -179,7 +179,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                         let sample = samples[y * size.width + x];
                         assert!(
                             (actual.get(x, y)[pattern.channel(x, y)] - sample).abs()
-                                < 1e-6 * sample.abs().max(1.)
+                                < 4e-6 * sample.abs().max(1.)
                         );
                     }
                 }
@@ -264,7 +264,7 @@ fn mhc_large_download_preserves_pixels_across_worker_counts() {
                 pattern,
             )
             .unwrap(),
-            &SRGB,
+            &LOG,
         );
         let cpu = CpuBackend.demosaic(&MHC, &input).unwrap();
         let mut reference = None;
@@ -333,7 +333,7 @@ fn parity() {
         }
         for pattern in BayerPattern::ALL {
             for (w, h) in [(2, 2), (3, 5), (27, 25), (128, 97)] {
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let size = Size::new(w, h).unwrap();
                     let samples: Vec<_> = (0..size.pixels())
                         .map(|i| ((i * 17 + i / w * 31) % 97) as f32 / 37. - 0.2)
@@ -361,7 +361,7 @@ fn parity() {
                             let measured = samples[y * w + x];
                             assert!(
                                 (pixel[pattern.channel(x, y)] - measured).abs()
-                                    < 1e-6 * measured.abs().max(1.)
+                                    < 4e-6 * measured.abs().max(1.)
                             );
                         }
                     }
@@ -490,7 +490,7 @@ fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
                         (0.03 + 0.77 * coverage) as f32
                     })
                     .collect();
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let input =
                         BayerImage::new(Plane::new(size, samples.clone()).unwrap(), pattern)
                             .unwrap();

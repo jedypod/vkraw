@@ -4,7 +4,7 @@ use vkraw_core::{
     algorithms::{ARI, MHC, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerImage, BayerPattern, Plane, Size},
-    transfer::{self, DemosaicTransfer, LINEAR, SRGB},
+    transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
 fn matches_reference(algorithm: &dyn DemosaicAlgorithm, csv: &str) {
     let mut images = HashMap::new();
@@ -79,7 +79,7 @@ fn new_algorithms_preserve_samples_and_signed_flat_fields() {
     for algo in [&MHC as &dyn DemosaicAlgorithm, &RI, &ARI] {
         for pattern in BayerPattern::ALL {
             for (w, h) in [(2, 2), (3, 5), (33, 29)] {
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let size = Size::new(w, h).unwrap();
                     for kind in 0..3 {
                         let sample = |x, y| match kind {
@@ -98,7 +98,8 @@ fn new_algorithms_preserve_samples_and_signed_flat_fields() {
                             for x in 0..w {
                                 let rgb = output.get(x, y);
                                 assert!(
-                                    (rgb[pattern.channel(x, y)] - sample(x, y)).abs() < 2e-6,
+                                    (rgb[pattern.channel(x, y)] - sample(x, y)).abs()
+                                        < 4e-6 * sample(x, y).abs().max(1.),
                                     "{} {pattern:?} {w}x{h}",
                                     algo.name()
                                 );

@@ -5,7 +5,7 @@ use vkraw_core::{
     encoding::ExrSampleType,
     image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, TileLayout},
-    transfer::{self, DemosaicTransfer, LINEAR, SRGB},
+    transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
 
 fn compare_tiles(
@@ -70,7 +70,7 @@ fn local_algorithms_match_full_frames_at_odd_tile_seams_in_both_domains() {
     pool.install(|| {
         for algorithm in [&MHC as &dyn DemosaicAlgorithm, &DWI, &GDWI, &MLRI, &RI] {
             for pattern in BayerPattern::ALL {
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     for near_flat in [false, true] {
                         compare_tiles(
                             algorithm,
@@ -104,7 +104,7 @@ fn adaptive_algorithms_cover_chained_dependencies_across_horizontal_and_vertical
     pool.install(|| {
         for algorithm in [&ARI as &dyn DemosaicAlgorithm] {
             for pattern in BayerPattern::ALL {
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     for (size, interior) in [
                         (Size::new(773, 11).unwrap(), Size::new(95, 11).unwrap()),
                         (Size::new(11, 773).unwrap(), Size::new(11, 95).unwrap()),
@@ -115,7 +115,7 @@ fn adaptive_algorithms_cover_chained_dependencies_across_horizontal_and_vertical
                             interior,
                             pattern,
                             curve,
-                            curve.name() == "srgb",
+                            curve.name() == "log",
                         );
                     }
                 }
@@ -261,9 +261,9 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
     // ARI's 320-pixel halo exceeds this frame; it cannot tile here.
     for algorithm in [&MHC as &dyn DemosaicAlgorithm, &DWI, &GDWI, &MLRI, &RI] {
         let color = PixelColor::new([2., 1., 1.5], matrix);
-        let encoded = transfer::encode_bayer(linear(), &SRGB);
+        let encoded = transfer::encode_bayer(linear(), &LOG);
         let mut expected =
-            transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded).unwrap(), &SRGB);
+            transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded).unwrap(), &LOG);
         color.apply(&mut expected).unwrap();
         let expected = HalfRgbImage::from_rgb(&expected);
         // No whole frame fits; tiles of about 120x100 sources do.
@@ -274,11 +274,11 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
             inner: &CpuBackend,
             workspace_limit: 0,
             half_tiles: Some(size.pixels() * 10 + tile),
-            transfer: Some(&SRGB),
+            transfer: Some(&LOG),
         };
         assert!(limited.writes_half_tiles(size, algorithm).unwrap());
         let actual = limited
-            .try_develop(algorithm, &linear(), &SRGB, &color, ExrSampleType::Half)
+            .try_develop(algorithm, &linear(), &LOG, &color, ExrSampleType::Half)
             .unwrap()
             .expect("half tiles");
         let Developed::Half(actual) = actual else {
@@ -389,9 +389,9 @@ fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
     let color = PixelColor::new([2., 1., 1.5], [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
     let mut expected = transfer::decode_rgb(
         CpuBackend
-            .demosaic(&MLRI, &transfer::encode_bayer(linear(), &SRGB))
+            .demosaic(&MLRI, &transfer::encode_bayer(linear(), &LOG))
             .unwrap(),
-        &SRGB,
+        &LOG,
     );
     color.apply(&mut expected).unwrap();
     let expected = HalfRgbImage::from_rgb(&expected);
@@ -408,10 +408,10 @@ fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
         inner: &device,
         workspace_limit: 0,
         half_tiles: Some(size.pixels() * 10 + workspace),
-        transfer: Some(&SRGB),
+        transfer: Some(&LOG),
     };
     let actual = limited
-        .try_develop(&MLRI, &linear(), &SRGB, &color, ExrSampleType::Half)
+        .try_develop(&MLRI, &linear(), &LOG, &color, ExrSampleType::Half)
         .unwrap()
         .unwrap();
     let Developed::Half(actual) = actual else {

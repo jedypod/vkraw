@@ -42,10 +42,10 @@ fn mlri_matches_supplied_linear_interpolation_reference() {
 }
 #[test]
 fn mlri_preserves_measured_samples_in_both_transfer_domains_and_flat_fields() {
-    use vkraw_core::transfer::{self, DemosaicTransfer, LINEAR, SRGB};
+    use vkraw_core::transfer::{self, DemosaicTransfer, LINEAR, LOG};
     for pattern in BayerPattern::ALL {
         for (w, h) in [(2, 2), (3, 5), (27, 25)] {
-            for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+            for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                 let size = Size::new(w, h).unwrap();
                 let samples = Plane::from_fn(size, |x, y| [-0.1, 0.6, 1.3][pattern.channel(x, y)]);
                 let input =

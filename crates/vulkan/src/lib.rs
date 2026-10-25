@@ -1402,7 +1402,7 @@ mod tests {
         encoding::ExrSettings,
         image::BayerPattern,
         scheduling,
-        transfer::{self, DemosaicTransfer, LINEAR, SRGB},
+        transfer::{self, DemosaicTransfer, LINEAR, LOG},
     };
 
     /// Every per-algorithm estimate, pinned before the descriptor refactor:
@@ -1469,7 +1469,7 @@ mod tests {
             let estimate = device_working_bytes(size, algorithm, false).unwrap();
             for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
                 gpu.release_workspace();
-                gpu.try_develop(algorithm, &input, &SRGB, &color, sample_type)
+                gpu.try_develop(algorithm, &input, &LOG, &color, sample_type)
                     .unwrap()
                     .unwrap();
                 let held = gpu.lock_state();
@@ -1503,7 +1503,7 @@ mod tests {
         )
         .unwrap();
         let half = &vkraw_core::algorithms::HALF;
-        assert!(!auto.supports_transfer(half, &SRGB));
+        assert!(!auto.supports_transfer(half, &LOG));
         let rgb = auto.demosaic(half, &input).unwrap();
         assert_eq!(rgb.size(), Size::new(5, 4).unwrap());
         assert_eq!(auto.name(), "gpu");
@@ -1537,7 +1537,7 @@ mod tests {
         let input = plan_input();
         let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
         let expected = rgb(roomy
-            .try_develop(&DWI, &input, &SRGB, &color, ExrSampleType::Float)
+            .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
             .unwrap()
             .unwrap());
         let whole = device_working_bytes(input.size(), &DWI, false).unwrap();
@@ -1548,7 +1548,7 @@ mod tests {
                 .unwrap(),
         );
         let actual = rgb(tight
-            .try_develop(&DWI, &input, &SRGB, &color, ExrSampleType::Float)
+            .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
             .unwrap()
             .expect("device tiles"));
         assert_eq!(tight.name(), "gpu");
@@ -1558,7 +1558,7 @@ mod tests {
             }
         }
         let transfer = tight
-            .try_demosaic_with_transfer(&DWI, &input, &SRGB)
+            .try_demosaic_with_transfer(&DWI, &input, &LOG)
             .unwrap()
             .expect("device tiles");
         assert_eq!(transfer.size(), input.size());
@@ -1576,13 +1576,13 @@ mod tests {
         let starved = auto(VulkanBackend::new().unwrap().with_memory_limit(1).unwrap());
         assert!(
             starved
-                .try_develop(&DWI, &input, &SRGB, &color, ExrSampleType::Float)
+                .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
                 .unwrap()
                 .is_none()
         );
         assert!(
             starved
-                .try_demosaic_with_transfer(&DWI, &input, &SRGB)
+                .try_demosaic_with_transfer(&DWI, &input, &LOG)
                 .unwrap()
                 .is_none()
         );
@@ -1592,7 +1592,7 @@ mod tests {
                 input.pattern,
             )
             .unwrap(),
-            &SRGB,
+            &LOG,
         );
         let actual = starved.demosaic(&DWI, &encoded).unwrap();
         let expected = CpuBackend.demosaic(&DWI, &encoded).unwrap();
@@ -1618,12 +1618,12 @@ mod tests {
         assert_eq!(broken.name(), "gpu");
         assert!(
             broken
-                .try_develop(&GDWI, &input, &SRGB, &color, ExrSampleType::Half)
+                .try_develop(&GDWI, &input, &LOG, &color, ExrSampleType::Half)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(broken.name(), "cpu");
-        assert!(!broken.supports_transfer(&GDWI, &SRGB));
+        assert!(!broken.supports_transfer(&GDWI, &LOG));
     }
     /// CPU fallback develops the retained linear mosaic exactly as a CPU-only
     /// run does, through the whole develop pipeline.
@@ -1693,7 +1693,7 @@ mod tests {
         .unwrap();
         let original: Vec<_> = input.samples().iter().map(|v| v.to_bits()).collect();
         assert!(
-            auto.try_demosaic_with_transfer(&MHC, &input, &SRGB)
+            auto.try_demosaic_with_transfer(&MHC, &input, &LOG)
                 .unwrap()
                 .is_none()
         );
@@ -1707,7 +1707,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             original
         );
-        let encoded = transfer::encode_bayer(input, &SRGB);
+        let encoded = transfer::encode_bayer(input, &LOG);
         let expected = CpuBackend.demosaic(&MHC, &encoded).unwrap();
         let actual = auto.demosaic(&MHC, &encoded).unwrap();
         for (a, b) in actual
@@ -1827,11 +1827,11 @@ mod tests {
                 _ => 1024 * 1024,
             };
             for pattern in BayerPattern::ALL {
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &SRGB] {
+                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let input = transfer::encode_bayer(
                         BayerImage::new(
                             Plane::from_fn(size, |x, y| {
-                                if curve.name() == "srgb" {
+                                if curve.name() == "log" {
                                     0.5 + ((x * 17 + y * 31) % 7) as f32 * 1e-7
                                 } else {
                                     ((x * 17 + y * 31) % 97) as f32 / 37. - 0.2
@@ -2206,7 +2206,7 @@ mod tests {
         // ARI's 320-pixel halo exceeds this frame; it cannot tile here.
         for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
             let whole = gpu
-                .try_develop(algorithm, &input, &SRGB, &color, ExrSampleType::Half)
+                .try_develop(algorithm, &input, &LOG, &color, ExrSampleType::Half)
                 .unwrap()
                 .unwrap()
                 .into_half();
@@ -2217,11 +2217,11 @@ mod tests {
                 inner: &auto,
                 workspace_limit: 0,
                 half_tiles: Some(size.pixels() * 10 + tile),
-                transfer: Some(&SRGB),
+                transfer: Some(&LOG),
             };
             assert!(limited.writes_half_tiles(size, algorithm).unwrap());
             let tiled = limited
-                .try_develop(algorithm, &input, &SRGB, &color, ExrSampleType::Half)
+                .try_develop(algorithm, &input, &LOG, &color, ExrSampleType::Half)
                 .unwrap()
                 .unwrap()
                 .into_half();
@@ -2269,7 +2269,7 @@ mod tests {
             if !gpu.supports(algorithm) {
                 continue;
             }
-            for curve in [&SRGB as &dyn DemosaicTransfer, &LINEAR] {
+            for curve in [&LOG as &dyn DemosaicTransfer, &LINEAR] {
                 let size = Size::new(67, 45).unwrap();
                 let input = BayerImage::<Linear>::new(
                     Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
@@ -2324,7 +2324,7 @@ mod tests {
             if !gpu.supports(algorithm) {
                 continue;
             }
-            for curve in [&SRGB as &dyn DemosaicTransfer, &LINEAR] {
+            for curve in [&LOG as &dyn DemosaicTransfer, &LINEAR] {
                 for (w, h) in [(67, 45), (128, 97)] {
                     let size = Size::new(w, h).unwrap();
                     let input = BayerImage::<Linear>::new(

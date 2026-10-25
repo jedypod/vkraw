@@ -47,11 +47,11 @@ impl ComputeBackend for ObservingBackend {
     ) -> anyhow::Result<RgbImage<Interpolation>> {
         assert!(!self.device_transfer);
         let mut expected = self.expected.clone();
-        transfer::SRGB.forward(&mut expected);
+        transfer::LOG.forward(&mut expected);
         assert_eq!(image.samples(), &expected);
         Ok(RgbImage::from_planes(std::array::from_fn(|c| {
             let mut data = vec![[1., 8., 27.][c]; image.size().pixels()];
-            transfer::SRGB.forward(&mut data);
+            transfer::LOG.forward(&mut data);
             Plane::new(image.size(), data).unwrap()
         }))
         .unwrap())

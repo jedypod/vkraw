@@ -983,7 +983,7 @@ mod geometry_tests {
     }
     #[test]
     fn transfer_tiles_use_their_route_cost_but_keep_a_fallback() {
-        use crate::{algorithms::MLRI, transfer::SRGB};
+        use crate::{algorithms::MLRI, transfer::LOG};
         let size = Size::new(6064, 4042).unwrap();
         let host = size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL;
         let limited = |workspace_limit, transfer| MemoryLimitedBackend {
@@ -999,7 +999,7 @@ mod geometry_tests {
         let generic_floor = limited(0, None).working_bytes(size, &MLRI).unwrap();
         // The route's own cost buys larger tiles from the same allowance.
         let roomy = host + 120 * 4_000_000;
-        let device = limited(roomy, Some(&SRGB)).plan(size, &MLRI, false, Route::Transfer(&SRGB));
+        let device = limited(roomy, Some(&LOG)).plan(size, &MLRI, false, Route::Transfer(&LOG));
         let fallback = limited(roomy, None).plan(size, &MLRI, false, Route::Generic);
         assert!(source(device.unwrap()) > source(fallback.unwrap()) * 3 / 2);
         // Between the two floors the device route alone would fit, but a
@@ -1012,10 +1012,10 @@ mod geometry_tests {
                 .unwrap(),
         );
         assert_eq!(generic_floor, host + 240 * smallest);
-        let between = limited(host + 180 * smallest, Some(&SRGB));
+        let between = limited(host + 180 * smallest, Some(&LOG));
         assert_eq!(between.working_bytes(size, &MLRI).unwrap(), generic_floor);
         assert!(
-            limited(generic_floor, Some(&SRGB))
+            limited(generic_floor, Some(&LOG))
                 .working_bytes(size, &MLRI)
                 .unwrap()
                 <= generic_floor

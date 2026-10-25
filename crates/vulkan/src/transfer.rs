@@ -113,10 +113,10 @@ impl super::VulkanBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vkraw_core::transfer::{DemosaicTransfer, SRGB};
+    use vkraw_core::transfer::{DemosaicTransfer, LOG};
 
     #[test]
-    fn device_transfer_matches_cpu_on_dense_signed_values_and_piecewise_boundaries() {
+    fn device_transfer_matches_cpu_on_dense_signed_values_and_the_toe() {
         let gpu = match super::super::VulkanBackend::new() {
             Ok(gpu) => gpu,
             Err(error) => {
@@ -128,20 +128,25 @@ mod tests {
             }
         };
         let size = vkraw_core::image::Size::new(512, 201).unwrap();
-        let samples: Vec<_> = (0..size.pixels())
-            .map(|i| match i % 127 {
-                0 => -0.,
-                1 => 0.,
-                2 => f32::from_bits(0.0031308f32.to_bits() - 1),
-                3 => 0.0031308,
-                4 => f32::from_bits(0.0031308f32.to_bits() + 1),
-                5 => f32::from_bits(0.04045f32.to_bits() - 1),
-                6 => 0.04045,
-                7 => f32::from_bits(0.04045f32.to_bits() + 1),
-                _ => -16. + 32. * i as f32 / (size.pixels() - 1) as f32,
-            })
-            .collect();
-        let bytes = (samples.len() * 4) as u64;
+        // Forward covers signed HDR input; inverse covers the encoded range, since
+        // encoded values beyond ±2 decode past float32.
+        let samples = |inverse: bool| -> Vec<f32> {
+            let span = if inverse { 2. } else { 16. };
+            (0..size.pixels())
+                .map(|i| match i % 127 {
+                    0 => -0.,
+                    1 => 0.,
+                    2 => 1e-7,
+                    3 => -1e-7,
+                    4 => 0.002,
+                    5 => -0.002,
+                    6 => f32::from_bits(0.002f32.to_bits() - 1),
+                    7 => f32::from_bits(0.002f32.to_bits() + 1),
+                    _ => -span + 2. * span * i as f32 / (size.pixels() - 1) as f32,
+                })
+                .collect()
+        };
+        let bytes = (size.pixels() * 4) as u64;
         let data = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("transfer comparison"),
             size: bytes,
@@ -167,7 +172,7 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let pipelines = Pipelines::new(&gpu.device, BuiltinTransfer::Srgb);
+        let pipelines = Pipelines::new(&gpu.device, BuiltinTransfer::Log);
         let bindings = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipelines.layout,
@@ -184,11 +189,12 @@ mod tests {
         });
         {
             for inverse in [false, true] {
+                let samples = samples(inverse);
                 let mut expected = samples.clone();
                 if inverse {
-                    SRGB.inverse(&mut expected);
+                    LOG.inverse(&mut expected);
                 } else {
-                    SRGB.forward(&mut expected);
+                    LOG.forward(&mut expected);
                 }
                 gpu.queue
                     .write_buffer(&data, 0, bytemuck::cast_slice(&samples));
