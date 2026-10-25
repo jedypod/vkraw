@@ -138,10 +138,10 @@ mod tests {
                     1 => 0.,
                     2 => 1e-7,
                     3 => -1e-7,
-                    4 => 0.002,
-                    5 => -0.002,
-                    6 => f32::from_bits(0.002f32.to_bits() - 1),
-                    7 => f32::from_bits(0.002f32.to_bits() + 1),
+                    4 => 0.004,
+                    5 => -0.004,
+                    6 => f32::from_bits(0.004f32.to_bits() - 1),
+                    7 => f32::from_bits(0.004f32.to_bits() + 1),
                     _ => -span + 2. * span * i as f32 / (size.pixels() - 1) as f32,
                 })
                 .collect()

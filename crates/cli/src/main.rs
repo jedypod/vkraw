@@ -69,7 +69,7 @@ struct Cli {
     algorithm: String,
     #[arg(long, hide = true, default_value = "log", value_parser = PossibleValuesParser::new(transfer::REGISTRY.iter().map(|t| t.name()).collect::<Vec<_>>()),
         help_heading = "Demosaic",
-        help = "Curve the mosaic is interpolated through: log (signed log, toe 0.002, inverted afterwards) or linear (none)")]
+        help = "Curve the mosaic is interpolated through: log (signed log, toe 0.004, inverted afterwards) or linear (none)")]
     demosaic_transfer: String,
     #[arg(long, help_heading = "Sensor cleanup",
         help = "Repair isolated hot/cold sensor pixels (off by default)",

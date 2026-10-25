@@ -1,13 +1,13 @@
 //! One scalar formula for CPU evaluation and GPU source generation.
 //! A future built-in curve adds its paired expressions here and a registry entry.
 //!
-//! The signed log curve is f(x) = s0·ln(x + s) + o1 with s = 0.002, s0 = 1/ln(1/s + 1) and
+//! The signed log curve is f(x) = s0·ln(x + s) + o1 with s = 0.004, s0 = 1/ln(1/s + 1) and
 //! o1 = 1 − s0·ln(1 + s), so f(0) = 0 and f(1) = 1. It is evaluated on log2/exp2 with
 //! pre-multiplied constants in the forms encode = SLOPE·log2(1 + |x|·INVERSE_TOE) and
 //! decode = TOE·(exp2(|y|·SCALE) − 1): one log2 or exp2 plus a multiply-add and a multiply,
 //! and exactly zero at zero on any log2/exp2 implementation, so measured black photosites
-//! survive bit-exactly on CPU and GPU. The toe s = 0.002 (8 DN of a 12-bit sensor) sits at
-//! the read-noise floor: about 457 codes per stop over 9 stops as 12-bit integers, a
+//! survive bit-exactly on CPU and GPU. The toe s = 0.004 (16 DN of a 12-bit sensor) sits just
+//! above the read-noise floor: about 514 codes per stop over 8 stops as 12-bit integers, a
 //! quantisation step at clip under half the shot noise, and under 0.1 σ shadow bias from
 //! averaging in the encoded domain.
 trait Scalar: Sized {
@@ -45,13 +45,13 @@ impl Scalar for f32 {
     }
 }
 /// Toe offset s.
-const TOE: f32 = 0.002;
+const TOE: f32 = 0.004;
 /// 1 / s.
-const INVERSE_TOE: f32 = 500.;
-/// log2(1/s + 1) = log2(501): the decode exponent scale.
-const SCALE: f32 = 8.968_667;
-/// 1 / log2(501) = s0 / ln 2: the encode slope on log2.
-const SLOPE: f32 = 0.111_499_295;
+const INVERSE_TOE: f32 = 250.;
+/// log2(1/s + 1) = log2(251): the decode exponent scale.
+const SCALE: f32 = 7.971_544;
+/// 1 / log2(251) = s0 / ln 2: the encode slope on log2.
+const SLOPE: f32 = 0.125_446_22;
 #[inline]
 fn log_forward<S: Scalar>(a: S) -> S {
     S::constant(SLOPE).mul(a.mul(S::constant(INVERSE_TOE)).add(S::constant(1.)).log2())

@@ -105,7 +105,7 @@ impl DemosaicTransfer for LogTransfer {
         "Signed log"
     }
     fn description(&self) -> &'static str {
-        "Interpolate through a signed log curve with a 0.002 toe, inverted afterwards."
+        "Interpolate through a signed log curve with a 0.004 toe, inverted afterwards."
     }
     fn revision(&self) -> u32 {
         1
@@ -148,7 +148,7 @@ mod tests {
         assert!((a - b).abs() <= 1e-6 * b.abs().max(1.), "{a} != {b}");
     }
 
-    /// One float32 ulp of the encoded value is amplified about 9x (log2(501)) by the
+    /// One float32 ulp of the encoded value is amplified about 8x (log2(251)) by the
     /// decode exponent, so round trips are checked at 4e-6 rather than the 1e-6 of
     /// direct reference values.
     fn near_roundtrip(a: f32, b: f32) {
@@ -159,18 +159,18 @@ mod tests {
     fn reference_values_and_toe() {
         for (x, y) in [
             (0., 0.),
-            (0.002, 0.111_499_29),
-            (0.01, 0.288_221_5),
-            (0.18, 0.725_614_5),
+            (0.004, 0.125_446_22),
+            (0.01, 0.226_725_84),
+            (0.18, 0.692_909_96),
             (1., 1.),
-            (4., 1.222_757_6),
-            (16., 1.445_695_9),
+            (4., 1.250_351),
+            (16., 1.501_107_6),
         ] {
             near(encode(x), y);
             near(encode(-x), -y);
             near_roundtrip(decode(y), x);
         }
-        for x in [1e-7f32, 0.001, 0.002, 0.003] {
+        for x in [1e-7f32, 0.002, 0.004, 0.006] {
             near_roundtrip(decode(encode(x)), x);
             near_roundtrip(decode(encode(-x)), -x);
         }
