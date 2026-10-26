@@ -24,10 +24,25 @@ use vkraw_app::{
     queue::{Added, FrameId, NodeKey, Queue, Status},
     registry::Registries,
     settings::{Effective, Issue, Settings},
+    units,
     viewer::ViewTarget,
 };
 use vkraw_core::image::CfaKind;
 
+/// Outputs are replanned this long after the last queue or settings change.
+const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
+/// While a control is held or focused, previews wait this long after an edit.
+const EDIT_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Repaint interval while scans, batches or a pending plan change state.
+const BUSY_REPAINT: Duration = Duration::from_millis(250);
+/// How long after a change a plan counts as pending.
+const PLAN_PENDING: Duration = Duration::from_millis(400);
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// How often quitting checks that in-flight work has finished.
+const QUIT_POLL: Duration = Duration::from_millis(100);
+/// The log keeps at most this many entries, dropping the oldest in blocks.
+const LOG_LIMIT: usize = 5000;
+const LOG_DROP: usize = 1000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -52,13 +67,13 @@ pub struct FrameRecord {
 pub struct RunView {
     pub id: u64,
     pub kind: RunKind,
-    pub submitted: usize,
+    pub(crate) submitted: usize,
     pub started: Instant,
     pub writes: HashMap<FrameId, PathBuf>,
     pub preflight: bool,
-    pub succeeded: usize,
-    pub failed: usize,
-    pub skipped: usize,
+    pub(crate) succeeded: usize,
+    pub(crate) failed: usize,
+    pub(crate) skipped: usize,
     pub cancelled: usize,
     pub backend: String,
     pub cancelling: bool,
@@ -72,8 +87,17 @@ impl RunView {
         self.succeeded + self.failed + self.skipped + self.cancelled
     }
 }
-struct Scan {
-    importer: Importer,
+/// The state a saved session records, compared instead of tracking each
+/// change. Statuses are saved when a run finishes.
+#[derive(PartialEq)]
+struct SessionVersion {
+    queue: u64,
+    settings: u64,
+    run: Option<(u64, bool)>,
+    output: Option<PathBuf>,
+    display: vkraw_app::display::Display,
+    geometry: Option<vkraw_app::persist::Geometry>,
+    viewer_open: bool,
 }
 /// Command-line choices applied once the window starts.
 #[derive(Default)]
@@ -81,8 +105,6 @@ pub struct Startup {
     pub detect_sequences: Option<bool>,
     pub output: Option<PathBuf>,
     pub view: Option<PathBuf>,
-    /// Session file; None uses the platform data folder.
-    pub session: Option<PathBuf>,
     /// Neither restore nor save a session.
     pub ephemeral: bool,
 }
@@ -105,8 +127,16 @@ pub struct PlanView {
     pub changed_at: Option<Instant>,
 }
 
+/// Where an import came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImportSource {
+    Paths,
+    /// One pattern, expanded as the command line does.
+    Glob,
+    /// Dropped on the viewer, which reports the result.
+    ViewerDrop,
+}
 pub struct VKrawApp {
-    pub ctx: egui::Context,
     started: Instant,
     pub registries: Registries,
     pub settings: Settings,
@@ -114,38 +144,42 @@ pub struct VKrawApp {
     /// Typed text that does not parse yet, by descriptor id.
     pub field_errors: HashMap<String, String>,
     pub compatibility: Vec<String>,
-    pub last_edit: Instant,
+    last_edit: Instant,
     pub queue: Queue,
     pub removed: Vec<PathBuf>,
     pub queue_view: QueueView,
     pub settings_view: SettingsView,
-    pub records: HashMap<FrameId, FrameRecord>,
+    records: HashMap<FrameId, FrameRecord>,
     pub output_directory: Option<PathBuf>,
     pub plan: PlanView,
-    pub coordinator: Coordinator,
+    pub(crate) coordinator: Coordinator,
     pub run: Option<RunView>,
     next_run: u64,
-    scans: Vec<Scan>,
-    pub(crate) scan_tx: mpsc::Sender<(bool, ImportEvent)>,
-    scan_rx: mpsc::Receiver<(bool, ImportEvent)>,
-    pub scan: ScanStatus,
-    pub log: Vec<LogEntry>,
-    pub show_log: bool,
-    pub viewer: Arc<Mutex<ViewerShared>>,
+    scans: Vec<Importer>,
+    pub(crate) scan_tx: mpsc::Sender<(ImportSource, ImportEvent)>,
+    scan_rx: mpsc::Receiver<(ImportSource, ImportEvent)>,
+    scan: ScanStatus,
+    log: Vec<LogEntry>,
+    show_log: bool,
+    pub(crate) viewer: Arc<Mutex<ViewerShared>>,
     pub dialogs: Dialogs,
     pub details: Option<FrameId>,
-    pub about: bool,
-    pub glob_entry: Option<String>,
+    about: bool,
+    glob_entry: Option<String>,
     session_path: Option<PathBuf>,
-    pub session_dirty: bool,
+    /// Bumped by [`Self::settings_changed`].
+    settings_revision: u64,
+    /// What the session file last saved records; None saves at the next
+    /// autosave.
+    saved: Option<SessionVersion>,
     last_save: Instant,
     saving: Option<std::thread::JoinHandle<()>>,
     confirm_close: bool,
     quitting: bool,
-    pub render_info: String,
+    render_info: String,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub last_directory: Option<PathBuf>,
-    pub pending_view: Option<PathBuf>,
+    pub(crate) pending_view: Option<PathBuf>,
     /// The viewer frame the queue selection was last matched to.
     synced_target: Option<FrameId>,
 }
@@ -176,7 +210,6 @@ impl VKrawApp {
         let registries = Registries::BUILTIN;
         let settings = Settings::default();
         let mut app = Self {
-            ctx: cc.egui_ctx.clone(),
             started: Instant::now(),
             effective: settings.resolve(&registries),
             registries,
@@ -208,12 +241,10 @@ impl VKrawApp {
             session_path: if startup.ephemeral {
                 None
             } else {
-                startup
-                    .session
-                    .clone()
-                    .or_else(|| eframe::storage_dir("vkraw").map(|d| d.join("session.toml")))
+                eframe::storage_dir("vkraw").map(|d| d.join("session.toml"))
             },
-            session_dirty: false,
+            settings_revision: 0,
+            saved: None,
             last_save: Instant::now(),
             saving: None,
             confirm_close: false,
@@ -225,16 +256,16 @@ impl VKrawApp {
             synced_target: None,
         };
         app.restore_session();
+        app.saved = Some(app.session_version());
         if let Some(enabled) = startup.detect_sequences {
             app.queue.set_detect_sequences(enabled);
-            app.session_dirty = true;
         }
         if let Some(output) = startup.output {
             app.output_directory = Some(std::path::absolute(&output).unwrap_or(output));
         }
         app.pending_view = startup.view.and_then(|p| p.canonicalize().ok());
         if !paths.is_empty() {
-            app.import(paths, false, false);
+            app.import(&cc.egui_ctx, paths, ImportSource::Paths);
         }
         app
     }
@@ -247,7 +278,6 @@ impl VKrawApp {
             self.queue_view.selected = frames.into_iter().map(NodeKey::Frame).collect();
         }
         self.queue.set_detect_sequences(enabled);
-        self.session_dirty = true;
     }
     pub fn info(&mut self, level: Level, text: impl Into<String>) {
         self.log.push(LogEntry {
@@ -255,8 +285,8 @@ impl VKrawApp {
             time: self.started.elapsed(),
             text: text.into(),
         });
-        if self.log.len() > 5000 {
-            self.log.drain(..1000);
+        if self.log.len() > LOG_LIMIT {
+            self.log.drain(..LOG_DROP);
         }
         if level == Level::Error {
             self.show_log = true;
@@ -268,7 +298,7 @@ impl VKrawApp {
     pub fn settings_changed(&mut self) {
         self.effective = self.settings.resolve(&self.registries);
         self.last_edit = Instant::now();
-        self.session_dirty = true;
+        self.settings_revision += 1;
         self.plan.changed_at = Some(Instant::now());
     }
     /// Why new previews and submissions are blocked, if they are.
@@ -298,7 +328,7 @@ impl VKrawApp {
     }
 
     // ---- imports -----------------------------------------------------
-    pub fn import(&mut self, paths: Vec<PathBuf>, glob: bool, from_viewer: bool) {
+    pub fn import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, source: ImportSource) {
         if paths.is_empty() {
             return;
         }
@@ -306,22 +336,22 @@ impl VKrawApp {
             self.last_directory = Some(parent.to_owned());
         }
         let tx = self.scan_tx.clone();
-        let ctx = self.ctx.clone();
-        let kind = if glob {
+        let ctx = ctx.clone();
+        let kind = if source == ImportSource::Glob {
             ImportKind::Glob
         } else {
             ImportKind::Paths
         };
         let importer = Importer::spawn(paths, kind, move |event| {
-            let _ = tx.send((from_viewer, event));
+            let _ = tx.send((source, event));
             ctx.request_repaint();
         });
         self.scan.active += 1;
-        self.scans.push(Scan { importer });
+        self.scans.push(importer);
     }
     pub fn cancel_scans(&mut self) {
-        for scan in &self.scans {
-            scan.importer
+        for importer in &self.scans {
+            importer
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -330,7 +360,7 @@ impl VKrawApp {
         self.scan.active > 0
     }
     fn poll_imports(&mut self) {
-        while let Ok((from_viewer, event)) = self.scan_rx.try_recv() {
+        while let Ok((source, event)) = self.scan_rx.try_recv() {
             match event {
                 ImportEvent::Root { path, namespace } => {
                     let root = self.queue.add_root(path, namespace);
@@ -345,7 +375,6 @@ impl VKrawApp {
                             Added::Duplicate(_) => self.scan.duplicates += 1,
                         }
                     }
-                    self.session_dirty = true;
                     self.plan.changed_at = Some(Instant::now());
                 }
                 ImportEvent::Unsupported { path, reason } => {
@@ -391,7 +420,7 @@ impl VKrawApp {
                         },
                         text.clone(),
                     );
-                    if from_viewer {
+                    if source == ImportSource::ViewerDrop {
                         self.viewer.lock().unwrap().import_note = Some(text);
                     }
                     if self.scan.active == 0 {
@@ -403,7 +432,7 @@ impl VKrawApp {
                 }
             }
         }
-        self.scans.retain(|s| !s.importer.is_finished());
+        self.scans.retain(|importer| !importer.is_finished());
     }
 
     /// Whether the queue holds frames and all of them are X-Trans, which run
@@ -507,14 +536,7 @@ impl VKrawApp {
         self.queue
             .ordered()
             .into_iter()
-            .filter(|f| {
-                self.queue.frame(*f).is_some_and(|f| {
-                    matches!(
-                        f.status,
-                        Status::Failed(_) | Status::Cancelled | Status::Interrupted
-                    )
-                })
-            })
+            .filter(|f| self.queue.frame(*f).is_some_and(|f| retryable(&f.status)))
             .collect()
     }
     pub fn retry(&mut self) {
@@ -674,7 +696,7 @@ impl VKrawApp {
             }
             ExportEvent::Finished { summary, .. } => {
                 let text = format!(
-                    "Run {} finished{}: {} submitted; {} succeeded, {} failed, {} skipped, {} cancelled; elapsed {}; peak reservation {:.1} MiB, peak {} frames in flight",
+                    "Run {} finished{}: {} submitted; {} succeeded, {} failed, {} skipped, {} cancelled; elapsed {}; peak reservation {}, peak {} frames in flight",
                     run.id,
                     if summary.cancel_requested {
                         " (cancelled)"
@@ -687,13 +709,12 @@ impl VKrawApp {
                     summary.skipped,
                     summary.cancelled,
                     duration(summary.elapsed),
-                    summary.peak_reserved_bytes as f64 / 1048576.,
+                    units::describe(summary.peak_reserved_bytes),
                     summary.peak_inflight
                 );
                 run.finished = Some(summary.clone());
                 run.cancelling = false;
                 self.queue.unlock_all();
-                self.session_dirty = true;
                 self.info(
                     if summary.failed > 0 {
                         Level::Warning
@@ -710,8 +731,7 @@ impl VKrawApp {
             match event {
                 Event::Export(e) => self.on_export(e),
                 Event::Preview(p) => {
-                    let mut viewer = self.viewer.lock().unwrap();
-                    viewer.apply(p);
+                    self.viewer.lock().unwrap().state.apply(p);
                 }
                 Event::Plan(outcome) => {
                     if outcome.revision == self.plan.revision {
@@ -749,7 +769,7 @@ impl VKrawApp {
         if self
             .plan
             .changed_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+            .is_some_and(|t| t.elapsed() < PLAN_DEBOUNCE)
         {
             return;
         }
@@ -790,11 +810,8 @@ impl VKrawApp {
     }
     /// Show the previous or next frame in the queue's listed order, moving
     /// into the next folder after a folder's last frame. Selection follows.
-    fn step_viewer(&mut self, step: i32) {
+    fn step_viewer(&mut self, current: FrameId, step: i32) {
         let order = self.queue_view.frame_order();
-        let Some(current) = self.viewer.lock().unwrap().state.target().map(|t| t.frame) else {
-            return;
-        };
         let Some(index) = order.iter().position(|f| *f == current) else {
             return;
         };
@@ -814,9 +831,8 @@ impl VKrawApp {
     }
     /// Keep the open viewer on the active RAW frame and the selection on the
     /// viewer's frame; clear the viewer when its frame is removed.
-    fn follow_selection(&mut self) {
+    fn follow_selection(&mut self, viewer: &mut ViewerShared) {
         let active = self.queue_view.active;
-        let mut viewer = self.viewer.lock().unwrap();
         if let Some(target) = viewer.state.target().map(|t| t.frame)
             && self.queue.frame(target).is_none()
         {
@@ -844,7 +860,6 @@ impl VKrawApp {
         viewer.sequence = target
             .and_then(|frame| self.queue.sequence_for(frame))
             .cloned();
-        drop(viewer);
         if target == self.synced_target {
             return;
         }
@@ -857,11 +872,10 @@ impl VKrawApp {
     }
     /// Request a preview when the target or effective processing changed:
     /// at once for a new frame or a finished edit, else after ~150 ms.
-    fn update_preview(&mut self, ctx: &egui::Context) {
+    fn update_preview(&mut self, ctx: &egui::Context, viewer: &mut ViewerShared) {
         let effective = self.valid_effective().cloned();
         let problem = self.settings_problem();
         let batch = self.coordinator.export_active().is_some();
-        let mut viewer = self.viewer.lock().unwrap();
         viewer.settings_error = problem;
         viewer.batch_active = batch;
         viewer.processing_key = effective.as_ref().map(|e| e.processing_key());
@@ -880,8 +894,8 @@ impl VKrawApp {
             .state
             .image()
             .is_none_or(|image| viewer.state.target().map(|t| t.frame) != Some(image.frame));
-        if !new_frame && editing && self.last_edit.elapsed() < Duration::from_millis(150) {
-            ctx.request_repaint_after(Duration::from_millis(150));
+        if !new_frame && editing && self.last_edit.elapsed() < EDIT_DEBOUNCE {
+            ctx.request_repaint_after(EDIT_DEBOUNCE);
             return;
         }
         if let Some(request) = viewer.state.request(&effective) {
@@ -889,24 +903,31 @@ impl VKrawApp {
         }
     }
     fn viewer_commands(&mut self, ctx: &egui::Context) {
-        let requested = self.viewer.lock().unwrap().requested_frame.take();
+        let (requested, step, current, drops, closed) = {
+            let mut viewer = self.viewer.lock().unwrap();
+            let current = viewer.state.target().map(|t| t.frame);
+            let closed = std::mem::take(&mut viewer.close_requested);
+            if closed {
+                viewer.state.close();
+            }
+            (
+                viewer.requested_frame.take(),
+                std::mem::take(&mut viewer.step),
+                current,
+                std::mem::take(&mut viewer.drops),
+                closed,
+            )
+        };
         if let Some(frame) = requested
             && self.queue.frame(frame).is_some()
         {
             self.queue_view.navigate(&self.queue, frame);
         }
-        let step = std::mem::take(&mut self.viewer.lock().unwrap().step);
-        if step != 0 {
-            self.step_viewer(step);
+        if let Some(current) = current
+            && step != 0
+        {
+            self.step_viewer(current, step);
         }
-        let (drops, closed) = {
-            let mut viewer = self.viewer.lock().unwrap();
-            let closed = std::mem::take(&mut viewer.close_requested);
-            if closed {
-                viewer.state.close();
-            }
-            (std::mem::take(&mut viewer.drops), closed)
-        };
         if closed {
             // Release the live preview and pending work; an explicit snapshot stays.
             self.coordinator.cancel_preview();
@@ -919,21 +940,28 @@ impl VKrawApp {
             {
                 r.clear();
             }
-            self.session_dirty = true;
         }
         if !drops.is_empty() {
-            self.import(drops, false, true);
+            self.import(ctx, drops, ImportSource::ViewerDrop);
         }
-        let _ = ctx;
     }
 
     // ---- session -------------------------------------------------------
     fn restore_session(&mut self) {
-        let Some(path) = &self.session_path else {
+        let Some(path) = self.session_path.clone() else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // No session yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.info(
+                    Level::Warning,
+                    format!("Session {} could not be read: {e}", path.display()),
+                );
+                return;
+            }
         };
         match persist::parse_session(&text, &self.registries) {
             Ok(loaded) => {
@@ -963,7 +991,6 @@ impl VKrawApp {
                     );
                 }
                 self.settings_changed();
-                self.session_dirty = false;
             }
             Err(e) => self.info(
                 Level::Warning,
@@ -971,7 +998,7 @@ impl VKrawApp {
             ),
         }
     }
-    fn session_text(&self) -> Option<String> {
+    fn session_text(&self) -> anyhow::Result<String> {
         let viewer = self.viewer.lock().unwrap();
         let expanded: Vec<NodeKey> = self.queue_view.expanded.iter().cloned().collect();
         persist::session_text(&persist::SessionRef {
@@ -984,36 +1011,57 @@ impl VKrawApp {
             viewer_open: viewer.state.open,
             removed: &self.removed,
         })
-        .ok()
+    }
+    /// Changes whenever the saved session would.
+    fn session_version(&self) -> SessionVersion {
+        let viewer = self.viewer.lock().unwrap();
+        SessionVersion {
+            queue: self.queue.revision(),
+            settings: self.settings_revision,
+            run: self.run.as_ref().map(|r| (r.id, r.finished.is_some())),
+            output: self.output_directory.clone(),
+            display: viewer.state.display,
+            geometry: viewer.geometry,
+            viewer_open: viewer.state.open,
+        }
     }
     fn autosave(&mut self) {
-        if !self.session_dirty || self.last_save.elapsed() < Duration::from_secs(2) {
+        if self.last_save.elapsed() < AUTOSAVE_INTERVAL {
             return;
         }
         if self.saving.as_ref().is_some_and(|t| !t.is_finished()) {
             return;
         }
-        let (Some(path), Some(text)) = (self.session_path.clone(), self.session_text()) else {
+        let version = self.session_version();
+        if self.saved.as_ref() == Some(&version) {
+            return;
+        }
+        let Some(path) = self.session_path.clone() else {
             return;
         };
-        self.session_dirty = false;
+        // A failure is reported once per change, not on every attempt.
+        self.saved = Some(version);
         self.last_save = Instant::now();
+        let text = match self.session_text() {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("session autosave failed: {e:#}");
+                return;
+            }
+        };
         self.saving = Some(std::thread::spawn(move || {
             if let Err(e) = persist::write_atomic(&path, &text) {
                 eprintln!("session autosave failed: {e:#}");
             }
         }));
     }
-    fn on_dialog(&mut self, request: Request, paths: Vec<PathBuf>) {
+    fn on_dialog(&mut self, ctx: &egui::Context, request: Request, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
         match request {
-            Request::AddFiles | Request::AddFolders => self.import(paths, false, false),
-            Request::OutputDirectory => {
-                self.output_directory = Some(paths[0].clone());
-                self.session_dirty = true;
-            }
+            Request::AddFiles | Request::AddFolders => self.import(ctx, paths, ImportSource::Paths),
+            Request::OutputDirectory => self.output_directory = Some(paths[0].clone()),
             Request::SavePreset => {
                 let path = paths[0].with_extension("toml");
                 let name = path
@@ -1043,7 +1091,6 @@ impl VKrawApp {
             },
             Request::SaveSession => match self
                 .session_text()
-                .ok_or_else(|| anyhow::anyhow!("session could not be serialized"))
                 .and_then(|text| persist::write_atomic(&paths[0].with_extension("toml"), &text))
             {
                 Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
@@ -1057,12 +1104,19 @@ impl VKrawApp {
                 let previous = self.session_path.replace(paths[0].clone());
                 self.restore_session();
                 self.session_path = previous;
-                self.session_dirty = true;
+                // Saved to this app's own session file.
+                self.saved = None;
             }
         }
     }
 }
 
+fn retryable(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Failed(_) | Status::Cancelled | Status::Interrupted
+    )
+}
 pub fn duration(d: Duration) -> String {
     if d < Duration::from_secs(1) {
         format!("{:.0} ms", d.as_secs_f64() * 1000.)
@@ -1088,7 +1142,7 @@ impl eframe::App for VKrawApp {
         self.poll_coordinator();
         self.poll_imports();
         while let Some(reply) = self.dialogs.poll() {
-            self.on_dialog(reply.request, reply.paths);
+            self.on_dialog(ctx, reply.request, reply.paths);
         }
         self.viewer_commands(ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -1099,7 +1153,7 @@ impl eframe::App for VKrawApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.import(dropped, false, false);
+            self.import(ctx, dropped, ImportSource::Paths);
         }
 
         self.toolbar(ctx);
@@ -1133,14 +1187,16 @@ impl eframe::App for VKrawApp {
             self.queue_view.select_frame(frame);
             self.open_viewer(frame, ctx);
         }
-        self.follow_selection();
-        self.update_preview(ctx);
+        let viewer_open = {
+            let shared = self.viewer.clone();
+            let mut viewer = shared.lock().unwrap();
+            self.follow_selection(&mut viewer);
+            self.update_preview(ctx, &mut viewer);
+            viewer.state.open
+        };
         self.update_plan();
-        if self.viewer.lock().unwrap().state.open {
+        if viewer_open {
             viewer_ui::show(ctx, self.viewer.clone());
-        }
-        if std::mem::take(&mut self.viewer.lock().unwrap().display_changed) {
-            self.session_dirty = true;
         }
         self.close_requests(ctx);
         self.autosave();
@@ -1149,15 +1205,19 @@ impl eframe::App for VKrawApp {
             || self
                 .plan
                 .changed_at
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+                .is_some_and(|t| t.elapsed() < PLAN_PENDING)
         {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(BUSY_REPAINT);
         }
     }
     fn on_exit(&mut self) {
         self.coordinator.shutdown();
-        if let (Some(path), Some(text)) = (self.session_path.clone(), self.session_text()) {
-            let _ = persist::write_atomic(&path, &text);
+        if let Some(path) = &self.session_path
+            && let Err(e) = self
+                .session_text()
+                .and_then(|text| persist::write_atomic(path, &text))
+        {
+            eprintln!("session not saved on exit: {e:#}");
         }
     }
 }
@@ -1178,7 +1238,7 @@ impl VKrawApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.quitting {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(QUIT_POLL);
         }
         if self.confirm_close {
             egui::Modal::new(egui::Id::new("confirm-close")).show(ctx, |ui| {
@@ -1240,7 +1300,7 @@ impl VKrawApp {
                 ui.separator();
                 let blocker = self.submit_blocker();
                 let no_output = self.output_directory.is_none();
-                let selected = self.queue_view.selected_frames(&self.queue).len();
+                let selected = self.queue_view.selected_count(&self.queue);
                 let render_tip = match (&blocker, selected, no_output) {
                     (Some(b), _, _) => format!("Unavailable: {b}"),
                     (_, 0, _) => "Select frames or folders in the queue".into(),
@@ -1278,7 +1338,7 @@ impl VKrawApp {
                 {
                     self.process_queue();
                 }
-                let retry = self.retryable().len();
+                let retry = self.queue.frames().filter(|f| retryable(&f.status)).count();
                 if ui
                     .add_enabled(
                         blocker.is_none() && !no_output && retry > 0,
@@ -1423,9 +1483,9 @@ impl VKrawApp {
                 if let Some((reserved, limit)) = self.coordinator.reserved_bytes() {
                     ui.separator();
                     ui.label(format!(
-                        "Processing memory {:.0}/{:.0} MiB",
-                        reserved as f64 / 1048576.,
-                        limit as f64 / 1048576.
+                        "Processing memory {}/{}",
+                        units::describe(reserved),
+                        units::describe(limit)
                     ))
                     .on_hover_text("Admission reservations, including the viewer's retained float image");
                 }
@@ -1499,7 +1559,7 @@ impl VKrawApp {
                 });
             if let Some(pattern) = submit {
                 self.glob_entry = None;
-                self.import(vec![PathBuf::from(pattern)], true, false);
+                self.import(ctx, vec![PathBuf::from(pattern)], ImportSource::Glob);
             } else if !open {
                 self.glob_entry = None;
             }
@@ -1532,7 +1592,7 @@ impl VKrawApp {
                         ui.label(format!("Session file: {}", path.display()));
                     }
                     ui.label(format!(
-                        "Display textures: {:.0} MiB resident (separate from the processing budget)",
+                        "Display textures: {} resident (separate from the processing budget)",
                         self.render_state
                             .as_ref()
                             .and_then(|r| r
@@ -1541,8 +1601,7 @@ impl VKrawApp {
                                 .callback_resources
                                 .get::<ImageRenderer>()
                                 .map(|i| i.resident_bytes()))
-                            .unwrap_or(0) as f64
-                            / 1048576.
+                            .unwrap_or(0)
                     ));
                 });
             if !open {

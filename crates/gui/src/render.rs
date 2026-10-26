@@ -8,6 +8,7 @@
 //! Tiles are uploaded on demand into a cache with its own GPU byte budget,
 //! separate from the processing budget; the rendering device may differ
 //! from the compute device.
+use eframe::egui;
 use std::collections::HashMap;
 use vkraw_app::{display::Display, view::ViewImage};
 use wgpu::util::DeviceExt;
@@ -144,6 +145,8 @@ pub struct ImageRenderer {
     pipeline: wgpu::RenderPipeline,
     tile_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
+    /// The display settings `uniforms` holds.
+    uniforms_for: Option<Display>,
     uniform_group: wgpu::BindGroup,
     vertices: Option<wgpu::Buffer>,
     srgb_target: bool,
@@ -243,6 +246,7 @@ impl ImageRenderer {
             pipeline,
             tile_layout,
             uniforms,
+            uniforms_for: None,
             uniform_group,
             vertices: None,
             srgb_target: target.is_srgb(),
@@ -341,16 +345,19 @@ impl ImageRenderer {
         } else {
             UPLOADS_PER_FRAME
         };
-        queue.write_buffer(
-            &self.uniforms,
-            0,
-            bytemuck::bytes_of(&Uniforms {
-                scale: display.scale(),
-                inv_gamma: 1. / display.gamma,
-                channels: display.channels.index(),
-                flags: u32::from(self.srgb_target) | (u32::from(display.tonescale) << 1),
-            }),
-        );
+        if self.uniforms_for != Some(display) {
+            queue.write_buffer(
+                &self.uniforms,
+                0,
+                bytemuck::bytes_of(&Uniforms {
+                    scale: display.scale(),
+                    inv_gamma: 1. / display.gamma,
+                    channels: display.channels.index(),
+                    flags: u32::from(self.srgb_target) | (u32::from(display.tonescale) << 1),
+                }),
+            );
+            self.uniforms_for = Some(display);
+        }
         // The coarsest level is a single tile; keep it resident as fallback.
         let top = (image_id, view.levels.len() - 1, 0, 0);
         if !self.tiles.contains_key(&top) {
@@ -513,7 +520,6 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
         }
     }
 }
-use eframe::egui;
 
 #[cfg(test)]
 mod tests {

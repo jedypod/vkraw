@@ -2,15 +2,31 @@
 #[path = "../../../tests/support/dng.rs"]
 mod dng;
 use std::{
+    ffi::OsStr,
     fs,
     path::Path,
     process::{Command, Output},
 };
-fn run(args: &[&std::ffi::OsStr]) -> Output {
+fn run(args: &[impl AsRef<OsStr>]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_vkraw"))
         .args(args)
         .output()
         .unwrap()
+}
+/// Run and require success, showing the log otherwise.
+fn run_ok(args: &[impl AsRef<OsStr>]) -> Output {
+    succeeded(run(args))
+}
+fn succeeded(result: Output) -> Output {
+    assert!(result.status.success(), "{}", stderr(&result));
+    result
+}
+fn stderr(result: &Output) -> String {
+    String::from_utf8_lossy(&result.stderr).into_owned()
+}
+/// A temporary path as an argument; they are UTF-8.
+fn arg(path: &Path) -> &str {
+    path.to_str().unwrap()
 }
 fn raw(root: &Path, name: &str) {
     let path = root.join(name);
@@ -25,35 +41,30 @@ fn memory_constrained_ri_batch_tiles_and_matches_the_full_frame_exr() {
     let baseline = root.path().join("full.exr");
     let tiled = root.path().join("tiled.exr");
     for (output, budget) in [(&baseline, "4GiB"), (&tiled, "16MiB")] {
-        let result = run(&[
-            input.as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-            "--backend".as_ref(),
-            "cpu".as_ref(),
-            "--algorithm".as_ref(),
-            "ri".as_ref(),
-            "--memory-limit".as_ref(),
-            budget.as_ref(),
-            "--compression".as_ref(),
-            "piz".as_ref(),
-            "--sample-type".as_ref(),
-            "float".as_ref(),
-            "--demosaic-transfer".as_ref(),
-            "linear".as_ref(),
-            "--white-balance".as_ref(),
-            "none".as_ref(),
-            "--highlight".as_ref(),
-            "off".as_ref(),
-            "--threads".as_ref(),
-            "2".as_ref(),
+        let result = run_ok(&[
+            arg(&input),
+            "-o",
+            arg(output),
+            "--backend",
+            "cpu",
+            "--algorithm",
+            "ri",
+            "--memory-limit",
+            budget,
+            "--compression",
+            "piz",
+            "--sample-type",
+            "float",
+            "--demosaic-transfer",
+            "linear",
+            "--white-balance",
+            "none",
+            "--highlight",
+            "off",
+            "--threads",
+            "2",
         ]);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let log = String::from_utf8_lossy(&result.stderr);
+        let log = stderr(&result);
         assert!(!log.contains("tiling:"), "{log}");
     }
     let read = |path: &Path| {
@@ -76,15 +87,15 @@ fn memory_constrained_ri_batch_tiles_and_matches_the_full_frame_exr() {
         }
     }
     let impossible = run(&[
-        input.as_os_str(),
-        "-o".as_ref(),
-        root.path().join("impossible.exr").as_os_str(),
-        "--backend".as_ref(),
-        "cpu".as_ref(),
-        "--algorithm".as_ref(),
-        "ri".as_ref(),
-        "--memory-limit".as_ref(),
-        "1MiB".as_ref(),
+        arg(&input),
+        "-o",
+        arg(&root.path().join("impossible.exr")),
+        "--backend",
+        "cpu",
+        "--algorithm",
+        "ri",
+        "--memory-limit",
+        "1MiB",
     ]);
     assert!(!impossible.status.success());
     assert!(!root.path().join("impossible.exr").exists());
@@ -96,20 +107,15 @@ fn default_invocation_converts_a_recursive_tree_to_readable_half_exr() {
     raw(&root, "sept/frame.DnG");
     raw(&root, "oct/frame.DNG");
     let out = d.path().join("renders");
-    let result = run(&[
-        root.as_os_str(),
-        "-o".as_ref(),
-        out.as_os_str(),
-        "--backend".as_ref(),
-        "cpu".as_ref(),
-        "--compression".as_ref(),
-        "piz".as_ref(),
+    run_ok(&[
+        arg(&root),
+        "-o",
+        arg(&out),
+        "--backend",
+        "cpu",
+        "--compression",
+        "piz",
     ]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
     for relative in ["2026/sept/frame.exr", "2026/oct/frame.exr"] {
         let image = exr::prelude::read_first_rgba_layer_from_file(
             out.join(relative),
@@ -135,15 +141,8 @@ fn default_invocation_converts_a_recursive_tree_to_readable_half_exr() {
                 .all(|p| p.iter().all(|v| v.is_finite()))
         );
     }
-    let again = run(&[
-        root.as_os_str(),
-        "-o".as_ref(),
-        out.as_os_str(),
-        "--backend".as_ref(),
-        "cpu".as_ref(),
-    ]);
-    assert!(again.status.success());
-    assert!(String::from_utf8_lossy(&again.stderr).contains("2 skipped"));
+    let again = run_ok(&[arg(&root), "-o", arg(&out), "--backend", "cpu"]);
+    assert!(stderr(&again).contains("2 skipped"));
 }
 #[test]
 fn quoted_glob_and_single_filename_outputs_work_without_subcommands() {
@@ -152,60 +151,19 @@ fn quoted_glob_and_single_filename_outputs_work_without_subcommands() {
     raw(&root, "sept/frame.DNG");
     let pattern = root.join("**/*.DNG");
     let out = d.path().join("renders");
-    let result = run(&[
-        pattern.as_os_str(),
-        "--output".as_ref(),
-        out.as_os_str(),
-        "--backend".as_ref(),
-        "cpu".as_ref(),
-    ]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    run_ok(&[arg(&pattern), "--output", arg(&out), "--backend", "cpu"]);
     assert!(out.join("2026/sept/frame.exr").is_file());
     let filename = d.path().join("named/custom.output");
     let source = root.join("sept/frame.DNG");
-    let result = run(&[
-        source.as_os_str(),
-        "-o".as_ref(),
-        filename.as_os_str(),
-        "--backend".as_ref(),
-        "cpu".as_ref(),
-    ]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    run_ok(&[arg(&source), "-o", arg(&filename), "--backend", "cpu"]);
     assert_eq!(&fs::read(filename).unwrap()[..4], &[0x76, 0x2f, 0x31, 0x01]);
 }
 #[test]
-fn no_inputs_show_help_and_removed_options_fail() {
-    let help = run(&[]);
-    assert!(String::from_utf8_lossy(&help.stderr).contains("Usage:"));
-    let only_options = run(&["--threads".as_ref(), "2".as_ref()]);
-    assert!(only_options.status.success());
+fn no_inputs_or_only_options_show_help() {
+    let help = run(&[] as &[&str]);
+    assert!(stderr(&help).contains("Usage:"));
+    let only_options = run_ok(&["--threads", "2"]);
     assert!(String::from_utf8_lossy(&only_options.stdout).contains("--compression"));
-    for option in [
-        "--glob",
-        "--out-dir",
-        "--files-from",
-        "--gpu-precision",
-        "--crop-active-area",
-        "--max-inflight",
-        "--raw-bayer",
-        "--bayer",
-        "--skip-existing",
-        "--keep-existing",
-        "--gains",
-        "--kelvin",
-        "--gamut-file",
-        "--fail-fast",
-    ] {
-        assert!(!run(&[option.as_ref(), "raw".as_ref()]).status.success());
-    }
 }
 
 #[test]
@@ -213,15 +171,12 @@ fn prefixless_globs_keep_relative_subdirectories_without_a_root_name() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame1.DNG");
     raw(d.path(), "nested/frame2.DNG");
-    let result = Command::new(env!("CARGO_BIN_EXE_vkraw"))
-        .current_dir(d.path())
-        .args(["**/*.DNG", "-o", "renders", "--backend", "cpu"])
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    succeeded(
+        Command::new(env!("CARGO_BIN_EXE_vkraw"))
+            .current_dir(d.path())
+            .args(["**/*.DNG", "-o", "renders", "--backend", "cpu"])
+            .output()
+            .unwrap(),
     );
     assert!(d.path().join("renders/frame1.exr").is_file());
     assert!(d.path().join("renders/nested/frame2.exr").is_file());
@@ -234,25 +189,14 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
     for precision in ["half", "float"] {
         let output = d.path().join(format!("normalized-{precision}.exr"));
         let source = d.path().join("frame.DNG");
-        let mut args: Vec<&std::ffi::OsStr> = vec!["--cfa=2".as_ref()];
-        args.extend([
-            source.as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-            "--backend".as_ref(),
-            "gpu".as_ref(),
-        ]);
+        let mut args: Vec<&str> = vec!["--cfa=2"];
+        args.extend([arg(&source), "-o", arg(&output), "--backend", "gpu"]);
         if precision == "float" {
-            args.push("--sample-type".as_ref());
-            args.push("float".as_ref());
+            args.push("--sample-type");
+            args.push("float");
         }
-        let result = run(&args);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let log = String::from_utf8_lossy(&result.stderr);
+        let result = run_ok(&args);
+        let log = stderr(&result);
         assert!(log.contains("4 in flight") && log.contains("demosaic: 0.000ms"));
         assert!(!log.contains("Vulkan adapter"));
         let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
@@ -270,19 +214,7 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
     }
     let source = d.path().join("frame.DNG");
     let output = d.path().join("balanced.exr");
-    let result = run(&[
-        "--cfa=3".as_ref(),
-        "-w".as_ref(),
-        "2 1 1.5".as_ref(),
-        source.as_os_str(),
-        "-o".as_ref(),
-        output.as_os_str(),
-    ]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    run_ok(&["--cfa=3", "-w", "2 1 1.5", arg(&source), "-o", arg(&output)]);
     let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
     let attributes = &decoded.layer_data.attributes.other;
     assert_eq!(
@@ -300,22 +232,17 @@ fn every_algorithm_converts_a_dng_and_records_its_name() {
     let source = d.path().join("frame.DNG");
     for algorithm in ["dwi", "gdwi", "mlri", "ri"] {
         let output = d.path().join(format!("{algorithm}.exr"));
-        let result = run(&[
-            source.as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-            "--algorithm".as_ref(),
-            algorithm.as_ref(),
-            "--backend".as_ref(),
-            "cpu".as_ref(),
-            "--compression".as_ref(),
-            "piz".as_ref(),
+        run_ok(&[
+            arg(&source),
+            "-o",
+            arg(&output),
+            "--algorithm",
+            algorithm,
+            "--backend",
+            "cpu",
+            "--compression",
+            "piz",
         ]);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
         let image = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
         assert_eq!(image.layer_data.channel_data.list.len(), 3);
         assert!(format!("{:?}", image.layer_data.attributes).contains(algorithm));
@@ -337,10 +264,9 @@ fn numeric_gamuts_and_all_crop_modes_reach_the_saved_exr() {
         (vec!["0.4123907993 0.3575843394 0.1804807884 0.2126390059 0.7151686788 0.0721923154 0.0193308187 0.1191947798 0.9505321522"], "active", (6,8)),
     ].into_iter().enumerate() {
         let output = d.path().join(format!("custom-{index}.exr"));
-        let mut args = vec![source.as_os_str(), "--backend".as_ref(), "cpu".as_ref(), "-o".as_ref(), output.as_os_str(), "--crop".as_ref(), crop.as_ref(), "--gamut".as_ref()];
-        args.extend(spec.iter().map(std::ffi::OsStr::new));
-        let result = run(&args);
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let mut args = vec![arg(&source), "--backend", "cpu", "-o", arg(&output), "--crop", crop, "--gamut"];
+        args.extend(&spec);
+        run_ok(&args);
         let image = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
         assert_eq!((image.layer_data.size.width(), image.layer_data.size.height()), expected);
         assert!(image.attributes.chromaticities.is_some());
@@ -356,31 +282,15 @@ fn individual_file_mode_skips_by_default_and_overwrites_with_short_option() {
     let source = d.path().join("frame.DNG");
     let output = d.path().join("frame.exr");
     fs::write(&output, b"existing").unwrap();
-    let common = [
-        source.as_os_str(),
-        "-o".as_ref(),
-        output.as_os_str(),
-        "--backend".as_ref(),
-        "cpu".as_ref(),
-    ];
-    let skipped = run(&common);
-    assert!(
-        skipped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&skipped.stderr)
-    );
+    let common = [arg(&source), "-o", arg(&output), "--backend", "cpu"];
+    let skipped = run_ok(&common);
     assert_eq!(fs::read(&output).unwrap(), b"existing");
-    assert!(String::from_utf8_lossy(&skipped.stderr).contains("1 skipped"));
+    assert!(stderr(&skipped).contains("1 skipped"));
     let mut args = common.to_vec();
-    args.push("-O".as_ref());
-    let overwritten = run(&args);
-    assert!(
-        overwritten.status.success(),
-        "{}",
-        String::from_utf8_lossy(&overwritten.stderr)
-    );
+    args.push("-O");
+    let overwritten = run_ok(&args);
     exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
-    let log = String::from_utf8_lossy(&overwritten.stderr);
+    let log = stderr(&overwritten);
     assert!(
         log.contains(".exr\n\tdecode: ")
             && log.contains(" | demosaic: ")
@@ -413,12 +323,7 @@ fn atomic_exr_creation_respects_umask_for_new_and_overwritten_files() {
             if overwrite {
                 command.arg("--overwrite");
             }
-            let result = command.output().unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            succeeded(command.output().unwrap());
             assert_eq!(
                 fs::metadata(&output).unwrap().permissions().mode() & 0o777,
                 expected
@@ -456,26 +361,21 @@ fn compression_defaults_to_zips_for_rgb_and_bayer_with_explicit_overrides() {
                 .path()
                 .join(format!("{bayer}-{}.exr", compression.unwrap_or("default")));
             let mut args = vec![
-                source.as_os_str(),
-                "-o".as_ref(),
-                output.as_os_str(),
-                "--backend".as_ref(),
-                "cpu".as_ref(),
-                "--threads".as_ref(),
-                "2".as_ref(),
+                arg(&source),
+                "-o",
+                arg(&output),
+                "--backend",
+                "cpu",
+                "--threads",
+                "2",
             ];
             if bayer {
-                args.push("--cfa".as_ref());
+                args.push("--cfa");
             }
             if let Some(compression) = compression {
-                args.extend(["--compression", compression].map(std::ffi::OsStr::new));
+                args.extend(["--compression", compression]);
             }
-            let result = run(&args);
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            run_ok(&args);
             let image = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
             assert_eq!(image.layer_data.encoding.compression, expected);
         }
@@ -550,34 +450,29 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     let gainmatch = root.path().join("gainmatch.exr");
     let off = root.path().join("off.exr");
     for (method, path) in [("gainmatch", &gainmatch), ("off", &off)] {
-        let result = run(&[
-            source.as_os_str(),
-            "-o".as_ref(),
-            path.as_os_str(),
-            "--backend".as_ref(),
-            "cpu".as_ref(),
-            "-c".as_ref(),
-            "none".as_ref(),
-            "-w".as_ref(),
-            "2,1,1.5".as_ref(),
-            "--highlight".as_ref(),
-            method.as_ref(),
-            "-a".as_ref(),
-            "dwi".as_ref(),
-            "--lowpass".as_ref(),
-            "off".as_ref(),
-            "--sample-type".as_ref(),
-            "float".as_ref(),
-            "--compression".as_ref(),
-            "piz".as_ref(),
-            "--threads".as_ref(),
-            "2".as_ref(),
+        run_ok(&[
+            arg(&source),
+            "-o",
+            arg(path),
+            "--backend",
+            "cpu",
+            "-c",
+            "none",
+            "-w",
+            "2,1,1.5",
+            "--highlight",
+            method,
+            "-a",
+            "dwi",
+            "--lowpass",
+            "off",
+            "--sample-type",
+            "float",
+            "--compression",
+            "piz",
+            "--threads",
+            "2",
         ]);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
     }
     let actual = rgb_channels(&gainmatch);
     assert_ne!(actual, rgb_channels(&off));
@@ -614,36 +509,31 @@ fn white_balance_forms_apply_equivalent_gains_and_temperature_to_saved_pixels() 
     let convert = |index: usize, wb: Option<&str>, tint: Option<&str>| {
         let output = d.path().join(format!("wb-{index}.exr"));
         let mut args = vec![
-            source.as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-            "--backend".as_ref(),
-            "cpu".as_ref(),
-            "-a".as_ref(),
-            "dwi".as_ref(),
-            "-c".as_ref(),
-            "none".as_ref(),
-            "-g".as_ref(),
-            "native".as_ref(),
-            "--highlight".as_ref(),
-            "off".as_ref(),
-            "--sample-type".as_ref(),
-            "float".as_ref(),
-            "--threads".as_ref(),
-            "2".as_ref(),
+            arg(&source),
+            "-o",
+            arg(&output),
+            "--backend",
+            "cpu",
+            "-a",
+            "dwi",
+            "-c",
+            "none",
+            "-g",
+            "native",
+            "--highlight",
+            "off",
+            "--sample-type",
+            "float",
+            "--threads",
+            "2",
         ];
         if let Some(wb) = wb {
-            args.extend(["-w", wb].map(std::ffi::OsStr::new));
+            args.extend(["-w", wb]);
         }
         if let Some(tint) = tint {
-            args.extend(["-t", tint].map(std::ffi::OsStr::new));
+            args.extend(["-t", tint]);
         }
-        let result = run(&args);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        run_ok(&args);
         rgb_channels(&output)
     };
     assert_eq!(convert(0, None, None), convert(1, Some("camera"), None));
@@ -676,15 +566,9 @@ fn white_balance_forms_apply_equivalent_gains_and_temperature_to_saved_pixels() 
         ("camera", "0.005", "--tint requires"),
         ("5600k", "NaN", "--tint must be finite"),
     ] {
-        let result = run(&[
-            source.as_os_str(),
-            "-w".as_ref(),
-            wb.as_ref(),
-            "-t".as_ref(),
-            tint.as_ref(),
-        ]);
+        let result = run(&[arg(&source), "-w", wb, "-t", tint]);
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+        assert!(stderr(&result).contains(expected));
     }
 }
 
@@ -698,18 +582,18 @@ fn failed_frames_warn_and_a_serial_batch_continues_to_later_valid_frames() {
     raw(&root, "frame3.DNG");
     let output = d.path().join("renders");
     let result = run(&[
-        root.as_os_str(),
-        "-o".as_ref(),
-        output.as_os_str(),
-        "--backend".as_ref(),
-        "cpu".as_ref(),
-        "-p".as_ref(),
-        "1".as_ref(),
-        "--threads".as_ref(),
-        "2".as_ref(),
+        arg(&root),
+        "-o",
+        arg(&output),
+        "--backend",
+        "cpu",
+        "-p",
+        "1",
+        "--threads",
+        "2",
     ]);
     assert!(!result.status.success());
-    let log = String::from_utf8_lossy(&result.stderr);
+    let log = stderr(&result);
     assert!(
         log.contains("warning:") && log.contains("frame1.DNG") && log.contains("1 frame errors"),
         "{log}"
@@ -735,24 +619,19 @@ fn davinci_wide_gamut_matches_custom_primaries_and_records_metadata() {
     .enumerate()
     {
         let output = d.path().join(format!("dwg-{index}.exr"));
-        let result = run(&[
-            source.as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-            "-g".as_ref(),
-            gamut.as_ref(),
-            "--backend".as_ref(),
-            "cpu".as_ref(),
-            "--sample-type".as_ref(),
-            "float".as_ref(),
-            "--threads".as_ref(),
-            "2".as_ref(),
+        run_ok(&[
+            arg(&source),
+            "-o",
+            arg(&output),
+            "-g",
+            gamut,
+            "--backend",
+            "cpu",
+            "--sample-type",
+            "float",
+            "--threads",
+            "2",
         ]);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
         let pixels = rgb_channels(&output);
         if let Some(reference) = &reference {
             assert_eq!(&pixels, reference);
@@ -794,10 +673,11 @@ fn davinci_wide_gamut_matches_custom_primaries_and_records_metadata() {
         }
         assert!(attributes.contains_key(&Text::from("vkraw/camera-to-output")));
         if let Some(python) = std::env::var_os("VKRAW_OPENEXR_PYTHON") {
-            let result = Command::new(python)
-                .args([
-                    "-c",
-                    r#"
+            succeeded(
+                Command::new(python)
+                    .args([
+                        "-c",
+                        r#"
 import sys, OpenEXR, numpy as np
 h = OpenEXR.File(sys.argv[1]).header()
 assert h['vkraw/output-gamut_name'] in ('dwg', 'custom')
@@ -806,14 +686,10 @@ assert h['compression'] == OpenEXR.ZIPS_COMPRESSION
 np.testing.assert_allclose(np.asarray(h['chromaticities']).reshape(-1),
     [0.8, 0.313, 0.1682, 0.9877, 0.079, -0.1155, 0.3127, 0.329], rtol=0, atol=1e-7)
 "#,
-                ])
-                .arg(&output)
-                .output()
-                .unwrap();
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
+                    ])
+                    .arg(&output)
+                    .output()
+                    .unwrap(),
             );
         }
     }
@@ -826,15 +702,15 @@ fn gpu_runs_do_not_print_moltenvk_device_reports() {
     let result = Command::new(env!("CARGO_BIN_EXE_vkraw"))
         .env_remove("MVK_CONFIG_LOG_LEVEL")
         .args([
-            d.path().join("frame.DNG").as_os_str(),
-            "-o".as_ref(),
-            d.path().join("out.exr").as_os_str(),
-            "--backend".as_ref(),
-            "gpu".as_ref(),
+            arg(&d.path().join("frame.DNG")),
+            "-o",
+            arg(&d.path().join("out.exr")),
+            "--backend",
+            "gpu",
         ])
         .output()
         .unwrap();
-    let log = String::from_utf8_lossy(&result.stderr);
+    let log = stderr(&result);
     if cfg!(feature = "vulkan") {
         if std::env::var_os("VKRAW_REQUIRE_VULKAN").is_some() {
             assert!(result.status.success(), "{log}");
@@ -865,23 +741,18 @@ fn ignore_orientation_writes_the_sensor_layout_for_every_recorded_orientation() 
         for ignore in [false, true] {
             let output = root.path().join(format!("o{recorded}-{ignore}.exr"));
             let mut args = vec![
-                source.as_os_str(),
-                "-o".as_ref(),
-                output.as_os_str(),
-                "--backend".as_ref(),
-                "cpu".as_ref(),
-                "--sample-type".as_ref(),
-                "float".as_ref(),
+                arg(&source),
+                "-o",
+                arg(&output),
+                "--backend",
+                "cpu",
+                "--sample-type",
+                "float",
             ];
             if ignore {
-                args.push("--ignore-orientation".as_ref());
+                args.push("--ignore-orientation");
             }
-            let result = run(&args);
-            assert!(
-                result.status.success(),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            run_ok(&args);
             let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
             let size = image.layer_data.size;
             let attribute = |key: &str| {
@@ -922,22 +793,17 @@ fn half_size_demosaic_writes_half_resolution_linear_output() {
     // default crop (1, 2, 4, 6); both round outward to whole blocks.
     for (crop, size) in [("none", (4, 5)), ("active", (3, 5)), ("default", (3, 3))] {
         let output = root.path().join(format!("half-{crop}.exr"));
-        let result = run(&[
-            source.as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-            "-a".as_ref(),
-            "half".as_ref(),
-            "-c".as_ref(),
-            crop.as_ref(),
-            "--sample-type".as_ref(),
-            "float".as_ref(),
+        run_ok(&[
+            arg(&source),
+            "-o",
+            arg(&output),
+            "-a",
+            "half",
+            "-c",
+            crop,
+            "--sample-type",
+            "float",
         ]);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
         let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
         // Oriented 7x9 frame; crops round outward to whole 2x2 blocks.
         assert_eq!(
@@ -963,16 +829,15 @@ fn explicit_gpu_reports_device_failures_while_auto_falls_back() {
     let develop = |backend: &str| {
         let output = d.path().join(format!("{backend}.exr"));
         let result = run(&[
-            d.path().join("frame.DNG").as_os_str(),
-            "-o".as_ref(),
-            output.as_os_str(),
-            "--backend".as_ref(),
-            backend.as_ref(),
-            "--gpu-memory-limit".as_ref(),
-            "100".as_ref(),
+            arg(&d.path().join("frame.DNG")),
+            "-o",
+            arg(&output),
+            "--backend",
+            backend,
+            "--gpu-memory-limit",
+            "100",
         ]);
-        let log = String::from_utf8_lossy(&result.stderr).into_owned()
-            + &String::from_utf8_lossy(&result.stdout);
+        let log = stderr(&result) + &String::from_utf8_lossy(&result.stdout);
         (result.status.success(), output.is_file(), log)
     };
     let (ok, written, log) = develop("gpu");

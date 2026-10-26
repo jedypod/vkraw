@@ -30,13 +30,20 @@ Nothing is processed until you submit.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "linux")]
     let mut wayland = false;
     let mut paths = Vec::new();
     let mut startup = app::Startup::default();
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--wayland") => wayland = true,
+            // Other platforms have no Wayland to choose.
+            Some("--wayland") => {
+                #[cfg(target_os = "linux")]
+                {
+                    wayland = true;
+                }
+            }
             Some("--no-sequences") => startup.detect_sequences = Some(false),
             Some(flag @ ("--output" | "--view")) => {
                 let Some(value) = args.next().map(std::path::PathBuf::from) else {
@@ -61,7 +68,6 @@ fn main() -> eframe::Result<()> {
             _ => paths.push(std::path::PathBuf::from(arg)),
         }
     }
-    let _ = wayland;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("vkraw")

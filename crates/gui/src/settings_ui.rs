@@ -8,7 +8,7 @@ use crate::{
 };
 use eframe::egui::{self, RichText, Ui};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 use vkraw_app::{
     output::Action,
     registry::Registries,
@@ -17,8 +17,16 @@ use vkraw_app::{
     units,
 };
 
+/// Sizes offered when Auto is turned off: host and GPU memory.
+const HOST_SIZE: u64 = 4 << 30;
+const GPU_SIZE: u64 = 1 << 30;
+/// Shorter choice help, such as "Lossless", only repeats the label, so it is
+/// not shown under the selection.
+const CHOICE_NOTE_MIN_LEN: usize = 13;
 pub struct SettingsView {
-    descriptors: Vec<Descriptor>,
+    /// Shared with each frame's controls, which also borrow the app mutably.
+    /// Help includes the unit.
+    descriptors: Rc<[Descriptor]>,
     search: String,
     /// Text being typed into numeric fields, by descriptor id (and index).
     text: HashMap<String, String>,
@@ -48,7 +56,15 @@ fn parse_float(text: &str) -> Result<f64, String> {
 impl SettingsView {
     pub fn new(registries: &Registries) -> Self {
         Self {
-            descriptors: schema::descriptors(registries),
+            descriptors: schema::descriptors(registries)
+                .into_iter()
+                .map(|mut d| {
+                    if !d.unit.is_empty() {
+                        d.help = format!("{} Unit: {}.", d.help, d.unit);
+                    }
+                    d
+                })
+                .collect(),
             search: String::new(),
             text: HashMap::new(),
             advanced: HashSet::new(),
@@ -131,13 +147,6 @@ impl SettingsView {
             );
         });
         ui.separator();
-        let issues: HashMap<String, String> = match &app.effective {
-            Ok(_) => HashMap::new(),
-            Err(issues) => issues
-                .iter()
-                .map(|i| (i.field.clone(), i.message.clone()))
-                .collect(),
-        };
         // Alt+left-drag scrolls the panel; a plain drag never does (the wheel
         // still scrolls). A drag that a control owns, such as an Alt+drag on
         // a numeric field, is left to that control.
@@ -165,13 +174,11 @@ impl SettingsView {
         }
         let scrolled = area.show(ui, |ui| {
             let search = app.settings_view.search.trim().to_owned();
+            let descriptors = app.settings_view.descriptors.clone();
             for group in Group::ALL {
-                let members: Vec<Descriptor> = app
-                    .settings_view
-                    .descriptors
+                let members: Vec<&Descriptor> = descriptors
                     .iter()
                     .filter(|d| d.group == group && !d.hidden && d.matches(&search))
-                    .cloned()
                     .collect();
                 // Output settings live in the output pane.
                 if members.is_empty() || group == Group::Output {
@@ -187,8 +194,8 @@ impl SettingsView {
                     let (common, advanced): (Vec<_>, Vec<_>) = members
                         .into_iter()
                         .partition(|d| !d.advanced || !search.is_empty());
-                    for d in &common {
-                        control(app, ui, d, &issues);
+                    for d in common {
+                        control(app, ui, d);
                     }
                     if !advanced.is_empty() {
                         let open = app.settings_view.advanced.contains(&group);
@@ -207,8 +214,8 @@ impl SettingsView {
                             }
                         }
                         if open {
-                            for d in &advanced {
-                                control(app, ui, d, &issues);
+                            for d in advanced {
+                                control(app, ui, d);
                             }
                         }
                     }
@@ -217,19 +224,12 @@ impl SettingsView {
                         .clicked()
                     {
                         let defaults = Settings::default();
-                        for d in app
-                            .settings_view
-                            .descriptors
-                            .iter()
-                            .filter(|d| d.group == group)
-                        {
+                        for d in descriptors.iter().filter(|d| d.group == group) {
                             if let Some(v) = defaults.get(&app.registries, &d.id) {
-                                let _ = app.settings.set(&app.registries, &d.id, v);
+                                set(app, &d.id, v);
                             }
-                            app.field_errors.remove(&d.id);
                         }
                         app.settings_view.reset_text();
-                        app.settings_changed();
                     }
                 });
             }
@@ -248,28 +248,19 @@ impl SettingsView {
         ui.style_mut().interaction.selectable_labels = false;
         ui.add_space(4.);
         ui.heading("Output");
-        let issues: HashMap<String, String> = match &app.effective {
-            Ok(_) => HashMap::new(),
-            Err(issues) => issues
-                .iter()
-                .map(|i| (i.field.clone(), i.message.clone()))
-                .collect(),
-        };
         destination(app, ui);
-        let output: Vec<Descriptor> = app
-            .settings_view
-            .descriptors
+        let descriptors = app.settings_view.descriptors.clone();
+        for d in descriptors
             .iter()
             .filter(|d| d.group == Group::Output && !d.hidden)
-            .cloned()
-            .collect();
-        for d in &output {
-            control(app, ui, d, &issues);
+        {
+            control(app, ui, d);
         }
         plan(app, ui);
     }
 }
-/// Ctrl-click (Cmd-click on macOS) on a slider resets it to its default.
+/// Whether a Ctrl-click (Cmd-click on macOS) on a slider, numeric field or
+/// viewer display control asks to reset it to its default.
 pub fn reset_click(ui: &Ui, response: &egui::Response) -> bool {
     // A press or release with Ctrl recorded on the event itself, or Ctrl
     // held while the widget is clicked or dragged: the slider would apply the
@@ -301,15 +292,10 @@ pub(crate) fn inactive(app: &VKrawApp, id: &str) -> vkraw_app::settings::Inactiv
             .then_some("X-Trans frames run DMOD's X-Trans form, which has no settings")
     })
 }
-fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<String, String>) {
+fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
     let inactive = inactive(app, &d.id);
     let Some(value) = app.settings.get(&app.registries, &d.id) else {
         return;
-    };
-    let help = if d.unit.is_empty() {
-        d.help.clone()
-    } else {
-        format!("{} Unit: {}.", d.help, d.unit)
     };
     ui.add_enabled_ui(inactive.is_none(), |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -317,7 +303,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
             let label = if d.kind == Kind::Bool {
                 egui::Id::NULL
             } else {
-                ui.label(&d.label).on_hover_text(&help).id
+                ui.label(&d.label).on_hover_text(&d.help).id
             };
             match (&d.kind, value) {
                 (Kind::Choice(choices), Value::Choice(current)) => {
@@ -342,15 +328,14 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             }
                         })
                         .response
-                        .on_hover_text(&help);
+                        .on_hover_text(&d.help);
                     if let Some(c) = chosen
                         && c != current
                     {
                         set(app, &d.id, Value::Choice(c));
                     } else if inactive.is_none()
                         && let Some(selected) = choices.iter().find(|c| c.id == current)
-                        && !selected.help.is_empty()
-                        && selected.help.len() > 12
+                        && selected.help.len() >= CHOICE_NOTE_MIN_LEN
                     {
                         // What the selected choice does, e.g. a CFA level.
                         ui.end_row();
@@ -360,7 +345,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                 (Kind::Bool, Value::Bool(mut on)) => {
                     if ui
                         .checkbox(&mut on, &d.label)
-                        .on_hover_text(&help)
+                        .on_hover_text(&d.help)
                         .changed()
                     {
                         set(app, &d.id, Value::Bool(on));
@@ -394,7 +379,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             set(app, &d.id, Value::Float(v));
                         }
                     }
-                    number(app, ui, &d.id, current, &help, label, |v| {
+                    number(app, ui, &d.id, current, &d.help, label, |v| {
                         Ok(Value::Float(v))
                     });
                     if !d.unit.is_empty() {
@@ -440,7 +425,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             }
                         }
                         let (min, max) = (*min, *max);
-                        number(app, ui, &d.id, n as f64, &help, label, move |v| {
+                        number(app, ui, &d.id, n as f64, &d.help, label, move |v| {
                             if v.fract() != 0. || v < min as f64 || v > max as f64 {
                                 Err(format!("enter a whole number from {min} to {max}"))
                             } else {
@@ -453,17 +438,17 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                     let mut is_auto = current.is_none();
                     if ui
                         .checkbox(&mut is_auto, "Auto")
-                        .on_hover_text(&help)
+                        .on_hover_text(&d.help)
                         .changed()
                     {
                         set(
                             app,
                             &d.id,
-                            Value::Size(if is_auto { None } else { Some(4 << 30) }),
+                            Value::Size(if is_auto { None } else { Some(HOST_SIZE) }),
                         );
                     }
                     if let Some(bytes) = current {
-                        size(app, ui, &d.id, bytes, &help, label, Value::Size);
+                        size(app, ui, &d.id, bytes, &d.help, label, Value::Size);
                     }
                 }
                 (Kind::GpuSize, Value::Gpu(current)) => {
@@ -485,12 +470,12 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             Value::Gpu(match choice {
                                 0 => GpuMemory::Default,
                                 1 => GpuMemory::Auto,
-                                _ => GpuMemory::Fixed(1 << 30),
+                                _ => GpuMemory::Fixed(GPU_SIZE),
                             }),
                         );
                     }
                     if let GpuMemory::Fixed(bytes) = current {
-                        size(app, ui, &d.id, bytes, &help, label, |b| {
+                        size(app, ui, &d.id, bytes, &d.help, label, |b| {
                             Value::Gpu(b.map_or(GpuMemory::Default, GpuMemory::Fixed))
                         });
                     }
@@ -503,7 +488,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             let id = format!("{}#{i}", d.id);
                             let mut all = values.clone();
                             let current = values[i];
-                            number(app, ui, &id, current, &help, label, move |v| {
+                            number(app, ui, &id, current, &d.help, label, move |v| {
                                 all[i] = v;
                                 Ok(Value::Floats(all.clone()))
                             });
@@ -515,7 +500,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                 }
                 (Kind::List(n), Value::Floats(values)) => {
                     ui.end_row();
-                    list(app, ui, &d.id, *n, &values, &help, label);
+                    list(app, ui, &d.id, *n, &values, &d.help, label);
                 }
                 _ => {}
             }
@@ -524,12 +509,23 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
     if let Some(reason) = inactive {
         ui.label(RichText::new(format!("   {reason}")).small().weak());
     }
+    // A typed-text error for the field or one of its `id#index` parts,
+    // else a validation issue.
     let error = app
         .field_errors
         .iter()
-        .find(|(k, _)| **k == d.id || k.starts_with(&format!("{}#", d.id)))
-        .map(|(_, v)| v.clone())
-        .or_else(|| issues.get(&d.id).cloned());
+        .find(|(k, _)| {
+            k.strip_prefix(d.id.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+        })
+        .map(|(_, v)| v.as_str())
+        .or_else(|| {
+            let issues = app.effective.as_ref().err()?;
+            issues
+                .iter()
+                .find(|i| i.field == d.id)
+                .map(|i| i.message.as_str())
+        });
     if let Some(message) = error
         && inactive.is_none()
     {
@@ -608,15 +604,12 @@ fn list(
     if edit.changed {
         app.settings_view.text.insert(id.to_owned(), text.clone());
         match schema::parse_list(&text, count) {
-            Ok(values) => {
-                let _ = app.settings.set(&app.registries, id, Value::Floats(values));
-                app.field_errors.remove(id);
-            }
+            Ok(values) => set(app, id, Value::Floats(values)),
             Err(message) => {
                 app.field_errors.insert(id.to_owned(), message);
+                app.settings_changed();
             }
         }
-        app.settings_changed();
     }
     if response.lost_focus() && !app.field_errors.contains_key(id) {
         app.settings_view.text.remove(id);
@@ -630,16 +623,16 @@ fn reset_field(app: &mut VKrawApp, field: &str) {
         .iter()
         .find(|d| d.id == field)
         .map(|d| d.default.clone());
-    if let Some(default) = default {
-        let _ = app.settings.set(&app.registries, field, default);
-    }
     let prefix = format!("{field}#");
     app.settings_view
         .text
         .retain(|k, _| k != field && !k.starts_with(&prefix));
     app.field_errors
         .retain(|k, _| k != field && !k.starts_with(&prefix));
-    app.settings_changed();
+    match default {
+        Some(default) => set(app, field, default),
+        None => app.settings_changed(),
+    }
 }
 fn size(
     app: &mut VKrawApp,
@@ -668,16 +661,14 @@ fn size(
             Ok(0) => {
                 app.field_errors
                     .insert(id.to_owned(), "size must be positive".into());
+                app.settings_changed();
             }
-            Ok(n) => {
-                let _ = app.settings.set(&app.registries, id, make(Some(n as u64)));
-                app.field_errors.remove(id);
-            }
+            Ok(n) => set(app, id, make(Some(n as u64))),
             Err(e) => {
                 app.field_errors.insert(id.to_owned(), format!("{e:#}"));
+                app.settings_changed();
             }
         }
-        app.settings_changed();
     }
     if response.lost_focus() && !app.field_errors.contains_key(id) {
         app.settings_view.text.remove(id);
@@ -723,7 +714,6 @@ fn destination(app: &mut VKrawApp, ui: &mut Ui) {
                     let path = PathBuf::from(trimmed);
                     std::path::absolute(&path).unwrap_or(path)
                 });
-                app.session_dirty = true;
             }
             ui.data_mut(|d| d.insert_temp(id, text));
         });

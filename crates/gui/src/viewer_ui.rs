@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use vkraw_app::{
-    coordinator::{PreviewEvent, PreviewImage},
+    coordinator::PreviewImage,
     display::{self, Channels},
     persist::Geometry,
     queue::FrameId,
@@ -15,6 +15,17 @@ use vkraw_app::{
 };
 use vkraw_core::scheduling::Stage;
 
+/// Zoom bounds, in framebuffer pixels per image pixel. Fit never magnifies
+/// beyond `FIT_ZOOM_MAX`.
+const ZOOM_MAX: f32 = 64.;
+const ZOOM_MIN: f32 = 0.01;
+const FIT_ZOOM_MAX: f32 = 8.;
+/// Exponential zoom per wheel point and per dragged point.
+const WHEEL_ZOOM: f32 = 0.004;
+const DRAG_ZOOM: f32 = 0.01;
+/// Exposure (stops) and gamma per point dragged with E or Y held.
+const DRAG_EXPOSURE: f32 = 0.02;
+const DRAG_GAMMA: f32 = 0.01;
 pub fn id() -> ViewportId {
     ViewportId::from_hash_of("vkraw-viewer")
 }
@@ -49,7 +60,6 @@ pub struct ViewerShared {
     exposure_error: Option<String>,
     gamma_error: Option<String>,
     pub render_state: Option<egui_wgpu::RenderState>,
-    pub display_changed: bool,
     /// The image area (framebuffer pixels: left, top, right, bottom) and
     /// placement of the last drawn frame.
     pub last_layout: Option<([f32; 4], Placement)>,
@@ -65,6 +75,21 @@ pub struct ViewerShared {
     resize_window: bool,
     /// A resize requested by `resize_window` that has not landed yet.
     pending_fit: Option<PendingFit>,
+    /// What the viewer last drew, to repaint it only after a change.
+    shown: Option<Shown>,
+}
+/// What the viewer draws from state the main window can change; the viewer
+/// repaints itself for its own input.
+#[derive(PartialEq)]
+struct Shown {
+    title: String,
+    presentation: Presentation,
+    settings_error: Option<String>,
+    import_note: Option<String>,
+    batch_active: bool,
+    sequence: Option<vkraw_app::sequence::Key>,
+    display: display::Display,
+    view: (bool, f32, [f32; 2]),
 }
 /// Inner window sizes (points) before and as requested by a window fit.
 #[derive(Clone, Copy)]
@@ -94,7 +119,6 @@ impl ViewerShared {
             exposure_error: None,
             gamma_error: None,
             render_state: None,
-            display_changed: false,
             last_layout: None,
             step: 0,
             sequence: None,
@@ -103,6 +127,7 @@ impl ViewerShared {
             zoom_anchor: None,
             resize_window: false,
             pending_fit: None,
+            shown: None,
         };
         shared.sync_display_text();
         shared
@@ -157,19 +182,18 @@ impl ViewerShared {
         self.exposure_error = None;
         self.gamma_error = None;
     }
-    pub fn apply(&mut self, event: PreviewEvent) {
-        self.state.apply(event);
-    }
 }
 /// Show (or keep showing) the viewer; call every frame while it is open.
 pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
     let builder = {
         let mut s = shared.lock().unwrap();
+        let title = title(&s);
         let mut builder = ViewportBuilder::default()
-            .with_title(title(&s))
+            .with_title(&title)
             .with_min_inner_size([420., 300.])
             .with_drag_and_drop(true);
         if std::mem::take(&mut s.fresh) {
+            s.shown = None;
             match s.geometry {
                 Some(g) if g.width > 100. && g.height > 100. => {
                     // A size saved on a larger monitor would open off-screen.
@@ -182,11 +206,25 @@ pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
                 _ => builder = builder.with_inner_size([1000., 760.]),
             }
         }
+        let shown = Shown {
+            title,
+            presentation: s.state.presentation(s.processing_key),
+            settings_error: s.settings_error.clone(),
+            import_note: s.import_note.clone(),
+            batch_active: s.batch_active,
+            sequence: s.sequence.as_ref().map(|q| q.key.clone()),
+            display: s.state.display,
+            view: (s.fit, s.zoom, s.center),
+        };
+        if s.shown.as_ref() != Some(&shown) {
+            s.shown = Some(shown);
+            ctx.request_repaint_of(id());
+        }
         builder
     };
-    ctx.request_repaint_of(id());
     ctx.show_viewport_deferred(id(), builder, move |ctx, class| {
         let mut s = shared.lock().unwrap();
+        let saved = (s.state.display, s.geometry);
         s.native = class != egui::ViewportClass::Embedded;
         if class == egui::ViewportClass::Embedded {
             // Without native child windows the viewer is an inner window.
@@ -204,13 +242,13 @@ pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
             viewport(ctx, &mut s);
         }
         // Requests for the main window (queue steps, drops, display
-        // changes) are handled in its update, which input to this window
-        // alone does not run.
+        // changes to save) are handled in its update, which input to this
+        // window alone does not run.
         if s.step != 0
             || s.requested_frame.is_some()
             || !s.drops.is_empty()
             || s.close_requested
-            || s.display_changed
+            || (s.state.display, s.geometry) != saved
         {
             ctx.request_repaint_of(ViewportId::ROOT);
         }
@@ -277,7 +315,6 @@ fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
     }
     if geometry.is_some() && geometry != s.geometry {
         s.geometry = geometry;
-        s.display_changed = true;
     }
     if !drops.is_empty() {
         // Imported into the queue; the displayed frame does not change.
@@ -444,7 +481,6 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.state.display.exposure = e;
             s.exposure_text = format!("{e:+.2}");
             s.exposure_error = None;
-            s.display_changed = true;
         }
         let edit = crate::numeric::edit(
             ui,
@@ -458,13 +494,11 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         if edit.reset {
             s.state.display.exposure = 0.;
             s.sync_display_text();
-            s.display_changed = true;
         } else if edit.changed {
             match display::parse_exposure(&s.exposure_text) {
                 Ok(v) => {
                     s.state.display.exposure = v;
                     s.exposure_error = None;
-                    s.display_changed = true;
                 }
                 Err(e) => s.exposure_error = Some(e),
             }
@@ -474,13 +508,8 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         }
         ui.label("EV");
         ui.separator();
-        if ui
-            .checkbox(&mut s.state.display.tonescale, "tonescale")
-            .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.")
-            .changed()
-        {
-            s.display_changed = true;
-        }
+        ui.checkbox(&mut s.state.display.tonescale, "tonescale")
+            .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.");
         ui.separator();
         ui.label("Gamma").on_hover_text(
             "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
@@ -495,12 +524,10 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         if crate::settings_ui::reset_click(ui, &r) {
             s.state.display.gamma = display::GAMMA_DEFAULT;
             s.sync_display_text();
-            s.display_changed = true;
         } else if r.changed() {
             s.state.display.gamma = g;
             s.gamma_text = format!("{g:.2}");
             s.gamma_error = None;
-            s.display_changed = true;
         }
         let edit = crate::numeric::edit(
             ui,
@@ -514,13 +541,11 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         if edit.reset {
             s.state.display.gamma = display::GAMMA_DEFAULT;
             s.sync_display_text();
-            s.display_changed = true;
         } else if edit.changed {
             match display::parse_gamma(&s.gamma_text) {
                 Ok(v) => {
                     s.state.display.gamma = v;
                     s.gamma_error = None;
-                    s.display_changed = true;
                 }
                 Err(e) => s.gamma_error = Some(e),
             }
@@ -536,7 +561,6 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
                 .clicked()
             {
                 s.state.display.channels = c;
-                s.display_changed = true;
             }
         }
         if ui
@@ -546,7 +570,6 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         {
             s.state.display = display::Display::default();
             s.sync_display_text();
-            s.display_changed = true;
         }
     });
     for error in [&s.exposure_error, &s.gamma_error].into_iter().flatten() {
@@ -649,13 +672,11 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         } else {
             c
         };
-        s.display_changed = true;
     };
     ui.input(|i| {
         if i.modifiers.matches_exact(egui::Modifiers::SHIFT) && i.key_pressed(egui::Key::R) {
             s.state.display = display::Display::default();
             s.sync_display_text();
-            s.display_changed = true;
         }
         if i.modifiers
             .matches_exact(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
@@ -700,11 +721,11 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         }
         if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
             s.fit = false;
-            s.zoom = (s.zoom * 2.).min(64.);
+            s.zoom = (s.zoom * 2.).min(ZOOM_MAX);
         }
         if i.key_pressed(egui::Key::Minus) {
             s.fit = false;
-            s.zoom = (s.zoom / 2.).max(0.01);
+            s.zoom = (s.zoom / 2.).max(ZOOM_MIN);
         }
     });
 }
@@ -876,7 +897,9 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         // Toggling a differently sized snapshot must keep the live view's Fit.
         let reference = s.state.image().unwrap_or(&image);
         let (fit_w, fit_h) = (reference.view.width as f32, reference.view.height as f32);
-        s.zoom = ((right - left) / fit_w).min((bottom - top) / fit_h).min(8.);
+        s.zoom = ((right - left) / fit_w)
+            .min((bottom - top) / fit_h)
+            .min(FIT_ZOOM_MAX);
         s.center = [fit_w / 2., fit_h / 2.];
     }
     // Zoom to cursor and pan.
@@ -891,7 +914,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             s.center[1] + (p[1] - centre_px[1]) / s.zoom,
         ];
         let min = ((right - left) / w).min((bottom - top) / h).min(1.) / 4.;
-        s.zoom = (s.zoom * (scroll * 0.004).exp()).clamp(min, 64.);
+        s.zoom = (s.zoom * (scroll * WHEEL_ZOOM).exp()).clamp(min, ZOOM_MAX);
         s.center = [
             image_point[0] - (p[0] - centre_px[0]) / s.zoom,
             image_point[1] - (p[1] - centre_px[1]) / s.zoom,
@@ -917,14 +940,13 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         let dx = response.drag_delta().x;
         if dx != 0. {
             if hold_e {
-                s.state.display.exposure = (s.state.display.exposure + dx * 0.02)
+                s.state.display.exposure = (s.state.display.exposure + dx * DRAG_EXPOSURE)
                     .clamp(display::EXPOSURE_MIN, display::EXPOSURE_MAX);
             } else {
-                s.state.display.gamma = (s.state.display.gamma + dx * 0.01)
+                s.state.display.gamma = (s.state.display.gamma + dx * DRAG_GAMMA)
                     .clamp(display::GAMMA_MIN, display::GAMMA_MAX);
             }
             s.sync_display_text();
-            s.display_changed = true;
         }
     }
     // Any other left drag pans, with or without Alt; so does a middle drag
@@ -951,7 +973,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
                 s.center[1] + (anchor[1] - centre_px[1]) / s.zoom,
             ];
             let min = ((right - left) / w).min((bottom - top) / h).min(1.) / 4.;
-            s.zoom = (s.zoom * (amount * 0.01).exp()).clamp(min, 64.);
+            s.zoom = (s.zoom * (amount * DRAG_ZOOM).exp()).clamp(min, ZOOM_MAX);
             s.center = [
                 image_point[0] - (anchor[0] - centre_px[0]) / s.zoom,
                 image_point[1] - (anchor[1] - centre_px[1]) / s.zoom,
