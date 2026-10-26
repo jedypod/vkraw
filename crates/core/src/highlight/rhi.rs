@@ -13,14 +13,19 @@
 //! never goes below its measurement: a clipped sample only underestimates the
 //! scene, and predictions below it (from MIN or ratio donors across a sharp
 //! color edge) darkened clip edges into a Bayer-aliased line.
+//!
+//! X-Trans sensors use the same model with their own MIN, graph and lattice
+//! coordinates, a tile notch on MIN and a measured saturation plateau for the
+//! blend (see [`xtrans`]).
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
     image::{self, CfaImage, CfaKind, Linear, RgbImage},
-    laplacian::{self, Hierarchy, Row},
+    laplacian::{self, Hierarchy, Row, SLOTS},
 };
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
+mod xtrans;
 
 /// Where each capped solve starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +233,7 @@ impl HighlightReconstruction for Rhi {
         "RHI"
     }
     fn description(&self) -> &'static str {
-        "Ratio harmonic infill: restores clipped Bayer samples from unclipped neighbors before demosaicing."
+        "Ratio harmonic infill: restores clipped Bayer and X-Trans samples from unclipped neighbors before demosaicing."
     }
     fn settings(&self) -> &'static [crate::backend::Setting] {
         &SETTINGS
@@ -264,6 +269,9 @@ impl HighlightReconstruction for Rhi {
         settings.validate()?;
         Ok(std::sync::Arc::new(Rhi { settings }))
     }
+    fn supports(&self, kind: CfaKind) -> bool {
+        matches!(kind, CfaKind::Bayer | CfaKind::XTrans)
+    }
     fn requirements(&self) -> Requirements {
         // Compact graphs are image-wide. Never tile: a crop changes their
         // boundary conditions, global initialization and capped solution.
@@ -277,7 +285,7 @@ impl HighlightReconstruction for Rhi {
         }
     }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        anyhow::bail!("rhi requires linear Bayer input before demosaicing")
+        anyhow::bail!("rhi requires linear CFA input before demosaicing")
     }
     fn apply_bayer(
         &self,
@@ -294,11 +302,29 @@ impl HighlightReconstruction for Rhi {
         image: &mut CfaImage<Linear>,
         area: image::Rect,
         clipping: [f32; 3],
-        _: [f32; 3],
+        gains: [f32; 3],
         backend: &dyn ComputeBackend,
     ) -> Result<bool> {
-        restore(image, area, clipping, backend, self.settings)?;
-        Ok(true)
+        Ok(self
+            .apply_cfa_within(image, area, clipping, gains, backend)?
+            .is_some())
+    }
+    fn apply_cfa_within(
+        &self,
+        image: &mut CfaImage<Linear>,
+        area: image::Rect,
+        clipping: [f32; 3],
+        _: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        let xtrans = image.pattern.kind() == CfaKind::XTrans;
+        let levels = restore(image, area, clipping, backend, self.settings)?;
+        // Where each X-Trans colour's blend ends; Bayer ends at the references.
+        Ok(Some(if xtrans {
+            vec![("highlight-saturation".into(), format!("{levels:?}"))]
+        } else {
+            Vec::new()
+        }))
     }
     fn measures_scratch(&self) -> bool {
         true
@@ -366,8 +392,10 @@ struct View<'a> {
     top: usize,
     w: usize,
     h: usize,
-    /// Color of each lower-left phase, `phase[y & 1][x & 1]`.
+    /// Color of each lower-left phase, `phase[y & 1][x & 1]` (Bayer).
     phase: [[usize; 2]; 2],
+    /// X-Trans: color of each lower-left tile phase, `[y % 6][x % 6]`.
+    xtrans: Option<[[u8; 6]; 6]>,
 }
 impl<'a> View<'a> {
     fn new(image: &'a CfaImage<Linear>, area: image::Rect) -> Self {
@@ -382,6 +410,12 @@ impl<'a> View<'a> {
             // Storage row top + h - 1 - y has parity (top + h - 1) ^ y.
             phase: std::array::from_fn(|y| {
                 std::array::from_fn(|x| image.pattern.channel(left + x, ((top + h - 1) & 1) ^ y))
+            }),
+            // Storage row top + h - 1 - y; + 6 keeps it nonnegative mod 6.
+            xtrans: (image.pattern.kind() == CfaKind::XTrans).then(|| {
+                std::array::from_fn(|y| {
+                    std::array::from_fn(|x| image.pattern.channel(left + x, top + h + 5 - y) as u8)
+                })
             }),
         }
     }
@@ -401,7 +435,10 @@ impl View<'_> {
         self.raw[self.pixel(x, y)]
     }
     fn color(&self, x: usize, y: usize) -> usize {
-        self.phase[y & 1][x & 1]
+        match &self.xtrans {
+            Some(t) => usize::from(t[y % 6][x % 6]),
+            None => self.phase[y & 1][x & 1],
+        }
     }
     fn neighbor(&self, x: usize, y: usize, dx: isize, dy: isize) -> Option<(usize, usize)> {
         let xx = x.checked_add_signed(dx)?;
@@ -409,6 +446,9 @@ impl View<'_> {
         (xx < self.w && yy < self.h).then_some((xx, yy))
     }
     fn minimum(&self, x: usize, y: usize) -> f32 {
+        if self.xtrans.is_some() {
+            return xtrans::minimum(self, x, y);
+        }
         // Same-phase interpolation: at integer photosites weights are only
         // 0, 1/2 or 1/4. Averaging the two aligned greens is intentional.
         // Clamp within each lattice; reflecting arbitrary pixels changes CFA.
@@ -454,6 +494,12 @@ impl View<'_> {
     /// MIN for one lower-left row, `x` in `x0..x0 + out.len()`. Interior sites
     /// need no lattice clamps; their sums keep `minimum`'s operand order.
     fn minimum_row(&self, y: usize, x0: usize, out: &mut [f32]) {
+        if self.xtrans.is_some() {
+            for (i, out) in out.iter_mut().enumerate() {
+                *out = xtrans::minimum(self, x0 + i, y);
+            }
+            return;
+        }
         let interior_y = y > 0 && y + 1 < self.h;
         let (prev, row, next) = if interior_y {
             let row = |y: usize| &self.raw[self.pixel(0, y)..][..self.w];
@@ -592,15 +638,44 @@ impl Minimum {
 /// One color field's sites inside its repair window, in lower-left scan order.
 struct Lattice {
     green: bool,
+    color: usize,
     window: Rect,
-    /// First lattice column/row inside the window (red/blue only).
+    /// First lattice column/row inside the window (Bayer red/blue only).
     origin: [usize; 2],
     pitch: usize,
     rows: usize,
+    xtrans: Option<XTransLattice>,
+}
+/// X-Trans: compact index rows are window rows; within a row, each tile
+/// holds `per_row` slots, one per site of the colour in that tile row.
+struct XTransLattice {
+    /// Tile-aligned lower-left `x` of the first index column.
+    base: usize,
+    per_row: usize,
+    rank: [u8; 36],
+    steps: xtrans::Steps,
 }
 impl Lattice {
-    fn new(v: &View<'_>, color: usize, window: Rect) -> Self {
+    fn new(v: &View<'_>, color: usize, window: Rect, tables: Option<&xtrans::Tables>) -> Self {
         let green = color == 1;
+        if let Some(t) = tables {
+            let base = window.x[0] - window.x[0] % 6;
+            let per_row = t.per_row[color];
+            return Self {
+                green,
+                color,
+                window,
+                origin: [window.x[0], window.y[0]],
+                pitch: ((window.x[1] - base) / 6 + 1) * per_row,
+                rows: window.height(),
+                xtrans: Some(XTransLattice {
+                    base,
+                    per_row,
+                    rank: t.rank[color],
+                    steps: t.steps[color],
+                }),
+            };
+        }
         let (sx, sy) = (0..2)
             .flat_map(|y| (0..2).map(move |x| (x, y)))
             .find(|&(x, y)| v.color(x, y) == color)
@@ -617,24 +692,30 @@ impl Lattice {
         };
         Self {
             green,
+            color,
             window,
             origin,
             pitch,
             rows,
+            xtrans: None,
         }
     }
+    /// Index of a site of this colour, or None outside the window.
     fn slot(&self, x: usize, y: usize) -> Option<usize> {
         if !self.window.contains(x, y) {
             return None;
         }
-        let row = if self.green {
+        let row = if self.green || self.xtrans.is_some() {
             y - self.window.y[0]
         } else {
             (y - self.origin[1]) / 2
         };
-        Some(row * self.pitch + self.column(x))
+        Some(row * self.pitch + self.column(x, y))
     }
-    fn column(&self, x: usize) -> usize {
+    fn column(&self, x: usize, y: usize) -> usize {
+        if let Some(t) = &self.xtrans {
+            return (x - t.base) / 6 * t.per_row + usize::from(t.rank[(y % 6) * 6 + x % 6]);
+        }
         (x - if self.green {
             self.window.x[0]
         } else {
@@ -643,21 +724,43 @@ impl Lattice {
     }
     /// The lower-left `y` of lattice row `row`; rows ascend in `y`.
     fn y(&self, row: usize) -> usize {
-        if self.green {
+        if self.green || self.xtrans.is_some() {
             self.window.y[0] + row
         } else {
             self.origin[1] + 2 * row
         }
     }
     /// This field's sites on lower-left row `y`, ascending.
-    fn xs(&self, v: &View<'_>, y: usize) -> std::iter::StepBy<std::ops::RangeInclusive<usize>> {
-        let start = if self.green {
+    fn xs<'a>(&'a self, v: &'a View<'_>, y: usize) -> impl Iterator<Item = usize> + 'a {
+        let (start, step) = if self.xtrans.is_some() {
+            (self.window.x[0], 1)
+        } else if self.green {
             let phase = usize::from(v.color(0, y) != 1);
-            self.window.x[0] + ((self.window.x[0] & 1) ^ phase)
+            (self.window.x[0] + ((self.window.x[0] & 1) ^ phase), 2)
         } else {
-            self.origin[0]
+            (self.origin[0], 2)
         };
-        (start..=self.window.x[1]).step_by(2)
+        let all = self.xtrans.is_none();
+        (start..=self.window.x[1])
+            .step_by(step)
+            .filter(move |&x| all || v.color(x, y) == self.color)
+    }
+    /// Neighbor steps of a site, by slot.
+    fn steps<const N: usize>(&self, x: usize, y: usize) -> [Option<(isize, isize)>; N] {
+        match &self.xtrans {
+            Some(t) => {
+                let steps = &t.steps[(y % 6) * 6 + x % 6];
+                std::array::from_fn(|k| steps[k])
+            }
+            None => {
+                let steps = if self.green {
+                    [(-1, -1), (1, -1), (-1, 1), (1, 1)]
+                } else {
+                    [(-2, 0), (2, 0), (0, -2), (0, 2)]
+                };
+                std::array::from_fn(|k| steps.get(k).copied())
+            }
+        }
     }
 }
 
@@ -672,17 +775,19 @@ struct Field {
     exact: Vec<(usize, f32)>,
 }
 
+/// Repair `image` in place. Returns where each colour's blend ends: the
+/// references, or on X-Trans the measured saturation plateaus.
 fn restore(
     image: &mut CfaImage<Linear>,
     area: image::Rect,
     clipping: [f32; 3],
     backend: &dyn ComputeBackend,
     settings: Settings,
-) -> Result<()> {
+) -> Result<[f32; 3]> {
     settings.validate()?;
     ensure!(
-        image.pattern.kind() == CfaKind::Bayer,
-        "rhi needs a Bayer sensor"
+        matches!(image.pattern.kind(), CfaKind::Bayer | CfaKind::XTrans),
+        "rhi needs a Bayer or X-Trans sensor"
     );
     ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
@@ -692,10 +797,17 @@ fn restore(
     let clips = clipping;
     let thresholds = clips.map(|v| START * v);
     let view = View::new(image, area);
-    let clipped = summarize(&view, thresholds);
+    let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
+    // X-Trans: end the blend at each colour's measured saturation plateau.
+    let (clipped, highs) = if tables.is_some() {
+        let saturation = xtrans::summarize(&view, thresholds, clips);
+        (saturation.clipped, saturation.levels(clips))
+    } else {
+        (summarize(&view, thresholds), clips)
+    };
     // Cheap no-op: do not allocate guide/maps for ordinary unclipped frames.
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
-        return Ok(());
+        return Ok(highs);
     };
     let (w, h) = (view.w, view.h);
     let windows = clipped.map(|c| c.extent.map(|r| r.grow(REACH, w, h)));
@@ -707,13 +819,19 @@ fn restore(
     } else {
         REACH
     };
-    let minimum = Minimum::new(&view, union.grow(reach, w, h));
+    let mut minimum = Minimum::new(&view, union.grow(reach, w, h));
+    if tables.is_some() {
+        xtrans::notch(&view, &mut minimum, thresholds);
+    }
     // MIN for the prediction only; graph, guide and donors keep plain MIN.
     let predict = dome(&view, &minimum, thresholds, settings, backend)?;
     let budget = settings.budget();
     let field = |view: &View<'_>, color: usize| -> Result<Option<Field>> {
-        windows[color].map_or(Ok(None), |window| {
-            assemble(view, &minimum, thresholds, color, settings, window)
+        windows[color].map_or(Ok(None), |window| match &tables {
+            Some(t) => {
+                assemble::<SLOTS>(view, &minimum, thresholds, color, settings, window, Some(t))
+            }
+            None => assemble::<4>(view, &minimum, thresholds, color, settings, window, None),
         })
     };
     // Color fields are independent: each reads and writes only its own
@@ -743,7 +861,7 @@ fn restore(
                 &f,
                 &ratios,
                 thresholds,
-                clips,
+                highs,
             )?;
             let raw = image.plane.data_mut();
             for (p, v) in repaired {
@@ -752,7 +870,7 @@ fn restore(
         }
         pending = assembled?;
     }
-    Ok(())
+    Ok(highs)
 }
 
 /// Each solved photosite's storage index and repaired value.
@@ -763,13 +881,16 @@ fn repair(
     field: &Field,
     ratios: &[f32],
     thresholds: [f32; 3],
-    clips: [f32; 3],
+    ceilings: [f32; 3],
 ) -> Result<Vec<(usize, f32)>> {
     ensure!(
         ratios.len() == field.pixels.len(),
         "invalid rhi solve length"
     );
-    let (low, high) = (thresholds[field.color], clips[field.color]);
+    let low = thresholds[field.color];
+    // Where the blend ends: Bayer, the reference; X-Trans, the measured
+    // plateau, kept above the threshold.
+    let high = ceilings[field.color].max(low + 1e-3 * low);
     let solved: Vec<(usize, f32)> = field
         .pixels
         .iter()
@@ -796,16 +917,23 @@ fn repair(
     Ok(solved.into_iter().map(|(p, _)| p).zip(results).collect())
 }
 
-fn assemble(
+/// One color field's graph and solve. `N` neighbor slots: 4 for Bayer's
+/// structured lattices, [`SLOTS`] for X-Trans (`tables`).
+fn assemble<const N: usize>(
     v: &View<'_>,
     minimum: &Minimum,
     thresholds: [f32; 3],
     color: usize,
     settings: Settings,
     window: Rect,
+    tables: Option<&xtrans::Tables>,
 ) -> Result<Option<Field>> {
+    ensure!(
+        N == if tables.is_some() { SLOTS } else { 4 },
+        "rhi field slot count does not match its sensor"
+    );
     let edge_floor = settings.edge_floor;
-    let lattice = Lattice::new(v, color, window);
+    let lattice = Lattice::new(v, color, window, tables);
     let green = lattice.green;
     // Fixed donors -2, unknown candidates -1, visited -4, absent -3.
     // Rows classify independently; candidates keep lower-left scan order.
@@ -821,7 +949,7 @@ fn assemble(
                 if s < 0. || minimum.at(x, y) <= MINIMUM {
                     continue;
                 }
-                let slot = &mut slots[lattice.column(x)];
+                let slot = &mut slots[lattice.column(x, y)];
                 if s <= thresholds[color] {
                     *slot = -2;
                 } else {
@@ -832,14 +960,9 @@ fn assemble(
             found
         })
         .collect();
-    let steps = if green {
-        [(-1, -1), (1, -1), (-1, 1), (1, 1)]
-    } else {
-        [(-2, 0), (2, 0), (0, -2), (0, 2)]
-    };
     let neighbors = |x: usize, y: usize| {
-        steps.map(|(dx, dy)| {
-            v.neighbor(x, y, dx, dy)
+        lattice.steps::<N>(x, y).map(|d| {
+            d.and_then(|(dx, dy)| v.neighbor(x, y, dx, dy))
                 .and_then(|(xx, yy)| Some((xx, yy, lattice.slot(xx, yy)?)))
         })
     };
@@ -890,7 +1013,9 @@ fn assemble(
     let coords: Vec<[i32; 2]> = points
         .iter()
         .map(|&(x, y)| {
-            if green {
+            if lattice.xtrans.is_some() {
+                xtrans::coordinate(green, x, y)
+            } else if green {
                 [(x + y) as i32 / 2, (x as i32 - y as i32 + v.h as i32) / 2]
             } else {
                 [(x / 2) as i32, (y / 2) as i32]
@@ -909,20 +1034,20 @@ fn assemble(
     let guides: Vec<f32> = points.par_iter().map(|&(x, y)| guide(x, y)).collect();
     // Rows are independent. Each symmetric edge is evaluated from both ends:
     // (a-b)^2 == (b-a)^2 exactly, so both rows receive identical weights.
-    struct Assembled {
-        row: Row,
+    struct Assembled<const N: usize> {
+        row: Row<N>,
         rhs: f32,
-        ratios: [f32; 4],
+        ratios: [f32; N],
         contacts: usize,
     }
-    let rows: Vec<Assembled> = points
+    let rows: Vec<Assembled<N>> = points
         .par_iter()
         .enumerate()
         .map(|(i, &(x, y))| {
             let mut a = Assembled {
                 row: Row::default(),
                 rhs: 0.,
-                ratios: [0.; 4],
+                ratios: [0.; N],
                 contacts: 0,
             };
             for (k, neighbor) in neighbors(x, y).into_iter().enumerate() {
@@ -975,7 +1100,7 @@ fn assemble(
         }
     }
     let rhs: Vec<f32> = rows.iter().map(|a| a.rhs).collect();
-    let rows: Vec<Row> = rows.into_iter().map(|a| a.row).collect();
+    let rows: Vec<Row<N>> = rows.into_iter().map(|a| a.row).collect();
     let initial = (mean / contacts as f64) as f32;
     let component_start = |c: usize| {
         let (sum, count) = sums[c];
@@ -1041,7 +1166,7 @@ fn assemble(
                 kept.iter().map(|&i| rhs[i]).collect(),
             )
         };
-        let mut system = Hierarchy::new(rows, coords, rhs, initial, scale)?;
+        let mut system = Hierarchy::from_rows(rows, coords, rhs, initial, scale)?;
         if settings.start == Start::Component {
             let mut start = Vec::with_capacity(kept.len());
             for (c, range) in components.iter().enumerate() {
@@ -1067,14 +1192,18 @@ fn assemble(
 
 /// Exact solve of one small component: rows `range` of the field, whose
 /// columns all lie inside it. Double-precision Cholesky of its SPD matrix.
-fn solve_dense(rows: &[Row], rhs: &[f32], range: std::ops::Range<usize>) -> Result<Vec<f32>> {
+fn solve_dense<const N: usize>(
+    rows: &[Row<N>],
+    rhs: &[f32],
+    range: std::ops::Range<usize>,
+) -> Result<Vec<f32>> {
     let n = range.len();
     let base = range.start;
     let mut a = vec![0f64; n * n];
     let mut b: Vec<f64> = rhs[range.clone()].iter().map(|&v| f64::from(v)).collect();
     for (i, row) in rows[range].iter().enumerate() {
         a[i * n + i] = f64::from(row.diagonal);
-        for k in 0..4 {
+        for k in 0..N {
             let c = row.column[k];
             if c >= 0 {
                 let j = c as usize - base;
@@ -1322,8 +1451,8 @@ pub(crate) fn scratch_bytes(
     settings: Settings,
 ) -> Result<usize> {
     ensure!(
-        image.pattern.kind() == CfaKind::Bayer,
-        "rhi needs a Bayer sensor"
+        matches!(image.pattern.kind(), CfaKind::Bayer | CfaKind::XTrans),
+        "rhi needs a Bayer or X-Trans sensor"
     );
     ensure!(
         clipping.iter().all(|v| v.is_finite() && *v > 0.),
@@ -1331,6 +1460,7 @@ pub(crate) fn scratch_bytes(
     );
     area.validate(image.size())?;
     let view = View::new(image, area);
+    let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
     let (w, h) = (view.w, view.h);
     let clipped = summarize(&view, clipping.map(|v| START * v));
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
@@ -1350,7 +1480,14 @@ pub(crate) fn scratch_bytes(
         let window = extent.grow(REACH, w, h);
         // Lattice bounding box: red/blue halve both axes; green's rotated
         // coordinates span half the window's width plus height on each axis.
-        let (mut lw, mut lh) = if c == 1 {
+        // X-Trans: red/blue (x/2, y/2), green (x, y).
+        let (mut lw, mut lh) = if tables.is_some() {
+            if c == 1 {
+                (window.width(), window.height())
+            } else {
+                (window.width() / 2 + 2, window.height() / 2 + 2)
+            }
+        } else if c == 1 {
             let span = (window.width() + window.height()).div_ceil(2) + 1;
             (span, span)
         } else {
@@ -1375,10 +1512,20 @@ pub(crate) fn scratch_bytes(
         } else {
             window.height().div_ceil(2)
         };
-        let index = window.width().div_ceil(2) * rows * 4;
+        // X-Trans: window rows of `per_row` slots per tile. Its rows carry 8
+        // slots: hierarchy rows store 32 more bytes, and assembly's rows,
+        // contact ratios and their copies 80 more per unknown.
+        let (index, per_level, per_unknown) = match &tables {
+            Some(t) => {
+                let base = window.x[0] - window.x[0] % 6;
+                let pitch = ((window.x[1] - base) / 6 + 1) * t.per_row[c];
+                (window.height() * pitch * 4, 112, 272)
+            }
+            None => (window.width().div_ceil(2) * rows * 4, 80, 192),
+        };
         fields[c] = levels
-            .checked_mul(80)
-            .and_then(|v| v.checked_add(u.checked_mul(192 + start)?))
+            .checked_mul(per_level)
+            .and_then(|v| v.checked_add(u.checked_mul(per_unknown + start)?))
             .and_then(|v| v.checked_add(grid))
             .and_then(|v| v.checked_add(index))
             .context("rhi scratch overflow")?;
@@ -1419,6 +1566,15 @@ pub(crate) fn scratch_bytes(
             .checked_add(area * 4)
             .context("rhi scratch overflow")?;
     }
+    if tables.is_some() {
+        // The notch runs before the dome and fields: five f32 buffers over
+        // its context, the window grown by the notch's reach.
+        let context = window.grow(xtrans::NOTCH_REACH, w, h);
+        let notch = (context.width() * context.height())
+            .checked_mul(20)
+            .context("rhi scratch overflow")?;
+        solve = solve.max(notch);
+    }
     let exact = rayon::current_num_threads()
         .checked_mul(settings.exact_max * settings.exact_max * 8)
         .context("rhi scratch overflow")?;
@@ -1433,8 +1589,14 @@ pub(crate) fn scratch_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{BayerPattern, Plane, Size};
-    fn sparse(size: Size, pattern: BayerPattern) -> CfaImage<Linear> {
+    use crate::image::{BayerPattern, CfaPattern, Plane, Size, XTransPattern};
+    const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
+    /// The Fujifilm layout seen from each of its 36 tile phases.
+    fn xtrans_layouts() -> Vec<XTransPattern> {
+        let fuji = XTransPattern::from_name(FUJI).unwrap();
+        (0..36).map(|p| fuji.shifted(p % 6, p / 6)).collect()
+    }
+    fn sparse(size: Size, pattern: impl Into<CfaPattern>) -> CfaImage<Linear> {
         CfaImage::<Linear>::new(
             Plane::from_fn(size, |x, y| if x % 31 < 5 && y % 29 < 5 { 1. } else { 0.5 }),
             pattern,
@@ -1489,32 +1651,91 @@ mod tests {
         }
     }
     /// MIN, each field's phase index and its hierarchy at the documented
-    /// per-row costs, for the two largest fields.
+    /// per-row costs, for the two largest fields (X-Trans: or the notch).
     fn resident(image: &CfaImage<Linear>) -> usize {
         let view = View::new(image, image::Rect::full(image.size()));
+        let tables = view
+            .xtrans
+            .as_ref()
+            .map(|c| xtrans::Tables::new(c).unwrap());
         let full = Rect {
             x: [0, view.w - 1],
             y: [0, view.h - 1],
         };
         let minimum = Minimum::new(&view, full);
+        let (per_level, per_unknown) = if tables.is_some() {
+            (112, 272)
+        } else {
+            (80, 192)
+        };
         let mut fields: Vec<usize> = (0..3)
             .map(|color| {
-                let Some(field) =
-                    assemble(&view, &minimum, [0.96; 3], color, Settings::ORIGINAL, full).unwrap()
-                else {
+                let settings = Settings::ORIGINAL;
+                let field = match &tables {
+                    Some(t) => assemble::<SLOTS>(
+                        &view,
+                        &minimum,
+                        [0.96; 3],
+                        color,
+                        settings,
+                        full,
+                        Some(t),
+                    ),
+                    None => assemble::<4>(&view, &minimum, [0.96; 3], color, settings, full, None),
+                };
+                let Some(field) = field.unwrap() else {
                     return 0;
                 };
-                let lattice = Lattice::new(&view, color, full);
+                let lattice = Lattice::new(&view, color, full, tables.as_ref());
                 let h = field.system.as_ref().unwrap();
-                80 * h.rows() + 192 * h.rhs.len() + 4 * lattice.pitch * lattice.rows
+                per_level * h.rows() + per_unknown * h.rhs.len() + 4 * lattice.pitch * lattice.rows
             })
             .collect();
         fields.sort_unstable();
-        4 * view.w * view.h + fields[1] + fields[2]
+        let notch = if tables.is_some() {
+            20 * view.w * view.h
+        } else {
+            0
+        };
+        4 * view.w * view.h + (fields[1] + fields[2]).max(notch)
+    }
+    #[test]
+    fn xtrans_admission_bounds_resident_storage() {
+        let size = Size::new(513, 389).unwrap();
+        for layout in xtrans_layouts().into_iter().step_by(7) {
+            let sparse = sparse(size, layout);
+            let bound = scratch_bytes(
+                &sparse,
+                image::Rect::full(size),
+                [1.; 3],
+                Settings::ORIGINAL,
+            )
+            .unwrap();
+            assert!(resident(&sparse) < bound);
+            let block = CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| {
+                    if (100..400).contains(&x) && (80..300).contains(&y) {
+                        1.
+                    } else {
+                        0.5
+                    }
+                }),
+                layout,
+            )
+            .unwrap();
+            let bound = scratch_bytes(&block, image::Rect::full(size), [1.; 3], Settings::ORIGINAL)
+                .unwrap();
+            let resident = resident(&block);
+            assert!(
+                resident < bound && bound < 3 * resident,
+                "{resident} {bound}"
+            );
+        }
     }
     /// Colored, varying background; many small clipped lights of different
     /// colors and one large one.
-    fn lights(size: Size, pattern: BayerPattern) -> CfaImage<Linear> {
+    fn lights(size: Size, pattern: impl Into<CfaPattern>) -> CfaImage<Linear> {
+        let pattern = pattern.into();
         CfaImage::<Linear>::new(
             Plane::from_fn(size, |x, y| {
                 let c = pattern.channel(x, y);
@@ -1739,15 +1960,24 @@ mod tests {
                 let windowed = Minimum::new(&view, union.unwrap().grow(REACH, w, h));
                 for (color, clipped) in clipped.iter().enumerate() {
                     let window = clipped.extent.unwrap().grow(REACH, w, h);
-                    let a = assemble(&view, &dense, thresholds, color, Settings::ORIGINAL, full)
-                        .unwrap();
-                    let b = assemble(
+                    let a = assemble::<4>(
+                        &view,
+                        &dense,
+                        thresholds,
+                        color,
+                        Settings::ORIGINAL,
+                        full,
+                        None,
+                    )
+                    .unwrap();
+                    let b = assemble::<4>(
                         &view,
                         &windowed,
                         thresholds,
                         color,
                         Settings::ORIGINAL,
                         window,
+                        None,
                     )
                     .unwrap();
                     let (Some(a), Some(b)) = (a, b) else {
@@ -1761,6 +1991,123 @@ mod tests {
                     assert_eq!(bits(&a.rhs), bits(&b.rhs));
                     assert_eq!(a.column, b.column);
                     assert_eq!(a.initial.to_bits(), b.initial.to_bits());
+                }
+            }
+        }
+    }
+    #[test]
+    fn xtrans_repairs_at_every_tile_phase_and_odd_border() {
+        for (i, layout) in xtrans_layouts().into_iter().enumerate() {
+            // Odd and even sizes; lights touch every border.
+            let size = Size::new(150 + i % 2, 101 + (i / 6) % 2).unwrap();
+            let image = lights(size, layout);
+            let out = develop(&image, Settings::DEFAULT);
+            let mut raised = 0;
+            for (a, b) in image.samples().iter().zip(&out) {
+                assert!(b.is_finite() && b >= a, "{i}: {a} {b}");
+                if *a <= 0.96 {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{i}");
+                }
+                raised += usize::from(*b > 1.01);
+            }
+            assert!(raised > 1000, "{i}: {raised}");
+            // Exact regions and a converged solve agree.
+            if i % 6 == 0 {
+                let converged = develop(&image, CONVERGED);
+                let exact = develop(
+                    &image,
+                    Settings {
+                        exact_max: 4096,
+                        ..Settings::ORIGINAL
+                    },
+                );
+                assert!(relative(&exact, &converged) < 1e-4, "{i}");
+            }
+        }
+    }
+    #[test]
+    fn small_xtrans_frames_repair_without_reading_outside() {
+        // Narrower than the notch's reach and the graph's window.
+        for layout in xtrans_layouts().into_iter().step_by(5) {
+            for (w, h) in [(6, 6), (7, 9), (13, 11), (19, 23), (40, 7)] {
+                let image = lights(Size::new(w, h).unwrap(), layout);
+                let out = develop(&image, Settings::DEFAULT);
+                for (a, b) in image.samples().iter().zip(&out) {
+                    assert!(b.is_finite() && b >= a, "{w}x{h}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn xtrans_windowed_fields_match_full_frame_evaluation() {
+        for (i, layout) in xtrans_layouts().into_iter().enumerate() {
+            let (w, h) = (61 + i % 2, 47 + (i / 6) % 2);
+            let size = Size::new(w, h).unwrap();
+            let image = CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| {
+                    let r = (x * 7 + y * 13) % 17;
+                    if (w / 3..w * 2 / 3).contains(&x) && (h / 4..h * 3 / 4).contains(&y) {
+                        1.2 - 0.01 * r as f32
+                    } else {
+                        0.05 * r as f32 - 0.1
+                    }
+                }),
+                layout,
+            )
+            .unwrap();
+            let view = View::new(&image, image::Rect::full(size));
+            let tables = xtrans::Tables::new(view.xtrans.as_ref().unwrap()).unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(view.color(x, y), layout.channel(x, h - 1 - y), "{i}");
+                }
+            }
+            let full = Rect {
+                x: [0, w - 1],
+                y: [0, h - 1],
+            };
+            let dense = Minimum::new(&view, full);
+            let thresholds = [0.96; 3];
+            let clipped = summarize(&view, thresholds);
+            let union = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union);
+            let windowed = Minimum::new(&view, union.unwrap().grow(REACH, w, h));
+            for (color, clipped) in clipped.iter().enumerate() {
+                let window = clipped.extent.unwrap().grow(REACH, w, h);
+                let field = |minimum: &Minimum, window: Rect| {
+                    assemble::<SLOTS>(
+                        &view,
+                        minimum,
+                        thresholds,
+                        color,
+                        Settings::ORIGINAL,
+                        window,
+                        Some(&tables),
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
+                let (a, b) = (field(&dense, full), field(&windowed, window));
+                assert_eq!(a.pixels, b.pixels, "{i}");
+                let (a, b) = (a.system.unwrap(), b.system.unwrap());
+                assert!(a.directional());
+                assert_eq!(a.offsets, b.offsets);
+                let bits = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&a.diagonal), bits(&b.diagonal));
+                assert_eq!(bits(&a.rhs), bits(&b.rhs));
+                assert_eq!(a.column, b.column);
+                assert_eq!(a.column_hi, b.column_hi);
+                // Symmetric: every fine edge appears from both ends with
+                // the same weight.
+                let n = a.offsets[1];
+                for i in 0..n {
+                    for k in 0..SLOTS {
+                        let (j, wt) = a.slot(i, k);
+                        if j >= 0 {
+                            let back = (0..SLOTS).find(|&kk| a.slot(j as usize, kk).0 == i as i32);
+                            let back = back.expect("edge seen from both ends");
+                            assert_eq!(a.slot(j as usize, back).1.to_bits(), wt.to_bits());
+                        }
+                    }
                 }
             }
         }

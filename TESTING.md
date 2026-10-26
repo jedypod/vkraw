@@ -163,7 +163,8 @@ python3 -B -m unittest discover -s .github/scripts -p 'test_release.py' -v
 ## RHI highlight reconstruction
 
 ```
-cargo test -p vkraw-core --test rhi --test rhi_pipeline
+cargo test -p vkraw-core --test rhi --test rhi_pipeline --test rhi_memory
+cargo test -p vkraw-core --lib -- rhi laplacian
 cargo test -p vkraw
 VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test rhi -- --nocapture
 ```
@@ -179,6 +180,34 @@ Internal tests check that windowed MIN and field assembly match full-frame evalu
 bit for bit, bound sparse disconnected graph hierarchies and exercise reservation
 growth while other frames finish. CLI tests cover completion averages and failures.
 Camera verification tools/captures and timing logs stay under `ai`, outside Git.
+
+X-Trans: the layout tables are checked at all 36 tile phases of all eight
+orientations (injective lattice coordinates, every same-colour neighbour within
+the graph radius in the slot of its distinct king step, symmetric relation,
+unique compact columns) and malformed layouts are refused. Repairs run at every
+tile phase on odd and even sizes with lights on every border and on frames
+smaller than the notch's reach; measured samples stay bit-identical, repairs
+never lower a sample, and exact regions agree with a converged solve. Windowed
+X-Trans fields match full-frame assembly bit for bit and are symmetric. The
+directional Laplacian solves a king-lattice ramp and keeps coarse edges king
+moves, and with random conductances its coarse matrices are exactly symmetric.
+The tile notch removes a small tile pattern, keeps texture larger than its
+0.01-stop clamp, ignores zero MIN and equals a whole-frame notch where MIN is
+read; the saturation ceiling finds a plateau below the reference despite a hot
+pixel or a sparse tail above it, never exceeds the reference and stays at it
+for spread, sparse or minority clusters. An X-Trans
+develop records `linear-xtrans` and `highlight-saturation`, and a test-only
+Bayer-only method keeps the X-Trans substitution path covered. Actual Vulkan
+tests compare directional X-Trans solves with the CPU at five tile phases.
+
+`rhi_memory` measures the heap peak of each restore with a counting global
+allocator (`peak_alloc`) and asserts it stays below the admission bound for
+Bayer and X-Trans fixtures. It runs on one worker thread, so the per-worker
+exact-solve allowance cannot hide under-counting. To check real frames as well:
+
+```sh
+VKRAW_RHI_MEMORY_RAWS=a.RAF:b.CR2 cargo test --release -p vkraw-core --test rhi_memory -- --nocapture
+```
 
 Regenerate the synthetic fixture when deliberately updating the accepted C++
 reference, using the Nuke experiment root containing `build/libshared_green_test.so`:

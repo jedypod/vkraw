@@ -81,6 +81,21 @@ pub trait HighlightReconstruction: Send + Sync {
     ) -> Result<bool> {
         self.apply_bayer(image, clipping, gains, backend)
     }
+    /// [`Self::apply_bayer_within`], also returning metadata measured from
+    /// this frame (such as levels the method estimated). None when the
+    /// method has no CFA stage.
+    fn apply_cfa_within(
+        &self,
+        image: &mut CfaImage<Linear>,
+        area: Rect,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        Ok(self
+            .apply_bayer_within(image, area, clipping, gains, backend)?
+            .then(Vec::new))
+    }
     /// True when admission should measure [`Self::scratch_bytes`] from the
     /// decoded CFA instead of reserving `scratch_bytes_per_pixel` up front.
     fn measures_scratch(&self) -> bool {

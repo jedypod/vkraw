@@ -130,6 +130,8 @@ pub struct VulkanBackend {
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
+    /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
+    laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
     /// The one device lock: everything a device execution owns. Holding it
     /// serializes executions, so there is no lock order to get wrong.
     state: Mutex<State>,
@@ -282,6 +284,7 @@ impl VulkanBackend {
             residual: OnceLock::new(),
             output: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
+            laplacian_diagonal_pipelines: OnceLock::new(),
             state: Mutex::new(State::default()),
             retained: AtomicUsize::new(0),
             memory: memory::DeviceMemory::new(&info),

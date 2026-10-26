@@ -3,6 +3,10 @@
 //! one compute pass in one submission; convergence flags and reductions stay
 //! on the GPU, avoiding a queue fence/readback on each iteration. Buffers are
 //! pooled across solves and counted as retained device storage.
+//!
+//! Directional (X-Trans) hierarchies add four diagonal neighbor slots: a
+//! second pipeline set reads them from two more bindings. Structured (Bayer)
+//! solves keep the original shader and bindings unchanged.
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
@@ -85,14 +89,38 @@ const NAMES: [&str; 20] = [
     "finish_pap",
     "finish_norm",
 ];
+/// The structured row product, and its directional replacement.
+const PRODUCT: &str = "fn product(i:u32,field:u32)->f32 {
+ var v=scalars[i]*s[at(field,i)];let c=column[i];let w=weight[i];
+ for(var k=0u;k<4u;k++){if(c[k]>=0){v-=w[k]*s[at(field,u32(c[k]))];}}
+ return v;
+}";
+const DIAGONAL_PRODUCT: &str = "@group(0) @binding(8) var<storage,read> column_hi:array<vec4<i32>>;
+@group(0) @binding(9) var<storage,read> weight_hi:array<vec4<f32>>;
+fn product(i:u32,field:u32)->f32 {
+ var v=scalars[i]*s[at(field,i)];let c=column[i];let w=weight[i];
+ for(var k=0u;k<4u;k++){if(c[k]>=0){v-=w[k]*s[at(field,u32(c[k]))];}}
+ let ch=column_hi[i];let wh=weight_hi[i];
+ for(var k=0u;k<4u;k++){if(ch[k]>=0){v-=wh[k]*s[at(field,u32(ch[k]))];}}
+ return v;
+}";
 pub(crate) struct Pipelines {
     layout: wgpu::BindGroupLayout,
     stages: Vec<wgpu::ComputePipeline>,
 }
 impl Pipelines {
-    fn new(device: &wgpu::Device) -> Result<Self> {
+    /// `diagonal`: the directional product, with column_hi/weight_hi at
+    /// bindings 8 and 9.
+    fn new(device: &wgpu::Device, diagonal: bool) -> Result<Self> {
+        let source = include_str!("laplacian.wgsl");
+        ensure!(source.contains(PRODUCT), "laplacian shader product changed");
+        let source = if diagonal {
+            source.replace(PRODUCT, DIAGONAL_PRODUCT)
+        } else {
+            source.to_owned()
+        };
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let entries: Vec<_> = (0..8)
+        let entries: Vec<_> = (0..if diagonal { 10 } else { 8 })
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -101,7 +129,7 @@ impl Pipelines {
                         wgpu::BufferBindingType::Uniform
                     } else {
                         wgpu::BufferBindingType::Storage {
-                            read_only: binding < 4,
+                            read_only: !(4..8).contains(&binding),
                         }
                     },
                     has_dynamic_offset: binding == 7,
@@ -123,7 +151,7 @@ impl Pipelines {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("laplacian multigrid PCG"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("laplacian.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let stages = NAMES
             .iter()
@@ -157,6 +185,9 @@ struct Sizes {
     scalars: u64,
     column: u64,
     weight: u64,
+    /// Diagonal slots; one placeholder vec4 for structured systems.
+    column_hi: u64,
+    weight_hi: u64,
     children: u64,
     state: u64,
     partial: u64,
@@ -173,6 +204,8 @@ impl Sizes {
             scalars: (rows + system.inverse.len() as u64) * 4,
             column: rows * 16,
             weight: rows * 16,
+            column_hi: at_least(system.column_hi.len() as u64 * 16, 16),
+            weight_hi: at_least(system.weight_hi.len() as u64 * 16, 16),
             children: at_least(system.children.len() as u64 * 16, 16),
             state: FIELDS * rows * 4,
             partial: n.div_ceil(WORKGROUP as u64) * 4,
@@ -184,6 +217,8 @@ impl Sizes {
         self.scalars
             + self.column
             + self.weight
+            + self.column_hi
+            + self.weight_hi
             + self.children
             + self.state
             + self.partial
@@ -195,6 +230,8 @@ impl Sizes {
         self.scalars <= other.scalars
             && self.column <= other.column
             && self.weight <= other.weight
+            && self.column_hi <= other.column_hi
+            && self.weight_hi <= other.weight_hi
             && self.children <= other.children
             && self.state <= other.state
             && self.partial <= other.partial
@@ -208,6 +245,8 @@ pub(crate) struct Pool {
     scalars: wgpu::Buffer,
     column: wgpu::Buffer,
     weight: wgpu::Buffer,
+    column_hi: wgpu::Buffer,
+    weight_hi: wgpu::Buffer,
     children: wgpu::Buffer,
     state: wgpu::Buffer,
     partial: wgpu::Buffer,
@@ -235,6 +274,8 @@ impl Pool {
             scalars: buffer("laplacian diagonal/inverse", sizes.scalars, input),
             column: buffer("laplacian columns", sizes.column, input),
             weight: buffer("laplacian weights", sizes.weight, input),
+            column_hi: buffer("laplacian diagonal columns", sizes.column_hi, input),
+            weight_hi: buffer("laplacian diagonal weights", sizes.weight_hi, input),
             children: buffer("laplacian children", sizes.children, input),
             state: buffer("laplacian state", sizes.state, input | U::COPY_SRC),
             partial: buffer("laplacian reductions", sizes.partial, U::STORAGE),
@@ -270,7 +311,14 @@ impl super::VulkanBackend {
         let sizes = Sizes::new(system, stride);
         let binding_limit =
             u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-        for allocation in [sizes.scalars, sizes.column, sizes.weight, sizes.state] {
+        for allocation in [
+            sizes.scalars,
+            sizes.column,
+            sizes.weight,
+            sizes.column_hi,
+            sizes.weight_hi,
+            sizes.state,
+        ] {
             if allocation > binding_limit {
                 return Err(super::memory::AdmissionError(
                     allocation as usize,
@@ -296,9 +344,14 @@ impl super::VulkanBackend {
         if bytes > limit {
             return Err(super::memory::AdmissionError(bytes, limit).into());
         }
-        if self.laplacian_pipelines.get().is_none() {
-            let pipelines = Pipelines::new(&self.device)?;
-            let _ = self.laplacian_pipelines.set(pipelines);
+        let cache = if system.directional() {
+            &self.laplacian_diagonal_pipelines
+        } else {
+            &self.laplacian_pipelines
+        };
+        if cache.get().is_none() {
+            let pipelines = Pipelines::new(&self.device, system.directional())?;
+            let _ = cache.set(pipelines);
         }
         // Device admission cannot prevent another process consuming VRAM
         // between the check and allocation. Balance both scopes on every
@@ -334,7 +387,13 @@ impl super::VulkanBackend {
         budget: Budget,
         stride: u64,
     ) -> Result<Vec<f32>> {
-        let pipelines = self.laplacian_pipelines.get().unwrap();
+        let pipelines = if system.directional() {
+            &self.laplacian_diagonal_pipelines
+        } else {
+            &self.laplacian_pipelines
+        }
+        .get()
+        .unwrap();
         let limits = self.device.limits();
         let total = system.rows();
         let n = system.rhs.len();
@@ -353,6 +412,8 @@ impl super::VulkanBackend {
         );
         write(&pool.column, 0, bytemuck::cast_slice(&system.column));
         write(&pool.weight, 0, bytemuck::cast_slice(&system.weight));
+        write(&pool.column_hi, 0, bytemuck::cast_slice(&system.column_hi));
+        write(&pool.weight_hi, 0, bytemuck::cast_slice(&system.weight_hi));
         write(&pool.children, 0, bytemuck::cast_slice(&system.children));
         // The right-hand side is uploaded, and x when the system has a per-row
         // start; `init` seeds x (unless uploaded), best and p.
@@ -413,6 +474,14 @@ impl super::VulkanBackend {
                 resource: b.as_entire_binding(),
             })
             .collect();
+        if system.directional() {
+            for (binding, buffer) in [(8, &pool.column_hi), (9, &pool.weight_hi)] {
+                entries.push(wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                });
+            }
+        }
         entries.push(wgpu::BindGroupEntry {
             binding: 7,
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {

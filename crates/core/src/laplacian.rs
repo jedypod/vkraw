@@ -11,7 +11,9 @@
 //! residual iterate rather than promising bit-identical solver trajectories.
 //!
 //! Every level shares one flat, globally indexed structure-of-arrays layout:
-//! device backends upload these vectors unchanged.
+//! device backends upload these vectors unchanged. Structured lattices use four
+//! axial neighbor slots; directional ones (irregular X-Trans colour lattices)
+//! add four diagonal slots in `column_hi`/`weight_hi` (see [`Row`]).
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
@@ -37,21 +39,47 @@ pub struct Budget {
     pub guard: bool,
 }
 
-/// One fine row: positive diagonal minus neighbor conductances. Neighbor slot
-/// `k` must step in the same lattice direction for every row, so that 2x2
-/// aggregation keeps each slot pointing at one coarse neighbor.
-#[derive(Clone, Debug)]
-pub struct Row {
-    pub diagonal: f32,
-    pub column: [i32; 4],
-    pub weight: [f32; 4],
+/// Neighbor slots of a directional row: the four axial steps, then the four
+/// diagonal ones.
+pub const SLOTS: usize = 8;
+/// Slot of a lattice step with both components in -1..=1, not both zero:
+/// (-1,0), (1,0), (0,-1), (0,1), then (-1,-1), (1,-1), (-1,1), (1,1).
+pub fn direction(dx: i32, dy: i32) -> Option<usize> {
+    Some(match (dx, dy) {
+        (-1, 0) => 0,
+        (1, 0) => 1,
+        (0, -1) => 2,
+        (0, 1) => 3,
+        (-1, -1) => 4,
+        (1, -1) => 5,
+        (-1, 1) => 6,
+        (1, 1) => 7,
+        _ => return None,
+    })
 }
-impl Default for Row {
+
+/// One fine row: positive diagonal minus neighbor conductances.
+///
+/// Structured rows (`N = 4`, [`Hierarchy::new`]): neighbor slot `k` must step
+/// in the same lattice direction for every row, so that 2x2 aggregation keeps
+/// each slot pointing at one coarse neighbor. Directional rows (`N = SLOTS`,
+/// [`Hierarchy::new_directional`]): slot `k` holds the neighbor whose lattice
+/// coordinates differ by the step [`direction`] maps to `k`. Every edge is then
+/// a king move between distinct coordinates, and so is every coarse edge,
+/// because `|a/2 - b/2| <= 1` whenever `|a - b| <= 1`; aggregation recomputes
+/// the coarse slot from the coarse coordinates.
+#[derive(Clone, Debug)]
+pub struct Row<const N: usize = 4> {
+    pub diagonal: f32,
+    pub column: [i32; N],
+    pub weight: [f32; N],
+}
+impl<const N: usize> Default for Row<N> {
     fn default() -> Self {
         Self {
             diagonal: 0.,
-            column: [NONE; 4],
-            weight: [0.; 4],
+            column: [NONE; N],
+            weight: [0.; N],
         }
     }
 }
@@ -65,6 +93,10 @@ pub struct Hierarchy {
     /// Global rows on the same level, or NONE.
     pub column: Vec<[i32; 4]>,
     pub weight: Vec<[f32; 4]>,
+    /// Diagonal slots 4..8 of every row of a directional hierarchy, on every
+    /// level; empty for structured hierarchies.
+    pub column_hi: Vec<[i32; 4]>,
+    pub weight_hi: Vec<[f32; 4]>,
     /// Coarse rows only, indexed by `row - offsets[1]`: global finer rows in
     /// 2x2 cell order, or NONE. Each finer row has exactly one parent.
     pub children: Vec<[i32; 4]>,
@@ -80,7 +112,8 @@ pub struct Hierarchy {
 }
 
 impl Hierarchy {
-    /// `xy` are nonnegative lattice coordinates of the fine rows.
+    /// Structured rows; `xy` are nonnegative lattice coordinates of the fine
+    /// rows.
     pub fn new(
         rows: Vec<Row>,
         xy: Vec<[i32; 2]>,
@@ -88,6 +121,28 @@ impl Hierarchy {
         initial: f32,
         scale: f32,
     ) -> Result<Self> {
+        Self::from_rows(rows, xy, rhs, initial, scale)
+    }
+    /// Directional rows (see [`Row`]); the edges are checked.
+    pub fn new_directional(
+        rows: Vec<Row<SLOTS>>,
+        xy: Vec<[i32; 2]>,
+        rhs: Vec<f32>,
+        initial: f32,
+        scale: f32,
+    ) -> Result<Self> {
+        Self::from_rows(rows, xy, rhs, initial, scale)
+    }
+    /// [`Self::new`] for 4-slot rows, [`Self::new_directional`] for 8.
+    pub fn from_rows<const N: usize>(
+        rows: Vec<Row<N>>,
+        xy: Vec<[i32; 2]>,
+        rhs: Vec<f32>,
+        initial: f32,
+        scale: f32,
+    ) -> Result<Self> {
+        ensure!(N == 4 || N == SLOTS, "Laplacian rows have 4 or 8 slots");
+        let directional = N == SLOTS;
         let n = rows.len();
         ensure!(
             n > 0 && xy.len() == n && rhs.len() == n,
@@ -97,16 +152,35 @@ impl Hierarchy {
             xy.iter().all(|p| p[0] >= 0 && p[1] >= 0),
             "negative Laplacian lattice coordinate"
         );
+        if directional {
+            for (i, row) in rows.iter().enumerate() {
+                for (k, &c) in row.column.iter().enumerate() {
+                    if c >= 0 {
+                        let (a, b) = (xy[i], xy[c as usize]);
+                        ensure!(
+                            direction(b[0] - a[0], b[1] - a[1]) == Some(k),
+                            "directional Laplacian row {i} slot {k} is not its lattice step"
+                        );
+                    }
+                }
+            }
+        }
+        let quad = |v: &[i32], at: usize| [v[at], v[at + 1], v[at + 2], v[at + 3]];
+        let quadf = |v: &[f32], at: usize| [v[at], v[at + 1], v[at + 2], v[at + 3]];
         let mut h = Self {
             offsets: vec![0, n],
             diagonal: rows.iter().map(|r| r.diagonal).collect(),
-            column: rows.iter().map(|r| r.column).collect(),
-            weight: rows.iter().map(|r| r.weight).collect(),
+            column: rows.iter().map(|r| quad(&r.column, 0)).collect(),
+            weight: rows.iter().map(|r| quadf(&r.weight, 0)).collect(),
             rhs,
             initial,
             scale: scale.max(1.),
             ..Default::default()
         };
+        if directional {
+            h.column_hi = rows.iter().map(|r| quad(&r.column, 4)).collect();
+            h.weight_hi = rows.iter().map(|r| quadf(&r.weight, 4)).collect();
+        }
         drop(rows);
         let mut xy = xy;
         // Dense coarse-cell lookup, reused for every level. Coordinates halve
@@ -166,8 +240,73 @@ impl Hierarchy {
         }
         // Galerkin P^T A P. Each coarse row accumulates its children in
         // ascending fine order, reproducing a sequential fine-row sweep.
-        let (diagonal, column, weight) = (&self.diagonal, &self.column, &self.weight);
-        let coarse: Vec<(f32, [i32; 4], [f32; 4])> = children
+        // Structured rows keep slot k; directional rows take the slot of the
+        // coarse step (see `Row`).
+        if self.directional() {
+            let coarse = self.galerkin_directional(&children, &parent, &coarse_xy, fine, start);
+            for (d, c, w) in coarse {
+                self.diagonal.push(d);
+                self.column.push([c[0], c[1], c[2], c[3]]);
+                self.weight.push([w[0], w[1], w[2], w[3]]);
+                self.column_hi.push([c[4], c[5], c[6], c[7]]);
+                self.weight_hi.push([w[4], w[5], w[6], w[7]]);
+            }
+        } else {
+            let (diagonal, column, weight) = (&self.diagonal, &self.column, &self.weight);
+            let coarse: Vec<(f32, [i32; 4], [f32; 4])> = children
+                .par_iter()
+                .with_min_len(PARALLEL_ROWS)
+                .enumerate()
+                .map(|(j, cell)| {
+                    let mut members = *cell;
+                    members.sort_unstable();
+                    let mut d = 0f32;
+                    let mut c = [NONE; 4];
+                    let mut w = [0f32; 4];
+                    for &i in members.iter().filter(|&&i| i >= 0) {
+                        let i = i as usize;
+                        d += diagonal[i];
+                        for k in 0..4 {
+                            let neighbor = column[i][k];
+                            if neighbor < 0 {
+                                continue;
+                            }
+                            let jj = parent[neighbor as usize - fine];
+                            if jj == j {
+                                d -= weight[i][k];
+                            } else {
+                                c[k] = (start + jj) as i32;
+                                w[k] += weight[i][k];
+                            }
+                        }
+                    }
+                    (d, c, w)
+                })
+                .collect();
+            for (d, c, w) in coarse {
+                self.diagonal.push(d);
+                self.column.push(c);
+                self.weight.push(w);
+            }
+        }
+        self.children.extend(children);
+        self.offsets.push(self.rows());
+        coarse_xy
+    }
+    /// Directional Galerkin rows. A coarse edge sums up to four fine edges
+    /// (axial steps: two axial and two diagonal). Both of its rows add them in
+    /// the same order, by fine edge, so the coarse matrix stays exactly
+    /// symmetric; the diagonal keeps the sequential fine-row sweep.
+    #[allow(clippy::type_complexity)]
+    fn galerkin_directional(
+        &self,
+        children: &[[i32; 4]],
+        parent: &[usize],
+        coarse_xy: &[[i32; 2]],
+        fine: usize,
+        start: usize,
+    ) -> Vec<(f32, [i32; SLOTS], [f32; SLOTS])> {
+        children
             .par_iter()
             .with_min_len(PARALLEL_ROWS)
             .enumerate()
@@ -175,36 +314,41 @@ impl Hierarchy {
                 let mut members = *cell;
                 members.sort_unstable();
                 let mut d = 0f32;
-                let mut c = [NONE; 4];
-                let mut w = [0f32; 4];
+                let mut c = [NONE; SLOTS];
+                // Per coarse slot, its fine edges (low, high row) and weights:
+                // at most four cross between two adjacent cells.
+                let mut edges = [[((usize::MAX, usize::MAX), 0f32); 4]; SLOTS];
+                let mut count = [0usize; SLOTS];
                 for &i in members.iter().filter(|&&i| i >= 0) {
                     let i = i as usize;
-                    d += diagonal[i];
-                    for k in 0..4 {
-                        let neighbor = column[i][k];
+                    d += self.diagonal[i];
+                    for k in 0..SLOTS {
+                        let (neighbor, weight) = self.slot(i, k);
                         if neighbor < 0 {
                             continue;
                         }
                         let jj = parent[neighbor as usize - fine];
                         if jj == j {
-                            d -= weight[i][k];
+                            d -= weight;
                         } else {
-                            c[k] = (start + jj) as i32;
-                            w[k] += weight[i][k];
+                            let (a, b) = (coarse_xy[j], coarse_xy[jj]);
+                            let kk = direction(b[0] - a[0], b[1] - a[1])
+                                .expect("aggregated king moves stay king moves");
+                            c[kk] = (start + jj) as i32;
+                            let n = neighbor as usize;
+                            edges[kk][count[kk]] = ((i.min(n), i.max(n)), weight);
+                            count[kk] += 1;
                         }
                     }
                 }
+                let w = std::array::from_fn(|k| {
+                    let e = &mut edges[k][..count[k]];
+                    e.sort_unstable_by_key(|&(edge, _)| edge);
+                    e.iter().fold(0f32, |sum, &(_, weight)| sum + weight)
+                });
                 (d, c, w)
             })
-            .collect();
-        for (d, c, w) in coarse {
-            self.diagonal.push(d);
-            self.column.push(c);
-            self.weight.push(w);
-        }
-        self.children.extend(children);
-        self.offsets.push(self.rows());
-        coarse_xy
+            .collect()
     }
     fn invert_terminal(&mut self) -> Result<()> {
         let k = self.levels() - 1;
@@ -213,10 +357,10 @@ impl Hierarchy {
         let mut l = vec![0.; n * n];
         for i in 0..n {
             l[i * n + i] = self.diagonal[base + i];
-            for k in 0..4 {
-                let c = self.column[base + i][k];
+            for k in 0..SLOTS {
+                let (c, w) = self.slot(base + i, k);
                 if c >= 0 {
-                    l[i * n + c as usize - base] -= self.weight[base + i][k];
+                    l[i * n + c as usize - base] -= w;
                 }
             }
         }
@@ -258,6 +402,20 @@ impl Hierarchy {
         Ok(())
     }
 
+    /// Whether rows use the diagonal slots 4..8 (X-Trans RHI).
+    pub fn directional(&self) -> bool {
+        !self.column_hi.is_empty()
+    }
+    /// Neighbor slot `k` of global row `i`: column (or NONE) and weight.
+    pub fn slot(&self, i: usize, k: usize) -> (i32, f32) {
+        if k < 4 {
+            (self.column[i][k], self.weight[i][k])
+        } else if self.column_hi.is_empty() {
+            (NONE, 0.)
+        } else {
+            (self.column_hi[i][k - 4], self.weight_hi[i][k - 4])
+        }
+    }
     /// Row `i` of A times `x`, where `x` holds this level from global `base`.
     fn product(&self, i: usize, x: &[f32], base: usize) -> f32 {
         let mut v = self.diagonal[i] * x[i - base];
@@ -265,6 +423,14 @@ impl Hierarchy {
             let c = self.column[i][k];
             if c >= 0 {
                 v -= self.weight[i][k] * x[c as usize - base];
+            }
+        }
+        if !self.column_hi.is_empty() {
+            for k in 0..4 {
+                let c = self.column_hi[i][k];
+                if c >= 0 {
+                    v -= self.weight_hi[i][k] * x[c as usize - base];
+                }
             }
         }
         v
@@ -640,6 +806,113 @@ mod tests {
         assert!(
             error > 0.1 * peak,
             "the guard no longer stops this solve: {error}"
+        );
+    }
+    /// A w x h king-move lattice (all eight slots) between fixed columns
+    /// `a` (left) and `b` (right); unit conductances. Its harmonic solution
+    /// is linear in x.
+    fn king(w: usize, h: usize, a: f32, b: f32, random: bool) -> Hierarchy {
+        // A symmetric, non-integer conductance per edge.
+        let conductance = |p: usize, q: usize| {
+            if !random {
+                return 1.;
+            }
+            let (lo, hi) = (p.min(q) as f32, p.max(q) as f32);
+            0.05 + ((lo * 12.9898 + hi * 78.233).sin() * 43758.547).rem_euclid(1.)
+        };
+        let mut rows = Vec::new();
+        let mut rhs = Vec::new();
+        let mut xy = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let mut row = Row::<SLOTS>::default();
+                let mut b_value = 0.;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let Some(k) = direction(dx, dy) else { continue };
+                        let (xx, yy) = (x as isize + dx as isize, y as isize + dy as isize);
+                        if yy < 0 || yy >= h as isize {
+                            continue;
+                        }
+                        if xx < 0 {
+                            row.diagonal += 1.;
+                            b_value += a;
+                        } else if xx >= w as isize {
+                            row.diagonal += 1.;
+                            b_value += b;
+                        } else {
+                            let q = yy as usize * w + xx as usize;
+                            let weight = conductance(y * w + x, q);
+                            row.diagonal += weight;
+                            row.column[k] = q as i32;
+                            row.weight[k] = weight;
+                        }
+                    }
+                }
+                rows.push(row);
+                rhs.push(b_value);
+                xy.push([x as i32, y as i32]);
+            }
+        }
+        Hierarchy::new_directional(rows, xy, rhs, (a + b) / 2., a.abs().max(b.abs())).unwrap()
+    }
+    #[test]
+    fn a_directional_hierarchy_keeps_king_moves_and_solves_a_ramp() {
+        // Random conductances: every coarse edge, a sum of up to four fine
+        // edges, must be bit-identical seen from either end.
+        for (w, h) in [(45, 31), (90, 70)] {
+            let system = king(w, h, 1., 3., true);
+            assert!(system.directional() && system.levels() > 2);
+            let mut edges = 0;
+            for i in system.offsets[1]..system.rows() {
+                for k in 0..SLOTS {
+                    let (j, wt) = system.slot(i, k);
+                    if j >= 0 {
+                        let back = (0..SLOTS)
+                            .map(|kk| system.slot(j as usize, kk))
+                            .find(|&(c, _)| c == i as i32)
+                            .unwrap();
+                        assert_eq!(back.1.to_bits(), wt.to_bits(), "{w}x{h} {i} {j}");
+                        edges += 1;
+                    }
+                }
+            }
+            assert!(edges > 1000);
+        }
+        let (w, h) = (45, 31);
+        let system = king(w, h, 1., 3., false);
+        let x = system
+            .solve_cpu(Budget {
+                max_iterations: 200,
+                tolerance: 1e-6,
+                guard: true,
+            })
+            .unwrap();
+        // Linear in x: a king lattice between two columns at distance w + 1.
+        for (i, v) in x.iter().enumerate() {
+            let expected = 1. + 2. * ((i % w) + 1) as f32 / (w + 1) as f32;
+            assert!((v - expected).abs() < 1e-4, "{i}: {v} != {expected}");
+        }
+        // A neighbor in the wrong slot, or two steps away, is refused.
+        let mut row = Row::<SLOTS> {
+            diagonal: 1.,
+            ..Default::default()
+        };
+        row.column[0] = 1;
+        row.weight[0] = 1.;
+        let rows = vec![
+            row,
+            Row::<SLOTS> {
+                diagonal: 1.,
+                ..Default::default()
+            },
+        ];
+        assert!(
+            Hierarchy::new_directional(rows.clone(), vec![[0, 0], [1, 0]], vec![0.; 2], 0., 1.)
+                .is_err()
+        );
+        assert!(
+            Hierarchy::new_directional(rows, vec![[2, 0], [0, 0]], vec![0.; 2], 0., 1.).is_err()
         );
     }
 }

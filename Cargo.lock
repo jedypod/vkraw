@@ -2259,82 +2259,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vkraw"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "ctrlc",
- "exr",
- "vkraw-app",
- "vkraw-core",
- "mimalloc",
- "tempfile",
-]
-
-[[package]]
-name = "vkraw-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "exr",
- "glob",
- "vkraw-core",
- "vkraw-vulkan",
- "rayon",
- "serde",
- "tempfile",
- "toml",
-]
-
-[[package]]
-name = "vkraw-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "exr",
- "rawler",
- "rayon",
- "serde",
- "sysinfo",
- "tempfile",
- "toml",
-]
-
-[[package]]
-name = "vkraw-gui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "eframe",
- "egui-wgpu",
- "egui_kittest",
- "vkraw-app",
- "vkraw-core",
- "mimalloc",
- "pollster",
- "rfd",
- "serde",
- "tempfile",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "vkraw-vulkan"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "vkraw-core",
- "nvml-wrapper",
- "pollster",
- "rayon",
- "wgpu",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3162,6 +3086,12 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "peak_alloc"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccc90935a8dd139fdf341762773687a1e361d3f54b396a55d9dd1f7001e484bb"
 
 [[package]]
 name = "percent-encoding"
@@ -4192,6 +4122,83 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vkraw"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ctrlc",
+ "exr",
+ "mimalloc",
+ "tempfile",
+ "vkraw-app",
+ "vkraw-core",
+]
+
+[[package]]
+name = "vkraw-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "exr",
+ "glob",
+ "rayon",
+ "serde",
+ "tempfile",
+ "toml",
+ "vkraw-core",
+ "vkraw-vulkan",
+]
+
+[[package]]
+name = "vkraw-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "exr",
+ "peak_alloc",
+ "rawler",
+ "rayon",
+ "serde",
+ "sysinfo",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "vkraw-gui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "eframe",
+ "egui-wgpu",
+ "egui_kittest",
+ "mimalloc",
+ "pollster",
+ "rfd",
+ "serde",
+ "tempfile",
+ "vkraw-app",
+ "vkraw-core",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "vkraw-vulkan"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "nvml-wrapper",
+ "pollster",
+ "rayon",
+ "vkraw-core",
+ "wgpu",
+]
 
 [[package]]
 name = "walkdir"
