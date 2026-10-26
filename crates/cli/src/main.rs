@@ -1103,7 +1103,8 @@ mod tests {
         let fast = fast.resolve(&Registries::BUILTIN).unwrap();
         assert_eq!(fast.develop.algorithm.name(), "dmodx");
         assert_eq!(fast.develop.algorithm.setting_values(), [0.]);
-        assert_eq!(fast.develop.algorithm.descriptor().halo, Some(11));
+        // DMODX's fast halo plus the post-filter radius.
+        assert_eq!(fast.develop.algorithm.descriptor().halo, Some(15));
         let on =
             settings(&Cli::try_parse_from(["vkraw", "frame.DNG", "-a", "dmod:diag=1"]).unwrap())
                 .unwrap()

@@ -88,12 +88,11 @@ fn xtrans_frames_default_to_dmodx_and_bayer_frames_to_dmod() {
 }
 
 #[test]
-fn an_xtrans_algorithm_runs_unfiltered_with_bayer_highlights_off() {
+fn an_xtrans_algorithm_takes_the_post_filter_with_bayer_highlights_off() {
     let dir = tempfile::tempdir().unwrap();
     let path = xtrans_dng(dir.path());
-    // The post-filter never wraps an X-Trans algorithm.
     let wrapped = Filtered::wrap(Arc::new(Mono), PostFilter::DEFAULT);
-    assert!(wrapped.post_filter().is_none());
+    assert_eq!(wrapped.post_filter(), Some(PostFilter::DEFAULT));
     let options = DevelopOptions {
         algorithm: wrapped,
         ..Default::default()
@@ -102,7 +101,10 @@ fn an_xtrans_algorithm_runs_unfiltered_with_bayer_highlights_off() {
     let frame = develop::develop_cpu(raw::load(&path).unwrap(), &options).unwrap();
     assert_eq!(frame.metadata["algorithm"], "xtrans-test");
     assert_eq!(frame.metadata["algorithm-settings"], "");
-    assert_eq!(frame.metadata["post-filter"], "off");
+    assert_eq!(
+        frame.metadata["post-filter"],
+        PostFilter::DEFAULT.describe()
+    );
     assert_eq!(
         frame.metadata["highlight"],
         "off (rhi needs a Bayer sensor)"
