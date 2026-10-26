@@ -17,8 +17,10 @@ The previous executable reserved the entire 16 GiB budget exclusively for each
 CR3/CR2/NEF/ARW frame, even after decoding revealed its dimensions. Metadata probes
 now allow those frames to queue within their actual estimates. Other unknown
 layouts retain exclusive decode admission, then shrink their lease before
-processing. The GPU still processes one frame at a time with a shared workspace;
-decode and EXR output overlap it.
+processing. The GPU records and submits one frame at a time; since the
+overlapped develop change ([PERFORMANCE.md](PERFORMANCE.md#overlapped-gpu-develop-2026-10-26))
+a second frame may upload and compute while the first is read back, when two
+workspaces fit the budget. Decode and EXR output overlap it as before.
 
 ## Normal half/DWAA output
 
