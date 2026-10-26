@@ -354,11 +354,13 @@ pub fn write_bayer_pending(
         let (c, v) = (pattern.channel(x, y), plane.get(x, y));
         (matrix[0][c] * v, matrix[1][c] * v, matrix[2][c] * v)
     };
-    let width = plane.size().width;
+    // Only the cropped sites are written, so only they need to fit.
     ensure!(
-        plane.data().par_iter().enumerate().all(|(i, _)| {
-            let (r, g, b) = site(i % width, i / width);
-            [r, g, b].into_iter().all(|v| settings.sample_type.valid(v))
+        (crop.y..crop.y + crop.height).into_par_iter().all(|y| {
+            (crop.x..crop.x + crop.width).all(|x| {
+                let (r, g, b) = site(x, y);
+                [r, g, b].into_iter().all(|v| settings.sample_type.valid(v))
+            })
         }),
         "CFA sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
