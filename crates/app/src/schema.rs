@@ -1152,6 +1152,7 @@ mod tests {
             "lowpass",
             "sharpen",
             "algorithm.dmod.diag",
+            "algorithm.dmodx.hq",
             "highlight.rhi.iterations",
             "highlight.rhi.tolerance",
             "highlight.rhi.edge-floor",

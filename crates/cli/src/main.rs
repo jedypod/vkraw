@@ -1033,6 +1033,7 @@ mod tests {
             "dmod:blur=1",
             "dwi:diag=0",
             "dmod:diag=maybe",
+            "dmodx:hq=2",
         ] {
             assert!(
                 Cli::try_parse_from(["vkraw", "frame.DNG", "-a", bad]).is_err(),
@@ -1061,6 +1062,14 @@ mod tests {
         let e = s.resolve(&Registries::BUILTIN).unwrap();
         assert_eq!(e.develop.algorithm.setting_values(), [0.]);
         assert!(e.develop.algorithm.post_filter().is_none());
+        let fast =
+            settings(&Cli::try_parse_from(["vkraw", "frame.DNG", "-a", "dmodx:hq=0"]).unwrap())
+                .unwrap();
+        assert_eq!(fast.algorithm_settings["dmodx"]["hq"], 0.);
+        let fast = fast.resolve(&Registries::BUILTIN).unwrap();
+        assert_eq!(fast.develop.algorithm.name(), "dmodx");
+        assert_eq!(fast.develop.algorithm.setting_values(), [0.]);
+        assert_eq!(fast.develop.algorithm.descriptor().halo, Some(11));
         let on =
             settings(&Cli::try_parse_from(["vkraw", "frame.DNG", "-a", "dmod:diag=1"]).unwrap())
                 .unwrap()
