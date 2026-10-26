@@ -6,11 +6,11 @@ use formula::{decode, encode};
 use rayon::prelude::*;
 
 pub trait DemosaicTransfer: Send + Sync {
-    /// Explicit built-in identity; custom curves retain their CPU implementation.
+    /// The built-in curve whose device program matches this transfer; None
+    /// keeps the transfer on the CPU.
     fn builtin(&self) -> Option<BuiltinTransfer> {
         None
     }
-
     /// Stable identifier.
     fn name(&self) -> &'static str;
     /// Short presentation name; defaults to the identifier.
@@ -22,9 +22,6 @@ pub trait DemosaicTransfer: Send + Sync {
         ""
     }
     fn revision(&self) -> u32;
-    fn scratch_bytes_per_pixel(&self) -> usize {
-        0
-    }
     fn forward(&self, samples: &mut [f32]);
     fn inverse(&self, samples: &mut [f32]);
     /// [`Self::inverse`] for one cache-sized chunk, on the calling thread:

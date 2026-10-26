@@ -1,5 +1,4 @@
 //! One scalar formula for CPU evaluation and GPU source generation.
-//! A future built-in curve adds its paired expressions here and a registry entry.
 //!
 //! The signed log curve is f(x) = s0·ln(x + s) + o1 with s = 0.004, s0 = 1/ln(1/s + 1) and
 //! o1 = 1 − s0·ln(1 + s), so f(0) = 0 and f(1) = 1. It is evaluated on log2/exp2 with

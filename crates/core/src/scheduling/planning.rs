@@ -419,13 +419,13 @@ fn host_bytes(
     let codec = settings
         .compression
         .allowance(size, settings.block_limit(size, threads)?)?;
-    let (highlight, clipping, transfer) = if options.cfa.is_some() {
+    let (highlight, clipping) = if options.cfa.is_some() {
         let clipping = if options.cfa_clip_normalize {
             crate::highlight::clipping::SCRATCH_BYTES
         } else {
             0
         };
-        (0, clipping, 0)
+        (0, clipping)
     } else {
         (
             // Measured scratch replaces the per-pixel declaration. A declared
@@ -440,7 +440,6 @@ fn host_bytes(
             } else {
                 0
             },
-            options.transfer().scratch_bytes_per_pixel(),
         )
     };
     let frame_buffers = output.frame_buffers(size)?;
@@ -470,7 +469,7 @@ fn host_bytes(
             decode,
             prepass,
             pixels(4usize.checked_add(highlight)?)?.checked_add(scratch.unwrap_or(0))?,
-            frame_buffers.checked_add(pixels(transfer)?)?,
+            frame_buffers,
             colour,
             pixels(rgb)?.checked_add(codec)?,
         ])
