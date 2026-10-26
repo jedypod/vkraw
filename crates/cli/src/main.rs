@@ -22,7 +22,7 @@ use vkraw_core::{
 #[command(
     version,
     about = "Develop camera RAW files into scene-linear OpenEXR images",
-    after_help = "By default RHI (ratio harmonic infill) restores clipped Bayer samples before demosaicing. \
+    after_help = "By default RHI (ratio harmonic infill) restores clipped Bayer and X-Trans samples before demosaicing. \
         Frames are rotated to the recorded orientation as they are decoded \
         (--ignore-orientation keeps the sensor layout), then demosaiced, white \
         balanced, converted to the output gamut and cropped. --cfa bypasses \
@@ -103,7 +103,7 @@ struct Cli {
     hot_pixel_threshold: f32,
     #[arg(short = 'h', long, default_value = "rhi", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight method: rhi (Bayer), gainmatch (WB cast; Bayer and X-Trans) or off")]
+        help="Highlight method: rhi (default), gainmatch (WB cast) or off; all run on Bayer and X-Trans")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",

@@ -533,13 +533,14 @@ pub(crate) fn develop_prepared(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let start = Instant::now();
-    let bayer_highlights = options.highlight.apply_bayer_within(
+    let cfa_highlights = options.highlight.apply_cfa_within(
         &mut frame.mosaic,
         frame.active_area,
         highlights.clipping,
         gains,
         backend,
     )?;
+    let bayer_highlights = cfa_highlights.is_some();
     let bayer_highlight_time = start.elapsed() + highlights.time;
     if options.crop != CropMode::Full {
         // The masked border is discarded; keep it out of the interpolation.
@@ -623,6 +624,7 @@ pub(crate) fn develop_prepared(
     };
     hot_pixel_metadata(&mut metadata, options, kind);
     metadata.extend(options.highlight.metadata());
+    metadata.extend(cfa_highlights.into_iter().flatten());
     if let Some(analysis) = highlights.analysis {
         metadata.extend(analysis.metadata());
     }

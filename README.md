@@ -220,7 +220,7 @@ explains the shared CPU/GPU curve definitions.
 One-component 2×2 RGB Bayer and 6×6 Fujifilm X-Trans sensors are supported.
 X-Trans RAF files develop with DMOD (its X-Trans form, without the diagonal
 candidates) and the lowpass post-filter, on the CPU or the GPU; hot-pixel
-repair has an X-Trans form; highlight reconstruction is Bayer-only for now.
+repair and both highlight reconstruction methods have X-Trans forms.
 Signed values and headroom are preserved without clamping. Normalization writes the mosaic in the
 recorded EXIF orientation, so every later stage works in output orientation;
 `--ignore-orientation` keeps the sensor layout (the recorded value stays in the
@@ -275,8 +275,10 @@ gains must be finite and positive and normalize green to one. Quote gains
 separated by spaces. `-t` / `--tint` accepts signed CIE 1960 Delta uv for Kelvin
 white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward green.
 `-h rhi` / `--highlight rhi` (Ratio Harmonic Infill) is the default: restore highlights on
-linear Bayer data using aligned MINRGB tonality and guided harmonic ratios,
-including one shared green field. Defaults are 16 iterations per color field
+linear Bayer or X-Trans data using aligned MINRGB tonality and guided harmonic ratios,
+including one shared green field. On X-Trans it also removes the sensor's 6x6
+phase response from MIN and ends each colour's blend at its measured saturation
+plateau (`highlight-saturation` metadata). Defaults are 16 iterations per color field
 and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
 and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
 apply only to RHI. `--highlight-edge-floor` sets its minimum edge
@@ -292,8 +294,8 @@ return the best finite estimate.
 
 `-h off` disables reconstruction and `-h gainmatch` removes the white-balance
 cast from clipped Bayer or X-Trans highlights. The separate `highlights` timer measures
-Bayer preparation, solve and writeback; it is not added to `color` again. Frames
-without a Bayer stage show `fused/bypass`. Bayer export still bypasses reconstruction.
+CFA-stage preparation, solve and writeback; it is not added to `color` again. Frames
+without a CFA stage show `fused/bypass`. Bayer export still bypasses reconstruction.
 See [highlight reconstruction](docs/HIGHLIGHTS.md) for the model, settings,
 CPU/Vulkan behavior and limits.
 

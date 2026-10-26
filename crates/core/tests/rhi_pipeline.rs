@@ -5,7 +5,8 @@ use vkraw_core::{
     encoding::ExrSettings,
     highlight::{HighlightReconstruction, OFF, RHI},
     image::{
-        BayerPattern, CfaImage, Interpolation, Linear, Orientation, Plane, Rect, RgbImage, Size,
+        BayerPattern, CfaImage, CfaPattern, Interpolation, Linear, Orientation, Plane, Rect,
+        RgbImage, Size, XTransPattern,
     },
     raw::{CameraMetadata, RawFrame},
     scheduling,
@@ -225,4 +226,90 @@ fn plateau_references_reach_reconstruction_without_rescaling_cfa_or_normalizatio
         developed.metadata["highlight-clipping-estimator"],
         "spatial-plateau-v1"
     );
+}
+
+/// An X-Trans frame: a ramp, and a light whose green and blue clip while red
+/// stays below the clip.
+fn xtrans_frame(size: Size, shift: usize) -> RawFrame {
+    let pattern: CfaPattern = XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG")
+        .unwrap()
+        .shifted(shift % 6, shift / 6)
+        .into();
+    let light = |x: usize, y: usize| {
+        let (dx, dy) = (x as f32 - 40., y as f32 - 30.);
+        3. * (-(dx * dx + dy * dy) / 300.).exp()
+    };
+    RawFrame {
+        mosaic: CfaImage::new(
+            Plane::from_fn(size, |x, y| {
+                let l = 0.15 + 0.2 * x as f32 / size.width as f32 + light(x, y);
+                (l * [0.3, 1., 0.7][pattern.channel(x, y)]).min(1.)
+            }),
+            pattern,
+        )
+        .unwrap(),
+        crop: Rect::full(size),
+        active_area: Rect::full(size),
+        source_orientation: Orientation(1),
+        applied_orientation: Orientation(1),
+        clipping: [1.; 3],
+        white_level: 1.,
+        metadata: CameraMetadata::default(),
+    }
+}
+
+#[test]
+fn rhi_develops_xtrans_frames_on_the_linear_mosaic() {
+    let size = Size::new(83, 61).unwrap();
+    for shift in [0, 13, 29] {
+        let options = DevelopOptions {
+            white_balance: WhiteBalance::Gains([2., 1., 1.5]),
+            ..Default::default()
+        };
+        assert_eq!(options.highlight.name(), "rhi");
+        let develop = |options: &DevelopOptions| {
+            develop::develop(xtrans_frame(size, shift), options, &CpuBackend).unwrap()
+        };
+        let developed = develop(&options);
+        assert_eq!(developed.metadata["highlight"], "rhi");
+        assert_eq!(developed.metadata["highlight-stage"], "linear-xtrans");
+        assert_eq!(
+            developed.metadata["highlight-saturation"],
+            "[1.0, 1.0, 1.0]"
+        );
+        assert!(developed.highlight_time.is_some());
+        assert!(developed.warnings.is_empty());
+        let off = develop(&DevelopOptions {
+            highlight: std::sync::Arc::new(OFF),
+            ..options.clone()
+        });
+        let (DevelopedPixels::Rgb(rhi), DevelopedPixels::Rgb(off)) =
+            (&developed.pixels, &off.pixels)
+        else {
+            panic!("expected RGB")
+        };
+        // At the light's centre the clipped green and blue are restored
+        // above the clip, with the light's colour: green leads, then blue.
+        let [r, g, b] = rhi.get(40, 30);
+        let [_, g_off, _] = off.get(40, 30);
+        assert!(g > 1.5 * g_off, "{g} {g_off}");
+        assert!(g > b / 1.5 && b / 1.5 > r / 2., "{r} {g} {b}");
+        for (a, b) in [rhi.get(80, 5), off.get(80, 5)].iter().zip([0, 1]) {
+            assert!(a.iter().all(|v| v.is_finite()), "{b}");
+        }
+        // Unclipped corners develop as with highlights off.
+        assert_eq!(rhi.get(80, 58), off.get(80, 58));
+    }
+}
+
+#[test]
+fn bayer_rhi_records_no_saturation_levels() {
+    let size = Size::new(13, 11).unwrap();
+    let options = DevelopOptions {
+        white_balance: WhiteBalance::Gains([2., 1., 1.5]),
+        ..Default::default()
+    };
+    let developed = develop::develop(frame(size), &options, &CpuBackend).unwrap();
+    assert_eq!(developed.metadata["highlight-stage"], "linear-bayer");
+    assert!(!developed.metadata.contains_key("highlight-saturation"));
 }

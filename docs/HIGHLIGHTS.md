@@ -1,11 +1,11 @@
 # RHI: Ratio Harmonic Infill
 
 `--highlight rhi` (formerly `minrest`) is the default, based on the accepted **BayerSharedGreen_v1**
-Nuke prototype. It runs on camera-space linear Bayer data before the demosaic
-transfer, demosaicing and white balance. RHI needs a Bayer sensor: X-Trans
-frames develop with RHI off, recorded in the `highlight` metadata (GainMatch
-runs on both). Only the measured scalar CFA is needed;
-no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
+Nuke prototype. It runs on camera-space linear Bayer or X-Trans data before the
+demosaic transfer, demosaicing and white balance. The steps below are the Bayer
+model; [X-Trans](#x-trans) replaces only MIN, the graph and its lattice, and
+adds a tile notch and a measured blend ceiling. Only the measured scalar CFA is
+needed; no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
 
 1. Align the four Bayer phase lattices at each photosite. Integer positions need
    only direct samples, two-sample averages and four-sample averages. Average
@@ -163,7 +163,9 @@ start when set; otherwise the device seeds the iterate). CPU vector operations a
 float32 chunks, so results do not depend on worker count. Vulkan records all
 PCG stages in one compute pass and one submission, fuses its reductions into
 the residual, final smoothing and `A p` kernels, and downloads the final
-ratios once per field. Its buffers are pooled across solves and counted as
+ratios once per field. X-Trans hierarchies upload four more neighbor slots per
+row and use a second pipeline set whose row product reads them; Bayer solves
+keep their shader and bindings. Its buffers are pooled across solves and counted as
 retained device storage; a retained demosaic workspace is released only when
 the solve would not otherwise fit, and a reusable pool is kept. The three color fields are independent:
 one field's solve overlaps the next field's assembly. CPU fallback remains
@@ -195,7 +197,9 @@ The per-frame `highlights` time includes MIN preparation, graph/hierarchy
 assembly, CPU/GPU solve, transfers and CFA writeback. It is separate from
 `demosaic` and `color`; totals include it once. Frames without a Bayer stage
 show `fused/bypass`. EXR metadata records `highlight=rhi`,
-`highlight-stage=linear-bayer`, `highlight-iterations`, `highlight-tolerance` and `highlight-edge-floor`.
+`highlight-stage=linear-bayer` (`linear-xtrans`), `highlight-iterations`,
+`highlight-tolerance` and `highlight-edge-floor`; X-Trans frames also record
+`highlight-saturation`, the level each colour's blend ends at.
 All CFA export modes bypass reconstruction.
 
 ## Validation and reference
@@ -220,6 +224,94 @@ than replaced with the rejected local-average/interior-bias experiments.
 Original numerical model: weighted discrete Laplace/Dirichlet interpolation;
 the MINRGB/Bayer adaptation and shared-green design are project experiments,
 not a claimed reproduction of an external highlight-reconstruction paper.
+
+## X-Trans
+
+The 6x6 Fujifilm tile (8 red, 20 green, 8 blue) has no aligned phase lattices,
+and its same-colour neighbourhoods are irregular and not point-symmetric. The
+model is otherwise Bayer's: frozen MIN, fixed-donor ratio solve, guide
+conductance, exact small regions and capped multigrid-PCG, tone dome and the
+never-lower blend, with the same settings and defaults.
+
+- **MIN.** Per colour, the normalized 3x3 tent average of that colour's
+  samples (weights 1 at the site, 1/2 axial, 1/4 diagonal), then
+  `max(0, min(R,G,B))`. On Bayer interiors this rule is exactly the aligned
+  MIN above. Every X-Trans 3x3 window holds all three colours; borders drop
+  outside taps and renormalize.
+- **Graph.** Red/blue connect to the same-colour sites within sqrt(5): the
+  block partner at distance 2 and four knight moves (degree 5; the offsets sum
+  to zero). Green connects to the greens within sqrt(2): the 2x2 cluster and
+  the diagonals (degree 4). X-Trans has one green class, so one green field
+  already avoids separate-green disagreement. Conductance is unchanged (a 1/d²
+  distance factor changed nothing measurable).
+- **Lattice.** Coordinates (x/2, y/2) for red/blue and (x, y) for green are
+  injective at every tile phase and orientation, and turn every edge into a
+  distinct king move. The Laplacian rows then have eight slots, one per step
+  direction; 2x2 aggregation keeps every coarse edge a king move (`|a/2 - b/2|
+  <= 1` whenever `|a - b| <= 1`) and recomputes its slot, so the Galerkin
+  hierarchy stays symmetric positive definite. Both are checked when the
+  layout's tables are built; a layout that fails is an error, not a silent
+  fallback. Field indices are compact: per window row, each tile holds as many
+  slots as the colour's busiest tile row (2 red, 4 green, 2 blue).
+- **Tile notch.** X-Trans sites see irregular neighbourhoods, so equal light
+  gives samples that differ by tile phase: in smooth unclipped areas, 0.010 to
+  0.013 stops peak-to-peak between green phases on X-T1, X-T2 and X-T20, and
+  0.011 between red phases on the X-T1 (Bayer G1/G2: 0.0025). MIN, which
+  weights a site's own sample most, copied that 6x6 pattern into every
+  repaired photosite (the ratio solve itself is smooth). In log2, MIN is
+  high-passed by its 13x13 mean; each phase's high-pass is averaged over the
+  same phase within ±3 tiles; the tile mean of that average is subtracted; the
+  result, clamped to ±0.01 stops so that larger periodic content (scene
+  texture) is kept, is divided out of MIN. It runs only near samples above
+  their threshold, the only places MIN is read, with its context taken from the
+  whole frame, so its values do not depend on the window or other highlights.
+- **Blend ceiling.** X-T1 frames saturate over a ~0.5% spread across and
+  within phases, and blue below the normalization reference (about 0.984 to
+  0.989). A blend ending at the reference left such samples part-way between
+  measurement and prediction, phase by phase. Each colour's blend now ends at
+  its measured plateau: the 5% quantile of the samples within 0.6% of the
+  colour's maximum, when they hold at least half (and 64) of the samples above
+  the threshold, never above the reference; otherwise the reference. Donors and
+  unknowns are still split at `0.96 * reference`. The maximum and a histogram
+  come from the same pass that finds the clipped extents.
+
+Measured on six clipped X-T1/X-T2/X-T20 frames and a same-scene study (six
+unclipped Bayer frames, clipped through both mosaics; `xtrans-rhi` research
+notes):
+
+- Same scenes: X-Trans repairs are as accurate as Bayer, mean error within
+  0.015 stops per scene at about 2% clipping and within 0.03 stops at 10-66%.
+  The notch and ceiling change the synthetic error by at most 0.0003 stops.
+- Real frames: magenta casts become neutral (window frames, skies) or the
+  scene colour (pink fabric where only green clipped, which GainMatch cannot
+  restore). No 6-pixel pattern is visible at 8x. In CLDN4465's flat sky the
+  developed tile-periodic luminance fell from 0.0167 stops (without notch and
+  ceiling) to 0.0069; this camera's own unclipped smooth sky develops at
+  0.0070, and G and B reach the highlights-off level (0.0047 vs 0.0042). The
+  rest is unclipped red's own phase response through demosaicing.
+- The default 16 iterations stay as close to a converged solve as on Bayer
+  (mean 0.0004-0.004 stops).
+- Vulkan matches the CPU to 6e-5 relative on directional fields; measured
+  samples below the threshold stay bit-identical.
+- On the local RTX 3060 (32 CPU workers, a busy host), the highlights stage of
+  the six 24-26 MP frames took 0.08-1.2 s on the CPU and 0.12-0.64 s with
+  Vulkan (best of five). The notch costs about 40-50 ms on a 4-5 MP MIN
+  window; the ceiling's histogram shares the clipped-extent pass.
+
+Limits:
+
+- The ceiling changes colour where a channel saturates below its reference:
+  such samples now receive the full prediction instead of about 78% of it (on
+  CLDN4465 the sky's blue). The rule was tuned on six frames; a hot pixel above
+  the plateau, too few clipped samples or a spread cluster leave the reference.
+- The notch removes at most 0.01 stops of genuine tile-periodic texture from
+  MIN.
+- The spatial clipping estimator reads Bayer phases; X-Trans frames use the
+  normalization references for the donor threshold.
+- Rows carry eight slots: hierarchy rows store 32 more bytes and assembly 80
+  more per unknown than on Bayer. Admission charges these, the compact index
+  and the notch's context buffers; measured peaks on the six frames stayed at
+  1.6-2.3x below the bound (Bayer frames 1.6-2.0x).
 
 # Other methods
 

@@ -1,5 +1,7 @@
 //! Per-frame method selection by CFA kind: X-Trans frames run an X-Trans
 //! algorithm and skip Bayer-only stages; Bayer frames keep their behaviour.
+//! Every registered highlight method runs on X-Trans; a test method stands in
+//! for a Bayer-only one.
 #[path = "../../../tests/support/dng.rs"]
 #[allow(dead_code)]
 mod dng;
@@ -10,7 +12,7 @@ use vkraw_core::{
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
     encoding::ExrSettings,
     highlight,
-    image::{BayerPattern, CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage},
+    image::{BayerPattern, CfaImage, CfaKind, CfaPattern, Interpolation, Linear, Plane, RgbImage},
     postfilter::{Filtered, PostFilter},
     raw,
     scheduling::{self, Job, ScheduleOptions},
@@ -37,6 +39,17 @@ impl DemosaicAlgorithm for Mono {
     fn run_cpu(&self, input: &CfaImage<Interpolation>) -> anyhow::Result<RgbImage<Interpolation>> {
         let plane = Plane::new(input.size(), input.samples().to_vec())?;
         RgbImage::from_planes([plane.clone(), plane.clone(), plane])
+    }
+}
+
+/// A highlight method with the default requirements: Bayer sensors only.
+struct BayerOnly;
+impl highlight::HighlightReconstruction for BayerOnly {
+    fn name(&self) -> &'static str {
+        "bayer-only"
+    }
+    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -112,16 +125,18 @@ fn xtrans_frames_run_dmod_with_the_configured_post_filter_and_without_diag() {
 }
 
 #[test]
-fn an_xtrans_algorithm_takes_the_post_filter_with_bayer_highlights_off() {
+fn an_xtrans_algorithm_takes_the_post_filter_and_bayer_only_highlights_are_off() {
     let dir = tempfile::tempdir().unwrap();
     let path = xtrans_dng(dir.path());
     let wrapped = Filtered::wrap(Arc::new(Mono), PostFilter::DEFAULT);
     assert_eq!(wrapped.post_filter(), Some(PostFilter::DEFAULT));
+    // The default, RHI, runs on X-Trans frames.
     let options = DevelopOptions {
         algorithm: wrapped,
         ..Default::default()
     };
     assert_eq!(options.highlight.name(), "rhi");
+    assert!(!options.highlight_unsupported(CfaKind::XTrans));
     let frame = develop::develop_cpu(raw::load(&path).unwrap(), &options).unwrap();
     assert_eq!(frame.metadata["algorithm"], "xtrans-test");
     assert_eq!(frame.metadata["algorithm-settings"], "");
@@ -129,15 +144,26 @@ fn an_xtrans_algorithm_takes_the_post_filter_with_bayer_highlights_off() {
         frame.metadata["post-filter"],
         PostFilter::DEFAULT.describe()
     );
+    assert_eq!(frame.metadata["highlight"], "rhi");
+    assert_eq!(frame.metadata["highlight-stage"], "linear-xtrans");
+    assert!(frame.metadata.contains_key("highlight-edge-floor"));
+    assert!(frame.highlight_time.is_some());
+    assert!(frame.warnings.is_empty());
+    // A Bayer-only method is turned off and reported.
+    let options = DevelopOptions {
+        highlight: Arc::new(BayerOnly),
+        ..options
+    };
+    assert!(options.highlight_unsupported(CfaKind::XTrans));
+    let frame = develop::develop_cpu(raw::load(&path).unwrap(), &options).unwrap();
     assert_eq!(
         frame.metadata["highlight"],
-        "off (rhi needs a Bayer sensor)"
+        "off (bayer-only needs a Bayer sensor)"
     );
-    assert!(!frame.metadata.contains_key("highlight-edge-floor"));
     assert_eq!(frame.highlight_time, None);
     assert_eq!(
         frame.warnings,
-        ["highlight reconstruction is off for X-Trans frames: rhi needs a Bayer sensor"]
+        ["highlight reconstruction is off for X-Trans frames: bayer-only needs a Bayer sensor"]
     );
     assert!(matches!(frame.pixels, DevelopedPixels::Rgb(_)));
     // Highlights already off: nothing is substituted or reported.
@@ -282,15 +308,13 @@ fn the_scheduler_plans_and_develops_xtrans_frames_with_their_algorithm() {
     )
     .unwrap();
     let timings = report.frames[0].result.as_ref().unwrap();
-    assert_eq!(timings.warnings.len(), 1);
+    assert!(timings.warnings.is_empty());
     let decoded = exr::prelude::read_first_flat_layer_from_file(&jobs[0].output).unwrap();
     let attribute =
         |key: &str| decoded.layer_data.attributes.other[&exr::prelude::Text::from(key)].clone();
     let text =
         |value: &str| exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from(value));
     assert_eq!(attribute("vkraw/algorithm"), text("xtrans-test"));
-    assert_eq!(
-        attribute("vkraw/highlight"),
-        text("off (rhi needs a Bayer sensor)")
-    );
+    assert_eq!(attribute("vkraw/highlight"), text("rhi"));
+    assert_eq!(attribute("vkraw/highlight-stage"), text("linear-xtrans"));
 }
