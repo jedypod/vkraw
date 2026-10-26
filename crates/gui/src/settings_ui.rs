@@ -8,7 +8,7 @@ use crate::{
 };
 use eframe::egui::{self, RichText, Ui};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::{path::PathBuf, rc::Rc};
 use vkraw_app::{
     output::Action,
     registry::Registries,
@@ -18,7 +18,9 @@ use vkraw_app::{
 };
 
 pub struct SettingsView {
-    descriptors: Vec<Descriptor>,
+    /// Shared with each frame's controls, which also borrow the app mutably.
+    /// Help includes the unit.
+    descriptors: Rc<[Descriptor]>,
     search: String,
     /// Text being typed into numeric fields, by descriptor id (and index).
     text: HashMap<String, String>,
@@ -48,7 +50,15 @@ fn parse_float(text: &str) -> Result<f64, String> {
 impl SettingsView {
     pub fn new(registries: &Registries) -> Self {
         Self {
-            descriptors: schema::descriptors(registries),
+            descriptors: schema::descriptors(registries)
+                .into_iter()
+                .map(|mut d| {
+                    if !d.unit.is_empty() {
+                        d.help = format!("{} Unit: {}.", d.help, d.unit);
+                    }
+                    d
+                })
+                .collect(),
             search: String::new(),
             text: HashMap::new(),
             advanced: HashSet::new(),
@@ -131,13 +141,6 @@ impl SettingsView {
             );
         });
         ui.separator();
-        let issues: HashMap<String, String> = match &app.effective {
-            Ok(_) => HashMap::new(),
-            Err(issues) => issues
-                .iter()
-                .map(|i| (i.field.clone(), i.message.clone()))
-                .collect(),
-        };
         // Alt+left-drag scrolls the panel; a plain drag never does (the wheel
         // still scrolls). A drag that a control owns, such as an Alt+drag on
         // a numeric field, is left to that control.
@@ -165,13 +168,11 @@ impl SettingsView {
         }
         let scrolled = area.show(ui, |ui| {
             let search = app.settings_view.search.trim().to_owned();
+            let descriptors = app.settings_view.descriptors.clone();
             for group in Group::ALL {
-                let members: Vec<Descriptor> = app
-                    .settings_view
-                    .descriptors
+                let members: Vec<&Descriptor> = descriptors
                     .iter()
                     .filter(|d| d.group == group && !d.hidden && d.matches(&search))
-                    .cloned()
                     .collect();
                 // Output settings live in the output pane.
                 if members.is_empty() || group == Group::Output {
@@ -187,8 +188,8 @@ impl SettingsView {
                     let (common, advanced): (Vec<_>, Vec<_>) = members
                         .into_iter()
                         .partition(|d| !d.advanced || !search.is_empty());
-                    for d in &common {
-                        control(app, ui, d, &issues);
+                    for d in common {
+                        control(app, ui, d);
                     }
                     if !advanced.is_empty() {
                         let open = app.settings_view.advanced.contains(&group);
@@ -207,8 +208,8 @@ impl SettingsView {
                             }
                         }
                         if open {
-                            for d in &advanced {
-                                control(app, ui, d, &issues);
+                            for d in advanced {
+                                control(app, ui, d);
                             }
                         }
                     }
@@ -248,23 +249,13 @@ impl SettingsView {
         ui.style_mut().interaction.selectable_labels = false;
         ui.add_space(4.);
         ui.heading("Output");
-        let issues: HashMap<String, String> = match &app.effective {
-            Ok(_) => HashMap::new(),
-            Err(issues) => issues
-                .iter()
-                .map(|i| (i.field.clone(), i.message.clone()))
-                .collect(),
-        };
         destination(app, ui);
-        let output: Vec<Descriptor> = app
-            .settings_view
-            .descriptors
+        let descriptors = app.settings_view.descriptors.clone();
+        for d in descriptors
             .iter()
             .filter(|d| d.group == Group::Output && !d.hidden)
-            .cloned()
-            .collect();
-        for d in &output {
-            control(app, ui, d, &issues);
+        {
+            control(app, ui, d);
         }
         plan(app, ui);
     }
@@ -301,15 +292,10 @@ pub(crate) fn inactive(app: &VKrawApp, id: &str) -> vkraw_app::settings::Inactiv
             .then_some("X-Trans frames run DMOD's X-Trans form, which has no settings")
     })
 }
-fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<String, String>) {
+fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
     let inactive = inactive(app, &d.id);
     let Some(value) = app.settings.get(&app.registries, &d.id) else {
         return;
-    };
-    let help = if d.unit.is_empty() {
-        d.help.clone()
-    } else {
-        format!("{} Unit: {}.", d.help, d.unit)
     };
     ui.add_enabled_ui(inactive.is_none(), |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -317,7 +303,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
             let label = if d.kind == Kind::Bool {
                 egui::Id::NULL
             } else {
-                ui.label(&d.label).on_hover_text(&help).id
+                ui.label(&d.label).on_hover_text(&d.help).id
             };
             match (&d.kind, value) {
                 (Kind::Choice(choices), Value::Choice(current)) => {
@@ -342,7 +328,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             }
                         })
                         .response
-                        .on_hover_text(&help);
+                        .on_hover_text(&d.help);
                     if let Some(c) = chosen
                         && c != current
                     {
@@ -360,7 +346,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                 (Kind::Bool, Value::Bool(mut on)) => {
                     if ui
                         .checkbox(&mut on, &d.label)
-                        .on_hover_text(&help)
+                        .on_hover_text(&d.help)
                         .changed()
                     {
                         set(app, &d.id, Value::Bool(on));
@@ -394,7 +380,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             set(app, &d.id, Value::Float(v));
                         }
                     }
-                    number(app, ui, &d.id, current, &help, label, |v| {
+                    number(app, ui, &d.id, current, &d.help, label, |v| {
                         Ok(Value::Float(v))
                     });
                     if !d.unit.is_empty() {
@@ -440,7 +426,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             }
                         }
                         let (min, max) = (*min, *max);
-                        number(app, ui, &d.id, n as f64, &help, label, move |v| {
+                        number(app, ui, &d.id, n as f64, &d.help, label, move |v| {
                             if v.fract() != 0. || v < min as f64 || v > max as f64 {
                                 Err(format!("enter a whole number from {min} to {max}"))
                             } else {
@@ -453,7 +439,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                     let mut is_auto = current.is_none();
                     if ui
                         .checkbox(&mut is_auto, "Auto")
-                        .on_hover_text(&help)
+                        .on_hover_text(&d.help)
                         .changed()
                     {
                         set(
@@ -463,7 +449,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                         );
                     }
                     if let Some(bytes) = current {
-                        size(app, ui, &d.id, bytes, &help, label, Value::Size);
+                        size(app, ui, &d.id, bytes, &d.help, label, Value::Size);
                     }
                 }
                 (Kind::GpuSize, Value::Gpu(current)) => {
@@ -490,7 +476,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                         );
                     }
                     if let GpuMemory::Fixed(bytes) = current {
-                        size(app, ui, &d.id, bytes, &help, label, |b| {
+                        size(app, ui, &d.id, bytes, &d.help, label, |b| {
                             Value::Gpu(b.map_or(GpuMemory::Default, GpuMemory::Fixed))
                         });
                     }
@@ -503,7 +489,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                             let id = format!("{}#{i}", d.id);
                             let mut all = values.clone();
                             let current = values[i];
-                            number(app, ui, &id, current, &help, label, move |v| {
+                            number(app, ui, &id, current, &d.help, label, move |v| {
                                 all[i] = v;
                                 Ok(Value::Floats(all.clone()))
                             });
@@ -515,7 +501,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
                 }
                 (Kind::List(n), Value::Floats(values)) => {
                     ui.end_row();
-                    list(app, ui, &d.id, *n, &values, &help, label);
+                    list(app, ui, &d.id, *n, &values, &d.help, label);
                 }
                 _ => {}
             }
@@ -524,12 +510,23 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<Str
     if let Some(reason) = inactive {
         ui.label(RichText::new(format!("   {reason}")).small().weak());
     }
+    // A typed-text error for the field or one of its `id#index` parts,
+    // else a validation issue.
     let error = app
         .field_errors
         .iter()
-        .find(|(k, _)| **k == d.id || k.starts_with(&format!("{}#", d.id)))
-        .map(|(_, v)| v.clone())
-        .or_else(|| issues.get(&d.id).cloned());
+        .find(|(k, _)| {
+            k.strip_prefix(d.id.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('#'))
+        })
+        .map(|(_, v)| v.as_str())
+        .or_else(|| {
+            let issues = app.effective.as_ref().err()?;
+            issues
+                .iter()
+                .find(|i| i.field == d.id)
+                .map(|i| i.message.as_str())
+        });
     if let Some(message) = error
         && inactive.is_none()
     {

@@ -507,14 +507,7 @@ impl VKrawApp {
         self.queue
             .ordered()
             .into_iter()
-            .filter(|f| {
-                self.queue.frame(*f).is_some_and(|f| {
-                    matches!(
-                        f.status,
-                        Status::Failed(_) | Status::Cancelled | Status::Interrupted
-                    )
-                })
-            })
+            .filter(|f| self.queue.frame(*f).is_some_and(|f| retryable(&f.status)))
             .collect()
     }
     pub fn retry(&mut self) {
@@ -1063,6 +1056,12 @@ impl VKrawApp {
     }
 }
 
+fn retryable(status: &Status) -> bool {
+    matches!(
+        status,
+        Status::Failed(_) | Status::Cancelled | Status::Interrupted
+    )
+}
 pub fn duration(d: Duration) -> String {
     if d < Duration::from_secs(1) {
         format!("{:.0} ms", d.as_secs_f64() * 1000.)
@@ -1240,7 +1239,7 @@ impl VKrawApp {
                 ui.separator();
                 let blocker = self.submit_blocker();
                 let no_output = self.output_directory.is_none();
-                let selected = self.queue_view.selected_frames(&self.queue).len();
+                let selected = self.queue_view.selected_count(&self.queue);
                 let render_tip = match (&blocker, selected, no_output) {
                     (Some(b), _, _) => format!("Unavailable: {b}"),
                     (_, 0, _) => "Select frames or folders in the queue".into(),
@@ -1278,7 +1277,7 @@ impl VKrawApp {
                 {
                     self.process_queue();
                 }
-                let retry = self.retryable().len();
+                let retry = self.queue.frames().filter(|f| retryable(&f.status)).count();
                 if ui
                     .add_enabled(
                         blocker.is_none() && !no_output && retry > 0,

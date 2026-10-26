@@ -2,7 +2,10 @@
 //! Rows are painted directly and virtualized, so large queues stay fast.
 use crate::app::{Level, VKrawApp, duration};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Ui, pos2, vec2};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 use vkraw_app::{
     output::Action,
     queue::{Filter, FrameId, Node, NodeKey, Queue, Status, StatusKind},
@@ -21,10 +24,14 @@ pub struct QueueView {
     anchor: Option<NodeKey>,
     cursor: Option<NodeKey>,
     pub filter: Filter,
-    tree: Vec<Node>,
-    frames_of: HashMap<NodeKey, Vec<FrameId>>,
+    /// Shared so rows can borrow it while they mutate the rest of the app.
+    tree: Rc<[Node]>,
     built: Option<(u64, Filter, u64)>,
     status_revision: u64,
+    /// Each folder row's status summary, for the tree and statuses of
+    /// `summarized`.
+    summaries: HashMap<NodeKey, String>,
+    summarized: Option<(u64, u64)>,
     scroll_to: Option<usize>,
     /// Rows shown last frame, to scroll only when the active row is hidden.
     visible: std::ops::Range<usize>,
@@ -68,17 +75,12 @@ impl QueueView {
             },
         );
         if self.built.as_ref() == Some(&key) {
+            self.summarize(queue);
             return;
         }
-        self.tree = queue.tree(&self.filter);
-        self.frames_of.clear();
-        fn index(nodes: &[Node], map: &mut HashMap<NodeKey, Vec<FrameId>>) {
-            for node in nodes {
-                map.insert(node.key.clone(), node.frames.clone());
-                index(&node.children, map);
-            }
-        }
-        index(&self.tree, &mut self.frames_of);
+        self.tree = queue.tree(&self.filter).into();
+        self.summarized = None;
+        self.summarize(queue);
         // Removed rows leave the selection; expansion is kept by key.
         self.selected.retain(|k| match k {
             NodeKey::Frame(f) => queue.frame(*f).is_some(),
@@ -90,10 +92,72 @@ impl QueueView {
         }
         self.built = Some(key);
     }
+    /// Recount the folder rows' statuses after the tree or a status changed.
+    fn summarize(&mut self, queue: &Queue) {
+        let key = (queue.revision(), self.status_revision);
+        if self.summarized == Some(key) {
+            return;
+        }
+        fn walk(nodes: &[Node], queue: &Queue, out: &mut HashMap<NodeKey, String>) {
+            for node in nodes.iter().filter(|n| !n.is_frame()) {
+                let mut counts: HashMap<StatusKind, usize> = HashMap::new();
+                for frame in node.frames.iter().filter_map(|f| queue.frame(*f)) {
+                    *counts.entry(frame.status_kind()).or_default() += 1;
+                }
+                let summary: Vec<String> = [
+                    (StatusKind::Succeeded, "✔"),
+                    (StatusKind::Active, "⚙"),
+                    (StatusKind::Failed, "✖"),
+                    (StatusKind::Skipped, "⏭"),
+                    (StatusKind::Cancelled, "🚫"),
+                    (StatusKind::Interrupted, "⚠"),
+                    (StatusKind::Missing, "?"),
+                ]
+                .into_iter()
+                .filter_map(|(k, icon)| {
+                    counts
+                        .get(&k)
+                        .map(|n| format!("{icon} {n} {}", k.label().to_lowercase()))
+                })
+                .collect();
+                out.insert(node.key.clone(), summary.join(" · "));
+                walk(&node.children, queue, out);
+            }
+        }
+        self.summaries.clear();
+        walk(&self.tree, queue, &mut self.summaries);
+        self.summarized = Some(key);
+    }
+    /// The listed node with this key.
+    fn node(&self, key: &NodeKey) -> Option<&Node> {
+        fn find<'a>(nodes: &'a [Node], key: &NodeKey) -> Option<&'a Node> {
+            nodes.iter().find_map(|n| {
+                (n.key == *key)
+                    .then_some(n)
+                    .or_else(|| find(&n.children, key))
+            })
+        }
+        find(&self.tree, key)
+    }
     /// Frames for curation actions: every selected leaf and every frame
     /// below a selected folder, in queue order. Hidden rows of a selected
     /// folder are included.
     pub fn selected_frames(&self, queue: &Queue) -> Vec<FrameId> {
+        let set = self.selected_set(queue);
+        if set.is_empty() {
+            return Vec::new();
+        }
+        queue
+            .ordered()
+            .into_iter()
+            .filter(|f| set.contains(f))
+            .collect()
+    }
+    /// How many frames [`Self::selected_frames`] lists, without ordering them.
+    pub fn selected_count(&self, queue: &Queue) -> usize {
+        self.selected_set(queue).len()
+    }
+    fn selected_set(&self, queue: &Queue) -> HashSet<FrameId> {
         let mut set = HashSet::new();
         for key in &self.selected {
             match key {
@@ -106,17 +170,15 @@ impl QueueView {
                     }
                 }
                 folder => {
-                    if let Some(frames) = self.frames_of.get(folder) {
-                        set.extend(frames.iter().copied());
+                    if let Some(node) = self.node(folder) {
+                        set.extend(node.frames.iter().copied());
                     }
                 }
             }
         }
-        queue
-            .ordered()
-            .into_iter()
-            .filter(|f| set.contains(f))
-            .collect()
+        // Rows can outlive their frames until the next rebuild.
+        set.retain(|f| queue.frame(*f).is_some());
+        set
     }
     /// Frames in the order the tree lists them: each folder's subfolders,
     /// then its frames, folder by folder.
@@ -208,10 +270,10 @@ impl QueueView {
         if let NodeKey::Frame(f) = key {
             self.active = Some(f);
         } else if matches!(key, NodeKey::Sequence(_))
-            && let Some(frames) = self.frames_of.get(&key)
-            && !self.active.is_some_and(|f| frames.contains(&f))
+            && let Some(node) = self.node(&key)
+            && !self.active.is_some_and(|f| node.frames.contains(&f))
         {
-            self.active = frames.first().copied();
+            self.active = node.frames.first().copied();
         }
         self.cursor = Some(key);
     }
@@ -224,14 +286,12 @@ impl QueueView {
         }
         toolbar(app, ui);
         ui.separator();
-        // Borrow the tree's nodes while rows mutate the rest of the app.
-        let tree = std::mem::take(&mut app.queue_view.tree);
+        let tree = app.queue_view.tree.clone();
         let mut rows = Vec::new();
         Node::visible(&tree, &app.queue_view.expanded, &mut rows);
         let keys: Vec<NodeKey> = rows.iter().map(|(_, n)| n.key.clone()).collect();
         if tree.is_empty() {
             ui.label("No queued frames match the filter. Process queue still includes every queued frame.");
-            app.queue_view.tree = tree;
             return;
         }
         // Not while typing, and not while the pointer is over a floating
@@ -268,7 +328,6 @@ impl QueueView {
             }
         });
         drop(rows);
-        app.queue_view.tree = tree;
         for action in actions {
             match action {
                 RowAction::Toggle(key) => {
@@ -422,11 +481,11 @@ fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
             app.queue_view.expanded.clear();
         }
         ui.separator();
-        let selected = app.queue_view.selected_frames(&app.queue);
+        let selected = app.queue_view.selected_count(&app.queue);
         if ui
             .add_enabled(
-                !selected.is_empty(),
-                egui::Button::new(format!("🗑 Remove from queue ({})", selected.len())),
+                selected > 0,
+                egui::Button::new(format!("🗑 Remove from queue ({selected})")),
             )
             .on_hover_text("Remove the selected frames, or every frame in selected folders, from the queue. Source files are never deleted. (Delete)")
             .clicked()
@@ -539,7 +598,7 @@ fn row(
         )
     });
     let cursor = app.queue_view.cursor.as_ref() == Some(&node.key);
-    let visuals = ui.visuals().clone();
+    let visuals = ui.visuals();
     let painter = ui.painter_at(rect);
     if selected {
         painter.rect_filled(rect, 2., visuals.selection.bg_fill);
@@ -581,12 +640,6 @@ fn row(
             font.clone(),
             text,
         );
-        let mut counts: HashMap<StatusKind, usize> = HashMap::new();
-        for f in &node.frames {
-            if let Some(frame) = app.queue.frame(*f) {
-                *counts.entry(frame.status_kind()).or_default() += 1;
-            }
-        }
         clip(Rect::from_x_y_ranges(
             x + INDENT..=status_x - 8.,
             rect.y_range(),
@@ -598,22 +651,7 @@ fn row(
             font.clone(),
             text,
         );
-        let summary: Vec<String> = [
-            (StatusKind::Succeeded, "✔"),
-            (StatusKind::Active, "⚙"),
-            (StatusKind::Failed, "✖"),
-            (StatusKind::Skipped, "⏭"),
-            (StatusKind::Cancelled, "🚫"),
-            (StatusKind::Interrupted, "⚠"),
-            (StatusKind::Missing, "?"),
-        ]
-        .into_iter()
-        .filter_map(|(k, icon)| {
-            counts
-                .get(&k)
-                .map(|n| format!("{icon} {n} {}", k.label().to_lowercase()))
-        })
-        .collect();
+        let summary = app.queue_view.summaries.get(&node.key);
         clip(Rect::from_x_y_ranges(
             status_x..=rect.right(),
             rect.y_range(),
@@ -621,7 +659,7 @@ fn row(
         .text(
             pos2(status_x, mid),
             Align2::LEFT_CENTER,
-            summary.join(" · "),
+            summary.map_or("", String::as_str),
             FontId::proportional(12.),
             visuals.weak_text_color(),
         );
