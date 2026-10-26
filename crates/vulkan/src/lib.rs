@@ -810,7 +810,12 @@ impl VulkanBackend {
         }
         let output: Result<Vec<_>> = mapped
             .par_chunks_exact(bytes as usize)
-            .map(|plane| Plane::new(size, readback::copy_plane(plane)))
+            .map(|plane| {
+                let (samples, finite) = readback::copy_plane(plane);
+                // The message of `RgbImage::ensure_finite`.
+                ensure!(finite, "processing produced nonfinite RGB");
+                Plane::new(size, samples)
+            })
             .collect();
         drop(mapped);
         readback.unmap();
@@ -824,7 +829,6 @@ impl VulkanBackend {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("GPU plane count mismatch"))?,
         )?;
-        image.ensure_finite()?;
         Ok(Readback::Rgb(image))
     }
 }

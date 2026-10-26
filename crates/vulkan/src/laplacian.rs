@@ -537,13 +537,10 @@ impl super::VulkanBackend {
         rx.recv_timeout(Duration::from_secs(1))
             .context("Laplacian download timeout")??;
         let mapped = pool.readback.slice(..bytes).get_mapped_range();
-        let out = super::readback::copy_plane(&mapped);
+        let (out, finite) = super::readback::copy_plane(&mapped);
         drop(mapped);
         pool.readback.unmap();
-        ensure!(
-            out.iter().all(|v| v.is_finite()),
-            "nonfinite Vulkan Laplacian result"
-        );
+        ensure!(finite, "nonfinite Vulkan Laplacian result");
         Ok(out)
     }
 }
