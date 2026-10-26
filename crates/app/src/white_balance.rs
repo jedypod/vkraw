@@ -1,4 +1,8 @@
 //! CLI syntax for camera white balance, explicit gains and temperature.
+use crate::{
+    schema::list_items,
+    settings::{KELVIN, kelvin_message},
+};
 use anyhow::{Context, Result, bail, ensure};
 use vkraw_core::color::{
     camera::{WhiteBalance, normalize_gains},
@@ -12,14 +16,9 @@ pub fn parse(spec: &str) -> Result<WhiteBalance> {
         "none" => return Ok(WhiteBalance::None),
         _ => {}
     }
-    ensure!(
-        !spec.split(',').any(|part| part.trim().is_empty()),
-        "white balance contains an empty value"
-    );
-    let values: Vec<_> = spec
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|v| !v.is_empty())
-        .collect();
+    let Some(values) = list_items(spec) else {
+        bail!("white balance contains an empty value")
+    };
     match values.as_slice() {
         [value] => {
             let kelvin: f64 = value
@@ -27,8 +26,8 @@ pub fn parse(spec: &str) -> Result<WhiteBalance> {
                 .parse()
                 .context("white balance must be camera, none, three RGB gains, or a Kelvin number (e.g. 5600k)")?;
             ensure!(
-                kelvin.is_finite() && (2000.0..=50000.0).contains(&kelvin),
-                "white-balance temperature must be 2000–50000 K"
+                kelvin.is_finite() && KELVIN.contains(&kelvin),
+                kelvin_message()
             );
             Ok(WhiteBalance::Temperature { kelvin, tint: 0. })
         }
