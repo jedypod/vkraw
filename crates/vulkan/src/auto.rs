@@ -299,6 +299,10 @@ impl ComputeBackend for AutoBackend {
     fn cached_workspace_bytes(&self) -> usize {
         self.gpu.as_ref().map_or(0, |g| g.cached_workspace_bytes())
     }
+    fn develop_lanes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> usize {
+        self.device_for(algorithm)
+            .map_or(1, |gpu| gpu.develop_lanes(size, algorithm))
+    }
     fn trim_workspace(&self, limit: usize, size: Size) {
         if let Some(gpu) = &self.gpu {
             gpu.trim_workspace(limit, size);

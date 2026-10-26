@@ -102,7 +102,8 @@ workable requirement, e.g. `frame needs at least 251.26M of memory; memory limit
 is 128M`; setting the limit to that figure admits the frame.
 
 Host storage for each queued frame is charged separately; the single processing
-workspace is charged once at the maximum admitted requirement. Idle retained
+workspace is charged once at the maximum admitted requirement, and once more
+while a second GPU frame develops beside the first. Idle retained
 storage stays charged after output completion, or is released rather than
 charged past the hard limit. Compatible GPU frames reuse scratch, upload,
 uniform, bind-group and readback allocations. A larger or incompatible workspace

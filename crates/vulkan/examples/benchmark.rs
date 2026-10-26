@@ -1,13 +1,120 @@
 //! cargo run --release -p vkraw-vulkan --example benchmark -- dwi,mlri synthetic 5 --profile
-use std::{path::Path, time::Instant};
+//!
+//! With `--lanes N`, develop the frame `repeats` times (half output with the
+//! colour epilogue), first one at a time and then from N threads, and report
+//! both wall times: the develop stage's throughput when one frame's download
+//! is copied out while the next frame records and computes. With
+//! `--preview`, time decode and develop of the RAW file through the
+//! scheduler's preview path instead.
+use anyhow::Context;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Instant,
+};
 use vkraw_core::{
     algorithms,
     backend::{ComputeBackend, CpuBackend},
-    image::{BayerPattern, CfaImage, Plane, Size},
-    raw,
+    color::processing::PixelColor,
+    develop::DevelopOptions,
+    encoding::{ExrSampleType, ExrSettings},
+    image::{BayerPattern, CfaImage, Linear, Plane, Size},
+    raw, scheduling,
     transfer::{self, LOG},
 };
 use vkraw_vulkan::VulkanBackend;
+
+/// Time `repeats` previews of the file `source` through the scheduler's
+/// preview path, which decodes and develops one frame in memory.
+fn preview_latency(
+    gpu: &VulkanBackend,
+    names: &str,
+    source: &Path,
+    repeats: usize,
+) -> anyhow::Result<()> {
+    let schedule = scheduling::ScheduleOptions::default();
+    let shared = scheduling::SharedResources::new(&schedule)?;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    println!("algorithm,previews,median_ms,min_ms");
+    for name in names.split(',') {
+        let algorithm = algorithms::lookup(name)?;
+        let options = DevelopOptions {
+            algorithm: algorithms::configure(algorithm, &algorithm.setting_values())?,
+            ..Default::default()
+        };
+        let mut times = Vec::new();
+        for _ in 0..=repeats {
+            let start = Instant::now();
+            scheduling::develop_preview(
+                source,
+                &options,
+                &ExrSettings::default(),
+                &schedule,
+                gpu,
+                &shared,
+                &cancel,
+                |_| Ok(((), 0)),
+                |_| {},
+            )?;
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        // The first preview compiles and allocates; report warm ones.
+        let mut warm = times.split_off(1);
+        warm.sort_by(f64::total_cmp);
+        println!("{name},{repeats},{:.1},{:.1}", warm[repeats / 2], warm[0]);
+    }
+    Ok(())
+}
+/// Develop `input` `frames` times from one thread, then from `lanes`.
+fn develop_throughput(
+    gpu: &VulkanBackend,
+    names: &str,
+    input: &CfaImage<Linear>,
+    frames: usize,
+    lanes: usize,
+) -> anyhow::Result<()> {
+    let identity = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let color = PixelColor::new([1.; 3], identity);
+    println!("algorithm,frames,lanes,serial_ms,overlapped_ms,speedup");
+    for name in names.split(',') {
+        let algorithm = algorithms::lookup(name)?;
+        let develop = || -> anyhow::Result<()> {
+            gpu.try_develop(algorithm, input, &LOG, &color, ExrSampleType::Half)?
+                .context("no device route")?;
+            Ok(())
+        };
+        develop()?;
+        let run = |threads: usize| -> anyhow::Result<f64> {
+            let next = AtomicUsize::new(0);
+            let start = Instant::now();
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..threads)
+                    .map(|_| {
+                        scope.spawn(|| -> anyhow::Result<()> {
+                            while next.fetch_add(1, Ordering::Relaxed) < frames {
+                                develop()?;
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                workers.into_iter().try_for_each(|worker| {
+                    worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("develop worker panicked"))?
+                })
+            })?;
+            Ok(start.elapsed().as_secs_f64() * 1000.)
+        };
+        let serial = run(1)?;
+        let overlapped = run(lanes)?;
+        println!(
+            "{name},{frames},{lanes},{serial:.1},{overlapped:.1},{:.2}",
+            serial / overlapped
+        );
+    }
+    Ok(())
+}
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -27,6 +134,9 @@ fn main() -> anyhow::Result<()> {
     } else {
         VulkanBackend::new()?
     };
+    if args.iter().any(|s| s == "--preview") {
+        return preview_latency(&gpu, names, Path::new(source), repeats);
+    }
     let input = if source == "synthetic" {
         let pattern = BayerPattern::Rggb;
         CfaImage::new(
@@ -40,6 +150,11 @@ fn main() -> anyhow::Result<()> {
     } else {
         raw::load(Path::new(source))?.mosaic
     };
+    if let Some(lanes) = args.windows(2).find(|v| v[0] == "--lanes") {
+        let lanes = lanes[1].parse::<usize>()?;
+        anyhow::ensure!(lanes > 0, "lanes must be positive");
+        return develop_throughput(&gpu, names, &input, repeats, lanes);
+    }
     let input = transfer::encode_bayer(input, &LOG);
     eprintln!(
         "{}; {}x{}; log; {repeats} warm repetitions",

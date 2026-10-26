@@ -1115,11 +1115,202 @@ fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
     assert_eq!(gpu.cached_workspace_bytes(), 0);
     assert_eq!(restore(), first);
 }
+type Hook = Arc<dyn Fn() + Send + Sync>;
+/// Test control over an execution between its submission and its download.
+#[derive(Default)]
+pub(crate) struct Hooks {
+    submitted: Mutex<Option<Hook>>,
+    /// The thread whose next download fails as a device fault would.
+    fault: Mutex<Option<std::thread::ThreadId>>,
+}
+impl Hooks {
+    /// Called after an execution submits and releases the device lock.
+    pub(crate) fn submitted(&self) {
+        let hook = lock(&self.submitted).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    /// Fail the calling thread's download once, if a fault is injected.
+    pub(crate) fn fault(&self) -> Result<()> {
+        let mut fault = lock(&self.fault);
+        if *fault == Some(std::thread::current().id()) {
+            *fault = None;
+            anyhow::bail!("injected device fault");
+        }
+        Ok(())
+    }
+}
+/// Hold the next execution after its submission until the returned sender
+/// fires; the receiver reports that it was reached.
+fn hold_next_download(
+    gpu: &VulkanBackend,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    use std::sync::mpsc;
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+    let resume = Mutex::new(resume_rx);
+    let held = AtomicBool::new(false);
+    *lock(&gpu.hooks.submitted) = Some(Arc::new(move || {
+        if !held.swap(true, Ordering::SeqCst) {
+            reached_tx.send(()).unwrap();
+            lock(&resume)
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap();
+        }
+    }));
+    (reached_rx, resume_tx)
+}
+/// While one frame copies out its download, the next records into a second
+/// workspace. Both are charged as retained storage and kept afterwards;
+/// a limit that cannot hold two keeps develops serial.
+#[test]
+fn overlapping_frames_record_into_two_charged_workspaces() {
+    let Some(gpu) = test_gpu() else { return };
+    let input = plan_input();
+    let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+    let develop = || {
+        rgb(gpu
+            .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
+            .unwrap()
+            .unwrap())
+    };
+    let reference = develop();
+    let one = gpu.cached_workspace_bytes();
+    assert!(one > 0);
+    assert_eq!(gpu.develop_lanes(input.size(), &DWI), 2);
+    let (reached, resume) = hold_next_download(&gpu);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(develop);
+        reached
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        {
+            // The first frame's workspace is lent: retained, not evictable.
+            let held = gpu.lock_state();
+            let held = held.borrow();
+            assert_eq!((held.lent, held.workspace.reserved), (one, 0));
+        }
+        assert_eq!(gpu.cached_workspace_bytes(), one);
+        let second = develop();
+        assert_eq!(gpu.cached_workspace_bytes(), 2 * one);
+        resume.send(()).unwrap();
+        (first.join().unwrap(), second)
+    });
+    for image in [first, second] {
+        for (a, b) in image.planes().iter().zip(reference.planes()) {
+            assert_eq!(a.data(), b.data());
+        }
+    }
+    {
+        let held = gpu.lock_state();
+        let held = held.borrow();
+        assert_eq!(
+            (held.lent, held.workspace.reserved, held.spare.reserved),
+            (0, one, one)
+        );
+    }
+    assert_eq!(gpu.cached_workspace_bytes(), 2 * one);
+    // A frame alone reuses one workspace; the spare stays charged.
+    develop();
+    assert_eq!(gpu.cached_workspace_bytes(), 2 * one);
+    gpu.release_workspace();
+    assert_eq!(gpu.cached_workspace_bytes(), 0);
+    let tight = gpu.with_memory_limit(one * 3 / 2).unwrap();
+    assert_eq!(tight.develop_lanes(input.size(), &DWI), 1);
+}
+/// A device fault in one of two overlapping frames is that frame's alone:
+/// it falls back to the host with its own mosaic, while the frame being
+/// read back keeps its device result.
+#[test]
+fn a_fault_while_another_frame_is_read_back_falls_back_alone() {
+    let Some(gpu) = test_gpu() else { return };
+    let frame = |offset: f32| vkraw_core::raw::RawFrame {
+        mosaic: CfaImage::new(
+            Plane::from_fn(Size::new(241, 233).unwrap(), |x, y| {
+                ((x * 17 + y * 29) % 41) as f32 / 23. + offset
+            }),
+            BayerPattern::Grbg,
+        )
+        .unwrap(),
+        crop: vkraw_core::image::Rect::full(Size::new(241, 233).unwrap()),
+        active_area: vkraw_core::image::Rect::full(Size::new(241, 233).unwrap()),
+        source_orientation: vkraw_core::image::Orientation(1),
+        applied_orientation: vkraw_core::image::Orientation(1),
+        clipping: [1.; 3],
+        white_level: 1.,
+        metadata: Default::default(),
+    };
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let develop =
+        |backend: &dyn ComputeBackend, offset| match vkraw_core::develop::develop_for_output(
+            frame(offset),
+            &options,
+            backend,
+            ExrSampleType::Float,
+        )
+        .unwrap()
+        .pixels
+        {
+            vkraw_core::develop::DevelopedPixels::Rgb(rgb) => rgb,
+            _ => panic!("host RGB"),
+        };
+    let same = |a: &RgbImage<Linear>, b: &RgbImage<Linear>| {
+        a.planes()
+            .iter()
+            .zip(b.planes())
+            .all(|(a, b)| a.data() == b.data())
+    };
+    let on_device = develop(&gpu, 0.);
+    let on_host = develop(&CpuBackend, 0.25);
+    let auto = auto(gpu);
+    let Some(gpu) = auto.gpu.as_ref() else {
+        unreachable!()
+    };
+    let (reached, resume) = hold_next_download(gpu);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| develop(&auto, 0.));
+        reached
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        *lock(&gpu.hooks.fault) = Some(std::thread::current().id());
+        let second = develop(&auto, 0.25);
+        // The fault disabled the device for the run, not the frame in flight.
+        assert_eq!(auto.name(), "cpu");
+        resume.send(()).unwrap();
+        (first.join().unwrap(), second)
+    });
+    assert!(same(&first, &on_device));
+    assert!(same(&second, &on_host));
+    // Storage was discarded meanwhile: the lent workspace is not kept.
+    assert_eq!(gpu.cached_workspace_bytes(), 0);
+}
 fn held(entry: Retained) -> usize {
     match entry {
+        Retained::Spare => 0,
         Retained::Workspace => 40,
         Retained::Laplacian => 30,
     }
+}
+#[test]
+fn the_spare_workspace_is_evicted_first() {
+    let with_spare = |entry| match entry {
+        Retained::Spare => 40,
+        entry => held(entry),
+    };
+    assert_eq!(
+        Retained::evictions(with_spare, Retained::Workspace, 40, 70),
+        [Retained::Spare]
+    );
+    assert_eq!(
+        Retained::evictions(with_spare, Retained::Laplacian, 30, 60),
+        [Retained::Spare, Retained::Workspace]
+    );
+    assert!(Retained::evictions(with_spare, Retained::Workspace, 40, 110).is_empty());
 }
 #[test]
 fn eviction_keeps_everything_that_fits() {

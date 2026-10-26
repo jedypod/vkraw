@@ -163,10 +163,14 @@ Why it is built this way:
   machine busy while the demosaicer works. One measured eight-frame batch
   finished 22.5% faster with overlap, and a lossless float batch finished 38.8%
   faster ([PIPELINE_PERFORMANCE.md](PIPELINE_PERFORMANCE.md)).
-- **Only one frame develops at a time.** The develop stage passes through a
-  single gate. The GPU can only usefully run one large job at a time, and a
-  single develop slot lets every frame share one processing workspace (see
-  [Caching](#caching-and-reuse)) instead of each frame holding its own copy.
+- **Usually one frame develops at a time.** The develop stage passes through a
+  single gate, so frames share one processing workspace (see
+  [Caching](#caching-and-reuse)) instead of each holding its own copy. The
+  exception is the GPU: while one frame copies its result out of GPU memory,
+  a second frame may enter, upload and start computing (see
+  [The GPU path](#the-gpu-path)). It enters only when the memory budget can
+  charge it a second workspace; otherwise frames stay one at a time. Two
+  developer threads take frames in decode order.
 - **Bounded queues provide back-pressure.** `--parallel` (default 4) caps how
   many frames are in flight. If encoding is slow, the queues fill and decoding
   pauses, so memory cannot grow without limit.
@@ -226,18 +230,27 @@ WGSL compute shaders that mirror the CPU code.
 The main idea is to cross the CPU–GPU boundary as rarely as possible. Copying a
 large image to or from the GPU often costs more than the computation itself. For
 each frame (or tile) vkraw does **one upload, one batch of GPU work, and one
-download**:
+download**.
+
+In a batch, the download of one frame overlaps the next frame's upload and GPU
+work. Each frame records into its own of two workspaces:
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant CPU as CPU (host)
+    participant A as Frame N (host)
+    participant B as Frame N+1 (host)
     participant GPU as GPU (device)
-    Note over CPU: Frame is decoded, highlight-repaired, linear mosaic
-    CPU->>GPU: Upload mosaic (4 bytes/pixel) + tiny parameter block
-    Note over GPU: All in ONE submission:<br/>forward transfer → demosaic passes → inverse transfer<br/>(+ WB, gamut, half-float rounding for half EXRs)
-    GPU-->>CPU: Read back RGB<br/>12 bytes/pixel (float) or 6 bytes/pixel (half)
-    Note over CPU: Parallel copy out of mapped memory,<br/>then encode EXR
+    Note over A: Frame is decoded, highlight-repaired, linear mosaic
+    A->>GPU: Under the device lock: upload mosaic (4 bytes/pixel)<br/>+ tiny parameter block into workspace 1, record, submit
+    Note over A: Release the lock; workspace 1 is lent to frame N
+    Note over GPU: Frame N, all in ONE submission:<br/>forward transfer → demosaic passes → inverse transfer<br/>(+ WB, gamut, half-float rounding for half EXRs)<br/>→ copy into readback 1
+    B->>GPU: Under the device lock: upload, record and<br/>submit into workspace 2
+    GPU-->>A: Readback 1 mapped: RGB<br/>12 bytes/pixel (float) or 6 bytes/pixel (half)
+    Note over GPU: Frame N+1's submission runs
+    Note over A: Parallel copy out of mapped memory, then encode EXR;<br/>workspace 1 comes back as the spare
+    GPU-->>B: Readback 2 mapped
+    Note over B: Copy out, encode
 ```
 
 Design choices on the GPU side:
@@ -264,9 +277,31 @@ Design choices on the GPU side:
   conjugate-gradient solver: every iteration in one submission, one download of
   the result per colour field. Preparing one colour field overlaps solving the
   previous one.
-- **One frame at a time on the device.** A lock serialises GPU work. Running two
-  big frames at once would only split the same GPU between them, and would
-  double the memory they need.
+- **One frame records at a time; the next overlaps the last download.** A
+  single device lock serialises uploading, recording and submitting. The GPU
+  runs submissions in order, so two frames never split it. A frame waits for
+  its download and copies it out *without* the lock, from a workspace lent to
+  it, while the next frame takes the lock and fills the second workspace. For
+  `dwi` on 8 MP this raises the develop stage's throughput about 1.7×
+  ([PERFORMANCE.md](PERFORMANCE.md)). Two frames only overlap when two
+  workspaces fit the GPU memory limit and the memory budget; a profiled run
+  (`new_profiled`) also keeps them serial. A frame's tiles run one after
+  another.
+- **Why this cannot deadlock.** There is one device lock and no other lock is
+  taken under it. It is never held while waiting for another frame or while
+  using the CPU worker pool; the only waits under it are for the GPU itself.
+  A frame copying its download holds no lock, and returns its workspace with
+  one brief lock. A frame never waits for another frame's workspace: if the
+  spare is missing it allocates one, which the scheduler only allows after
+  checking that both fit.
+- **Faults belong to the frame that sees them.** Error scopes are device-wide,
+  so they open and close under the lock: allocation and validation errors are
+  the recording frame's. Mapping failures and device loss arrive through each
+  frame's own map and wait, so a fault while frame N+1 is in flight and frame N
+  is being read back is reported to the frame that observed it. Each develop
+  keeps its own linear mosaic until it returns, so automatic fallback replays
+  the right frame on the CPU. A frame being read back when another frame fails
+  still returns its GPU result.
 - **Hot-pixel repair stays on the CPU in auto mode.** The next stage (clipping
   analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
   would cost more than it saves. With `--backend gpu` it runs on the device.
@@ -368,9 +403,11 @@ How the estimate is built:
 - **Largest phase, not the sum.** A frame moves through decode, highlights,
   demosaic, colour and encode one after another, so it reserves the biggest of
   these, not their total.
-- **The shared workspace is counted once.** Only one frame develops at a time,
-  so its demosaic scratch (and GPU buffers) is charged once across the batch,
-  not once per queued frame.
+- **The shared workspace is counted once per develop turn.** Usually one frame
+  develops at a time, so its demosaic scratch (and GPU buffers) is charged
+  once across the batch, not once per queued frame. While two GPU frames
+  overlap, it is charged twice; the second frame enters only if that fits,
+  and otherwise waits its turn.
 - **Sizes come from metadata.** For DNG, CR3, CR2, NEF, ARW, RW2, ORF and RAF,
   vkraw reads the sensor dimensions from the file header before decoding, so
   several frames can queue together safely. Unrecognised layouts take the whole budget
@@ -497,7 +534,10 @@ flowchart TB
   the same algorithm and is no larger, vkraw reuses every buffer and only updates
   a small parameter block. A larger or different frame (another algorithm, or
   a wider X-Trans frame that needs longer padded rows) releases the old workspace
-  before allocating a new one, so the two never coexist.
+  before allocating a new one, so the two never coexist. Overlapping frames
+  keep a second, spare workspace: one is lent to the frame copying out its
+  download while the next records into the other. Both are retained and
+  charged, and the spare is the first storage evicted under pressure.
 - **Cached memory is charged to the budget.** Retained buffers count against
   the memory limit even when idle. If a new frame needs the space, the idle
   cache is evicted first. When the limit is tight, the cache yields to the
