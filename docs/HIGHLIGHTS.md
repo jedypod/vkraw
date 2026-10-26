@@ -23,8 +23,8 @@ needed; no sparse RGB conversion, WB pass, dilated mask or padded processing can
    (dense double-precision Cholesky). The rest share one symmetric Galerkin
    multigrid-PCG per color field: each region **starts at the mean of its own
    donor contacts**, then two weighted-Jacobi sweeps before/after coarse
-   correction and an exact small terminal solve. Defaults: **16 iterations per
-   color field**, normalized residual tolerance **0.0001**. Recompute true
+   correction and an exact small terminal solve. Defaults: **8 iterations per
+   color field**, normalized residual tolerance **0.001**. Recompute true
    residuals and return the best finite iterate when capped; reaching the budget
    is not an error.
 5. Predict `m*max(q,0)` and blend with the measured photosite via
@@ -42,9 +42,10 @@ color, and 8 iterations did not fully correct it (a white lamp next to blue and
 red ones stayed tinted). On five clipped camera frames, the mean distance of the
 8-iteration result from a converged solve fell by up to 3x (tommytusberg1:
 0.023 → 0.007 stops, maximum 0.72 → 0.09). `--highlight-iterations 8
---highlight-start global --highlight-exact-max 0` reproduces the previous model bit
-for bit. The default budget is 16 iterations (formerly 8); the tolerance still stops
-earlier where it is met.
+--highlight-tolerance 0.0001 --highlight-start global --highlight-exact-max 0`
+reproduces the previous model bit for bit. The default budget is 8 iterations
+with tolerance 0.001 (previously 16 and 0.0001), trading some convergence for
+speed; the tolerance still stops earlier where it is met.
 
 **Tone dome** (`--highlight-dome STOPS`, default 1 stop; 0 disables it). Where every channel
 clipped, MIN itself is flat at the clip level and so is the reconstruction. The
@@ -296,8 +297,8 @@ notes):
   ceiling) to 0.0069; this camera's own unclipped smooth sky develops at
   0.0070, and G and B reach the highlights-off level (0.0047 vs 0.0042). The
   rest is unclipped red's own phase response through demosaicing.
-- The default 16 iterations stay as close to a converged solve as on Bayer
-  (mean 0.0004-0.004 stops).
+- 16 iterations stay as close to a converged solve as on Bayer
+  (mean 0.0004-0.004 stops); the default is now 8 iterations.
 - Vulkan matches the CPU to 6e-5 relative on directional fields; measured
   samples below the threshold stay bit-identical.
 - On the local RTX 3060 (32 CPU workers, a busy host), the highlights stage of

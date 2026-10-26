@@ -1226,7 +1226,7 @@ mod tests {
         // iterations, tolerance, edge floor, start, exact maximum, dome
         assert_eq!(
             rhi(&["vkraw", "test.dng"]).unwrap(),
-            [16., 0.0001, 0.01, 0., 256., 1.]
+            [8., 0.001, 0.01, 0., 256., 1.]
         );
         assert_eq!(
             rhi(&[

@@ -278,8 +278,8 @@ white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward gree
 linear Bayer or X-Trans data using aligned MINRGB tonality and guided harmonic ratios,
 including one shared green field. On X-Trans it also removes the sensor's 6x6
 phase response from MIN and ends each colour's blend at its measured saturation
-plateau (`highlight-saturation` metadata). Defaults are 16 iterations per color field
-and residual tolerance 0.0001. Change them with `--highlight-iterations 16`
+plateau (`highlight-saturation` metadata). Defaults are 8 iterations per color field
+and residual tolerance 0.001. Change them with `--highlight-iterations 16`
 and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
 apply only to RHI. `--highlight-edge-floor` sets its minimum edge
 conductance (default 0.01; valid range greater than zero through one).

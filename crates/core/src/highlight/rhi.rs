@@ -65,16 +65,18 @@ pub struct Settings {
 }
 impl Settings {
     pub const DEFAULT: Self = Self {
-        max_iterations: 16,
-        tolerance: 0.0001,
+        max_iterations: 8,
+        tolerance: 0.001,
         edge_floor: 0.01,
         start: Start::Component,
         exact_max: 256,
         dome_peak: 1.,
     };
-    /// The original model: 8 iterations, global start, no exact solves, no dome.
+    /// The original model: 8 iterations, tolerance 0.0001, global start, no
+    /// exact solves, no dome.
     pub const ORIGINAL: Self = Self {
         max_iterations: 8,
+        tolerance: 0.0001,
         start: Start::Global,
         exact_max: 0,
         dome_peak: 0.,
@@ -1767,7 +1769,8 @@ mod tests {
             assert!(relative(&component, &converged) < 1e-4, "{pattern:?}");
             // Under the cap, the defaults are at least as close to it as the
             // original global start without exact regions (the dome, tested on
-            // its own below, is off so only the solver differs).
+            // its own below, is off and the tolerance shared, so only the
+            // solver differs).
             let error = |s: Settings| {
                 let out = develop(&image, s);
                 out.iter()
@@ -1779,6 +1782,7 @@ mod tests {
                 let new = error(Settings {
                     max_iterations,
                     dome_peak: 0.,
+                    tolerance: Settings::ORIGINAL.tolerance,
                     ..Settings::DEFAULT
                 });
                 let old = error(Settings {
