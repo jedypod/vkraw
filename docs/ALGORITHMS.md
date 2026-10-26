@@ -180,7 +180,7 @@ memory speed and is never tiled. Useful for previews, proxies and dailies.
 
 Source: [vkdt half-size demosaic](https://github.com/hanatos/vkdt/blob/master/src/pipe/modules/demosaic/halfsize.comp) (Bayer branch).
 
-## dmodx — DMOD-X, demodulation for X-Trans (X-Trans default)
+## dmodx — DMODX, demodulation for X-Trans (X-Trans default)
 
 Approach: an X-Trans row or column repeats every six pixels in one of two kinds
 of line, with both chroma colours in every line, so no single colour difference

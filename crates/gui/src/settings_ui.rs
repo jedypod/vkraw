@@ -287,7 +287,7 @@ pub fn reset_click(ui: &Ui, response: &egui::Response) -> bool {
     let held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     ctrl_event || (held && (response.clicked() || response.dragged()))
 }
-fn set(app: &mut VKrawApp, id: &str, value: Value) {
+pub(crate) fn set(app: &mut VKrawApp, id: &str, value: Value) {
     if let Err(e) = app.settings.set(&app.registries, id, value) {
         app.info(Level::Error, e);
     }
