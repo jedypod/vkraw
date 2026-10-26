@@ -12,7 +12,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{BayerImage, BayerPattern, Linear, Plane, RgbImage},
+    image::{CfaImage, CfaKind, Linear, Plane, RgbImage},
 };
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
@@ -121,7 +121,7 @@ impl HighlightReconstruction for GainMatch {
             local: true,
             // One f32 output mosaic; every estimate reads the original input.
             scratch_bytes_per_pixel: 4,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
         }
     }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
@@ -144,12 +144,16 @@ impl HighlightReconstruction for GainMatch {
     }
     fn apply_bayer(
         &self,
-        image: &mut BayerImage<Linear>,
+        image: &mut CfaImage<Linear>,
         clipping: [f32; 3],
         gains: [f32; 3],
         _: &dyn ComputeBackend,
     ) -> Result<bool> {
         self.settings.validate()?;
+        ensure!(
+            image.pattern.kind() == CfaKind::Bayer,
+            "gainmatch needs a Bayer sensor"
+        );
         let model = Model::new(clipping, gains, self.settings)?;
         let size = image.size();
         let (w, h) = (size.width, size.height);
@@ -233,7 +237,7 @@ impl Model {
     }
     /// Interior photosite: the full 3x3 window has a fixed layout, so each
     /// missing colour is a cross, diagonal, horizontal or vertical mean.
-    fn interior(&self, image: &BayerImage<Linear>, d: &[f32], x: usize, y: usize) -> Option<f32> {
+    fn interior(&self, image: &CfaImage<Linear>, d: &[f32], x: usize, y: usize) -> Option<f32> {
         let w = image.size().width;
         let i = y * w + x;
         let (left, right, up, down) = (d[i - 1], d[i + 1], d[i - w], d[i + w]);
@@ -250,7 +254,7 @@ impl Model {
         self.finish(std::array::from_fn(|c| raw[c] / self.clipping[c]), own)
     }
     /// Border photosite: means over the in-bounds part of the 3x3 window.
-    fn border(&self, image: &BayerImage<Linear>, x: usize, y: usize) -> Option<f32> {
+    fn border(&self, image: &CfaImage<Linear>, x: usize, y: usize) -> Option<f32> {
         let size = image.size();
         let own = image.pattern.channel(x, y);
         let mut sums = [0f32; 3];
@@ -321,7 +325,10 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{backend::CpuBackend, image::Size};
+    use crate::{
+        backend::CpuBackend,
+        image::{BayerPattern, Size},
+    };
 
     /// Independent transcription of the pointwise Nuke kernel (GainMatch.cpp),
     /// on unbalanced RGB normalized to sensor white.
@@ -355,8 +362,8 @@ mod tests {
         std::array::from_fn(|c| wb[c] + (repaired[c] - wb[c]) * mix)
     }
 
-    fn mosaic(size: Size, pattern: BayerPattern, rgb: [f32; 3]) -> BayerImage<Linear> {
-        BayerImage::new(
+    fn mosaic(size: Size, pattern: BayerPattern, rgb: [f32; 3]) -> CfaImage<Linear> {
+        CfaImage::new(
             Plane::from_fn(size, |x, y| rgb[pattern.channel(x, y)]),
             pattern,
         )
@@ -466,7 +473,7 @@ mod tests {
     fn interior_stencil_matches_window_means() {
         let size = Size::new(12, 10).unwrap();
         for pattern in BayerPattern::ALL {
-            let image = BayerImage::new(
+            let image = CfaImage::new(
                 Plane::from_fn(size, |x, y| 0.5 + 0.06 * ((x * 7 + y * 3) % 11) as f32),
                 pattern,
             )
@@ -495,7 +502,7 @@ mod tests {
         for (w, h) in [(2, 2), (3, 2), (2, 5), (5, 3), (17, 11)] {
             let size = Size::new(w, h).unwrap();
             for pattern in BayerPattern::ALL {
-                let mut image = BayerImage::new(
+                let mut image = CfaImage::new(
                     Plane::from_fn(size, |x, y| 0.6 + 0.07 * ((x * 3 + y * 5) % 9) as f32),
                     pattern,
                 )

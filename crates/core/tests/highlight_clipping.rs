@@ -1,10 +1,10 @@
 use vkraw_core::{
     highlight::clipping,
-    image::{BayerImage, BayerPattern, Linear, Plane, Rect, Size},
+    image::{BayerPattern, CfaImage, Linear, Plane, Rect, Size},
 };
 
-fn image(pattern: BayerPattern, sample: impl Fn(usize, usize) -> f32 + Sync) -> BayerImage<Linear> {
-    BayerImage::new(
+fn image(pattern: BayerPattern, sample: impl Fn(usize, usize) -> f32 + Sync) -> CfaImage<Linear> {
+    CfaImage::new(
         Plane::from_fn(Size::new(513, 511).unwrap(), sample),
         pattern,
     )

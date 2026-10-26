@@ -265,7 +265,7 @@ fn every_cfa_level_bypasses_demosaic_transfer_and_highlight_storage() {
 #[test]
 fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
     use crate::backend::{DemosaicAlgorithm, ResourceEstimate};
-    use crate::image::{BayerImage, Interpolation, RgbImage};
+    use crate::image::{CfaImage, Interpolation, RgbImage};
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct ChangingBackend(AtomicUsize);
     impl ComputeBackend for ChangingBackend {
@@ -289,7 +289,7 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
         fn demosaic(
             &self,
             algorithm: &dyn DemosaicAlgorithm,
-            input: &BayerImage<Interpolation>,
+            input: &CfaImage<Interpolation>,
         ) -> Result<RgbImage<Interpolation>> {
             CpuBackend.demosaic(algorithm, input)
         }
@@ -628,7 +628,14 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
     assert!(!initial.exclusive);
     let scratch = 32 * 1024 * 1024;
     let resources = plan
-        .after_decode_with_scratch(size, initial.total_bytes, &CpuBackend, Some(scratch))
+        .after_decode_with_scratch(
+            &options,
+            false,
+            size,
+            initial.total_bytes,
+            &CpuBackend,
+            Some(scratch),
+        )
         .unwrap();
     let target = resources.reservation_target.unwrap();
     // Measured scratch joins the Bayer phase, which now outgrows encoding;

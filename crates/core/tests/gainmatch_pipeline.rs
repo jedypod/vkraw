@@ -4,14 +4,14 @@ use vkraw_core::{
     develop::{self, DevelopOptions, DevelopedPixels},
     encoding::ExrSettings,
     highlight::{self, GAINMATCH, OFF},
-    image::{BayerImage, BayerPattern, Orientation, Plane, Rect, Size},
+    image::{BayerPattern, CfaImage, Orientation, Plane, Rect, Size},
     raw::{CameraMetadata, RawFrame},
     scheduling,
 };
 
 fn frame(size: Size, value: f32) -> RawFrame {
     RawFrame {
-        mosaic: BayerImage::new(Plane::from_fn(size, |_, _| value), BayerPattern::Gbrg).unwrap(),
+        mosaic: CfaImage::new(Plane::from_fn(size, |_, _| value), BayerPattern::Gbrg).unwrap(),
         crop: Rect::full(size),
         active_area: Rect::full(size),
         source_orientation: Orientation(1),

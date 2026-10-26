@@ -1,6 +1,6 @@
 //! Residual-interpolation/GBTF stages, ported from Jed Smith's demosaic-rs residual.rs.
 use super::mlri_filter::{Laplacian, box_sum};
-use crate::image::{BayerImage, Interpolation, Plane, Size};
+use crate::image::{CfaImage, Interpolation, Plane, Size};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Direction {
     Horizontal,
@@ -44,7 +44,7 @@ pub(super) type DirectionalFilter<'a> =
 /// neighbours along the line, which are samples of the missing colour,
 /// averaged and added back.
 pub(super) fn directional_differences(
-    mosaic: &BayerImage<Interpolation>,
+    mosaic: &CfaImage<Interpolation>,
     direction: Direction,
     k: f32,
     filter: DirectionalFilter,
@@ -134,7 +134,7 @@ pub(super) fn directional_differences(
 /// distances 0..4 are averaged with `taps`; the four are combined with the
 /// weights and added to the photosite.
 pub(super) fn gbtf_green(
-    mosaic: &BayerImage<Interpolation>,
+    mosaic: &CfaImage<Interpolation>,
     dif_h: &Plane,
     dif_v: &Plane,
     taps: [f64; 5],
@@ -185,7 +185,7 @@ pub(super) fn gbtf_green(
 /// `filter(green, samples, mask)` fitted to the photosites of `channel`, plus
 /// the residuals interpolated bilinearly. Photosites keep their value.
 pub(super) fn red_blue(
-    mosaic: &BayerImage<Interpolation>,
+    mosaic: &CfaImage<Interpolation>,
     green: &Plane,
     channel: usize,
     filter: &dyn Fn(&Plane, &Plane, &Plane) -> Plane,

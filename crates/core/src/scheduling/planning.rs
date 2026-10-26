@@ -134,7 +134,15 @@ impl<'a> FrameResourcePlan<'a> {
     ) -> Result<ProcessingResources> {
         let scratch =
             (self.options.cfa.is_none() && self.options.highlight.measures_scratch()).then_some(0);
-        self.after_decode_with_scratch(actual_size, admitted_total, backend, scratch)
+        let options = self.options;
+        self.after_decode_with_scratch(
+            options,
+            false,
+            actual_size,
+            admitted_total,
+            backend,
+            scratch,
+        )
     }
 
     pub(super) fn after_decode_raw(
@@ -144,8 +152,12 @@ impl<'a> FrameResourcePlan<'a> {
         admitted_total: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
-        let scratch = if self.options.cfa.is_none() && self.options.highlight.measures_scratch() {
-            Some(self.options.highlight.scratch_bytes_within(
+        // The frame's CFA may substitute the algorithm or highlight method
+        // the plan was admitted with; plan again with the ones that run.
+        let options = self.options.for_cfa(frame.mosaic.pattern.kind())?;
+        let substituted = matches!(options, std::borrow::Cow::Owned(_));
+        let scratch = if options.cfa.is_none() && options.highlight.measures_scratch() {
+            Some(options.highlight.scratch_bytes_within(
                 &frame.mosaic,
                 frame.active_area,
                 clipping,
@@ -153,7 +165,14 @@ impl<'a> FrameResourcePlan<'a> {
         } else {
             None
         };
-        self.after_decode_with_scratch(frame.mosaic.size(), admitted_total, backend, scratch)
+        self.after_decode_with_scratch(
+            &options,
+            substituted,
+            frame.mosaic.size(),
+            admitted_total,
+            backend,
+            scratch,
+        )
     }
 
     /// A source stored as RGB holds three f32 planes where a mosaic holds
@@ -169,11 +188,16 @@ impl<'a> FrameResourcePlan<'a> {
             size.width.checked_mul(3).context("frame size overflows")?,
             size.height,
         )?;
-        self.after_decode_with_scratch(equivalent, admitted_total, backend, None)
+        let options = self.options;
+        self.after_decode_with_scratch(options, false, equivalent, admitted_total, backend, None)
     }
 
+    /// `replanned` marks options that differ from those admitted: like a
+    /// measured scratch, the reservation then grows to the new requirement.
     fn after_decode_with_scratch(
         self,
+        options: &DevelopOptions,
+        replanned: bool,
         actual_size: Size,
         admitted_total: usize,
         backend: &dyn ComputeBackend,
@@ -203,7 +227,7 @@ impl<'a> FrameResourcePlan<'a> {
         let (settings, actual) = resolve_frame_settings(
             actual_size,
             self.file_bytes,
-            self.options,
+            options,
             &requested,
             &schedule,
             backend,
@@ -212,7 +236,8 @@ impl<'a> FrameResourcePlan<'a> {
                 scratch,
             },
         )?;
-        if !(scratch.is_some() && !self.requirement.exclusive) && actual > admitted_total {
+        let measured = scratch.is_some() || replanned;
+        if !(measured && !self.requirement.exclusive) && actual > admitted_total {
             if actual > self.schedule.memory_limit {
                 bail!(super::floor_error(
                     "decoded frame",
@@ -232,20 +257,20 @@ impl<'a> FrameResourcePlan<'a> {
                 total,
                 actual_size,
                 self.file_bytes,
-                self.options,
+                options,
                 &settings,
                 scratch,
             )
         };
-        let reservation_target = if self.requirement.exclusive || scratch.is_some() {
+        let reservation_target = if self.requirement.exclusive || measured {
             let limited = limited(actual)?;
             Some(ReservationTarget {
                 total_bytes: actual,
                 shared_workspace_bytes: shared_workspace(
                     actual_size,
-                    self.options,
+                    options,
                     &limited,
-                    output(actual_size, self.options, &limited)?,
+                    output(actual_size, options, &limited)?,
                 )?,
             })
         } else {

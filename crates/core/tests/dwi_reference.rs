@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use vkraw_core::{
     algorithms::DWI,
     backend::DemosaicAlgorithm,
-    image::{BayerImage, BayerPattern, Plane, Size},
+    image::{BayerPattern, CfaImage, Plane, Size},
 };
 #[test]
 fn dwi_matches_supplied_linear_interpolation_reference() {
@@ -22,7 +22,7 @@ fn dwi_matches_supplied_linear_interpolation_reference() {
         let output = images.entry((pattern.name(), w, h)).or_insert_with(|| {
             let size = Size::new(w, h).unwrap();
             DWI.run_cpu(
-                &BayerImage::new(
+                &CfaImage::new(
                     Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 63. - 0.3),
                     pattern,
                 )
@@ -48,8 +48,7 @@ fn dwi_preserves_measured_samples_in_both_transfer_domains_and_flat_fields() {
             for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                 let size = Size::new(w, h).unwrap();
                 let samples = Plane::from_fn(size, |x, y| [-0.1, 0.6, 1.3][pattern.channel(x, y)]);
-                let input =
-                    transfer::encode_bayer(BayerImage::new(samples, pattern).unwrap(), curve);
+                let input = transfer::encode_bayer(CfaImage::new(samples, pattern).unwrap(), curve);
                 let output = transfer::decode_rgb(DWI.run_cpu(&input).unwrap(), curve);
                 output.ensure_finite().unwrap();
                 for y in 0..h {

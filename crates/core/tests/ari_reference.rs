@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use vkraw_core::{
     algorithms::{ARI, lookup},
     backend::DemosaicAlgorithm,
-    image::{BayerImage, BayerPattern, Plane, Size},
+    image::{BayerPattern, CfaImage, Plane, Size},
 };
 
 #[test]
@@ -21,7 +21,7 @@ fn ari_matches_independent_oracle_and_preserves_photosites() {
         let dims: Vec<usize> = fields[1..6].iter().map(|s| s.parse().unwrap()).collect();
         let (w, h, k, x, y) = (dims[0], dims[1], dims[2], dims[3], dims[4]);
         let output = images.entry((pattern.name(), w, h, k)).or_insert_with(|| {
-            let input = BayerImage::new(
+            let input = CfaImage::new(
                 Plane::from_fn(Size::new(w, h).unwrap(), |x, y| sample(pattern, k, x, y)),
                 pattern,
             )

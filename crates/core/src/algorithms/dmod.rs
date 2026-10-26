@@ -27,9 +27,9 @@ use crate::{
     backend::{
         Algorithm, DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Setting, SettingKind,
     },
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size, reflect},
+    image::{BayerPattern, CfaImage, CfaKind, Interpolation, Plane, RgbImage, Size, reflect},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -113,7 +113,7 @@ impl DemosaicAlgorithm for Dmod {
             halo: Some(9),
             // Texture row sums: two planes.
             scratch_bytes_per_pixel: 8,
-            patterns: &BayerPattern::ALL,
+            cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
                 // Mosaic, two texture planes, RGB and the readback.
                 kernel: DeviceKernel::Dmod,
@@ -125,9 +125,9 @@ impl DemosaicAlgorithm for Dmod {
             linear: false,
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         let mosaic = &input.plane;
-        let phase = Phase::of(input.pattern);
+        let phase = Phase::of(input.pattern.bayer().context("dmod needs a Bayer sensor")?);
         let texture = self.diag.then(|| texture_rows(mosaic, phase));
         let green = green_plane(mosaic, phase, texture.as_ref());
         drop(texture);

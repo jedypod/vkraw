@@ -2,7 +2,7 @@
 use vkraw_core::{
     algorithms::GDWI,
     backend::DemosaicAlgorithm,
-    image::{BayerImage, BayerPattern, Plane, Size},
+    image::{BayerPattern, CfaImage, Plane, Size},
 };
 #[test]
 fn matches_reference_equations() {
@@ -19,7 +19,7 @@ fn matches_reference_equations() {
             .map(|i| ((i * 17 + i / w * 31) % 97) as f32 / 37. - 0.2)
             .collect();
         let image = GDWI
-            .run_cpu(&BayerImage::new(Plane::new(size, data).unwrap(), pattern).unwrap())
+            .run_cpu(&CfaImage::new(Plane::new(size, data).unwrap(), pattern).unwrap())
             .unwrap();
         for (a, b) in image
             .get(x, y)

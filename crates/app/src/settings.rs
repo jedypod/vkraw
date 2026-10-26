@@ -20,7 +20,7 @@ use vkraw_core::{
     },
     develop::{CfaMode, CropMode, DevelopOptions},
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
-    image::BayerPattern,
+    image::{BayerPattern, CfaKind},
     memory::MemoryPolicy,
     scheduling::ScheduleOptions,
 };
@@ -358,6 +358,12 @@ impl Settings {
             "lowpass" | "sharpen" if self.algorithm == "half" => {
                 Some("Half-size output has no post-filter")
             }
+            "lowpass" | "sharpen"
+                if vkraw_core::algorithms::lookup(&self.algorithm)
+                    .is_ok_and(|a| a.descriptor().cfa != CfaKind::Bayer) =>
+            {
+                Some("The post-filter follows Bayer algorithms only")
+            }
             "sharpen" if !self.lowpass => Some("Enable the post-filter to use"),
             f if f.starts_with("algorithm.") => {
                 if !self.developed() {
@@ -509,8 +515,9 @@ impl Settings {
                             Err(e) => issue("algorithm", format!("{e:#}")),
                         }
                     }
-                    // The post-filter follows every full-resolution algorithm.
-                    if found.descriptor().downsample == 1 {
+                    // The post-filter follows every full-resolution Bayer algorithm.
+                    let descriptor = found.descriptor();
+                    if descriptor.downsample == 1 && descriptor.cfa == CfaKind::Bayer {
                         record("lowpass", self.lowpass.to_string());
                         if self.lowpass {
                             match vkraw_core::postfilter::PostFilter::new(self.sharpen as f32) {
@@ -907,6 +914,13 @@ mod tests {
         let e = resolved(&s);
         assert_eq!(e.develop.algorithm.name(), "dwi");
         assert!(e.develop.algorithm.post_filter().is_some());
+        s.algorithm = "dmodx".into();
+        s.set_algorithm_value("dmodx", "hq", 0.5);
+        let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+        assert_eq!(issues[0].field, "algorithm.dmodx.hq");
+        s.set_algorithm_value("dmodx", "hq", 0.);
+        assert!(s.inactive("algorithm.dmodx.hq").is_none());
+        assert_eq!(resolved(&s).develop.algorithm.setting_values(), [0.]);
         s.algorithm = "half".into();
         assert!(s.inactive("lowpass").is_some());
         assert_eq!(resolved(&s).develop.algorithm.post_filter(), None);

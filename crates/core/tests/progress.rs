@@ -13,7 +13,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     develop::DevelopOptions,
     encoding::ExrSettings,
-    image::{BayerImage, Interpolation, RgbImage, Size},
+    image::{CfaImage, Interpolation, RgbImage, Size},
     scheduling::{self, Job, ScheduleOptions},
 };
 struct GatedBackend {
@@ -35,7 +35,7 @@ impl ComputeBackend for GatedBackend {
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
         if self.calls.fetch_add(1, Ordering::Relaxed) == self.gate_on {
             let (completed, _) = self

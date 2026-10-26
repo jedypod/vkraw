@@ -1,7 +1,7 @@
 //! EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
     color::{gamut::Gamut, matrix::Matrix},
-    image::{BayerPattern, HalfRgbImage, Linear, Plane, Rect, RgbImage, Size},
+    image::{CfaPattern, HalfRgbImage, Linear, Plane, Rect, RgbImage, Size},
 };
 use anyhow::{Context, Result, ensure};
 use exr::{
@@ -308,7 +308,7 @@ fn set_chromaticities(attributes: &mut ImageAttributes, gamut: Option<&Gamut>) {
         });
     }
 }
-/// CFA export as RGB: each Bayer site is written as its CFA color's column of
+/// CFA export as RGB: each photosite is written as its CFA color's column of
 /// `matrix` (the camera-to-output transform) times the sample, so the default
 /// identity leaves the other two channels zero. `pattern` is relative to the
 /// plane origin. Crop is applied as in [`write`].
@@ -316,7 +316,7 @@ fn set_chromaticities(attributes: &mut ImageAttributes, gamut: Option<&Gamut>) {
 pub fn write_bayer(
     path: &Path,
     plane: &Plane,
-    pattern: BayerPattern,
+    pattern: impl Into<CfaPattern>,
     matrix: Matrix,
     crop: Rect,
     settings: &ExrSettings,
@@ -324,7 +324,14 @@ pub fn write_bayer(
     gamut: Option<&Gamut>,
 ) -> Result<()> {
     write_bayer_pending(
-        path, plane, pattern, matrix, crop, settings, metadata, gamut,
+        path,
+        plane,
+        pattern.into(),
+        matrix,
+        crop,
+        settings,
+        metadata,
+        gamut,
     )?
     .finish()
 }
@@ -333,7 +340,7 @@ pub fn write_bayer(
 pub fn write_bayer_pending(
     path: &Path,
     plane: &Plane,
-    pattern: BayerPattern,
+    pattern: impl Into<CfaPattern>,
     matrix: Matrix,
     crop: Rect,
     settings: &ExrSettings,
@@ -341,6 +348,7 @@ pub fn write_bayer_pending(
     gamut: Option<&Gamut>,
 ) -> Result<PendingFile> {
     crop.validate(plane.size())?;
+    let pattern = pattern.into();
     let matrix = matrix.map(|row| row.map(|v| v as f32));
     let site = |x: usize, y: usize| {
         let (c, v) = (pattern.channel(x, y), plane.get(x, y));

@@ -29,7 +29,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, DeviceKernel},
     color::processing::PixelColor,
     encoding::ExrSampleType,
-    image::{BayerImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    image::{CfaImage, CfaKind, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, Plan, TileCost},
 };
 
@@ -489,7 +489,7 @@ impl VulkanBackend {
     fn execute<D>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<D>,
+        input: &CfaImage<D>,
         curve: Option<vkraw_core::transfer::BuiltinTransfer>,
         color: Option<&PixelColor>,
         half: bool,
@@ -919,10 +919,10 @@ impl ComputeBackend for VulkanBackend {
     fn try_demosaic_with_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
-        if !self.supports_transfer(algorithm, curve) {
+        if !self.supports_transfer(algorithm, curve) || input.pattern.kind() != CfaKind::Bayer {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -935,12 +935,12 @@ impl ComputeBackend for VulkanBackend {
     fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        if !self.supports_transfer(algorithm, curve) {
+        if !self.supports_transfer(algorithm, curve) || input.pattern.kind() != CfaKind::Bayer {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -963,8 +963,9 @@ impl ComputeBackend for VulkanBackend {
     fn name(&self) -> &'static str {
         "gpu"
     }
+    /// The device kernels demosaic Bayer mosaics only.
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        kernel(algorithm).is_some()
+        kernel(algorithm).is_some() && algorithm.descriptor().cfa == CfaKind::Bayer
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         frame_working_bytes(size, algorithm, self.profiling)
@@ -1026,12 +1027,16 @@ impl ComputeBackend for VulkanBackend {
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
         ensure!(
             self.supports(algorithm),
             "Vulkan does not support {}",
             algorithm.name()
+        );
+        ensure!(
+            input.pattern.kind() == CfaKind::Bayer,
+            "Vulkan kernels need a Bayer mosaic"
         );
         self.validate_frame(input.size(), algorithm)?;
         Ok(self.execute(algorithm, input, None, None, false)?.rgb())
@@ -1227,7 +1232,7 @@ impl ComputeBackend for AutoBackend {
     fn try_demosaic_with_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.supports_transfer(algorithm, curve) {
@@ -1255,7 +1260,7 @@ impl ComputeBackend for AutoBackend {
     fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Linear>,
+        input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
         sample_type: ExrSampleType,
@@ -1392,7 +1397,7 @@ impl ComputeBackend for AutoBackend {
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
-        input: &BayerImage<Interpolation>,
+        input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
         let host = || CpuBackend.demosaic(algorithm, input).map(Some);
@@ -1495,7 +1500,7 @@ mod tests {
                 continue;
             }
             let size = Size::new(241, 233).unwrap();
-            let input = BayerImage::<Linear>::new(
+            let input = CfaImage::<Linear>::new(
                 Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23.),
                 BayerPattern::Rggb,
             )
@@ -1531,7 +1536,7 @@ mod tests {
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
         };
-        let input = BayerImage::<Interpolation>::new(
+        let input = CfaImage::<Interpolation>::new(
             Plane::from_fn(Size::new(9, 7).unwrap(), |x, y| (x + y) as f32 / 16.),
             BayerPattern::Rggb,
         )
@@ -1542,8 +1547,8 @@ mod tests {
         assert_eq!(rgb.size(), Size::new(5, 4).unwrap());
         assert_eq!(auto.name(), "gpu");
     }
-    fn plan_input() -> BayerImage<Linear> {
-        BayerImage::new(
+    fn plan_input() -> CfaImage<Linear> {
+        CfaImage::new(
             Plane::from_fn(Size::new(241, 233).unwrap(), |x, y| {
                 ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05
             }),
@@ -1621,7 +1626,7 @@ mod tests {
                 .is_none()
         );
         let encoded = transfer::encode_bayer(
-            BayerImage::new(
+            CfaImage::new(
                 Plane::new(input.size(), input.samples().to_vec()).unwrap(),
                 input.pattern,
             )
@@ -1720,7 +1725,7 @@ mod tests {
             disabled: AtomicBool::new(false),
         };
         let size = Size::new(35, 31).unwrap();
-        let input = BayerImage::new(
+        let input = CfaImage::new(
             Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 10. - 0.2),
             BayerPattern::Bggr,
         )
@@ -1867,7 +1872,7 @@ mod tests {
             for pattern in BayerPattern::ALL {
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     let input = transfer::encode_bayer(
-                        BayerImage::new(
+                        CfaImage::new(
                             Plane::from_fn(size, |x, y| {
                                 if curve.name() == "log" {
                                     0.5 + ((x * 17 + y * 31) % 7) as f32 * 1e-7
@@ -1923,7 +1928,7 @@ mod tests {
         // A cap below even a useful halo still permits bounded CPU fallback.
         auto.gpu.as_mut().unwrap().memory_limit = Some(1);
         let size = Size::new(5, 5).unwrap();
-        let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
+        let input = CfaImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
         let limited = MemoryLimitedBackend::new(&auto, 1024 * 1024);
         let actual = limited.demosaic(&RI, &input).unwrap();
         // Out of memory costs only this frame the GPU.
@@ -1948,7 +1953,7 @@ mod tests {
         fn demosaic(
             &self,
             _: &dyn DemosaicAlgorithm,
-            _: &BayerImage<Interpolation>,
+            _: &CfaImage<Interpolation>,
         ) -> Result<RgbImage<Interpolation>> {
             unreachable!("admission tests must not allocate full-size frames")
         }
@@ -2056,7 +2061,7 @@ mod tests {
         }
         let size = Size::new(27, 25).unwrap();
         for pattern in BayerPattern::ALL {
-            let input = BayerImage::new(
+            let input = CfaImage::new(
                 Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 37. - 0.2),
                 pattern,
             )
@@ -2091,10 +2096,73 @@ mod tests {
         assert!(gpu.lock_state().borrow().mhc.is_some());
         gpu.release_workspace();
         assert!(gpu.lock_state().borrow().mhc.is_none());
-        let input = BayerImage::new(Plane::from_fn(size, |_, _| 0.4), BayerPattern::Rggb).unwrap();
+        let input = CfaImage::new(Plane::from_fn(size, |_, _| 0.4), BayerPattern::Rggb).unwrap();
         gpu.demosaic(&MHC, &input).unwrap();
         gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.lock_state().borrow().mhc.is_none());
+    }
+    /// The device kernels are Bayer: X-Trans algorithms and mosaics take the
+    /// host route through the automatic backend, which stays enabled.
+    #[test]
+    fn xtrans_algorithms_and_mosaics_run_on_the_host() {
+        struct Mono;
+        impl DemosaicAlgorithm for Mono {
+            fn name(&self) -> &'static str {
+                "xtrans-test"
+            }
+            fn descriptor(&self) -> vkraw_core::backend::Descriptor {
+                vkraw_core::backend::Descriptor {
+                    halo: None,
+                    scratch_bytes_per_pixel: 0,
+                    cfa: CfaKind::XTrans,
+                    device: None,
+                    downsample: 1,
+                    linear: false,
+                }
+            }
+            fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+                let plane = Plane::new(input.size(), input.samples().to_vec())?;
+                RgbImage::from_planes([plane.clone(), plane.clone(), plane])
+            }
+        }
+        let pattern =
+            vkraw_core::image::XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG")
+                .unwrap();
+        let size = Size::new(30, 24).unwrap();
+        let mosaic = CfaImage::<Linear>::new(
+            Plane::from_fn(size, |x, y| ((x * 7 + y * 3) % 11) as f32 / 11.),
+            pattern,
+        )
+        .unwrap();
+        let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+        let auto = AutoBackend {
+            gpu: test_gpu(),
+            disabled: AtomicBool::new(false),
+        };
+        if let Some(gpu) = &auto.gpu {
+            assert!(!gpu.supports(&Mono));
+            let dwi = vkraw_core::algorithms::configure(&DWI, &[]).unwrap();
+            assert!(
+                gpu.try_develop(dwi.as_ref(), &mosaic, &LOG, &color, ExrSampleType::Half)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(auto.supports(&Mono));
+        auto.validate_frame(size, &Mono).unwrap();
+        assert_eq!(
+            auto.working_bytes(size, &Mono).unwrap(),
+            CpuBackend.working_bytes(size, &Mono).unwrap()
+        );
+        assert!(
+            auto.try_develop(&Mono, &mosaic, &LOG, &color, ExrSampleType::Half)
+                .unwrap()
+                .is_none()
+        );
+        let encoded = transfer::encode_bayer(mosaic, &LINEAR);
+        let rgb = auto.demosaic(&Mono, &encoded).unwrap();
+        assert_eq!(rgb.planes()[1].data(), encoded.samples());
+        assert_eq!(auto.name(), if auto.gpu.is_some() { "gpu" } else { "cpu" });
     }
     fn test_gpu() -> Option<VulkanBackend> {
         match VulkanBackend::new() {
@@ -2236,7 +2304,7 @@ mod tests {
             ],
         );
         let size = Size::new(301, 233).unwrap();
-        let input = BayerImage::<Linear>::new(
+        let input = CfaImage::<Linear>::new(
             Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
             BayerPattern::Grbg,
         )
@@ -2309,7 +2377,7 @@ mod tests {
             }
             for curve in [&LOG as &dyn DemosaicTransfer, &LINEAR] {
                 let size = Size::new(67, 45).unwrap();
-                let input = BayerImage::<Linear>::new(
+                let input = CfaImage::<Linear>::new(
                     Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
                     BayerPattern::Grbg,
                 )
@@ -2365,7 +2433,7 @@ mod tests {
             for curve in [&LOG as &dyn DemosaicTransfer, &LINEAR] {
                 for (w, h) in [(67, 45), (128, 97)] {
                     let size = Size::new(w, h).unwrap();
-                    let input = BayerImage::<Linear>::new(
+                    let input = CfaImage::<Linear>::new(
                         Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
                         BayerPattern::Grbg,
                     )
@@ -2415,7 +2483,7 @@ mod tests {
         }
         // A finite sample beyond binary16 is a frame error, also in auto mode.
         let size = Size::new(33, 21).unwrap();
-        let bright = BayerImage::<Linear>::new(
+        let bright = CfaImage::<Linear>::new(
             Plane::new(size, vec![4e4; size.pixels()]).unwrap(),
             BayerPattern::Rggb,
         )
@@ -2484,12 +2552,12 @@ mod tests {
         });
         let restore = || {
             let mut image =
-                BayerImage::<Linear>::new(Plane::new(size, raw.data().to_vec()).unwrap(), pattern)
+                CfaImage::<Linear>::new(Plane::new(size, raw.data().to_vec()).unwrap(), pattern)
                     .unwrap();
             assert!(RHI.apply_bayer(&mut image, [1.; 3], [1.; 3], &gpu).unwrap());
             image.samples().to_vec()
         };
-        gpu.demosaic(&DWI, &BayerImage::new(raw.clone(), pattern).unwrap())
+        gpu.demosaic(&DWI, &CfaImage::new(raw.clone(), pattern).unwrap())
             .unwrap();
         let reserved = || gpu.lock_state().borrow().workspace.reserved;
         let workspace = reserved();
@@ -2576,7 +2644,7 @@ mod tests {
                 ] {
                     for pattern in [BayerPattern::Rggb, BayerPattern::Bggr] {
                         let size = Size::new(w, h).unwrap();
-                        let input = BayerImage::new(
+                        let input = CfaImage::new(
                             Plane::from_fn(size, |x, y| ((x * 13 + y * 7) % 29) as f32 / 31. - 0.1),
                             pattern,
                         )
@@ -2616,7 +2684,7 @@ mod tests {
         }
         let size = Size::new(7, 9).unwrap();
         for magnitude in [0.4, 2e4, 0.3] {
-            let input = BayerImage::new(
+            let input = CfaImage::new(
                 Plane::from_fn(size, |x, y| magnitude * (0.5 + ((x + y) % 3) as f32 * 0.01)),
                 BayerPattern::Gbrg,
             )
@@ -2750,7 +2818,7 @@ mod tests {
             return;
         }
         let size = Size::new(17, 19).unwrap();
-        let input = BayerImage::new(
+        let input = CfaImage::new(
             Plane::from_fn(size, |x, y| 0.1 + ((x * 7 + y * 3) % 23) as f32 * 0.02),
             BayerPattern::Grbg,
         )
@@ -2801,7 +2869,7 @@ mod tests {
                 disabled: AtomicBool::new(false),
             };
             let size = Size::new(5, 5).unwrap();
-            let input = BayerImage::new(
+            let input = CfaImage::new(
                 Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),
                 BayerPattern::Rggb,
             )

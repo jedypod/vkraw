@@ -6,7 +6,7 @@ use super::{
     mlri_filter::{Laplacian, laplacian},
     ri_filter::window_reduce,
 };
-use crate::image::{BayerImage, Interpolation, Plane, Size};
+use crate::image::{CfaImage, Interpolation, Plane, Size};
 use rayon::prelude::*;
 const SCALE: f64 = 255.;
 const RMS_FLOOR: f64 = 1e-3 / SCALE;
@@ -18,13 +18,13 @@ struct State {
     chroma: Plane,
 }
 struct Direction<'a> {
-    mosaic: &'a BayerImage<Interpolation>,
+    mosaic: &'a CfaImage<Interpolation>,
     step: (isize, isize),
     red_lines: Plane,
     blue_lines: Plane,
 }
 impl<'a> Direction<'a> {
-    fn new(mosaic: &'a BayerImage<Interpolation>, step: (isize, isize)) -> Self {
+    fn new(mosaic: &'a CfaImage<Interpolation>, step: (isize, isize)) -> Self {
         let lines = |c| {
             Plane::from_fn(mosaic.size(), |x, y| {
                 let color = mosaic.pattern.channel(x, y);
@@ -363,7 +363,7 @@ fn criterion(
 /// One of the four iterative processes: the green it selects at each red and
 /// blue photosite, and the selected iteration's criterion.
 fn process(
-    mosaic: &BayerImage<Interpolation>,
+    mosaic: &CfaImage<Interpolation>,
     step: (isize, isize),
     filter: Filter,
     itnum: usize,
@@ -400,7 +400,7 @@ fn process(
 
 /// Steps (i)–(iii): the full green plane.
 pub(super) fn green(
-    mosaic: &BayerImage<Interpolation>,
+    mosaic: &CfaImage<Interpolation>,
     itnum: usize,
     eps: f64,
 ) -> anyhow::Result<Plane> {

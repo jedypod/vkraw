@@ -9,9 +9,11 @@ mod dng;
 use vkraw_core::{
     algorithms,
     develop::{self, CfaMode, CropMode, DevelopOptions, DevelopedFrame, DevelopedPixels},
-    image::{OrientOptions, Orientation, Size},
+    image::{CfaKind, OrientOptions, Orientation, Size},
     raw,
 };
+
+const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
 
 const IGNORE: OrientOptions = OrientOptions {
     ignore_metadata: true,
@@ -19,7 +21,7 @@ const IGNORE: OrientOptions = OrientOptions {
 
 fn load(path: &std::path::Path, orient: OrientOptions) -> raw::RawFrame {
     match raw::decode(path, true, orient).unwrap() {
-        raw::Decoded::Bayer(frame) => frame,
+        raw::Decoded::Cfa(frame) => frame,
         raw::Decoded::Rgb(_) => panic!("Bayer fixture"),
     }
 }
@@ -40,7 +42,25 @@ fn rotated_after(frame: &DevelopedFrame, o: Orientation, x: usize, y: usize) -> 
 /// A fixture with smooth, coloured scene content: soft gradients, a blurred
 /// diagonal edge and different levels per CFA colour, in sensor code values.
 fn scene(w: u32, h: u32, orientation: u16) -> Vec<u8> {
-    let mut file = dng::fixture_with_orientation(w, h, [2, 1], [w - 4, h - 3], orientation);
+    let file = dng::fixture_with_orientation(w, h, [2, 1], [w - 4, h - 3], orientation);
+    paint(file, w, h)
+}
+/// The same scene on an X-Trans sensor. The active area starts on a tile
+/// boundary: rawler shifts a DNG's CFA by the active-area offset in the
+/// wrong direction, which only a multiple of the period hides.
+fn xtrans_scene(w: u32, h: u32, orientation: u16) -> Vec<u8> {
+    let tile: Vec<u8> = FUJI
+        .bytes()
+        .map(|c| match c {
+            b'R' => 0,
+            b'G' => 1,
+            _ => 2,
+        })
+        .collect();
+    let file = dng::fixture_with_cfa(w, h, [6, 6], [w - 12, h - 9], orientation, &tile);
+    paint(file, w, h)
+}
+fn paint(mut file: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
     let start = file.len() - (w * h * 2) as usize;
     for y in 0..h {
         for x in 0..w {
@@ -70,7 +90,7 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
         // its 2x2 blocks do not map onto blocks under rotation.
         for algorithm in algorithms::REGISTRY
             .into_iter()
-            .filter(|a| a.descriptor().downsample == 1)
+            .filter(|a| a.descriptor().downsample == 1 && a.descriptor().cfa == CfaKind::Bayer)
         {
             for crop in [CropMode::Full, CropMode::ActiveArea, CropMode::Default] {
                 let options = DevelopOptions {
@@ -123,7 +143,7 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
     }
     for name in algorithms::REGISTRY
         .into_iter()
-        .filter(|a| a.descriptor().downsample == 1)
+        .filter(|a| a.descriptor().downsample == 1 && a.descriptor().cfa == CfaKind::Bayer)
         .map(|a| a.name())
     {
         let max = worst
@@ -143,6 +163,72 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
             max <= max_bound && rms <= rms_bound,
             "{name}: max {max:.3e} rms {rms:.3e}"
         );
+    }
+}
+
+/// The X-Trans algorithm's stencils are symmetric under the rectangle's
+/// symmetries too, and the tile is re-anchored by the orientation.
+#[test]
+fn xtrans_rotate_first_matches_rotate_after_for_every_orientation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (67u32, 52u32);
+    // The default (DMODX through the Bayer default's fallback) and hq off.
+    let variants = [
+        ("hq", DevelopOptions::default()),
+        (
+            "fast",
+            DevelopOptions {
+                algorithm: algorithms::configure(&algorithms::DMODX, &[0.]).unwrap(),
+                ..Default::default()
+            },
+        ),
+    ];
+    for recorded in 1..=8u16 {
+        let path = dir.path().join(format!("x{recorded}.DNG"));
+        std::fs::write(&path, xtrans_scene(w, h, recorded)).unwrap();
+        let o = Orientation(recorded as u8);
+        let runs = variants
+            .iter()
+            .flat_map(|v| [CropMode::Full, CropMode::ActiveArea].map(|crop| (v, crop)));
+        for ((variant, options), crop) in runs {
+            let options = DevelopOptions {
+                crop,
+                ..options.clone()
+            };
+            let after = develop::develop_cpu(load(&path, IGNORE), &options).unwrap();
+            let first =
+                develop::develop_cpu(load(&path, OrientOptions::default()), &options).unwrap();
+            assert_eq!(first.metadata["algorithm"], "dmodx");
+            let size = Size::new(after.crop.width, after.crop.height).unwrap();
+            let out = o.output_size(size);
+            assert_eq!(
+                (first.crop.width, first.crop.height),
+                (out.width, out.height)
+            );
+            let (mut max, mut sum, mut n) = (0f64, 0f64, 0usize);
+            for y in 0..out.height {
+                for x in 0..out.width {
+                    let a = rgb(&first).get(first.crop.x + x, first.crop.y + y);
+                    let b = rotated_after(&after, o, x, y);
+                    for c in 0..3 {
+                        let d = (f64::from(a[c]) - f64::from(b[c])).abs()
+                            / f64::from(b[c]).abs().max(1.);
+                        max = max.max(d);
+                        sum += d * d;
+                        n += 1;
+                    }
+                }
+            }
+            let rms = (sum / n as f64).sqrt();
+            if recorded == 1 {
+                assert_eq!(max, 0., "orientation 1 is untouched");
+            }
+            assert!(
+                max <= 1e-5 && rms <= 1e-6,
+                "{variant} orientation {recorded} {}: max {max:.3e} rms {rms:.3e}",
+                crop.name()
+            );
+        }
     }
 }
 
@@ -233,10 +319,8 @@ fn cfa_exports_keep_their_layout_and_pattern() {
                         "{key} o{recorded}"
                     );
                 }
-                let (
-                    DevelopedPixels::Bayer { plane: a, .. },
-                    DevelopedPixels::Bayer { plane: b, .. },
-                ) = (&first.pixels, &after.pixels)
+                let (DevelopedPixels::Cfa { plane: a, .. }, DevelopedPixels::Cfa { plane: b, .. }) =
+                    (&first.pixels, &after.pixels)
                 else {
                     panic!("CFA exports")
                 };

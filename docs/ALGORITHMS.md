@@ -7,6 +7,11 @@ All seven full-resolution methods here retain the measured color samples during
 demosaicing; the post-filter that follows them by default does not (see below).
 Later white balance and color processing can change those values.
 
+Each algorithm demosaics one kind of colour filter array. The methods below are
+for Bayer sensors; a Fujifilm X-Trans sensor repeats a 6×6 tile instead, and its
+frames are demosaiced by the registered X-Trans algorithm regardless of `-a`.
+Choosing an X-Trans algorithm with `-a` makes Bayer frames an error.
+
 An edge is a sudden brightness or color change. Averaging across it can blur
 detail or invent colors. Directional methods give more weight to neighbors
 along an edge. A gradient measures local change; a small gradient usually
@@ -174,6 +179,46 @@ blocks and the EXR records `output-scale` = 1/2. It runs on the CPU at about
 memory speed and is never tiled. Useful for previews, proxies and dailies.
 
 Source: [vkdt half-size demosaic](https://github.com/hanatos/vkdt/blob/master/src/pipe/modules/demosaic/halfsize.comp) (Bayer branch).
+
+## dmodx — DMODX, demodulation for X-Trans (X-Trans default)
+
+Approach: an X-Trans row or column repeats every six pixels in one of two kinds
+of line, with both chroma colours in every line, so no single colour difference
+rides on one carrier. Within a seven-pixel window the mosaic is fitted by
+weighted least squares as a quadratic green plus one offset at every red
+photosite (R − G) and one at every blue (B − G); the fit is a fixed pair of
+7-tap filters per line kind and phase, giving both colour differences at every
+pixel along rows and down columns. As in DMOD, four one-sided runs blend into
+green at each red and blue photosite, weighted by the inverse square of the
+run's roughness over both differences. Two candidates that see the tile in 2-D
+join the blend: the same fit over the 7×7 window, and a multi-carrier
+demultiplexer that demodulates each of the tile's chroma carriers (green
+against magenta at 1/3 cycle per pixel on the axes and diagonals, red against
+blue near Nyquist) separately and trusts the carriers luminance has not
+invaded, which removes the green-and-magenta moiré every one-dimensional
+estimate leaves on fine grey detail. That candidate costs about two thirds of
+the method's time; the `hq` setting (on by default; `-a dmodx:hq=0` turns it
+off) leaves it out for speed, at the price of that moiré. Red and blue are green plus the colour
+difference: the sides' directional estimate, the extra candidates' share from
+an isotropic fill, smoothed by a 3×3 triangle, exact at the photosites.
+
+Advantages: about two decibels above three-pass Markesteijn on the Kodak set in
+the research notebooks and clean on grey detail at the array's carrier
+frequencies, where Markesteijn and the one-dimensional estimates show colour
+moiré; every pass is a fixed filter or pointwise, with no data-dependent
+branching, so it tiles and maps to a GPU.
+
+Limitations: saturated colour edges without a green edge are the weak point of
+every colour-difference method, and Markesteijn's homogeneity vote stays ahead
+there (about half a decibel on McMaster); CPU only in this version, so the GPU
+backend falls back for X-Trans frames; the lowpass post-filter, whose notch is
+the Bayer grid frequency, does not apply. Fixed constants: SPAN 4,
+window 7, polynomial degree 2, 2-D roughness scale 4, multi-carrier Gaussians
+σ 2 and 3, roughness power 2.
+
+Source: this project's method (demosaic-dev/XTRANS_v1, 2026-10-25), ported from
+its Python reference; `crates/core/tests/data/dmodx-linear.csv` freezes that
+reference.
 
 ## Post-filter: lowpass and sharpen
 

@@ -789,7 +789,7 @@ fn decode_frame(
         )
     })?;
     let (highlights, resources) = match &mut frame {
-        raw::Decoded::Bayer(frame) => {
+        raw::Decoded::Cfa(frame) => {
             develop::prepare_sensor(frame, options, Some(&pool))?;
             let highlights = pool.install(|| develop::prepare_highlights(frame, options))?;
             let resources =
@@ -845,15 +845,20 @@ fn develop_frame(
     budget.retain_cache(backend.cached_workspace_bytes(), || {
         backend.release_workspace()
     });
+    // The transfer of the algorithm this frame's CFA runs.
+    let transfer = match &frame {
+        raw::Decoded::Cfa(frame) => options.for_cfa(frame.mosaic.pattern.kind())?.transfer(),
+        raw::Decoded::Rgb(_) => options.transfer(),
+    };
     let limited = MemoryLimitedBackend {
         inner: backend,
         workspace_limit,
         half_tiles,
-        transfer: options.cfa.is_none().then(|| options.transfer()),
+        transfer: options.cfa.is_none().then_some(transfer),
     };
     let developed = shared.pool().install(|| {
         crate::cancel::scope(cancel, || match (frame, highlights) {
-            (raw::Decoded::Bayer(frame), Some(highlights)) => develop::develop_prepared(
+            (raw::Decoded::Cfa(frame), Some(highlights)) => develop::develop_prepared(
                 frame,
                 options,
                 &limited,
@@ -861,7 +866,7 @@ fn develop_frame(
                 highlights,
             ),
             (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options),
-            (raw::Decoded::Bayer(_), None) => unreachable!("Bayer highlights"),
+            (raw::Decoded::Cfa(_), None) => unreachable!("Bayer highlights"),
         })
     });
     budget.retain_cache(backend.cached_workspace_bytes(), || {
@@ -1217,7 +1222,7 @@ fn run_with_events_and_probe(
                             &frame.metadata,
                             frame.output_gamut.as_ref(),
                         ),
-                        develop::DevelopedPixels::Bayer {
+                        develop::DevelopedPixels::Cfa {
                             plane,
                             pattern,
                             matrix,
@@ -1995,7 +2000,7 @@ mod tests {
             fn demosaic(
                 &self,
                 algorithm: &dyn crate::backend::DemosaicAlgorithm,
-                input: &crate::image::BayerImage<crate::image::Interpolation>,
+                input: &crate::image::CfaImage<crate::image::Interpolation>,
             ) -> Result<crate::image::RgbImage<crate::image::Interpolation>> {
                 if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                     // Reaching the third probe proves frame 2 was already
@@ -2071,7 +2076,7 @@ mod tests {
     fn planned_processing_keeps_shared_scratch_cache_order_and_encoder_metadata() {
         use crate::{
             backend::{DemosaicAlgorithm, ResourceEstimate},
-            image::{BayerImage, Interpolation, RgbImage},
+            image::{CfaImage, Interpolation, RgbImage},
         };
         use std::sync::atomic::AtomicUsize;
         #[derive(Debug, PartialEq)]
@@ -2126,7 +2131,7 @@ mod tests {
             fn demosaic(
                 &self,
                 algorithm: &dyn DemosaicAlgorithm,
-                input: &BayerImage<Interpolation>,
+                input: &CfaImage<Interpolation>,
             ) -> Result<RgbImage<Interpolation>> {
                 self.events.lock().unwrap().push(Event::Demosaic);
                 self.cache.store(1024, Ordering::Relaxed);

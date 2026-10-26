@@ -61,6 +61,7 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 | RI | 28 | 224 | 132 | Guided filters, residuals and GBTF/chroma reconstruction |
 | ARI | 320 | 384 | 236 | Adaptive green followed by diagonal and axial chroma refinement |
 | HALF | — | 0 | — | Half-size output from whole 2×2 blocks; CPU only, never tiled |
+| DMODX | 21 | 64 | — | X-Trans: multi-carrier candidate 17 + its 3×3 variation, chroma fill 2 and 3×3 smoothing; twelve float32 planes of the padded domain; CPU only; halo 11 with `hq` off |
 
 Each algorithm declares these figures once, in its `Descriptor`
 (`vkraw_core::backend`): the halo, host scratch beyond the 16 B/px mosaic and RGB,

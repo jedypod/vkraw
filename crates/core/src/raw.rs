@@ -2,7 +2,8 @@
 mod dimensions;
 
 use crate::image::{
-    BayerImage, BayerPattern, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
+    BayerPattern, CfaImage, CfaKind, CfaPattern, Linear, OrientOptions, Orientation, Plane, Rect,
+    RgbImage, Size, XTransPattern,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
@@ -35,7 +36,7 @@ pub struct CameraMetadata {
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.
 pub struct RawFrame {
-    pub mosaic: BayerImage<Linear>,
+    pub mosaic: CfaImage<Linear>,
     /// Camera default crop, retained as source metadata.
     pub crop: Rect,
     pub active_area: Rect,
@@ -63,51 +64,22 @@ pub struct RgbFrame {
     pub metadata: CameraMetadata,
 }
 pub enum Decoded {
-    Bayer(RawFrame),
+    Cfa(RawFrame),
     Rgb(RgbFrame),
 }
 impl Decoded {
     pub fn size(&self) -> Size {
         match self {
-            Self::Bayer(frame) => frame.mosaic.size(),
+            Self::Cfa(frame) => frame.mosaic.size(),
             Self::Rgb(frame) => frame.rgb.size(),
         }
     }
-}
-const XTRANS_UNSUPPORTED: &str = "X-Trans sensors are not supported";
-
-/// Reject sensors we cannot demosaic from camera database metadata, so the
-/// failure is reported before an unknown-size frame reserves the whole memory
-/// budget. RAF is not sized by `dimensions`, so it would otherwise only reach
-/// the CFA check in `load` after exclusive admission.
-fn reject_unsupported_sensor(decoder: &dyn Decoder, source: &RawSource) -> Result<()> {
-    if decoder.format_hint() != FormatHint::RAF {
-        return Ok(());
-    }
-    let meta = decoder.raw_metadata(source, &RawDecodeParams::default())?;
-    let xtrans = rawler::global_loader()
-        .get_cameras()
-        .values()
-        .any(|camera| {
-            camera.clean_make == meta.make
-                && camera.clean_model == meta.model
-                && camera.cfa.width == 6
-                && camera.cfa.height == 6
-        });
-    ensure!(
-        !xtrans,
-        "{XTRANS_UNSUPPORTED} ({} {})",
-        meta.make,
-        meta.model
-    );
-    Ok(())
 }
 /// Probe sensor dimensions using metadata only. Unhandled layouts remain unknown
 /// and require exclusive decode admission; rawler's dummy path is not used.
 pub fn probe(path: &Path) -> Result<Option<Size>> {
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
-    reject_unsupported_sensor(&*decoder, &source)?;
     if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? {
         match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
             (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
@@ -117,6 +89,38 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
         }
     }
     dimensions::probe(&source, decoder.format_hint())
+}
+/// The colour filter array kind of a file, from metadata only: no samples
+/// are decoded. TIFF-based files report the raw IFD's CFARepeatPatternDim
+/// (6x6 is X-Trans); RAF has no such tag and is looked up in rawler's camera
+/// database, as its decoder does. Everything else is Bayer, including sources
+/// stored as linear RGB, which need no X-Trans algorithm.
+pub fn probe_cfa(path: &Path) -> Result<CfaKind> {
+    let source = RawSource::new(path)?;
+    let decoder = rawler::get_decoder(&source)?;
+    let xtrans = if decoder.format_hint() == FormatHint::RAF {
+        let meta = decoder.raw_metadata(&source, &RawDecodeParams::default())?;
+        rawler::global_loader()
+            .get_cameras()
+            .values()
+            .any(|camera| {
+                camera.clean_make == meta.make
+                    && camera.clean_model == meta.model
+                    && camera.cfa.width == 6
+                    && camera.cfa.height == 6
+            })
+    } else {
+        let raw = decoder.ifd(WellKnownIFD::Raw)?;
+        let dim = raw.as_ref().and_then(|ifd| ifd.get_entry(33421u16));
+        dim.is_some_and(|dim| {
+            dim.count() == 2 && dim.force_usize(0) == 6 && dim.force_usize(1) == 6
+        })
+    };
+    Ok(if xtrans {
+        CfaKind::XTrans
+    } else {
+        CfaKind::Bayer
+    })
 }
 fn numbers(v: &Value) -> Option<Vec<f64>> {
     Some(match v {
@@ -142,7 +146,7 @@ pub fn load(path: &Path) -> Result<RawFrame> {
 /// normalized.
 pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
     match decode(path, normalize, OrientOptions::default())? {
-        Decoded::Bayer(frame) => Ok(frame),
+        Decoded::Cfa(frame) => Ok(frame),
         Decoded::Rgb(_) => bail!("unsupported multichannel sensor"),
     }
 }
@@ -163,21 +167,9 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
     }
     ensure!(raw.cpp == 1, "unsupported multichannel sensor");
     let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
-        bail!("only RGB Bayer sensors are supported");
+        bail!("only RGB Bayer and X-Trans sensors are supported");
     };
-    ensure!(
-        !(config.cfa.width == 6 && config.cfa.height == 6),
-        "{XTRANS_UNSUPPORTED}"
-    );
-    ensure!(
-        config.cfa.width == 2 && config.cfa.height == 2 && config.cfa.is_rgb(),
-        "unsupported CFA: {}",
-        config.cfa.name
-    );
-    let pattern = BayerPattern::ALL
-        .into_iter()
-        .find(|p| (0..2).all(|y| (0..2).all(|x| p.channel(x, y) == config.cfa.color_at(y, x))))
-        .context("invalid RGB Bayer pattern")?;
+    let pattern = cfa_pattern(&config.cfa)?;
     let (size, active, crop) = areas(&raw)?;
     let mut metadata = camera_metadata(decoder.as_ref(), &raw)?;
     let source_orientation = orientation(decoder.as_ref(), &source, &raw, &mut metadata)?;
@@ -190,15 +182,14 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
             && black.levels.len() == black.width * black.height,
         "invalid black-level pattern"
     );
-    ensure!(
-        [1, 3, 4].contains(&raw.whitelevel.0.len()),
-        "unsupported white-level count"
-    );
-    let white = |x: usize, y: usize| match raw.whitelevel.0.len() {
-        1 => raw.whitelevel.0[0],
-        3 => raw.whitelevel.0[pattern.channel(x, y)],
-        _ => raw.whitelevel.0[(y % 2) * 2 + x % 2],
-    } as f32;
+    let levels = &raw.whitelevel.0;
+    let white = match (levels.len(), pattern) {
+        (1, _) => White::Channel([levels[0] as f32; 3]),
+        (3, _) => White::Channel(std::array::from_fn(|c| levels[c] as f32)),
+        (4, CfaPattern::Bayer(_)) => White::Site(std::array::from_fn(|i| levels[i] as f32)),
+        (4, CfaPattern::XTrans(_)) => bail!("per-site white levels need a Bayer sensor"),
+        _ => bail!("unsupported white-level count"),
+    };
     let delta = |tag, length| -> Result<Option<&Vec<f64>>> {
         if let Some(v) = metadata.tags.get(&tag) {
             ensure!(v.len() == length, "invalid black-level delta dimensions");
@@ -214,7 +205,7 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
         active,
         pattern,
         black,
-        white: std::array::from_fn(|i| white(i % 2, i / 2)),
+        white,
         dh: dh.map(Vec::as_slice),
         dv: dv.map(Vec::as_slice),
     };
@@ -246,8 +237,8 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
         }
     };
     let clipping = statistics.margins.map(|v| v / scale);
-    Ok(Decoded::Bayer(RawFrame {
-        mosaic: BayerImage::new(plane, pattern.oriented(applied, size))?,
+    Ok(Decoded::Cfa(RawFrame {
+        mosaic: CfaImage::new(plane, pattern.oriented(applied, size))?,
         crop: applied.rect(crop, size),
         active_area: applied.rect(active, size),
         source_orientation,
@@ -256,6 +247,22 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
         white_level,
         metadata,
     }))
+}
+/// The pattern of a rawler CFA (`color_at(row, col)`): 2x2 RGB Bayer or 6x6
+/// X-Trans, anchored at the sensor origin.
+fn cfa_pattern(cfa: &rawler::CFA) -> Result<CfaPattern> {
+    ensure!(cfa.is_rgb(), "unsupported CFA: {}", cfa.name);
+    Ok(match (cfa.width, cfa.height) {
+        (2, 2) => BayerPattern::ALL
+            .into_iter()
+            .find(|p| (0..2).all(|y| (0..2).all(|x| p.channel(x, y) == cfa.color_at(y, x))))
+            .context("invalid RGB Bayer pattern")?
+            .into(),
+        (6, 6) => XTransPattern::new(|x, y| cfa.color_at(y, x))
+            .with_context(|| format!("invalid X-Trans pattern {}", cfa.name))?
+            .into(),
+        _ => bail!("unsupported CFA: {}", cfa.name),
+    })
 }
 fn decode_rgb(
     source: &RawSource,
@@ -449,13 +456,19 @@ fn flatten_exif(prefix: &str, value: toml::Value, output: &mut crate::encoding::
         }
     }
 }
+/// White levels per CFA channel, or per 2x2 Bayer site.
+#[derive(Clone, Copy)]
+enum White {
+    Channel([f32; 3]),
+    Site([f32; 4]),
+}
 /// Black levels are anchored at the active-area origin, while white levels
 /// and channel identities are anchored at the sensor's CFA origin.
 struct Normalization<'a> {
     active: Rect,
-    pattern: BayerPattern,
+    pattern: CfaPattern,
     black: &'a rawler::rawimage::BlackLevel,
-    white: [f32; 4],
+    white: White,
     dh: Option<&'a [f64]>,
     dv: Option<&'a [f64]>,
 }
@@ -487,6 +500,12 @@ impl BlackStatistics {
     }
 }
 impl Normalization<'_> {
+    fn white_at(&self, x: usize, y: usize) -> f32 {
+        match self.white {
+            White::Channel(levels) => levels[self.pattern.channel(x, y)],
+            White::Site(levels) => levels[(y % 2) * 2 + x % 2],
+        }
+    }
     fn black_at(&self, x: usize, y: usize) -> f32 {
         let bx = (x + self.black.width - self.active.x % self.black.width) % self.black.width;
         let by = (y + self.black.height - self.active.y % self.black.height) % self.black.height;
@@ -503,9 +522,10 @@ impl Normalization<'_> {
         let mut width = self.active.width;
         let mut height = self.active.height;
         if self.dh.is_none() && self.dv.is_none() {
-            // LCM with the two-pixel CFA period. An odd repeat dimension must
-            // be visited twice to cover both white-level/channel phases.
-            let period = |n: usize| n.checked_mul(if n.is_multiple_of(2) { 1 } else { 2 });
+            // LCM with the CFA period (2 or 6), so every joint black and
+            // white-level/channel phase is visited.
+            let cfa = self.pattern.period();
+            let period = |n: usize| n.checked_mul(cfa / gcd(n, cfa));
             width = width.min(period(self.black.width).context("black period overflow")?);
             height = height.min(period(self.black.height).context("black period overflow")?);
         }
@@ -515,7 +535,7 @@ impl Normalization<'_> {
                 s.include(
                     self.pattern.channel(x, y),
                     self.black_at(x, y),
-                    self.white[(y % 2) * 2 + x % 2],
+                    self.white_at(x, y),
                 );
             }
             s
@@ -563,6 +583,9 @@ impl Normalization<'_> {
         }
     }
 }
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
 fn normalize_sample(sample: f32, black: f32, scale: f32) -> f32 {
     (sample - black) / scale
 }
@@ -593,9 +616,9 @@ mod tests {
                         let dv: Vec<_> = (0..active.height).map(|i| (i as f64 - 3.) / 2.).collect();
                         let n = Normalization {
                             active,
-                            pattern,
+                            pattern: pattern.into(),
                             black: &black,
-                            white: [100., 110., 120., 130.],
+                            white: White::Site([100., 110., 120., 130.]),
                             dh: deltas.then_some(dh.as_slice()),
                             dv: deltas.then_some(dv.as_slice()),
                         };
@@ -623,7 +646,9 @@ mod tests {
                             for x in active.x..active.x + active.width {
                                 let c = pattern.channel(x, y);
                                 clipping[c] = clipping[c].min(
-                                    (n.white[(y % 2) * 2 + x % 2] - reference_black(x, y)) / scale,
+                                    ([100., 110., 120., 130.][(y % 2) * 2 + x % 2]
+                                        - reference_black(x, y))
+                                        / scale,
                                 );
                             }
                         }
@@ -667,9 +692,9 @@ mod tests {
         dv[active.height - 1] = 50.;
         let n = Normalization {
             active,
-            pattern: BayerPattern::Rggb,
+            pattern: BayerPattern::Rggb.into(),
             black: &black,
-            white: [100.; 4],
+            white: White::Site([100.; 4]),
             dh: Some(&dh),
             dv: Some(&dv),
         };
@@ -679,10 +704,91 @@ mod tests {
         // clipping margin from the other rows.
         assert_eq!(s.margins, [95., 45., 45.]);
         let invalid = Normalization {
-            white: [50.; 4],
+            white: White::Site([50.; 4]),
             ..n
         };
         assert!(invalid.statistics().is_err());
+    }
+    const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
+    #[test]
+    fn rawler_cfas_become_bayer_or_xtrans_patterns() {
+        let cfa = rawler::CFA::new(FUJI);
+        let CfaPattern::XTrans(pattern) = cfa_pattern(&cfa).unwrap() else {
+            panic!("X-Trans CFA");
+        };
+        assert_eq!(pattern.name(), FUJI);
+        for y in 0..12 {
+            for x in 0..12 {
+                assert_eq!(pattern.channel(x, y), cfa.color_at(y, x));
+            }
+        }
+        assert_eq!(
+            cfa_pattern(&rawler::CFA::new("GRBG")).unwrap(),
+            BayerPattern::Grbg
+        );
+        assert!(cfa_pattern(&rawler::CFA::new("RGBE")).is_err());
+        assert!(cfa_pattern(&rawler::CFA::new(&"G".repeat(36))).is_err());
+    }
+    #[test]
+    fn xtrans_statistics_visit_every_joint_black_and_cfa_phase() {
+        use rawler::rawimage::BlackLevel;
+        let pattern = CfaPattern::XTrans(XTransPattern::from_name(FUJI).unwrap());
+        let whites = [100., 110., 120.];
+        for (bw, bh) in [(1, 1), (6, 6), (4, 4), (3, 2), (5, 1)] {
+            // Distinct levels, so a missed phase changes the result.
+            let black = BlackLevel::new(
+                &(0..bw * bh)
+                    .map(|i| 10u32 + (i * 7 % 13) as u32)
+                    .collect::<Vec<_>>(),
+                bw,
+                bh,
+                1,
+            );
+            for origin in 0..7 {
+                let size = Size::new(40, 37).unwrap();
+                let active = Rect {
+                    x: origin,
+                    y: origin,
+                    width: 31,
+                    height: 29,
+                };
+                let n = Normalization {
+                    active,
+                    pattern,
+                    black: &black,
+                    white: White::Channel(whites),
+                    dh: None,
+                    dv: None,
+                };
+                let reference_black = |x: usize, y: usize| {
+                    let bx = (x + bw - active.x % bw) % bw;
+                    let by = (y + bh - active.y % bh) % bh;
+                    black.levels[by * bw + bx].as_f32()
+                };
+                let mut max_black = f32::NEG_INFINITY;
+                let mut margins = [f32::INFINITY; 3];
+                for y in active.y..active.y + active.height {
+                    for x in active.x..active.x + active.width {
+                        let c = pattern.channel(x, y);
+                        max_black = max_black.max(reference_black(x, y));
+                        margins[c] = margins[c].min(whites[c] - reference_black(x, y));
+                    }
+                }
+                let stats = n.statistics().unwrap();
+                assert_eq!(stats.max_black, max_black, "{bw}x{bh} at {origin}");
+                assert_eq!(stats.margins, margins, "{bw}x{bh} at {origin}");
+                let samples: Vec<u16> = (0..size.pixels()).map(|i| (i % 997) as u16).collect();
+                let plane = n.apply(size, &samples, 50., Orientation::IDENTITY);
+                for y in 0..size.height {
+                    for x in 0..size.width {
+                        assert_eq!(
+                            plane.get(x, y),
+                            (samples[y * size.width + x] as f32 - reference_black(x, y)) / 50.
+                        );
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn normalization_retains_sign_headroom_and_channel_ratios() {

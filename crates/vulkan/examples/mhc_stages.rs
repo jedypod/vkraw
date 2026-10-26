@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
     );
     for round in 0..=repeats {
         // Dataset loading and the input snapshot are outside the measured stage.
-        let input = vkraw_core::image::BayerImage::new(
+        let input = vkraw_core::image::CfaImage::new(
             vkraw_core::image::Plane::new(size, frame.mosaic.samples().to_vec())?,
             frame.mosaic.pattern,
         )?;

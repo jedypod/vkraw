@@ -14,7 +14,7 @@ use vkraw_core::{
     color::gamut::Gamut,
     encoding::ExrCompression,
     highlight::{self, HighlightReconstruction, Method},
-    image::{BayerImage, BayerPattern, Interpolation, Linear, RgbImage},
+    image::{BayerPattern, CfaImage, Interpolation, Linear, RgbImage},
     transfer,
 };
 
@@ -30,7 +30,7 @@ impl DemosaicAlgorithm for Nearest {
             ..algorithms::DWI.descriptor()
         }
     }
-    fn run_cpu(&self, input: &BayerImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         algorithms::DWI.run_cpu(input)
     }
 }

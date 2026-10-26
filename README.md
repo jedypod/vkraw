@@ -207,7 +207,9 @@ it; colour matrices and white-balance preparation also use f64. There is no
 selectable calculation precision. [Transfer implementation](docs/DEMOSAIC_TRANSFER.md)
 explains the shared CPU/GPU curve definitions.
 
-Only one-component 2×2 RGB Bayer sensors are supported. Signed values and
+One-component 2×2 RGB Bayer and 6×6 Fujifilm X-Trans sensors are supported.
+X-Trans RAF files develop on the CPU backend; highlight reconstruction and
+hot-pixel repair are Bayer-only for now. Signed values and
 headroom are preserved without clamping. Normalization writes the mosaic in the
 recorded EXIF orientation, so every later stage works in output orientation;
 `--ignore-orientation` keeps the sensor layout (the recorded value stays in the

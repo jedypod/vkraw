@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 use vkraw_core::{
     algorithms::{DMOD, Dmod},
     backend::{Algorithm, DemosaicAlgorithm},
-    image::{BayerImage, BayerPattern, Interpolation, Plane, RgbImage, Size},
+    image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Size},
     postfilter::{Filtered, PostFilter},
 };
 
@@ -16,8 +16,8 @@ fn variant(name: &str) -> Algorithm {
         _ => panic!("variant {name}"),
     }
 }
-fn input(pattern: BayerPattern, w: usize, h: usize) -> BayerImage<Interpolation> {
-    BayerImage::new(
+fn input(pattern: BayerPattern, w: usize, h: usize) -> CfaImage<Interpolation> {
+    CfaImage::new(
         Plane::from_fn(Size::new(w, h).unwrap(), |x, y| {
             ((3 * x * x + 5 * y * y + 7 * x * y + x * 17 + y * 31) % 97) as f32 / 63. - 0.3
         }),
@@ -71,8 +71,7 @@ fn dmod_preserves_measured_samples_and_flat_fields_in_both_transfers() {
             for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                 let size = Size::new(w, h).unwrap();
                 let samples = Plane::from_fn(size, |x, y| [-0.1, 0.6, 1.3][pattern.channel(x, y)]);
-                let input =
-                    transfer::encode_bayer(BayerImage::new(samples, pattern).unwrap(), curve);
+                let input = transfer::encode_bayer(CfaImage::new(samples, pattern).unwrap(), curve);
                 let output = transfer::decode_rgb(DMOD.run_cpu(&input).unwrap(), curve);
                 output.ensure_finite().unwrap();
                 for y in 0..h {
