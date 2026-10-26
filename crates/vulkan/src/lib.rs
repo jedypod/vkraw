@@ -23,6 +23,7 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicUsize, Ordering},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
@@ -50,11 +51,12 @@ pub(crate) enum Epilogue<'a> {
     None,
     Color { color: &'a PixelColor, half: bool },
 }
-pub(crate) enum Readback {
+/// A frame's demosaiced samples, copied out of its readback buffer.
+pub(crate) enum Output {
     Rgb(RgbImage<Interpolation>),
     Half(HalfRgbImage),
 }
-impl Readback {
+impl Output {
     fn rgb(self) -> RgbImage<Interpolation> {
         match self {
             Self::Rgb(rgb) => rgb,
@@ -62,46 +64,113 @@ impl Readback {
         }
     }
 }
+type Mapped = Receiver<Result<(), wgpu::BufferAsyncError>>;
+/// A frame's download, submitted with its device work. [`Readback::finish`]
+/// waits for it and copies it out without holding the device lock.
+pub(crate) struct Readback {
+    buffer: wgpu::Buffer,
+    download: u64,
+    submission: wgpu::SubmissionIndex,
+    mapped: Mapped,
+    timestamps: Option<Mapped>,
+    /// Packed binary16 planes after a flag word, rather than three f32 planes.
+    packed: bool,
+    size: Size,
+    /// The bytes of one f32 plane.
+    bytes: u64,
+    mapping: Instant,
+}
 
 /// Device storage retained between executions, behind [`VulkanBackend`]'s
 /// single lock.
 #[derive(Default)]
 pub(crate) struct DeviceState {
+    /// The workspace the next execution records into.
     pub workspace: workspace::Workspace,
+    /// A second idle workspace: while one frame's download is copied out of
+    /// its lent workspace, the next frame records into this one.
+    pub spare: workspace::Workspace,
     /// Pooled Laplacian solve buffers, counted as retained device storage.
     pub laplacian: Option<laplacian::Pool>,
+    /// Bytes of workspaces lent to executions copying out their download.
+    /// They come back when the copy ends: retained, but not evictable.
+    pub lent: usize,
+    /// Advanced when retained storage is discarded: a workspace lent before
+    /// then is dropped on return instead of kept.
+    pub generation: u64,
 }
 /// The device state as seen by the holder of the device lock: kernels share
 /// it through closures and each helper borrows it only for its own call.
 pub(crate) type State = std::cell::RefCell<DeviceState>;
 impl DeviceState {
     fn retained(&self) -> usize {
-        Retained::ORDER.iter().map(|&entry| self.bytes(entry)).sum()
+        let evictable: usize = Retained::ORDER.iter().map(|&entry| self.bytes(entry)).sum();
+        evictable + self.lent
     }
     fn bytes(&self, entry: Retained) -> usize {
         match entry {
+            Retained::Spare => self.spare.reserved,
             Retained::Workspace => self.workspace.reserved,
             Retained::Laplacian => self.laplacian.as_ref().map_or(0, laplacian::Pool::bytes),
         }
     }
     fn evict(&mut self, entry: Retained) {
         match entry {
+            Retained::Spare => self.spare = workspace::Workspace::default(),
             Retained::Workspace => self.workspace = workspace::Workspace::default(),
             Retained::Laplacian => self.laplacian = None,
         }
+    }
+    /// Record into the spare when the current workspace is empty, as it is
+    /// while lent.
+    fn take_spare(&mut self) {
+        if self.workspace.reserved == 0 {
+            std::mem::swap(&mut self.workspace, &mut self.spare);
+        }
+    }
+    /// Lend the recorded workspace to its execution's download, with the
+    /// generation it belongs to; the spare becomes the current workspace.
+    fn lend(&mut self) -> (workspace::Workspace, u64) {
+        let spare = std::mem::take(&mut self.spare);
+        let lent = std::mem::replace(&mut self.workspace, spare);
+        self.lent += lent.reserved;
+        (lent, self.generation)
+    }
+    /// Take back a lent workspace as the current or spare one. It is dropped
+    /// instead when its execution failed, storage was discarded meanwhile,
+    /// or both places are occupied.
+    fn restore(&mut self, lent: workspace::Workspace, generation: u64, keep: bool) {
+        self.lent -= lent.reserved;
+        if !keep || generation != self.generation {
+            return;
+        }
+        if self.workspace.reserved == 0 {
+            self.workspace = lent;
+        } else if self.spare.reserved == 0 {
+            self.spare = lent;
+        }
+    }
+    /// Drop all evictable storage; lent workspaces are dropped on return.
+    fn discard(&mut self) {
+        for entry in Retained::ORDER {
+            self.evict(entry);
+        }
+        self.generation += 1;
     }
 }
 /// Storage kept in [`DeviceState`] between executions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Retained {
+    Spare,
     Workspace,
     Laplacian,
 }
 impl Retained {
-    /// Eviction priority, first evicted first: an idle demosaic workspace is
-    /// rebuilt cheaply by the next frame, while the solver pool is sized by
-    /// the largest solve seen and only reused when it still fits.
-    const ORDER: [Self; 2] = [Self::Workspace, Self::Laplacian];
+    /// Eviction priority, first evicted first: the spare workspace only lets
+    /// frames overlap, an idle demosaic workspace is rebuilt cheaply by the
+    /// next frame, while the solver pool is sized by the largest solve seen
+    /// and only reused when it still fits.
+    const ORDER: [Self; 3] = [Self::Spare, Self::Workspace, Self::Laplacian];
     /// The entries to evict so that `keep` can hold `demand` bytes within
     /// `limit`: others in priority order until the rest fits, then `keep`
     /// itself only when its demand alone does not.
@@ -112,7 +181,9 @@ impl Retained {
         limit: usize,
     ) -> Vec<Self> {
         let mut total = demand;
-        let others = Self::ORDER.into_iter().filter(|&entry| entry != keep);
+        let others = Self::ORDER
+            .into_iter()
+            .filter(|&entry| entry != keep && held(entry) > 0);
         total += others.clone().map(&held).sum::<usize>();
         let mut evicted = Vec::new();
         for entry in others.chain([keep]) {
@@ -155,6 +226,8 @@ pub struct VulkanBackend {
     memory: memory::DeviceMemory,
     profile_frame: Mutex<Option<profile::Frame>>,
     last_profile: Mutex<Option<BenchmarkProfile>>,
+    #[cfg(test)]
+    hooks: tests::Hooks,
 }
 impl VulkanBackend {
     /// Cap device buffers/readback separately from full-frame host storage.
@@ -277,6 +350,8 @@ impl VulkanBackend {
             profiling,
             profile_frame: Mutex::new(None),
             last_profile: Mutex::new(None),
+            #[cfg(test)]
+            hooks: Default::default(),
         })
     }
     pub fn adapter_name(&self) -> &str {
@@ -376,10 +451,12 @@ impl VulkanBackend {
             .store(state.borrow().retained(), Ordering::Relaxed);
     }
     /// Evict retained storage, lowest priority first, until `keep` can hold
-    /// `demand` bytes within `limit`.
+    /// `demand` bytes within `limit`. Lent workspaces stay until their
+    /// copies end, so they take their share of `limit` first.
     fn make_room(&self, state: &State, keep: Retained, demand: usize, limit: usize) {
         let evicted = {
             let held = state.borrow();
+            let limit = limit.saturating_sub(held.lent);
             Retained::evictions(|entry| held.bytes(entry), keep, demand, limit)
         };
         if evicted.is_empty() {
@@ -393,7 +470,7 @@ impl VulkanBackend {
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
     fn discard_workspace(&self, state: &State) {
-        state.replace(DeviceState::default());
+        state.borrow_mut().discard();
         self.publish(state);
         // Completed submissions can leave resource destruction deferred.
         let _ = self.device.poll(wgpu::PollType::Poll);
@@ -473,7 +550,7 @@ impl VulkanBackend {
         input: &CfaImage<D>,
         curve: Option<vkraw_core::transfer::BuiltinTransfer>,
         epilogue: Epilogue<'_>,
-    ) -> Result<Readback> {
+    ) -> Result<Output> {
         let guard = self.lock_state();
         let state: &State = &guard;
         ensure!(
@@ -483,6 +560,7 @@ impl VulkanBackend {
         );
         let size = input.size();
         let bytes = self.validate_algorithm_size(size, algorithm)?;
+        state.borrow_mut().take_spare();
         let retained = state.borrow().retained();
         let required = device_working_bytes(size, algorithm, self.profiling)?;
         let limit = self.memory.limit(self.memory_policy, retained, false);
@@ -643,31 +721,60 @@ impl VulkanBackend {
                 tail,
             )
         })();
-        // Always balance scopes, including map/device errors. Explicit Vulkan returns
-        // the error; auto mode can reuse the untouched encoded Bayer on CPU.
+        // Always balance scopes. They are device-wide, so they close before
+        // the lock is released: every error raised while recording and
+        // submitting is this frame's. Explicit Vulkan returns the error;
+        // auto mode can reuse the untouched encoded Bayer on CPU.
         let validation = pollster::block_on(self.device.pop_error_scope());
         let memory = pollster::block_on(self.device.pop_error_scope());
+        // Failed allocations can also invalidate downstream bindings. Keep
+        // the typed memory error so tiling can reduce the failed workspace.
+        let submitted = match memory.or(validation) {
+            Some(e) => Err(anyhow::Error::new(e).context("Vulkan execution failed")),
+            None => operation,
+        };
+        let readback = match submitted {
+            Ok(readback) => readback,
+            Err(e) => {
+                self.finish_profile(&state.borrow().workspace);
+                self.discard_workspace(state);
+                return Err(e);
+            }
+        };
+        // Wait for the download and copy it out without the device lock, so
+        // another frame can record and submit meanwhile. Its workspace is
+        // lent to this frame until then. Map and device-loss errors arrive
+        // through this frame's own map and poll, so they stay this frame's.
+        let (lent, generation) = state.borrow_mut().lend();
+        self.publish(state);
+        drop(guard);
+        #[cfg(test)]
+        self.hooks.submitted();
+        let output = readback.finish(self);
+        #[cfg(test)]
+        let output = output.and_then(|output| self.hooks.fault().map(|()| output));
+        self.finish_profile(&lent);
+        let guard = self.lock_state();
+        let state: &State = &guard;
+        state.borrow_mut().restore(lent, generation, output.is_ok());
+        if output.is_err() {
+            self.discard_workspace(state);
+        } else {
+            self.publish(state);
+        }
+        output
+    }
+    /// Publish the profiled frame, with `workspace`'s reuse counters.
+    fn finish_profile(&self, workspace: &workspace::Workspace) {
         if self.profiling
             && let Some(mut frame) = self.profile().take()
         {
             frame.profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
-            let state = state.borrow();
-            let workspace = &state.workspace;
             frame.profile.allocations = workspace.allocations;
             frame.profile.reuses = workspace.reuses;
             frame.profile.cached_bytes = workspace.reserved;
             *lock(&self.last_profile) = Some(frame.profile);
         }
-        // Failed allocations can also invalidate downstream bindings. Keep
-        // the typed memory error so tiling can reduce the failed workspace.
-        if let Some(e) = memory.or(validation) {
-            self.discard_workspace(state);
-            return Err(anyhow::Error::new(e).context("Vulkan execution failed"));
-        }
-        if operation.is_err() {
-            self.discard_workspace(state);
-        }
-        operation
     }
     fn read_rgb(
         &self,
@@ -759,7 +866,36 @@ impl VulkanBackend {
             .map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-        self.device.poll(wgpu::PollType::Wait {
+        Ok(Readback {
+            buffer: readback.clone(),
+            download,
+            submission,
+            mapped: rx,
+            timestamps: timestamp_rx,
+            packed: packed.is_some(),
+            size,
+            bytes,
+            mapping,
+        })
+    }
+}
+impl Readback {
+    /// Wait for the submitted download and copy it out of mapped memory.
+    /// Needs no device lock: the buffer belongs to this frame's lent
+    /// workspace, which no other execution records into.
+    fn finish(self, backend: &VulkanBackend) -> Result<Output> {
+        let Self {
+            buffer: readback,
+            download,
+            submission,
+            mapped: rx,
+            timestamps: timestamp_rx,
+            packed,
+            size,
+            bytes,
+            mapping,
+        } = self;
+        backend.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(Duration::from_secs(60)),
         })?;
@@ -767,14 +903,14 @@ impl VulkanBackend {
         if let Some(rx) = timestamp_rx {
             rx.recv_timeout(Duration::from_secs(1))??;
         }
-        if self.profiling
-            && let Some(frame) = self.profile().as_mut()
+        if backend.profiling
+            && let Some(frame) = backend.profile().as_mut()
         {
             frame.profile.mapping_wait_ms = mapping.elapsed().as_secs_f64() * 1000.;
             if let Some((_, _, readback)) = &frame.timestamps {
                 let mapped = readback.slice(..).get_mapped_range();
                 let ticks = bytemuck::cast_slice::<u8, u64>(&mapped);
-                let period = self.queue.get_timestamp_period() as f64 / 1e6;
+                let period = backend.queue.get_timestamp_period() as f64 / 1e6;
                 frame.profile.gpu_execution_ms =
                     Some(ticks[1].wrapping_sub(ticks[0]) as f64 * period);
                 for (i, stage) in frame.profile.stages.iter_mut().enumerate() {
@@ -791,7 +927,7 @@ impl VulkanBackend {
         }
         let copying = Instant::now();
         let mapped = readback.slice(..download).get_mapped_range();
-        if packed.is_some() {
+        if packed {
             let flags = u32::from_le_bytes(mapped[..4].try_into().unwrap());
             let words = output::words(size) as usize;
             let half: [Vec<u16>; 3] = std::array::from_fn(|c| {
@@ -800,8 +936,8 @@ impl VulkanBackend {
             });
             drop(mapped);
             readback.unmap();
-            if self.profiling
-                && let Some(frame) = self.profile().as_mut()
+            if backend.profiling
+                && let Some(frame) = backend.profile().as_mut()
             {
                 frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
             }
@@ -812,7 +948,7 @@ impl VulkanBackend {
             if flags & output::OUT_OF_RANGE != 0 {
                 return Err(SampleRangeError.into());
             }
-            return Ok(Readback::Half(HalfRgbImage::new(size, half)?));
+            return Ok(Output::Half(HalfRgbImage::new(size, half)?));
         }
         let output: Result<Vec<_>> = mapped
             .par_chunks_exact(bytes as usize)
@@ -825,8 +961,8 @@ impl VulkanBackend {
             .collect();
         drop(mapped);
         readback.unmap();
-        if self.profiling
-            && let Some(frame) = self.profile().as_mut()
+        if backend.profiling
+            && let Some(frame) = backend.profile().as_mut()
         {
             frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
         }
@@ -835,7 +971,7 @@ impl VulkanBackend {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("GPU plane count mismatch"))?,
         )?;
-        Ok(Readback::Rgb(image))
+        Ok(Output::Rgb(image))
     }
 }
 impl ComputeBackend for VulkanBackend {
@@ -898,8 +1034,8 @@ impl ComputeBackend for VulkanBackend {
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         Ok(Some(
             match self.execute(algorithm, input, program, Epilogue::Color { color, half })? {
-                Readback::Half(half) => Developed::Half(half),
-                Readback::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
+                Output::Half(half) => Developed::Half(half),
+                Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
             },
         ))
     }
@@ -930,6 +1066,20 @@ impl ComputeBackend for VulkanBackend {
     }
     fn cached_workspace_bytes(&self) -> usize {
         self.retained_bytes()
+    }
+    /// Two when two whole-frame workspaces fit the device limit, so one
+    /// frame's download is copied out while the next records and computes.
+    /// A profiled backend times one frame at a time.
+    fn develop_lanes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> usize {
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        let overlaps = !self.profiling
+            && self.supports(algorithm)
+            && self.validate_algorithm_size(size, algorithm).is_ok()
+            && device_working_bytes(size, algorithm, false)
+                .is_ok_and(|bytes| bytes.checked_mul(2).is_some_and(|both| both <= limit));
+        if overlaps { 2 } else { 1 }
     }
     fn trim_workspace(&self, limit: usize, size: Size) {
         if self.retained_bytes()

@@ -308,6 +308,13 @@ pub trait ComputeBackend: Send + Sync {
     fn cached_workspace_bytes(&self) -> usize {
         0
     }
+    /// How many develops of a frame like this one may run at once. A
+    /// backend that copies one frame's download out while the next frame
+    /// records and computes returns 2 when two workspaces fit its storage;
+    /// its retained storage then includes both. One keeps develops serial.
+    fn develop_lanes(&self, _: Size, _: &dyn DemosaicAlgorithm) -> usize {
+        1
+    }
     /// Trim idle storage to the admitted processing allowance, on the processing
     /// thread before execution (never from decoder admission).
     fn trim_workspace(&self, _: usize, _: Size) {}
