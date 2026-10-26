@@ -206,8 +206,7 @@ impl Scan<'_> {
 /// Decoder validation used for imports, and the sensor's CFA kind: metadata
 /// only.
 pub(crate) fn probe(path: &Path) -> anyhow::Result<CfaKind> {
-    vkraw_core::raw::probe(path)?;
-    vkraw_core::raw::probe_cfa(path)
+    Ok(vkraw_core::raw::probe_frame(path)?.cfa)
 }
 /// Import `paths` (files and folders, used literally). Events are emitted on
 /// the calling thread in a deterministic order; already emitted frames stay

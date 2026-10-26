@@ -79,11 +79,8 @@ impl Decoded {
 /// Probe sensor dimensions using metadata only. Unhandled layouts remain unknown
 /// and require exclusive decode admission; rawler's dummy path is not used.
 pub fn probe(path: &Path) -> Result<Option<Size>> {
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
-    {
-        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    if is_dng(path) {
+        let mut file = dng_probe::open(path)?;
         if let Ok(Some(size)) = dng_probe::probe(&mut file) {
             return Ok(Some(size));
         }
@@ -91,36 +88,60 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
     }
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
+    decoder_size(&source, decoder.as_ref())
+}
+/// What admitting a file needs from its metadata, from one parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
+    /// As [`probe`] reports it.
+    pub size: Option<Size>,
+    /// The colour filter array kind, from metadata only: no samples are
+    /// decoded. TIFF-based files report the raw IFD's CFARepeatPatternDim
+    /// (6x6 is X-Trans); RAF has no such tag and is looked up in rawler's
+    /// camera database, as its decoder does. Everything else is Bayer,
+    /// including sources stored as linear RGB, which need no X-Trans
+    /// algorithm.
+    pub cfa: CfaKind,
+}
+/// [`probe`] and the CFA kind together, reading the metadata once.
+pub fn probe_frame(path: &Path) -> Result<Probed> {
+    if is_dng(path) {
+        let mut file = dng_probe::open(path)?;
+        if let Ok(Some(ifd)) = dng_probe::raw_ifd(&mut file)
+            && let Ok(Some(size)) = dng_probe::ifd_size(&ifd)
+        {
+            return Ok(Probed {
+                size: Some(size),
+                cfa: dng_probe::ifd_cfa(&ifd),
+            });
+        }
+    }
+    let source = RawSource::new(path)?;
+    let decoder = rawler::get_decoder(&source)?;
+    Ok(Probed {
+        size: decoder_size(&source, decoder.as_ref())?,
+        cfa: decoder_cfa(&source, decoder.as_ref())?,
+    })
+}
+fn is_dng(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+}
+fn decoder_size(source: &RawSource, decoder: &dyn Decoder) -> Result<Option<Size>> {
     if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)?
         && let Some(size) = dng_probe::ifd_size(&ifd)?
     {
         return Ok(Some(size));
     }
-    dimensions::probe(&source, decoder.format_hint())
+    dimensions::probe(source, decoder.format_hint())
 }
-/// The colour filter array kind of a file, from metadata only: no samples
-/// are decoded. TIFF-based files report the raw IFD's CFARepeatPatternDim
-/// (6x6 is X-Trans); RAF has no such tag and is looked up in rawler's camera
-/// database, as its decoder does. Everything else is Bayer, including sources
-/// stored as linear RGB, which need no X-Trans algorithm.
-pub fn probe_cfa(path: &Path) -> Result<CfaKind> {
-    if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
-    {
-        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
-        if let Ok(Some(kind)) = dng_probe::probe_cfa(&mut file) {
-            return Ok(kind);
-        }
-    }
-    let source = RawSource::new(path)?;
-    let decoder = rawler::get_decoder(&source)?;
+fn decoder_cfa(source: &RawSource, decoder: &dyn Decoder) -> Result<CfaKind> {
     if decoder.format_hint() != FormatHint::RAF {
         return Ok(decoder
             .ifd(WellKnownIFD::Raw)?
             .map_or(CfaKind::Bayer, |ifd| dng_probe::ifd_cfa(&ifd)));
     }
-    let meta = decoder.raw_metadata(&source, &RawDecodeParams::default())?;
+    let meta = decoder.raw_metadata(source, &RawDecodeParams::default())?;
     let xtrans = rawler::global_loader()
         .get_cameras()
         .values()

@@ -70,8 +70,9 @@ fn raf_dataset_cfa_probes_match_decoded_patterns() {
         {
             continue;
         }
-        let probed =
-            raw::probe_cfa(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+        let probed = raw::probe_frame(&path)
+            .unwrap_or_else(|error| panic!("{}: {error:#}", path.display()))
+            .cfa;
         let decoded =
             raw::load(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
         assert_eq!(probed, decoded.mosaic.pattern.kind(), "{}", path.display());

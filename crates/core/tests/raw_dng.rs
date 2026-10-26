@@ -53,8 +53,15 @@ fn cfa_probe_reads_the_pattern_dimensions_without_decoding_samples() {
         "xtrans.DNG",
         fixture_with_cfa(13, 11, [0, 0], [12, 10], 1, &tile),
     );
-    assert_eq!(raw::probe_cfa(&bayer).unwrap(), CfaKind::Bayer);
-    assert_eq!(raw::probe_cfa(&xtrans).unwrap(), CfaKind::XTrans);
+    for (path, cfa) in [(bayer, CfaKind::Bayer), (xtrans, CfaKind::XTrans)] {
+        assert_eq!(
+            raw::probe_frame(&path).unwrap(),
+            raw::Probed {
+                size: Some(Size::new(13, 11).unwrap()),
+                cfa
+            }
+        );
+    }
 }
 #[test]
 fn decode_dng_preserves_linear_samples_and_metadata() {
