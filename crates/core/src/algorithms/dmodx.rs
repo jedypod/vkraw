@@ -129,7 +129,7 @@ pub static DMODX: Dmodx = Dmodx { hq: true };
 static SETTINGS: [Setting; 1] = [Setting {
     id: "hq",
     label: "High quality",
-    help: "The multi-carrier candidate, which removes the green/magenta moiré on fine grey detail at one third of a cycle per pixel and costs about two thirds of the method's time; off trades that for speed.",
+    help: "The multi-carrier candidate, which removes the green/magenta moiré on fine grey detail at one third of a cycle per pixel and costs about half of the method's time; off trades that for speed.",
     kind: SettingKind::Bool,
     default: 1.,
     unit: "",
