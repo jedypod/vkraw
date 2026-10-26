@@ -89,13 +89,51 @@ struct State {
     /// Host bytes charged to retained results. They are already allocated, so
     /// a live reading of available memory has subtracted them once already.
     retained: usize,
-    /// Requests blocked in admission, by priority.
+    /// Requests blocked in admission.
+    turns: Turns,
+}
+/// Batch and preview requests waiting for one resource. When both kinds
+/// wait, admissions alternate, so neither can starve the other.
+#[derive(Default)]
+struct Turns {
     batch_waiting: usize,
     preview_waiting: usize,
-    /// Whether the most recent admission was a preview. When both kinds wait,
-    /// admissions alternate, so neither can starve the other.
+    /// Whether the most recent admission was a preview.
     last_preview: bool,
 }
+impl Turns {
+    fn waiting(&mut self, priority: Priority) -> &mut usize {
+        match priority {
+            Priority::Batch => &mut self.batch_waiting,
+            Priority::Preview => &mut self.preview_waiting,
+        }
+    }
+    fn enqueue(&mut self, priority: Priority) {
+        *self.waiting(priority) += 1;
+    }
+    fn dequeue(&mut self, priority: Priority) {
+        *self.waiting(priority) -= 1;
+    }
+    /// Whether a `priority` request must let the other kind go first.
+    fn yields(&self, priority: Priority) -> bool {
+        match priority {
+            Priority::Preview => self.batch_waiting > 0 && self.last_preview,
+            Priority::Batch => self.preview_waiting > 0 && !self.last_preview,
+        }
+    }
+    fn admitted(&mut self, priority: Priority) {
+        self.last_preview = priority == Priority::Preview;
+    }
+}
+/// The error of a request cancelled while it waited or before it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
 /// One lease's charge: its own host bytes and its share of the workspace that
 /// leases reuse in turn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,9 +187,6 @@ struct Budget {
     /// Changed only while no processing lease is admitted.
     limits: Mutex<Limits>,
     available: fn() -> Option<usize>,
-    /// Cancellation for test acquisitions; scheduler requests pass their own.
-    #[cfg_attr(not(test), allow(dead_code))]
-    cancel: Arc<AtomicBool>,
 }
 struct Lease {
     budget: Arc<Budget>,
@@ -192,7 +227,7 @@ impl Lease {
         };
         let mut s = self.budget.state.lock().unwrap();
         loop {
-            ensure!(!self.cancel.load(Ordering::Relaxed), "cancelled");
+            ensure!(!self.cancel.load(Ordering::Relaxed), Cancelled);
             let limit = self.budget.ceiling(limits, &s, self.share.total());
             s.reshare(Some(self.share), Some(resized));
             if s.bytes <= limit {
@@ -272,17 +307,17 @@ impl Lease {
         self.counted = false;
         self.budget.changed.notify_all();
         drop(s);
-        Ok(Retention { _lease: self })
+        Ok(Retention { lease: self })
     }
 }
 /// Host storage charged for a developed result held after processing, such as
 /// a viewer's float image. Dropping it releases the charge.
 pub struct Retention {
-    _lease: Lease,
+    lease: Lease,
 }
 impl Retention {
     pub fn bytes(&self) -> usize {
-        self._lease.share.host
+        self.lease.share.host
     }
 }
 impl Budget {
@@ -343,6 +378,7 @@ impl Budget {
     ) -> Result<Lease> {
         self.acquire_workspace_with_cache(bytes, workspace, exclusive, || {})
     }
+    /// A batch acquisition that is never cancelled.
     #[cfg(test)]
     fn acquire_workspace_with_cache(
         self: &Arc<Self>,
@@ -356,7 +392,7 @@ impl Budget {
             workspace,
             exclusive,
             release_cache,
-            &self.cancel,
+            &Arc::new(AtomicBool::new(false)),
             Priority::Batch,
         )
     }
@@ -376,15 +412,10 @@ impl Budget {
             ensure!(bytes <= limit, "{}", floor_error("frame", bytes, limit));
         }
         let mut s = self.state.lock().unwrap();
-        let preview = priority == Priority::Preview;
-        if preview {
-            s.preview_waiting += 1;
-        } else {
-            s.batch_waiting += 1;
-        }
+        s.turns.enqueue(priority);
         let admitted: Result<(usize, usize)> = loop {
             if cancel.load(Ordering::Relaxed) {
-                break Err(anyhow::anyhow!("cancelled"));
+                break Err(Cancelled.into());
             }
             // Refresh before commitments. All pending reservations remain charged
             // against this ceiling, so two decoder admissions cannot spend it twice.
@@ -448,12 +479,7 @@ impl Budget {
                 ));
             }
             // Alternate when the other kind is also waiting.
-            let yields = if preview {
-                s.batch_waiting > 0 && s.last_preview
-            } else {
-                s.preview_waiting > 0 && !s.last_preview
-            };
-            if !yields
+            if !s.turns.yields(priority)
                 && !s.exclusive
                 && (!exclusive || s.count == 0)
                 && s.count < limits.inflight
@@ -467,15 +493,11 @@ impl Budget {
                 .unwrap()
                 .0;
         };
-        if preview {
-            s.preview_waiting -= 1;
-        } else {
-            s.batch_waiting -= 1;
-        }
+        s.turns.dequeue(priority);
         // A request that leaves the queue may unblock the other kind.
         self.changed.notify_all();
         let (bytes, workspace) = admitted?;
-        s.last_preview = preview;
+        s.turns.admitted(priority);
         let share = Share {
             host: bytes - workspace,
             workspace,
@@ -580,9 +602,7 @@ pub struct DevelopSlot {
 #[derive(Default)]
 struct GateState {
     busy: bool,
-    batch_waiting: usize,
-    preview_waiting: usize,
-    last_preview: bool,
+    turns: Turns,
 }
 /// A development turn; dropping it hands the slot to the next waiter.
 pub struct DevelopTurn<'a> {
@@ -590,23 +610,13 @@ pub struct DevelopTurn<'a> {
 }
 impl DevelopSlot {
     pub fn enter(&self, priority: Priority, cancel: &AtomicBool) -> Result<DevelopTurn<'_>> {
-        let preview = priority == Priority::Preview;
         let mut s = self.state.lock().unwrap();
-        if preview {
-            s.preview_waiting += 1;
-        } else {
-            s.batch_waiting += 1;
-        }
+        s.turns.enqueue(priority);
         let entered = loop {
             if cancel.load(Ordering::Relaxed) {
                 break false;
             }
-            let yields = if preview {
-                s.batch_waiting > 0 && s.last_preview
-            } else {
-                s.preview_waiting > 0 && !s.last_preview
-            };
-            if !s.busy && !yields {
+            if !s.busy && !s.turns.yields(priority) {
                 break true;
             }
             s = self
@@ -615,17 +625,13 @@ impl DevelopSlot {
                 .unwrap()
                 .0;
         };
-        if preview {
-            s.preview_waiting -= 1;
-        } else {
-            s.batch_waiting -= 1;
-        }
+        s.turns.dequeue(priority);
         if entered {
             s.busy = true;
-            s.last_preview = preview;
+            s.turns.admitted(priority);
         }
         self.changed.notify_all();
-        ensure!(entered, "cancelled");
+        ensure!(entered, Cancelled);
         Ok(DevelopTurn { slot: self })
     }
 }
@@ -659,8 +665,6 @@ impl SharedResources {
                     policy: schedule.memory_policy,
                 }),
                 available: crate::memory::host_available,
-                // Requests carry their own cancellation.
-                cancel: Arc::new(AtomicBool::new(false)),
             }),
             pool: Mutex::new((schedule.threads, Arc::new(pool))),
             slot: DevelopSlot::default(),
@@ -751,7 +755,7 @@ fn decode_frame(
     priority: Priority,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<DecodedFrame> {
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
     let file_bytes = usize::try_from(std::fs::metadata(input)?.len())?;
     let size = probe(input)?;
     // Plan against the limit admission enforces, not the caller's reading.
@@ -830,7 +834,7 @@ fn develop_frame(
     priority: Priority,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<develop::DevelopedFrame> {
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
     let _stage = shared.slot.enter(priority, cancel)?;
     on_stage(Stage::Developing);
     let workspace_limit = resources.processing_allowance;
@@ -1202,7 +1206,7 @@ fn run_with_events_and_probe(
                     frame_settings.parallel_blocks.unwrap().to_string(),
                 );
                 let result = guarded(|| {
-                    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+                    ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
                     pool.install(|| match &frame.pixels {
                         develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
                             &job.output,
@@ -1301,7 +1305,6 @@ mod tests {
                 policy: MemoryPolicy::Fixed(limit),
             }),
             available: crate::memory::host_available,
-            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
     #[test]
@@ -1403,7 +1406,6 @@ mod tests {
                 policy: MemoryPolicy::Fixed(120),
             }),
             available: || Some(120),
-            cancel: Arc::new(AtomicBool::new(false)),
         });
         let prior = budget.acquire_workspace(90, 30, false).unwrap();
         let mut decoded = budget.acquire_workspace(30, 10, false).unwrap();
@@ -1458,7 +1460,6 @@ mod tests {
                     policy: MemoryPolicy::Auto,
                 }),
                 available: || Some(40 * 1024 * 1024), // Live ceiling: 32 MiB.
-                cancel: Arc::new(AtomicBool::new(false)),
             });
             // Use the same phase boundaries as the decoder: unknown probe,
             // live admission, decoded dimensions, then atomic lease resolution.
@@ -1552,7 +1553,6 @@ mod tests {
                     }
                     Some(FREE.load(Ordering::SeqCst))
                 },
-                cancel: Arc::new(AtomicBool::new(false)),
             });
             let active = b.acquire_workspace(100, 80, false).unwrap();
             b.set_cache(100);
@@ -1562,20 +1562,29 @@ mod tests {
             let (checked_tx, checked_rx) = mpsc::channel();
             *CHECKED.lock().unwrap() = Some(checked_tx);
             let (done_tx, done_rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let waiter_cancel = cancel.clone();
             let waiter = std::thread::spawn(move || {
-                let result = shared.acquire_workspace_with_cache(120, workspace, true, || {
-                    assert_eq!(shared.state.lock().unwrap().count, 0);
-                    evictions.fetch_add(1, Ordering::Relaxed);
-                    // The fresh sample after eviction is lower again.
-                    FREE.store(90, Ordering::SeqCst);
-                });
+                let result = shared.acquire_for(
+                    120,
+                    workspace,
+                    true,
+                    || {
+                        assert_eq!(shared.state.lock().unwrap().count, 0);
+                        evictions.fetch_add(1, Ordering::Relaxed);
+                        // The fresh sample after eviction is lower again.
+                        FREE.store(90, Ordering::SeqCst);
+                    },
+                    &waiter_cancel,
+                    Priority::Batch,
+                );
                 let _ = done_tx.send(result);
             });
             checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
             FREE.store(100, Ordering::SeqCst);
             drop(active);
             let admitted = done_rx.recv_timeout(Duration::from_secs(1));
-            b.cancel.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
             b.changed.notify_all();
             waiter.join().unwrap();
             *CHECKED.lock().unwrap() = None;
@@ -1600,7 +1609,6 @@ mod tests {
                 policy: MemoryPolicy::Auto,
             }),
             available: || Some(0),
-            cancel: Arc::new(AtomicBool::new(false)),
         });
         assert!(b.acquire_workspace(120, 120, true).is_err());
         assert_eq!(b.state.lock().unwrap().bytes, 0);
@@ -1617,7 +1625,6 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
-            cancel: Arc::new(AtomicBool::new(false)),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         let a = b.acquire(80, false).unwrap();
@@ -1647,7 +1654,6 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
-            cancel: Arc::new(AtomicBool::new(false)),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         let retained = b.acquire(50, false).unwrap().into_retention(50).unwrap();
@@ -1671,7 +1677,6 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
-            cancel: Arc::new(AtomicBool::new(false)),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         FREE.store(250, Ordering::SeqCst);
@@ -1691,7 +1696,6 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
-            cancel: Arc::new(AtomicBool::new(false)),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         // Ceiling at admission: 80% of 125 = 100.
@@ -1712,20 +1716,22 @@ mod tests {
     #[test]
     fn unknown_size_placeholder_fits_beside_retained_results() {
         let b = budget(100, 4);
+        let cancel = Arc::new(AtomicBool::new(false));
         let watchdog = {
-            let b = b.clone();
+            let cancel = cancel.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(1));
-                b.cancel.store(true, Ordering::Relaxed);
+                cancel.store(true, Ordering::Relaxed);
             })
         };
+        let unknown = || b.acquire_for(100, 100, true, || {}, &cancel, Priority::Batch);
         let retained = b.acquire(50, false).unwrap().into_retention(50).unwrap();
-        let lease = b.acquire_workspace(100, 100, true).unwrap();
+        let lease = unknown().unwrap();
         assert!(lease.share.total() <= 50);
         drop(lease);
         // No room at all is an error, not a wait.
         let full = b.acquire(50, false).unwrap().into_retention(50).unwrap();
-        let error = b.acquire_workspace(100, 100, true).err().unwrap();
+        let error = unknown().err().unwrap();
         assert!(
             error.to_string().contains("retained by previews"),
             "{error}"
@@ -1863,7 +1869,6 @@ mod tests {
                     }
                     Some(150) // 20% headroom gives the same 120-byte ceiling.
                 },
-                cancel: Arc::new(AtomicBool::new(false)),
             });
             let active = b.acquire_workspace(100, 80, false).unwrap();
             b.set_cache(100);
@@ -1873,12 +1878,20 @@ mod tests {
             let (checked_tx, checked_rx) = mpsc::channel();
             *CHECKED.lock().unwrap() = Some(checked_tx);
             let (done_tx, done_rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let waiter_cancel = cancel.clone();
             let waiter = std::thread::spawn(move || {
-                let result =
-                    shared.acquire_workspace_with_cache(bytes, workspace, exclusive, || {
+                let result = shared.acquire_for(
+                    bytes,
+                    workspace,
+                    exclusive,
+                    || {
                         assert_eq!(shared.state.lock().unwrap().count, 0);
                         released.fetch_add(1, Ordering::Relaxed);
-                    });
+                    },
+                    &waiter_cancel,
+                    Priority::Batch,
+                );
                 let _ = done_tx.send(result);
             });
             checked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1887,7 +1900,7 @@ mod tests {
             drop(active);
             let admitted = done_rx.recv_timeout(Duration::from_secs(1));
             // A regression must fail promptly without leaving a hung thread.
-            b.cancel.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
             b.changed.notify_all();
             waiter.join().unwrap();
             *CHECKED.lock().unwrap() = None;
@@ -1942,8 +1955,12 @@ mod tests {
         assert!(b.state.lock().unwrap().exclusive);
         let shared = b.clone();
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiter_cancel = cancel.clone();
         let waiter = std::thread::spawn(move || {
-            let lease = shared.acquire_workspace(100, 80, false).unwrap();
+            let lease = shared
+                .acquire_for(100, 80, false, || {}, &waiter_cancel, Priority::Batch)
+                .unwrap();
             tx.send(()).unwrap();
             lease
         });
@@ -1951,7 +1968,7 @@ mod tests {
         unknown.resolve_exclusive(70, 50).unwrap();
         let admitted = rx.recv_timeout(Duration::from_secs(1));
         // Ensure a failed regression does not leave a hung thread.
-        b.cancel.store(true, Ordering::Relaxed);
+        cancel.store(true, Ordering::Relaxed);
         b.changed.notify_all();
         let joined = waiter.join();
         admitted.expect("resolved decode kept later admission blocked");
@@ -2265,8 +2282,13 @@ mod tests {
     #[test]
     fn cancelled_admission_and_corrupt_batch() {
         let b = budget(100, 1);
-        b.cancel.store(true, Ordering::Relaxed);
-        assert!(b.acquire(1, false).is_err());
+        let cancel = Arc::new(AtomicBool::new(true));
+        let error = b
+            .acquire_for(1, 0, false, || {}, &cancel, Priority::Batch)
+            .err()
+            .unwrap();
+        assert!(error.downcast_ref::<Cancelled>().is_some());
+        assert_eq!(error.to_string(), "cancelled");
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad.dng");
         std::fs::write(&bad, b"bad raw").unwrap();
