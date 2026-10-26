@@ -251,8 +251,6 @@ impl VulkanBackend {
         let layout = gpu::frame_layout(&device, "demosaic buffers", 5);
         let basic = OnceLock::new();
         let _ = basic.set(shader::BasicPipelines::new(&device, &layout));
-        let mlri = OnceLock::new();
-        let _ = mlri.set(mlri::MlriPipelines::new(&device));
         if let Some(e) = device.pop_error_scope().await {
             anyhow::bail!("Vulkan shader initialization failed: {e}");
         }
@@ -266,7 +264,7 @@ impl VulkanBackend {
             dmodx: OnceLock::new(),
             post: OnceLock::new(),
             transfer: Mutex::new(HashMap::new()),
-            mlri,
+            mlri: OnceLock::new(),
             residual: OnceLock::new(),
             output: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
