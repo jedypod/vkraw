@@ -10,6 +10,60 @@ fn file(root: &Path, relative: &str) -> PathBuf {
     path
 }
 #[test]
+fn sequence_detection_groups_only_supplied_inputs() {
+    let d = tempfile::tempdir().unwrap();
+    let first = file(d.path(), "take_000001.DNG");
+    file(d.path(), "take_000003.DNG");
+    let single = discover(&[first]).unwrap();
+    assert_eq!(
+        single.len(),
+        1,
+        "a single numbered file never pulls in siblings"
+    );
+    let inputs = discover(&[d.path().to_owned()]).unwrap();
+    let groups = crate::sequence::detect(
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.located.as_path())),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]
+            .members
+            .iter()
+            .map(|m| m.number)
+            .collect::<Vec<_>>(),
+        [1, 3]
+    );
+}
+#[cfg(unix)]
+#[test]
+fn sequences_use_imported_symlink_names_instead_of_target_names() {
+    use std::os::unix::fs::symlink;
+    let d = tempfile::tempdir().unwrap();
+    let a = file(d.path(), "source/a.dng");
+    let b = file(d.path(), "source/b.dng");
+    let imports = d.path().join("imports");
+    fs::create_dir(&imports).unwrap();
+    symlink(a, imports.join("clip_1.dng")).unwrap();
+    symlink(b, imports.join("clip_2.dng")).unwrap();
+    let inputs = discover(&[imports]).unwrap();
+    let groups = crate::sequence::detect(
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.located.as_path())),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].key.prefix, "clip_");
+    assert!(
+        inputs
+            .iter()
+            .all(|i| i.path.parent().unwrap().ends_with("source"))
+    );
+}
+#[test]
 fn directories_keep_root_names_and_case_insensitive_raw_extensions() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("2026");

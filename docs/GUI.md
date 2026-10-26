@@ -18,6 +18,7 @@ target/release/vkraw-gui --output renders --view frame.DNG
 | `PATH...` | Add files and folders to the queue. Nothing is processed until you submit. |
 | `--output DIR` | Use `DIR` as the output folder. |
 | `--view FILE` | Add `FILE` and open it in the viewer. |
+| `--no-sequences` | Disable sequence grouping, overriding the restored session preference. |
 | `--wayland` | Use native Wayland (see [Linux](#linux-wayland-and-x11)). |
 
 A plain `cargo build` builds only the command line; GUI dependencies are not
@@ -75,6 +76,39 @@ the viewer are added to the queue without changing the viewer's frame.
   Keyboard: Up/Down move, Left/Right collapse/expand, Enter opens the viewer
   or toggles a folder, Delete removes, Ctrl/Cmd+Z undoes. Double-click opens
   a frame in the viewer or toggles a folder.
+
+### Image sequences
+
+**Detect image sequences** is enabled by default in the main toolbar and saved
+with the session. Files in the same directory form a sequence when their
+basenames have the same prefix followed by a final decimal frame number and
+the same extension (case-insensitive). For example,
+`A002_998_20261017_000001.DNG` through `A002_998_20261017_000190.DNG`
+form one sequence. Any separator, or none, is accepted; padding may vary.
+Different folders and extensions stay separate. Detection uses the files you
+import; opening a single numbered RAW does not import its siblings.
+
+Sequences require at least two frames. Gaps stay in one sequence. Duplicate
+numbers such as `take1.dng` and `take01.dng` make that candidate group ambiguous,
+so its files stay individual images. Numeric suffixes beyond the unsigned
+64-bit range also stay individual images.
+
+A sequence row shows its frame range and aggregate status. Click its triangle
+to expand individual frames; double-click or press Enter to open the sequence
+in the viewer. Selecting a sequence includes all of its frames for **Render
+selection** and **Remove from queue**, including children hidden by a filter.
+Individual children can still be selected separately. Each frame keeps its own
+status, source identity and output filename. **Process queue** includes every
+queued frame with grouping either on or off.
+
+The viewer shows a bottom **Sequence frame** slider for the current sequence,
+along with the source frame number, position/count and range. Scrubbing visits
+existing frames in numeric order and skips gaps; it requests an ordinary
+preview, with no playback or frame-rate assumptions. The selected sequence
+stays selected while scrubbing, so exporting the selection still exports the
+whole sequence. Disabling detection hides the slider and restores individual
+queue rows while preserving the inspected frame and selected member frames.
+
 
 ### Settings
 
@@ -162,10 +196,42 @@ it at 100%, since zooming out averages neighbouring photosites.
 
 Changing a processing setting re-renders the frame: after about 150 ms of
 continuous editing, or as soon as the edit ends. Until the new result arrives
-the previous image stays, marked *Updating — previous settings*. A new frame
-shows a placeholder with its own name until its pixels arrive; an older
-frame's image is never shown under a newer name. Encoder settings do not
-re-render.
+the previous image stays, marked *Updating — previous settings*. When changing
+frames, the last completed image stays visible while the new target decodes and
+develops. The title and timeline name the requested frame; an overlay identifies
+the displayed previous frame, and the status and pixel inspector describe those
+retained pixels. If loading fails, the previous image stays with an error.
+The first preview uses a placeholder until its pixels arrive. Encoder settings
+do not re-render.
+
+### Snapshot comparison
+
+Click **Snapshot** at the top of the viewer to store the currently displayed
+full float image. The button becomes **Toggle Snapshot**; click it or press
+**T** to switch between that snapshot and the latest live preview. The
+button is highlighted and an overlay labels the snapshot when it is displayed.
+Comparison switches present the complete visible image, including when its
+textures need reloading. Live and snapshot textures share the existing display
+cache budget.
+**Ctrl-click** the button to clear it and return to live view, then capture a new
+snapshot if needed. The tooltip explains these actions.
+
+The snapshot retains the original scene-linear pixels before exposure,
+tonescale, gamma and channel selection. Both views use the current display
+controls, zoom and pan, so adjustments apply equally while comparing. Toggling
+a differently sized snapshot also preserves the live image's Fit view. The
+status, source metadata and pixel inspector describe the image being displayed.
+T works over the viewer's controls, including the sequence slider, while
+text entry keeps its normal keyboard input.
+
+Processing and frame navigation continue while a snapshot is displayed. Only
+one snapshot is stored, in memory, until cleared or the application exits;
+closing and reopening the viewer keeps it. It is not saved with the session or
+written to exports. The immutable float preview is retained without copying
+its buffers, and stays charged against the existing processing memory budget.
+Capture is disabled until a completed preview is available; T without a
+snapshot has no effect.
+
 
 ### Display contract
 
@@ -174,17 +240,20 @@ gamma `G` (0.2–4.0, default 2.2):
 
 ```text
 X = L × 2^E
-D = min(1, max(0, X))^(1/G)
+T = X                           if tonescale is off or X < 0.18
+T = 0.6724 / (-0.64 - X) + 1    otherwise
+D = min(1, max(0, T))^(1/G)
 ```
 
 `D` is the value written to the window's framebuffer. There is no piecewise
-sRGB curve, tone mapping, highlight roll-off, display-gamut conversion,
-chromatic adaptation, LUT or automatic exposure. The selected processing gamut
+sRGB curve, display-gamut conversion, chromatic adaptation, LUT or automatic
+exposure. The selected processing gamut
 is part of development; nothing further is converted for display, so
 camera-native, wide-gamut and XYZ data appear as numbers, not as a
-colour-managed photograph. The label *Gamma G only · gamut* states this.
-Negative values show black, values above the display range white until
-exposure is reduced, and NaN/infinite samples a magenta/black checker (their
+colour-managed photograph.
+Negative values show black. The default-on tonescale compresses highlights
+smoothly toward white; disabling it clips values above the display range.
+NaN/infinite samples show a magenta/black checker (their
 count is in the status line).
 
 - **Exposure**: −6 to +6 EV, default 0. The first half of the slider's travel
@@ -192,17 +261,21 @@ count is in the status line).
   +2, +6). Type an exact value; Ctrl+click or double-click the slider, or
   press *0*, to reset. Hold **E** and drag over the image: left darkens,
   right brightens.
+- **tonescale**: on by default. Compresses highlights to help with preview
+  and evaluation, after exposure and before gamma. Values below 0.18 pass
+  through unchanged; the hyperbolic branch uses precomputed coefficients.
 - **Gamma**: a linear slider from 0.2 to 4.0, default 2.2; type an exact value,
   Ctrl+click or press *2.2* to reset. Hold **Y** and drag horizontally over
   the image to adjust. Increasing G lightens mid-tones. This
   is separate from the demosaic interpolation transfer.
-- **Channels**: RGB, or R, G or B replicated to grey before exposure and gamma.
+- **Channels**: RGB, or R, G or B replicated to grey before exposure, tonescale
+  and gamma.
   Press **R**, **G** or **B** to show that channel and again to return to RGB.
-- **Reset display** (**Shift+R**) restores 0 EV, gamma 2.2 and RGB.
+- **Reset display** (**Shift+R**) restores 0 EV, tonescale on, gamma 2.2 and RGB.
 
-Exposure, gamma and channels are display preferences only: they never change
-processing, exports or metadata, and changing them only redraws the resident
-float image. They are kept across frames and sessions.
+Exposure, tonescale, gamma and channels are display preferences only: they
+never change processing, exports or metadata, and changing them only redraws
+the resident float image. They are kept across frames and sessions.
 
 Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,
 or Ctrl+left-drag or Alt+middle-drag: right or up zooms in, around where the
@@ -211,7 +284,11 @@ drag started. Any other left drag pans, with or without Alt.
 to the image at the current zoom, keeping it within the monitor and
 correcting once if the toolbar or status line rewraps at the new width.
 Left and Right show the previous or next frame in the queue's listed order,
-continuing into the next folder; the queue selection follows the viewer, and
+continuing into the next folder; **Shift+Left/Right** moves ten frames, clamped
+at the ends. The shortcut also works when the sequence slider has focus.
+Zoom, pan and Fit mode are preserved while navigating within the same detected
+sequence; switching to an unrelated frame or sequence resets to Fit.
+The queue selection follows the viewer, and
 the queue scrolls to it when it is off screen. At 100% one image pixel covers one physical display pixel on
 HiDPI displays, sampled nearest-neighbour; zoomed-out views filter the linear
 data (a box pyramid and bilinear sampling) before display encoding. Hovering

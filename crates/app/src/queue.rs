@@ -7,11 +7,16 @@
 //! imported folder that contains it, or to the loose files group.
 //! Removing a frame only removes it from the queue; source files are never
 //! modified by this module.
-use crate::{discovery::DiscoveredInput, naming::natural_path};
+use crate::{
+    discovery::DiscoveredInput,
+    naming::natural_path,
+    sequence::{self, Sequence},
+};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use vkraw_core::{image::CfaKind, scheduling::Stage};
@@ -169,7 +174,14 @@ pub struct Removal {
 }
 
 #[derive(Default)]
+struct SequenceIndex {
+    groups: Vec<Arc<Sequence<FrameId>>>,
+    by_frame: HashMap<FrameId, usize>,
+}
+#[derive(Default)]
 pub struct Queue {
+    sequences_disabled: bool,
+    sequences: OnceLock<SequenceIndex>,
     roots: Vec<Root>,
     frames: BTreeMap<FrameId, Frame>,
     by_path: HashMap<PathBuf, FrameId>,
@@ -183,6 +195,48 @@ pub struct Queue {
 impl Queue {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn detect_sequences(&self) -> bool {
+        !self.sequences_disabled
+    }
+    pub fn set_detect_sequences(&mut self, enabled: bool) {
+        if enabled != self.detect_sequences() {
+            self.sequences_disabled = !enabled;
+            self.changed();
+        }
+    }
+    fn changed(&mut self) {
+        self.revision += 1;
+        self.sequences.take();
+    }
+    fn sequence_index(&self) -> &SequenceIndex {
+        self.sequences.get_or_init(|| {
+            let groups: Vec<_> =
+                sequence::detect(self.frames.values().map(|f| (f.id, f.located.as_path())))
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect();
+            let by_frame = groups
+                .iter()
+                .enumerate()
+                .flat_map(|(i, s)| s.members.iter().map(move |m| (m.id, i)))
+                .collect();
+            SequenceIndex { groups, by_frame }
+        })
+    }
+    pub fn sequences(&self) -> &[Arc<Sequence<FrameId>>] {
+        if self.detect_sequences() {
+            &self.sequence_index().groups
+        } else {
+            &[]
+        }
+    }
+    pub fn sequence_for(&self, frame: FrameId) -> Option<&Arc<Sequence<FrameId>>> {
+        if !self.detect_sequences() {
+            return None;
+        }
+        let index = self.sequence_index();
+        index.by_frame.get(&frame).map(|i| &index.groups[*i])
     }
     pub fn revision(&self) -> u64 {
         self.revision
@@ -246,7 +300,7 @@ impl Queue {
                 frame.root = root;
             }
         }
-        self.revision += 1;
+        self.changed();
     }
     pub fn add(&mut self, candidate: Candidate) -> Added {
         if let Some(&id) = self.by_path.get(&candidate.path) {
@@ -268,7 +322,7 @@ impl Queue {
                 missing: false,
             },
         );
-        self.revision += 1;
+        self.changed();
         Added::New(id)
     }
     /// Restore a frame with a known id (session restore).
@@ -281,7 +335,7 @@ impl Queue {
         frame.root = self.placement(&frame.located);
         self.by_path.insert(frame.path.clone(), frame.id);
         self.frames.insert(frame.id, frame);
-        self.revision += 1;
+        self.changed();
     }
     pub fn restore_root(&mut self, root: Root) {
         if self
@@ -324,7 +378,7 @@ impl Queue {
             while self.undo.len() > UNDO_LIMIT {
                 self.undo.pop_front();
             }
-            self.revision += 1;
+            self.changed();
         }
         outcome
     }
@@ -344,7 +398,7 @@ impl Queue {
                 restored += 1;
             }
         }
-        self.revision += 1;
+        self.changed();
         restored
     }
     /// Every queued frame in deterministic natural path order.
@@ -368,6 +422,7 @@ impl Queue {
         };
         relative.set_extension("exr");
         Some(DiscoveredInput {
+            located: frame.located.clone(),
             path: frame.path.clone(),
             relative_output: relative,
             root: root.map(|r| r.path.clone()),
@@ -378,7 +433,7 @@ impl Queue {
     /// The presentation tree, keeping ancestors of matching frames.
     pub fn tree(&self, filter: &Filter) -> Vec<Node> {
         let mut by_root: BTreeMap<Option<RootId>, Vec<&Frame>> = BTreeMap::new();
-        for frame in self.frames.values().filter(|f| filter.matches(f)) {
+        for frame in self.frames.values() {
             by_root.entry(frame.root).or_default().push(frame);
         }
         // Disambiguate roots sharing a basename with their parent paths.
@@ -455,6 +510,11 @@ impl Queue {
             node.sort();
             nodes.push(node);
         }
+        for node in &mut nodes {
+            node.group_sequences(self);
+            node.filter(self, filter);
+        }
+        nodes.retain(|n| !n.children.is_empty());
         nodes
     }
 }
@@ -464,6 +524,7 @@ pub enum NodeKey {
     /// A nested folder: its root and path relative to the root.
     Folder(RootId, PathBuf),
     Loose,
+    Sequence(sequence::Key),
     Frame(FrameId),
 }
 #[derive(Clone, Debug)]
@@ -494,7 +555,40 @@ impl Node {
     pub fn is_frame(&self) -> bool {
         matches!(self.key, NodeKey::Frame(_))
     }
-    /// Folders first, then frames, each in natural name order.
+    fn group_sequences(&mut self, queue: &Queue) {
+        let mut groups: HashMap<sequence::Key, usize> = HashMap::new();
+        let mut children: Vec<Node> = Vec::new();
+        for mut child in std::mem::take(&mut self.children) {
+            if let NodeKey::Frame(id) = child.key
+                && let Some(sequence) = queue.sequence_for(id)
+            {
+                let i = *groups.entry(sequence.key.clone()).or_insert_with(|| {
+                    let mut node =
+                        Self::folder(NodeKey::Sequence(sequence.key.clone()), sequence.label());
+                    node.frames = sequence.members.iter().map(|m| m.id).collect();
+                    children.push(node);
+                    children.len() - 1
+                });
+                children[i].children.push(child);
+            } else {
+                child.group_sequences(queue);
+                children.push(child);
+            }
+        }
+        self.children = children;
+        self.sort();
+    }
+    fn filter(&mut self, queue: &Queue, filter: &Filter) {
+        self.children.retain_mut(|n| {
+            if let NodeKey::Frame(id) = n.key {
+                queue.frame(id).is_some_and(|f| filter.matches(f))
+            } else {
+                n.filter(queue, filter);
+                !n.children.is_empty()
+            }
+        });
+    }
+    /// Folders and sequences first, then frames, each in natural name order.
     fn sort(&mut self) {
         self.children.sort_by(|a, b| {
             a.is_frame()
@@ -649,6 +743,7 @@ mod tests {
     #[test]
     fn filters_keep_ancestors_and_natural_order() {
         let mut q = Queue::new();
+        q.set_detect_sequences(false);
         q.add_root("/r".into(), "r".into());
         for p in ["/r/a/f10.dng", "/r/a/f2.dng", "/r/b/x.dng", "/loose/f3.dng"] {
             q.add(candidate(p));
@@ -681,5 +776,72 @@ mod tests {
             names(&q.tree(&Filter::default())),
             ["shoot — /one", "shoot — /two"]
         );
+    }
+
+    #[test]
+    fn sequence_membership_survives_filters_removal_undo_and_detection_toggle() {
+        let mut q = Queue::new();
+        assert!(q.detect_sequences());
+        q.add_root("/shoot".into(), "shoot".into());
+        let ids: Vec<_> = [
+            "/shoot/take_0001.dng",
+            "/shoot/take_9.DNG",
+            "/shoot/take_010.dng",
+        ]
+        .map(|p| match q.add(candidate(p)) {
+            Added::New(id) => id,
+            _ => panic!(),
+        })
+        .into();
+        let key = q.sequences()[0].key.clone();
+        let tree = q.tree(&Filter::default());
+        let group = &tree[0].children[0];
+        assert_eq!(group.key, NodeKey::Sequence(key.clone()));
+        assert_eq!(group.frames, ids);
+        assert_eq!(group.children.len(), 3);
+        let filtered = q.tree(&Filter {
+            text: "010".into(),
+            statuses: None,
+        });
+        let group = &filtered[0].children[0];
+        assert_eq!(group.key, NodeKey::Sequence(key.clone()));
+        assert_eq!(group.frames, ids, "filtered group selects every member");
+        assert_eq!(group.children.len(), 1);
+        assert_eq!(
+            filtered[0].frames, ids,
+            "folder selection also includes hidden frames"
+        );
+        q.frame_mut(ids[0]).unwrap().status = Status::Skipped;
+        assert_eq!(q.sequence_for(ids[0]).unwrap().key, key);
+        q.remove(&[ids[0]]);
+        assert_eq!(
+            q.sequences()[0].key,
+            key,
+            "removing first frame keeps group identity"
+        );
+        assert_eq!(q.sequences()[0].members.len(), 2);
+        q.undo();
+        assert_eq!(q.sequence_for(ids[0]).unwrap().members.len(), 3);
+        let outputs: Vec<_> = ids
+            .iter()
+            .map(|id| q.input(*id).unwrap().relative_output)
+            .collect();
+        q.set_detect_sequences(false);
+        assert!(q.sequences().is_empty());
+        assert!(q.sequence_for(ids[0]).is_none());
+        assert!(
+            q.tree(&Filter::default())[0]
+                .children
+                .iter()
+                .all(Node::is_frame)
+        );
+        assert_eq!(
+            ids.iter()
+                .map(|id| q.input(*id).unwrap().relative_output)
+                .collect::<Vec<_>>(),
+            outputs
+        );
+        q.set_detect_sequences(true);
+        assert_eq!(q.sequences()[0].key, key);
     }
 }

@@ -5,6 +5,7 @@ use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
 use vkraw_app::{
     discovery, output,
     registry::Registries,
+    sequence,
     settings::{self as app, Settings},
     units, white_balance,
 };
@@ -38,6 +39,11 @@ struct Cli {
         help = "RAW files, directories (searched recursively) or quoted globs such as 'shots/*.DNG'"
     )]
     paths: Vec<PathBuf>,
+    #[arg(
+        long,
+        help = "Disable detection of image sequences with trailing frame numbers"
+    )]
+    no_sequences: bool,
     #[arg(
         short = 'o',
         long,
@@ -536,6 +542,21 @@ fn convert(c: Cli) -> Result<()> {
             )
         })?;
     let paths = discovery::discover(&c.paths)?;
+    if !c.no_sequences {
+        let sequences = sequence::detect(
+            paths
+                .iter()
+                .enumerate()
+                .map(|(id, input)| (id, input.located.as_path())),
+        );
+        if !sequences.is_empty() {
+            let members: usize = sequences.iter().map(|s| s.members.len()).sum();
+            eprintln!(
+                "Detected {} image sequence(s), {members} frames (original output filenames retained)",
+                sequences.len()
+            );
+        }
+    }
     let (jobs, skipped) = output::jobs(&paths, c.output.as_deref(), c.overwrite)?;
     let options = effective.develop.clone();
     let settings = effective.exr.clone();
@@ -772,6 +793,19 @@ fn main() -> std::process::ExitCode {
 mod tests {
     use super::*;
     #[test]
+    fn sequence_detection_defaults_on_and_can_be_disabled() {
+        assert!(
+            !Cli::try_parse_from(["vkraw", "test.dng"])
+                .unwrap()
+                .no_sequences
+        );
+        assert!(
+            Cli::try_parse_from(["vkraw", "--no-sequences", "test.dng"])
+                .unwrap()
+                .no_sequences
+        );
+    }
+    #[test]
     fn hot_pixel_options_default_off_and_reject_invalid_thresholds() {
         let c = Cli::try_parse_from(["vkraw", "test.dng"]).unwrap();
         assert!(!c.hot_pixels);
@@ -916,7 +950,7 @@ mod tests {
             let name = argument.get_id().as_str();
             let descriptor = match name {
                 // Command-line adapter concerns, not processing settings.
-                "help" | "version" | "paths" | "output" => continue,
+                "help" | "version" | "paths" | "output" | "no_sequences" => continue,
                 "overwrite" => "existing",
                 "tint" => "wb-tint",
                 "cfa" => "cfa-level",

@@ -1,10 +1,23 @@
 //! The viewer's presentation contract, independent of any toolkit.
 //!
-//! For a finite scene-linear sample L, exposure E in stops and display gamma
-//! G in [0.2, 4]: X = L·2^E and D = min(1, max(0, X))^(1/G). D is the
-//! encoded SDR value at the application's final presentation boundary.
-//! There is no piecewise sRGB curve, tone map, gamut conversion or LUT.
-//! Exposure and gamma never change processing or exports.
+//! For a finite scene-linear sample L: apply exposure L·2^E, optionally
+//! compress highlights with the piecewise hyperbolic tonescale, clamp to
+//! [0, 1], then apply display gamma G in [0.2, 4] as X^(1/G).
+//! The result is the encoded SDR value at the final presentation boundary.
+//! Display controls never change processing or exports.
+
+const TONESCALE_T0: f32 = 0.18;
+const TONESCALE_A: f32 = (TONESCALE_T0 - 1.) * (TONESCALE_T0 - 1.);
+const TONESCALE_B: f32 = 2. * TONESCALE_T0 - 1.;
+
+/// Preview highlight compression, with coefficients evaluated at compile time.
+pub fn tonescale(x: f32) -> f32 {
+    if x < TONESCALE_T0 {
+        x
+    } else {
+        TONESCALE_A / (TONESCALE_B - x) + 1.
+    }
+}
 
 pub const GAMMA_MIN: f32 = 0.2;
 pub const GAMMA_MAX: f32 = 4.0;
@@ -60,7 +73,7 @@ pub fn parse_gamma(text: &str) -> Result<f32, String> {
 }
 
 /// Which channels are shown. A single channel is replicated to grey before
-/// the same exposure and gamma.
+/// the same exposure, tonescale and gamma.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Channels {
@@ -99,6 +112,7 @@ impl Channels {
 pub struct Display {
     pub exposure: f32,
     pub gamma: f32,
+    pub tonescale: bool,
     pub channels: Channels,
 }
 impl Default for Display {
@@ -106,12 +120,13 @@ impl Default for Display {
         Self {
             exposure: 0.,
             gamma: GAMMA_DEFAULT,
+            tonescale: true,
             channels: Channels::Rgb,
         }
     }
 }
 impl Display {
-    /// 2^E, applied before the power function.
+    /// 2^E, applied before tonescale and gamma.
     pub fn scale(&self) -> f32 {
         self.exposure.exp2()
     }
@@ -120,9 +135,11 @@ impl Display {
     }
     /// D for one channel; None for a nonfinite sample (shown as a marker).
     pub fn encode(&self, linear: f32) -> Option<f32> {
-        linear
-            .is_finite()
-            .then(|| encode(linear, self.scale(), self.gamma))
+        linear.is_finite().then(|| {
+            let x = self.exposed(linear);
+            let x = if self.tonescale { tonescale(x) } else { x };
+            encode(x, 1., self.gamma)
+        })
     }
 }
 /// clamp(L·scale)^(1/G).
@@ -149,6 +166,58 @@ pub fn linear_to_srgb(linear: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_tonescale_compresses_highlights_after_exposure_before_gamma() {
+        let display = Display {
+            exposure: 1.,
+            gamma: 2.,
+            ..Default::default()
+        };
+        // Independent f64 oracle for the requested piecewise curve.
+        for linear in [-1., 0., 0.001, 0.08999, 0.09, 0.09001, 0.25, 0.5, 2., 1000.] {
+            let x = linear as f64 * 2.;
+            let mapped = if x < 0.18 {
+                x
+            } else {
+                0.6724 / (-0.64 - x) + 1.
+            };
+            let expected = mapped.clamp(0., 1.).sqrt() as f32;
+            assert!(
+                (display.encode(linear).unwrap() - expected).abs() < 1e-6,
+                "L={linear}"
+            );
+        }
+    }
+    #[test]
+    fn tonescale_is_continuous_monotonic_and_preserves_shadows() {
+        assert!(Display::default().tonescale);
+        for x in [-100., -0.64, 0., 0.001, 0.17] {
+            assert_eq!(tonescale(x), x);
+        }
+        assert!((tonescale(0.18) - 0.18).abs() < 1e-6);
+        assert!((tonescale(1.) - 0.59).abs() < 1e-6);
+        let mut previous = tonescale(0.18);
+        for i in 1..=1000 {
+            let x = 0.18 + i as f32 / 100.;
+            let y = tonescale(x);
+            assert!(y >= previous && y < 1. && y < x);
+            previous = y;
+        }
+    }
+    #[test]
+    fn tonescale_preferences_round_trip_and_old_sessions_default_on() {
+        let old: Display =
+            toml::from_str("exposure = 0.0\ngamma = 2.2\nchannels = \"rgb\"\n").unwrap();
+        assert!(old.tonescale);
+        for tonescale in [false, true] {
+            let display = Display {
+                tonescale,
+                ..Default::default()
+            };
+            let text = toml::to_string(&display).unwrap();
+            assert_eq!(toml::from_str::<Display>(&text).unwrap(), display);
+        }
+    }
     #[test]
     fn exposure_mapping_ticks_inverse_symmetry_and_fine_centre() {
         for (u, e) in [(-1., -6.), (-0.5, -2.), (0., 0.), (0.5, 2.), (1., 6.)] {
@@ -192,6 +261,7 @@ mod tests {
         for (l, e, d) in cases {
             let display = Display {
                 exposure: e,
+                tonescale: false,
                 ..Default::default()
             };
             assert!((display.encode(l).unwrap() - d).abs() < 1e-6, "{l} {e}");

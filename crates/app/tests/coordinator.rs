@@ -410,3 +410,96 @@ fn rapid_frame_changes_never_show_an_older_frame_under_a_newer_target() {
     assert_eq!(viewer.presentation(None), Presentation::Empty);
     assert!(viewer.image().is_none());
 }
+
+#[test]
+fn navigating_keeps_previous_pixels_until_the_latest_target_is_ready() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["take1.dng", "take2.dng", "take3.dng"]);
+    let h = Harness::new();
+    let effective = settings().resolve(&Registries::BUILTIN).unwrap();
+    let mut viewer = ViewerState::default();
+    viewer.open = true;
+    let target = |id| {
+        let frame = queue.frame(id).unwrap();
+        Some(ViewTarget {
+            frame: id,
+            name: frame.name(),
+            path: frame.path.clone(),
+        })
+    };
+    viewer.set_target(target(ids[0]));
+    h.coordinator
+        .request_preview(viewer.request(&effective).unwrap());
+    for event in h.until(|e| matches!(e, Event::Preview(PreviewEvent::Ready(_)))) {
+        if let Event::Preview(p) = event {
+            viewer.apply(p);
+        }
+    }
+    let previous = viewer.image().unwrap().clone();
+    let previous_target = viewer.image_target().unwrap().clone();
+    viewer.set_target(target(ids[1]));
+    assert!(
+        viewer.image().is_some_and(|i| Arc::ptr_eq(i, &previous)),
+        "keep completed pixels while decoding the next target"
+    );
+    assert_eq!(viewer.image_target(), Some(&previous_target));
+    let obsolete = viewer.request(&effective).unwrap();
+    viewer.set_target(target(ids[2]));
+    let latest = viewer.request(&effective).unwrap();
+    assert!(
+        !viewer.apply(PreviewEvent::Ready(previous.clone())),
+        "stale results cannot replace the retained image"
+    );
+    assert!(!viewer.apply(PreviewEvent::Failed {
+        revision: obsolete.revision,
+        frame: obsolete.frame,
+        processing_key: effective.processing_key(),
+        message: "obsolete failure".into()
+    }));
+    assert!(matches!(
+        viewer.presentation(Some(effective.processing_key())),
+        Presentation::Image {
+            current: false,
+            updating: true,
+            error: None,
+            ..
+        }
+    ));
+    viewer.apply(PreviewEvent::Failed {
+        revision: latest.revision,
+        frame: latest.frame,
+        processing_key: effective.processing_key(),
+        message: "decode failed".into(),
+    });
+    assert!(matches!(
+        viewer.presentation(Some(effective.processing_key())),
+        Presentation::Image {
+            current: false,
+            updating: false,
+            error: Some(_),
+            ..
+        }
+    ));
+    assert!(Arc::ptr_eq(viewer.image().unwrap(), &previous));
+    h.coordinator
+        .request_preview(viewer.request(&effective).unwrap());
+    for event in
+        h.until(|e| matches!(e, Event::Preview(PreviewEvent::Ready(i)) if i.frame == ids[2]))
+    {
+        if let Event::Preview(p) = event {
+            viewer.apply(p);
+        }
+    }
+    assert_eq!(viewer.image().unwrap().frame, ids[2]);
+    assert_eq!(viewer.image_target().unwrap().frame, ids[2]);
+    assert!(matches!(
+        viewer.presentation(Some(effective.processing_key())),
+        Presentation::Image {
+            current: true,
+            updating: false,
+            ..
+        }
+    ));
+    viewer.set_target(None);
+    assert!(viewer.image().is_none());
+}

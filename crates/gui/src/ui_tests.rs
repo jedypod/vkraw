@@ -50,6 +50,8 @@ fn harness_scaled(output: &Path, scale: f32) -> Option<Harness<'static, VKrawApp
                 Startup {
                     output: Some(output),
                     ephemeral: true,
+                    // Legacy flat-queue tests; sequence behavior has its own test.
+                    detect_sequences: Some(false),
                     ..Default::default()
                 },
             );
@@ -140,6 +142,10 @@ fn queue_curation_processing_and_the_single_viewer() {
         .image()
         .unwrap()
         .revision;
+    assert!(h.state().viewer.lock().unwrap().state.display.tonescale);
+    h.get_by_label("tonescale").click_accesskit();
+    h.step();
+    assert!(!h.state().viewer.lock().unwrap().state.display.tonescale);
     h.state().viewer.lock().unwrap().state.display.exposure = -2.;
     h.state().viewer.lock().unwrap().state.display.gamma = 1.;
     for _ in 0..5 {
@@ -183,7 +189,8 @@ fn queue_curation_processing_and_the_single_viewer() {
             .image()
             .is_some_and(|i| i.revision > shown)
     });
-    // Exposure and gamma were kept across frames and updates.
+    // Display preferences were kept across frames and updates.
+    assert!(!h.state().viewer.lock().unwrap().state.display.tonescale);
     assert_eq!(h.state().viewer.lock().unwrap().state.display.exposure, -2.);
 
     // Process queue exports every frame, including collapsed rows.
@@ -230,6 +237,424 @@ fn queue_curation_processing_and_the_single_viewer() {
             .queue
             .frames()
             .all(|f| matches!(f.status, Status::Skipped))
+    );
+}
+
+#[test]
+fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_member() {
+    use vkraw_app::queue::NodeKey;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("sequence");
+    let out = d.path().join("out");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["take_000001.DNG", "take_3.DNG", "take_000010.DNG"] {
+        std::fs::write(root.join(name), dng::fixture_with_size(40, 30)).unwrap();
+    }
+    let Some(mut h) = harness(&out) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "sequence import", |a| {
+        !a.scanning() && a.queue.len() == 3
+    });
+    let group = h.state().queue.sequences()[0].clone();
+    let key = NodeKey::Sequence(group.key.clone());
+    h.get_by_label(&group.label()).click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "first sequence preview", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.frame == group.members[0].id)
+    });
+    assert!(h.state().queue_view.selected.contains(&key));
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3
+    );
+    let slider = h.get_by_label("Sequence frame").rect();
+    let [left, _, right, bottom] = h.state().viewer.lock().unwrap().last_layout.unwrap().0;
+    assert!(
+        slider.top() >= bottom - 1.,
+        "sequence slider is below the image"
+    );
+    assert!(
+        slider.width() > (right - left) * 0.5,
+        "timeline uses the viewer width: {slider:?}"
+    );
+    {
+        let mut viewer = h.state().viewer.lock().unwrap();
+        viewer.fit = false;
+        viewer.zoom = 4.;
+        viewer.center = [13., 11.];
+    }
+    // Arrow on the slider advances one existing frame, crossing the gap 1 -> 3.
+    h.get_by_label("Sequence frame").focus();
+    h.step();
+    h.key_press(egui::Key::ArrowRight);
+    until(&mut h, "gap-crossing sequence preview", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.frame == group.members[1].id)
+    });
+    assert!(h.state().queue_view.selected.contains(&key));
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3
+    );
+    {
+        let viewer = h.state().viewer.lock().unwrap();
+        assert!(!viewer.fit, "sequence navigation preserves manual zoom/pan");
+        assert_eq!(viewer.zoom, 4.);
+        assert_eq!(viewer.center, [13., 11.]);
+    }
+    assert!(!out.exists(), "scrubbing is preview only");
+    h.state_mut().queue_view.filter.text = "no-matching-frame".into();
+    h.step();
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3,
+        "fully filtered sequence selections retain every member"
+    );
+    h.state_mut().queue_view.filter.text.clear();
+    h.step();
+    let revision = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .revision;
+    // Toggling grouping preserves selection, image and all export paths.
+    h.get_by_label("Detect image sequences").click_accesskit();
+    h.step();
+    h.step();
+    assert!(!h.state().queue.detect_sequences());
+    assert!(h.state().viewer.lock().unwrap().sequence.is_none());
+    assert_eq!(
+        h.state().queue_view.selected_frames(&h.state().queue).len(),
+        3
+    );
+    assert_eq!(
+        h.state()
+            .viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .unwrap()
+            .revision,
+        revision
+    );
+    h.get_by_label("Detect image sequences").click_accesskit();
+    h.step();
+    assert!(h.state().viewer.lock().unwrap().sequence.is_some());
+    h.get_by_label("▶ Render selection").click_accesskit();
+    until(&mut h, "sequence export", |a| {
+        a.run.as_ref().is_some_and(|r| r.finished.is_some())
+    });
+    let run = h.state().run.as_ref().unwrap();
+    assert_eq!((run.submitted, run.succeeded, run.failed), (3, 3, 0));
+    for stem in ["take_000001", "take_3", "take_000010"] {
+        assert!(out.join("sequence").join(format!("{stem}.exr")).is_file());
+    }
+}
+
+#[test]
+fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("sequence");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..13 {
+        std::fs::write(
+            root.join(format!("take_{i:06}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().pending_view = Some(root.join("take_000000.DNG").canonicalize().unwrap());
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "sequence preview", |a| {
+        a.viewer.lock().unwrap().state.image().is_some()
+    });
+    let sequence = h.state().queue.sequences()[0].clone();
+    {
+        let mut viewer = h.state().viewer.lock().unwrap();
+        viewer.fit = false;
+        viewer.zoom = 3.;
+        viewer.center = [12., 11.];
+    }
+    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (l + r) / 2.,
+            (t + b) / 2.,
+        )));
+    h.step();
+    for (key, modifiers, index, slider_focus) in [
+        (egui::Key::ArrowRight, egui::Modifiers::SHIFT, 10, false),
+        (egui::Key::ArrowLeft, egui::Modifiers::SHIFT, 0, false),
+        (egui::Key::ArrowRight, egui::Modifiers::NONE, 1, false),
+        (egui::Key::ArrowRight, egui::Modifiers::SHIFT, 11, true),
+        (egui::Key::ArrowRight, egui::Modifiers::SHIFT, 12, true),
+        (egui::Key::ArrowLeft, egui::Modifiers::SHIFT, 2, true),
+        (egui::Key::ArrowLeft, egui::Modifiers::SHIFT, 0, true),
+        (egui::Key::ArrowLeft, egui::Modifiers::NONE, 0, true),
+    ] {
+        if slider_focus {
+            h.get_by_label("Sequence frame").focus();
+            h.step();
+        }
+        h.key_press_modifiers(modifiers, key);
+        until(&mut h, "sequence keyboard navigation", |a| {
+            let viewer = a.viewer.lock().unwrap();
+            viewer
+                .state
+                .target()
+                .is_some_and(|t| t.frame == sequence.members[index].id)
+                && viewer
+                    .state
+                    .image()
+                    .is_some_and(|i| i.frame == sequence.members[index].id)
+        });
+        let viewer = h.state().viewer.lock().unwrap();
+        assert!(!viewer.fit);
+        assert_eq!(viewer.zoom, 3.);
+        assert_eq!(viewer.center, [12., 11.]);
+    }
+}
+
+#[test]
+fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
+    use std::sync::Arc;
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    std::fs::write(root.join("f1.dng"), dng::fixture_with_size(32, 24)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().pending_view = Some(root.join("f0.dng").canonicalize().unwrap());
+    h.state_mut().import(vec![root], false, false);
+    until(&mut h, "preview", |a| {
+        a.viewer.lock().unwrap().state.image().is_some()
+    });
+    let original = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .clone();
+    h.get_by_label("Snapshot").click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("Toggle Snapshot");
+    // Develop a visibly different live result while the captured float image stays fixed.
+    h.state_mut().settings.white_balance.mode = WhiteBalanceMode::Gains;
+    h.state_mut().settings.white_balance.gains = [0.1, 1., 0.1];
+    h.state_mut().settings_changed();
+    until(&mut h, "new live result", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.revision > original.revision)
+    });
+    {
+        let mut viewer = h.state().viewer.lock().unwrap();
+        viewer.fit = false;
+        viewer.zoom = 4.;
+        viewer.center = [20., 15.];
+        viewer.state.display.exposure = -1.;
+        viewer.state.display.gamma = 1.8;
+        viewer.sync_display_text();
+    }
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    let viewer = h.state().viewer.lock().unwrap();
+    assert!(Arc::ptr_eq(viewer.displayed_image().unwrap(), &original));
+    assert_eq!(viewer.state.display.exposure, -1.);
+    assert_eq!(viewer.state.display.gamma, 1.8);
+    assert!(!viewer.fit);
+    assert_eq!(viewer.zoom, 4.);
+    assert_eq!(viewer.center, [20., 15.]);
+    drop(viewer);
+    // The captured and live images must produce different pixels through the same renderer.
+    let sample_at = |h: &Harness<'static, VKrawApp>| {
+        let (_, placement) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+        (
+            (placement.origin[0] + 20.5 * placement.zoom).round() as u32,
+            (placement.origin[1] + 15.5 * placement.zoom).round() as u32,
+        )
+    };
+    let snapshot = h.render().unwrap();
+    let snapshot_at = sample_at(&h);
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    let live = h.render().unwrap();
+    let live_at = sample_at(&h);
+    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    let x = ((l + r) / 2.).round() as u32;
+    let y = ((t + b) / 2.).round() as u32;
+    assert_ne!(
+        snapshot.get_pixel(snapshot_at.0, snapshot_at.1),
+        live.get_pixel(live_at.0, live_at.1)
+    );
+    // T uses the same toggle, even if the button still has keyboard focus.
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
+    h.get_by_label("Toggle Snapshot").focus();
+    h.step();
+    h.key_press(egui::Key::T);
+    h.step();
+    let recalled = h.render().unwrap();
+    {
+        let v = h.state().viewer.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(v.displayed_image().unwrap(), &original),
+            "T recalls the stored float image; shown r{} live r{}",
+            v.displayed_image().unwrap().revision,
+            v.state.image().unwrap().revision
+        );
+        assert_eq!((v.zoom, v.center), (4., [20., 15.]));
+        assert_eq!(
+            (v.state.display.exposure, v.state.display.gamma),
+            (-1., 1.8)
+        );
+    }
+    let recalled_at = sample_at(&h);
+    assert_eq!(
+        snapshot.get_pixel(snapshot_at.0, snapshot_at.1),
+        recalled.get_pixel(recalled_at.0, recalled_at.1)
+    );
+    h.get_by_label("Sequence frame").focus();
+    h.step();
+    h.key_press(egui::Key::Space);
+    h.step();
+    assert!(
+        Arc::ptr_eq(
+            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+            &original
+        ),
+        "Space is no longer the snapshot shortcut"
+    );
+    h.key_press(egui::Key::T);
+    h.step();
+    assert!(!Arc::ptr_eq(
+        h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+        &original
+    ));
+    h.key_press(egui::Key::T);
+    h.step();
+    assert!(Arc::ptr_eq(
+        h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+        &original
+    ));
+    h.query_all_by_value("1.80")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+        .unwrap()
+        .focus();
+    h.step();
+    h.key_press(egui::Key::T);
+    h.step();
+    assert!(
+        Arc::ptr_eq(
+            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+            &original
+        ),
+        "T while editing does not toggle"
+    );
+    h.get_by_label("Toggle Snapshot")
+        .click_modifiers(egui::Modifiers::CTRL);
+    h.step();
+    h.step();
+    h.get_by_label("Snapshot");
+    let cleared = h.render().unwrap();
+    let cleared_at = sample_at(&h);
+    assert_eq!(
+        live.get_pixel(live_at.0, live_at.1),
+        cleared.get_pixel(cleared_at.0, cleared_at.1)
+    );
+    assert!(!Arc::ptr_eq(
+        h.state().viewer.lock().unwrap().state.image().unwrap(),
+        &original
+    ));
+    assert!(!d.path().join("out").exists());
+    let full = h
+        .state()
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .unwrap()
+        .clone();
+    h.get_by_label("Snapshot").click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    h.state_mut().settings.algorithm = "half".into();
+    h.state_mut().settings_changed();
+    until(&mut h, "half-sized live preview", |a| {
+        a.viewer
+            .lock()
+            .unwrap()
+            .state
+            .image()
+            .is_some_and(|i| i.revision > full.revision)
+    });
+    assert!(
+        Arc::ptr_eq(
+            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+            &full
+        ),
+        "processing continues while showing the snapshot"
+    );
+    h.state().viewer.lock().unwrap().fit = true;
+    h.step();
+    let pose = {
+        let v = h.state().viewer.lock().unwrap();
+        (v.zoom, v.center)
+    };
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    {
+        let v = h.state().viewer.lock().unwrap();
+        assert_eq!((v.zoom, v.center), pose);
+        assert!(!Arc::ptr_eq(v.displayed_image().unwrap(), &full));
+    }
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    let v = h.state().viewer.lock().unwrap();
+    assert!(Arc::ptr_eq(v.displayed_image().unwrap(), &full));
+    assert_ne!(
+        v.displayed_image().unwrap().view.width,
+        v.state.image().unwrap().view.width
+    );
+    assert_eq!(
+        (v.zoom, v.center),
+        pose,
+        "Fit stays anchored to the live image when toggling a differently sized snapshot"
     );
 }
 
@@ -462,6 +887,7 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
         // Clip every positive sample to white so the image is easy to find.
         let mut v = h.state().viewer.lock().unwrap();
         v.state.display.exposure = 6.;
+        v.state.display.tonescale = false;
         v.state.display.gamma = 1.;
     }
     let size = |h: &Harness<'static, VKrawApp>| {

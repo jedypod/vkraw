@@ -82,6 +82,7 @@ impl QueueView {
         // Removed rows leave the selection; expansion is kept by key.
         self.selected.retain(|k| match k {
             NodeKey::Frame(f) => queue.frame(*f).is_some(),
+            NodeKey::Sequence(k) => queue.sequences().iter().any(|s| s.key == *k),
             _ => true,
         });
         if self.active.is_some_and(|f| queue.frame(f).is_none()) {
@@ -98,6 +99,11 @@ impl QueueView {
             match key {
                 NodeKey::Frame(f) => {
                     set.insert(*f);
+                }
+                NodeKey::Sequence(key) => {
+                    if let Some(sequence) = queue.sequences().iter().find(|s| s.key == *key) {
+                        set.extend(sequence.members.iter().map(|m| m.id));
+                    }
                 }
                 folder => {
                     if let Some(frames) = self.frames_of.get(folder) {
@@ -129,6 +135,10 @@ impl QueueView {
     }
     /// Expand the folders above `frame`.
     pub fn reveal(&mut self, queue: &Queue, frame: FrameId) {
+        if let Some(sequence) = queue.sequence_for(frame) {
+            self.expanded
+                .insert(NodeKey::Sequence(sequence.key.clone()));
+        }
         let Some(f) = queue.frame(frame) else {
             return;
         };
@@ -145,6 +155,19 @@ impl QueueView {
                 self.expanded
                     .insert(NodeKey::Folder(root.id, folder.clone()));
             }
+        }
+    }
+    /// Scrubbing a selected sequence keeps the whole sequence selected for export.
+    pub fn navigate(&mut self, queue: &Queue, frame: FrameId) {
+        if let Some(sequence) = queue.sequence_for(frame)
+            && self
+                .selected
+                .contains(&NodeKey::Sequence(sequence.key.clone()))
+        {
+            self.active = Some(frame);
+        } else {
+            self.reveal(queue, frame);
+            self.select_frame(frame);
         }
     }
     /// Make `frame` the only selection and the active leaf.
@@ -184,6 +207,11 @@ impl QueueView {
         }
         if let NodeKey::Frame(f) = key {
             self.active = Some(f);
+        } else if matches!(key, NodeKey::Sequence(_))
+            && let Some(frames) = self.frames_of.get(&key)
+            && !self.active.is_some_and(|f| frames.contains(&f))
+        {
+            self.active = frames.first().copied();
         }
         self.cursor = Some(key);
     }
@@ -469,6 +497,12 @@ fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &No
                     let ctx = ui.ctx().clone();
                     app.open_viewer(f, &ctx);
                 }
+                NodeKey::Sequence(_) => {
+                    if let Some(frame) = view.active {
+                        let ctx = ui.ctx().clone();
+                        app.open_viewer(frame, &ctx);
+                    }
+                }
                 folder => {
                     if !view.expanded.remove(&folder) {
                         view.expanded.insert(folder);
@@ -595,6 +629,12 @@ fn row(
             "{} frames below this folder. Double-click or Left/Right to expand; selecting a folder selects its frames for Remove from queue.",
             node.frames.len()
         );
+        if matches!(node.key, NodeKey::Sequence(_)) {
+            tooltip = format!(
+                "{} frames in this sequence. Double-click or Enter to inspect; use the triangle to expand. Selecting the sequence includes all frames for export and removal.",
+                node.frames.len()
+            );
+        }
     } else if let NodeKey::Frame(id) = node.key
         && let Some(frame) = app.queue.frame(id)
     {
@@ -691,6 +731,12 @@ fn row(
     if response.double_clicked() {
         action = Some(match node.key {
             NodeKey::Frame(id) => RowAction::Open(id),
+            NodeKey::Sequence(_) => RowAction::Open(
+                app.queue_view
+                    .active
+                    .filter(|f| node.frames.contains(f))
+                    .unwrap_or(node.frames[0]),
+            ),
             ref folder => RowAction::Toggle(folder.clone()),
         });
     }
@@ -698,6 +744,17 @@ fn row(
         if !app.queue_view.selected.contains(&node.key) {
             app.queue_view
                 .select(node.key.clone(), keys, egui::Modifiers::NONE);
+        }
+        if matches!(node.key, NodeKey::Sequence(_))
+            && ui.button("Open sequence in viewer").clicked()
+        {
+            action = Some(RowAction::Open(
+                app.queue_view
+                    .active
+                    .filter(|f| node.frames.contains(f))
+                    .unwrap_or(node.frames[0]),
+            ));
+            ui.close();
         }
         if let NodeKey::Frame(id) = node.key {
             if ui.button("Open in viewer").clicked() {

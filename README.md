@@ -20,8 +20,9 @@ vkraw frame.DNG -o comparison.exr --crop none --highlight off \
 
 `vkraw-gui` queues files and folders by drag-and-drop or dialogs, edits every
 setting, previews the output tree, exports one frame or the whole queue, and
-inspects a developed frame in a float viewer with exposure and pure power-law
-gamma. It uses the same library, defaults and validation as the command line.
+inspects a developed frame in a float viewer with exposure, optional highlight
+compression and pure power-law gamma. It uses the same library, defaults and
+validation as the command line.
 See [docs/GUI.md](docs/GUI.md).
 
 ```sh
@@ -177,6 +178,15 @@ are not followed. Supported extensions come from rawler; camera/sensor support
 still depends on the decoder. Directory inputs and quoted globs retain their
 source folder name and relative tree in the destination. Shell-expanded files
 use their basenames. Default output names replace the source extension with `.exr`.
+
+Image sequence detection is on by default: files in the same folder with an
+identical basename prefix and trailing frame numbers form a sequence. Padding
+may vary, and gaps are allowed. `--no-sequences` disables detection. The CLI
+reports detected groups and exports every supplied frame with its original
+basename; detection does not change pixels, output paths or the input set.
+Supplying one numbered file does not pull in its siblings. The GUI groups
+sequences into expandable queue rows and provides a viewer frame slider; see
+[image sequences](docs/GUI.md#image-sequences).
 
 `-o`/`--output` accepts a file or directory; omitted output uses the current
 directory. Existing directories, trailing separators and new extensionless

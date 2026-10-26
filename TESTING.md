@@ -211,8 +211,10 @@ cancellation, queue identity/reparenting/removal/undo/filters, pure output
 planning with strict collisions and no writes, frozen submissions, single-frame
 renders, skip/cancel terminal counts, stale-preview rejection, preview pixels
 equal to a float EXR export, exposure mapping and the display formula,
-incremental import and cancellation within a large folder, presets/sessions
-with lossless paths, and identical CLI and GUI EXR pixels and
+sequence detection (padding, separators, gaps, duplicates, native names and
+symlink names), grouping through filtering/removal/undo, incremental import and
+cancellation within a large folder, presets/sessions with lossless paths,
+and identical CLI and GUI EXR pixels and
 metadata. Core tests cover shared admission with preview/batch alternation,
 the development gate, retention charges and in-place reconfiguration.
 `raw::dng_probe::tests` checks DNG sensor-IFD selection against rawler and
@@ -230,12 +232,23 @@ cargo test --release -p vkraw-gui --locked -- --ignored --nocapture   # 10,000-f
 `render::tests` render known samples (negative, 0.001, 0.18, HDR, NaN) through
 the viewer pipeline into Rgba8Unorm, Bgra8Unorm and sRGB-encoding targets for
 gamma 0.2/1/2.2/4 and several exposures and compare the framebuffer with
-`clamp(L·2^E)^(1/G)`; they also check channel replication and linear-light
+`clamp(T(L·2^E))^(1/G)` with the preview tonescale both on and off;
+they also check channel replication and linear-light
 downsampling. `ui_tests` import, open the viewer, retarget it by selection,
-check that exposure/gamma changes issue no processing request, switch the
+check that exposure/tonescale/gamma changes issue no processing request, switch the
 demosaic algorithm to the sensors an import adds, process the
 queue (including collapsed rows), skip existing outputs, remove a folder and
-undo, and type invalid and out-of-range values. A glyph test checks that every
+undo, and type invalid and out-of-range values. Sequence UI coverage selects
+a group, scrubs across a gap, toggles detection without losing selection, and
+exports every member with its original filename. Viewer regressions check
+retaining old pixels while a new frame loads or fails, stale-result rejection,
+zoom/pan continuity within sequences, and one/ten-frame keyboard navigation
+(including slider focus and bounds). Snapshot coverage checks float-image
+retention across processing changes, button/T toggles, current display and
+view controls, Ctrl-click clearing, and GPU framebuffer readback. A 20-tile checker fixture checks the first
+presented comparison frame with warm caches and after budget-driven eviction;
+ordinary preview uploads remain progressive. CLI integration compares
+exports with detection enabled and disabled. A glyph test checks that every
 interface symbol exists in egui's bundled fonts. Without a GPU adapter these
 tests skip unless `VKRAW_REQUIRE_VULKAN=1`. Native drag-and-drop, dialogs,
 multi-monitor/DPI behaviour and non-Linux platforms need the manual checks in
