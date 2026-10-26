@@ -720,7 +720,6 @@ fn destination(app: &mut VKrawApp, ui: &mut Ui) {
                     let path = PathBuf::from(trimmed);
                     std::path::absolute(&path).unwrap_or(path)
                 });
-                app.session_dirty = true;
             }
             ui.data_mut(|d| d.insert_temp(id, text));
         });

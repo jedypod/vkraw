@@ -397,7 +397,6 @@ fn empty(app: &mut VKrawApp, ui: &mut Ui) {
             });
             if app.queue.can_undo() && ui.button("⟲ Undo removal").clicked() {
                 let n = app.queue.undo();
-                app.session_dirty = true;
                 app.info(Level::Info, format!("Restored {n} frames to the queue"));
             }
         });
@@ -427,7 +426,6 @@ fn remove(app: &mut VKrawApp) {
     }
     app.info(Level::Info, text);
     app.queue_view.selected.clear();
-    app.session_dirty = true;
 }
 fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
     ui.horizontal_wrapped(|ui| {
@@ -498,7 +496,6 @@ fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
             .clicked()
         {
             let n = app.queue.undo();
-            app.session_dirty = true;
             app.info(Level::Info, format!("Restored {n} frames to the queue"));
         }
     });
@@ -575,7 +572,6 @@ fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &No
     }
     if undo && app.queue.can_undo() {
         let n = app.queue.undo();
-        app.session_dirty = true;
         app.info(Level::Info, format!("Restored {n} frames to the queue"));
     }
 }

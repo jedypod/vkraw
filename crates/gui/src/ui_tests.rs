@@ -64,6 +64,13 @@ fn harness_scaled(output: &Path, scale: f32) -> Option<Harness<'static, VKrawApp
         });
     Some(harness)
 }
+fn viewer(app: &VKrawApp) -> std::sync::MutexGuard<'_, crate::viewer_ui::ViewerShared> {
+    app.viewer.lock().unwrap()
+}
+/// The live preview's revision.
+fn revision(app: &VKrawApp) -> u64 {
+    viewer(app).state.image().unwrap().revision
+}
 fn until(h: &mut Harness<'static, VKrawApp>, what: &str, done: impl Fn(&VKrawApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(90);
     while !done(h.state()) {
@@ -117,7 +124,7 @@ fn queue_curation_processing_and_the_single_viewer() {
     h.step();
     h.key_press(egui::Key::Enter);
     until(&mut h, "first preview", |a| {
-        let v = a.viewer.lock().unwrap();
+        let v = viewer(a);
         matches!(
             v.state.presentation(v.processing_key),
             Presentation::Image { current: true, .. }
@@ -133,30 +140,19 @@ fn queue_curation_processing_and_the_single_viewer() {
     }
 
     // Display controls redraw only: no new processing request.
-    let revision = h
-        .state()
-        .viewer
-        .lock()
-        .unwrap()
-        .state
-        .image()
-        .unwrap()
-        .revision;
-    assert!(h.state().viewer.lock().unwrap().state.display.tonescale);
+    let first = revision(h.state());
+    assert!(viewer(h.state()).state.display.tonescale);
     h.get_by_label("tonescale").click_accesskit();
     h.step();
-    assert!(!h.state().viewer.lock().unwrap().state.display.tonescale);
-    h.state().viewer.lock().unwrap().state.display.exposure = -2.;
-    h.state().viewer.lock().unwrap().state.display.gamma = 1.;
+    assert!(!viewer(h.state()).state.display.tonescale);
+    viewer(h.state()).state.display.exposure = -2.;
+    viewer(h.state()).state.display.gamma = 1.;
     for _ in 0..5 {
         h.step();
     }
     assert!(!h.state().coordinator.preview_busy());
     assert!(
-        !h.state()
-            .viewer
-            .lock()
-            .unwrap()
+        !viewer(h.state())
             .state
             .needs_request(h.state().valid_effective().unwrap().processing_key())
     );
@@ -166,32 +162,19 @@ fn queue_curation_processing_and_the_single_viewer() {
     // the row (natively it is a separate window).
     h.get_by_label("f2.dng").click_accesskit();
     until(&mut h, "second frame", |a| {
-        let v = a.viewer.lock().unwrap();
-        v.state.image().is_some_and(|i| i.revision > revision)
+        let v = viewer(a);
+        v.state.image().is_some_and(|i| i.revision > first)
             && v.state.target().is_some_and(|t| t.name == "f2.dng")
     });
-    let shown = h
-        .state()
-        .viewer
-        .lock()
-        .unwrap()
-        .state
-        .image()
-        .unwrap()
-        .revision;
+    let shown = revision(h.state());
     h.state_mut().settings.white_balance.mode = WhiteBalanceMode::None;
     h.state_mut().settings_changed();
     until(&mut h, "updated preview", |a| {
-        a.viewer
-            .lock()
-            .unwrap()
-            .state
-            .image()
-            .is_some_and(|i| i.revision > shown)
+        viewer(a).state.image().is_some_and(|i| i.revision > shown)
     });
     // Display preferences were kept across frames and updates.
-    assert!(!h.state().viewer.lock().unwrap().state.display.tonescale);
-    assert_eq!(h.state().viewer.lock().unwrap().state.display.exposure, -2.);
+    assert!(!viewer(h.state()).state.display.tonescale);
+    assert_eq!(viewer(h.state()).state.display.exposure, -2.);
 
     // Process queue exports every frame, including collapsed rows.
     h.get_by_label("⊟ Collapse all").click_accesskit();
@@ -264,9 +247,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     h.step();
     h.key_press(egui::Key::Enter);
     until(&mut h, "first sequence preview", |a| {
-        a.viewer
-            .lock()
-            .unwrap()
+        viewer(a)
             .state
             .image()
             .is_some_and(|i| i.frame == group.members[0].id)
@@ -277,7 +258,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         3
     );
     let slider = h.get_by_label("Sequence frame").rect();
-    let [left, _, right, bottom] = h.state().viewer.lock().unwrap().last_layout.unwrap().0;
+    let [left, _, right, bottom] = viewer(h.state()).last_layout.unwrap().0;
     assert!(
         slider.top() >= bottom - 1.,
         "sequence slider is below the image"
@@ -287,7 +268,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         "timeline uses the viewer width: {slider:?}"
     );
     {
-        let mut viewer = h.state().viewer.lock().unwrap();
+        let mut viewer = viewer(h.state());
         viewer.fit = false;
         viewer.zoom = 4.;
         viewer.center = [13., 11.];
@@ -297,9 +278,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     h.step();
     h.key_press(egui::Key::ArrowRight);
     until(&mut h, "gap-crossing sequence preview", |a| {
-        a.viewer
-            .lock()
-            .unwrap()
+        viewer(a)
             .state
             .image()
             .is_some_and(|i| i.frame == group.members[1].id)
@@ -310,7 +289,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         3
     );
     {
-        let viewer = h.state().viewer.lock().unwrap();
+        let viewer = viewer(h.state());
         assert!(!viewer.fit, "sequence navigation preserves manual zoom/pan");
         assert_eq!(viewer.zoom, 4.);
         assert_eq!(viewer.center, [13., 11.]);
@@ -325,39 +304,21 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     );
     h.state_mut().queue_view.filter.text.clear();
     h.step();
-    let revision = h
-        .state()
-        .viewer
-        .lock()
-        .unwrap()
-        .state
-        .image()
-        .unwrap()
-        .revision;
+    let first = revision(h.state());
     // Toggling grouping preserves selection, image and all export paths.
     h.get_by_label("Detect image sequences").click_accesskit();
     h.step();
     h.step();
     assert!(!h.state().queue.detect_sequences());
-    assert!(h.state().viewer.lock().unwrap().sequence.is_none());
+    assert!(viewer(h.state()).sequence.is_none());
     assert_eq!(
         h.state().queue_view.selected_frames(&h.state().queue).len(),
         3
     );
-    assert_eq!(
-        h.state()
-            .viewer
-            .lock()
-            .unwrap()
-            .state
-            .image()
-            .unwrap()
-            .revision,
-        revision
-    );
+    assert_eq!(revision(h.state()), first);
     h.get_by_label("Detect image sequences").click_accesskit();
     h.step();
-    assert!(h.state().viewer.lock().unwrap().sequence.is_some());
+    assert!(viewer(h.state()).sequence.is_some());
     h.get_by_label("▶ Render selection").click_accesskit();
     until(&mut h, "sequence export", |a| {
         a.run.as_ref().is_some_and(|r| r.finished.is_some())
@@ -388,16 +349,16 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
     h.state_mut().pending_view = Some(root.join("take_000000.DNG").canonicalize().unwrap());
     h.state_mut().import(vec![root], false, false);
     until(&mut h, "sequence preview", |a| {
-        a.viewer.lock().unwrap().state.image().is_some()
+        viewer(a).state.image().is_some()
     });
     let sequence = h.state().queue.sequences()[0].clone();
     {
-        let mut viewer = h.state().viewer.lock().unwrap();
+        let mut viewer = viewer(h.state());
         viewer.fit = false;
         viewer.zoom = 3.;
         viewer.center = [12., 11.];
     }
-    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
     h.input_mut()
         .events
         .push(egui::Event::PointerMoved(egui::pos2(
@@ -421,7 +382,7 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
         }
         h.key_press_modifiers(modifiers, key);
         until(&mut h, "sequence keyboard navigation", |a| {
-            let viewer = a.viewer.lock().unwrap();
+            let viewer = viewer(a);
             viewer
                 .state
                 .target()
@@ -431,7 +392,7 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
                     .image()
                     .is_some_and(|i| i.frame == sequence.members[index].id)
         });
-        let viewer = h.state().viewer.lock().unwrap();
+        let viewer = viewer(h.state());
         assert!(!viewer.fit);
         assert_eq!(viewer.zoom, 3.);
         assert_eq!(viewer.center, [12., 11.]);
@@ -450,18 +411,8 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.state_mut().set_detect_sequences(true);
     h.state_mut().pending_view = Some(root.join("f0.dng").canonicalize().unwrap());
     h.state_mut().import(vec![root], false, false);
-    until(&mut h, "preview", |a| {
-        a.viewer.lock().unwrap().state.image().is_some()
-    });
-    let original = h
-        .state()
-        .viewer
-        .lock()
-        .unwrap()
-        .state
-        .image()
-        .unwrap()
-        .clone();
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    let original = viewer(h.state()).state.image().unwrap().clone();
     h.get_by_label("Snapshot").click_accesskit();
     h.step();
     h.step();
@@ -471,15 +422,13 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.state_mut().settings.white_balance.gains = [0.1, 1., 0.1];
     h.state_mut().settings_changed();
     until(&mut h, "new live result", |a| {
-        a.viewer
-            .lock()
-            .unwrap()
+        viewer(a)
             .state
             .image()
             .is_some_and(|i| i.revision > original.revision)
     });
     {
-        let mut viewer = h.state().viewer.lock().unwrap();
+        let mut viewer = viewer(h.state());
         viewer.fit = false;
         viewer.zoom = 4.;
         viewer.center = [20., 15.];
@@ -489,17 +438,17 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     }
     h.get_by_label("Toggle Snapshot").click_accesskit();
     h.step();
-    let viewer = h.state().viewer.lock().unwrap();
-    assert!(Arc::ptr_eq(viewer.displayed_image().unwrap(), &original));
-    assert_eq!(viewer.state.display.exposure, -1.);
-    assert_eq!(viewer.state.display.gamma, 1.8);
-    assert!(!viewer.fit);
-    assert_eq!(viewer.zoom, 4.);
-    assert_eq!(viewer.center, [20., 15.]);
-    drop(viewer);
+    let v = viewer(h.state());
+    assert!(Arc::ptr_eq(v.displayed_image().unwrap(), &original));
+    assert_eq!(v.state.display.exposure, -1.);
+    assert_eq!(v.state.display.gamma, 1.8);
+    assert!(!v.fit);
+    assert_eq!(v.zoom, 4.);
+    assert_eq!(v.center, [20., 15.]);
+    drop(v);
     // The captured and live images must produce different pixels through the same renderer.
     let sample_at = |h: &Harness<'static, VKrawApp>| {
-        let (_, placement) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+        let (_, placement) = viewer(h.state()).last_layout.unwrap();
         (
             (placement.origin[0] + 20.5 * placement.zoom).round() as u32,
             (placement.origin[1] + 15.5 * placement.zoom).round() as u32,
@@ -511,7 +460,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.step();
     let live = h.render().unwrap();
     let live_at = sample_at(&h);
-    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
     let x = ((l + r) / 2.).round() as u32;
     let y = ((t + b) / 2.).round() as u32;
     assert_ne!(
@@ -528,7 +477,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.step();
     let recalled = h.render().unwrap();
     {
-        let v = h.state().viewer.lock().unwrap();
+        let v = viewer(h.state());
         assert!(
             Arc::ptr_eq(v.displayed_image().unwrap(), &original),
             "T recalls the stored float image; shown r{} live r{}",
@@ -551,22 +500,19 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.key_press(egui::Key::Space);
     h.step();
     assert!(
-        Arc::ptr_eq(
-            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
-            &original
-        ),
+        Arc::ptr_eq(viewer(h.state()).displayed_image().unwrap(), &original),
         "Space is no longer the snapshot shortcut"
     );
     h.key_press(egui::Key::T);
     h.step();
     assert!(!Arc::ptr_eq(
-        h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+        viewer(h.state()).displayed_image().unwrap(),
         &original
     ));
     h.key_press(egui::Key::T);
     h.step();
     assert!(Arc::ptr_eq(
-        h.state().viewer.lock().unwrap().displayed_image().unwrap(),
+        viewer(h.state()).displayed_image().unwrap(),
         &original
     ));
     h.query_all_by_value("1.80")
@@ -577,10 +523,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.key_press(egui::Key::T);
     h.step();
     assert!(
-        Arc::ptr_eq(
-            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
-            &original
-        ),
+        Arc::ptr_eq(viewer(h.state()).displayed_image().unwrap(), &original),
         "T while editing does not toggle"
     );
     h.get_by_label("Toggle Snapshot")
@@ -595,19 +538,11 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         cleared.get_pixel(cleared_at.0, cleared_at.1)
     );
     assert!(!Arc::ptr_eq(
-        h.state().viewer.lock().unwrap().state.image().unwrap(),
+        viewer(h.state()).state.image().unwrap(),
         &original
     ));
     assert!(!d.path().join("out").exists());
-    let full = h
-        .state()
-        .viewer
-        .lock()
-        .unwrap()
-        .state
-        .image()
-        .unwrap()
-        .clone();
+    let full = viewer(h.state()).state.image().unwrap().clone();
     h.get_by_label("Snapshot").click_accesskit();
     h.step();
     h.step();
@@ -616,36 +551,31 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     h.state_mut().settings.algorithm = "half".into();
     h.state_mut().settings_changed();
     until(&mut h, "half-sized live preview", |a| {
-        a.viewer
-            .lock()
-            .unwrap()
+        viewer(a)
             .state
             .image()
             .is_some_and(|i| i.revision > full.revision)
     });
     assert!(
-        Arc::ptr_eq(
-            h.state().viewer.lock().unwrap().displayed_image().unwrap(),
-            &full
-        ),
+        Arc::ptr_eq(viewer(h.state()).displayed_image().unwrap(), &full),
         "processing continues while showing the snapshot"
     );
-    h.state().viewer.lock().unwrap().fit = true;
+    viewer(h.state()).fit = true;
     h.step();
     let pose = {
-        let v = h.state().viewer.lock().unwrap();
+        let v = viewer(h.state());
         (v.zoom, v.center)
     };
     h.get_by_label("Toggle Snapshot").click_accesskit();
     h.step();
     {
-        let v = h.state().viewer.lock().unwrap();
+        let v = viewer(h.state());
         assert_eq!((v.zoom, v.center), pose);
         assert!(!Arc::ptr_eq(v.displayed_image().unwrap(), &full));
     }
     h.get_by_label("Toggle Snapshot").click_accesskit();
     h.step();
-    let v = h.state().viewer.lock().unwrap();
+    let v = viewer(h.state());
     assert!(Arc::ptr_eq(v.displayed_image().unwrap(), &full));
     assert_ne!(
         v.displayed_image().unwrap().view.width,
@@ -839,13 +769,13 @@ fn an_unchanged_viewer_requests_exactly_one_preview() {
     h.state_mut().pending_view = Some(file.canonicalize().unwrap());
     h.state_mut().import(vec![file, root], false, false);
     until(&mut h, "first preview", |a| {
-        a.viewer.lock().unwrap().state.image().is_some()
+        viewer(a).state.image().is_some()
     });
     for _ in 0..40 {
         h.step();
         std::thread::sleep(Duration::from_millis(10));
     }
-    let v = h.state().viewer.lock().unwrap();
+    let v = viewer(h.state());
     assert_eq!(v.state.image().unwrap().revision, 1);
     assert!(!h.state().coordinator.preview_busy());
 }
@@ -862,18 +792,16 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
     let file = root.join("f0.dng").canonicalize().unwrap();
     h.state_mut().pending_view = Some(file);
     h.state_mut().import(vec![root], false, false);
-    until(&mut h, "preview", |a| {
-        a.viewer.lock().unwrap().state.image().is_some()
-    });
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
     {
         // Clip every positive sample to white so the image is easy to find.
-        let mut v = h.state().viewer.lock().unwrap();
+        let mut v = viewer(h.state());
         v.state.display.exposure = 6.;
         v.state.display.tonescale = false;
         v.state.display.gamma = 1.;
     }
     let size = |h: &Harness<'static, VKrawApp>| {
-        let v = h.state().viewer.lock().unwrap();
+        let v = viewer(h.state());
         let view = &v.state.image().unwrap().view;
         (view.width as f32, view.height as f32)
     };
@@ -882,8 +810,7 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
         for _ in 0..3 {
             h.step();
         }
-        let ([left, top, right, bottom], placement) =
-            h.state().viewer.lock().unwrap().last_layout.unwrap();
+        let ([left, top, right, bottom], placement) = viewer(h.state()).last_layout.unwrap();
         let x0 = placement.origin[0];
         let y0 = placement.origin[1];
         let x1 = x0 + w * placement.zoom;
@@ -934,7 +861,7 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
     };
     check(&mut h, true);
     {
-        let mut v = h.state().viewer.lock().unwrap();
+        let mut v = viewer(h.state());
         v.fit = false;
         v.zoom = 1.;
     }
@@ -955,20 +882,17 @@ fn viewer_keys_and_gestures() {
     let first = root.join("b/f1.dng").canonicalize().unwrap();
     h.state_mut().pending_view = Some(first);
     h.state_mut().import(vec![root], false, false);
-    until(&mut h, "preview", |a| {
-        a.viewer.lock().unwrap().state.image().is_some()
-    });
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
     h.step();
     // Hover the image so the embedded viewer receives keys.
-    let ([l, t, r, b], _) = h.state().viewer.lock().unwrap().last_layout.unwrap();
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
     let centre = egui::pos2((l + r) / 2., (t + b) / 2.);
     let hover = |h: &mut Harness<'static, VKrawApp>, p: egui::Pos2| {
         h.input_mut().events.push(egui::Event::PointerMoved(p));
         h.step();
     };
     hover(&mut h, centre);
-    let channels =
-        |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().state.display.channels;
+    let channels = |h: &Harness<'static, VKrawApp>| viewer(h.state()).state.display.channels;
     let tap = |h: &mut Harness<'static, VKrawApp>, key: egui::Key| {
         h.key_press(key);
         h.step();
@@ -1017,10 +941,10 @@ fn viewer_keys_and_gestures() {
         h.input_mut().modifiers = egui::Modifiers::NONE;
         h.step();
     };
-    let display = |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().state.display;
+    let display = |h: &Harness<'static, VKrawApp>| viewer(h.state()).state.display;
     // Holding Y while dragging right raises gamma and leaves the channel.
     let gamma = display(&h).gamma;
-    let center = h.state().viewer.lock().unwrap().center;
+    let center = viewer(h.state()).center;
     let held = |h: &mut Harness<'static, VKrawApp>, key: egui::Key, to: egui::Vec2| {
         h.key_down(key);
         h.step();
@@ -1040,7 +964,7 @@ fn viewer_keys_and_gestures() {
         display(&h).exposure
     );
     // Neither drag pans.
-    assert_eq!(h.state().viewer.lock().unwrap().center, center);
+    assert_eq!(viewer(h.state()).center, center);
     // E or Y held without a drag changes nothing.
     h.key_down(egui::Key::E);
     h.step();
@@ -1056,27 +980,27 @@ fn viewer_keys_and_gestures() {
     h.step();
     assert_eq!(display(&h), vkraw_app::display::Display::default());
     // Alt+left-drag pans like a plain left drag.
-    let zoom = |h: &Harness<'static, VKrawApp>| h.state().viewer.lock().unwrap().zoom;
-    let before = (zoom(&h), h.state().viewer.lock().unwrap().center);
+    let zoom = |h: &Harness<'static, VKrawApp>| viewer(h.state()).zoom;
+    let before = (zoom(&h), viewer(h.state()).center);
     drag(
         &mut h,
         egui::PointerButton::Primary,
         egui::Modifiers::ALT,
         egui::vec2(40., 0.),
     );
-    let after = h.state().viewer.lock().unwrap().center;
+    let after = viewer(h.state()).center;
     assert_eq!(zoom(&h), before.0);
     assert!(after[0] < before.1[0] - 1., "{after:?} {:?}", before.1);
     hover(&mut h, centre);
 
     // Number keys zoom to 100–400%.
     tap(&mut h, egui::Key::Num3);
-    assert_eq!(h.state().viewer.lock().unwrap().zoom, 3.);
+    assert_eq!(viewer(h.state()).zoom, 3.);
     // Ctrl alone does nothing; Ctrl+left-drag up/right zooms in, down/left out.
     h.input_mut().modifiers = egui::Modifiers::CTRL;
     hover(&mut h, centre + egui::vec2(20., -20.));
     assert_eq!(zoom(&h), 3.);
-    let before = h.state().viewer.lock().unwrap().center;
+    let before = viewer(h.state()).center;
     drag(
         &mut h,
         egui::PointerButton::Primary,
@@ -1086,7 +1010,7 @@ fn viewer_keys_and_gestures() {
     let zoomed = zoom(&h);
     assert!(zoomed > 3., "{zoomed}");
     // Zooming keeps the drag's start point fixed rather than panning.
-    let after = h.state().viewer.lock().unwrap().center;
+    let after = viewer(h.state()).center;
     assert!((after[0] - before[0]).abs() < 1. && (after[1] - before[1]).abs() < 1.);
     drag(
         &mut h,
@@ -1098,17 +1022,8 @@ fn viewer_keys_and_gestures() {
     hover(&mut h, centre);
 
     // Left/Right follow the tree order: subfolder b (f1, f3), then f0, f2.
-    let name = |h: &Harness<'static, VKrawApp>| {
-        h.state()
-            .viewer
-            .lock()
-            .unwrap()
-            .state
-            .target()
-            .unwrap()
-            .name
-            .clone()
-    };
+    let name =
+        |h: &Harness<'static, VKrawApp>| viewer(h.state()).state.target().unwrap().name.clone();
     let mut seen = vec![name(&h)];
     for _ in 0..4 {
         tap(&mut h, egui::Key::ArrowRight);
@@ -1119,13 +1034,7 @@ fn viewer_keys_and_gestures() {
     assert_eq!(name(&h), "f0.dng");
     assert_eq!(
         h.state().queue_view.active,
-        h.state()
-            .viewer
-            .lock()
-            .unwrap()
-            .state
-            .target()
-            .map(|t| t.frame)
+        viewer(h.state()).state.target().map(|t| t.frame)
     );
 }
 
@@ -1297,19 +1206,9 @@ fn queue_selection_follows_the_viewer_without_overriding_folders() {
     };
     h.state_mut().pending_view = Some(root.join("f2.dng").canonicalize().unwrap());
     h.state_mut().import(vec![root], false, false);
-    until(&mut h, "viewer", |a| {
-        a.viewer.lock().unwrap().state.target().is_some()
-    });
+    until(&mut h, "viewer", |a| viewer(a).state.target().is_some());
     h.step();
-    let target = h
-        .state()
-        .viewer
-        .lock()
-        .unwrap()
-        .state
-        .target()
-        .unwrap()
-        .frame;
+    let target = viewer(h.state()).state.target().unwrap().frame;
     assert!(
         h.state()
             .queue_view
@@ -1326,17 +1225,7 @@ fn queue_selection_follows_the_viewer_without_overriding_folders() {
             .selected
             .contains(&vkraw_app::queue::NodeKey::Frame(target))
     );
-    assert_eq!(
-        h.state()
-            .viewer
-            .lock()
-            .unwrap()
-            .state
-            .target()
-            .unwrap()
-            .frame,
-        target
-    );
+    assert_eq!(viewer(h.state()).state.target().unwrap().frame, target);
 }
 
 /// Render selection exports the selected frames, with every frame inside a
