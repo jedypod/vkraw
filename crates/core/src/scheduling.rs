@@ -37,6 +37,9 @@ pub struct ScheduleOptions {
     /// Ceiling resolved when the options were made. Admission enforces
     /// `memory_policy`, and frames are planned with the shared budget's
     /// current limit; explicit values remain a hard cap.
+    /// Scheduled frames replace this value with
+    /// [`SharedResources::memory_limit`] before planning; callers read it only
+    /// to report the configured ceiling.
     pub memory_limit: usize,
     pub memory_policy: MemoryPolicy,
     pub max_inflight: usize,
