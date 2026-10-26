@@ -211,9 +211,13 @@ cancellation, queue identity/reparenting/removal/undo/filters, pure output
 planning with strict collisions and no writes, frozen submissions, single-frame
 renders, skip/cancel terminal counts, stale-preview rejection, preview pixels
 equal to a float EXR export, exposure mapping and the display formula,
-presets/sessions with lossless paths, and identical CLI and GUI EXR pixels and
+incremental import and cancellation within a large folder, presets/sessions
+with lossless paths, and identical CLI and GUI EXR pixels and
 metadata. Core tests cover shared admission with preview/batch alternation,
 the development gate, retention charges and in-place reconfiguration.
+`raw::dng_probe::tests` checks DNG sensor-IFD selection against rawler and
+uses a guarded seekable reader to reject full-file/pixel-payload reads during
+metadata probing. Malformed and non-DNG TIFF data retain decoder fallback.
 
 The GUI tests run the real application headlessly (egui_kittest) on a wgpu
 device and read back the image shader's output:

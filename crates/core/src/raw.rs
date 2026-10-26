@@ -1,5 +1,6 @@
 //! rawler adapter. No white balance, clipping, or implicit exposure scaling.
 mod dimensions;
+mod dng_probe;
 
 use crate::image::{
     BayerPattern, CfaImage, CfaKind, CfaPattern, Linear, OrientOptions, Orientation, Plane, Rect,
@@ -78,6 +79,16 @@ impl Decoded {
 /// Probe sensor dimensions using metadata only. Unhandled layouts remain unknown
 /// and require exclusive decode admission; rawler's dummy path is not used.
 pub fn probe(path: &Path) -> Result<Option<Size>> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+    {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        if let Ok(Some(size)) = dng_probe::probe(&mut file) {
+            return Ok(Some(size));
+        }
+        // Keep decoder sniffing and diagnostics for unusual or malformed files.
+    }
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
     if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? {
@@ -96,6 +107,15 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
 /// database, as its decoder does. Everything else is Bayer, including sources
 /// stored as linear RGB, which need no X-Trans algorithm.
 pub fn probe_cfa(path: &Path) -> Result<CfaKind> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+    {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        if let Ok(Some(kind)) = dng_probe::probe_cfa(&mut file) {
+            return Ok(kind);
+        }
+    }
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
     let xtrans = if decoder.format_hint() == FormatHint::RAF {
