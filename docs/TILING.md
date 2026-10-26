@@ -61,7 +61,7 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 | RI | 28 | 224 | 132 | Guided filters, residuals and GBTF/chroma reconstruction |
 | ARI | 320 | 384 | 236 | Adaptive green followed by diagonal and axial chroma refinement |
 | HALF | — | 0 | — | Half-size output from whole 2×2 blocks; CPU only, never tiled |
-| DMODX | 21 | 64 | — | X-Trans: multi-carrier candidate 17 + its 3×3 variation, chroma fill 2 and 3×3 smoothing; twelve float32 planes of the padded domain; CPU only; halo 11 with `hq` off |
+| DMODX | 21 | 64 | 48 | X-Trans: multi-carrier candidate 17 + its 3×3 variation, chroma fill 2 and 3×3 smoothing; CPU: twelve float32 planes of the padded domain; GPU: the mosaic and readback per pixel plus eight padded float32 planes (40 B/px and six without `hq`); halo 11 with `hq` off |
 
 Each algorithm declares these figures once, in its `Descriptor`
 (`vkraw_core::backend`): the halo, host scratch beyond the 16 B/px mosaic and RGB,
@@ -70,7 +70,8 @@ padded buffers and shader set). Admission, tile planning and GPU workspace are
 derived from it, and a test checks this table against the descriptors. The
 lowpass/sharpen post-filter (on by default) wraps the algorithm and adds 4 to its
 halo and 4 B/px to both working sets. ARI also
-pads four 16 B/px device buffers by 3 pixels on each side. An algorithm without
+pads four 16 B/px device buffers by 3 pixels on each side, and DMODX its
+32 B/px of planes (24 without `hq`) by 24. An algorithm without
 a proven halo declares none and remains untiled. Selections and blending are
 per-pixel rather than whole-image reductions. Do not assume a single-pass window
 radius covers chained filters.
