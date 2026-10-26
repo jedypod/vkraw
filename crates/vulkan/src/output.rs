@@ -2,6 +2,7 @@
 //! fused into the readback. Half-float output also rounds to binary16 and
 //! downloads 6 instead of 12 bytes per pixel; float output colours the f32
 //! planes in place and downloads 12.
+use crate::gpu;
 use bytemuck::{Pod, Zeroable};
 use vkraw_core::{color::processing::PixelColor, image::Size};
 #[repr(C)]
@@ -55,82 +56,23 @@ pub(crate) struct Pipelines {
 }
 impl Pipelines {
     pub fn new(device: &wgpu::Device) -> Self {
-        let entries: Vec<_> = (0..5)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 4 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage {
-                            read_only: binding < 3,
-                        }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("half output"),
-            entries: &entries,
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("half output"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("half output"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("output.wgsl").into()),
-        });
-        let pack = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("half output pack"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("pack"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let color_entries: Vec<_> = (0..4)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 3 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage { read_only: false }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let color_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("float output"),
-            entries: &color_entries,
-        });
-        let color_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("float output"),
-            bind_group_layouts: &[&color_layout],
-            push_constant_ranges: &[],
-        });
-        let color_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("float output"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("color.wgsl").into()),
-        });
-        let color = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("float output colour"),
-            layout: Some(&color_pl),
-            module: &color_module,
-            entry_point: Some("apply"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        use gpu::Binding::{Read, Uniform, Write};
+        let layout = gpu::layout(device, "half output", &[Read, Read, Read, Write, Uniform]);
+        let [pack] = gpu::pipelines(
+            device,
+            &layout,
+            "half output",
+            include_str!("output.wgsl"),
+            ["pack"],
+        );
+        let color_layout = gpu::layout(device, "float output", &[Write, Write, Write, Uniform]);
+        let [color] = gpu::pipelines(
+            device,
+            &color_layout,
+            "float output",
+            include_str!("color.wgsl"),
+            ["apply"],
+        );
         Self {
             layout,
             pack,
@@ -174,33 +116,22 @@ impl super::VulkanBackend {
             bytemuck::bytes_of(&params),
             wgpu::BufferUsages::UNIFORM,
         );
-        let buffers = [planes[0], planes[1], planes[2], &uniform];
-        let entries: Vec<_> = buffers
-            .iter()
-            .enumerate()
-            .map(|(binding, b)| wgpu::BindGroupEntry {
-                binding: binding as u32,
-                resource: b.as_entire_binding(),
-            })
-            .collect();
-        let bindings = self.workspace_group(
+        let bindings = gpu::group(
+            self,
             state,
-            &wgpu::BindGroupDescriptor {
-                label: Some("float output"),
-                layout: &pipelines.color_layout,
-                entries: &entries,
-            },
+            &pipelines.color_layout,
+            "float output",
+            &[planes[0], planes[1], planes[2], &uniform],
         );
         let stage = self.profile_stage_started(encoder, || "output/float".into());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("float output"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.color);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(gx, gy, 1);
-        }
+        gpu::dispatch(
+            encoder,
+            "float output",
+            &pipelines.color,
+            &bindings,
+            &[],
+            [gx, gy],
+        );
         self.profile_stage_finished(encoder, stage);
         Ok(())
     }
@@ -247,34 +178,23 @@ impl super::VulkanBackend {
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
         );
-        let buffers = [planes[0], planes[1], planes[2], &packed, &uniform];
-        let entries: Vec<_> = buffers
-            .iter()
-            .enumerate()
-            .map(|(binding, b)| wgpu::BindGroupEntry {
-                binding: binding as u32,
-                resource: b.as_entire_binding(),
-            })
-            .collect();
-        let bindings = self.workspace_group(
+        let bindings = gpu::group(
+            self,
             state,
-            &wgpu::BindGroupDescriptor {
-                label: Some("half output"),
-                layout: &pipelines.layout,
-                entries: &entries,
-            },
+            &pipelines.layout,
+            "half output",
+            &[planes[0], planes[1], planes[2], &packed, &uniform],
         );
         encoder.clear_buffer(&packed, 0, Some(4));
         let stage = self.profile_stage_started(encoder, || "output/half".into());
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("half output"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.pack);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(gx, gy, 1);
-        }
+        gpu::dispatch(
+            encoder,
+            "half output",
+            &pipelines.pack,
+            &bindings,
+            &[],
+            [gx, gy],
+        );
         self.profile_stage_finished(encoder, stage);
         Ok(packed)
     }

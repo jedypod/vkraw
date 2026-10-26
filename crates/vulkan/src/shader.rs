@@ -14,9 +14,10 @@ pub(crate) struct BasicPipelines {
 }
 impl BasicPipelines {
     pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
-        let [green, diagonal, axial, dwi_green] = super::mlri::pipelines(
+        let [green, diagonal, axial, dwi_green] = super::gpu::pipelines(
             device,
             layout,
+            "GDWI",
             include_str!("gdwi.wgsl"),
             [
                 "green_pass",

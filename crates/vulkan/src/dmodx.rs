@@ -1,6 +1,9 @@
 //! Device DMOD for X-Trans: the CPU port's passes, tables and borders on the
 //! padded domain, with the six Δ planes recomputed inside the blend.
-use crate::{Readback, Tail, VulkanBackend, mlri};
+use crate::{
+    Readback, Tail, VulkanBackend,
+    gpu::{dispatch, frame_layout, group, pipelines, tiles},
+};
 use anyhow::{Result, ensure};
 use vkraw_core::{
     algorithms::DeviceTables,
@@ -37,10 +40,11 @@ pub(crate) fn canonical(pattern: XTransPattern) -> (XTransPattern, [u32; 2]) {
 impl Pipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         // The tables (read only), the frame, six planes and the parameters.
-        let layout = mlri::layout(device, 8);
-        let [pad, blend, chroma, assemble] = mlri::pipelines(
+        let layout = frame_layout(device, "DMODX", 7);
+        let [pad, blend, chroma, assemble] = pipelines(
             device,
             &layout,
+            "DMODX",
             &source(include_str!("dmodx.wgsl")),
             ["pad", "blend", "chroma", "assemble"],
         );
@@ -116,10 +120,11 @@ impl Pipelines {
             bytemuck::cast_slice(&[size.width as u32, size.height as u32, pw, ph, ox, oy]),
             wgpu::BufferUsages::UNIFORM,
         );
-        let frame = mlri::group(
+        let frame = group(
             backend,
             state,
             &self.layout,
+            "DMODX frame",
             &[
                 &table, &raw, mosaic, &x[0], &x[1], &x[2], &x[3], &x[4], &uniform,
             ],
@@ -135,30 +140,15 @@ impl Pipelines {
         let encoder_ref = &mut encoder;
         let mut run = |name: &str, pipeline, group, groups| {
             let stage = backend.profile_stage_started(encoder_ref, || name.to_owned());
-            dispatch(encoder_ref, pipeline, group, groups);
+            dispatch(encoder_ref, "DMODX", pipeline, group, &[], groups);
             backend.profile_stage_finished(encoder_ref, stage);
         };
         let padded = [pw.div_ceil(16), ph.div_ceil(16)];
         run("pad", &self.pad, &frame, padded);
         run("blend", &self.blend, &frame, padded);
         run("chroma", &self.chroma, &frame, padded);
-        let output = [size.width, size.height].map(|n| (n as u32).div_ceil(16));
+        let output = tiles(size.width, size.height);
         run("assemble", &self.assemble, &frame, output);
         backend.read_rgb(state, encoder, [&x[2], &x[4], &raw], size, bytes, tail)
     }
-}
-
-fn dispatch(
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    bindings: &wgpu::BindGroup,
-    [x, y]: [u32; 2],
-) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("DMODX"),
-        timestamp_writes: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bindings, &[]);
-    pass.dispatch_workgroups(x, y, 1);
 }

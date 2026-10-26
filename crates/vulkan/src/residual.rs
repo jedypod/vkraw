@@ -1,9 +1,8 @@
 //! Device-resident RI with reusable separable guided-filter scratch. A single
 //! uniform arena and three filter/finish binding configurations serve every
 //! guided filter.
-use crate::VulkanBackend;
+use crate::{VulkanBackend, gpu};
 use anyhow::Result;
-use std::num::NonZeroU64;
 use vkraw_core::image::CfaImage;
 
 pub(crate) struct ResidualPipelines {
@@ -11,6 +10,8 @@ pub(crate) struct ResidualPipelines {
     ri_filter: [wgpu::ComputePipeline; 4],
     finish: [wgpu::ComputePipeline; 5],
 }
+/// The bytes of one stage's parameters.
+const UNIFORM_BYTES: wgpu::BufferSize = wgpu::BufferSize::new(48).unwrap();
 #[derive(Clone, Copy)]
 struct Stage {
     filter: bool,
@@ -20,35 +21,17 @@ struct Stage {
 }
 impl ResidualPipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let entries: Vec<_> = (0..=8)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 8 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage {
-                            read_only: binding == 0,
-                        }
-                    },
-                    has_dynamic_offset: binding == 8,
-                    min_binding_size: if binding == 8 {
-                        NonZeroU64::new(48)
-                    } else {
-                        None
-                    },
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("RI buffers"),
-            entries: &entries,
-        });
-        let ri_filter = super::mlri::pipelines(
+        let bindings = [
+            &[gpu::Binding::Read][..],
+            &[gpu::Binding::Write; 7],
+            &[gpu::Binding::Dynamic(UNIFORM_BYTES)],
+        ]
+        .concat();
+        let layout = gpu::layout(device, "RI buffers", &bindings);
+        let ri_filter = gpu::pipelines(
             device,
             &layout,
+            "RI filter",
             &super::shader::source(include_str!("ri_filter.wgsl")),
             [
                 "moments_horizontal",
@@ -58,9 +41,10 @@ impl ResidualPipelines {
             ],
         );
         let source = super::shader::source(include_str!("residual_finish.wgsl"));
-        let finish = super::mlri::pipelines(
+        let finish = gpu::pipelines(
             device,
             &layout,
+            "RI finish",
             &source,
             [
                 "differences",
@@ -86,15 +70,12 @@ impl ResidualPipelines {
     ) -> Result<super::Readback> {
         let device = &backend.device;
         let size = input.size();
-        let red_origin = (0..2)
-            .flat_map(|y| (0..2).map(move |x| (x, y)))
-            .find(|&(x, y)| input.pattern.channel(x, y) == 0)
-            .unwrap();
+        let [red_x, red_y] = gpu::red_origin(input.pattern)?;
         let base = [
             size.width as u32,
             size.height as u32,
-            red_origin.0 as u32,
-            red_origin.1 as u32,
+            red_x,
+            red_y,
             0,
             0,
             0,
@@ -192,20 +173,13 @@ impl ResidualPipelines {
         let ri_differences = buffer("RI persistent differences", bytes * 4);
         let rgb: [wgpu::Buffer; 3] = std::array::from_fn(|_| buffer("RI RGB", bytes));
         let group = |buffers: [&wgpu::Buffer; 8]| {
-            let mut entries: Vec<_> = buffers
-                .iter()
-                .enumerate()
-                .map(|(binding, b)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: b.as_entire_binding(),
-                })
-                .collect();
+            let mut entries = gpu::entries(&buffers);
             entries.push(wgpu::BindGroupEntry {
                 binding: 8,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &uniform,
                     offset: 0,
-                    size: NonZeroU64::new(48),
+                    size: Some(UNIFORM_BYTES),
                 }),
             });
             backend.workspace_group(
@@ -294,12 +268,6 @@ impl ResidualPipelines {
             } else {
                 (&self.finish[stage.pipeline], &finishes[stage.output])
             };
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("RI"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bindings, &[stage.parameters]);
             let (wx, wy) = if stage.filter {
                 match stage.pipeline {
                     0 | 2 => (16, 4),
@@ -309,12 +277,18 @@ impl ResidualPipelines {
             } else {
                 (16, 16)
             };
-            pass.dispatch_workgroups(
+            let groups = [
                 (size.width as u32).div_ceil(wx),
                 (size.height as u32).div_ceil(wy),
-                1,
+            ];
+            gpu::dispatch(
+                &mut encoder,
+                "RI",
+                pipeline,
+                bindings,
+                &[stage.parameters],
+                groups,
             );
-            drop(pass);
             backend.profile_stage_finished(&mut encoder, stamp);
         }
         backend.read_rgb(

@@ -1,6 +1,7 @@
 //! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
 mod auto;
 mod dmodx;
+mod gpu;
 mod laplacian;
 mod memory;
 mod mlri;
@@ -244,28 +245,7 @@ impl VulkanBackend {
             })
             .await?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let entries: Vec<_> = (0..7)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 6 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage {
-                            read_only: binding == 0,
-                        }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("GDWI buffers"),
-            entries: &entries,
-        });
+        let layout = gpu::frame_layout(&device, "demosaic buffers", 5);
         let basic = OnceLock::new();
         let _ = basic.set(shader::BasicPipelines::new(&device, &layout));
         let mlri = OnceLock::new();
@@ -597,16 +577,8 @@ impl VulkanBackend {
                     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 )
             });
-            let red_origin = (0..2)
-                .flat_map(|y| (0..2).map(move |x| (x, y)))
-                .find(|&(x, y)| input.pattern.channel(x, y) == 0)
-                .unwrap();
-            let mut parameters = vec![
-                size.width as u32,
-                size.height as u32,
-                red_origin.0 as u32,
-                red_origin.1 as u32,
-            ];
+            let [red_x, red_y] = gpu::red_origin(input.pattern)?;
+            let mut parameters = vec![size.width as u32, size.height as u32, red_x, red_y];
             if kernel(algorithm) == Some(DeviceKernel::Dmod) {
                 // The diagonal candidates are the one setting; the shader
                 // reads it from the parameter block.
@@ -619,30 +591,20 @@ impl VulkanBackend {
                 bytemuck::cast_slice(&parameters),
                 wgpu::BufferUsages::UNIFORM,
             );
-            let buffers = [
-                &input_buffer,
-                &planes[0],
-                &planes[1],
-                &planes[2],
-                &planes[3],
-                &planes[4],
-                &uniform,
-            ];
-            let entries: Vec<_> = buffers
-                .iter()
-                .enumerate()
-                .map(|(binding, b)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: b.as_entire_binding(),
-                })
-                .collect();
-            let bindings = self.workspace_group(
+            let bindings = gpu::group(
+                self,
                 state,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("demosaic frame"),
-                    layout: &self.layout,
-                    entries: &entries,
-                },
+                &self.layout,
+                "demosaic frame",
+                &[
+                    &input_buffer,
+                    &planes[0],
+                    &planes[1],
+                    &planes[2],
+                    &planes[3],
+                    &planes[4],
+                    &uniform,
+                ],
             );
             let mut encoder = self
                 .device
@@ -654,9 +616,10 @@ impl VulkanBackend {
             let pipelines: &[wgpu::ComputePipeline] =
                 if kernel(algorithm) == Some(DeviceKernel::Dmod) {
                     self.dmod.get_or_init(|| {
-                        mlri::pipelines(
+                        gpu::pipelines(
                             &self.device,
                             &self.layout,
+                            "DMOD",
                             include_str!("dmod.wgsl"),
                             ["texture_pass", "green_pass", "chroma_pass"],
                         )
@@ -672,17 +635,8 @@ impl VulkanBackend {
                     }
                 };
             for pipeline in pipelines {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("demosaic"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &bindings, &[]);
-                pass.dispatch_workgroups(
-                    size.width.div_ceil(16) as u32,
-                    size.height.div_ceil(16) as u32,
-                    1,
-                );
+                let groups = gpu::tiles(size.width, size.height);
+                gpu::dispatch(&mut encoder, "demosaic", pipeline, &bindings, &[], groups);
             }
             self.read_rgb(
                 state,
