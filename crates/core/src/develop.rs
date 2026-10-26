@@ -135,14 +135,8 @@ impl DevelopOptions {
     /// These options as a frame with a `kind` CFA runs them. Every registered
     /// algorithm demosaics Bayer; X-Trans frames run DMOD's X-Trans form with
     /// the configured post-filter ([`algorithms::xtrans`]). A highlight method that needs a Bayer sensor is
-    /// turned off on other frames ([`Self::highlight_unsupported`]); hot-pixel
-    /// repair is an error.
+    /// turned off on other frames ([`Self::highlight_unsupported`]).
     pub fn for_cfa(&self, kind: CfaKind) -> Result<Cow<'_, Self>> {
-        anyhow::ensure!(
-            kind == CfaKind::Bayer || self.hot_pixels.is_none() || self.cfa == Some(CfaMode::Raw),
-            "hot pixel repair needs a Bayer sensor; this frame is {}",
-            kind.name()
-        );
         let mut options = Cow::Borrowed(self);
         if self.cfa.is_some() {
             return Ok(options);
@@ -271,10 +265,14 @@ pub(crate) fn prepare_sensor(
     Ok(())
 }
 
-fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions) {
+fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: CfaKind) {
     let value = match options.hot_pixels {
         Some(s) if options.cfa != Some(CfaMode::Raw) => {
-            format!("guided-quincunx; threshold={}", s.threshold)
+            let form = match kind {
+                CfaKind::Bayer => "guided-quincunx",
+                CfaKind::XTrans => "guided-xtrans",
+            };
+            format!("{form}; threshold={}", s.threshold)
         }
         _ => "off".into(),
     };
@@ -406,7 +404,7 @@ pub(crate) fn develop_prepared(
                 });
         }
         let mut metadata = frame.metadata.exif;
-        hot_pixel_metadata(&mut metadata, options);
+        hot_pixel_metadata(&mut metadata, options, kind);
         if let Some(native) = &native {
             camera_metadata(&mut metadata, native);
         }
@@ -621,7 +619,7 @@ pub(crate) fn develop_prepared(
     } else {
         options.highlight.name().into()
     };
-    hot_pixel_metadata(&mut metadata, options);
+    hot_pixel_metadata(&mut metadata, options, kind);
     metadata.extend(options.highlight.metadata());
     if let Some(analysis) = highlights.analysis {
         metadata.extend(analysis.metadata());

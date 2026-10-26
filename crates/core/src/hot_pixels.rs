@@ -1,10 +1,13 @@
 //! Pre-clipping, sensor-linear hot/cold photosite repair. Port of the project's
-//! HotPixelFilter_v4 / hot_pixel_v3.h experiment: quincunx green, guided R/B.
-use crate::image::{CfaImage, CfaKind, Linear, Plane};
+//! HotPixelFilter_v4 / hot_pixel_v3.h experiment: quincunx green, guided R/B;
+//! X-Trans mosaics use the same method over per-phase tables ([`xtrans`]).
+use crate::image::{CfaImage, CfaPattern, Linear, Plane};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
-pub const TOOLTIP: &str = "Repair isolated hot and cold sensor pixels before highlight reconstruction and demosaicing. May be useful for older sensors with hot pixels. Green uses its 4 diagonal and 4 axial neighbours; red and blue use a colour-difference guide to preserve detail supported by nearby green samples. Disabled by default. Very small stars or glints can still be affected.";
+mod xtrans;
+
+pub const TOOLTIP: &str = "Repair isolated hot and cold sensor pixels before highlight reconstruction and demosaicing. May be useful for older sensors with hot pixels. Each photosite is compared with its nearest same-colour neighbours (Bayer green: 4 diagonal and 4 axial; X-Trans: 8 or 9, including the nearest along each line direction); red and blue use a colour-difference guide to preserve detail supported by nearby green samples. Disabled by default. Very small stars or glints can still be affected.";
 pub const THRESHOLD_TOOLTIP: &str = "Minimum difference in square-root sensor values before a pixel is repaired (black-subtracted, white = 1). Default 0.02. Lower values repair more pixels and may remove fine detail; higher values preserve more pixels. Flagged values are clamped to the guided neighbour bounds.";
 
 /// Peak bytes per sensor site of the prepass: its input and output planes.
@@ -133,15 +136,15 @@ fn guided<const EDGE: bool>(rows: &[&[f32]; 7], x: usize, threshold: f32) -> f32
     outside(at(0, 0), lo, hi, threshold)
 }
 
-/// One output plane, always reading the original samples. Images smaller than
-/// 8x8 pass through: the prototype's opposite-neighbour rule needs this extent.
+/// One output plane, always reading the original samples. Bayer images smaller
+/// than 8x8 pass through: the prototype's opposite-neighbour rule needs this
+/// extent. X-Trans mosaics run the per-phase form in [`xtrans`].
 pub fn filter(input: &CfaImage<Linear>, settings: Settings) -> Result<Plane> {
     settings.validate()?;
-    ensure!(
-        input.pattern.kind() == CfaKind::Bayer,
-        "hot pixel repair needs a Bayer sensor"
-    );
     let size = input.size();
+    if let CfaPattern::XTrans(pattern) = input.pattern {
+        return xtrans::filter(input.samples(), size, pattern, settings.threshold);
+    }
     if size.width < 8 || size.height < 8 {
         return Plane::new(size, input.samples().to_vec());
     }

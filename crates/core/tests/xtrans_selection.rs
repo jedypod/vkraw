@@ -182,20 +182,27 @@ fn bayer_frames_keep_their_algorithm_and_refuse_an_xtrans_one() {
 }
 
 #[test]
-fn bayer_only_stages_are_errors_on_xtrans_frames() {
+fn xtrans_frames_repair_hot_pixels_with_the_xtrans_form() {
     let dir = tempfile::tempdir().unwrap();
     let path = xtrans_dng(dir.path());
-    let hot = DevelopOptions {
-        hot_pixels: Some(Default::default()),
-        ..mono()
-    };
-    let error = develop::develop_cpu(raw::load(&path).unwrap(), &hot)
-        .err()
-        .unwrap();
-    assert!(
-        format!("{error:#}").contains("hot pixel repair needs a Bayer sensor"),
-        "{error:#}"
-    );
+    for cfa in [None, Some(CfaMode::Normalized)] {
+        let options = DevelopOptions {
+            hot_pixels: Some(Default::default()),
+            cfa,
+            ..mono()
+        };
+        let developed = develop::develop_cpu(raw::load(&path).unwrap(), &options).unwrap();
+        assert_eq!(
+            developed.metadata["hot-pixels"],
+            "guided-xtrans; threshold=0.02"
+        );
+    }
+}
+
+#[test]
+fn bayer_layout_conformance_is_an_error_on_xtrans_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = xtrans_dng(dir.path());
     let layout = DevelopOptions {
         cfa: Some(CfaMode::Normalized),
         cfa_layout: Some(BayerPattern::Rggb),
@@ -214,7 +221,7 @@ fn bayer_only_stages_are_errors_on_xtrans_frames() {
 fn xtrans_cfa_exports_record_the_36_letter_pattern() {
     let dir = tempfile::tempdir().unwrap();
     let path = xtrans_dng(dir.path());
-    // Hot-pixel repair does not touch a raw export, so it is no error there.
+    // Hot-pixel repair does not touch a raw export.
     let options = DevelopOptions {
         cfa: Some(CfaMode::Raw),
         hot_pixels: Some(Default::default()),

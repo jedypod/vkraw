@@ -219,9 +219,9 @@ explains the shared CPU/GPU curve definitions.
 
 One-component 2×2 RGB Bayer and 6×6 Fujifilm X-Trans sensors are supported.
 X-Trans RAF files develop with DMOD (its X-Trans form, without the diagonal
-candidates) and the lowpass post-filter, on the CPU or the GPU; highlight
-reconstruction and hot-pixel repair are Bayer-only for now. Signed values and
-headroom are preserved without clamping. Normalization writes the mosaic in the
+candidates) and the lowpass post-filter, on the CPU or the GPU; hot-pixel
+repair has an X-Trans form; highlight reconstruction is Bayer-only for now.
+Signed values and headroom are preserved without clamping. Normalization writes the mosaic in the
 recorded EXIF orientation, so every later stage works in output orientation;
 `--ignore-orientation` keeps the sensor layout (the recorded value stays in the
 `source-orientation` metadata, with the applied one in `applied-orientation`).
