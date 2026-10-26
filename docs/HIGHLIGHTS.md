@@ -249,7 +249,9 @@ never-lower blend, with the same settings and defaults.
   distinct king move. The Laplacian rows then have eight slots, one per step
   direction; 2x2 aggregation keeps every coarse edge a king move (`|a/2 - b/2|
   <= 1` whenever `|a - b| <= 1`) and recomputes its slot, so the Galerkin
-  hierarchy stays symmetric positive definite. Both are checked when the
+  hierarchy stays symmetric positive definite. A coarse edge sums up to four
+  fine edges; both of its rows add them in the same (fine edge) order, so the
+  coarse matrices are exactly symmetric. Both are checked when the
   layout's tables are built; a layout that fails is an error, not a silent
   fallback. Field indices are compact: per window row, each tile holds as many
   slots as the colour's busiest tile row (2 red, 4 green, 2 blue).
@@ -262,7 +264,8 @@ never-lower blend, with the same settings and defaults.
   high-passed by its 13x13 mean; each phase's high-pass is averaged over the
   same phase within ±3 tiles; the tile mean of that average is subtracted; the
   result, clamped to ±0.01 stops so that larger periodic content (scene
-  texture) is kept, is divided out of MIN. It runs only near samples above
+  texture) is kept, is divided out of MIN. MIN at or below 1e-6 (no vertex
+  reads it) carries no weight in these means and is left unchanged. It runs only near samples above
   their threshold, the only places MIN is read, with its context taken from the
   whole frame, so its values do not depend on the window or other highlights.
 - **Blend ceiling.** X-T1 frames saturate over a ~0.5% spread across and
@@ -271,7 +274,9 @@ never-lower blend, with the same settings and defaults.
   measurement and prediction, phase by phase. Each colour's blend now ends at
   its measured plateau: the 5% quantile of the samples within 0.6% of the
   colour's maximum, when they hold at least half (and 64) of the samples above
-  the threshold, never above the reference; otherwise the reference. Donors and
+  the threshold, never above the reference; otherwise the reference. The
+  maximum skips the highest 1% of those samples, so hot pixels and a sparse
+  tail above the plateau do not hide it. Donors and
   unknowns are still split at `0.96 * reference`. The maximum and a histogram
   come from the same pass that finds the clipped extents.
 
@@ -302,16 +307,17 @@ Limits:
 
 - The ceiling changes colour where a channel saturates below its reference:
   such samples now receive the full prediction instead of about 78% of it (on
-  CLDN4465 the sky's blue). The rule was tuned on six frames; a hot pixel above
-  the plateau, too few clipped samples or a spread cluster leave the reference.
+  CLDN4465 the sky's blue). The rule was tuned on six frames; too few clipped
+  samples, a spread cluster or more than 1% of them past 1.25 times the
+  reference leave the reference.
 - The notch removes at most 0.01 stops of genuine tile-periodic texture from
   MIN.
 - The spatial clipping estimator reads Bayer phases; X-Trans frames use the
   normalization references for the donor threshold.
 - Rows carry eight slots: hierarchy rows store 32 more bytes and assembly 80
   more per unknown than on Bayer. Admission charges these, the compact index
-  and the notch's context buffers; measured peaks on the six frames stayed at
-  1.6-2.3x below the bound (Bayer frames 1.6-2.0x).
+  and the notch's context buffers; measured peaks on the six frames stayed
+  1.5-1.9x below the bound on one worker thread (Bayer frames 1.6-2.0x).
 
 # Other methods
 

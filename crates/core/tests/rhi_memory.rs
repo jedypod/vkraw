@@ -25,8 +25,17 @@ fn peak(f: impl FnOnce()) -> usize {
     ALLOCATOR.peak_usage().saturating_sub(base)
 }
 
-/// Restore `image` and return (measured peak, admission bound).
+/// Restore `image` and return (measured peak, admission bound). One worker
+/// thread: the bound allows one dense exact-solve matrix per worker, which on
+/// a many-thread host would hide under-counting elsewhere.
 fn measure(image: &CfaImage<Linear>, area: Rect, clipping: [f32; 3]) -> (usize, usize) {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| measure_here(image, area, clipping))
+}
+fn measure_here(image: &CfaImage<Linear>, area: Rect, clipping: [f32; 3]) -> (usize, usize) {
     let bound = RHI.scratch_bytes_within(image, area, clipping).unwrap();
     let mut work = CfaImage::<Linear>::new(
         Plane::new(image.size(), image.samples().to_vec()).unwrap(),

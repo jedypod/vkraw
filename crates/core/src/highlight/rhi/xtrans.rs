@@ -17,7 +17,7 @@
 //! - Plateau: X-T1 frames saturate over a ~0.5% spread and blue below the
 //!   normalization reference. A blend ending at the reference left such
 //!   samples part-way between measurement and prediction, phase by phase.
-use super::{Clipped, Minimum, Rect, START, View};
+use super::{Clipped, MINIMUM, Minimum, Rect, START, View};
 use crate::laplacian::{self, SLOTS};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -158,8 +158,8 @@ const BLOCK: usize = 64;
 /// [`NOTCH_LIMIT`]; divide it out of MIN. Each region is computed with
 /// [`NOTCH_REACH`] of context from the whole frame (MIN outside the window is
 /// evaluated where needed), so its values equal a notch of the whole frame's
-/// MIN and do not depend on the window. Returns the window pixels notched.
-pub(super) fn notch(view: &View<'_>, minimum: &mut Minimum, thresholds: [f32; 3]) -> usize {
+/// MIN and do not depend on the window.
+pub(super) fn notch(view: &View<'_>, minimum: &mut Minimum, thresholds: [f32; 3]) {
     let window = minimum.window;
     let (w, h) = (window.width(), window.height());
     let (bw, bh) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
@@ -199,9 +199,7 @@ pub(super) fn notch(view: &View<'_>, minimum: &mut Minimum, thresholds: [f32; 3]
             }
         }
     }
-    let regions = merge(regions);
-    let mut notched = 0;
-    for [bx0, by0, bx1, by1] in regions {
+    for [bx0, by0, bx1, by1] in merge(regions) {
         let core = Rect {
             x: [
                 window.x[0] + bx0 * BLOCK,
@@ -213,9 +211,7 @@ pub(super) fn notch(view: &View<'_>, minimum: &mut Minimum, thresholds: [f32; 3]
             ],
         };
         notch_region(view, minimum, core);
-        notched += core.width() * core.height();
     }
-    notched
 }
 
 /// Merge overlapping or touching block rectangles until none overlap.
@@ -250,34 +246,66 @@ fn notch_region(view: &View<'_>, minimum: &mut Minimum, core: Rect) {
     let context = core.grow(NOTCH_REACH, view.w, view.h);
     let (w, h) = (context.width(), context.height());
     let n = w * h;
-    // Three context-sized buffers, reused: log2 MIN and its high-pass in
-    // `a`, row-filtered values in `b`, the same-phase average in `c`.
-    let (mut a, mut b, mut c) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
+    // Five context-sized buffers, reused. MIN at or below `MINIMUM` (no
+    // vertex reads it) carries no weight in the statistics: `a` holds log2
+    // MIN where valid and then its high-pass, `m` the valid mask.
+    let mut a = vec![0f32; n];
+    let mut m = vec![0f32; n];
+    let (mut t, mut c, mut d) = (vec![0f32; n], vec![0f32; n], vec![0f32; n]);
     let window = minimum.window;
-    a.par_chunks_mut(w).enumerate().for_each(|(i, row)| {
-        let y = context.y[0] + i;
-        for (j, out) in row.iter_mut().enumerate() {
-            let x = context.x[0] + j;
-            let v = if window.contains(x, y) {
-                minimum.at(x, y)
-            } else {
-                self::minimum(view, x, y)
-            };
-            *out = v.max(1e-9).log2();
-        }
-    });
+    a.par_chunks_mut(w)
+        .zip(m.par_chunks_mut(w))
+        .enumerate()
+        .for_each(|(i, (row, valid))| {
+            let y = context.y[0] + i;
+            for (j, (out, valid)) in row.iter_mut().zip(valid).enumerate() {
+                let x = context.x[0] + j;
+                let v = if window.contains(x, y) {
+                    minimum.at(x, y)
+                } else {
+                    self::minimum(view, x, y)
+                };
+                if v > MINIMUM {
+                    *out = v.log2();
+                    *valid = 1.;
+                }
+            }
+        });
     let box13 = Taps::new(1, 6, false);
     // Same-phase taps are 6 apart, whatever the context's origin.
     let phase = Taps::new(6, 3, false);
     let tile = Taps::new(1, 3, true);
-    box13.rows(&a, &mut b, w);
-    box13.columns(&b, &mut c, w, h);
-    a.par_iter_mut().zip(&c).for_each(|(l, s)| *l -= s);
-    phase.rows(&a, &mut b, w);
-    phase.columns(&b, &mut c, w, h);
-    tile.rows(&c, &mut b, w);
+    // Weighted means: the filtered values over the filtered mask.
+    let mean = |src: &[f32], taps: &Taps, t: &mut [f32], out: &mut [f32]| {
+        taps.rows(src, t, w);
+        taps.columns(t, out, w, h);
+    };
+    mean(&a, &box13, &mut t, &mut c);
+    mean(&m, &box13, &mut t, &mut d);
+    a.par_iter_mut()
+        .zip(&m)
+        .zip(c.par_iter().zip(&d))
+        .for_each(|((l, &valid), (&s, &weight))| {
+            *l = if valid > 0. { *l - s / weight } else { 0. };
+        });
+    // Same-phase averages of the high-pass in `c`, where any exist (`d`).
+    mean(&a, &phase, &mut t, &mut c);
+    mean(&m, &phase, &mut t, &mut d);
+    c.par_iter_mut()
+        .zip(d.par_iter_mut())
+        .for_each(|(p, weight)| {
+            if *weight > 0. {
+                *p /= *weight;
+                *weight = 1.;
+            } else {
+                *p = 0.;
+            }
+        });
+    // Tile means of the averages: rows here, columns per output row below.
+    tile.rows(&c, &mut t, w);
+    tile.rows(&d, &mut a, w);
     // The last pass applies the correction: same-phase average minus its
-    // tile mean, clamped, divided out of MIN inside the core.
+    // tile mean, clamped, divided out of valid MIN inside the core.
     let ww = window.width();
     minimum
         .data
@@ -287,13 +315,15 @@ fn notch_region(view: &View<'_>, minimum: &mut Minimum, core: Rect) {
         .take(core.height())
         .for_each(|(i, row)| {
             let cy = window.y[0] + i - context.y[0];
-            let mut tiled = vec![0f32; w];
-            tile.column(&b, &mut tiled, w, h, cy);
+            let (mut sum, mut weight) = (vec![0f32; w], vec![0f32; w]);
+            tile.column(&t, &mut sum, w, h, cy);
+            tile.column(&a, &mut weight, w, h, cy);
             for x in core.x[0]..=core.x[1] {
                 let cx = x - context.x[0];
                 let x = x - window.x[0];
-                let correction = (c[cy * w + cx] - tiled[cx]).clamp(-NOTCH_LIMIT, NOTCH_LIMIT);
-                if row[x] > 0. {
+                let k = cy * w + cx;
+                if row[x] > MINIMUM && d[k] > 0. && weight[cx] > 0. {
+                    let correction = (c[k] - sum[cx] / weight[cx]).clamp(-NOTCH_LIMIT, NOTCH_LIMIT);
                     row[x] *= (-correction).exp2();
                 }
             }
@@ -413,17 +443,31 @@ impl Saturation {
     }
     /// Each colour's saturation level for the blend's upper end, at most its
     /// reference: the 5% quantile of the samples within 0.6% of the colour's
-    /// maximum, when they hold at least half (and 64) of the samples above
-    /// the threshold; otherwise the reference.
+    /// robust maximum, when they hold at least half (and 64) of the samples
+    /// above the threshold; otherwise the reference. The robust maximum skips
+    /// the highest 1% of those samples (hot pixels, a sparse tail above the
+    /// plateau).
     pub fn levels(&self, clips: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|c| {
-            let (clip, top) = (clips[c], self.top[c]);
+            let clip = clips[c];
             let above = self.clipped[c].count;
-            // A maximum at or past the histogram top: the reference.
-            if above < 64 || top.partial_cmp(&(TOP * clip)) != Some(std::cmp::Ordering::Less) {
+            if above < 64 {
                 return clip;
             }
             let hist = &self.histogram[c * BINS..(c + 1) * BINS];
+            let tail = above / 100;
+            let mut seen = 0;
+            let Some(highest) = (0..BINS).rev().find(|&i| {
+                seen += hist[i] as usize;
+                seen > tail
+            }) else {
+                return clip;
+            };
+            // At or past the histogram top (the last bin): the reference.
+            if highest == BINS - 1 {
+                return clip;
+            }
+            let top = self.top[c].min((START + (highest + 1) as f32 * BIN) * clip);
             let bin = |v: f32| (((v / clip - START) / BIN).max(0.) as usize).min(BINS - 1);
             let (lo, hi) = (bin(top - BAND * clip), bin(top));
             let cluster: usize = hist[lo..=hi].iter().map(|&n| n as usize).sum();
@@ -664,6 +708,40 @@ mod tests {
     }
 
     #[test]
+    fn zero_min_neither_weighs_in_the_notch_nor_is_corrected() {
+        let smooth = |x: usize, y: usize| 0.4 + 0.002 * x as f32 + 0.001 * y as f32;
+        let pattern = |x: usize, y: usize| [1., -1., 0.5, -0.5, 0., 0.25][(x + 2 * y) % 6];
+        let hole = |x: usize, y: usize| (150..170).contains(&x) && (140..160).contains(&y);
+        let field = |x: usize, y: usize| {
+            if hole(x, y) {
+                0.
+            } else {
+                smooth(x, y) * (0.004f32 * pattern(x, y)).exp2()
+            }
+        };
+        let out = notched(&field, None);
+        // Per-phase residual next to the hole, valid photosites only.
+        let mut sum = [0f64; 36];
+        let mut n = [0f64; 36];
+        for y in 125..175 {
+            for x in 135..185 {
+                let v = out[y * W + x];
+                if hole(x, y) {
+                    assert_eq!(v, 0.);
+                    continue;
+                }
+                let p = (y % 6) * 6 + x % 6;
+                sum[p] += f64::from((v / smooth(x, y)).log2());
+                n[p] += 1.;
+            }
+        }
+        let means: Vec<f64> = (0..36).map(|p| sum[p] / n[p]).collect();
+        let spread = means.iter().copied().fold(f64::MIN, f64::max)
+            - means.iter().copied().fold(f64::MAX, f64::min);
+        // The pattern spans 0.008 stops peak-to-peak.
+        assert!(spread < 0.0008, "{spread}");
+    }
+    #[test]
     fn a_partial_notch_equals_the_whole_frame_notch_where_min_is_read() {
         let field = |x: usize, y: usize| {
             (0.3 + 0.001 * (x * y % 97) as f32)
@@ -749,6 +827,22 @@ mod tests {
             [1.; 3],
         );
         assert_eq!(minority, [1.; 3]);
+        // A hot pixel past the histogram, and a sparse tail above the
+        // plateau, do not hide it.
+        let plateau = |x: usize, y: usize, c: usize| {
+            if !clipped(x, y) || c == 0 {
+                scene(x, y)
+            } else if x == 21 && y == 11 {
+                1.6
+            } else if (x * 31 + y * 17).is_multiple_of(300) {
+                0.99 + 0.0004 * (x % 50) as f32
+            } else {
+                0.985
+            }
+        };
+        let found = levels(plateau, [1.; 3]);
+        assert!((found[1] - 0.985).abs() < 2e-4, "{found:?}");
+        assert!((found[2] - 0.985).abs() < 2e-4, "{found:?}");
         // Per-colour references scale the search.
         let found = levels(
             |x, y, c| {

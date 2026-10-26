@@ -190,17 +190,20 @@ smaller than the notch's reach; measured samples stay bit-identical, repairs
 never lower a sample, and exact regions agree with a converged solve. Windowed
 X-Trans fields match full-frame assembly bit for bit and are symmetric. The
 directional Laplacian solves a king-lattice ramp and keeps coarse edges king
-moves. The tile notch removes a small tile pattern, keeps texture larger than
-its 0.01-stop clamp and equals a whole-frame notch where MIN is read; the
-saturation ceiling finds a plateau below the reference, never exceeds it and
-stays at the reference for spread, sparse or minority clusters. An X-Trans
+moves, and with random conductances its coarse matrices are exactly symmetric.
+The tile notch removes a small tile pattern, keeps texture larger than its
+0.01-stop clamp, ignores zero MIN and equals a whole-frame notch where MIN is
+read; the saturation ceiling finds a plateau below the reference despite a hot
+pixel or a sparse tail above it, never exceeds the reference and stays at it
+for spread, sparse or minority clusters. An X-Trans
 develop records `linear-xtrans` and `highlight-saturation`, and a test-only
 Bayer-only method keeps the X-Trans substitution path covered. Actual Vulkan
 tests compare directional X-Trans solves with the CPU at five tile phases.
 
 `rhi_memory` measures the heap peak of each restore with a counting global
 allocator (`peak_alloc`) and asserts it stays below the admission bound for
-Bayer and X-Trans fixtures. To check real frames as well:
+Bayer and X-Trans fixtures. It runs on one worker thread, so the per-worker
+exact-solve allowance cannot hide under-counting. To check real frames as well:
 
 ```sh
 VKRAW_RHI_MEMORY_RAWS=a.RAF:b.CR2 cargo test --release -p vkraw-core --test rhi_memory -- --nocapture

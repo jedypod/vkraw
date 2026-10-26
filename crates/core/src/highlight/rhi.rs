@@ -302,11 +302,12 @@ impl HighlightReconstruction for Rhi {
         image: &mut CfaImage<Linear>,
         area: image::Rect,
         clipping: [f32; 3],
-        _: [f32; 3],
+        gains: [f32; 3],
         backend: &dyn ComputeBackend,
     ) -> Result<bool> {
-        restore(image, area, clipping, backend, self.settings)?;
-        Ok(true)
+        Ok(self
+            .apply_cfa_within(image, area, clipping, gains, backend)?
+            .is_some())
     }
     fn apply_cfa_within(
         &self,
@@ -1566,11 +1567,11 @@ pub(crate) fn scratch_bytes(
             .context("rhi scratch overflow")?;
     }
     if tables.is_some() {
-        // The notch runs before the dome and fields: three f32 buffers over
-        // its context, the window grown by the notch's reach (charged as four).
+        // The notch runs before the dome and fields: five f32 buffers over
+        // its context, the window grown by the notch's reach.
         let context = window.grow(xtrans::NOTCH_REACH, w, h);
         let notch = (context.width() * context.height())
-            .checked_mul(16)
+            .checked_mul(20)
             .context("rhi scratch overflow")?;
         solve = solve.max(notch);
     }
@@ -1692,7 +1693,7 @@ mod tests {
             .collect();
         fields.sort_unstable();
         let notch = if tables.is_some() {
-            16 * view.w * view.h
+            20 * view.w * view.h
         } else {
             0
         };

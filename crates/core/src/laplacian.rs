@@ -242,10 +242,71 @@ impl Hierarchy {
         // ascending fine order, reproducing a sequential fine-row sweep.
         // Structured rows keep slot k; directional rows take the slot of the
         // coarse step (see `Row`).
-        let directional = self.directional();
-        let slots = if directional { SLOTS } else { 4 };
-        let this = &*self;
-        let coarse: Vec<(f32, [i32; SLOTS], [f32; SLOTS])> = children
+        if self.directional() {
+            let coarse = self.galerkin_directional(&children, &parent, &coarse_xy, fine, start);
+            for (d, c, w) in coarse {
+                self.diagonal.push(d);
+                self.column.push([c[0], c[1], c[2], c[3]]);
+                self.weight.push([w[0], w[1], w[2], w[3]]);
+                self.column_hi.push([c[4], c[5], c[6], c[7]]);
+                self.weight_hi.push([w[4], w[5], w[6], w[7]]);
+            }
+        } else {
+            let (diagonal, column, weight) = (&self.diagonal, &self.column, &self.weight);
+            let coarse: Vec<(f32, [i32; 4], [f32; 4])> = children
+                .par_iter()
+                .with_min_len(PARALLEL_ROWS)
+                .enumerate()
+                .map(|(j, cell)| {
+                    let mut members = *cell;
+                    members.sort_unstable();
+                    let mut d = 0f32;
+                    let mut c = [NONE; 4];
+                    let mut w = [0f32; 4];
+                    for &i in members.iter().filter(|&&i| i >= 0) {
+                        let i = i as usize;
+                        d += diagonal[i];
+                        for k in 0..4 {
+                            let neighbor = column[i][k];
+                            if neighbor < 0 {
+                                continue;
+                            }
+                            let jj = parent[neighbor as usize - fine];
+                            if jj == j {
+                                d -= weight[i][k];
+                            } else {
+                                c[k] = (start + jj) as i32;
+                                w[k] += weight[i][k];
+                            }
+                        }
+                    }
+                    (d, c, w)
+                })
+                .collect();
+            for (d, c, w) in coarse {
+                self.diagonal.push(d);
+                self.column.push(c);
+                self.weight.push(w);
+            }
+        }
+        self.children.extend(children);
+        self.offsets.push(self.rows());
+        coarse_xy
+    }
+    /// Directional Galerkin rows. A coarse edge sums up to four fine edges
+    /// (axial steps: two axial and two diagonal). Both of its rows add them in
+    /// the same order, by fine edge, so the coarse matrix stays exactly
+    /// symmetric; the diagonal keeps the sequential fine-row sweep.
+    #[allow(clippy::type_complexity)]
+    fn galerkin_directional(
+        &self,
+        children: &[[i32; 4]],
+        parent: &[usize],
+        coarse_xy: &[[i32; 2]],
+        fine: usize,
+        start: usize,
+    ) -> Vec<(f32, [i32; SLOTS], [f32; SLOTS])> {
+        children
             .par_iter()
             .with_min_len(PARALLEL_ROWS)
             .enumerate()
@@ -254,12 +315,15 @@ impl Hierarchy {
                 members.sort_unstable();
                 let mut d = 0f32;
                 let mut c = [NONE; SLOTS];
-                let mut w = [0f32; SLOTS];
+                // Per coarse slot, its fine edges (low, high row) and weights:
+                // at most four cross between two adjacent cells.
+                let mut edges = [[((usize::MAX, usize::MAX), 0f32); 4]; SLOTS];
+                let mut count = [0usize; SLOTS];
                 for &i in members.iter().filter(|&&i| i >= 0) {
                     let i = i as usize;
-                    d += this.diagonal[i];
-                    for k in 0..slots {
-                        let (neighbor, weight) = this.slot(i, k);
+                    d += self.diagonal[i];
+                    for k in 0..SLOTS {
+                        let (neighbor, weight) = self.slot(i, k);
                         if neighbor < 0 {
                             continue;
                         }
@@ -267,33 +331,24 @@ impl Hierarchy {
                         if jj == j {
                             d -= weight;
                         } else {
-                            let kk = if directional {
-                                let (a, b) = (coarse_xy[j], coarse_xy[jj]);
-                                direction(b[0] - a[0], b[1] - a[1])
-                                    .expect("aggregated king moves stay king moves")
-                            } else {
-                                k
-                            };
+                            let (a, b) = (coarse_xy[j], coarse_xy[jj]);
+                            let kk = direction(b[0] - a[0], b[1] - a[1])
+                                .expect("aggregated king moves stay king moves");
                             c[kk] = (start + jj) as i32;
-                            w[kk] += weight;
+                            let n = neighbor as usize;
+                            edges[kk][count[kk]] = ((i.min(n), i.max(n)), weight);
+                            count[kk] += 1;
                         }
                     }
                 }
+                let w = std::array::from_fn(|k| {
+                    let e = &mut edges[k][..count[k]];
+                    e.sort_unstable_by_key(|&(edge, _)| edge);
+                    e.iter().fold(0f32, |sum, &(_, weight)| sum + weight)
+                });
                 (d, c, w)
             })
-            .collect();
-        for (d, c, w) in coarse {
-            self.diagonal.push(d);
-            self.column.push([c[0], c[1], c[2], c[3]]);
-            self.weight.push([w[0], w[1], w[2], w[3]]);
-            if directional {
-                self.column_hi.push([c[4], c[5], c[6], c[7]]);
-                self.weight_hi.push([w[4], w[5], w[6], w[7]]);
-            }
-        }
-        self.children.extend(children);
-        self.offsets.push(self.rows());
-        coarse_xy
+            .collect()
     }
     fn invert_terminal(&mut self) -> Result<()> {
         let k = self.levels() - 1;
@@ -756,7 +811,15 @@ mod tests {
     /// A w x h king-move lattice (all eight slots) between fixed columns
     /// `a` (left) and `b` (right); unit conductances. Its harmonic solution
     /// is linear in x.
-    fn king(w: usize, h: usize, a: f32, b: f32) -> Hierarchy {
+    fn king(w: usize, h: usize, a: f32, b: f32, random: bool) -> Hierarchy {
+        // A symmetric, non-integer conductance per edge.
+        let conductance = |p: usize, q: usize| {
+            if !random {
+                return 1.;
+            }
+            let (lo, hi) = (p.min(q) as f32, p.max(q) as f32);
+            0.05 + ((lo * 12.9898 + hi * 78.233).sin() * 43758.547).rem_euclid(1.)
+        };
         let mut rows = Vec::new();
         let mut rhs = Vec::new();
         let mut xy = Vec::new();
@@ -771,14 +834,18 @@ mod tests {
                         if yy < 0 || yy >= h as isize {
                             continue;
                         }
-                        row.diagonal += 1.;
                         if xx < 0 {
+                            row.diagonal += 1.;
                             b_value += a;
                         } else if xx >= w as isize {
+                            row.diagonal += 1.;
                             b_value += b;
                         } else {
-                            row.column[k] = (yy as usize * w + xx as usize) as i32;
-                            row.weight[k] = 1.;
+                            let q = yy as usize * w + xx as usize;
+                            let weight = conductance(y * w + x, q);
+                            row.diagonal += weight;
+                            row.column[k] = q as i32;
+                            row.weight[k] = weight;
                         }
                     }
                 }
@@ -791,23 +858,29 @@ mod tests {
     }
     #[test]
     fn a_directional_hierarchy_keeps_king_moves_and_solves_a_ramp() {
-        let (w, h) = (45, 31);
-        let system = king(w, h, 1., 3.);
-        assert!(system.directional() && system.levels() > 2);
-        // Every coarse edge is a king move in its own slot: the Galerkin
-        // product kept the matrix symmetric.
-        for i in 0..system.rows() {
-            for k in 0..SLOTS {
-                let (j, wt) = system.slot(i, k);
-                if j >= 0 {
-                    let back = (0..SLOTS)
-                        .map(|kk| system.slot(j as usize, kk))
-                        .find(|&(c, _)| c == i as i32)
-                        .unwrap();
-                    assert_eq!(back.1.to_bits(), wt.to_bits());
+        // Random conductances: every coarse edge, a sum of up to four fine
+        // edges, must be bit-identical seen from either end.
+        for (w, h) in [(45, 31), (90, 70)] {
+            let system = king(w, h, 1., 3., true);
+            assert!(system.directional() && system.levels() > 2);
+            let mut edges = 0;
+            for i in system.offsets[1]..system.rows() {
+                for k in 0..SLOTS {
+                    let (j, wt) = system.slot(i, k);
+                    if j >= 0 {
+                        let back = (0..SLOTS)
+                            .map(|kk| system.slot(j as usize, kk))
+                            .find(|&(c, _)| c == i as i32)
+                            .unwrap();
+                        assert_eq!(back.1.to_bits(), wt.to_bits(), "{w}x{h} {i} {j}");
+                        edges += 1;
+                    }
                 }
             }
+            assert!(edges > 1000);
         }
+        let (w, h) = (45, 31);
+        let system = king(w, h, 1., 3., false);
         let x = system
             .solve_cpu(Budget {
                 max_iterations: 200,
