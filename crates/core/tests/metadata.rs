@@ -161,7 +161,7 @@ if h['vkraw/output-gamut_name'] == 'egamut2':
     }
 }
 #[test]
-fn three_crops_have_distinct_rectangles_and_identical_demosaic_pixels() {
+fn three_crops_have_distinct_rectangles_and_the_cropped_modes_share_demosaic_pixels() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("crop.DNG");
     std::fs::write(&path, dng::fixture_with_crop(9, 7, [1, 1], [6, 4])).unwrap();
@@ -220,6 +220,11 @@ fn three_crops_have_distinct_rectangles_and_identical_demosaic_pixels() {
             .flat_map(|p| p.data())
             .copied()
             .collect();
+        // Full keeps the masked border as decoded; the cropped modes mirror
+        // the active area into it before interpolating.
+        if crop == CropMode::Full {
+            continue;
+        }
         if let Some(reference) = &reference {
             assert_eq!(&pixels, reference);
         } else {

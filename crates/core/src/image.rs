@@ -409,6 +409,36 @@ impl<D> CfaImage<D> {
     pub fn samples(&self) -> &[f32] {
         self.plane.data()
     }
+    /// Replace every sample outside `active` by the same-colour reflection of
+    /// an inside one ([`reflect_phase`]), so interpolation and filtering near
+    /// the active area's edge never see the masked border. An active area
+    /// smaller than the pattern period is left alone.
+    pub(crate) fn mirror_outside(&mut self, active: Rect) {
+        let period = self.pattern.period();
+        let Size { width, height } = self.size();
+        if (active.width == width && active.height == height)
+            || active.width < period
+            || active.height < period
+        {
+            return;
+        }
+        let fold = |i: usize, origin: usize, n: usize| {
+            origin + reflect_phase(i as isize - origin as isize, n, period)
+        };
+        let (right, bottom) = (active.x + active.width, active.y + active.height);
+        let data = self.plane.data_mut();
+        for y in active.y..bottom {
+            let row = &mut data[y * width..(y + 1) * width];
+            for x in (0..active.x).chain(right..width) {
+                row[x] = row[fold(x, active.x, active.width)];
+            }
+        }
+        // Whole rows copy from active rows, whose columns are now complete.
+        for y in (0..active.y).chain(bottom..height) {
+            let source = fold(y, active.y, active.height);
+            data.copy_within(source * width..(source + 1) * width, y * width);
+        }
+    }
     pub(crate) fn into_domain<T>(self) -> CfaImage<T> {
         CfaImage {
             plane: self.plane,
@@ -652,6 +682,40 @@ mod tests {
         for n in 2..12 {
             for x in -50..50 {
                 assert_eq!(reflect(x, n) % 2, x.rem_euclid(2) as usize);
+            }
+        }
+    }
+    #[test]
+    fn mirror_outside_fills_the_border_from_same_colour_samples_inside() {
+        let size = Size::new(24, 20).unwrap();
+        let active = Rect {
+            x: 7,
+            y: 5,
+            width: 13,
+            height: 11,
+        };
+        let fuji = ["GGRGGB", "GGBGGR", "BRGRBG", "GGBGGR", "GGRGGB", "RBGBRG"];
+        let xtrans = XTransPattern::new(|x, y| "RGB".find(fuji[y].as_bytes()[x] as char).unwrap());
+        for pattern in [
+            CfaPattern::from(BayerPattern::Rggb),
+            CfaPattern::from(xtrans.unwrap()),
+        ] {
+            let period = pattern.period();
+            let plane = Plane::from_fn(size, |x, y| (x + 100 * y) as f32);
+            let mut image = CfaImage::<Linear>::new(plane, pattern).unwrap();
+            image.mirror_outside(active);
+            for y in 0..size.height {
+                for x in 0..size.width {
+                    let v = image.samples()[y * size.width + x] as usize;
+                    let (sx, sy) = (v % 100, v / 100);
+                    assert!(
+                        (active.x..active.x + active.width).contains(&sx)
+                            && (active.y..active.y + active.height).contains(&sy),
+                        "({x},{y}) holds an outside sample"
+                    );
+                    assert_eq!((sx + period - x % period) % period, 0, "({x},{y})");
+                    assert_eq!((sy + period - y % period) % period, 0, "({x},{y})");
+                }
             }
         }
     }

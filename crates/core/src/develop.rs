@@ -542,6 +542,10 @@ pub(crate) fn develop_prepared(
         backend,
     )?;
     let bayer_highlight_time = start.elapsed() + highlights.time;
+    if options.crop != CropMode::Full {
+        // The masked border is discarded; keep it out of the interpolation.
+        frame.mosaic.mirror_outside(frame.active_area);
+    }
     let start = Instant::now();
     let pixel_highlight = if bayer_highlights {
         &highlight::OFF
