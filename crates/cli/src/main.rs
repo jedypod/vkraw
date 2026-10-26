@@ -271,7 +271,7 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
 /// `-a` help: the registered algorithms and their settings.
 fn algorithm_help() -> String {
     let mut help = String::from(
-        "Demosaic algorithm, with optional settings as NAME:key=value,...; docs/ALGORITHMS.md compares them. An algorithm applies to its CFA kind, Bayer unless marked; frames of another kind run that kind's default. Algorithms: ",
+        "Demosaic algorithm, with optional settings as NAME:key=value,...; docs/ALGORITHMS.md compares them. X-Trans frames always run DMOD's X-Trans form, which has no settings (no diag), with the configured lowpass. Algorithms: ",
     );
     help.push_str(
         &algorithms::REGISTRY
@@ -282,12 +282,7 @@ fn algorithm_help() -> String {
                     .iter()
                     .map(|s| format!("{}={}", s.id, setting_default(s)))
                     .collect();
-                let cfa = a.descriptor().cfa;
-                let name = if cfa == vkraw_core::image::CfaKind::Bayer {
-                    a.name().to_string()
-                } else {
-                    format!("{} [{}]", a.name(), cfa.name())
-                };
+                let name = a.name().to_string();
                 if settings.is_empty() {
                     name
                 } else {
@@ -1067,7 +1062,7 @@ mod tests {
             "dmod:blur=1",
             "dwi:diag=0",
             "dmod:diag=maybe",
-            "dmodx:hq=2",
+            "dmodx",
         ] {
             assert!(
                 Cli::try_parse_from(["vkraw", "frame.DNG", "-a", bad]).is_err(),
@@ -1096,15 +1091,6 @@ mod tests {
         let e = s.resolve(&Registries::BUILTIN).unwrap();
         assert_eq!(e.develop.algorithm.setting_values(), [0.]);
         assert!(e.develop.algorithm.post_filter().is_none());
-        let fast =
-            settings(&Cli::try_parse_from(["vkraw", "frame.DNG", "-a", "dmodx:hq=0"]).unwrap())
-                .unwrap();
-        assert_eq!(fast.algorithm_settings["dmodx"]["hq"], 0.);
-        let fast = fast.resolve(&Registries::BUILTIN).unwrap();
-        assert_eq!(fast.develop.algorithm.name(), "dmodx");
-        assert_eq!(fast.develop.algorithm.setting_values(), [0.]);
-        // DMODX's fast halo plus the post-filter radius.
-        assert_eq!(fast.develop.algorithm.descriptor().halo, Some(15));
         let on =
             settings(&Cli::try_parse_from(["vkraw", "frame.DNG", "-a", "dmod:diag=1"]).unwrap())
                 .unwrap()

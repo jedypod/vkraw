@@ -13,11 +13,8 @@ mod mlri_filter;
 mod mlri_residual;
 mod ri;
 mod ri_filter;
-use crate::{
-    backend::{Algorithm, DemosaicAlgorithm},
-    image::CfaKind,
-};
-use anyhow::{Context, Result};
+use crate::backend::{Algorithm, DemosaicAlgorithm};
+use anyhow::Result;
 pub use ari::{ARI, Ari};
 pub use dmod::{DMOD, Dmod};
 pub use dmodx::{DMODX, DeviceTables, Dmodx};
@@ -28,8 +25,8 @@ pub use mhc::{MHC, Mhc};
 pub use mlri::{MLRI, Mlri};
 pub use ri::{RI, Ri};
 use std::sync::Arc;
-pub static REGISTRY: [&dyn DemosaicAlgorithm; 9] =
-    [&DMOD, &DWI, &GDWI, &MLRI, &MHC, &RI, &ARI, &HALF, &DMODX];
+pub static REGISTRY: [&dyn DemosaicAlgorithm; 8] =
+    [&DMOD, &DWI, &GDWI, &MLRI, &MHC, &RI, &ARI, &HALF];
 pub fn lookup(name: &str) -> Result<&'static dyn DemosaicAlgorithm> {
     REGISTRY
         .iter()
@@ -41,20 +38,14 @@ pub fn lookup(name: &str) -> Result<&'static dyn DemosaicAlgorithm> {
 pub fn default_bayer() -> Algorithm {
     crate::postfilter::Filtered::wrap(Arc::new(DMOD), crate::postfilter::PostFilter::DEFAULT)
 }
-/// The algorithm frames of `kind` run when the configured one demosaics the
-/// other kind: [`default_bayer`] for Bayer, otherwise the first registered
-/// algorithm of `kind` with its default settings.
-pub fn default_for(kind: CfaKind) -> Result<Algorithm> {
-    match kind {
-        CfaKind::Bayer => Ok(default_bayer()),
-        CfaKind::XTrans => {
-            let algorithm = REGISTRY
-                .iter()
-                .copied()
-                .find(|a| a.descriptor().cfa == kind)
-                .context("no X-Trans demosaic algorithm is registered")?;
-            configure(algorithm, &algorithm.setting_values())
-        }
+/// The algorithm X-Trans frames run whatever the configured one: DMOD's
+/// X-Trans form, which has no settings, followed by the configured
+/// algorithm's post-filter.
+pub fn xtrans(post_filter: Option<crate::postfilter::PostFilter>) -> Algorithm {
+    let dmod: Algorithm = Arc::new(DMODX);
+    match post_filter {
+        Some(filter) => crate::postfilter::Filtered::wrap(dmod, filter),
+        None => dmod,
     }
 }
 /// A registered algorithm configured with `values` ([`DemosaicAlgorithm::settings`]

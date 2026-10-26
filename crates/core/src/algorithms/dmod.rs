@@ -3,6 +3,7 @@
 //! (2026-10-23), with its measured constants; float32, phase-preserving
 //! reflected borders, all Bayer layouts. The lowpass/sharpen post-filter the
 //! reference applies by default is the generic [`crate::postfilter`] step.
+//! X-Trans frames run DMOD's X-Trans form ([`super::dmodx`]) instead.
 //!
 //! Along any row or column of a Bayer mosaic the colours alternate, so the
 //! colour difference C − G between the line's chroma colour and green rides on
@@ -43,7 +44,7 @@ pub static DMOD: Dmod = Dmod { diag: true };
 static SETTINGS: [Setting; 1] = [Setting {
     id: "diag",
     label: "Diagonal candidates",
-    help: "Four more green candidates along the diagonals, which follow thin lines near 45° that the row and column estimates straddle; a texture prior holds them back where dense texture would alias through them.",
+    help: "Four more green candidates along the diagonals, which follow thin lines near 45° that the row and column estimates straddle; a texture prior holds them back where dense texture would alias through them. Bayer sensors only: X-Trans frames run DMOD without them.",
     kind: SettingKind::Bool,
     default: 1.,
     unit: "",
@@ -91,7 +92,7 @@ impl DemosaicAlgorithm for Dmod {
         "DMOD"
     }
     fn description(&self) -> &'static str {
-        "Carrier demodulation of the colour difference with a coherent blend of four sides and four diagonals; this project's method."
+        "Carrier demodulation of the colour difference with a coherent blend of four sides and four diagonals; this project's method. X-Trans frames run its X-Trans form, a least-squares demodulation of both colour differences."
     }
     fn settings(&self) -> &'static [Setting] {
         &SETTINGS

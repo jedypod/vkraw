@@ -294,8 +294,15 @@ pub(crate) fn set(app: &mut VKrawApp, id: &str, value: Value) {
     app.field_errors.remove(id);
     app.settings_changed();
 }
+/// None when the setting `id` applies to the queued frames, otherwise the reason.
+pub(crate) fn inactive(app: &VKrawApp, id: &str) -> vkraw_app::settings::Inactive {
+    app.settings.inactive(id).or_else(|| {
+        (id.starts_with("algorithm.") && app.xtrans_only())
+            .then_some("X-Trans frames run DMOD's X-Trans form, which has no settings")
+    })
+}
 fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor, issues: &HashMap<String, String>) {
-    let inactive = app.settings.inactive(&d.id);
+    let inactive = inactive(app, &d.id);
     let Some(value) = app.settings.get(&app.registries, &d.id) else {
         return;
     };

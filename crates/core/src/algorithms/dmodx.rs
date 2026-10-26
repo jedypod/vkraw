@@ -1,8 +1,9 @@
-//! DMODX: colour-difference demodulation for the Fujifilm X-Trans colour
-//! filter array. Port of this project's reference, demosaic-dev/XTRANS_v1
-//! (`demosaic_xtrans/algorithms/dmodx.py` with `fdc.py`, 2026-10-25), with its
-//! default parameters and measured constants only; float32, phase-preserving
-//! reflected borders, any X-Trans layout.
+//! DMOD on the Fujifilm X-Trans colour filter array: colour-difference
+//! demodulation, run in place of the configured algorithm on X-Trans frames
+//! ([`crate::algorithms::xtrans`]). Port of this project's reference,
+//! demosaic-dev/XTRANS_v1 (`demosaic_xtrans/algorithms/dmodx.py`, 2026-10-25),
+//! with `cand2d=1, fdc=0` and its measured constants only; float32,
+//! phase-preserving reflected borders, any X-Trans layout.
 //!
 //! Along an X-Trans row or column the colours repeat every six pixels in one
 //! of two kinds of line, four greens in six (`G B G G R G`) or two
@@ -23,38 +24,24 @@
 //! sits on carriers at 1/3 cycle per pixel along each axis and on both
 //! diagonals; grey detail there is, to a 1-D demodulator, a smooth colour
 //! difference of the same sign in R − G and B − G, invisible to the roughness,
-//! and becomes green/magenta moiré. Two candidates that see the tile in 2-D
-//! join the blend: the same least-squares fit over the 7x7 window with a 2-D
-//! quadratic green (36 phase pairs of 7x7 filters; roughness 4 × the 3x3
+//! and becomes green/magenta moiré. A fifth candidate that sees the tile in
+//! 2-D joins the blend: the same least-squares fit over the 7x7 window with a
+//! 2-D quadratic green (36 phase pairs of 7x7 filters; roughness 4 × the 3x3
 //! variation, half the sum of |differences| to the eight neighbours, of its
-//! two difference planes), and a multi-carrier demultiplexer
-//! (FDC-X): each of the tile's unique chroma carriers (read off the 6x6 DFT of
-//! the red and blue masks: four for C1 = R + B − 2G, two for C2 = R − B) is
-//! demodulated on its own with a Gaussian of σ 2, the carriers of one chroma
-//! are blended by inverse local energy (smoothed by a Gaussian of σ 3), so the
-//! carriers luminance has invaded are discounted; luminance is the mosaic minus
-//! the remodulated chroma and green = L − 2·C1/9. Its candidate is the colour
-//! difference m − G it implies, with the 3x3 variation of that as roughness.
-//!
-//! The multi-carrier candidate costs about two thirds of the time; the `hq`
-//! setting (on by default) can leave it out, five candidates in the blend.
+//! two difference planes).
 //!
 //! Chroma: R − G and B − G are exact at their own photosites. Elsewhere each
 //! is the blend of the four sides' one-sided estimates with the green's own
 //! weights, so it follows the direction the green chose; the share of the
-//! weight the extra candidates took goes to the isotropic normalised
+//! weight the 2-D candidate took goes to the isotropic normalised
 //! triangle fill (radius 2) of the exact differences. The result is smoothed
 //! by the 3x3 triangle against the demodulation leak (exact differences kept),
 //! and R = G + (R − G), B = G + (B − G); measured samples are kept.
 //!
-//! Passes, each over the rows of the padded mosaic in parallel (1 and 2 with
-//! `hq` only): (1) the carrier energies, horizontally smoothed, one plane per carrier; (2) the
-//! FDC-X colour difference (vertical energy smoothing, weights, remodulation;
-//! the demodulated rows are recomputed rather than stored); (3) the four 1-D
-//! and (4) the two 2-D Δ planes; (5) the blend: green, the sides' directional
-//! R − G and B − G and the sides' share; (6) the chroma differences with the
-//! fill; (7) the 3x3 smoothing and RGB, cropped. Carriers take six values per
-//! axis (2πk/6): their phases come from tables, never per-pixel cosines.
+//! Passes, each over the rows of the padded mosaic in parallel: (1) the four
+//! 1-D and (2) the two 2-D Δ planes; (3) the blend: green, the sides'
+//! directional R − G and B − G and the sides' share; (4) the chroma
+//! differences with the fill; (5) the 3x3 smoothing and RGB, cropped.
 //!
 //! Borders: the mosaic is padded once by [`PAD`] with phase-preserving
 //! mirrored indices (so the padded mosaic has the same layout) and every
@@ -63,13 +50,10 @@
 //! of the mosaic extended to infinity by phase-preserving reflection, as in
 //! the reference, which pads by its reach.
 //!
-//! Memory: twelve float32 planes of the padded domain at the peak (the blend:
-//! mosaic, six Δ, the FDC-X difference and four outputs); eleven without FDC-X.
+//! Memory: eleven float32 planes of the padded domain at the peak (the blend:
+//! mosaic, six Δ and four outputs).
 use crate::{
-    backend::{
-        Algorithm, DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Padding, Setting,
-        SettingKind,
-    },
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Padding},
     image::{
         CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage, Size, XTransPattern,
         reflect, reflect_phase,
@@ -77,19 +61,14 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
-use std::{f64::consts::PI, sync::Arc};
 
-/// Dependency radius of an output pixel on the mosaic. FDC-X: demodulation
-/// lowpass 7 and energy smoothing 10 (17), its 3x3 variation 1 (18); hence the
-/// blend weights and green 18 (the sides reach 3 + 5 = 8, the 2-D candidate
-/// 3 + 1 = 4); the chroma fill 2 (20) and the 3x3 smoothing 1: 21.
-pub const HALO: usize = 21;
-/// Without the FDC-X candidate: the green 8 (the sides), the chroma fill 2
-/// and the 3x3 smoothing 1: 11.
-pub const FAST_HALO: usize = 11;
-/// Transient bytes per pixel of the padded domain, (w + 48)(h + 48): twelve
+/// Dependency radius of an output pixel on the mosaic: the green 8 (the
+/// sides reach 3 + 5, the 2-D candidate 3 + 1), the chroma fill 2 and the
+/// 3x3 smoothing 1: 11.
+pub const HALO: usize = 11;
+/// Transient bytes per pixel of the padded domain, (w + 24)(h + 24): eleven
 /// float32 planes at the peak.
-pub const SCRATCH_BYTES_PER_PIXEL: usize = 48;
+pub const SCRATCH_BYTES_PER_PIXEL: usize = 44;
 /// Mosaic padding: the multiple of the tile period at or above [`HALO`].
 const PAD: usize = HALO.div_ceil(PERIOD) * PERIOD;
 const PERIOD: usize = XTransPattern::PERIOD;
@@ -108,13 +87,6 @@ const SIDES: [(bool, isize); 4] = [(true, -1), (true, 1), (false, -1), (false, 1
 const EPS: f32 = 1e-6;
 /// Roughness scale of the 2-D candidate.
 const Z2D: f32 = 4.;
-/// Roughness scale of the FDC-X candidate.
-const ZFDC: f32 = 1.;
-/// FDC-X chroma lowpass and energy smoothing (pixels).
-const SIGMA: f64 = 2.;
-const ESIG: f64 = 3.;
-/// Guards the FDC-X energy weights (exponent p/2 = 1).
-const FDC_EPS: f32 = 1e-9;
 /// Radius of the isotropic chroma fill and of the chroma smoothing.
 const FILL: usize = 2;
 const SMOOTH: usize = 1;
@@ -122,63 +94,39 @@ const RED: usize = 0;
 const GREEN: usize = 1;
 const BLUE: usize = 2;
 
-/// DMODX, this project's X-Trans demosaic.
+/// DMOD's X-Trans form. It is not registered: X-Trans frames run it under
+/// DMOD's name whatever the configured algorithm, without settings.
 #[derive(Debug, Clone, Copy)]
-pub struct Dmodx {
-    /// The multi-carrier (FDC-X) candidate in the blend.
-    pub hq: bool,
-}
-pub static DMODX: Dmodx = Dmodx { hq: true };
-static SETTINGS: [Setting; 1] = [Setting {
-    id: "hq",
-    label: "High quality",
-    help: "The multi-carrier candidate, which removes the green/magenta moiré on fine grey detail at one third of a cycle per pixel and costs about half of the method's time; off trades that for speed.",
-    kind: SettingKind::Bool,
-    default: 1.,
-    unit: "",
-    slider: None,
-}];
+pub struct Dmodx;
+pub static DMODX: Dmodx = Dmodx;
 impl DemosaicAlgorithm for Dmodx {
     fn name(&self) -> &'static str {
-        "dmodx"
+        "dmod"
     }
     fn label(&self) -> &'static str {
-        "DMODX"
+        "DMOD"
     }
     fn description(&self) -> &'static str {
-        "The DMOD algorithm adapted to X-Trans sensors: least-squares demodulation of both colour differences, a multi-carrier candidate against the tile's colour moiré, and DMOD's roughness blend. X-Trans sensors only."
-    }
-    fn settings(&self) -> &'static [Setting] {
-        &SETTINGS
-    }
-    fn setting_values(&self) -> Vec<f64> {
-        vec![f64::from(u8::from(self.hq))]
-    }
-    fn configure(&self, values: &[f64]) -> Result<Algorithm> {
-        crate::backend::check_settings(&SETTINGS, values)?;
-        Ok(Arc::new(Dmodx {
-            hq: values[0] != 0.,
-        }))
+        "DMOD adapted to X-Trans sensors: least-squares demodulation of both colour differences along the lines and over a 2-D window, and DMOD's roughness blend."
     }
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            halo: Some(if self.hq { HALO } else { FAST_HALO }),
-            // Twelve planes of the padded domain: 48 B per padded pixel, which
+            halo: Some(HALO),
+            // Eleven planes of the padded domain: 44 B per padded pixel, which
             // the halo makes a little more per pixel of a small tile.
             scratch_bytes_per_pixel: SCRATCH_BYTES_PER_PIXEL + 16,
             cfa: CfaKind::XTrans,
             device: Some(DeviceLayout {
                 // Per pixel: the mosaic (whose buffer later takes blue) and
                 // the RGB readback. Per padded pixel: the padded mosaic and
-                // seven planes at the FDC-X peak (two complex demodulated
-                // rows, the energy and four accumulators), five without it.
+                // five planes.
                 kernel: DeviceKernel::Dmodx,
-                bytes_per_pixel: 16 + self.padded_device_bytes(),
-                // The tables and one parameter block per carrier.
-                fixed_bytes: 4 * DeviceTables::LEN + 32 * DeviceTables::MAX_CARRIERS,
+                bytes_per_pixel: 16 + PADDED_DEVICE_BYTES,
+                // The tables and the parameter block.
+                fixed_bytes: 4 * DeviceTables::LEN + 32,
                 padding: Some(Padding {
                     border: PAD,
-                    bytes_per_pixel: self.padded_device_bytes(),
+                    bytes_per_pixel: PADDED_DEVICE_BYTES,
                 }),
             }),
             downsample: 1,
@@ -187,22 +135,17 @@ impl DemosaicAlgorithm for Dmodx {
     }
     fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         match input.pattern {
-            CfaPattern::XTrans(pattern) => run(&input.plane, pattern, self.hq),
-            CfaPattern::Bayer(_) => bail!("dmodx needs an X-Trans sensor"),
+            CfaPattern::XTrans(pattern) => run(&input.plane, pattern),
+            CfaPattern::Bayer(_) => bail!("DMOD's X-Trans form needs an X-Trans sensor"),
         }
     }
 }
 
-impl Dmodx {
-    /// Device bytes per pixel of the padded domain: float32 planes.
-    fn padded_device_bytes(&self) -> usize {
-        if self.hq { 32 } else { 24 }
-    }
-}
+/// Device bytes per pixel of the padded domain: six float32 planes.
+const PADDED_DEVICE_BYTES: usize = 24;
 
-/// Demosaic an X-Trans mosaic whose origin has layout `pattern`, with the
-/// FDC-X candidate when `hq`.
-pub fn run(mosaic: &Plane, pattern: XTransPattern, hq: bool) -> Result<RgbImage<Interpolation>> {
+/// Demosaic an X-Trans mosaic whose origin has layout `pattern`.
+pub fn run(mosaic: &Plane, pattern: XTransPattern) -> Result<RgbImage<Interpolation>> {
     let size = mosaic.size();
     ensure!(
         size.width >= PERIOD && size.height >= PERIOD,
@@ -210,11 +153,10 @@ pub fn run(mosaic: &Plane, pattern: XTransPattern, hq: bool) -> Result<RgbImage<
     );
     let t = Tables::new(pattern)?;
     let m = pad_mosaic(mosaic);
-    let dfd = hq.then(|| fdc_difference(&m, &t));
     let lines = demodulate_lines(&m, &t);
     let window = demodulate_window(&m, &t);
-    let [green, dr, db, share] = blend(&m, &t, &lines, &window, dfd.as_ref());
-    drop((lines, window, dfd));
+    let [green, dr, db, share] = blend(&m, &t, &lines, &window);
+    drop((lines, window));
     let differences = chroma_differences(&m, &t, &green, [&dr, &db], &share);
     drop((dr, db, share));
     let [red, green, blue] = assemble(&m, &t, &green, &differences, size);
@@ -232,18 +174,6 @@ struct Pair<const N: usize> {
     b: [f32; N],
 }
 
-/// A chroma carrier e^{2πi(ky·y + kx·x)/6} of the tile.
-struct Carrier {
-    ky: usize,
-    kx: usize,
-    /// 0 for C1 = R + B − 2G, 1 for C2 = R − B.
-    kind: usize,
-    /// 1/ρ, ρ the red mask's Fourier coefficient: C = Re(lowpass / ρ).
-    inv_rho: (f32, f32),
-    /// 2 Re(ρ e^{iφ}) at each tile phase [y][x]: the remodulation.
-    remod: [[f32; PERIOD]; PERIOD],
-}
-
 /// Everything that depends only on the layout, built in f64 and stored as f32.
 struct Tables {
     pattern: XTransPattern,
@@ -253,11 +183,6 @@ struct Tables {
     columns: [[Pair<TAPS>; PERIOD]; PERIOD],
     /// 2-D window filters [py][px], taps row by row.
     window: Box<[[Pair<AREA>; PERIOD]; PERIOD]>,
-    carriers: Vec<Carrier>,
-    /// e^{2πik/6} as (cos, sin).
-    unit: [(f32, f32); PERIOD],
-    lowpass: Vec<f32>,
-    energy: Vec<f32>,
     fill: Vec<f32>,
     smooth: Vec<f32>,
     /// Denominator of the normalised fill for red and blue at each phase [py][px].
@@ -279,8 +204,6 @@ impl Tables {
                 row[i] = pair;
             }
         }
-        let carriers = carriers(pattern);
-        ensure!(!carriers.is_empty(), "X-Trans tile without chroma carriers");
         let fill = triangle_taps(FILL);
         let fill_den = [RED, BLUE].map(|c| {
             std::array::from_fn(|py| {
@@ -303,13 +226,6 @@ impl Tables {
             rows,
             columns,
             window: window_filters(pattern)?,
-            carriers,
-            unit: std::array::from_fn(|k| {
-                let (sin, cos) = (2. * PI * k as f64 / PERIOD as f64).sin_cos();
-                (cos as f32, sin as f32)
-            }),
-            lowpass: gaussian_taps(SIGMA),
-            energy: gaussian_taps(ESIG),
             fill: to_f32(&fill),
             smooth: to_f32(&triangle_taps(SMOOTH)),
             fill_den,
@@ -326,42 +242,28 @@ fn to_f32(taps: &[f64]) -> Vec<f32> {
 }
 /// The layout tables flattened into one float32 array for a device kernel,
 /// built by the same f64 code as the CPU's. Offsets, in floats, are those of
-/// [`DeviceTables::LAYOUT`]; filters and carrier phases are indexed by tile
-/// phase [py][px] like the CPU's, carriers in the CPU's order.
+/// [`DeviceTables::LAYOUT`]; filters are indexed by tile phase [py][px] like
+/// the CPU's.
 pub struct DeviceTables {
     pub data: Vec<f32>,
-    /// The number of chroma carriers in use, at most [`Self::MAX_CARRIERS`].
-    pub carriers: usize,
 }
 impl DeviceTables {
     /// The mosaic padding on each side, as the CPU's.
     pub const PAD: usize = PAD;
-    /// The unique carriers of a 6x6 tile: 35 non-DC frequencies, 16 conjugate
-    /// pairs and three that are their own conjugates.
-    pub const MAX_CARRIERS: usize = 19;
-    /// Per carrier: ky, kx, kind, 1/ρ (re, im) and the 6x6 remodulation.
-    pub const CARRIER_STRIDE: usize = 5 + PERIOD * PERIOD;
-    const LOWPASS_TAPS: usize = 2 * (3. * SIGMA) as usize + 3;
-    const ENERGY_TAPS: usize = 2 * (3. * ESIG) as usize + 3;
     const PHASES: usize = PERIOD * PERIOD;
     const ROWS: usize = 0;
     const COLUMNS: usize = Self::ROWS + Self::PHASES * 2 * TAPS;
     const WINDOW: usize = Self::COLUMNS + Self::PHASES * 2 * TAPS;
     const FILL_DEN: usize = Self::WINDOW + Self::PHASES * 2 * AREA;
-    const LOWPASS: usize = Self::FILL_DEN + 2 * Self::PHASES;
-    const ENERGY: usize = Self::LOWPASS + Self::LOWPASS_TAPS;
-    const FILL: usize = Self::ENERGY + Self::ENERGY_TAPS;
+    const FILL: usize = Self::FILL_DEN + 2 * Self::PHASES;
     const SMOOTH: usize = Self::FILL + 2 * FILL + 1;
-    /// cos(2πk/6), then sin.
-    const UNIT: usize = Self::SMOOTH + 2 * SMOOTH + 1;
     /// The channel (0 red, 1 green, 2 blue) at each tile phase.
-    const CHANNEL: usize = Self::UNIT + 2 * PERIOD;
-    const CARRIERS: usize = Self::CHANNEL + Self::PHASES;
-    /// Floats in [`Self::data`], whatever the carrier count.
-    pub const LEN: usize = Self::CARRIERS + Self::MAX_CARRIERS * Self::CARRIER_STRIDE;
+    const CHANNEL: usize = Self::SMOOTH + 2 * SMOOTH + 1;
+    /// Floats in [`Self::data`].
+    pub const LEN: usize = Self::CHANNEL + Self::PHASES;
     /// Every offset and size a device kernel needs, by name: filters
     /// [py][px][r, b][taps]; fill denominators [r, b][py][px].
-    pub const LAYOUT: [(&'static str, usize); 18] = [
+    pub const LAYOUT: [(&'static str, usize); 11] = [
         ("PAD", PAD),
         ("TAPS", TAPS),
         ("AREA", AREA),
@@ -369,30 +271,14 @@ impl DeviceTables {
         ("COLUMNS", Self::COLUMNS),
         ("WINDOW", Self::WINDOW),
         ("FILL_DEN", Self::FILL_DEN),
-        ("LOWPASS", Self::LOWPASS),
-        ("LOWPASS_TAPS", Self::LOWPASS_TAPS),
-        ("ENERGY", Self::ENERGY),
-        ("ENERGY_TAPS", Self::ENERGY_TAPS),
         ("FILL", Self::FILL),
         ("FILL_TAPS", 2 * FILL + 1),
         ("SMOOTH", Self::SMOOTH),
-        ("UNIT", Self::UNIT),
         ("CHANNEL", Self::CHANNEL),
-        ("CARRIERS", Self::CARRIERS),
-        ("CARRIER_STRIDE", Self::CARRIER_STRIDE),
     ];
-    /// The offset of carrier `k`'s entry.
-    pub const fn carrier(k: usize) -> usize {
-        Self::CARRIERS + k * Self::CARRIER_STRIDE
-    }
     /// The tables of `pattern`.
     pub fn new(pattern: XTransPattern) -> Result<Self> {
         let t = Tables::new(pattern)?;
-        ensure!(
-            t.carriers.len() <= Self::MAX_CARRIERS,
-            "X-Trans tile with {} carriers",
-            t.carriers.len()
-        );
         let mut data = Vec::with_capacity(Self::LEN);
         for filters in [&t.rows, &t.columns] {
             for pair in filters.iter().flatten() {
@@ -403,40 +289,15 @@ impl DeviceTables {
             data.extend(pair.r.iter().chain(&pair.b));
         }
         data.extend(t.fill_den.iter().flatten().flatten());
-        for taps in [&t.lowpass, &t.energy, &t.fill, &t.smooth] {
+        for taps in [&t.fill, &t.smooth] {
             data.extend(taps);
         }
-        data.extend(t.unit.iter().map(|u| u.0));
-        data.extend(t.unit.iter().map(|u| u.1));
         data.extend((0..Self::PHASES).map(|i| pattern.channel(i % PERIOD, i / PERIOD) as f32));
-        ensure!(data.len() == Self::CARRIERS, "DMOD-X device table layout");
-        for c in &t.carriers {
-            data.extend([
-                c.ky as f32,
-                c.kx as f32,
-                c.kind as f32,
-                c.inv_rho.0,
-                c.inv_rho.1,
-            ]);
-            data.extend(c.remod.iter().flatten());
-        }
-        data.resize(Self::LEN, 0.);
-        Ok(Self {
-            data,
-            carriers: t.carriers.len(),
-        })
+        ensure!(data.len() == Self::LEN, "DMOD-X device table layout");
+        Ok(Self { data })
     }
 }
 
-/// Normalised Gaussian of `sigma` over radius int(3σ) + 1.
-fn gaussian_taps(sigma: f64) -> Vec<f32> {
-    let r = (3. * sigma) as isize + 1;
-    let k: Vec<f64> = (-r..=r)
-        .map(|u| (-0.5 * (u as f64 / sigma).powi(2)).exp())
-        .collect();
-    let sum: f64 = k.iter().sum();
-    k.iter().map(|v| (v / sum) as f32).collect()
-}
 /// Normalised triangle 1, 2, .., radius + 1, .., 2, 1.
 fn triangle_taps(radius: usize) -> Vec<f64> {
     let k: Vec<f64> = (0..=2 * radius)
@@ -565,56 +426,6 @@ fn solve<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Result<[f64; 
     Ok(x)
 }
 
-/// The unique chroma carriers of the tile, read off the 6x6 DFT of its red and
-/// blue masks: one of each conjugate pair, scanned in (ky, kx) order, DC and
-/// (numerically) empty frequencies skipped. A carrier is C1 when the red and
-/// blue coefficients agree (Re(ρ_R·conj ρ_B) > 0), C2 when they oppose.
-fn carriers(pattern: XTransPattern) -> Vec<Carrier> {
-    let phase = |k: usize| 2. * PI * (k % PERIOD) as f64 / PERIOD as f64;
-    let coefficient = |c: usize, ky: usize, kx: usize| {
-        let (mut re, mut im) = (0f64, 0f64);
-        for y in 0..PERIOD {
-            for x in 0..PERIOD {
-                if pattern.channel(x, y) == c {
-                    let (sin, cos) = phase(ky * y + kx * x).sin_cos();
-                    re += cos;
-                    im -= sin;
-                }
-            }
-        }
-        let n = (PERIOD * PERIOD) as f64;
-        (re / n, im / n)
-    };
-    let mut seen = [[false; PERIOD]; PERIOD];
-    let mut out = Vec::new();
-    for ky in 0..PERIOD {
-        for kx in 0..PERIOD {
-            let rho = coefficient(RED, ky, kx);
-            if (ky, kx) == (0, 0) || seen[ky][kx] || rho.0.hypot(rho.1) < 1e-12 {
-                continue;
-            }
-            seen[ky][kx] = true;
-            seen[(PERIOD - ky) % PERIOD][(PERIOD - kx) % PERIOD] = true;
-            let blue = coefficient(BLUE, ky, kx);
-            let kind = usize::from(rho.0 * blue.0 + rho.1 * blue.1 <= 0.);
-            let norm = rho.0 * rho.0 + rho.1 * rho.1;
-            out.push(Carrier {
-                ky,
-                kx,
-                kind,
-                inv_rho: ((rho.0 / norm) as f32, (-rho.1 / norm) as f32),
-                remod: std::array::from_fn(|y| {
-                    std::array::from_fn(|x| {
-                        let (sin, cos) = phase(ky * y + kx * x).sin_cos();
-                        (2. * (rho.0 * cos - rho.1 * sin)) as f32
-                    })
-                }),
-            });
-        }
-    }
-    out
-}
-
 /// A float32 plane of the padded domain, row-major.
 struct Grid {
     width: usize,
@@ -703,86 +514,6 @@ fn pad_mosaic(mosaic: &Plane) -> Grid {
     m
 }
 
-/// Row `y` of every carrier's demodulated band, Gaussian(σ 2)(m·e^{−ik·x}),
-/// as (re, im): down the columns with the row phase e^{−i ky y} (once per
-/// distinct ky), then along the row with e^{−i kx x}.
-fn demodulated(m: &Grid, y: usize, t: &Tables) -> Vec<[Vec<f32>; 2]> {
-    let w = m.width;
-    let r = (t.lowpass.len() / 2) as isize;
-    let mut vertical: [Option<[Vec<f32>; 2]>; PERIOD] = Default::default();
-    t.carriers
-        .iter()
-        .map(|c| {
-            let [vr, vi] = vertical[c.ky].get_or_insert_with(|| {
-                let (mut re, mut im) = (vec![0f32; w], vec![0f32; w]);
-                for (k, g) in t.lowpass.iter().enumerate() {
-                    let sy = reflect(y as isize + k as isize - r, m.height);
-                    let (cos, sin) = t.unit[(c.ky * sy) % PERIOD];
-                    let (a, b) = (g * cos, -g * sin);
-                    for ((re, im), s) in re.iter_mut().zip(im.iter_mut()).zip(m.row(sy)) {
-                        *re += a * s;
-                        *im += b * s;
-                    }
-                }
-                [re, im]
-            });
-            // V·e^{−i kx x} = (vr cos + vi sin) + i (vi cos − vr sin).
-            let phases: [(f32, f32); PERIOD] = std::array::from_fn(|x| t.unit[(c.kx * x) % PERIOD]);
-            let (pr, pi): (Vec<f32>, Vec<f32>) = vr
-                .iter()
-                .zip(vi.iter())
-                .zip(phases.iter().cycle())
-                .map(|((&a, &b), &(cos, sin))| (a * cos + b * sin, b * cos - a * sin))
-                .unzip();
-            let (mut re, mut im) = (vec![0f32; w], vec![0f32; w]);
-            correlate(&extended(&pr, r as usize), &t.lowpass, &mut re);
-            correlate(&extended(&pi, r as usize), &t.lowpass, &mut im);
-            [re, im]
-        })
-        .collect()
-}
-
-/// FDC-X's colour difference m − G: each carrier demodulated on its own, the
-/// carriers of one chroma blended by inverse local energy, G = m − (the
-/// remodulated chroma) − 2·C1/9.
-fn fdc_difference(m: &Grid, t: &Tables) -> Grid {
-    let (w, h) = (m.width, m.height);
-    let n = t.carriers.len();
-    let re = t.energy.len() / 2;
-    // Pass 1: |band|², smoothed along the rows; carrier k at columns k·w.. of a row.
-    let [energy] = grids(n * w, h, |y, [row]| {
-        for ([lr, li], out) in demodulated(m, y, t).iter().zip(row.chunks_mut(w)) {
-            let e: Vec<f32> = lr.iter().zip(li).map(|(a, b)| a * a + b * b).collect();
-            correlate(&extended(&e, re), &t.energy, out);
-        }
-    });
-    // Pass 2: smoothed down the columns, weights, chroma, remodulation.
-    let [dfd] = grids(w, h, |y, [row]| {
-        let bands = demodulated(m, y, t);
-        let mut e = vec![0f32; n * w];
-        correlate_rows(&energy, y, &t.energy, &mut e);
-        let remod: Vec<&[f32; PERIOD]> = t.carriers.iter().map(|c| &c.remod[y % PERIOD]).collect();
-        for (x, out) in row.iter_mut().enumerate() {
-            let mut sums = [(0f32, 0f32); 2];
-            for (k, (c, [lr, li])) in t.carriers.iter().zip(&bands).enumerate() {
-                let weight = 1. / (e[k * w + x] + FDC_EPS);
-                let estimate = lr[x] * c.inv_rho.0 - li[x] * c.inv_rho.1;
-                sums[c.kind].0 += weight * estimate;
-                sums[c.kind].1 += weight;
-            }
-            let chroma = sums.map(|(s, total)| if total > 0. { s / total } else { 0. });
-            let modulated: f32 = t
-                .carriers
-                .iter()
-                .zip(&remod)
-                .map(|(c, r)| r[x % PERIOD] * chroma[c.kind])
-                .sum();
-            *out = modulated + 2. * chroma[0] / 9.;
-        }
-    });
-    dfd
-}
-
 /// The four 1-D Δ planes: ΔR, ΔB along the rows, then down the columns.
 fn demodulate_lines(m: &Grid, t: &Tables) -> [Grid; 4] {
     let (w, h) = (m.width, m.height);
@@ -860,17 +591,11 @@ fn variation(rows: &[Vec<f32>; 3], x: usize) -> f32 {
     total / 2.
 }
 
-/// The roughness blend of the green candidates (sides N, S, W, E, the 2-D
-/// window, FDC-X when `dfd` is given) with w ∝ ((z_min + ε)/(z + ε))²,
+/// The roughness blend of the green candidates (sides N, S, W, E and the 2-D
+/// window) with w ∝ ((z_min + ε)/(z + ε))²,
 /// normalised. Returns the green (measured at green sites), the sides'
 /// weighted R − G and B − G and the sides' share of the weight.
-fn blend(
-    m: &Grid,
-    t: &Tables,
-    lines: &[Grid; 4],
-    window: &[Grid; 2],
-    dfd: Option<&Grid>,
-) -> [Grid; 4] {
+fn blend(m: &Grid, t: &Tables, lines: &[Grid; 4], window: &[Grid; 2]) -> [Grid; 4] {
     let [dr_h, db_h, dr_v, db_v] = lines;
     let reach = SPAN + 1;
     grids(m.width, m.height, |y, [green, dr, db, share]| {
@@ -882,7 +607,7 @@ fn blend(
                 .collect::<Vec<_>>()
         });
         let rows3 = |g: &Grid| [-1, 0, 1].map(|d| extended(g.row_at(yi + d), 1));
-        let (wr, wb, fd) = (rows3(&window[0]), rows3(&window[1]), dfd.map(rows3));
+        let (wr, wb) = (rows3(&window[0]), rows3(&window[1]));
         let channels = t.channels(y);
         let pixels = green
             .iter_mut()
@@ -895,8 +620,8 @@ fn blend(
             let channel = channels[x % PERIOD];
             let own = usize::from(channel == BLUE);
             // Per candidate: (R − G, B − G) estimates and roughness.
-            let mut est = [[0f32; 2]; 6];
-            let mut z = [0f32; 6];
+            let mut est = [[0f32; 2]; 5];
+            let mut z = [0f32; 5];
             for (d, &(vertical, sign)) in SIDES.iter().enumerate() {
                 for colour in 0..2 {
                     let (e, rough) = if vertical {
@@ -913,18 +638,9 @@ fn blend(
             }
             est[4] = [wr[1][x + 1], wb[1][x + 1]];
             z[4] = Z2D * (variation(&wr, x) + variation(&wb, x));
-            let n = match &fd {
-                Some(fd) => {
-                    est[5] = [fd[1][x + 1]; 2];
-                    z[5] = ZFDC * variation(fd, x);
-                    6
-                }
-                None => 5,
-            };
-            let (est, z) = (&est[..n], &z[..n]);
             let zmin = z.iter().copied().fold(f32::INFINITY, f32::min);
-            let mut w = [0f32; 6];
-            for (w, z) in w.iter_mut().zip(z) {
+            let mut w = [0f32; 5];
+            for (w, z) in w.iter_mut().zip(&z) {
                 let ratio = (zmin + EPS) / (z + EPS);
                 *w = ratio * ratio;
             }
@@ -933,17 +649,17 @@ fn blend(
             *green = if channel == GREEN {
                 mv
             } else {
-                w.iter().zip(est).map(|(w, e)| w * (mv - e[own])).sum()
+                w.iter().zip(&est).map(|(w, e)| w * (mv - e[own])).sum()
             };
-            *dr = w[..4].iter().zip(est).map(|(w, e)| w * e[0]).sum();
-            *db = w[..4].iter().zip(est).map(|(w, e)| w * e[1]).sum();
+            *dr = w[..4].iter().zip(&est).map(|(w, e)| w * e[0]).sum();
+            *db = w[..4].iter().zip(&est).map(|(w, e)| w * e[1]).sum();
             *share = w[..4].iter().sum();
         }
     })
 }
 
 /// R − G and B − G before smoothing: the sides' directional estimate plus the
-/// extra candidates' share of the normalised triangle fill (radius 2) of the
+/// 2-D candidate's share of the normalised triangle fill (radius 2) of the
 /// exact differences; the exact difference itself at the own photosites.
 fn chroma_differences(
     m: &Grid,
@@ -1102,24 +818,5 @@ mod tests {
                 -0.004_905_287_390_154_57,
             ],
         );
-    }
-    #[test]
-    fn the_tile_has_four_c1_and_two_c2_carriers() {
-        let carriers = carriers(XTransPattern::from_name(FUJI).unwrap());
-        let found: Vec<_> = carriers.iter().map(|c| (c.ky, c.kx, c.kind)).collect();
-        assert_eq!(
-            found,
-            [
-                (0, 2, 0),
-                (1, 3, 1),
-                (2, 0, 0),
-                (2, 2, 0),
-                (2, 4, 0),
-                (3, 1, 1)
-            ]
-        );
-        // ρ(0, 2) = −0.0278 − 0.0481i: 1/ρ = −9 + 15.59i.
-        let (re, im) = carriers[0].inv_rho;
-        assert!((re + 9.).abs() < 1e-4 && (im - 15.588_457).abs() < 1e-4);
     }
 }

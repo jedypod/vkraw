@@ -1,4 +1,4 @@
-// DMODX (vkraw_core::algorithms::dmodx) on the padded domain, with the CPU's
+// DMOD for X-Trans (vkraw_core::algorithms::dmodx) on the padded domain, with the CPU's
 // tables, constants, summation order and borders: the padded mosaic
 // (phase-preserving reflection), the blend (the six Δ planes recomputed from
 // a shared mosaic tile rather than stored), the chroma differences with the
@@ -9,13 +9,12 @@
 // The sides' R − G and B − G, then the chroma differences in place.
 @group(0) @binding(4) var<storage,read_write> dr:array<f32>;
 @group(0) @binding(6) var<storage,read_write> db:array<f32>;
-// The FDC-X difference; the red output after the blend.
-@group(0) @binding(5) var<storage,read_write> dfd:array<f32>;
+// The red output.
+@group(0) @binding(5) var<storage,read_write> red:array<f32>;
 // The sides' share of the blend; the green output after the chroma pass.
 @group(0) @binding(7) var<storage,read_write> share:array<f32>;
 const EPS:f32 = 1e-6;
 const Z2D:f32 = 4.;
-const ZFDC:f32 = 1.;
 const SIDE = array<f32,5>(5./15., 4./15., 3./15., 2./15., 1./15.);
 const WIN:i32 = 3;
 const REACH:i32 = 5;
@@ -135,7 +134,7 @@ fn blend(@builtin(global_invocation_id) id:vec3<u32>,
     let ch=channel(phase_x(x),phase_y(y));
     let mv=t(vec2(lx,ly)+vec2(HALO));
     // Per candidate: (R − G, B − G) and roughness. Sides N, S, W, E.
-    var est:array<vec2<f32>,6>; var z:array<f32,6>;
+    var est:array<vec2<f32>,5>; var z:array<f32,5>;
     for(var d=0;d<4;d++) {
         let sign=select(1,-1,(d&1)==0);
         var run:array<vec2<f32>,2>;
@@ -151,28 +150,18 @@ fn blend(@builtin(global_invocation_id) id:vec3<u32>,
     }
     est[4]=vec2(wr[4],wb[4]);
     z[4]=Z2D*(variation(&wr)+variation(&wb));
-    var n=5;
-    if params.carriers!=0u {
-        var fd:array<f32,9>;
-        for(var k=0;k<9;k++) {
-            fd[k]=dfd[at(reflect(x+k%3-1,w),reflect(y+k/3-1,h))];
-        }
-        est[5]=vec2(fd[4]);
-        z[5]=ZFDC*variation(&fd);
-        n=6;
-    }
     var zmin=z[0];
-    for(var k=1;k<n;k++) {zmin=min(zmin,z[k]);}
-    var weight:array<f32,6>;
+    for(var k=1;k<5;k++) {zmin=min(zmin,z[k]);}
+    var weight:array<f32,5>;
     var total=0.;
-    for(var k=0;k<n;k++) {
+    for(var k=0;k<5;k++) {
         let ratio=(zmin+EPS)/(z[k]+EPS);
         weight[k]=ratio*ratio;
         total+=weight[k];
     }
     let own=select(0,1,ch==BLUE);
     var g=0.; var r=0.; var b=0.; var s=0.;
-    for(var k=0;k<n;k++) {
+    for(var k=0;k<5;k++) {
         let wk=weight[k]/total;
         g+=wk*(mv-est[k][own]);
         if k<4 {r+=wk*est[k].x; b+=wk*est[k].y; s+=wk;}
@@ -227,8 +216,8 @@ fn chroma(@builtin(global_invocation_id) id:vec3<u32>,
 }
 
 // One thread per output pixel: R = G + the 3x3 triangle of R − G, likewise B,
-// with the measured samples kept; red, green and blue go to the dfd, share
-// and raw buffers, free by now, at the frame's own indices.
+// with the measured samples kept; red, green and blue go to the red, share
+// and raw buffers, the last two free by now, at the frame's own indices.
 @compute @workgroup_size(16,16)
 fn assemble(@builtin(global_invocation_id) id:vec3<u32>) {
     if id.x>=params.width || id.y>=params.height {return;}
@@ -246,7 +235,7 @@ fn assemble(@builtin(global_invocation_id) id:vec3<u32>) {
     let ch=channel(phase_x(x),phase_y(y));
     let i=at(x,y); let o=id.y*params.width+id.x;
     let g=green[i]; let m=mosaic[i];
-    dfd[o]=select(g+smoothed.x,m,ch==RED);
+    red[o]=select(g+smoothed.x,m,ch==RED);
     share[o]=g;
     raw[o]=select(g+smoothed.y,m,ch==BLUE);
 }
