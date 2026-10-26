@@ -791,7 +791,11 @@ fn decode_frame(
     let mut frame = pool.install(|| {
         raw::decode(
             input,
-            options.cfa != Some(develop::CfaMode::Raw),
+            if options.cfa == Some(develop::CfaMode::Raw) {
+                raw::Normalize::RawCodes
+            } else {
+                raw::Normalize::Yes
+            },
             options.orient,
         )
     })?;

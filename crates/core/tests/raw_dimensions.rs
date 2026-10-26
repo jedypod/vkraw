@@ -7,7 +7,7 @@ use vkraw_core::{image::OrientOptions, raw};
 fn decode(path: &Path) -> anyhow::Result<raw::Decoded> {
     raw::decode(
         path,
-        true,
+        raw::Normalize::Yes,
         OrientOptions {
             ignore_metadata: true,
         },

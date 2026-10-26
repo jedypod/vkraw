@@ -28,9 +28,19 @@ fn raw_ifd(reader: &mut (impl Read + Seek)) -> Result<Option<Rc<IFD>>> {
 }
 
 pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Size>> {
-    let Some(ifd) = raw_ifd(reader)? else {
-        return Ok(None);
-    };
+    match raw_ifd(reader)? {
+        Some(ifd) => ifd_size(&ifd),
+        None => Ok(None),
+    }
+}
+
+/// The CFA kind of a DNG's raw IFD ([`ifd_cfa`]).
+pub(super) fn probe_cfa(reader: &mut (impl Read + Seek)) -> Result<Option<CfaKind>> {
+    Ok(raw_ifd(reader)?.map(|ifd| ifd_cfa(&ifd)))
+}
+
+/// The ImageWidth and ImageLength of a raw IFD, when it has both.
+pub(super) fn ifd_size(ifd: &IFD) -> Result<Option<Size>> {
     match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
         (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
             Ok(Some(Size::new(w.force_usize(0), h.force_usize(0))?))
@@ -39,20 +49,17 @@ pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Size>> {
     }
 }
 
-/// The CFA kind from the raw IFD's CFARepeatPatternDim: 6x6 is X-Trans, anything
+/// The CFA kind from a raw IFD's CFARepeatPatternDim: 6x6 is X-Trans, anything
 /// else (2x2, or none for linear sources) counts as Bayer.
-pub(super) fn probe_cfa(reader: &mut (impl Read + Seek)) -> Result<Option<CfaKind>> {
-    let Some(ifd) = raw_ifd(reader)? else {
-        return Ok(None);
-    };
+pub(super) fn ifd_cfa(ifd: &IFD) -> CfaKind {
     let xtrans = ifd
         .get_entry(33421u16)
         .is_some_and(|dim| dim.count() == 2 && dim.force_usize(0) == 6 && dim.force_usize(1) == 6);
-    Ok(Some(if xtrans {
+    if xtrans {
         CfaKind::XTrans
     } else {
         CfaKind::Bayer
-    }))
+    }
 }
 
 #[cfg(test)]

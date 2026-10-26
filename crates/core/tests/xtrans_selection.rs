@@ -252,7 +252,7 @@ fn xtrans_cfa_exports_record_the_36_letter_pattern() {
         hot_pixels: Some(Default::default()),
         ..Default::default()
     };
-    let raw = raw::load_with(&path, false).unwrap();
+    let raw = raw::load_with(&path, raw::Normalize::RawCodes).unwrap();
     let pattern = raw.mosaic.pattern;
     let frame = develop::develop_cpu(raw, &options).unwrap();
     let DevelopedPixels::Cfa {

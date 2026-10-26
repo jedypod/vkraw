@@ -91,13 +91,10 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
     }
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
-    if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? {
-        match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
-            (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
-                return Ok(Some(Size::new(w.force_usize(0), h.force_usize(0))?));
-            }
-            _ => {}
-        }
+    if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)?
+        && let Some(size) = dng_probe::ifd_size(&ifd)?
+    {
+        return Ok(Some(size));
     }
     dimensions::probe(&source, decoder.format_hint())
 }
@@ -118,24 +115,21 @@ pub fn probe_cfa(path: &Path) -> Result<CfaKind> {
     }
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
-    let xtrans = if decoder.format_hint() == FormatHint::RAF {
-        let meta = decoder.raw_metadata(&source, &RawDecodeParams::default())?;
-        rawler::global_loader()
-            .get_cameras()
-            .values()
-            .any(|camera| {
-                camera.clean_make == meta.make
-                    && camera.clean_model == meta.model
-                    && camera.cfa.width == 6
-                    && camera.cfa.height == 6
-            })
-    } else {
-        let raw = decoder.ifd(WellKnownIFD::Raw)?;
-        let dim = raw.as_ref().and_then(|ifd| ifd.get_entry(33421u16));
-        dim.is_some_and(|dim| {
-            dim.count() == 2 && dim.force_usize(0) == 6 && dim.force_usize(1) == 6
-        })
-    };
+    if decoder.format_hint() != FormatHint::RAF {
+        return Ok(decoder
+            .ifd(WellKnownIFD::Raw)?
+            .map_or(CfaKind::Bayer, |ifd| dng_probe::ifd_cfa(&ifd)));
+    }
+    let meta = decoder.raw_metadata(&source, &RawDecodeParams::default())?;
+    let xtrans = rawler::global_loader()
+        .get_cameras()
+        .values()
+        .any(|camera| {
+            camera.clean_make == meta.make
+                && camera.clean_model == meta.model
+                && camera.cfa.width == 6
+                && camera.cfa.height == 6
+        });
     Ok(if xtrans {
         CfaKind::XTrans
     } else {
@@ -157,14 +151,22 @@ fn numbers(v: &Value) -> Option<Vec<f64>> {
 const TAGS: &[u16] = &[
     50715, 50716, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50778, 50779, 50964, 50965,
 ];
-pub fn load(path: &Path) -> Result<RawFrame> {
-    load_with(path, true)
+/// How decoding scales the samples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Normalize {
+    /// Black subtracted and divided by white minus black, so a clipped site
+    /// reads 1.
+    Yes,
+    /// The decoder's raw sensor values without black subtraction, divided by
+    /// the largest white level so they are floats in [0, 1] rather than
+    /// integer codes; clipping margins are still normalized.
+    RawCodes,
 }
-/// With `normalize` false the mosaic keeps the decoder's raw sensor values
-/// without black subtraction, divided by the largest white level so they are
-/// floats in [0, 1] rather than integer codes; clipping margins are still
-/// normalized.
-pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
+pub fn load(path: &Path) -> Result<RawFrame> {
+    load_with(path, Normalize::Yes)
+}
+/// A CFA frame decoded with `normalize`.
+pub fn load_with(path: &Path, normalize: Normalize) -> Result<RawFrame> {
     match decode(path, normalize, OrientOptions::default())? {
         Decoded::Cfa(frame) => Ok(frame),
         Decoded::Rgb(_) => bail!("unsupported multichannel sensor"),
@@ -174,7 +176,7 @@ pub fn load_with(path: &Path, normalize: bool) -> Result<RawFrame> {
 /// normalized the same way, with one black and white level per channel.
 /// The frame is written in the orientation `orient` resolves from the
 /// recorded one, in the same pass that normalizes it.
-pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Decoded> {
+pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
     let raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
@@ -194,14 +196,8 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
     let mut metadata = camera_metadata(decoder.as_ref(), &raw)?;
     let source_orientation = orientation(decoder.as_ref(), &source, &raw, &mut metadata)?;
     let applied = orient.resolve(source_orientation);
+    let white_level = validate_levels(&raw, size, 1)?;
     let black = &raw.blacklevel;
-    ensure!(
-        black.cpp == 1
-            && black.width > 0
-            && black.height > 0
-            && black.levels.len() == black.width * black.height,
-        "invalid black-level pattern"
-    );
     let levels = &raw.whitelevel.0;
     let white = match (levels.len(), pattern) {
         (1, _) => White::Channel([levels[0] as f32; 3]),
@@ -229,32 +225,19 @@ pub fn decode(path: &Path, normalize: bool, orient: OrientOptions) -> Result<Dec
         dh: dh.map(Vec::as_slice),
         dv: dv.map(Vec::as_slice),
     };
-    let length = match &raw.data {
-        RawImageData::Integer(v) => v.len(),
-        RawImageData::Float(v) => v.len(),
-    };
-    ensure!(length == size.pixels(), "decoded sample count mismatch");
     // Compute black extrema and clipping margins together, before allocating
     // the mosaic. Repeating levels need only one joint black/CFA period when
     // there are no per-row/per-column deltas.
     let statistics = normalization.statistics()?;
-    let white_level = raw.whitelevel.0.iter().copied().max().unwrap() as f32;
-    let scale = white_level - statistics.max_black;
-    ensure!(
-        scale.is_finite() && scale > 0. && white_level > 0.,
-        "invalid normalization scale"
-    );
+    let scale = checked_scale(white_level, statistics.max_black)?;
     // Everything after normalize works in output orientation: the samples are
     // gathered in it, and the sensor-space geometry is transformed with them.
     let plane = match (&raw.data, normalize) {
-        (RawImageData::Integer(v), true) => normalization.apply(size, v, scale, applied),
-        (RawImageData::Float(v), true) => normalization.apply(size, v, scale, applied),
-        (RawImageData::Integer(v), false) => Plane::from_fn_oriented(size, applied, |x, y| {
-            v[y * size.width + x] as f32 / white_level
+        (RawImageData::Integer(v), Normalize::Yes) => normalization.apply(size, v, scale, applied),
+        (RawImageData::Float(v), Normalize::Yes) => normalization.apply(size, v, scale, applied),
+        (data, Normalize::RawCodes) => Plane::from_fn_oriented(size, applied, |x, y| {
+            sample(data, y * size.width + x) / white_level
         }),
-        (RawImageData::Float(v), false) => {
-            Plane::from_fn_oriented(size, applied, |x, y| v[y * size.width + x] / white_level)
-        }
     };
     let clipping = statistics.margins.map(|v| v / scale);
     Ok(Decoded::Cfa(RawFrame {
@@ -284,32 +267,67 @@ fn cfa_pattern(cfa: &rawler::CFA) -> Result<CfaPattern> {
         _ => bail!("unsupported CFA: {}", cfa.name),
     })
 }
-fn decode_rgb(
-    source: &RawSource,
-    decoder: &dyn Decoder,
-    raw: &rawler::RawImage,
-    normalize: bool,
-    orient: OrientOptions,
-) -> Result<RgbFrame> {
-    let (size, active, crop) = areas(raw)?;
-    let mut metadata = camera_metadata(decoder, raw)?;
+/// Checks shared by CFA and RGB sources: a black-level pattern of `cpp`
+/// channels, `cpp` decoded samples per site and at least one white level.
+/// Returns the largest white level.
+fn validate_levels(raw: &rawler::RawImage, size: Size, cpp: usize) -> Result<f32> {
     let black = &raw.blacklevel;
     ensure!(
-        black.cpp == 3
+        black.cpp == cpp
             && black.width > 0
             && black.height > 0
-            && black.levels.len() == black.width * black.height * 3,
+            && black.levels.len() == black.width * black.height * cpp,
         "invalid black-level pattern"
-    );
-    ensure!(
-        [1, 3].contains(&raw.whitelevel.0.len()),
-        "unsupported white-level count"
     );
     let length = match &raw.data {
         RawImageData::Integer(v) => v.len(),
         RawImageData::Float(v) => v.len(),
     };
-    ensure!(length == size.pixels() * 3, "decoded sample count mismatch");
+    ensure!(
+        length == size.pixels() * cpp,
+        "decoded sample count mismatch"
+    );
+    let white_level = raw
+        .whitelevel
+        .0
+        .iter()
+        .copied()
+        .max()
+        .context("unsupported white-level count")?;
+    Ok(white_level as f32)
+}
+/// `white_level − black`, the divisor that maps black to 0 and white to 1,
+/// when it is positive and finite.
+fn checked_scale(white_level: f32, black: f32) -> Result<f32> {
+    let scale = white_level - black;
+    ensure!(
+        scale.is_finite() && scale > 0. && white_level > 0.,
+        "invalid normalization scale"
+    );
+    Ok(scale)
+}
+/// Decoded sample `i` as a float.
+fn sample(data: &RawImageData, i: usize) -> f32 {
+    match data {
+        RawImageData::Integer(v) => v[i] as f32,
+        RawImageData::Float(v) => v[i],
+    }
+}
+fn decode_rgb(
+    source: &RawSource,
+    decoder: &dyn Decoder,
+    raw: &rawler::RawImage,
+    normalize: Normalize,
+    orient: OrientOptions,
+) -> Result<RgbFrame> {
+    let (size, active, crop) = areas(raw)?;
+    let mut metadata = camera_metadata(decoder, raw)?;
+    let white_level = validate_levels(raw, size, 3)?;
+    ensure!(
+        [1, 3].contains(&raw.whitelevel.0.len()),
+        "unsupported white-level count"
+    );
+    let black = &raw.blacklevel;
     let black_at = |x: usize, y: usize, c: usize| {
         let bx = (x + black.width - active.x % black.width) % black.width;
         let by = (y + black.height - active.y % black.height) % black.height;
@@ -320,29 +338,18 @@ fn decode_rgb(
         .iter()
         .map(|v| v.as_f32())
         .fold(f32::NEG_INFINITY, f32::max);
-    let white_level = raw.whitelevel.0.iter().copied().max().unwrap() as f32;
-    let scale = if normalize {
-        white_level - max_black
-    } else {
-        white_level
-    };
-    ensure!(
-        scale.is_finite() && scale > 0. && white_level > 0.,
-        "invalid normalization scale"
-    );
-    let sample = |i: usize| match &raw.data {
-        RawImageData::Integer(v) => v[i] as f32,
-        RawImageData::Float(v) => v[i],
+    let scale = match normalize {
+        Normalize::Yes => checked_scale(white_level, max_black)?,
+        Normalize::RawCodes => checked_scale(white_level, 0.)?,
     };
     let source_orientation = orientation(decoder, source, raw, &mut metadata)?;
     let applied = orient.resolve(source_orientation);
     let planes = std::array::from_fn(|c| {
         Plane::from_fn_oriented(size, applied, |x, y| {
-            let v = sample((y * size.width + x) * 3 + c);
-            if normalize {
-                normalize_sample(v, black_at(x, y, c), scale)
-            } else {
-                v / scale
+            let v = sample(&raw.data, (y * size.width + x) * 3 + c);
+            match normalize {
+                Normalize::Yes => normalize_sample(v, black_at(x, y, c), scale),
+                Normalize::RawCodes => v / scale,
             }
         })
     });
@@ -482,6 +489,8 @@ enum White {
     Channel([f32; 3]),
     Site([f32; 4]),
 }
+/// Black statistics over fewer sites than this are gathered on one thread.
+const SERIAL_SITES: usize = 4096;
 /// Black levels are anchored at the active-area origin, while white levels
 /// and channel identities are anchored at the sensor's CFA origin.
 struct Normalization<'a> {
@@ -561,7 +570,7 @@ impl Normalization<'_> {
             s
         };
         let rows = self.active.y..self.active.y + height;
-        let stats = if width.saturating_mul(height) < 4096 {
+        let stats = if width.saturating_mul(height) < SERIAL_SITES {
             rows.map(row)
                 .fold(BlackStatistics::empty(), BlackStatistics::combine)
         } else {

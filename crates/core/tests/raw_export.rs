@@ -333,7 +333,7 @@ fn cfa_mode_one_scales_raw_values_by_white_level_and_mode_four_applies_the_gamut
     let source = dir.path().join("fixture.DNG");
     std::fs::write(&source, dng::fixture()).unwrap();
     let normalized = raw::load(&source).unwrap();
-    let raw_frame = raw::load_with(&source, false).unwrap();
+    let raw_frame = raw::load_with(&source, raw::Normalize::RawCodes).unwrap();
     let (scale, black) = {
         // Raw and normalized samples are related by one affine map per frame.
         let (a, b) = (raw_frame.mosaic.samples(), normalized.mosaic.samples());

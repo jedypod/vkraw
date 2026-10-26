@@ -20,7 +20,7 @@ const IGNORE: OrientOptions = OrientOptions {
 };
 
 fn load(path: &std::path::Path, orient: OrientOptions) -> raw::RawFrame {
-    match raw::decode(path, true, orient).unwrap() {
+    match raw::decode(path, raw::Normalize::Yes, orient).unwrap() {
         raw::Decoded::Cfa(frame) => frame,
         raw::Decoded::Rgb(_) => panic!("Bayer fixture"),
     }
