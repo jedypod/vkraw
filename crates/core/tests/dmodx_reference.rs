@@ -2,9 +2,18 @@
 //! through tests/reference/generate_dmodx.py, not this port.
 use std::collections::HashMap;
 use vkraw_core::{
-    algorithms::dmodx,
-    image::{Interpolation, Plane, RgbImage, Size, XTransPattern},
+    algorithms::DMODX,
+    backend::DemosaicAlgorithm,
+    image::{CfaImage, Interpolation, Plane, RgbImage, Size, XTransPattern},
 };
+
+/// DMOD-X through its registered algorithm.
+fn run(mosaic: &Plane, pattern: XTransPattern) -> anyhow::Result<RgbImage<Interpolation>> {
+    DMODX.run_cpu(&CfaImage::new(mosaic.clone(), pattern)?)
+}
+fn halo() -> usize {
+    DMODX.descriptor().halo.unwrap()
+}
 
 const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
 
@@ -35,7 +44,7 @@ fn dmodx_matches_the_python_reference_in_every_layout() {
         let (w, h, x, y) = (dims[0], dims[1], dims[2], dims[3]);
         let output = images
             .entry((cells[0].to_string(), w, h))
-            .or_insert_with(|| dmodx::run(&quadratic(w, h), pattern).unwrap());
+            .or_insert_with(|| run(&quadratic(w, h), pattern).unwrap());
         for (actual, expected) in output.get(x, y).into_iter().zip(&cells[5..]) {
             let expected: f32 = expected.parse().unwrap();
             let entry = worst.entry(cells[0].to_string()).or_default();
@@ -67,7 +76,7 @@ fn dmodx_keeps_flat_colour_exact_in_every_layout() {
             let mosaic = Plane::from_fn(Size::new(w, h).unwrap(), |x, y| {
                 colour[pattern.channel(x, y)]
             });
-            let output = dmodx::run(&mosaic, pattern).unwrap();
+            let output = run(&mosaic, pattern).unwrap();
             output.ensure_finite().unwrap();
             for y in 0..h {
                 for x in 0..w {
@@ -90,7 +99,7 @@ fn dmodx_keeps_flat_colour_exact_in_every_layout() {
 fn dmodx_keeps_measured_samples() {
     for pattern in layouts() {
         let mosaic = quadratic(41, 29);
-        let output = dmodx::run(&mosaic, pattern).unwrap();
+        let output = run(&mosaic, pattern).unwrap();
         for y in 0..29 {
             for x in 0..41 {
                 let c = pattern.channel(x, y);
@@ -105,16 +114,16 @@ fn dmodx_crops_equal_the_full_image_away_from_their_borders() {
     let fuji = XTransPattern::from_name(FUJI).unwrap();
     let (w, h) = (96, 88);
     let full_mosaic = quadratic(w, h);
-    let full = dmodx::run(&full_mosaic, fuji).unwrap();
+    let full = run(&full_mosaic, fuji).unwrap();
     for (ox, oy) in [(7, 11), (3, 0), (20, 13)] {
         let (cw, ch) = (64, 60);
         let crop = Plane::from_fn(Size::new(cw, ch).unwrap(), |x, y| {
             full_mosaic.get(x + ox, y + oy)
         });
-        let output = dmodx::run(&crop, fuji.shifted(ox, oy)).unwrap();
+        let output = run(&crop, fuji.shifted(ox, oy)).unwrap();
         let mut worst = 0f32;
-        for y in dmodx::HALO..ch - dmodx::HALO {
-            for x in dmodx::HALO..cw - dmodx::HALO {
+        for y in halo()..ch - halo() {
+            for x in halo()..cw - halo() {
                 for (a, b) in output.get(x, y).into_iter().zip(full.get(x + ox, y + oy)) {
                     worst = worst.max((a - b).abs());
                 }

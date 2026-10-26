@@ -70,12 +70,11 @@ fn mono() -> DevelopOptions {
 }
 
 #[test]
-fn xtrans_frames_need_a_registered_xtrans_algorithm_by_default() {
-    let message = format!(
-        "{:#}",
-        algorithms::default_for(CfaKind::XTrans).err().unwrap()
+fn xtrans_frames_default_to_dmodx_and_bayer_frames_to_dmod() {
+    assert_eq!(
+        algorithms::default_for(CfaKind::XTrans).unwrap().name(),
+        "dmodx"
     );
-    assert_eq!(message, "no X-Trans demosaic algorithm is registered");
     assert_eq!(
         algorithms::default_for(CfaKind::Bayer).unwrap().name(),
         "dmod"
@@ -83,13 +82,9 @@ fn xtrans_frames_need_a_registered_xtrans_algorithm_by_default() {
     let dir = tempfile::tempdir().unwrap();
     let frame = raw::load(&xtrans_dng(dir.path())).unwrap();
     assert!(matches!(frame.mosaic.pattern, CfaPattern::XTrans(_)));
-    let error = develop::develop_cpu(frame, &DevelopOptions::default())
-        .err()
-        .unwrap();
-    assert!(
-        format!("{error:#}").contains("no X-Trans demosaic algorithm is registered"),
-        "{error:#}"
-    );
+    let developed = develop::develop_cpu(frame, &DevelopOptions::default()).unwrap();
+    assert_eq!(developed.metadata["algorithm"], "dmodx");
+    assert_eq!(developed.metadata["post-filter"], "off");
 }
 
 #[test]
@@ -227,8 +222,7 @@ fn the_scheduler_plans_and_develops_xtrans_frames_with_their_algorithm() {
             output: dir.path().join("bayer.exr"),
         },
     ];
-    // DMOD on the Bayer frame; the X-Trans frame substitutes its default,
-    // which is not registered yet.
+    // DMOD on the Bayer frame; the X-Trans frame substitutes DMOD-X.
     let report = scheduling::run(
         &jobs,
         &DevelopOptions::default(),
@@ -237,13 +231,15 @@ fn the_scheduler_plans_and_develops_xtrans_frames_with_their_algorithm() {
         &CpuBackend,
     )
     .unwrap();
-    let error = report.frames[0].result.as_ref().err().unwrap();
-    assert!(
-        format!("{error:#}").contains("no X-Trans demosaic algorithm is registered"),
-        "{error:#}"
-    );
-    assert!(report.frames[1].result.is_ok());
+    for frame in &report.frames {
+        assert!(
+            frame.result.is_ok(),
+            "{:#}",
+            frame.result.as_ref().err().unwrap()
+        );
+    }
     // An explicitly chosen X-Trans algorithm develops the X-Trans frame.
+    std::fs::remove_file(&jobs[0].output).unwrap();
     let report = scheduling::run(
         &jobs[..1],
         &mono(),

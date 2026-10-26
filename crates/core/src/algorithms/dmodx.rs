@@ -26,7 +26,8 @@
 //! and becomes green/magenta moiré. Two candidates that see the tile in 2-D
 //! join the blend: the same least-squares fit over the 7x7 window with a 2-D
 //! quadratic green (36 phase pairs of 7x7 filters; roughness 4 × the 3x3
-//! variation of its two difference planes), and a multi-carrier demultiplexer
+//! variation, half the sum of |differences| to the eight neighbours, of its
+//! two difference planes), and a multi-carrier demultiplexer
 //! (FDC-X): each of the tile's unique chroma carriers (read off the 6x6 DFT of
 //! the red and blue masks: four for C1 = R + B − 2G, two for C2 = R − B) is
 //! demodulated on its own with a Gaussian of σ 2, the carriers of one chroma
@@ -62,8 +63,14 @@
 //!
 //! Memory: twelve float32 planes of the padded domain at the peak (the blend:
 //! mosaic, six Δ, the FDC-X difference and four outputs).
-use crate::image::{Interpolation, Plane, RgbImage, Size, XTransPattern, reflect, reflect_phase};
-use anyhow::{Result, ensure};
+use crate::{
+    backend::{DemosaicAlgorithm, Descriptor},
+    image::{
+        CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage, Size, XTransPattern,
+        reflect, reflect_phase,
+    },
+};
+use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 
@@ -106,6 +113,40 @@ const SMOOTH: usize = 1;
 const RED: usize = 0;
 const GREEN: usize = 1;
 const BLUE: usize = 2;
+
+/// DMOD-X, this project's X-Trans demosaic: no settings, CPU only.
+#[derive(Debug, Clone, Copy)]
+pub struct Dmodx;
+pub static DMODX: Dmodx = Dmodx;
+impl DemosaicAlgorithm for Dmodx {
+    fn name(&self) -> &'static str {
+        "dmodx"
+    }
+    fn label(&self) -> &'static str {
+        "DMOD-X"
+    }
+    fn description(&self) -> &'static str {
+        "Least-squares demodulation of both colour differences along rows, columns and a 7x7 window, a multi-carrier candidate against the tile's colour moiré, and DMOD's roughness blend; X-Trans sensors only."
+    }
+    fn descriptor(&self) -> Descriptor {
+        Descriptor {
+            halo: Some(HALO),
+            // Twelve planes of the padded domain: 48 B per padded pixel, which
+            // the halo makes a little more per pixel of a small tile.
+            scratch_bytes_per_pixel: SCRATCH_BYTES_PER_PIXEL + 16,
+            cfa: CfaKind::XTrans,
+            device: None,
+            downsample: 1,
+            linear: false,
+        }
+    }
+    fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+        match input.pattern {
+            CfaPattern::XTrans(pattern) => run(&input.plane, pattern),
+            CfaPattern::Bayer(_) => bail!("dmodx needs an X-Trans sensor"),
+        }
+    }
+}
 
 /// Demosaic an X-Trans mosaic whose origin has layout `pattern`.
 pub fn run(mosaic: &Plane, pattern: XTransPattern) -> Result<RgbImage<Interpolation>> {
@@ -646,16 +687,20 @@ fn one_sided(at: impl Fn(isize) -> f32, sign: isize) -> (f32, f32) {
     }
     (estimate, rough)
 }
-/// Σ |d(neighbour) − d| over the neighbours right, down, down-right and
-/// up-right; `rows` are the rows above, at and below, extended by one.
+/// Half the sum of |d(neighbour) − d| over the eight neighbours of the 3x3
+/// window, symmetric under the image's flips and rotations so the result does
+/// not depend on the sensor's orientation; `rows` are the rows above, at and
+/// below, extended by one.
 #[inline]
 fn variation(rows: &[Vec<f32>; 3], x: usize) -> f32 {
     let [above, here, below] = rows;
     let d = here[x + 1];
-    (here[x + 2] - d).abs()
-        + (below[x + 1] - d).abs()
-        + (below[x + 2] - d).abs()
-        + (above[x + 2] - d).abs()
+    let total: f32 = [above, here, below]
+        .iter()
+        .flat_map(|row| row[x..x + 3].iter())
+        .map(|v| (v - d).abs())
+        .sum();
+    total / 2.
 }
 
 /// The roughness blend of the six green candidates (sides N, S, W, E, the

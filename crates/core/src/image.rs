@@ -334,9 +334,6 @@ impl Plane {
 /// `period` (inwards on a tie), so every outside photosite copies an inside
 /// one of the same colour. Plain reflection keeps a period-2 phase by itself;
 /// a period of 6 needs this. `n` is at least `period`.
-// Used by the X-Trans demosaic, which is integrated separately; drop the
-// allowance then.
-#[allow(dead_code)]
 pub(crate) fn reflect_phase(i: isize, n: usize, period: usize) -> usize {
     debug_assert!(n >= period);
     let q = reflect(i, n) as isize;

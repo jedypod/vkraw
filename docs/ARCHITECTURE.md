@@ -440,6 +440,7 @@ Each algorithm declares how far its influence reaches:
 | `ri` | 28 px | Guided filters stacked over several passes |
 | `ari` | 320 px | Eleven growing iterations plus chroma refinement |
 | `half` | — | Half-size output; never tiled |
+| `dmodx` | 21 px | Multi-carrier candidate's Gaussians, chroma fill and smoothing (X-Trans) |
 
 How vkraw picks tile sizes:
 

@@ -3,7 +3,7 @@ mod ari;
 mod ari_green;
 mod ari_window;
 mod dmod;
-pub mod dmodx;
+mod dmodx;
 mod dwi;
 mod gdwi;
 mod half;
@@ -20,6 +20,7 @@ use crate::{
 use anyhow::{Context, Result};
 pub use ari::{ARI, Ari};
 pub use dmod::{DMOD, Dmod};
+pub use dmodx::{DMODX, Dmodx};
 pub use dwi::{DWI, Dwi};
 pub use gdwi::{GDWI, Gdwi};
 pub use half::{HALF, Half};
@@ -27,8 +28,8 @@ pub use mhc::{MHC, Mhc};
 pub use mlri::{MLRI, Mlri};
 pub use ri::{RI, Ri};
 use std::sync::Arc;
-pub static REGISTRY: [&dyn DemosaicAlgorithm; 8] =
-    [&DMOD, &DWI, &GDWI, &MLRI, &MHC, &RI, &ARI, &HALF];
+pub static REGISTRY: [&dyn DemosaicAlgorithm; 9] =
+    [&DMOD, &DWI, &GDWI, &MLRI, &MHC, &RI, &ARI, &HALF, &DMODX];
 pub fn lookup(name: &str) -> Result<&'static dyn DemosaicAlgorithm> {
     REGISTRY
         .iter()
