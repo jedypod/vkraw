@@ -8,7 +8,7 @@ pub(crate) struct MlriPipelines {
     filter: [wgpu::ComputePipeline; 8],
     finish: [wgpu::ComputePipeline; 4],
 }
-fn layout(device: &wgpu::Device, storage: u32) -> wgpu::BindGroupLayout {
+pub(super) fn layout(device: &wgpu::Device, storage: u32) -> wgpu::BindGroupLayout {
     let entries: Vec<_> = (0..=storage)
         .map(|binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -64,7 +64,7 @@ pub(super) fn pipelines<const N: usize>(
         })
     })
 }
-fn group(
+pub(super) fn group(
     backend: &VulkanBackend,
     state: &crate::State,
     layout: &wgpu::BindGroupLayout,
@@ -87,7 +87,7 @@ fn group(
         },
     )
 }
-fn dispatch(
+pub(super) fn dispatch(
     encoder: &mut wgpu::CommandEncoder,
     pipeline: &wgpu::ComputePipeline,
     bindings: &wgpu::BindGroup,

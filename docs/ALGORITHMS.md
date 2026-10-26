@@ -206,13 +206,14 @@ Advantages: about two decibels above three-pass Markesteijn on the Kodak set in
 the research notebooks and clean on grey detail at the array's carrier
 frequencies, where Markesteijn and the one-dimensional estimates show colour
 moiré; every pass is a fixed filter or pointwise, with no data-dependent
-branching, so it tiles and maps to a GPU.
+branching, so it tiles and runs on the GPU too: the Vulkan kernel uses the
+CPU's tables, summation order and phase-preserving borders and agrees with it
+within 2e-5 relative after the inverse transfer.
 
 Limitations: saturated colour edges without a green edge are the weak point of
 every colour-difference method, and Markesteijn's homogeneity vote stays ahead
-there (about half a decibel on McMaster); CPU only in this version, so the GPU
-backend falls back for X-Trans frames; the lowpass post-filter, whose notch is
-the Bayer grid frequency, does not apply. Fixed constants: SPAN 4,
+there (about half a decibel on McMaster); the lowpass post-filter, whose
+notch is the Bayer grid frequency, does not apply. Fixed constants: SPAN 4,
 window 7, polynomial degree 2, 2-D roughness scale 4, multi-carrier Gaussians
 σ 2 and 3, roughness power 2.
 
@@ -242,8 +243,8 @@ compare ri, mlri and ari on difficult detail. Use mhc as a compact fixed-filter
 baseline. Compare with the post-filter off (`--lowpass off`) to see each method's
 own reconstruction. These are qualitative tradeoffs, not measured speed or
 quality rankings. Runtime depends on image size, CPU/GPU, memory caps and tiling.
-The seven full-resolution methods support CPU and Vulkan; use half when a
-half-resolution image is enough.
+The eight full-resolution methods, dmodx included, support CPU and Vulkan;
+use half when a half-resolution image is enough.
 
 Inspect fabric, foliage, thin lines and high-contrast edges at 100% in the same
 color-managed viewer. Look for false colors, zippering (alternating edge pixels),
