@@ -340,6 +340,7 @@ fn ten_thousand_frame_queue_frame_time() {
             app.queue.add(vkraw_app::queue::Candidate {
                 path: path.clone(),
                 located: path,
+                cfa: None,
             });
         }
         app.queue_view

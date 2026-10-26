@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use vkraw_core::scheduling::Stage;
+use vkraw_core::{image::CfaKind, scheduling::Stage};
 
 pub type FrameId = u64;
 pub type RootId = u32;
@@ -126,6 +126,8 @@ pub struct Frame {
     /// keeps its name); output paths are relative to this.
     pub located: PathBuf,
     pub root: Option<RootId>,
+    /// The sensor's colour filter array, when it was probed at import.
+    pub cfa: Option<CfaKind>,
     pub status: Status,
     /// The source was not found when a session was restored.
     pub missing: bool,
@@ -150,6 +152,8 @@ impl Frame {
 pub struct Candidate {
     pub path: PathBuf,
     pub located: PathBuf,
+    /// None when not probed: glob imports admit files without reading them.
+    pub cfa: Option<CfaKind>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Added {
@@ -259,6 +263,7 @@ impl Queue {
                 path: candidate.path,
                 located: candidate.located,
                 root,
+                cfa: candidate.cfa,
                 status: Status::Ready,
                 missing: false,
             },
@@ -563,6 +568,7 @@ mod tests {
         Candidate {
             path: PathBuf::from(path),
             located: PathBuf::from(path),
+            cfa: None,
         }
     }
     fn names(nodes: &[Node]) -> Vec<String> {
