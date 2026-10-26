@@ -317,8 +317,15 @@ impl Plane {
     pub fn get(&self, x: usize, y: usize) -> f32 {
         self.data[y * self.size.width + x]
     }
+    /// The sample at `(x, y)`, mirrored into the plane when outside it.
+    #[inline]
     pub fn at(&self, x: isize, y: isize) -> f32 {
-        self.get(reflect(x, self.size.width), reflect(y, self.size.height))
+        let Size { width, height } = self.size;
+        if (x as usize) < width && (y as usize) < height {
+            // Inside: negative coordinates wrap to huge unsigned values.
+            return self.data[y as usize * width + x as usize];
+        }
+        self.get(reflect(x, width), reflect(y, height))
     }
     pub fn window(&self, x: usize, y: usize) -> Window<'_> {
         Window {
@@ -366,6 +373,7 @@ pub struct Window<'a> {
     y: isize,
 }
 impl Window<'_> {
+    #[inline]
     pub fn at(self, dx: isize, dy: isize) -> f32 {
         self.plane.at(self.x + dx, self.y + dy)
     }
