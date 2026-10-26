@@ -2,17 +2,21 @@
 //! through tests/reference/generate_dmodx.py, not this port.
 use std::collections::HashMap;
 use vkraw_core::{
-    algorithms::DMODX,
+    algorithms::{DMODX, Dmodx},
     backend::DemosaicAlgorithm,
     image::{CfaImage, Interpolation, Plane, RgbImage, Size, XTransPattern},
 };
 
-/// DMOD-X through its registered algorithm.
-fn run(mosaic: &Plane, pattern: XTransPattern) -> anyhow::Result<RgbImage<Interpolation>> {
-    DMODX.run_cpu(&CfaImage::new(mosaic.clone(), pattern)?)
-}
-fn halo() -> usize {
-    DMODX.descriptor().halo.unwrap()
+/// The registered default and DMOD-X without the multi-carrier candidate,
+/// by the fixture's variant names.
+const VARIANTS: [(&str, Dmodx); 2] = [("hq", DMODX), ("fast", Dmodx { hq: false })];
+
+fn run(
+    dmodx: Dmodx,
+    mosaic: &Plane,
+    pattern: XTransPattern,
+) -> anyhow::Result<RgbImage<Interpolation>> {
+    dmodx.run_cpu(&CfaImage::new(mosaic.clone(), pattern)?)
 }
 
 const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
@@ -32,22 +36,25 @@ fn layouts() -> Vec<XTransPattern> {
 
 #[test]
 fn dmodx_matches_the_python_reference_in_every_layout() {
-    let mut images: HashMap<(String, usize, usize), RgbImage<Interpolation>> = HashMap::new();
+    let mut images: HashMap<(String, String, usize, usize), RgbImage<Interpolation>> =
+        HashMap::new();
     let mut worst: HashMap<String, (f32, String)> = HashMap::new();
     for line in include_str!("data/dmodx-linear.csv")
         .lines()
         .filter(|l| !l.starts_with('#'))
     {
         let cells: Vec<_> = line.split(',').collect();
-        let pattern = XTransPattern::from_name(cells[0]).unwrap();
-        let dims: Vec<usize> = cells[1..5].iter().map(|s| s.parse().unwrap()).collect();
+        let (variant, layout) = (cells[0], cells[1]);
+        let dmodx = VARIANTS.iter().find(|v| v.0 == variant).unwrap().1;
+        let pattern = XTransPattern::from_name(layout).unwrap();
+        let dims: Vec<usize> = cells[2..6].iter().map(|s| s.parse().unwrap()).collect();
         let (w, h, x, y) = (dims[0], dims[1], dims[2], dims[3]);
         let output = images
-            .entry((cells[0].to_string(), w, h))
-            .or_insert_with(|| run(&quadratic(w, h), pattern).unwrap());
-        for (actual, expected) in output.get(x, y).into_iter().zip(&cells[5..]) {
+            .entry((variant.to_string(), layout.to_string(), w, h))
+            .or_insert_with(|| run(dmodx, &quadratic(w, h), pattern).unwrap());
+        for (actual, expected) in output.get(x, y).into_iter().zip(&cells[6..]) {
             let expected: f32 = expected.parse().unwrap();
-            let entry = worst.entry(cells[0].to_string()).or_default();
+            let entry = worst.entry(format!("{variant} {layout}")).or_default();
             if (actual - expected).abs() > entry.0 {
                 *entry = (
                     (actual - expected).abs(),
@@ -56,27 +63,29 @@ fn dmodx_matches_the_python_reference_in_every_layout() {
             }
         }
     }
-    assert_eq!(images.len(), 15);
+    assert_eq!(images.len(), 30);
     for (layout, (error, line)) in &worst {
         eprintln!("{layout}: largest difference from the float64 reference {error:e} at {line}");
     }
-    // float32 against float64: measured 9e-7 at most, 4e-7 away from the
-    // borders (the reference pads by 18 < its reach of 21, which moves its
-    // outermost three pixels by up to 5e-7 from the reflected-mosaic result).
+    // float32 against float64, both padded to their reach: measured 7.5e-7
+    // at most with hq, 7.2e-7 without.
     for (layout, (error, line)) in worst {
-        assert!(error < 4e-6, "{layout}: {line}");
+        assert!(error < 2e-6, "{layout}: {line}");
     }
 }
 
 #[test]
 fn dmodx_keeps_flat_colour_exact_in_every_layout() {
     let colour = [-0.1, 0.6, 1.3];
-    for pattern in layouts() {
+    for ((variant, dmodx), pattern) in VARIANTS
+        .into_iter()
+        .flat_map(|v| layouts().into_iter().map(move |p| (v, p)))
+    {
         for (w, h) in [(6, 6), (7, 13), (37, 31)] {
             let mosaic = Plane::from_fn(Size::new(w, h).unwrap(), |x, y| {
                 colour[pattern.channel(x, y)]
             });
-            let output = run(&mosaic, pattern).unwrap();
+            let output = run(dmodx, &mosaic, pattern).unwrap();
             output.ensure_finite().unwrap();
             for y in 0..h {
                 for x in 0..w {
@@ -85,7 +94,7 @@ fn dmodx_keeps_flat_colour_exact_in_every_layout() {
                         // one is rough there and weighs ~1e-13); measured 1.4e-7.
                         assert!(
                             (v - colour[c]).abs() < 1e-6,
-                            "{} {w}x{h} ({x},{y}) {c}: {v}",
+                            "{variant} {} {w}x{h} ({x},{y}) {c}: {v}",
                             pattern.name()
                         );
                     }
@@ -97,13 +106,15 @@ fn dmodx_keeps_flat_colour_exact_in_every_layout() {
 
 #[test]
 fn dmodx_keeps_measured_samples() {
-    for pattern in layouts() {
-        let mosaic = quadratic(41, 29);
-        let output = run(&mosaic, pattern).unwrap();
-        for y in 0..29 {
-            for x in 0..41 {
-                let c = pattern.channel(x, y);
-                assert_eq!(output.get(x, y)[c], mosaic.get(x, y), "({x},{y})");
+    for (variant, dmodx) in VARIANTS {
+        for pattern in layouts() {
+            let mosaic = quadratic(41, 29);
+            let output = run(dmodx, &mosaic, pattern).unwrap();
+            for y in 0..29 {
+                for x in 0..41 {
+                    let c = pattern.channel(x, y);
+                    assert_eq!(output.get(x, y)[c], mosaic.get(x, y), "{variant} ({x},{y})");
+                }
             }
         }
     }
@@ -114,22 +125,25 @@ fn dmodx_crops_equal_the_full_image_away_from_their_borders() {
     let fuji = XTransPattern::from_name(FUJI).unwrap();
     let (w, h) = (96, 88);
     let full_mosaic = quadratic(w, h);
-    let full = run(&full_mosaic, fuji).unwrap();
-    for (ox, oy) in [(7, 11), (3, 0), (20, 13)] {
-        let (cw, ch) = (64, 60);
-        let crop = Plane::from_fn(Size::new(cw, ch).unwrap(), |x, y| {
-            full_mosaic.get(x + ox, y + oy)
-        });
-        let output = run(&crop, fuji.shifted(ox, oy)).unwrap();
-        let mut worst = 0f32;
-        for y in halo()..ch - halo() {
-            for x in halo()..cw - halo() {
-                for (a, b) in output.get(x, y).into_iter().zip(full.get(x + ox, y + oy)) {
-                    worst = worst.max((a - b).abs());
+    for (variant, dmodx) in VARIANTS {
+        let full = run(dmodx, &full_mosaic, fuji).unwrap();
+        let halo = dmodx.descriptor().halo.unwrap();
+        for (ox, oy) in [(7, 11), (3, 0), (20, 13)] {
+            let (cw, ch) = (64, 60);
+            let crop = Plane::from_fn(Size::new(cw, ch).unwrap(), |x, y| {
+                full_mosaic.get(x + ox, y + oy)
+            });
+            let output = run(dmodx, &crop, fuji.shifted(ox, oy)).unwrap();
+            let mut worst = 0f32;
+            for y in halo..ch - halo {
+                for x in halo..cw - halo {
+                    for (a, b) in output.get(x, y).into_iter().zip(full.get(x + ox, y + oy)) {
+                        worst = worst.max((a - b).abs());
+                    }
                 }
             }
+            // Rounding of the carrier phases and planes only; measured 2.4e-7.
+            assert!(worst < 1e-6, "{variant} offset ({ox},{oy}): {worst:e}");
         }
-        // Rounding of the carrier phases and planes only; measured 2.4e-7.
-        assert!(worst < 1e-6, "offset ({ox},{oy}): {worst:e}");
     }
 }
