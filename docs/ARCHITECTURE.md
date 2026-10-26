@@ -371,9 +371,9 @@ How the estimate is built:
 - **The shared workspace is counted once.** Only one frame develops at a time,
   so its demosaic scratch (and GPU buffers) is charged once across the batch,
   not once per queued frame.
-- **Sizes come from metadata.** For DNG, CR3, CR2, NEF, ARW, RW2 and ORF, vkraw
-  reads the sensor dimensions from the file header before decoding, so several
-  frames can queue together safely. Unrecognised layouts take the whole budget
+- **Sizes come from metadata.** For DNG, CR3, CR2, NEF, ARW, RW2, ORF and RAF,
+  vkraw reads the sensor dimensions from the file header before decoding, so
+  several frames can queue together safely. Unrecognised layouts take the whole budget
   while decoding, then shrink their reservation once the size is known.
 - **Highlight memory is measured after decoding.** The `rhi` graph only covers
   clipped photosites. vkraw counts them after decoding and sizes the

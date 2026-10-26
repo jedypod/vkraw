@@ -1,18 +1,21 @@
-//! Metadata-only sizing for rawler v0.8.0's CR3/CR2/NEF/ARW/RW2/ORF layouts.
+//! Metadata-only sizing for rawler v0.8.0's CR3/CR2/NEF/ARW/RW2/ORF/RAF layouts.
 //! Raw selection and sensor dimension corrections follow its corresponding
 //! decoders. Preview sizes and dummy decode (which allocates sample storage)
 //! must not be used for memory admission.
 use crate::image::Size;
 use anyhow::{Context, Result};
 use rawler::{
-    decoders::FormatHint,
+    decoders::{
+        FormatHint,
+        raf::{FujiIFD, RafTags, parse_raf_format},
+    },
     decompressors::ljpeg::LjpegDecompressor,
     formats::{
         bmff::{Bmff, ext_cr3::ccdt::CcdtBox, trak::TrakBox},
         tiff::{GenericTiffReader, IFD, reader::TiffReader},
     },
     rawsource::RawSource,
-    tags::TiffCommonTag as Tag,
+    tags::{TiffCommonTag as Tag, TiffTag},
 };
 
 pub(super) fn probe(source: &RawSource, format: FormatHint) -> Result<Option<Size>> {
@@ -45,11 +48,12 @@ pub(super) fn probe(source: &RawSource, format: FormatHint) -> Result<Option<Siz
                 _ => unreachable!(),
             }
         }
+        FormatHint::RAF => raf_size(source),
         _ => Ok(None),
     }
 }
 
-fn integer(ifd: &IFD, tag: Tag) -> Option<usize> {
+fn integer(ifd: &IFD, tag: impl TiffTag) -> Option<usize> {
     ifd.get_entry(tag)?.value.get_usize(0).ok().flatten()
 }
 
@@ -166,6 +170,63 @@ fn arw_size(tiff: &GenericTiffReader) -> Result<Option<Size>> {
         }
     }
     Ok(Some(size))
+}
+
+/// The decoder's raw dimensions: the FujiIFD full size, else the RAF tag
+/// block's. The RAF header points to the EXIF JPEG (84), the tag block (92)
+/// and the FujiIFD (100), which older files replace with the strip itself.
+fn raf_size(source: &RawSource) -> Result<Option<Size>> {
+    let pointer = |offset| -> Result<u32> {
+        let bytes = source.subview(offset, 4)?;
+        Ok(u32::from_be_bytes(bytes.try_into()?))
+    };
+    let exif = pointer(84)?
+        .checked_add(12)
+        .context("RAF EXIF offset overflow")?;
+    let main = IFD::new_root(&mut source.reader(), exif)?;
+    let Some(camera) = camera(&main, "") else {
+        return Ok(None);
+    };
+    if camera.find_hint("fuji_rotation") || camera.find_hint("fuji_rotation_alt") {
+        // Rotated SuperCCD output has another size, and `decode` rejects it.
+        return Ok(None);
+    }
+    let fuji = IFD::new_root_with_correction(
+        &mut source.reader(),
+        0,
+        pointer(100)?,
+        0,
+        10,
+        &[FujiIFD::FujiIFD.into()],
+    );
+    let raw = main
+        .find_first_ifd_with_tag(FujiIFD::StripOffsets)
+        .or_else(|| {
+            fuji.as_ref()
+                .ok()?
+                .find_first_ifd_with_tag(FujiIFD::StripOffsets)
+        });
+    let (width, height) = match raw {
+        Some(raw) if raw.has_entry(FujiIFD::RawImageFullWidth) => (
+            integer(raw, FujiIFD::RawImageFullWidth),
+            integer(raw, FujiIFD::RawImageFullHeight),
+        ),
+        // A FujiIFD without strip offsets fails to decode.
+        None if fuji.is_ok() => return Ok(None),
+        _ => {
+            // The decoder ignores an invalid block until it needs the size.
+            let Ok(block) = parse_raf_format(source, pointer(92)?) else {
+                return Ok(None);
+            };
+            let sizes = block.get_entry(RafTags::RawImageFullSize);
+            let size = |index| sizes?.value.get_usize(index).ok().flatten();
+            (size(1), size(0))
+        }
+    };
+    match (width, height) {
+        (Some(w), Some(h)) => Ok(Some(Size::new(w, h)?)),
+        _ => Ok(None),
+    }
 }
 
 fn cr2_size(source: &RawSource, tiff: &GenericTiffReader) -> Result<Option<Size>> {
@@ -373,6 +434,84 @@ mod tests {
             Some(Size::new(20, 20).unwrap())
         );
         assert_eq!(probe(&source(&[preview()]), FormatHint::CR2).unwrap(), None);
+    }
+
+    /// RAF header, EXIF TIFF, FujiIFD and RAF tag block, without samples.
+    fn raf(model: &str, fuji: Option<(u32, u32)>, block: (u16, u16)) -> RawSource {
+        fn put(data: &mut Vec<u8>, pointer: usize, bytes: &[u8]) {
+            let offset = data.len() as u32;
+            data[pointer..pointer + 4].copy_from_slice(&offset.to_be_bytes());
+            data.extend_from_slice(bytes);
+        }
+        let mut data = b"FUJIFILMCCD-RAW 0201".to_vec();
+        data.resize(108, 0);
+        // The EXIF TIFF follows a 12-byte JPEG/APP1 prefix.
+        let exif = source(&[vec![string(271, "FUJIFILM"), string(272, model)]]);
+        put(&mut data, 84, &[&[0; 12], exif.buf()].concat());
+        match fuji {
+            Some((w, h)) => {
+                let tiff = source(&[vec![long(0xf001, w), long(0xf002, h), long(0xf007, 0)]]);
+                put(&mut data, 100, tiff.buf());
+            }
+            // Older files point straight at the strip.
+            None => put(&mut data, 100, &[0; 16]),
+        }
+        let mut tags = 1u32.to_be_bytes().to_vec();
+        tags.extend([1, 0, 0, 4]);
+        tags.extend(block.1.to_be_bytes());
+        tags.extend(block.0.to_be_bytes());
+        put(&mut data, 92, &tags);
+        RawSource::new_from_slice(&data)
+    }
+
+    #[test]
+    fn raf_uses_fuji_ifd_full_size_then_raf_tag_block() {
+        let src = raf("X-T100", Some((6160, 4032)), (6016, 4014));
+        assert_eq!(
+            probe(&src, FormatHint::RAF).unwrap(),
+            Some(Size::new(6160, 4032).unwrap())
+        );
+        let src = raf("X-T100", None, (6016, 4014));
+        assert_eq!(
+            probe(&src, FormatHint::RAF).unwrap(),
+            Some(Size::new(6016, 4014).unwrap())
+        );
+        // Rotated SuperCCD and unknown cameras stay unsized.
+        let src = raf("FinePix S5Pro", Some((6160, 4032)), (6016, 4014));
+        assert_eq!(probe(&src, FormatHint::RAF).unwrap(), None);
+        let src = raf("X-T0", Some((6160, 4032)), (6016, 4014));
+        assert_eq!(probe(&src, FormatHint::RAF).unwrap(), None);
+    }
+
+    /// Bypasses the loader's X-Trans rejection: the probe must equal the
+    /// decoder's raw size for every RAF sensor layout.
+    #[test]
+    fn raf_dataset_probes_match_decoded_raw_size() {
+        let Some(root) = std::env::var_os("VKRAW_RAW_DATASET") else {
+            eprintln!("Set VKRAW_RAW_DATASET to audit RAF sensor probes");
+            return;
+        };
+        let mut checked = 0;
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("raf"))
+            {
+                continue;
+            }
+            let src = RawSource::new(&path).unwrap();
+            let decoder = rawler::get_decoder(&src).unwrap();
+            let raw = decoder.raw_image(&src, &Default::default(), false).unwrap();
+            assert_eq!(
+                probe(&src, FormatHint::RAF).unwrap(),
+                Some(Size::new(raw.width, raw.height).unwrap()),
+                "{}",
+                path.display()
+            );
+            checked += 1;
+        }
+        eprintln!("{checked} RAF probes match decoded raw dimensions");
     }
 
     #[test]
