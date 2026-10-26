@@ -10,7 +10,7 @@
 //! product. Measured photosites change when it is on. Borders mirror like the
 //! algorithms' (phase-preserving reflection).
 use crate::{
-    backend::{Algorithm, DemosaicAlgorithm, Descriptor, Parameter, Setting, SettingKind},
+    backend::{Algorithm, DemosaicAlgorithm, Descriptor, Setting, SettingKind},
     image::{CfaImage, Interpolation, Plane, RgbImage, reflect},
 };
 use anyhow::Result;
@@ -149,9 +149,7 @@ impl DemosaicAlgorithm for Filtered {
     fn description(&self) -> &'static str {
         self.inner.description()
     }
-    fn parameters(&self) -> &'static [Parameter] {
-        self.inner.parameters()
-    }
+
     fn settings(&self) -> &'static [Setting] {
         self.inner.settings()
     }

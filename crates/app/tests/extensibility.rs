@@ -14,7 +14,7 @@ use vkraw_core::{
     color::gamut::Gamut,
     encoding::ExrCompression,
     highlight::{self, HighlightReconstruction, Method},
-    image::{BayerPattern, CfaImage, Interpolation, Linear, RgbImage},
+    image::{BayerPattern, CfaImage, Interpolation, RgbImage},
     transfer,
 };
 
@@ -71,9 +71,6 @@ impl HighlightReconstruction for Scaled {
     }
     fn uses_clipping(&self) -> bool {
         false
-    }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        Ok(())
     }
 }
 static SCALED: Scaled = Scaled { strength: 1. };

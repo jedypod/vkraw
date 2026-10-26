@@ -391,10 +391,10 @@ impl<'a> MemoryLimitedBackend<'a> {
         algorithm: &dyn DemosaicAlgorithm,
         output: TileOutput,
     ) -> Result<Option<Plan>> {
-        let Some(halo) = algorithm.tiling_radius() else {
+        let Some(halo) = algorithm.descriptor().halo else {
             return Ok(None);
         };
-        let model = self.inner.tile_cost();
+        let model = TileCost::DEFAULT;
         let host = size
             .pixels()
             .checked_mul(output.frame_bytes_per_pixel())
@@ -446,9 +446,10 @@ impl<'a> MemoryLimitedBackend<'a> {
         max_side: usize,
     ) -> Result<Plan> {
         let halo = algorithm
-            .tiling_radius()
+            .descriptor()
+            .halo
             .with_context(|| format!("{} has no validated tiling support", algorithm.name()))?;
-        let model = self.inner.tile_cost();
+        let model = TileCost::DEFAULT;
         let host = size
             .pixels()
             .checked_mul(output.frame_bytes_per_pixel())
@@ -597,9 +598,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     ) -> Result<Vec<f32>> {
         self.inner.solve_laplacian(system, budget)
     }
-    fn tile_cost(&self) -> TileCost {
-        self.inner.tile_cost()
-    }
+
     fn supports_transfer(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -822,7 +821,7 @@ impl MemoryLimitedBackend<'_> {
                 Ok(rgb) => return Ok(rgb),
                 Err(error)
                     if self.inner.is_memory_error(&error)
-                        && algorithm.tiling_radius().is_some() =>
+                        && algorithm.descriptor().halo.is_some() =>
                 {
                     self.inner.release_workspace();
                     let Ok(smaller) =
@@ -927,7 +926,7 @@ mod geometry_tests {
         let old = TileLayout::new(
             size,
             Size::new(2048, 2048).unwrap(),
-            WIDE.tiling_radius().unwrap(),
+            WIDE.descriptor().halo.unwrap(),
         )
         .unwrap();
         assert!(layout.processed_pixels() < old.processed_pixels());
@@ -947,7 +946,7 @@ mod geometry_tests {
         else {
             panic!("report the smallest efficient tiles")
         };
-        assert!(floor.is_efficient(TileCost::CPU));
+        assert!(floor.is_efficient(TileCost::DEFAULT));
         assert!(needed > tiny.workspace_limit);
         assert!(needed < DeviceLimit.working_bytes(size, &WIDE).unwrap());
         assert_eq!(tiny.working_bytes(size, &WIDE).unwrap(), needed);
@@ -968,8 +967,8 @@ mod geometry_tests {
             panic!("efficient tiles fit")
         };
         assert!(bytes <= roomy.workspace_limit);
-        assert!(layout.is_efficient(TileCost::CPU));
-        assert!(layout.cost(TileCost::CPU) < size.pixels() * 8);
+        assert!(layout.is_efficient(TileCost::DEFAULT));
+        assert!(layout.cost(TileCost::DEFAULT) < size.pixels() * 8);
     }
     /// A device whose transfer route costs half its generic route, which
     /// includes a host fallback.
@@ -1048,14 +1047,14 @@ mod geometry_tests {
         let size = Size::new(101, 99).unwrap();
         let layout = TileLayout::new(size, Size::new(20, 20).unwrap(), 3).unwrap();
         assert_eq!(layout.tile_count(), 30);
-        assert!(layout.is_efficient(TileCost::CPU));
+        assert!(layout.is_efficient(TileCost::DEFAULT));
         // Halo work and per-tile overhead rule out 64-pixel MLRI tiles,
         // measured at 31 times the 24.5 MP full-frame GPU time; 128-pixel
         // tiles (10 times) remain a slow alternative to failing.
         let large = Size::new(6064, 4042).unwrap();
         let layout = TileLayout::new(large, Size::new(64, 64).unwrap(), 27).unwrap();
-        assert!(!layout.is_efficient(TileCost::GPU));
+        assert!(!layout.is_efficient(TileCost::DEFAULT));
         let layout = TileLayout::new(large, Size::new(128, 128).unwrap(), 27).unwrap();
-        assert!(layout.is_efficient(TileCost::GPU));
+        assert!(layout.is_efficient(TileCost::DEFAULT));
     }
 }

@@ -1,9 +1,8 @@
-//! What tiling costs each backend, in demosaiced pixels.
+//! What tiling costs, in demosaiced pixels.
 //!
 //! Every tile-cost constant lives here. The planner compares layouts by
 //! [`TileCost::layout_cost`] and rejects layouts that fail
-//! [`TileCost::is_efficient`]; backends choose their model through
-//! [`crate::backend::ComputeBackend::tile_cost`].
+//! [`TileCost::is_efficient`].
 
 /// The fixed cost of a tile and how much extra work tiling may add.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,18 +20,13 @@ pub struct TileCost {
 }
 
 impl TileCost {
-    /// Host threads. Measured at 24.5 MP across DWI, GDWI, MLRI and RI
-    /// with 16 threads: one tile cost 8k–82k pixels of each algorithm's
-    /// throughput, highest where small tiles parallelize poorly.
-    pub const CPU: Self = Self {
-        overhead_pixels: 65_536,
-        extra_frames: 7,
-        small_frame_slack_pixels: 4 * 1024 * 1024,
-    };
-    /// Vulkan. Measured with the CPU figures on an RTX 3060: one tile cost
-    /// 28k–56k pixels. Kept at the CPU bound so automatic fallback re-plans
-    /// to the same layouts.
-    pub const GPU: Self = Self {
+    /// Every backend's model. Host threads, measured at 24.5 MP across DWI,
+    /// GDWI, MLRI and RI with 16 threads: one tile cost 8k–82k pixels of
+    /// each algorithm's throughput, highest where small tiles parallelize
+    /// poorly. Vulkan, measured with the same figures on an RTX 3060: one
+    /// tile cost 28k–56k pixels. One model for both keeps automatic fallback
+    /// re-planning to the same layouts.
+    pub const DEFAULT: Self = Self {
         overhead_pixels: 65_536,
         extra_frames: 7,
         small_frame_slack_pixels: 4 * 1024 * 1024,

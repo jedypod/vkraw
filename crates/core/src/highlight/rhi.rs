@@ -19,8 +19,8 @@
 //! blend (see [`xtrans`]).
 use super::HighlightReconstruction;
 use crate::{
-    backend::{ComputeBackend, Requirements},
-    image::{self, CfaImage, CfaKind, Linear, RgbImage},
+    backend::ComputeBackend,
+    image::{self, CfaImage, CfaKind, Linear},
     laplacian::{self, Hierarchy, Row, SLOTS},
 };
 use anyhow::{Context, Result, ensure};
@@ -272,44 +272,14 @@ impl HighlightReconstruction for Rhi {
     fn supports(&self, kind: CfaKind) -> bool {
         matches!(kind, CfaKind::Bayer | CfaKind::XTrans)
     }
-    fn requirements(&self) -> Requirements {
+    fn scratch_bytes_per_pixel(&self) -> usize {
+        // Fallback for size-only callers. Live scheduler scans decoded
+        // samples and uses scratch_bytes() instead of this dense allowance.
         // Compact graphs are image-wide. Never tile: a crop changes their
         // boundary conditions, global initialization and capped solution.
-        Requirements {
-            radius: 0,
-            local: false,
-            // Fallback for size-only callers. Live scheduler scans decoded
-            // samples and uses scratch_bytes() instead of this dense allowance.
-            scratch_bytes_per_pixel: 192,
-            cfa: CfaKind::Bayer,
-        }
+        192
     }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        anyhow::bail!("rhi requires linear CFA input before demosaicing")
-    }
-    fn apply_bayer(
-        &self,
-        image: &mut CfaImage<Linear>,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        let area = image::Rect::full(image.size());
-        self.apply_bayer_within(image, area, clipping, gains, backend)
-    }
-    fn apply_bayer_within(
-        &self,
-        image: &mut CfaImage<Linear>,
-        area: image::Rect,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        Ok(self
-            .apply_cfa_within(image, area, clipping, gains, backend)?
-            .is_some())
-    }
-    fn apply_cfa_within(
+    fn apply_cfa(
         &self,
         image: &mut CfaImage<Linear>,
         area: image::Rect,
@@ -329,18 +299,7 @@ impl HighlightReconstruction for Rhi {
     fn measures_scratch(&self) -> bool {
         true
     }
-    fn rgb_identity(&self) -> bool {
-        true
-    }
-    fn scratch_bytes(&self, image: &CfaImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
-        scratch_bytes(
-            image,
-            image::Rect::full(image.size()),
-            clipping,
-            self.settings,
-        )
-    }
-    fn scratch_bytes_within(
+    fn scratch_bytes(
         &self,
         image: &CfaImage<Linear>,
         area: image::Rect,

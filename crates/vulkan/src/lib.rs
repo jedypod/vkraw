@@ -28,7 +28,7 @@ use vkraw_core::{
     color::processing::PixelColor,
     encoding::ExrSampleType,
     image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
-    tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, Plan, TileCost},
+    tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, Plan},
 };
 
 /// What follows demosaicing on the device: the optional inverse transfer and
@@ -1005,9 +1005,6 @@ impl ComputeBackend for VulkanBackend {
     fn is_memory_error(&self, error: &anyhow::Error) -> bool {
         is_gpu_memory_error(error)
     }
-    fn tile_cost(&self) -> TileCost {
-        TileCost::GPU
-    }
 
     fn demosaic(
         &self,
@@ -1164,7 +1161,7 @@ impl AutoBackend {
                 eprintln!("Vulkan {route} failed ({error:#}); using CPU");
                 break;
             }
-            if whole && algorithm.tiling_radius().is_some() {
+            if whole && algorithm.descriptor().halo.is_some() {
                 gpu.refresh_memory();
                 let plan = gpu.working_bytes(size, algorithm).and_then(|limit| {
                     MemoryLimitedBackend::new(gpu, limit).retry_plan(size, algorithm, curve)
@@ -1295,7 +1292,7 @@ impl ComputeBackend for AutoBackend {
                 // Let the minimum useful source tile take the ordinary CPU
                 // fallback path if even its halo cannot fit this device.
                 Err(_)
-                    if algorithm.tiling_radius().is_some_and(|radius| {
+                    if algorithm.descriptor().halo.is_some_and(|radius| {
                         size.width <= radius.saturating_mul(2).saturating_add(1)
                             && size.height <= radius.saturating_mul(2).saturating_add(1)
                     }) =>
@@ -1373,14 +1370,7 @@ impl ComputeBackend for AutoBackend {
             gpu.release_workspace();
         }
     }
-    /// Tiles run on the device until the CPU takes over for the run.
-    fn tile_cost(&self) -> TileCost {
-        if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
-            TileCost::GPU
-        } else {
-            TileCost::CPU
-        }
-    }
+
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -1447,7 +1437,7 @@ mod tests {
         ];
         for (name, halo, bytes) in expected {
             let algorithm = vkraw_core::algorithms::lookup(name).unwrap();
-            assert_eq!(algorithm.tiling_radius(), Some(halo), "{name}");
+            assert_eq!(algorithm.descriptor().halo, Some(halo), "{name}");
             for ((w, h), (cpu, device, frame)) in sizes.into_iter().zip(bytes) {
                 let size = Size::new(w, h).unwrap();
                 assert_eq!(
@@ -2410,14 +2400,7 @@ mod tests {
                         .try_demosaic_with_transfer(algorithm, &input, curve)
                         .unwrap()
                         .unwrap();
-                    vkraw_core::color::processing::apply(
-                        &mut rgb,
-                        color.gains,
-                        [1.; 3],
-                        &vkraw_core::highlight::OFF,
-                        color.matrix.map(|r| r.map(f64::from)),
-                    )
-                    .unwrap();
+                    color.apply(&mut rgb).unwrap();
                     let host = HalfRgbImage::from_rgb(&rgb);
                     // Device multiply-adds may contract to FMA: allow one
                     // binary16 step, and require nearly every sample exact.
@@ -2517,7 +2500,12 @@ mod tests {
             let mut image =
                 CfaImage::<Linear>::new(Plane::new(size, raw.data().to_vec()).unwrap(), pattern)
                     .unwrap();
-            assert!(RHI.apply_bayer(&mut image, [1.; 3], [1.; 3], &gpu).unwrap());
+            let area = vkraw_core::image::Rect::full(image.size());
+            assert!(
+                RHI.apply_cfa(&mut image, area, [1.; 3], [1.; 3], &gpu)
+                    .unwrap()
+                    .is_some()
+            );
             image.samples().to_vec()
         };
         gpu.demosaic(&DWI, &CfaImage::new(raw.clone(), pattern).unwrap())

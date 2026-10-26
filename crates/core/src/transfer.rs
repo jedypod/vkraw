@@ -1,25 +1,15 @@
 //! Reversible demosaic-only transfers. Dispatch occurs once per buffer.
-use crate::{
-    backend::Parameter,
-    image::{CfaImage, Interpolation, Linear, RgbImage},
-};
+use crate::image::{CfaImage, Interpolation, Linear, RgbImage};
 mod formula;
 use anyhow::Result;
 use formula::{decode, encode};
 use rayon::prelude::*;
 
 pub trait DemosaicTransfer: Send + Sync {
-    /// Explicit built-in identity; custom curves retain their CPU implementation.
+    /// The built-in curve whose device program matches this transfer; None
+    /// keeps the transfer on the CPU.
     fn builtin(&self) -> Option<BuiltinTransfer> {
         None
-    }
-    fn requirements(&self) -> crate::backend::Requirements {
-        crate::backend::Requirements {
-            radius: 0,
-            local: true,
-            scratch_bytes_per_pixel: self.scratch_bytes_per_pixel(),
-            cfa: crate::image::CfaKind::Bayer,
-        }
     }
     /// Stable identifier.
     fn name(&self) -> &'static str;
@@ -32,12 +22,6 @@ pub trait DemosaicTransfer: Send + Sync {
         ""
     }
     fn revision(&self) -> u32;
-    fn parameters(&self) -> &'static [Parameter] {
-        &[]
-    }
-    fn scratch_bytes_per_pixel(&self) -> usize {
-        0
-    }
     fn forward(&self, samples: &mut [f32]);
     fn inverse(&self, samples: &mut [f32]);
     /// [`Self::inverse`] for one cache-sized chunk, on the calling thread:

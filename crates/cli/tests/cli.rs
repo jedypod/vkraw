@@ -530,19 +530,23 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     let before = frame.mosaic.samples().to_vec();
     let gains = [2., 1., 1.5];
     GAINMATCH
-        .apply_bayer(
+        .apply_cfa(
             &mut frame.mosaic,
+            vkraw_core::image::Rect::full(size),
             frame.clipping,
             gains,
             &vkraw_core::backend::CpuBackend,
         )
+        .unwrap()
         .unwrap();
     assert_ne!(before, frame.mosaic.samples());
     // Explicit stages establish the CLI contract independently of develop().
     let encoded = transfer::encode_bayer(frame.mosaic, &transfer::LOG);
     let rgb = algorithms::DWI.run_cpu(&encoded).unwrap();
     let mut expected = transfer::decode_rgb(rgb, &transfer::LOG);
-    expected.apply_gains(gains);
+    vkraw_core::color::processing::PixelColor::new(gains, vkraw_core::color::matrix::IDENTITY)
+        .apply(&mut expected)
+        .unwrap();
     let gainmatch = root.path().join("gainmatch.exr");
     let off = root.path().join("off.exr");
     for (method, path) in [("gainmatch", &gainmatch), ("off", &off)] {

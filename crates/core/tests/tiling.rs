@@ -33,7 +33,7 @@ fn compare_tiles(
         curve,
     );
     let expected = transfer::decode_rgb(CpuBackend.demosaic(algorithm, &input).unwrap(), curve);
-    let layout = TileLayout::new(size, interior, algorithm.tiling_radius().unwrap()).unwrap();
+    let layout = TileLayout::new(size, interior, algorithm.descriptor().halo.unwrap()).unwrap();
     let tiled = layout
         .render(&input, |tile| CpuBackend.demosaic(algorithm, tile))
         .unwrap();

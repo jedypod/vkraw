@@ -62,9 +62,7 @@ impl DemosaicAlgorithm for Static {
     fn description(&self) -> &'static str {
         self.0.description()
     }
-    fn parameters(&self) -> &'static [crate::backend::Parameter] {
-        self.0.parameters()
-    }
+
     fn descriptor(&self) -> crate::backend::Descriptor {
         self.0.descriptor()
     }

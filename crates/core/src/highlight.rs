@@ -1,7 +1,7 @@
-//! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
+//! Extensible highlight reconstruction on the linear mosaic, before demosaic.
 use crate::{
-    backend::{ComputeBackend, Parameter, Requirements, Setting},
-    image::{CfaImage, CfaKind, Linear, Rect, RgbImage},
+    backend::{ComputeBackend, Setting},
+    image::{CfaImage, CfaKind, Linear, Rect},
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -39,92 +39,50 @@ pub trait HighlightReconstruction: Send + Sync {
     fn uses_clipping(&self) -> bool {
         true
     }
-    fn parameters(&self) -> &'static [Parameter] {
-        &[]
-    }
-    fn requirements(&self) -> Requirements {
-        Requirements {
-            radius: 0,
-            local: true,
-            scratch_bytes_per_pixel: 0,
-            cfa: CfaKind::Bayer,
-        }
+    /// Host scratch per photosite that admission reserves for
+    /// [`Self::apply_cfa`] before the frame is decoded.
+    fn scratch_bytes_per_pixel(&self) -> usize {
+        0
     }
     /// Whether the linear CFA stage can run on a `kind` sensor.
     fn supports(&self, kind: CfaKind) -> bool {
-        self.requirements().cfa == kind
+        kind == CfaKind::Bayer
     }
-    fn apply(&self, image: &mut RgbImage<Linear>, clipping: [f32; 3]) -> Result<()>;
-    /// Optional linear Bayer stage, before the demosaic transfer. `clipping`
-    /// is in camera space; `gains` are the selected downstream white balance.
-    /// `backend` may execute image-wide solves. Return true when handled, so
-    /// the pipeline skips RGB reconstruction.
-    fn apply_bayer(
+    /// The linear CFA stage, before the demosaic transfer. `area` is the
+    /// sensor's active area: photosites outside it are not image and must not
+    /// inform repairs; methods that work per photosite may ignore it.
+    /// `clipping` is in camera space; `gains` are the selected downstream
+    /// white balance. `backend` may execute image-wide solves. Returns
+    /// metadata measured from this frame (such as levels the method
+    /// estimated), or None when the method has no CFA stage.
+    fn apply_cfa(
         &self,
-        _: &mut CfaImage<Linear>,
-        _: [f32; 3],
-        _: [f32; 3],
-        _: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-    /// [`Self::apply_bayer`] restricted to `area`, the sensor's active area:
-    /// photosites outside it are not image and must not inform repairs.
-    /// Methods that work per photosite may ignore it.
-    fn apply_bayer_within(
-        &self,
-        image: &mut CfaImage<Linear>,
+        _image: &mut CfaImage<Linear>,
         _area: Rect,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        self.apply_bayer(image, clipping, gains, backend)
-    }
-    /// [`Self::apply_bayer_within`], also returning metadata measured from
-    /// this frame (such as levels the method estimated). None when the
-    /// method has no CFA stage.
-    fn apply_cfa_within(
-        &self,
-        image: &mut CfaImage<Linear>,
-        area: Rect,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
+        _clipping: [f32; 3],
+        _gains: [f32; 3],
+        _backend: &dyn ComputeBackend,
     ) -> Result<Option<Vec<(String, String)>>> {
-        Ok(self
-            .apply_bayer_within(image, area, clipping, gains, backend)?
-            .then(Vec::new))
+        Ok(None)
     }
     /// True when admission should measure [`Self::scratch_bytes`] from the
     /// decoded CFA instead of reserving `scratch_bytes_per_pixel` up front.
     fn measures_scratch(&self) -> bool {
         false
     }
-    /// Bayer-stage host scratch for this decoded frame (`measures_scratch`).
-    fn scratch_bytes(&self, _: &CfaImage<Linear>, _: [f32; 3]) -> Result<usize> {
-        Ok(0)
-    }
-    /// [`Self::scratch_bytes`] for [`Self::apply_bayer_within`].
-    fn scratch_bytes_within(
+    /// Host scratch of [`Self::apply_cfa`] for this decoded frame
+    /// (`measures_scratch`).
+    fn scratch_bytes(
         &self,
-        image: &CfaImage<Linear>,
+        _image: &CfaImage<Linear>,
         _area: Rect,
-        clipping: [f32; 3],
+        _clipping: [f32; 3],
     ) -> Result<usize> {
-        self.scratch_bytes(image, clipping)
+        Ok(0)
     }
     /// Method settings recorded in output metadata.
     fn metadata(&self) -> Vec<(String, String)> {
         Vec::new()
-    }
-    /// Whether the method leaves demosaiced RGB unchanged, so backends can
-    /// fuse white balance and gamut into demosaic output and tiled frames can
-    /// finish colour per tile. Methods that always reconstruct the Bayer
-    /// mosaic have no RGB stage and return true. Others keep the ordinary
-    /// apply path.
-    fn rgb_identity(&self) -> bool {
-        false
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -158,12 +116,6 @@ impl HighlightReconstruction for Off {
     }
     fn uses_clipping(&self) -> bool {
         false
-    }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        Ok(())
-    }
-    fn rgb_identity(&self) -> bool {
-        true
     }
 }
 #[cfg(test)]

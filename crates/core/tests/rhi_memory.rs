@@ -1,5 +1,5 @@
 //! RHI's admission bound against measured heap use: the peak above the
-//! decoded frame while restoring must stay below `scratch_bytes_within`.
+//! decoded frame while restoring must stay below `scratch_bytes`.
 //! A counting global allocator sees every thread of this test binary; the
 //! single test keeps measurements from overlapping.
 //!
@@ -36,14 +36,15 @@ fn measure(image: &CfaImage<Linear>, area: Rect, clipping: [f32; 3]) -> (usize, 
         .install(|| measure_here(image, area, clipping))
 }
 fn measure_here(image: &CfaImage<Linear>, area: Rect, clipping: [f32; 3]) -> (usize, usize) {
-    let bound = RHI.scratch_bytes_within(image, area, clipping).unwrap();
+    let bound = RHI.scratch_bytes(image, area, clipping).unwrap();
     let mut work = CfaImage::<Linear>::new(
         Plane::new(image.size(), image.samples().to_vec()).unwrap(),
         image.pattern,
     )
     .unwrap();
     let used = peak(|| {
-        RHI.apply_bayer_within(&mut work, area, clipping, [1.; 3], &CpuBackend)
+        RHI.apply_cfa(&mut work, area, clipping, [1.; 3], &CpuBackend)
+            .unwrap()
             .unwrap();
     });
     (used, bound)

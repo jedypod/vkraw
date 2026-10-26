@@ -338,193 +338,12 @@ pub(crate) fn develop_prepared(
         frame.active_area,
         frame.crop,
     )?;
+    if let Some(mode) = options.cfa {
+        return develop_cfa(frame, options, mode, crop, highlights);
+    }
     // Metadata keeps reporting rectangles in sensor coordinates.
     let (applied, size) = (frame.applied_orientation, frame.mosaic.size());
     let sensor = move |r: Rect| applied.inverse().rect(r, size);
-    if let Some(mode) = options.cfa {
-        let source_crop = crop;
-        let crop = match options.cfa_layout {
-            Some(layout) => {
-                let pattern = frame
-                    .mosaic
-                    .pattern
-                    .bayer()
-                    .context("CFA layout conformance needs a Bayer sensor")?;
-                // Conform in sensor coordinates, as before orientation moved to
-                // decode, so equal trims keep their sensor-space tie-break.
-                let applied = frame.applied_orientation;
-                let size = frame.mosaic.size();
-                let sensor = applied.inverse();
-                let conformed = conform_crop(
-                    sensor.rect(crop, size),
-                    pattern.oriented(sensor, size),
-                    applied,
-                    layout,
-                )?;
-                applied.rect(conformed, sensor.output_size(size))
-            }
-            None => crop,
-        };
-        let CfaColor {
-            balanced,
-            gains,
-            matrix,
-            native,
-            output_gamut,
-        } = cfa_color(mode, &frame.metadata, options)?;
-        let clip_scale = match &highlights.analysis {
-            Some(analysis) if options.cfa_clip_normalize => {
-                anyhow::ensure!(
-                    mode != CfaMode::Raw,
-                    "clip normalization requires --cfa 2 or above"
-                );
-                let level = analysis.levels.into_iter().fold(f32::INFINITY, f32::min);
-                anyhow::ensure!(
-                    level.is_finite() && level > 0.,
-                    "invalid estimated clip level"
-                );
-                Some(level)
-            }
-            _ => None,
-        };
-        if balanced || clip_scale.is_some() {
-            let scales = std::array::from_fn::<f32, 3, _>(|c| {
-                (if balanced { gains[c] } else { 1. }) / clip_scale.unwrap_or(1.)
-            });
-            let pattern = frame.mosaic.pattern;
-            let width = frame.mosaic.plane.size().width;
-            frame
-                .mosaic
-                .plane
-                .data_mut()
-                .par_chunks_mut(width)
-                .enumerate()
-                .for_each(|(y, row)| {
-                    for (x, v) in row.iter_mut().enumerate() {
-                        *v *= scales[pattern.channel(x, y)];
-                    }
-                });
-        }
-        let mut metadata = frame.metadata.exif;
-        hot_pixel_metadata(&mut metadata, options, kind);
-        if let Some(native) = &native {
-            camera_metadata(&mut metadata, native);
-        }
-        if let Some(analysis) = highlights.analysis {
-            metadata.extend(analysis.metadata());
-        }
-        for (key, value) in [
-            ("camera/make", frame.metadata.make),
-            ("camera/model", frame.metadata.model),
-            (
-                "cfa-clip-normalization",
-                clip_scale.map_or_else(
-                    || "off".into(),
-                    |level| format!("divided by estimated clip level {level}"),
-                ),
-            ),
-            ("algorithm", "bypass".into()),
-            ("backend", "cpu".into()),
-            ("bayer", mode.name().into()),
-            (
-                "channels",
-                if output_gamut.as_ref().is_some_and(|g| g.xyz) {
-                    format!(
-                        "R=X G=Y B=Z, {} sensor samples at their CFA sites",
-                        kind.name()
-                    )
-                } else {
-                    format!(
-                        "RGB={} sensor samples at their CFA sites, zero elsewhere",
-                        kind.name()
-                    )
-                },
-            ),
-            (
-                "cfa-pattern",
-                frame.mosaic.pattern.shifted(crop.x, crop.y).name(),
-            ),
-            ("output-transfer", "linear".into()),
-            ("demosaic-transfer", "bypass".into()),
-            (
-                "white-balance",
-                if balanced {
-                    format!("{:?}", options.white_balance)
-                } else {
-                    "bypass".into()
-                },
-            ),
-            ("rgb-gains", format!("{gains:?}")),
-            ("highlight", "bypass".into()),
-            (
-                "output-gamut_name",
-                if mode == CfaMode::Gamut {
-                    options
-                        .gamut
-                        .as_ref()
-                        .map_or("native", |g| g.name.as_str())
-                        .into()
-                } else {
-                    "bypass".into()
-                },
-            ),
-            ("camera-to-output", numbers(matrix.into_iter().flatten())),
-            ("sensor-clipping", format!("{:?}", frame.clipping)),
-            ("source-orientation", frame.source_orientation.0.to_string()),
-            (
-                "applied-orientation",
-                frame.applied_orientation.0.to_string(),
-            ),
-            ("source-crop", format!("{:?}", sensor(frame.crop))),
-            (
-                "source-active-area",
-                format!("{:?}", sensor(frame.active_area)),
-            ),
-            ("output-crop-mode", options.crop.name().into()),
-            ("output-crop", format!("{:?}", sensor(crop))),
-            (
-                "cfa-layout",
-                match options.cfa_layout {
-                    Some(layout) => {
-                        format!(
-                            "{} enforced; trimmed from {:?}",
-                            layout.name(),
-                            sensor(source_crop)
-                        )
-                    }
-                    None => "source".into(),
-                },
-            ),
-            (
-                "raw-linearization",
-                if mode == CfaMode::Raw {
-                    format!(
-                        "rawler decoder; raw sensor values divided by white level {}, no black subtraction",
-                        frame.white_level
-                    )
-                } else {
-                    "rawler decoder; black-subtracted and normalized".into()
-                },
-            ),
-        ] {
-            metadata.insert(key.into(), value);
-        }
-        return Ok(DevelopedFrame {
-            pixels: DevelopedPixels::Cfa {
-                pattern: frame.mosaic.pattern,
-                plane: frame.mosaic.plane,
-                matrix,
-            },
-            crop,
-            applied_orientation: frame.applied_orientation,
-            metadata,
-            output_gamut,
-            demosaic_time: Duration::ZERO,
-            color_time: Duration::ZERO,
-            highlight_time: clip_scale.is_some().then_some(highlights.time),
-            warnings: Vec::new(),
-        });
-    }
     let color = camera::compile_with_camera(
         &frame.metadata,
         &options.white_balance,
@@ -533,7 +352,7 @@ pub(crate) fn develop_prepared(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let start = Instant::now();
-    let cfa_highlights = options.highlight.apply_cfa_within(
+    let cfa_highlights = options.highlight.apply_cfa(
         &mut frame.mosaic,
         frame.active_area,
         highlights.clipping,
@@ -547,28 +366,17 @@ pub(crate) fn develop_prepared(
         frame.mosaic.mirror_outside(frame.active_area);
     }
     let start = Instant::now();
-    let pixel_highlight = if bayer_highlights {
-        &highlight::OFF
-    } else {
-        options.highlight.as_ref()
-    };
-    let clipping = std::array::from_fn(|i| highlights.clipping[i] * gains[i]);
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
-    // Without an RGB highlight stage, colour is a fixed epilogue of develop:
-    // the backend applies white balance and gamut (and binary16 rounding for
-    // half output) in its readback, or per tile.
-    let developed = if pixel_highlight.rgb_identity() {
-        backend.try_develop(
-            options.algorithm.as_ref(),
-            &frame.mosaic,
-            options.transfer(),
-            &pixel_color,
-            sample_type,
-        )?
-    } else {
-        None
-    };
-    let (pixels, demosaic_time, color_time) = if let Some(developed) = developed {
+    // Colour is a fixed epilogue of develop: the backend applies white
+    // balance and gamut (and binary16 rounding for half output) in its
+    // readback, or per tile.
+    let (pixels, demosaic_time, color_time) = if let Some(developed) = backend.try_develop(
+        options.algorithm.as_ref(),
+        &frame.mosaic,
+        options.transfer(),
+        &pixel_color,
+        sample_type,
+    )? {
         drop(frame.mosaic);
         // Colour is part of the readback or each tile; it has no separate time.
         (
@@ -579,40 +387,24 @@ pub(crate) fn develop_prepared(
             start.elapsed(),
             Duration::ZERO,
         )
-    } else if let Some(mut rgb) = backend.try_demosaic_with_transfer(
-        options.algorithm.as_ref(),
-        &frame.mosaic,
-        options.transfer(),
-    )? {
-        drop(frame.mosaic);
-        let demosaic_time = start.elapsed();
-        let start = Instant::now();
-        crate::color::processing::apply(&mut rgb, gains, clipping, pixel_highlight, matrix)?;
-        (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     } else {
         let encoded = transfer::encode_bayer(frame.mosaic, options.transfer());
         let encoded_rgb = backend.demosaic(options.algorithm.as_ref(), &encoded)?;
         drop(encoded);
         let demosaic_time = start.elapsed();
         // On the host, colour starts from the transfer-encoded RGB: the
-        // inverse transfer joins the colour traversal when it can.
+        // inverse transfer joins the colour traversal.
         let start = Instant::now();
-        let rgb = if pixel_highlight.rgb_identity() {
-            pixel_color.apply_encoded(encoded_rgb, options.transfer())?
-        } else {
-            let mut rgb = transfer::decode_rgb(encoded_rgb, options.transfer());
-            crate::color::processing::apply(&mut rgb, gains, clipping, pixel_highlight, matrix)?;
-            rgb
-        };
+        let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     };
     let mut metadata = frame.metadata.exif;
     let mut warnings = Vec::new();
     let highlight_name = if configured.highlight_unsupported(kind) {
         let reason = format!(
-            "{} needs a {} sensor",
+            "{} does not support {} sensors",
             configured.highlight.name(),
-            configured.highlight.requirements().cfa.name()
+            kind.name()
         );
         warnings.push(format!(
             "highlight reconstruction is off for {} frames: {reason}",
@@ -628,9 +420,40 @@ pub(crate) fn develop_prepared(
     if let Some(analysis) = highlights.analysis {
         metadata.extend(analysis.metadata());
     }
+    Common {
+        make: frame.metadata.make,
+        model: frame.metadata.model,
+        // An algorithm without a device implementation always ran on the
+        // CPU, even when the GPU stays enabled for other frames.
+        backend: if options.algorithm.descriptor().device.is_some() {
+            backend.name()
+        } else {
+            "cpu"
+        },
+        white_balance: format!("{:?}", options.white_balance),
+        gains,
+        highlight: highlight_name,
+        gamut_name: options
+            .gamut
+            .as_ref()
+            .map_or("native", |g| g.name.as_str())
+            .into(),
+        matrix,
+        channels: if options.gamut.as_ref().is_some_and(|g| g.xyz) {
+            "R=X G=Y B=Z"
+        } else {
+            "RGB"
+        }
+        .into(),
+        source_orientation: frame.source_orientation,
+        applied_orientation: frame.applied_orientation,
+        source_crop: sensor(frame.crop),
+        active_area: sensor(frame.active_area),
+        crop_mode: options.crop,
+        crop: sensor(crop),
+    }
+    .insert(&mut metadata);
     for (key, value) in [
-        ("camera/make", frame.metadata.make),
-        ("camera/model", frame.metadata.model),
         ("algorithm", options.algorithm.name().into()),
         (
             "algorithm-settings",
@@ -650,28 +473,13 @@ pub(crate) fn develop_prepared(
                 .post_filter()
                 .map_or_else(|| "off".into(), |f| f.describe()),
         ),
-        (
-            "backend",
-            // An algorithm without a device implementation always ran on the
-            // CPU, even when the GPU stays enabled for other frames.
-            if options.algorithm.descriptor().device.is_some() {
-                backend.name()
-            } else {
-                "cpu"
-            }
-            .into(),
-        ),
         ("demosaic-transfer", options.transfer().name().into()),
         (
             "demosaic-transfer-revision",
             options.transfer().revision().to_string(),
         ),
         ("demosaic-transfer-precision", "float32".into()),
-        ("output-transfer", "linear".into()),
-        ("white-balance", format!("{:?}", options.white_balance)),
-        ("rgb-gains", format!("{gains:?}")),
         ("sensor-clipping", format!("{:?}", frame.clipping)),
-        ("highlight", highlight_name.clone()),
         (
             "highlight-stage",
             if !bayer_highlights {
@@ -683,51 +491,16 @@ pub(crate) fn develop_prepared(
             }
             .into(),
         ),
-        (
-            "output-gamut_name",
-            options
-                .gamut
-                .as_ref()
-                .map_or("native", |g| g.name.as_str())
-                .into(),
-        ),
-        ("camera-to-output", numbers(matrix.into_iter().flatten())),
-        (
-            "channels",
-            if options.gamut.as_ref().is_some_and(|g| g.xyz) {
-                "R=X G=Y B=Z"
-            } else {
-                "RGB"
-            }
-            .into(),
-        ),
-        ("source-orientation", frame.source_orientation.0.to_string()),
-        (
-            "applied-orientation",
-            frame.applied_orientation.0.to_string(),
-        ),
-        ("source-crop", format!("{:?}", sensor(frame.crop))),
-        (
-            "source-active-area",
-            format!("{:?}", sensor(frame.active_area)),
-        ),
-        ("output-crop-mode", options.crop.name().into()),
-        ("output-crop", format!("{:?}", sensor(crop))),
     ] {
         metadata.insert(key.into(), value);
     }
     if let Some(gamut) = &color.camera_gamut {
         camera_metadata(&mut metadata, gamut);
     }
-    if let Some(gamut) = options.gamut.as_ref().or(color.camera_gamut.as_ref()) {
-        metadata.insert(
-            "output-rgb_to_xyz".into(),
-            numbers(gamut.rgb_to_xyz.into_iter().flatten()),
-        );
-        if let Some(primaries) = gamut.chromaticities() {
-            metadata.insert("output-gamut_primaries".into(), numbers(primaries));
-        }
-    }
+    output_gamut_metadata(
+        &mut metadata,
+        options.gamut.as_ref().or(color.camera_gamut.as_ref()),
+    );
     let scale = options.algorithm.descriptor().downsample;
     if scale > 1 {
         metadata.insert("output-scale".into(), format!("1/{scale}"));
@@ -743,6 +516,189 @@ pub(crate) fn develop_prepared(
         highlight_time: (bayer_highlights || highlights.analysis.is_some())
             .then_some(bayer_highlight_time),
         warnings,
+    })
+}
+/// Export the linear mosaic in a CFA mode: no demosaic or highlight
+/// reconstruction, only the mode's colour stages and clip normalization.
+fn develop_cfa(
+    mut frame: RawFrame,
+    options: &DevelopOptions,
+    mode: CfaMode,
+    crop: Rect,
+    highlights: PreparedHighlights,
+) -> Result<DevelopedFrame> {
+    let kind = frame.mosaic.pattern.kind();
+    // Metadata keeps reporting rectangles in sensor coordinates.
+    let (applied, size) = (frame.applied_orientation, frame.mosaic.size());
+    let sensor = move |r: Rect| applied.inverse().rect(r, size);
+    let source_crop = crop;
+    let crop = match options.cfa_layout {
+        Some(layout) => {
+            let pattern = frame
+                .mosaic
+                .pattern
+                .bayer()
+                .context("CFA layout conformance needs a Bayer sensor")?;
+            // Conform in sensor coordinates, as before orientation moved to
+            // decode, so equal trims keep their sensor-space tie-break.
+            let applied = frame.applied_orientation;
+            let size = frame.mosaic.size();
+            let sensor = applied.inverse();
+            let conformed = conform_crop(
+                sensor.rect(crop, size),
+                pattern.oriented(sensor, size),
+                applied,
+                layout,
+            )?;
+            applied.rect(conformed, sensor.output_size(size))
+        }
+        None => crop,
+    };
+    let CfaColor {
+        balanced,
+        gains,
+        matrix,
+        native,
+        output_gamut,
+    } = cfa_color(mode, &frame.metadata, options)?;
+    let clip_scale = match &highlights.analysis {
+        Some(analysis) if options.cfa_clip_normalize => {
+            anyhow::ensure!(
+                mode != CfaMode::Raw,
+                "clip normalization requires --cfa 2 or above"
+            );
+            let level = analysis.levels.into_iter().fold(f32::INFINITY, f32::min);
+            anyhow::ensure!(
+                level.is_finite() && level > 0.,
+                "invalid estimated clip level"
+            );
+            Some(level)
+        }
+        _ => None,
+    };
+    if balanced || clip_scale.is_some() {
+        let scales = std::array::from_fn::<f32, 3, _>(|c| {
+            (if balanced { gains[c] } else { 1. }) / clip_scale.unwrap_or(1.)
+        });
+        let pattern = frame.mosaic.pattern;
+        let width = frame.mosaic.plane.size().width;
+        frame
+            .mosaic
+            .plane
+            .data_mut()
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(y, row)| {
+                for (x, v) in row.iter_mut().enumerate() {
+                    *v *= scales[pattern.channel(x, y)];
+                }
+            });
+    }
+    let mut metadata = frame.metadata.exif;
+    hot_pixel_metadata(&mut metadata, options, kind);
+    if let Some(native) = &native {
+        camera_metadata(&mut metadata, native);
+    }
+    if let Some(analysis) = highlights.analysis {
+        metadata.extend(analysis.metadata());
+    }
+    Common {
+        make: frame.metadata.make,
+        model: frame.metadata.model,
+        backend: "cpu",
+        white_balance: if balanced {
+            format!("{:?}", options.white_balance)
+        } else {
+            "bypass".into()
+        },
+        gains,
+        highlight: "bypass".into(),
+        gamut_name: if mode == CfaMode::Gamut {
+            options
+                .gamut
+                .as_ref()
+                .map_or("native", |g| g.name.as_str())
+                .into()
+        } else {
+            "bypass".into()
+        },
+        matrix,
+        channels: if output_gamut.as_ref().is_some_and(|g| g.xyz) {
+            format!(
+                "R=X G=Y B=Z, {} sensor samples at their CFA sites",
+                kind.name()
+            )
+        } else {
+            format!(
+                "RGB={} sensor samples at their CFA sites, zero elsewhere",
+                kind.name()
+            )
+        },
+        source_orientation: frame.source_orientation,
+        applied_orientation: frame.applied_orientation,
+        source_crop: sensor(frame.crop),
+        active_area: sensor(frame.active_area),
+        crop_mode: options.crop,
+        crop: sensor(crop),
+    }
+    .insert(&mut metadata);
+    for (key, value) in [
+        (
+            "cfa-clip-normalization",
+            clip_scale.map_or_else(
+                || "off".into(),
+                |level| format!("divided by estimated clip level {level}"),
+            ),
+        ),
+        ("algorithm", "bypass".into()),
+        ("bayer", mode.name().into()),
+        (
+            "cfa-pattern",
+            frame.mosaic.pattern.shifted(crop.x, crop.y).name(),
+        ),
+        ("demosaic-transfer", "bypass".into()),
+        ("sensor-clipping", format!("{:?}", frame.clipping)),
+        (
+            "cfa-layout",
+            match options.cfa_layout {
+                Some(layout) => {
+                    format!(
+                        "{} enforced; trimmed from {:?}",
+                        layout.name(),
+                        sensor(source_crop)
+                    )
+                }
+                None => "source".into(),
+            },
+        ),
+        (
+            "raw-linearization",
+            if mode == CfaMode::Raw {
+                format!(
+                    "rawler decoder; raw sensor values divided by white level {}, no black subtraction",
+                    frame.white_level
+                )
+            } else {
+                "rawler decoder; black-subtracted and normalized".into()
+            },
+        ),
+    ] {
+        metadata.insert(key.into(), value);
+    }
+    Ok(DevelopedFrame {
+        pixels: DevelopedPixels::Cfa {
+            pattern: frame.mosaic.pattern,
+            plane: frame.mosaic.plane,
+            matrix,
+        },
+        crop,
+        applied_orientation: frame.applied_orientation,
+        metadata,
+        output_gamut,
+        demosaic_time: Duration::ZERO,
+        color_time: Duration::ZERO,
+        highlight_time: clip_scale.is_some().then_some(highlights.time),
+        warnings: Vec::new(),
     })
 }
 /// Develop a source the camera stored already demosaiced. Demosaic and
@@ -830,41 +786,34 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
     if let Some(native) = &native {
         camera_metadata(&mut metadata, native);
     }
+    Common {
+        make: frame.metadata.make,
+        model: frame.metadata.model,
+        backend: "cpu",
+        white_balance,
+        gains,
+        highlight: "bypass".into(),
+        gamut_name,
+        matrix,
+        channels: if output_gamut.as_ref().is_some_and(|g| g.xyz) {
+            "R=X G=Y B=Z"
+        } else {
+            "RGB"
+        }
+        .into(),
+        source_orientation: frame.source_orientation,
+        applied_orientation: frame.applied_orientation,
+        source_crop: sensor(frame.crop),
+        active_area: sensor(frame.active_area),
+        crop_mode: options.crop,
+        crop: sensor(crop),
+    }
+    .insert(&mut metadata);
     for (key, value) in [
-        ("camera/make", frame.metadata.make),
-        ("camera/model", frame.metadata.model),
         ("source-layout", "demosaiced linear RGB".into()),
         ("hot-pixels", "bypass (demosaiced source)".into()),
         ("algorithm", "bypass".into()),
-        ("backend", "cpu".into()),
         ("demosaic-transfer", "bypass".into()),
-        ("output-transfer", "linear".into()),
-        ("white-balance", white_balance),
-        ("rgb-gains", format!("{gains:?}")),
-        ("highlight", "bypass".into()),
-        ("output-gamut_name", gamut_name),
-        ("camera-to-output", numbers(matrix.into_iter().flatten())),
-        (
-            "channels",
-            if output_gamut.as_ref().is_some_and(|g| g.xyz) {
-                "R=X G=Y B=Z"
-            } else {
-                "RGB"
-            }
-            .into(),
-        ),
-        ("source-orientation", frame.source_orientation.0.to_string()),
-        (
-            "applied-orientation",
-            frame.applied_orientation.0.to_string(),
-        ),
-        ("source-crop", format!("{:?}", sensor(frame.crop))),
-        (
-            "source-active-area",
-            format!("{:?}", sensor(frame.active_area)),
-        ),
-        ("output-crop-mode", options.crop.name().into()),
-        ("output-crop", format!("{:?}", sensor(crop))),
         (
             "raw-linearization",
             if options.cfa == Some(CfaMode::Raw) {
@@ -882,15 +831,7 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
     if let Some(cfa) = options.cfa {
         metadata.insert("bayer".into(), format!("{} (applied to RGB)", cfa.name()));
     }
-    if let Some(gamut) = output_gamut.as_ref() {
-        metadata.insert(
-            "output-rgb_to_xyz".into(),
-            numbers(gamut.rgb_to_xyz.into_iter().flatten()),
-        );
-        if let Some(primaries) = gamut.chromaticities() {
-            metadata.insert("output-gamut_primaries".into(), numbers(primaries));
-        }
-    }
+    output_gamut_metadata(&mut metadata, output_gamut.as_ref());
     Ok(DevelopedFrame {
         pixels: DevelopedPixels::Rgb(frame.rgb),
         crop,
@@ -1023,6 +964,66 @@ fn numbers(values: impl IntoIterator<Item = f64>) -> String {
         .join(" ")
 }
 
+/// Metadata every develop route records. Values that differ by route are
+/// given; the rest are formatted here. Rectangles are in sensor coordinates.
+struct Common {
+    make: String,
+    model: String,
+    backend: &'static str,
+    white_balance: String,
+    gains: [f32; 3],
+    highlight: String,
+    gamut_name: String,
+    matrix: Matrix,
+    channels: String,
+    source_orientation: Orientation,
+    applied_orientation: Orientation,
+    source_crop: Rect,
+    active_area: Rect,
+    crop_mode: CropMode,
+    crop: Rect,
+}
+impl Common {
+    fn insert(self, metadata: &mut Metadata) {
+        for (key, value) in [
+            ("camera/make", self.make),
+            ("camera/model", self.model),
+            ("backend", self.backend.into()),
+            ("output-transfer", "linear".into()),
+            ("white-balance", self.white_balance),
+            ("rgb-gains", format!("{:?}", self.gains)),
+            ("highlight", self.highlight),
+            ("output-gamut_name", self.gamut_name),
+            (
+                "camera-to-output",
+                numbers(self.matrix.into_iter().flatten()),
+            ),
+            ("channels", self.channels),
+            ("source-orientation", self.source_orientation.0.to_string()),
+            (
+                "applied-orientation",
+                self.applied_orientation.0.to_string(),
+            ),
+            ("source-crop", format!("{:?}", self.source_crop)),
+            ("source-active-area", format!("{:?}", self.active_area)),
+            ("output-crop-mode", self.crop_mode.name().into()),
+            ("output-crop", format!("{:?}", self.crop)),
+        ] {
+            metadata.insert(key.into(), value);
+        }
+    }
+}
+fn output_gamut_metadata(metadata: &mut Metadata, gamut: Option<&Gamut>) {
+    if let Some(gamut) = gamut {
+        metadata.insert(
+            "output-rgb_to_xyz".into(),
+            numbers(gamut.rgb_to_xyz.into_iter().flatten()),
+        );
+        if let Some(primaries) = gamut.chromaticities() {
+            metadata.insert("output-gamut_primaries".into(), numbers(primaries));
+        }
+    }
+}
 fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
     metadata.insert("camera-gamut_name".into(), "native".into());
     metadata.insert(

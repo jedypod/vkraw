@@ -9,7 +9,7 @@ use vkraw_core::{
     color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
-    highlight::{HighlightReconstruction, OFF, RHI},
+    highlight::{OFF, RHI},
     image::{
         BayerPattern, CfaImage, HalfRgbImage, Interpolation, Linear, Orientation, Plane, Rect,
         RgbImage, Size,
@@ -18,16 +18,6 @@ use vkraw_core::{
     transfer::DemosaicTransfer,
 };
 
-/// An RGB highlight stage, which the half hook must not skip.
-struct RgbStage;
-impl HighlightReconstruction for RgbStage {
-    fn name(&self) -> &'static str {
-        "rgb-stage"
-    }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
 /// CPU demosaic, plus a half hook that records its colour and reproduces the
 /// host path's output exactly.
 #[derive(Default)]
@@ -58,13 +48,7 @@ impl ComputeBackend for HalfBackend {
         );
         let mut rgb =
             vkraw_core::transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded)?, curve);
-        vkraw_core::color::processing::apply(
-            &mut rgb,
-            color.gains,
-            [1.; 3],
-            &OFF,
-            color.matrix.map(|r| r.map(f64::from)),
-        )?;
+        color.apply(&mut rgb)?;
         Ok(Some(Developed::Half(HalfRgbImage::from_rgb(&rgb))))
     }
     fn name(&self) -> &'static str {
@@ -111,7 +95,7 @@ fn frame(size: Size) -> RawFrame {
 }
 
 #[test]
-fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
+fn half_output_is_fused_only_for_half_samples() {
     let size = Size::new(41, 29).unwrap();
     let backend = HalfBackend::default();
     let options = |highlight: vkraw_core::highlight::Method| DevelopOptions {
@@ -119,7 +103,6 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
         white_balance: WhiteBalance::Gains([2., 1., 1.5]),
         ..Default::default()
     };
-    // RHI handles highlights on Bayer data, so the RGB stage is identity.
     for highlight in [
         Arc::new(RHI) as vkraw_core::highlight::Method,
         Arc::new(OFF),
@@ -187,19 +170,15 @@ fn half_output_is_fused_only_for_half_samples_and_identity_rgb_highlights() {
         );
     }
     let calls = backend.calls.load(Ordering::Relaxed);
-    // Float output, an RGB highlight stage and plain `develop` keep f32.
-    for (highlight, sample_type) in [
-        (
-            Arc::new(RHI) as vkraw_core::highlight::Method,
-            ExrSampleType::Float,
-        ),
-        (Arc::new(RgbStage), ExrSampleType::Half),
-    ] {
-        let developed =
-            develop::develop_for_output(frame(size), &options(highlight), &backend, sample_type)
-                .unwrap();
-        assert!(matches!(developed.pixels, DevelopedPixels::Rgb(_)));
-    }
+    // Float output and plain `develop` keep f32.
+    let developed = develop::develop_for_output(
+        frame(size),
+        &options(Arc::new(RHI)),
+        &backend,
+        ExrSampleType::Float,
+    )
+    .unwrap();
+    assert!(matches!(developed.pixels, DevelopedPixels::Rgb(_)));
     let developed = develop::develop(frame(size), &options(Arc::new(OFF)), &backend).unwrap();
     assert!(matches!(developed.pixels, DevelopedPixels::Rgb(_)));
     assert_eq!(backend.calls.load(Ordering::Relaxed), calls);

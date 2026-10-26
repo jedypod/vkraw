@@ -157,11 +157,11 @@ impl<'a> FrameResourcePlan<'a> {
         let options = self.options.for_cfa(frame.mosaic.pattern.kind())?;
         let substituted = matches!(options, std::borrow::Cow::Owned(_));
         let scratch = if options.cfa.is_none() && options.highlight.measures_scratch() {
-            Some(options.highlight.scratch_bytes_within(
-                &frame.mosaic,
-                frame.active_area,
-                clipping,
-            )?)
+            Some(
+                options
+                    .highlight
+                    .scratch_bytes(&frame.mosaic, frame.active_area, clipping)?,
+            )
         } else {
             None
         };
@@ -335,12 +335,10 @@ impl Output {
     }
 }
 
-/// A frame can write half tiles when its EXR stores binary16 and any RGB
-/// highlight stage is pointwise.
+/// A frame can write half tiles when it is demosaiced and its EXR stores
+/// binary16.
 fn half_tiles(options: &DevelopOptions, settings: &ExrSettings) -> bool {
-    options.cfa.is_none()
-        && settings.sample_type == ExrSampleType::Half
-        && options.highlight.rgb_identity()
+    options.cfa.is_none() && settings.sample_type == ExrSampleType::Half
 }
 
 /// The demosaic backend that keeps a frame within `total` bytes, with an
@@ -421,13 +419,13 @@ fn host_bytes(
     let codec = settings
         .compression
         .allowance(size, settings.block_limit(size, threads)?)?;
-    let (highlight, clipping, transfer) = if options.cfa.is_some() {
+    let (highlight, clipping) = if options.cfa.is_some() {
         let clipping = if options.cfa_clip_normalize {
             crate::highlight::clipping::SCRATCH_BYTES
         } else {
             0
         };
-        (0, clipping, 0)
+        (0, clipping)
     } else {
         (
             // Measured scratch replaces the per-pixel declaration. A declared
@@ -435,14 +433,13 @@ fn host_bytes(
             if scratch.is_some() {
                 0
             } else {
-                options.highlight.requirements().scratch_bytes_per_pixel
+                options.highlight.scratch_bytes_per_pixel()
             },
             if options.highlight.uses_clipping() {
                 crate::highlight::clipping::SCRATCH_BYTES
             } else {
                 0
             },
-            options.transfer().scratch_bytes_per_pixel(),
         )
     };
     let frame_buffers = output.frame_buffers(size)?;
@@ -472,7 +469,7 @@ fn host_bytes(
             decode,
             prepass,
             pixels(4usize.checked_add(highlight)?)?.checked_add(scratch.unwrap_or(0))?,
-            frame_buffers.checked_add(pixels(transfer)?)?,
+            frame_buffers,
             colour,
             pixels(rgb)?.checked_add(codec)?,
         ])

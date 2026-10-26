@@ -9,26 +9,13 @@ use super::{
     mlri_residual::{self, Direction},
 };
 use crate::{
-    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Parameter},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
     image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage},
 };
 use anyhow::Result;
 pub struct Mlri;
 pub static MLRI: Mlri = Mlri;
-const PARAMETERS: [Parameter; 3] = [
-    Parameter {
-        name: "sigma",
-        default: 1.,
-    },
-    Parameter {
-        name: "gradius",
-        default: 3.,
-    },
-    Parameter {
-        name: "radius",
-        default: 5.,
-    },
-];
+
 fn filter(guide: &Plane, samples: &Plane, mask: &Plane, kind: Laplacian, radius: usize) -> Plane {
     weighted_minimized_laplacian_filter(
         guide,
@@ -51,9 +38,7 @@ impl DemosaicAlgorithm for Mlri {
     fn description(&self) -> &'static str {
         "Weighted minimized-Laplacian residual interpolation; smoother residuals around difficult detail."
     }
-    fn parameters(&self) -> &'static [Parameter] {
-        &PARAMETERS
-    }
+
     fn descriptor(&self) -> Descriptor {
         // Includes live directional estimates and banded f64 filter moments.
         Descriptor {

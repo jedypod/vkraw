@@ -3,13 +3,6 @@ use crate::image::{CfaImage, CfaKind, Interpolation, Linear, RgbImage, Size};
 use anyhow::Result;
 use std::sync::Arc;
 
-/// A fixed internal constant of a method, recorded for reference.
-#[derive(Debug, Clone, Copy)]
-pub struct Parameter {
-    pub name: &'static str,
-    pub default: f64,
-}
-
 /// A user-adjustable setting of a configurable method. Values travel as f64
 /// in [`Setting`] order; a choice is the index of its option.
 #[derive(Debug, Clone, Copy)]
@@ -100,15 +93,6 @@ pub fn check_settings(settings: &[Setting], values: &[f64]) -> anyhow::Result<()
         setting.check(*value)?;
     }
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Requirements {
-    pub radius: usize,
-    pub local: bool,
-    pub scratch_bytes_per_pixel: usize,
-    /// The colour filter array kind whose geometry the method assumes.
-    pub cfa: CfaKind,
 }
 
 /// Every per-algorithm fact the planners, backends and documentation use,
@@ -205,9 +189,6 @@ pub trait DemosaicAlgorithm: Send + Sync {
     fn description(&self) -> &'static str {
         ""
     }
-    fn parameters(&self) -> &'static [Parameter] {
-        &[]
-    }
     /// Adjustable settings, in the order [`Self::configure`] takes values.
     fn settings(&self) -> &'static [Setting] {
         &[]
@@ -231,21 +212,6 @@ pub trait DemosaicAlgorithm: Send + Sync {
     }
     /// The algorithm's single declaration of halo, scratch and device layout.
     fn descriptor(&self) -> Descriptor;
-    /// Derived from [`Self::descriptor`].
-    fn requirements(&self) -> Requirements {
-        let d = self.descriptor();
-        Requirements {
-            radius: d.halo.unwrap_or(0),
-            local: d.halo.is_some(),
-            scratch_bytes_per_pixel: d.scratch_bytes_per_pixel,
-            cfa: d.cfa,
-        }
-    }
-    /// Complete dependency radius, including chained passes and iteration
-    /// selection. Algorithms without a proven finite bound remain untiled.
-    fn tiling_radius(&self) -> Option<usize> {
-        self.descriptor().halo
-    }
     fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>>;
 }
 
@@ -303,8 +269,7 @@ pub trait ComputeBackend: Send + Sync {
     /// epilogue: demosaic transfer, demosaic, inverse transfer, then `color`
     /// (white balance and gamut). Half output may also be rounded to EXR
     /// binary16 here, returning [`Developed::Half`]; otherwise the writer
-    /// rounds. Callers use it only when the RGB highlight stage is pointwise.
-    /// Samples must be finite (and, when rounded here, within the binary16
+    /// rounds. Samples must be finite (and, when rounded here, within the binary16
     /// range), or the call fails with the same errors as the host path. None
     /// requests the host path, which also handles whole-frame CPU fallback.
     fn try_develop(
@@ -357,10 +322,7 @@ pub trait ComputeBackend: Send + Sync {
     fn is_memory_error(&self, _: &anyhow::Error) -> bool {
         false
     }
-    /// What a tile costs this backend, used to choose tile layouts.
-    fn tile_cost(&self) -> crate::tiling::TileCost {
-        crate::tiling::TileCost::CPU
-    }
+
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
