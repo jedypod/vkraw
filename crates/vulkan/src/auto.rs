@@ -1,0 +1,355 @@
+//! Automatic backend selection: the device first, then device tiles, then
+//! the host.
+use crate::{SampleRangeError, VulkanBackend};
+use anyhow::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
+use vkraw_core::{
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
+    color::processing::PixelColor,
+    encoding::ExrSampleType,
+    image::{CfaImage, Interpolation, Linear, RgbImage, Size},
+    tiling::{MemoryLimitedBackend, Plan, TileCost},
+};
+/// Automatic fallback also handles device loss and oversized GPU bindings.
+/// After a runtime failure this process uses CPU for the remaining frames.
+pub struct AutoBackend {
+    pub gpu: Option<VulkanBackend>,
+    pub(crate) disabled: AtomicBool,
+}
+impl AutoBackend {
+    pub fn cpu_only() -> Self {
+        Self {
+            gpu: None,
+            disabled: AtomicBool::new(true),
+        }
+    }
+    pub fn new() -> Self {
+        let (auto, reason) = Self::detect();
+        if let Some(e) = reason {
+            eprintln!("Vulkan unavailable ({e:#}); using CPU");
+        }
+        auto
+    }
+    /// [`Self::new`] without printing: also returns why Vulkan is unavailable.
+    pub fn detect() -> (Self, Option<anyhow::Error>) {
+        match VulkanBackend::new() {
+            Ok(gpu) => (
+                Self {
+                    gpu: Some(gpu),
+                    disabled: AtomicBool::new(false),
+                },
+                None,
+            ),
+            Err(e) => (
+                Self {
+                    gpu: None,
+                    disabled: AtomicBool::new(true),
+                },
+                Some(e),
+            ),
+        }
+    }
+}
+/// One device step of a frame's plan list; the host route always ends it.
+#[derive(Debug)]
+enum Step {
+    /// The whole frame on the device.
+    Device,
+    /// The device in tiles, planned after the whole frame ran out of memory.
+    DeviceTiles(Plan),
+}
+impl AutoBackend {
+    /// The enabled device, if it implements `algorithm`.
+    fn device_for(&self, algorithm: &dyn DemosaicAlgorithm) -> Option<&VulkanBackend> {
+        self.gpu
+            .as_ref()
+            .filter(|gpu| !self.disabled.load(Ordering::Relaxed) && gpu.supports(algorithm))
+    }
+    /// Walk a frame's plans, cheapest first: the whole frame on the device,
+    /// then device tiles, then the host. Out of memory replans tiles from a
+    /// fresh memory sample and, failing that, leaves this frame to the host;
+    /// any other device error disables the device for the rest of the run.
+    /// A frame error (a sample beyond binary16) is the frame's on every route
+    /// and is returned. `route` names the work in messages; `curve` selects
+    /// the tiles' transfer route.
+    fn run_plans<T>(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        size: Size,
+        curve: Option<&dyn vkraw_core::transfer::DemosaicTransfer>,
+        route: &str,
+        mut attempt: impl FnMut(&VulkanBackend, Step) -> Result<Option<T>>,
+        host: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let Some(gpu) = self.device_for(algorithm) else {
+            return host();
+        };
+        let mut steps = std::collections::VecDeque::from([Step::Device]);
+        while let Some(step) = steps.pop_front() {
+            let whole = matches!(step, Step::Device);
+            let error = match attempt(gpu, step) {
+                Ok(output) => return Ok(output),
+                Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => {
+                    return Err(error);
+                }
+                Err(error) => error,
+            };
+            gpu.release_workspace();
+            if !gpu.is_memory_error(&error) {
+                self.disabled.store(true, Ordering::Relaxed);
+                eprintln!("Vulkan {route} failed ({error:#}); using CPU");
+                break;
+            }
+            if whole && algorithm.tiling_radius().is_some() {
+                gpu.refresh_memory();
+                let plan = gpu.working_bytes(size, algorithm).and_then(|limit| {
+                    MemoryLimitedBackend::new(gpu, limit).retry_plan(size, algorithm, curve)
+                });
+                if let Ok(plan) = plan {
+                    steps.push_back(Step::DeviceTiles(plan));
+                    continue;
+                }
+            }
+            eprintln!("Vulkan {route} out of memory ({error:#}); this frame uses CPU");
+        }
+        host()
+    }
+}
+impl Default for AutoBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl ComputeBackend for AutoBackend {
+    fn solve_laplacian(
+        &self,
+        system: &vkraw_core::laplacian::Hierarchy,
+        budget: vkraw_core::laplacian::Budget,
+    ) -> Result<Vec<f32>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.laplacian_solve(system, budget) {
+                Ok(ratios) => return Ok(ratios),
+                Err(error) => {
+                    if !gpu.is_memory_error(&error) {
+                        self.disabled.store(true, Ordering::Relaxed);
+                    }
+                    eprintln!("Vulkan highlight solve unavailable ({error:#}); using CPU solver");
+                }
+            }
+        }
+        system.solve_cpu(budget)
+    }
+    fn supports_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+    ) -> bool {
+        !self.disabled.load(Ordering::Relaxed)
+            && self
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.supports_transfer(algorithm, curve))
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        let size = input.size();
+        self.run_plans(
+            algorithm,
+            size,
+            Some(curve),
+            "transfer",
+            |gpu, step| match step {
+                Step::Device => gpu.try_demosaic_with_transfer(algorithm, input, curve),
+                Step::DeviceTiles(plan) => gpu
+                    .working_bytes(size, algorithm)
+                    .and_then(|limit| {
+                        MemoryLimitedBackend::new(gpu, limit)
+                            .transfer_with(plan, algorithm, input, curve)
+                    })
+                    .map(Some),
+            },
+            || Ok(None),
+        )
+    }
+    fn try_develop(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+    ) -> Result<Option<Developed>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        let size = input.size();
+        self.run_plans(
+            algorithm,
+            size,
+            Some(curve),
+            "develop",
+            |gpu, step| match step {
+                Step::Device => gpu.try_develop(algorithm, input, curve, color, sample_type),
+                Step::DeviceTiles(plan) => gpu
+                    .working_bytes(size, algorithm)
+                    .and_then(|limit| {
+                        MemoryLimitedBackend::new(gpu, limit)
+                            .develop_with(plan, algorithm, input, curve, color)
+                    })
+                    .map(Some),
+            },
+            // The caller's host path reuses the untouched linear mosaic.
+            || Ok(None),
+        )
+    }
+    fn name(&self) -> &'static str {
+        if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
+            "gpu"
+        } else {
+            "cpu"
+        }
+    }
+    fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn validate_frame(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<()> {
+        if let Some(gpu) = &self.gpu
+            && !self.disabled.load(Ordering::Relaxed)
+            && gpu.supports(algorithm)
+        {
+            match gpu.validate_frame(size, algorithm) {
+                Ok(()) => Ok(()),
+                // Let the minimum useful source tile take the ordinary CPU
+                // fallback path if even its halo cannot fit this device.
+                Err(_)
+                    if algorithm.tiling_radius().is_some_and(|radius| {
+                        size.width <= radius.saturating_mul(2).saturating_add(1)
+                            && size.height <= radius.saturating_mul(2).saturating_add(1)
+                    }) =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(())
+        }
+    }
+    /// The device route alone: a transfer failure returns None, and the
+    /// caller re-plans the host route rather than reusing this tile size.
+    fn transfer_working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+    ) -> Result<usize> {
+        match &self.gpu {
+            Some(gpu)
+                if self.supports_transfer(algorithm, curve)
+                    && gpu.validate_algorithm_size(size, algorithm).is_ok() =>
+            {
+                gpu.working_bytes(size, algorithm)
+            }
+            _ => self.working_bytes(size, algorithm),
+        }
+    }
+    fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
+        if let Some(gpu) = &self.gpu
+            && !self.disabled.load(Ordering::Relaxed)
+            && gpu.supports(algorithm)
+            && gpu.validate_algorithm_size(size, algorithm).is_ok()
+        {
+            // Device frame buffers are dropped before a CPU retry, so the
+            // larger sequential workspace covers both routes without adding
+            // scratch that explicit Vulkan processing cannot use.
+            fallback_working_bytes(size, algorithm, gpu.working_bytes(size, algorithm)?)
+        } else {
+            CpuBackend.working_bytes(size, algorithm)
+        }
+    }
+    fn resources(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> Result<vkraw_core::backend::ResourceEstimate> {
+        let cpu = CpuBackend.resources(size, algorithm)?;
+        if let Some(gpu) = &self.gpu
+            && !self.disabled.load(Ordering::Relaxed)
+            && gpu.supports(algorithm)
+        {
+            let g = gpu.resources(size, algorithm)?;
+            Ok(vkraw_core::backend::ResourceEstimate {
+                host_bytes: g.host_bytes.max(cpu.host_bytes),
+                workspace_bytes: g.workspace_bytes.max(cpu.workspace_bytes),
+                device_bytes: g.device_bytes,
+            })
+        } else {
+            Ok(cpu)
+        }
+    }
+    fn cached_workspace_bytes(&self) -> usize {
+        self.gpu.as_ref().map_or(0, |g| g.cached_workspace_bytes())
+    }
+    fn trim_workspace(&self, limit: usize, size: Size) {
+        if let Some(gpu) = &self.gpu {
+            gpu.trim_workspace(limit, size);
+        }
+    }
+    fn release_workspace(&self) {
+        if let Some(gpu) = &self.gpu {
+            gpu.release_workspace();
+        }
+    }
+    /// Tiles run on the device until the CPU takes over for the run.
+    fn tile_cost(&self) -> TileCost {
+        if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
+            TileCost::GPU
+        } else {
+            TileCost::CPU
+        }
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+    ) -> Result<RgbImage<Interpolation>> {
+        let size = input.size();
+        let host = || CpuBackend.demosaic(algorithm, input).map(Some);
+        self.run_plans(
+            algorithm,
+            size,
+            None,
+            "demosaic",
+            |gpu, step| match step {
+                Step::Device => gpu.demosaic(algorithm, input).map(Some),
+                Step::DeviceTiles(plan) => gpu
+                    .working_bytes(size, algorithm)
+                    .and_then(|limit| {
+                        MemoryLimitedBackend::new(gpu, limit).demosaic_with(plan, algorithm, input)
+                    })
+                    .map(Some),
+            },
+            // An algorithm or curve without a device route runs on the CPU
+            // without disabling the GPU for later frames.
+            host,
+        )
+        .map(|rgb| rgb.expect("the host route always demosaics"))
+    }
+}
+
+pub(crate) fn fallback_working_bytes(
+    size: Size,
+    algorithm: &dyn DemosaicAlgorithm,
+    gpu_bytes: usize,
+) -> Result<usize> {
+    Ok(gpu_bytes.max(CpuBackend.working_bytes(size, algorithm)?))
+}
