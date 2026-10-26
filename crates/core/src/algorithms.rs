@@ -3,6 +3,7 @@ mod ari;
 mod ari_green;
 mod ari_window;
 mod dmod;
+pub mod dmodx;
 mod dwi;
 mod gdwi;
 mod half;
