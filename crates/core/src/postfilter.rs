@@ -11,7 +11,7 @@
 //! algorithms' (phase-preserving reflection).
 use crate::{
     backend::{Algorithm, DemosaicAlgorithm, Descriptor, Setting, SettingKind},
-    image::{CfaImage, Interpolation, Plane, RgbImage, reflect},
+    image::{CfaImage, Interpolation, Plane, RgbImage, correlate, extend_row, reflect},
 };
 use anyhow::Result;
 use rayon::prelude::*;
@@ -73,15 +73,8 @@ impl PostFilter {
             .for_each_init(
                 || vec![0f32; w + 2 * r],
                 |pad, (out, row)| {
-                    for (i, p) in pad.iter_mut().enumerate() {
-                        *p = row[reflect(i as isize - r as isize, w)];
-                    }
-                    for (x, o) in out.iter_mut().enumerate() {
-                        *o = taps
-                            .iter()
-                            .zip(&pad[x..x + 9])
-                            .fold(0., |acc, (t, v)| acc + t * v);
-                    }
+                    extend_row(row, r, pad);
+                    correlate(pad, &taps, out);
                 },
             );
         let mut out = vec![0f32; w * h];

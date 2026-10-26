@@ -52,11 +52,12 @@
 //!
 //! Memory: eleven float32 planes of the padded domain at the peak (the blend:
 //! mosaic, six Δ and four outputs).
+use super::dmod::{TRI, one_sided};
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Padding},
     image::{
         CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage, Size, XTransPattern,
-        reflect, reflect_phase,
+        correlate, extend_row, reflect, reflect_phase,
     },
 };
 use anyhow::{Result, bail, ensure};
@@ -77,10 +78,8 @@ const PERIOD: usize = XTransPattern::PERIOD;
 const WIN: usize = 3;
 const TAPS: usize = 2 * WIN + 1;
 const AREA: usize = TAPS * TAPS;
-/// One-sided reach of the side estimates.
-const SPAN: usize = 4;
-/// One-sided triangular mean over SPAN + 1 pixels, from the pixel outwards.
-const SIDE: [f32; SPAN + 1] = [5. / 15., 4. / 15., 3. / 15., 2. / 15., 1. / 15.];
+/// One-sided reach of the side estimates (DMOD's runs).
+const SPAN: usize = TRI.len() - 1;
 /// The sides N, S, W, E: (vertical, sign).
 const SIDES: [(bool, isize); 4] = [(true, -1), (true, 1), (false, -1), (false, 1)];
 /// Guards the blend's division where every roughness is exactly zero.
@@ -464,23 +463,12 @@ fn grids<const N: usize>(
 }
 /// `row` extended by `r` mirrored samples on each side.
 fn extended(row: &[f32], r: usize) -> Vec<f32> {
-    let n = row.len();
-    (0..n + 2 * r)
-        .map(|i| row[reflect(i as isize - r as isize, n)])
-        .collect()
+    let mut out = vec![0.; row.len() + 2 * r];
+    extend_row(row, r, &mut out);
+    out
 }
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| a * b).sum()
-}
-/// `out[x] = Σ taps[k]·ext[x + k]`: a centred filter on a row extended by its
-/// radius, accumulated tap by tap so it vectorises along the row.
-fn correlate(ext: &[f32], taps: &[f32], out: &mut [f32]) {
-    out.fill(0.);
-    for (k, t) in taps.iter().enumerate() {
-        for (o, s) in out.iter_mut().zip(&ext[k..]) {
-            *o += t * s;
-        }
-    }
 }
 /// `out = Σ taps[k]·grid row (y + k − r)`: a centred filter down the columns.
 fn correlate_rows(grid: &Grid, y: usize, taps: &[f32], out: &mut [f32]) {
@@ -562,19 +550,6 @@ fn demodulate_window(m: &Grid, t: &Tables) -> [Grid; 2] {
     })
 }
 
-/// A one-sided run (from DMOD) of a Δ given by `at(offset)`: the triangular
-/// mean over SPAN + 1 pixels outwards and the sum of |first differences|.
-#[inline]
-fn one_sided(at: impl Fn(isize) -> f32, sign: isize) -> (f32, f32) {
-    let (mut estimate, mut rough) = (0., 0.);
-    for (j, t) in SIDE.iter().enumerate() {
-        let o = sign * j as isize;
-        let here = at(o);
-        estimate += t * here;
-        rough += (at(o + sign) - here).abs();
-    }
-    (estimate, rough)
-}
 /// Half the sum of |d(neighbour) − d| over the eight neighbours of the 3x3
 /// window, symmetric under the image's flips and rotations so the result does
 /// not depend on the sensor's orientation; `rows` are the rows above, at and

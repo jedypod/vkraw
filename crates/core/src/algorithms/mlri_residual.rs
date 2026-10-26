@@ -158,6 +158,15 @@ pub(super) fn directional_differences(
     })
 }
 
+/// The five taps of a unit-sigma Gaussian at distances 0..4, normalised:
+/// the one-sided averages of [`gbtf_green`].
+pub(super) fn gaussian_taps() -> [f64; 5] {
+    let mut taps = std::array::from_fn(|k| (-((k * k) as f64) / 2.).exp());
+    let sum: f64 = taps.iter().sum();
+    taps.iter_mut().for_each(|v| *v /= sum);
+    taps
+}
+
 /// GBTF's steps (ii)–(iii) (Pekkucuksen & Altunbasak 2010, eq. 5–8) for any
 /// box size: green at red and blue photosites from the horizontal and vertical
 /// differences `dif_h`, `dif_v` (`G − R`, `G − B`).

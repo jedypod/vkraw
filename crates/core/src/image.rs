@@ -366,6 +366,31 @@ pub(crate) fn reflect(i: isize, n: usize) -> usize {
     let i = i.rem_euclid(2 * (n - 1));
     (if i < n { i } else { 2 * (n - 1) - i }) as usize
 }
+/// `row` extended by `r` samples on each side, mirrored as in [`Plane::at`],
+/// into `out` of length `row.len() + 2r`.
+pub(crate) fn extend_row(row: &[f32], r: usize, out: &mut [f32]) {
+    let n = row.len();
+    let (left, rest) = out.split_at_mut(r);
+    let (middle, right) = rest.split_at_mut(n);
+    middle.copy_from_slice(row);
+    for (i, o) in left.iter_mut().enumerate() {
+        *o = row[reflect(i as isize - r as isize, n)];
+    }
+    for (i, o) in right.iter_mut().enumerate() {
+        *o = row[reflect((n + i) as isize, n)];
+    }
+}
+/// `out[x] = Σ taps[k]·ext[x + k]`, summed from 0 in tap order: a centred
+/// filter on a row extended by its radius ([`extend_row`]), accumulated tap
+/// by tap so it vectorises along the row.
+pub(crate) fn correlate(ext: &[f32], taps: &[f32], out: &mut [f32]) {
+    out.fill(0.);
+    for (k, t) in taps.iter().enumerate() {
+        for (o, s) in out.iter_mut().zip(&ext[k..]) {
+            *o += t * s;
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Window<'a> {
     plane: &'a Plane,

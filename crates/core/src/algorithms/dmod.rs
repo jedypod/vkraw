@@ -28,7 +28,9 @@ use crate::{
     backend::{
         Algorithm, DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Setting, SettingKind,
     },
-    image::{BayerPattern, CfaImage, CfaKind, Interpolation, Plane, RgbImage, Size, reflect},
+    image::{
+        BayerPattern, CfaImage, CfaKind, Interpolation, Plane, RgbImage, Size, extend_row, reflect,
+    },
 };
 use anyhow::{Context, Result};
 use rayon::prelude::*;
@@ -65,7 +67,7 @@ const DEMOD: [f32; 7] = [
     -1. / 32.,
 ];
 /// One-sided triangular mean over SPAN + 1 = 5 pixels, from the pixel outwards.
-const TRI: [f32; 5] = [5. / 15., 4. / 15., 3. / 15., 2. / 15., 1. / 15.];
+pub(super) const TRI: [f32; 5] = [5. / 15., 4. / 15., 3. / 15., 2. / 15., 1. / 15.];
 /// The diagonal run (DSPAN = 1): two own-colour sites, two pixels apart.
 const DTRI: [f32; 2] = [2. / 3., 1. / 3.];
 /// Guards the weights' division where every roughness is exactly zero.
@@ -173,12 +175,7 @@ fn band(plane: &Plane, y0: usize, y1: usize, ry: usize, rx: usize) -> (Vec<f32>,
     let mut out = vec![0f32; stride * (y1 - y0 + 2 * ry)];
     for (i, row) in out.chunks_exact_mut(stride).enumerate() {
         let sy = reflect((y0 + i) as isize - ry as isize, h);
-        let src = &plane.data()[sy * w..(sy + 1) * w];
-        for px in 0..rx {
-            row[px] = src[reflect(px as isize - rx as isize, w)];
-            row[stride - 1 - px] = src[reflect((w + rx - 1 - px) as isize, w)];
-        }
-        row[rx..rx + w].copy_from_slice(src);
+        extend_row(&plane.data()[sy * w..(sy + 1) * w], rx, row);
     }
     (out, stride)
 }
@@ -329,25 +326,17 @@ fn green_at(win: Window<'_>, prior: Option<f32>, nx: [isize; 3], ny: [isize; 3])
         .into_iter()
         .enumerate()
     {
-        let delta = |j: isize| {
-            if vertical {
-                win.dv(sign * j)
-            } else {
-                win.dh(sign * j)
-            }
+        let (e, z) = if vertical {
+            one_sided(|o| win.dv(o), sign)
+        } else {
+            one_sided(|o| win.dh(o), sign)
         };
-        let mut here = delta(0);
-        let (mut e, mut z) = (0., 0.);
-        for (j, t) in TRI.iter().enumerate() {
-            let next = delta(j as isize + 1);
-            e += t * here;
-            z += (next - here).abs();
-            here = next;
-        }
         est[d] = c - e;
         rough[d] = z;
     }
     let mut count = 4;
+    // The diagonals' weight factor; the sides' is 1.
+    let mut priors = [1f32; 8];
     if let Some(prior) = prior {
         // Diagonals NW, NE, SW, SE: along the diagonal through a chroma site
         // there is no green; the green diagonal beside it crosses at the
@@ -376,30 +365,34 @@ fn green_at(win: Window<'_>, prior: Option<f32>, nx: [isize; 3], ny: [isize; 3])
             rough[4 + d] = z / 9.;
         }
         count = 8;
-        // w_d ∝ prior_d / (z_d + ε)², as the bounded ratio ((z_min + ε)/(z_d + ε))².
-        let zmin = rough.iter().copied().fold(f32::INFINITY, f32::min);
-        let (mut sum, mut total) = (0., 0.);
-        for d in 0..count {
-            let ratio = (zmin + EPS) / (rough[d] + EPS);
-            let w = if d < 4 {
-                ratio * ratio
-            } else {
-                prior * (ratio * ratio)
-            };
-            sum += w * est[d];
-            total += w;
-        }
-        return sum / total;
+        priors[4..].fill(prior);
     }
+    // w_d ∝ prior_d / (z_d + ε)², as the bounded ratio ((z_min + ε)/(z_d + ε))².
+    // A prior of exactly 1 leaves the product's bits unchanged.
     let zmin = rough[..count].iter().copied().fold(f32::INFINITY, f32::min);
     let (mut sum, mut total) = (0., 0.);
     for d in 0..count {
         let ratio = (zmin + EPS) / (rough[d] + EPS);
-        let w = ratio * ratio;
+        let w = priors[d] * (ratio * ratio);
         sum += w * est[d];
         total += w;
     }
     sum / total
+}
+
+/// A one-sided run of a Δ given by `at(offset)` towards `sign`: the [`TRI`]
+/// mean over five pixels outwards and the sum of |first differences|.
+#[inline]
+pub(super) fn one_sided(at: impl Fn(isize) -> f32, sign: isize) -> (f32, f32) {
+    let mut here = at(0);
+    let (mut estimate, mut rough) = (0., 0.);
+    for (j, t) in TRI.iter().enumerate() {
+        let next = at(sign * (j as isize + 1));
+        estimate += t * here;
+        rough += (next - here).abs();
+        here = next;
+    }
+    (estimate, rough)
 }
 
 /// Pass 3: red and blue from the mosaic and green. The colour difference is

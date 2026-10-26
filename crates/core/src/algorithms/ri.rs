@@ -51,9 +51,7 @@ impl DemosaicAlgorithm for Ri {
                 },
             )
         });
-        let mut taps = std::array::from_fn(|k| (-((k * k) as f64) / 2.).exp());
-        let sum: f64 = taps.iter().sum();
-        taps.iter_mut().for_each(|v| *v /= sum);
+        let taps = mlri_residual::gaussian_taps();
         let green = mlri_residual::gbtf_green(input, &dh, &dv, taps, 2, 1e-32 / (255. * 255.));
         let chroma = |c| {
             mlri_residual::red_blue(input, &green, c, &|g, s, m| {

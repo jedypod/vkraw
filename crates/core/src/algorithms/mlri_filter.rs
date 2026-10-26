@@ -2,7 +2,7 @@
 //! Kiku et al., TIP 2016, equations 6–10. Rebased f64 running moment sums,
 //! banded storage and f32 model averaging match the supplied reference.
 use super::mlri_residual::Mask;
-use crate::image::{Plane, Size, reflect};
+use crate::image::{Plane, Size, extend_row, reflect};
 use rayon::prelude::*;
 /// The weighted minimised-Laplacian guided filter exactly as Kiku et al.'s
 /// code for their TIP 2016 paper does it (`guidedfilter_MLRI_wei.m`, MLRI's
@@ -285,19 +285,19 @@ fn box_filter(plane: &Plane, radius: usize, start: f32, divisor: f32) -> Plane {
     }
     rows.data_mut()
         .par_chunks_mut(width)
-        .enumerate()
-        .for_each(|(y, out)| {
-            let src = &plane.data()[y * width..(y + 1) * width];
-            let padded: Vec<f32> = (-r..width as isize + r)
-                .map(|x| src[reflect(x, width)])
-                .collect();
-            for d in 0..=2 * radius {
-                out.iter_mut()
-                    .zip(&padded[d..d + width])
-                    .for_each(|(o, v)| *o += v);
-            }
-            out.iter_mut().for_each(|o| *o /= divisor);
-        });
+        .zip(plane.data().par_chunks(width))
+        .for_each_init(
+            || vec![0f32; width + 2 * radius],
+            |padded, (out, src)| {
+                extend_row(src, radius, padded);
+                for d in 0..=2 * radius {
+                    out.iter_mut()
+                        .zip(&padded[d..d + width])
+                        .for_each(|(o, v)| *o += v);
+                }
+                out.iter_mut().for_each(|o| *o /= divisor);
+            },
+        );
     let mut sums = Plane::from_fn(Size { width, height }, |_, _| start);
     sums.data_mut()
         .par_chunks_mut(width)
