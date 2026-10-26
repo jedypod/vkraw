@@ -1,15 +1,19 @@
 //! Seek-based DNG metadata probing, without prefetching the pixel payload.
-use crate::image::Size;
+use crate::image::{CfaKind, Size};
 use anyhow::{Result, ensure};
 use rawler::{
     decoders::{Decoder, WellKnownIFD, dng::DngDecoder},
-    formats::tiff::{GenericTiffReader, reader::TiffReader},
+    formats::tiff::{GenericTiffReader, IFD, reader::TiffReader},
     rawsource::RawSource,
     tags::DngTag,
 };
-use std::io::{Read, Seek};
+use std::{
+    io::{Read, Seek},
+    rc::Rc,
+};
 
-pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Size>> {
+/// The raw IFD rawler would select, read with seeks.
+fn raw_ifd(reader: &mut (impl Read + Seek)) -> Result<Option<Rc<IFD>>> {
     let tiff = GenericTiffReader::new(reader, 0, 0, None, &[])?;
     ensure!(tiff.has_entry(DngTag::DNGVersion), "not a DNG");
     // rawler 0.8's constructor only stores the parsed TIFF and loader; it does
@@ -20,7 +24,11 @@ pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Size>> {
         tiff,
         rawler::global_loader(),
     )?;
-    let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)? else {
+    Ok(decoder.ifd(WellKnownIFD::Raw)?)
+}
+
+pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Size>> {
+    let Some(ifd) = raw_ifd(reader)? else {
         return Ok(None);
     };
     match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
@@ -31,6 +39,22 @@ pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Size>> {
     }
 }
 
+/// The CFA kind from the raw IFD's CFARepeatPatternDim: 6x6 is X-Trans, anything
+/// else (2x2, or none for linear sources) counts as Bayer.
+pub(super) fn probe_cfa(reader: &mut (impl Read + Seek)) -> Result<Option<CfaKind>> {
+    let Some(ifd) = raw_ifd(reader)? else {
+        return Ok(None);
+    };
+    let xtrans = ifd
+        .get_entry(33421u16)
+        .is_some_and(|dim| dim.count() == 2 && dim.force_usize(0) == 6 && dim.force_usize(1) == 6);
+    Ok(Some(if xtrans {
+        CfaKind::XTrans
+    } else {
+        CfaKind::Bayer
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -39,29 +63,37 @@ mod tests {
     // A reduced preview precedes the real raw IFD. Payloads need not exist for
     // metadata admission; strip offsets point beyond this small fixture.
     fn fixture() -> Vec<u8> {
+        fixture_with_cfa(None)
+    }
+    /// `cfa`: the raw IFD's CFARepeatPatternDim (rows, columns), two SHORTs.
+    fn fixture_with_cfa(cfa: Option<(u16, u16)>) -> Vec<u8> {
         let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
-        let ifds = [
+        // (tag, type, count, value field)
+        let mut ifds = [
             vec![
-                (254u16, 1u32),
-                (256, 640),
-                (257, 480),
-                (259, 1),
-                (50706, 0x00000401),
+                (254u16, 4u16, 1u32, 1u32),
+                (256, 4, 1, 640),
+                (257, 4, 1, 480),
+                (259, 4, 1, 1),
+                (50706, 4, 1, 0x00000401),
             ],
             vec![
-                (254, 0),
-                (256, 4096),
-                (257, 2160),
-                (259, 7),
-                (273, 1_000_000),
+                (254, 4, 1, 0),
+                (256, 4, 1, 4096),
+                (257, 4, 1, 2160),
+                (259, 4, 1, 7),
+                (273, 4, 1, 1_000_000),
             ],
         ];
+        if let Some((rows, columns)) = cfa {
+            ifds[1].push((33421, 3, 2, u32::from(rows) | u32::from(columns) << 16));
+        }
         for (index, entries) in ifds.iter().enumerate() {
             bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-            for (tag, value) in entries {
+            for (tag, kind, count, value) in entries {
                 bytes.extend_from_slice(&tag.to_le_bytes());
-                bytes.extend_from_slice(&4u16.to_le_bytes());
-                bytes.extend_from_slice(&1u32.to_le_bytes());
+                bytes.extend_from_slice(&kind.to_le_bytes());
+                bytes.extend_from_slice(&count.to_le_bytes());
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
             let next = if index == 0 {
@@ -111,6 +143,17 @@ mod tests {
         );
         assert_eq!(legacy.get_entry(256u16).unwrap().force_usize(0), 4096);
         assert!(reader.read < 4096);
+    }
+    #[test]
+    fn cfa_kind_comes_from_the_raw_ifd_pattern_dimensions() {
+        for (dims, expected) in [
+            (None, CfaKind::Bayer),
+            (Some((2, 2)), CfaKind::Bayer),
+            (Some((6, 6)), CfaKind::XTrans),
+        ] {
+            let mut reader = Cursor::new(fixture_with_cfa(dims));
+            assert_eq!(probe_cfa(&mut reader).unwrap(), Some(expected), "{dims:?}");
+        }
     }
     #[test]
     fn malformed_or_non_dng_metadata_does_not_use_fast_path() {

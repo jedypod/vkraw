@@ -107,6 +107,15 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
 /// database, as its decoder does. Everything else is Bayer, including sources
 /// stored as linear RGB, which need no X-Trans algorithm.
 pub fn probe_cfa(path: &Path) -> Result<CfaKind> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
+    {
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        if let Ok(Some(kind)) = dng_probe::probe_cfa(&mut file) {
+            return Ok(kind);
+        }
+    }
     let source = RawSource::new(path)?;
     let decoder = rawler::get_decoder(&source)?;
     let xtrans = if decoder.format_hint() == FormatHint::RAF {

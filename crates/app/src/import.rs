@@ -438,7 +438,7 @@ mod tests {
             &cancel,
             &|_| {
                 probed.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                Ok(CfaKind::Bayer)
             },
             &mut |event| {
                 if let ImportEvent::Frames(frames) = event {
