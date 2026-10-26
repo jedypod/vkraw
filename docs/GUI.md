@@ -203,23 +203,26 @@ do not re-render.
 
 ### Snapshot comparison
 
-Click **Snapshot** at the top of the viewer to store the currently displayed
-full float image. The button becomes **Toggle Snapshot**; click it or press
-**T** to switch between that snapshot and the latest live preview. The
-button is highlighted and an overlay labels the snapshot when it is displayed.
-Comparison switches present the complete visible image, including when its
-textures need reloading. Live and snapshot textures share the existing display
-cache budget.
-**Ctrl-click** the button to clear it and return to live view, then capture a new
-snapshot if needed. The tooltip explains these actions.
+Click **Snapshot** at the right end of the viewer toolbar, after **Reset
+display**, to store the currently displayed full float image. The button
+becomes **Toggle Snapshot**; click it to switch between that snapshot and the
+latest live preview. Hold **T** to show the snapshot; releasing T (or switching
+away from the window) returns to the live preview, and key repeat does not
+flicker. The button is highlighted and an overlay labels the snapshot when it
+is displayed. Comparison switches present the complete visible image,
+including when its textures need reloading. Live and snapshot textures share
+the existing display cache budget.
+**Ctrl+T** or **Ctrl-click** the button replaces the snapshot with the current
+image; **Shift+T** or **Shift-click** clears it and returns to live view. The
+tooltip explains these actions.
 
 The snapshot retains the original scene-linear pixels before exposure,
 tonescale, gamma and channel selection. Both views use the current display
 controls, zoom and pan, so adjustments apply equally while comparing. Toggling
 a differently sized snapshot also preserves the live image's Fit view. The
 status, source metadata and pixel inspector describe the image being displayed.
-T works over the viewer's controls, including the sequence slider, while
-text entry keeps its normal keyboard input.
+T, Ctrl+T and Shift+T work over the viewer's controls, including the sequence
+slider, while text entry keeps its normal keyboard input.
 
 Processing and frame navigation continue while a snapshot is displayed. Only
 one snapshot is stored, in memory, until cleared or the application exits;
@@ -227,7 +230,8 @@ closing and reopening the viewer keeps it. It is not saved with the session or
 written to exports. The immutable float preview is retained without copying
 its buffers, and stays charged against the existing processing memory budget.
 Capture is disabled until a completed preview is available; T without a
-snapshot has no effect.
+snapshot has no effect, and Ctrl+T without a preview keeps any existing
+snapshot.
 
 
 ### Display contract

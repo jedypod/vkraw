@@ -272,8 +272,10 @@ exports every member with its original filename. Viewer regressions check
 retaining old pixels while a new frame loads or fails, stale-result rejection,
 zoom/pan continuity within sequences, and one/ten-frame keyboard navigation
 (including slider focus and bounds). Snapshot coverage checks float-image
-retention across processing changes, button/T toggles, current display and
-view controls, Ctrl-click clearing, and GPU framebuffer readback. A 20-tile checker fixture checks the first
+retention across processing changes, button toggles, holding T (key repeat,
+release and focus loss), current display and view controls, Ctrl/Shift-click
+and Ctrl/Shift+T retaking and clearing, the button's place after Reset display,
+and GPU framebuffer readback. A 20-tile checker fixture checks the first
 presented comparison frame with warm caches and after budget-driven eviction;
 ordinary preview uploads remain progressive. CLI integration compares
 exports with detection enabled and disabled. A glyph test checks that every

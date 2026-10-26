@@ -34,6 +34,8 @@ struct Snapshot {
     image: Arc<PreviewImage>,
     target: ViewTarget,
     showing: bool,
+    /// Shown because T is held; released when T is no longer down.
+    held: bool,
 }
 pub struct ViewerShared {
     pub state: ViewerState,
@@ -151,12 +153,8 @@ impl ViewerShared {
                 image: image.clone(),
                 target: target.clone(),
                 showing: false,
+                held: false,
             });
-        }
-    }
-    fn toggle_snapshot(&mut self) {
-        if let Some(snapshot) = &mut self.snapshot {
-            snapshot.showing = !snapshot.showing;
         }
     }
     /// Keep the view transform when the next target belongs to this sequence.
@@ -341,19 +339,7 @@ fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
     }
 }
 fn body(ui: &mut Ui, s: &mut ViewerShared) {
-    // T recalls the snapshot across viewer controls; text edits keep it for entry.
-    let typing = ui
-        .memory(|m| m.focused())
-        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
-    if (s.native || ui.rect_contains_pointer(ui.max_rect()))
-        && !typing
-        && ui.input_mut(|i| {
-            i.modifiers.is_none() && i.consume_key(egui::Modifiers::NONE, egui::Key::T)
-        })
-    {
-        s.toggle_snapshot();
-        ui.ctx().request_repaint_of(ViewportId::ROOT);
-    }
+    snapshot_keys(ui, s);
     egui::TopBottomPanel::top("viewer-controls").show_inside(ui, |ui| controls(ui, s));
     egui::TopBottomPanel::bottom("viewer-status").show_inside(ui, |ui| status(ui, s));
     if s.sequence.is_some() {
@@ -363,6 +349,46 @@ fn body(ui: &mut Ui, s: &mut ViewerShared) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(Color32::BLACK))
         .show_inside(ui, |ui| image_area(ui, s));
+}
+/// Holding T shows the snapshot until T is released (or the window loses
+/// focus, which clears held keys); Ctrl+T takes a new snapshot and Shift+T
+/// clears it. Keys work across viewer controls; text edits keep them for entry.
+fn snapshot_keys(ui: &Ui, s: &mut ViewerShared) {
+    let typing = ui
+        .memory(|m| m.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+    let before = s.showing_snapshot().is_some();
+    if (s.native || ui.rect_contains_pointer(ui.max_rect())) && !typing {
+        ui.input_mut(|i| {
+            let m = i.modifiers;
+            if m.matches_exact(egui::Modifiers::CTRL)
+                && i.consume_key(egui::Modifiers::CTRL, egui::Key::T)
+            {
+                s.capture_snapshot();
+            } else if m.matches_exact(egui::Modifiers::SHIFT)
+                && i.consume_key(egui::Modifiers::SHIFT, egui::Key::T)
+            {
+                s.snapshot = None;
+            } else if m.is_none()
+                && i.consume_key(egui::Modifiers::NONE, egui::Key::T)
+                && let Some(snapshot) = &mut s.snapshot
+            {
+                // Key repeats only re-assert the hold.
+                snapshot.showing = true;
+                snapshot.held = true;
+            }
+        });
+    }
+    if let Some(snapshot) = &mut s.snapshot
+        && snapshot.held
+        && !ui.input(|i| i.key_down(egui::Key::T))
+    {
+        snapshot.held = false;
+        snapshot.showing = false;
+    }
+    if s.showing_snapshot().is_some() != before {
+        ui.ctx().request_repaint_of(ViewportId::ROOT);
+    }
 }
 fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
     let Some(sequence) = &s.sequence else {
@@ -431,23 +457,6 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
 fn controls(ui: &mut Ui, s: &mut ViewerShared) {
     ui.add_space(3.);
     ui.horizontal_wrapped(|ui| {
-        let label = if s.snapshot.is_some() { "Toggle Snapshot" } else { "Snapshot" };
-        if ui.add_enabled(
-            s.snapshot.is_some() || s.state.image().is_some(),
-            egui::Button::new(label).min_size(vec2(120., 0.)).selected(s.showing_snapshot().is_some()),
-        ).on_hover_text("Capture the current float image. Once stored, click or press T to toggle between the snapshot and live preview using the current zoom, pan and display controls. Ctrl-click clears the snapshot. Kept in memory until cleared or the application exits.")
-            .clicked()
-        {
-            if ui.input(|i| i.modifiers.ctrl) {
-                s.snapshot = None;
-            } else if s.snapshot.is_some() {
-                s.toggle_snapshot();
-            } else {
-                s.capture_snapshot();
-            }
-            ui.ctx().request_repaint_of(ViewportId::ROOT);
-        }
-        ui.separator();
         if ui.button("Fit").on_hover_text("Fit to window (F)").clicked() {
             s.fit = true;
         }
@@ -571,6 +580,8 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.state.display = display::Display::default();
             s.sync_display_text();
         }
+        ui.separator();
+        snapshot_button(ui, s);
     });
     for error in [&s.exposure_error, &s.gamma_error].into_iter().flatten() {
         ui.colored_label(
@@ -579,6 +590,38 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
     }
     ui.add_space(2.);
+}
+/// Click captures, then toggles between the snapshot and the live preview;
+/// Ctrl-click takes a new snapshot and Shift-click clears it.
+fn snapshot_button(ui: &mut Ui, s: &mut ViewerShared) {
+    let label = if s.snapshot.is_some() {
+        "Toggle Snapshot"
+    } else {
+        "Snapshot"
+    };
+    let response = ui.add_enabled(
+        s.snapshot.is_some() || s.state.image().is_some(),
+        egui::Button::new(label)
+            .min_size(vec2(120., 0.))
+            .selected(s.showing_snapshot().is_some()),
+    );
+    if !response
+        .on_hover_text("Capture the current float image. Once stored, click to toggle between the snapshot and live preview, or hold T to show the snapshot until released; both use the current zoom, pan and display controls. Ctrl-click or Ctrl+T takes a new snapshot; Shift-click or Shift+T clears it. Kept in memory until cleared or the application exits.")
+        .clicked()
+    {
+        return;
+    }
+    let modifiers = ui.input(|i| i.modifiers);
+    if modifiers.ctrl {
+        s.capture_snapshot();
+    } else if modifiers.shift {
+        s.snapshot = None;
+    } else if let Some(snapshot) = &mut s.snapshot {
+        snapshot.showing = !snapshot.showing;
+    } else {
+        s.capture_snapshot();
+    }
+    ui.ctx().request_repaint_of(ViewportId::ROOT);
 }
 /// The exposure slider: u in [-1, 1] maps to stops with finer control near
 /// zero; ticks mark −6, −2, 0, +2 and +6 EV. Double-click resets.
