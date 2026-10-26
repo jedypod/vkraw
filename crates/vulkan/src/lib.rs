@@ -1,4 +1,4 @@
-//! Vulkan DMOD, DMOD-X, MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan DMOD, DMODX, MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari_green;
 mod dmodx;
@@ -469,7 +469,7 @@ impl VulkanBackend {
             ensure!(
                 plane <= u64::from(limits.max_storage_buffer_binding_size)
                     && plane <= limits.max_buffer_size,
-                "DMOD-X padded planes exceed Vulkan storage limit"
+                "DMODX padded planes exceed Vulkan storage limit"
             );
             let border = 2 * vkraw_core::algorithms::DeviceTables::PAD;
             ensure!(
@@ -1118,7 +1118,7 @@ fn device_working_bytes(
         .and_then(|n| n.checked_add(16 + profile_bytes))
         .context("GPU workspace overflow")
 }
-/// DMOD-X's one setting: the FDC-X candidate.
+/// DMODX's one setting: the FDC-X candidate.
 fn dmodx_hq(algorithm: &dyn DemosaicAlgorithm) -> bool {
     algorithm.setting_values().first().is_some_and(|v| *v != 0.)
 }
@@ -2149,7 +2149,7 @@ mod tests {
         gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.lock_state().borrow().mhc.is_none());
     }
-    /// Each device kernel takes its own CFA kind only: DMOD-X runs X-Trans
+    /// Each device kernel takes its own CFA kind only: DMODX runs X-Trans
     /// mosaics on the device and declines Bayer ones, the Bayer kernels decline
     /// X-Trans, and an X-Trans algorithm without a kernel takes the host route
     /// through the automatic backend, which stays enabled.

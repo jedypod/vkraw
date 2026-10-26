@@ -1,4 +1,4 @@
-// DMOD-X (vkraw_core::algorithms::dmodx) on the padded domain, with the CPU's
+// DMODX (vkraw_core::algorithms::dmodx) on the padded domain, with the CPU's
 // tables, constants, summation order and borders: the padded mosaic
 // (phase-preserving reflection), the blend (the six Δ planes recomputed from
 // a shared mosaic tile rather than stored), the chroma differences with the

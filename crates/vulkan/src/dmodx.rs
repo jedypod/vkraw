@@ -1,4 +1,4 @@
-//! Device DMOD-X: the CPU port's passes, tables and borders on the padded
+//! Device DMODX: the CPU port's passes, tables and borders on the padded
 //! domain, with the six Δ planes recomputed inside the blend and the FDC-X
 //! carriers accumulated one at a time rather than kept.
 use crate::{Readback, Tail, VulkanBackend, mlri};
@@ -104,7 +104,7 @@ impl Pipelines {
         let period = XTransPattern::PERIOD;
         ensure!(
             size.width >= period && size.height >= period,
-            "DMOD-X needs at least {period}x{period} pixels"
+            "DMODX needs at least {period}x{period} pixels"
         );
         let (base, [ox, oy]) = canonical(pattern);
         let tables = DeviceTables::new(base)?;
@@ -121,7 +121,7 @@ impl Pipelines {
         );
         let table = backend.workspace_upload(
             state,
-            "DMOD-X tables",
+            "DMODX tables",
             bytemuck::cast_slice(&tables.data),
             wgpu::BufferUsages::STORAGE,
         );
@@ -134,7 +134,7 @@ impl Pipelines {
             .map(|_| {
                 backend.workspace_buffer(
                     state,
-                    "DMOD-X plane",
+                    "DMODX plane",
                     plane,
                     wgpu::BufferUsages::STORAGE
                         | wgpu::BufferUsages::COPY_SRC
@@ -150,7 +150,7 @@ impl Pipelines {
             .map(|carrier| {
                 backend.workspace_upload(
                     state,
-                    "DMOD-X parameters",
+                    "DMODX parameters",
                     bytemuck::cast_slice(&[
                         size.width as u32,
                         size.height as u32,
@@ -201,7 +201,7 @@ impl Pipelines {
         let mut encoder = backend
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("DMOD-X stages"),
+                label: Some("DMODX stages"),
             });
         backend.begin_profiled_encoder(&mut encoder);
         backend.forward_transfer(state, &mut encoder, &raw, size, tail.transfer);
@@ -244,7 +244,7 @@ fn dispatch(
     [x, y]: [u32; 2],
 ) {
     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("DMOD-X"),
+        label: Some("DMODX"),
         timestamp_writes: None,
     });
     pass.set_pipeline(pipeline);

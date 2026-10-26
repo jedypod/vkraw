@@ -1,4 +1,4 @@
-// DMOD-X (vkraw_core::algorithms::dmodx) on the device: declarations shared by
+// DMODX (vkraw_core::algorithms::dmodx) on the device: declarations shared by
 // its three shader modules. The table offsets and sizes (PAD, ROWS, ..) are
 // prepended from vkraw_core's DeviceTables::LAYOUT.
 //

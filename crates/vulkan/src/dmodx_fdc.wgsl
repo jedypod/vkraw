@@ -1,4 +1,4 @@
-// DMOD-X FDC-X per carrier (CPU: `fdc_difference`): the rows' half of the
+// DMODX FDC-X per carrier (CPU: `fdc_difference`): the rows' half of the
 // demodulation, the band energy smoothed by the σ 3 Gaussian along the rows
 // (energy) then down the columns, and the inverse-energy weighted chroma
 // estimate added to the accumulators of the carrier's chroma (accumulate);

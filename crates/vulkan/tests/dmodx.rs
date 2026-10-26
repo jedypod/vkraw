@@ -1,4 +1,4 @@
-//! DMOD-X device parity with the CPU port, with and without the multi-carrier
+//! DMODX device parity with the CPU port, with and without the multi-carrier
 //! candidate, in several phases of the X-Trans layout, through both
 //! transfers, whole and tiled.
 use std::sync::Arc;
@@ -19,7 +19,7 @@ fn gpu() -> Option<VulkanBackend> {
         Ok(g) => Some(g),
         Err(e) => {
             assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
-            eprintln!("Vulkan unavailable; DMOD-X device test skipped: {e:#}");
+            eprintln!("Vulkan unavailable; DMODX device test skipped: {e:#}");
             None
         }
     }
@@ -56,7 +56,7 @@ fn compare(
 #[test]
 fn dmodx_device_parity_phases_transfers_and_tiling() {
     let Some(gpu) = gpu() else { return };
-    eprintln!("DMOD-X device validation on {}", gpu.adapter_name());
+    eprintln!("DMODX device validation on {}", gpu.adapter_name());
     let fuji = XTransPattern::from_name(FUJI).unwrap();
     // Too small for a 137x133 frame: the tiled runs below take several tiles.
     let limited = VulkanBackend::new()

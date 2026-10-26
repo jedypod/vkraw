@@ -1,4 +1,4 @@
-// DMOD-X FDC-X, first half of the demodulation (CPU: `demodulated`): the
+// DMODX FDC-X, first half of the demodulation (CPU: `demodulated`): the
 // mosaic times the carrier's row phase e^{-i ky y}, filtered down the columns
 // by the σ 2 Gaussian. Run once per distinct ky; the rows' half follows per
 // carrier in dmodx_fdc.wgsl.
