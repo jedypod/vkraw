@@ -1,4 +1,4 @@
-//! Vulkan DMOD, DMODX, MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan DMOD (Bayer and X-Trans), MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari_green;
 mod dmodx;
@@ -539,13 +539,11 @@ impl VulkanBackend {
         // Workspace slots are positional: the colour epilogue adds slots and
         // half output allocates different readback slots, so keep each apart.
         let post = algorithm.post_filter();
-        let variant = match kernel(algorithm) {
-            Some(DeviceKernel::Dmodx) => dmodx::workspace_key(input.pattern, dmodx_hq(algorithm)),
-            _ => String::new(),
-        };
+        // DMOD's Bayer and X-Trans forms share a name.
         let key = format!(
-            "{}:{curve:?}:{}:{half}:{}:{variant}",
+            "{}:{}:{curve:?}:{}:{half}:{}",
             algorithm.name(),
+            input.pattern.kind().name(),
             color.is_some(),
             post.is_some()
         );
@@ -594,7 +592,7 @@ impl VulkanBackend {
                 return self
                     .dmodx
                     .get_or_init(|| dmodx::Pipelines::new(&self.device))
-                    .execute(state, self, input, bytes, dmodx_hq(algorithm), tail);
+                    .execute(state, self, input, bytes, tail);
             }
             if kernel(algorithm) == Some(DeviceKernel::Mlri) {
                 return self
@@ -1118,10 +1116,6 @@ fn device_working_bytes(
         .and_then(|n| n.checked_add(16 + profile_bytes))
         .context("GPU workspace overflow")
 }
-/// DMODX's one setting: the FDC-X candidate.
-fn dmodx_hq(algorithm: &dyn DemosaicAlgorithm) -> bool {
-    algorithm.setting_values().first().is_some_and(|v| *v != 0.)
-}
 /// The device shader set for `algorithm`, from its descriptor.
 fn kernel(algorithm: &dyn DemosaicAlgorithm) -> Option<DeviceKernel> {
     algorithm.descriptor().device.map(|d| d.kernel)
@@ -1528,9 +1522,9 @@ mod tests {
     fn device_allocations_match_algorithm_descriptors() {
         let Some(gpu) = test_gpu() else { return };
         let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
-        let fast = vkraw_core::algorithms::Dmodx { hq: false };
+        let xtrans = vkraw_core::algorithms::DMODX;
         let algorithms = vkraw_core::algorithms::REGISTRY.iter().copied();
-        for algorithm in algorithms.chain([&fast as &dyn DemosaicAlgorithm]) {
+        for algorithm in algorithms.chain([&xtrans as &dyn DemosaicAlgorithm]) {
             assert_eq!(
                 gpu.supports(algorithm),
                 algorithm.descriptor().device.is_some(),
@@ -2149,7 +2143,7 @@ mod tests {
         gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.lock_state().borrow().mhc.is_none());
     }
-    /// Each device kernel takes its own CFA kind only: DMODX runs X-Trans
+    /// Each device kernel takes its own CFA kind only: DMOD's X-Trans form runs X-Trans
     /// mosaics on the device and declines Bayer ones, the Bayer kernels decline
     /// X-Trans, and an X-Trans algorithm without a kernel takes the host route
     /// through the automatic backend, which stays enabled.

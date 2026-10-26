@@ -70,21 +70,45 @@ fn mono() -> DevelopOptions {
 }
 
 #[test]
-fn xtrans_frames_default_to_dmodx_and_bayer_frames_to_dmod() {
-    assert_eq!(
-        algorithms::default_for(CfaKind::XTrans).unwrap().name(),
-        "dmodx"
-    );
-    assert_eq!(
-        algorithms::default_for(CfaKind::Bayer).unwrap().name(),
-        "dmod"
-    );
+fn xtrans_frames_run_dmod_with_the_configured_post_filter_and_without_diag() {
     let dir = tempfile::tempdir().unwrap();
-    let frame = raw::load(&xtrans_dng(dir.path())).unwrap();
+    let path = xtrans_dng(dir.path());
+    let frame = raw::load(&path).unwrap();
     assert!(matches!(frame.mosaic.pattern, CfaPattern::XTrans(_)));
-    let developed = develop::develop_cpu(frame, &DevelopOptions::default()).unwrap();
-    assert_eq!(developed.metadata["algorithm"], "dmodx");
-    assert_eq!(developed.metadata["post-filter"], "off");
+    // The default: DMOD with diag and the default lowpass on Bayer frames; X-Trans
+    // frames run DMOD's X-Trans form, which has no settings, with that lowpass.
+    let options = DevelopOptions::default();
+    assert_eq!(options.algorithm.name(), "dmod");
+    assert_eq!(options.algorithm.setting_values(), [1.]);
+    let xtrans = options.for_cfa(CfaKind::XTrans).unwrap();
+    assert_eq!(xtrans.algorithm.descriptor().cfa, CfaKind::XTrans);
+    assert!(xtrans.algorithm.settings().is_empty());
+    assert_eq!(xtrans.algorithm.post_filter(), Some(PostFilter::DEFAULT));
+    let developed = develop::develop_cpu(frame, &options).unwrap();
+    assert_eq!(developed.metadata["algorithm"], "dmod");
+    assert_eq!(developed.metadata["algorithm-settings"], "");
+    assert_eq!(
+        developed.metadata["post-filter"],
+        PostFilter::DEFAULT.describe()
+    );
+    // Any configured algorithm hands its post-filter, or none, to X-Trans DMOD.
+    let sharper = PostFilter::new(0.3).unwrap();
+    let dwi = Filtered::wrap(
+        algorithms::configure(&algorithms::DWI, &[]).unwrap(),
+        sharper,
+    );
+    for (algorithm, expected) in [
+        (dwi, Some(sharper)),
+        (Arc::new(algorithms::DMOD) as _, None),
+    ] {
+        let options = DevelopOptions {
+            algorithm,
+            ..Default::default()
+        };
+        let xtrans = options.for_cfa(CfaKind::XTrans).unwrap();
+        assert_eq!(xtrans.algorithm.name(), "dmod");
+        assert_eq!(xtrans.algorithm.post_filter(), expected);
+    }
 }
 
 #[test]
@@ -224,7 +248,7 @@ fn the_scheduler_plans_and_develops_xtrans_frames_with_their_algorithm() {
             output: dir.path().join("bayer.exr"),
         },
     ];
-    // DMOD on the Bayer frame; the X-Trans frame substitutes DMODX.
+    // DMOD on the Bayer frame and its X-Trans form on the X-Trans frame.
     let report = scheduling::run(
         &jobs,
         &DevelopOptions::default(),

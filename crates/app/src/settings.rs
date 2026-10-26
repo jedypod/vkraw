@@ -876,18 +876,6 @@ mod tests {
         );
     }
     #[test]
-    fn dmodx_takes_the_post_filter() {
-        let s = Settings {
-            algorithm: "dmodx".into(),
-            ..Settings::default()
-        };
-        assert!(s.inactive("lowpass").is_none() && s.inactive("sharpen").is_none());
-        assert_eq!(
-            resolved(&s).develop.algorithm.post_filter(),
-            Some(vkraw_core::postfilter::PostFilter::DEFAULT)
-        );
-    }
-    #[test]
     fn algorithm_settings_and_the_post_filter_resolve_and_validate() {
         let mut s = Settings::default();
         s.set_algorithm_value("dmod", "diag", 0.);
@@ -919,13 +907,6 @@ mod tests {
         let e = resolved(&s);
         assert_eq!(e.develop.algorithm.name(), "dwi");
         assert!(e.develop.algorithm.post_filter().is_some());
-        s.algorithm = "dmodx".into();
-        s.set_algorithm_value("dmodx", "hq", 0.5);
-        let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
-        assert_eq!(issues[0].field, "algorithm.dmodx.hq");
-        s.set_algorithm_value("dmodx", "hq", 0.);
-        assert!(s.inactive("algorithm.dmodx.hq").is_none());
-        assert_eq!(resolved(&s).develop.algorithm.setting_values(), [0.]);
         s.algorithm = "half".into();
         assert!(s.inactive("lowpass").is_some());
         assert_eq!(resolved(&s).develop.algorithm.post_filter(), None);

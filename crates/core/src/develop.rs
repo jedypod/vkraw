@@ -132,11 +132,9 @@ pub struct DevelopOptions {
     pub orient: OrientOptions,
 }
 impl DevelopOptions {
-    /// These options as a frame with a `kind` CFA runs them. The configured
-    /// algorithm runs when it demosaics `kind`; otherwise the default of
-    /// `kind` does ([`algorithms::default_for`]). An algorithm for another
-    /// kind is an error on a Bayer frame: the default is Bayer, so it was
-    /// chosen explicitly. A highlight method that needs a Bayer sensor is
+    /// These options as a frame with a `kind` CFA runs them. Every registered
+    /// algorithm demosaics Bayer; X-Trans frames run DMOD's X-Trans form with
+    /// the configured post-filter ([`algorithms::xtrans`]). A highlight method that needs a Bayer sensor is
     /// turned off on other frames ([`Self::highlight_unsupported`]); hot-pixel
     /// repair is an error.
     pub fn for_cfa(&self, kind: CfaKind) -> Result<Cow<'_, Self>> {
@@ -152,12 +150,13 @@ impl DevelopOptions {
         let demosaics = self.algorithm.descriptor().cfa;
         if demosaics != kind {
             anyhow::ensure!(
-                kind != CfaKind::Bayer,
-                "{} demosaics {} sensors and cannot develop a Bayer frame",
+                kind == CfaKind::XTrans,
+                "{} demosaics {} sensors and cannot develop a {} frame",
                 self.algorithm.name(),
-                demosaics.name()
+                demosaics.name(),
+                kind.name()
             );
-            options.to_mut().algorithm = algorithms::default_for(kind)?;
+            options.to_mut().algorithm = algorithms::xtrans(self.algorithm.post_filter());
         }
         if self.highlight_unsupported(kind) {
             options.to_mut().highlight = std::sync::Arc::new(highlight::OFF);

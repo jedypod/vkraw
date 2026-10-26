@@ -1140,9 +1140,7 @@ mod tests {
         };
         assert_eq!(
             choices("algorithm"),
-            [
-                "dmod", "dwi", "gdwi", "mlri", "mhc", "ri", "ari", "half", "dmodx"
-            ]
+            ["dmod", "dwi", "gdwi", "mlri", "mhc", "ri", "ari", "half"]
         );
         assert_eq!(choices("highlight"), ["rhi", "gainmatch", "off"]);
         assert_eq!(choices("demosaic-transfer"), ["log", "linear"]);
@@ -1152,7 +1150,6 @@ mod tests {
             "lowpass",
             "sharpen",
             "algorithm.dmod.diag",
-            "algorithm.dmodx.hq",
             "highlight.rhi.iterations",
             "highlight.rhi.tolerance",
             "highlight.rhi.edge-floor",

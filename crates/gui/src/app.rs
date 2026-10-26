@@ -23,7 +23,6 @@ use vkraw_app::{
     persist,
     queue::{Added, FrameId, NodeKey, Queue, Status},
     registry::Registries,
-    schema::Value,
     settings::{Effective, Issue, Settings},
     viewer::ViewTarget,
 };
@@ -96,9 +95,6 @@ pub struct ScanStatus {
     pub duplicates: usize,
     pub unsupported: usize,
     pub errors: usize,
-    /// Sensor kinds among the frames added since imports were last idle.
-    pub added_xtrans: bool,
-    pub added_bayer: bool,
 }
 #[derive(Default)]
 pub struct PlanView {
@@ -339,13 +335,8 @@ impl VKrawApp {
                 }
                 ImportEvent::Frames(frames) => {
                     for frame in frames {
-                        let cfa = frame.cfa;
                         match self.queue.add(frame) {
-                            Added::New(_) => {
-                                self.scan.added += 1;
-                                self.scan.added_xtrans |= cfa == Some(CfaKind::XTrans);
-                                self.scan.added_bayer |= cfa == Some(CfaKind::Bayer);
-                            }
+                            Added::New(_) => self.scan.added += 1,
                             Added::Duplicate(_) => self.scan.duplicates += 1,
                         }
                     }
@@ -399,9 +390,6 @@ impl VKrawApp {
                         self.viewer.lock().unwrap().import_note = Some(text);
                     }
                     if self.scan.active == 0 {
-                        self.follow_sensors(self.scan.added_xtrans, self.scan.added_bayer);
-                        self.scan.added_xtrans = false;
-                        self.scan.added_bayer = false;
                         self.scan.added = 0;
                         self.scan.duplicates = 0;
                         self.scan.unsupported = 0;
@@ -413,37 +401,11 @@ impl VKrawApp {
         self.scans.retain(|s| !s.importer.is_finished());
     }
 
-    /// Point the demosaic algorithm setting at the sensors an import added,
-    /// as a settings edit would. X-Trans frames select the X-Trans default
-    /// unless a Bayer frame is queued, which an X-Trans algorithm cannot
-    /// develop (X-Trans frames then substitute it per frame); Bayer frames
-    /// select the Bayer default when the current algorithm is X-Trans only.
-    fn follow_sensors(&mut self, xtrans: bool, bayer: bool) {
-        let Some(current) = self.registries.algorithm(&self.settings.algorithm) else {
-            return;
-        };
-        let current = current.descriptor().cfa;
-        let queued_bayer = || self.queue.frames().any(|f| f.cfa == Some(CfaKind::Bayer));
-        let target = if xtrans && current == CfaKind::Bayer && !queued_bayer() {
-            CfaKind::XTrans
-        } else if bayer && current == CfaKind::XTrans {
-            CfaKind::Bayer
-        } else {
-            return;
-        };
-        let algorithm = match vkraw_core::algorithms::default_for(target) {
-            Ok(algorithm) => algorithm,
-            Err(e) => return self.info(Level::Error, format!("{e:#}")),
-        };
-        crate::settings_ui::set(self, "algorithm", Value::Choice(algorithm.name().into()));
-        self.info(
-            Level::Info,
-            format!(
-                "Demosaic algorithm set to {} for {} frames",
-                algorithm.label(),
-                target.name()
-            ),
-        );
+    /// Whether the queue holds frames and all of them are X-Trans, which run
+    /// DMOD's X-Trans form whatever the demosaic algorithm settings.
+    pub fn xtrans_only(&self) -> bool {
+        let mut frames = self.queue.frames().peekable();
+        frames.peek().is_some() && frames.all(|f| f.cfa == Some(CfaKind::XTrans))
     }
 
     // ---- submissions ---------------------------------------------------

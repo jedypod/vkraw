@@ -172,33 +172,20 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
 fn xtrans_rotate_first_matches_rotate_after_for_every_orientation() {
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (67u32, 52u32);
-    // The default (DMODX through the Bayer default's fallback) and hq off.
-    let variants = [
-        ("hq", DevelopOptions::default()),
-        (
-            "fast",
-            DevelopOptions {
-                algorithm: algorithms::configure(&algorithms::DMODX, &[0.]).unwrap(),
-                ..Default::default()
-            },
-        ),
-    ];
+    // The default: DMOD's X-Trans form with the default post-filter.
     for recorded in 1..=8u16 {
         let path = dir.path().join(format!("x{recorded}.DNG"));
         std::fs::write(&path, xtrans_scene(w, h, recorded)).unwrap();
         let o = Orientation(recorded as u8);
-        let runs = variants
-            .iter()
-            .flat_map(|v| [CropMode::Full, CropMode::ActiveArea].map(|crop| (v, crop)));
-        for ((variant, options), crop) in runs {
+        for crop in [CropMode::Full, CropMode::ActiveArea] {
             let options = DevelopOptions {
                 crop,
-                ..options.clone()
+                ..Default::default()
             };
             let after = develop::develop_cpu(load(&path, IGNORE), &options).unwrap();
             let first =
                 develop::develop_cpu(load(&path, OrientOptions::default()), &options).unwrap();
-            assert_eq!(first.metadata["algorithm"], "dmodx");
+            assert_eq!(first.metadata["algorithm"], "dmod");
             let size = Size::new(after.crop.width, after.crop.height).unwrap();
             let out = o.output_size(size);
             assert_eq!(
@@ -225,7 +212,7 @@ fn xtrans_rotate_first_matches_rotate_after_for_every_orientation() {
             }
             assert!(
                 max <= 1e-5 && rms <= 1e-6,
-                "{variant} orientation {recorded} {}: max {max:.3e} rms {rms:.3e}",
+                "orientation {recorded} {}: max {max:.3e} rms {rms:.3e}",
                 crop.name()
             );
         }

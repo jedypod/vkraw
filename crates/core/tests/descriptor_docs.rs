@@ -1,6 +1,9 @@
 //! The per-algorithm tables in the documentation are checked against each
 //! algorithm's descriptor, so they cannot drift from the code.
-use vkraw_core::algorithms::REGISTRY;
+use vkraw_core::{
+    algorithms::{DMODX, REGISTRY},
+    backend::DemosaicAlgorithm,
+};
 
 fn doc(name: &str) -> String {
     std::fs::read_to_string(format!("{}/../../docs/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -22,6 +25,16 @@ fn table(text: &str, header: &str) -> Vec<Vec<String>> {
         })
         .collect()
 }
+/// Every algorithm a frame can run, by its name in the tables: the registry
+/// and DMOD's X-Trans form.
+fn documented() -> Vec<(String, &'static dyn DemosaicAlgorithm)> {
+    let xtrans: (String, &'static dyn DemosaicAlgorithm) = ("dmod (X-Trans)".into(), &DMODX);
+    REGISTRY
+        .iter()
+        .map(|a| (a.name().to_string(), *a))
+        .chain([xtrans])
+        .collect()
+}
 /// A number, or None for "—".
 fn number(cell: &str) -> Option<usize> {
     (cell != "—").then(|| cell.trim_end_matches(" px").parse().unwrap())
@@ -30,25 +43,24 @@ fn number(cell: &str) -> Option<usize> {
 #[test]
 fn tiling_table_matches_every_descriptor() {
     let rows = table(&doc("TILING.md"), "| Algorithm | Halo on each side |");
-    assert_eq!(rows.len(), REGISTRY.len());
-    for algorithm in REGISTRY {
+    let algorithms = documented();
+    assert_eq!(rows.len(), algorithms.len());
+    for (name, algorithm) in algorithms {
         let d = algorithm.descriptor();
         let row = rows
             .iter()
-            .find(|row| row[0].eq_ignore_ascii_case(algorithm.name()))
-            .unwrap_or_else(|| panic!("TILING.md lacks {}", algorithm.name()));
-        assert_eq!(number(&row[1]), d.halo, "{} halo", algorithm.name());
+            .find(|row| row[0].eq_ignore_ascii_case(&name))
+            .unwrap_or_else(|| panic!("TILING.md lacks {name}"));
+        assert_eq!(number(&row[1]), d.halo, "{name} halo");
         assert_eq!(
             number(&row[2]),
             Some(d.scratch_bytes_per_pixel),
-            "{} scratch",
-            algorithm.name()
+            "{name} scratch"
         );
         assert_eq!(
             number(&row[3]),
             d.device.map(|device| device.bytes_per_pixel),
-            "{} device bytes",
-            algorithm.name()
+            "{name} device bytes"
         );
     }
 }
@@ -56,17 +68,13 @@ fn tiling_table_matches_every_descriptor() {
 #[test]
 fn architecture_halo_table_matches_every_descriptor() {
     let rows = table(&doc("ARCHITECTURE.md"), "| Algorithm | Halo per side |");
-    assert_eq!(rows.len(), REGISTRY.len());
-    for algorithm in REGISTRY {
+    let algorithms = documented();
+    assert_eq!(rows.len(), algorithms.len());
+    for (name, algorithm) in algorithms {
         let row = rows
             .iter()
-            .find(|row| row[0] == algorithm.name())
-            .unwrap_or_else(|| panic!("ARCHITECTURE.md lacks {}", algorithm.name()));
-        assert_eq!(
-            number(&row[1]),
-            algorithm.descriptor().halo,
-            "{}",
-            algorithm.name()
-        );
+            .find(|row| row[0] == name)
+            .unwrap_or_else(|| panic!("ARCHITECTURE.md lacks {name}"));
+        assert_eq!(number(&row[1]), algorithm.descriptor().halo, "{name}");
     }
 }
