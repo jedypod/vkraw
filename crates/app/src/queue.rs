@@ -8,15 +8,16 @@
 //! Removing a frame only removes it from the queue; source files are never
 //! modified by this module.
 use crate::{
-    discovery::DiscoveredInput,
-    naming::natural_path,
+    discovery::{DiscoveredInput, relative_output},
+    naming::{NaturalKey, natural_path},
     sequence::{self, Sequence},
 };
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::Duration,
 };
 use vkraw_core::{image::CfaKind, scheduling::Stage};
@@ -24,7 +25,7 @@ use vkraw_core::{image::CfaKind, scheduling::Stage};
 pub type FrameId = u64;
 pub type RootId = u32;
 /// Undo groups retained for queue removal.
-pub const UNDO_LIMIT: usize = 64;
+pub(crate) const UNDO_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root {
@@ -82,9 +83,6 @@ impl Status {
             Self::Cancelled => "Cancelled",
             Self::Interrupted => "Interrupted",
         }
-    }
-    pub fn is_terminal(&self) -> bool {
-        !matches!(self, Self::Queued | Self::Stage(_))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -181,7 +179,7 @@ struct SequenceIndex {
 #[derive(Default)]
 pub struct Queue {
     sequences_disabled: bool,
-    sequences: OnceLock<SequenceIndex>,
+    sequences: OnceCell<SequenceIndex>,
     roots: Vec<Root>,
     frames: BTreeMap<FrameId, Frame>,
     by_path: HashMap<PathBuf, FrameId>,
@@ -404,27 +402,22 @@ impl Queue {
     /// Every queued frame in deterministic natural path order.
     pub fn ordered(&self) -> Vec<FrameId> {
         let mut frames: Vec<_> = self.frames.values().collect();
-        frames.sort_by(|a, b| natural_path(&a.path, &b.path));
+        // One lossy name per frame rather than two per comparison.
+        frames.sort_by_cached_key(|f| NaturalKey(f.path.to_string_lossy().into_owned()));
         frames.into_iter().map(|f| f.id).collect()
     }
     /// The output mapping input for planning.
     pub fn input(&self, id: FrameId) -> Option<DiscoveredInput> {
         let frame = self.frames.get(&id)?;
         let root = frame.root.and_then(|r| self.root(r));
-        let mut relative = match root {
-            Some(root) => PathBuf::from(&root.namespace).join(
-                frame
-                    .located
-                    .strip_prefix(&root.path)
-                    .unwrap_or(Path::new(frame.located.file_name()?)),
-            ),
-            None => PathBuf::from(frame.located.file_name()?),
-        };
-        relative.set_extension("exr");
+        let name = Path::new(frame.located.file_name()?);
+        let inside = root.map_or(name, |r| {
+            frame.located.strip_prefix(&r.path).unwrap_or(name)
+        });
         Some(DiscoveredInput {
             located: frame.located.clone(),
             path: frame.path.clone(),
-            relative_output: relative,
+            relative_output: relative_output(root.map(|r| r.namespace.as_os_str()), inside),
             root: root.map(|r| r.path.clone()),
             namespace: root.map(|r| r.namespace.clone()),
         })

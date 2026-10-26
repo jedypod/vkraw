@@ -5,7 +5,7 @@
 //! selected, white balance during a level-2 CFA export, ...) are retained so
 //! switching back restores them, but they are omitted from [`Effective`] and
 //! never cause validation errors.
-use crate::registry::Registries;
+use crate::{registry::Registries, schema::format_list};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -44,6 +44,19 @@ pub enum WhiteBalanceMode {
     Gains,
     Kelvin,
 }
+impl WhiteBalanceMode {
+    pub const ALL: [Self; 4] = [Self::Camera, Self::None, Self::Gains, Self::Kelvin];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::None => "none",
+            Self::Gains => "gains",
+            Self::Kelvin => "kelvin",
+        }
+    }
+}
+/// The correlated colour temperatures white balance accepts, in kelvin.
+pub const KELVIN: std::ops::RangeInclusive<f64> = 2000.0..=50000.0;
 /// How recorded orientation is applied. A group, so later flip, flop and
 /// rotate settings append without migrating saved files; an absent field
 /// means its default.
@@ -91,6 +104,17 @@ pub enum GamutMode {
     Primaries,
     /// Row-major 3×3 RGB-to-XYZ matrix whose white has Y=1.
     Matrix,
+}
+impl GamutMode {
+    pub const ALL: [Self; 4] = [Self::Native, Self::Builtin, Self::Primaries, Self::Matrix];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Builtin => "builtin",
+            Self::Primaries => "primaries",
+            Self::Matrix => "matrix",
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -143,6 +167,18 @@ pub enum SampleType {
     Half,
     Float,
 }
+impl SampleType {
+    pub const ALL: [Self; 2] = [Self::Half, Self::Float];
+    pub fn core(self) -> ExrSampleType {
+        match self {
+            Self::Half => ExrSampleType::Half,
+            Self::Float => ExrSampleType::Float,
+        }
+    }
+    pub fn id(self) -> &'static str {
+        self.core().name()
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Existing {
@@ -161,6 +197,7 @@ pub enum BackendChoice {
     Gpu,
 }
 impl BackendChoice {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Cpu, Self::Gpu];
     pub fn id(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -346,79 +383,6 @@ impl Settings {
     pub fn gamut_applies(&self) -> bool {
         self.developed() || self.cfa() == Some(CfaMode::Gamut)
     }
-    /// None when `field` (a descriptor id) applies, otherwise the reason.
-    pub fn inactive(&self, field: &str) -> Inactive {
-        let cfa = self.cfa();
-        match field {
-            "algorithm" | "demosaic-transfer" | "highlight" | "lowpass" | "sharpen"
-                if !self.developed() =>
-            {
-                Some("CFA export bypasses demosaicing and highlight reconstruction")
-            }
-            "lowpass" | "sharpen" if self.algorithm == "half" => {
-                Some("Half-size output has no post-filter")
-            }
-            "sharpen" if !self.lowpass => Some("Enable the post-filter to use"),
-            f if f.starts_with("algorithm.") => {
-                if !self.developed() {
-                    return Some("CFA export bypasses demosaicing");
-                }
-                let algorithm = f["algorithm.".len()..].split('.').next().unwrap_or("");
-                (algorithm != self.algorithm).then_some("Only configures its own algorithm")
-            }
-            f if f.starts_with("highlight.") => {
-                if !self.developed() {
-                    return Some("CFA export bypasses highlight reconstruction");
-                }
-                let method = f["highlight.".len()..].split('.').next().unwrap_or("");
-                (method != self.highlight).then_some("Only configures its own highlight method")
-            }
-            "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint"
-                if !self.white_balance_applies() =>
-            {
-                Some("White balance applies to developed output and CFA levels 3–4")
-            }
-            "wb-gains" if self.white_balance.mode != WhiteBalanceMode::Gains => {
-                Some("Applies to RGB-gain white balance")
-            }
-            "wb-kelvin" | "wb-tint" if self.white_balance.mode != WhiteBalanceMode::Kelvin => {
-                Some("Applies to Kelvin white balance")
-            }
-            "gamut" | "gamut-builtin" | "gamut-primaries" | "gamut-matrix"
-                if !self.gamut_applies() =>
-            {
-                Some("Gamut conversion applies to developed output and CFA level 4")
-            }
-            "gamut-builtin" if self.gamut.mode != GamutMode::Builtin => {
-                Some("Applies to built-in gamuts")
-            }
-            "gamut-primaries" if self.gamut.mode != GamutMode::Primaries => {
-                Some("Applies to custom primaries")
-            }
-            "gamut-matrix" if self.gamut.mode != GamutMode::Matrix => {
-                Some("Applies to a custom matrix")
-            }
-            "cfa-level" | "cfa-layout" if self.developed() => Some("Enable Export CFA to use"),
-            "cfa-clip-normalize" if self.developed() => Some("Enable Export CFA to use"),
-            "hot-pixels" | "hot-pixel-threshold" if cfa == Some(CfaMode::Raw) => {
-                Some("CFA level 1 keeps raw sensor values, so repair is bypassed")
-            }
-            "hot-pixel-threshold" if !self.hot_pixels => Some("Enable hot pixel repair to use"),
-            "cfa-clip-normalize" if cfa == Some(CfaMode::Raw) => {
-                Some("Clip normalization requires CFA level 2 or above")
-            }
-            "backend" if !self.developed() => Some("CFA export always uses the CPU"),
-            "gpu-memory-limit" if !self.developed() => Some("CFA export always uses the CPU"),
-            "gpu-memory-limit" if self.backend == BackendChoice::Cpu => {
-                Some("Applies to the Auto and GPU backends")
-            }
-            "dwa-level" if !self.compression_is_dwaa() => Some("Applies to DWAA compression"),
-            _ => None,
-        }
-    }
-    fn compression_is_dwaa(&self) -> bool {
-        ExrCompression::parse(&self.compression).is_ok_and(|c| c.uses_level())
-    }
     /// The stored value of an algorithm setting, or its default.
     pub fn algorithm_value(&self, algorithm: &str, setting: &vkraw_core::backend::Setting) -> f64 {
         self.algorithm_settings
@@ -568,17 +532,11 @@ impl Settings {
         }
         let white_balance = if self.white_balance_applies() {
             let wb = &self.white_balance;
+            record("white-balance", wb.mode.id().into());
             match wb.mode {
-                WhiteBalanceMode::Camera => {
-                    record("white-balance", "camera".into());
-                    WhiteBalance::AsShot
-                }
-                WhiteBalanceMode::None => {
-                    record("white-balance", "none".into());
-                    WhiteBalance::None
-                }
+                WhiteBalanceMode::Camera => WhiteBalance::AsShot,
+                WhiteBalanceMode::None => WhiteBalance::None,
                 WhiteBalanceMode::Gains => {
-                    record("white-balance", "gains".into());
                     if !wb.gains.iter().all(|v| v.is_finite() && *v > 0.) {
                         issue(
                             "wb-gains",
@@ -592,12 +550,8 @@ impl Settings {
                     WhiteBalance::Gains(wb.gains)
                 }
                 WhiteBalanceMode::Kelvin => {
-                    record("white-balance", "kelvin".into());
-                    if !(wb.kelvin.is_finite() && (2000.0..=50000.0).contains(&wb.kelvin)) {
-                        issue(
-                            "wb-kelvin",
-                            "white-balance temperature must be 2000–50000 K".into(),
-                        );
+                    if !(wb.kelvin.is_finite() && KELVIN.contains(&wb.kelvin)) {
+                        issue("wb-kelvin", kelvin_message());
                     } else if !wb.tint.is_finite() {
                         issue("wb-tint", "tint must be finite".into());
                     } else if let Err(e) = temperature::white(wb.kelvin, wb.tint) {
@@ -618,7 +572,7 @@ impl Settings {
             let g = &self.gamut;
             let parsed = match g.mode {
                 GamutMode::Native => {
-                    record("gamut", "native".into());
+                    record("gamut", g.mode.id().into());
                     Ok(None)
                 }
                 GamutMode::Builtin => {
@@ -630,12 +584,12 @@ impl Settings {
                     }
                 }
                 GamutMode::Primaries => {
-                    let spec = numbers(&g.primaries);
+                    let spec = format_list(&g.primaries);
                     record("gamut", format!("primaries {spec}"));
                     Gamut::parse(&spec).map(Some)
                 }
                 GamutMode::Matrix => {
-                    let spec = numbers(&g.matrix);
+                    let spec = format_list(&g.matrix);
                     record("gamut", format!("matrix {spec}"));
                     Gamut::parse(&spec).map(Some)
                 }
@@ -665,10 +619,7 @@ impl Settings {
         let mut cfa_clip_normalize = false;
         if let Some(mode) = cfa {
             if let Some(name) = &self.cfa_layout {
-                match BayerPattern::ALL
-                    .into_iter()
-                    .find(|p| p.name().eq_ignore_ascii_case(name))
-                {
+                match parse_cfa_layout(name) {
                     Some(layout) => cfa_layout = Some(layout),
                     None => issue(
                         "cfa-layout",
@@ -739,10 +690,7 @@ impl Settings {
             }
             export.push(("dwa-level".into(), self.dwa_level.to_string()));
         }
-        let sample_type = match self.sample_type {
-            SampleType::Half => ExrSampleType::Half,
-            SampleType::Float => ExrSampleType::Float,
-        };
+        let sample_type = self.sample_type.core();
         export.push(("sample-type".into(), sample_type.name().into()));
         export.push((
             "existing".into(),
@@ -813,12 +761,19 @@ impl Settings {
         })
     }
 }
-fn numbers(values: &[f64]) -> String {
-    values
-        .iter()
-        .map(|v| v.to_string())
-        .collect::<Vec<_>>()
-        .join(" ")
+/// A Bayer layout by name, ignoring ASCII case.
+pub fn parse_cfa_layout(name: &str) -> Option<BayerPattern> {
+    BayerPattern::ALL
+        .into_iter()
+        .find(|p| p.name().eq_ignore_ascii_case(name))
+}
+/// Why a temperature outside [`KELVIN`] is rejected.
+pub fn kelvin_message() -> String {
+    format!(
+        "white-balance temperature must be {}–{} K",
+        KELVIN.start(),
+        KELVIN.end()
+    )
 }
 
 #[cfg(test)]

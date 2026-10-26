@@ -71,7 +71,6 @@ pub struct ViewImage {
     pub nonfinite: usize,
     /// Output gamut name, or "native".
     pub gamut: String,
-    pub xyz: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inspection {
@@ -145,10 +144,10 @@ impl ViewImage {
             let next = levels.last().unwrap().half();
             levels.push(next);
         }
-        let (gamut, xyz) = frame
+        let gamut = frame
             .output_gamut
             .as_ref()
-            .map_or(("native".into(), false), |g| (g.name.clone(), g.xyz));
+            .map_or("native".into(), |g| g.name.clone());
         Ok(Self {
             width: out.width,
             height: out.height,
@@ -160,7 +159,6 @@ impl ViewImage {
             mosaic,
             nonfinite,
             gamut,
-            xyz,
         })
     }
     /// The orientation applied at decode (1–8): the recorded one, or 1 when
@@ -179,11 +177,6 @@ impl ViewImage {
             .iter()
             .map(|l| l.rgb.len() * std::mem::size_of::<[f32; 3]>())
             .sum()
-    }
-    /// The bytes [`Self::from_developed`] will retain for a display size.
-    pub fn estimate_bytes(width: usize, height: usize) -> usize {
-        // Level 0 plus a geometric pyramid, rounded up.
-        width * height * 12 * 4 / 3 + 64
     }
     pub fn inspect(&self, x: usize, y: usize) -> Option<Inspection> {
         if x >= self.width || y >= self.height {
@@ -336,7 +329,6 @@ mod tests {
         assert_eq!(view.levels[1].get(1, 0)[0], (2. + 3. + 7. + 8.) / 4.);
         assert_eq!(view.levels[1].get(2, 1)[0], 14.);
         assert!(view.levels[1].get(0, 0)[1].is_nan(), "markers propagate");
-        assert!(view.bytes() <= ViewImage::estimate_bytes(5, 3));
     }
     #[test]
     fn half_conversion_matches_ieee_binary16() {

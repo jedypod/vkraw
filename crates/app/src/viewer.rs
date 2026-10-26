@@ -55,8 +55,9 @@ pub struct ViewerState {
     requested: Option<Requested>,
     image: Option<Arc<PreviewImage>>,
     image_target: Option<ViewTarget>,
-    error: Option<(u64, String)>,
-    stage: Option<(u64, Stage, bool)>,
+    error: Option<String>,
+    /// The developing stage, and whether a batch is running.
+    stage: Option<(Stage, bool)>,
 }
 impl ViewerState {
     pub fn target(&self) -> Option<&ViewTarget> {
@@ -130,7 +131,7 @@ impl ViewerState {
                 stage,
                 batch_active,
             } if self.latest(revision, frame) => {
-                self.stage = Some((revision, stage, batch_active));
+                self.stage = Some((stage, batch_active));
             }
             PreviewEvent::Ready(image) if self.latest(image.revision, image.frame) => {
                 self.image = Some(image);
@@ -146,7 +147,7 @@ impl ViewerState {
                 ..
             } if self.latest(revision, frame) => {
                 self.stage = None;
-                self.error = Some((revision, message));
+                self.error = Some(message);
             }
             _ => {}
         }
@@ -154,7 +155,7 @@ impl ViewerState {
     }
     /// The developing stage, and whether a batch is running.
     pub fn stage(&self) -> Option<(Stage, bool)> {
-        self.stage.map(|(_, s, b)| (s, b))
+        self.stage
     }
     pub fn presentation(&self, processing_key: Option<u64>) -> Presentation {
         let Some(target) = &self.target else {
@@ -171,12 +172,12 @@ impl ViewerState {
                 Presentation::Image {
                     current,
                     updating,
-                    error: self.error.as_ref().map(|(_, m)| m.clone()),
+                    error: self.error.clone(),
                     stage: stage.map(|(s, _)| s),
                 }
             }
             _ => match &self.error {
-                Some((_, message)) => Presentation::Error {
+                Some(message) => Presentation::Error {
                     name: target.name.clone(),
                     message: message.clone(),
                 },

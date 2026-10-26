@@ -8,12 +8,13 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, Crop, Existing, GamutMode, GpuMemory, Mode, SampleType, Settings,
-        WhiteBalanceMode,
+        BackendChoice, Crop, Existing, GamutMode, GpuMemory, Inactive, KELVIN, Mode, SampleType,
+        Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use vkraw_core::{
-    backend::SettingKind, color::gamut::Gamut, develop::CfaMode, image::BayerPattern,
+    backend::SettingKind, color::gamut::Gamut, develop::CfaMode, encoding::ExrCompression,
+    image::BayerPattern,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -69,16 +70,6 @@ impl Group {
         )
     }
 }
-/// Which work a change invalidates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Invalidation {
-    /// Developed pixels: previews re-render.
-    Processing,
-    /// Encoder or existing-file policy: export planning only.
-    Export,
-    /// Scheduling resources: no pixels change.
-    Resources,
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
     pub id: String,
@@ -99,7 +90,6 @@ pub enum Kind {
     Float {
         min: f64,
         max: f64,
-        min_exclusive: bool,
         log: bool,
         slider: Option<(f64, f64)>,
     },
@@ -132,7 +122,6 @@ pub struct Descriptor {
     pub kind: Kind,
     pub default: Value,
     pub unit: &'static str,
-    pub invalidation: Invalidation,
     /// Shown only when the group's advanced controls are open.
     pub advanced: bool,
     /// Not shown by front ends (hidden command-line options); still part of
@@ -174,9 +163,6 @@ fn fallback(id: &str, label: &str) -> String {
     text
 }
 
-/// Settings front ends do not show: they mirror hidden command-line options.
-pub const HIDDEN: &[&str] = &["demosaic-transfer"];
-/// Every setting, in presentation order.
 /// A method or algorithm setting's control.
 fn setting_kind(setting: &vkraw_core::backend::Setting) -> Kind {
     match setting.kind {
@@ -186,15 +172,9 @@ fn setting_kind(setting: &vkraw_core::backend::Setting) -> Kind {
             auto: None,
             slider: setting.slider,
         },
-        SettingKind::Float {
+        SettingKind::Float { min, max, log, .. } => Kind::Float {
             min,
             max,
-            min_exclusive,
-            log,
-        } => Kind::Float {
-            min,
-            max,
-            min_exclusive,
             log,
             slider: setting.slider,
         },
@@ -236,573 +216,826 @@ fn setting_number(
         _ => return Err(format!("wrong value type for {id}")),
     })
 }
-pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
-    let defaults = Settings::default();
-    let mut list = Vec::new();
-    let mut add = |id: &str,
-                   label: &str,
-                   group: Group,
-                   help: &str,
-                   kind: Kind,
-                   unit: &'static str,
-                   invalidation: Invalidation,
-                   advanced: bool| {
-        let default = defaults
-            .get(registries, id)
-            .unwrap_or_else(|| panic!("no binding for {id}"));
-        list.push(Descriptor {
-            id: id.into(),
-            label: label.into(),
-            group,
-            help: help.into(),
-            kind,
-            default,
-            unit,
-            invalidation,
-            advanced,
-            hidden: HIDDEN.contains(&id),
-        });
+
+impl Value {
+    fn bool(self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+    fn choice(self) -> Option<String> {
+        match self {
+            Self::Choice(c) => Some(c),
+            _ => None,
+        }
+    }
+    fn integer(self) -> Option<Option<u64>> {
+        match self {
+            Self::Integer(n) => Some(n),
+            _ => None,
+        }
+    }
+    fn float(self) -> Option<f64> {
+        match self {
+            Self::Float(v) => Some(v),
+            _ => None,
+        }
+    }
+    fn floats<const N: usize>(self) -> Option<[f64; N]> {
+        match self {
+            Self::Floats(v) => v.try_into().ok(),
+            _ => None,
+        }
+    }
+}
+/// The variant of `all` whose id is `c`.
+fn find<T: Copy>(all: &[T], id: fn(T) -> &'static str, c: &str) -> Option<T> {
+    all.iter().copied().find(|&v| id(v) == c)
+}
+
+/// One fixed setting, declared once: its description, its binding to the
+/// typed [`Settings`] and when it applies. [`descriptors`],
+/// [`Settings::get`], [`Settings::set`] and [`Settings::inactive`] all read
+/// this table; per-algorithm and per-method settings come from the
+/// registries instead.
+struct Field {
+    id: &'static str,
+    label: &'static str,
+    group: Group,
+    help: &'static str,
+    /// The control; registry-backed choices are listed from the registries.
+    kind: fn(&Registries) -> Kind,
+    unit: &'static str,
+    advanced: bool,
+    hidden: bool,
+    get: fn(&Settings) -> Value,
+    /// Stores a value of the field's type; None on a type mismatch.
+    /// [`Settings::set`] has already checked a choice against `kind`.
+    set: fn(&mut Settings, Value) -> Option<()>,
+    /// Why the field does not currently apply.
+    inactive: fn(&Settings) -> Inactive,
+}
+fn applies(_: &Settings) -> Inactive {
+    None
+}
+fn cfa_only(s: &Settings) -> Inactive {
+    (s.mode == Mode::Developed).then_some("Enable Export CFA to use")
+}
+fn demosaic_bypassed(s: &Settings) -> Inactive {
+    (s.mode != Mode::Developed)
+        .then_some("CFA export bypasses demosaicing and highlight reconstruction")
+}
+fn post_filter_absent(s: &Settings) -> Inactive {
+    demosaic_bypassed(s)
+        .or_else(|| (s.algorithm == "half").then_some("Half-size output has no post-filter"))
+}
+fn raw_cfa(s: &Settings) -> Inactive {
+    (s.cfa() == Some(CfaMode::Raw))
+        .then_some("CFA level 1 keeps raw sensor values, so repair is bypassed")
+}
+fn white_balance_off(s: &Settings) -> Inactive {
+    (!s.white_balance_applies())
+        .then_some("White balance applies to developed output and CFA levels 3–4")
+}
+fn white_balance_mode(s: &Settings, mode: WhiteBalanceMode, reason: &'static str) -> Inactive {
+    white_balance_off(s).or_else(|| (s.white_balance.mode != mode).then_some(reason))
+}
+fn gamut_off(s: &Settings) -> Inactive {
+    (!s.gamut_applies()).then_some("Gamut conversion applies to developed output and CFA level 4")
+}
+fn gamut_mode(s: &Settings, mode: GamutMode, reason: &'static str) -> Inactive {
+    gamut_off(s).or_else(|| (s.gamut.mode != mode).then_some(reason))
+}
+fn cpu_only(s: &Settings) -> Inactive {
+    (s.mode != Mode::Developed).then_some("CFA export always uses the CPU")
+}
+fn white_balance_choice(mode: WhiteBalanceMode) -> Choice {
+    let (label, help) = match mode {
+        WhiteBalanceMode::Camera => ("Camera (as shot)", "Each frame's recorded white balance."),
+        WhiteBalanceMode::None => ("None", "Camera RGB without white balance."),
+        WhiteBalanceMode::Gains => (
+            "RGB gains",
+            "Explicit multipliers, normalized so green is 1.",
+        ),
+        WhiteBalanceMode::Kelvin => (
+            "Kelvin and tint",
+            "A correlated colour temperature and tint.",
+        ),
     };
-    use Invalidation::{Export, Processing, Resources};
-    add(
-        "hot-pixels",
-        "Repair hot and cold pixels",
-        Group::Sensor,
-        vkraw_core::hot_pixels::TOOLTIP,
-        Kind::Bool,
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "hot-pixel-threshold",
-        "Hot pixel threshold",
-        Group::Sensor,
-        vkraw_core::hot_pixels::THRESHOLD_TOOLTIP,
-        Kind::Float {
+    choice(mode.id(), label, help)
+}
+fn gamut_choice(mode: GamutMode) -> Choice {
+    let (label, help) = match mode {
+        GamutMode::Native => ("Camera native", "Camera RGB, white balanced."),
+        GamutMode::Builtin => ("Built-in", "A registered working gamut."),
+        GamutMode::Primaries => (
+            "Custom primaries",
+            "Eight xy chromaticities: rx ry gx gy bx by wx wy.",
+        ),
+        GamutMode::Matrix => (
+            "Custom matrix",
+            "A row-major 3×3 RGB-to-XYZ matrix whose white has Y=1.",
+        ),
+    };
+    choice(mode.id(), label, help)
+}
+fn sample_type_choice(sample_type: SampleType) -> Choice {
+    let (label, help) = match sample_type {
+        SampleType::Half => (
+            "Half (16-bit)",
+            "Values above 65504 are rejected, not clamped.",
+        ),
+        SampleType::Float => ("Float (32-bit)", ""),
+    };
+    choice(sample_type.id(), label, help)
+}
+fn backend_choice(backend: BackendChoice) -> Choice {
+    let (label, help) = match backend {
+        BackendChoice::Auto => ("Auto", "GPU when available, otherwise CPU."),
+        BackendChoice::Cpu => ("CPU", ""),
+        BackendChoice::Gpu => ("GPU (Vulkan)", "Fails if no Vulkan device initializes."),
+    };
+    choice(backend.id(), label, help)
+}
+
+/// Every fixed setting, in presentation order.
+static FIELDS: &[Field] = &[
+    Field {
+        id: "hot-pixels",
+        label: "Repair hot and cold pixels",
+        group: Group::Sensor,
+        help: vkraw_core::hot_pixels::TOOLTIP,
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.hot_pixels),
+        set: |s, v| v.bool().map(|b| s.hot_pixels = b),
+        inactive: raw_cfa,
+    },
+    Field {
+        id: "hot-pixel-threshold",
+        label: "Hot pixel threshold",
+        group: Group::Sensor,
+        help: vkraw_core::hot_pixels::THRESHOLD_TOOLTIP,
+        kind: |_| Kind::Float {
             min: 0.,
             max: f32::MAX as f64,
-            min_exclusive: false,
             log: false,
             slider: Some((0., 0.1)),
         },
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "mode",
-        "Export CFA",
-        Group::Cfa,
-        "Write the undemosaiced sensor mosaic instead of developed RGB: each photosite in its own colour's channel, the other two zero. Bypasses highlight reconstruction and demosaicing; settings that do not apply are disabled.",
-        Kind::Bool,
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "cfa-level",
-        "CFA level",
-        Group::Cfa,
-        "How much processing a CFA export applies; each level includes the previous ones.",
-        Kind::Choice(
-            CfaMode::ALL
-                .iter()
-                .map(|m| choice(&m.number().to_string(), m.label(), m.description()))
-                .collect(),
-        ),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "algorithm",
-        "Algorithm",
-        Group::Demosaic,
-        "Demosaic algorithm; docs/ALGORITHMS.md compares them.",
-        Kind::Choice(
-            registries
-                .algorithms
-                .iter()
-                .map(|a| choice(a.name(), &fallback(a.name(), a.label()), a.description()))
-                .collect(),
-        ),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "demosaic-transfer",
-        "Interpolation transfer",
-        Group::Demosaic,
-        "Curve the mosaic is interpolated through, inverted after interpolation. Separate from the viewer's display gamma.",
-        Kind::Choice(
-            registries
-                .transfers
-                .iter()
-                .map(|t| choice(t.name(), &fallback(t.name(), t.label()), t.description()))
-                .collect(),
-        ),
-        "",
-        Processing,
-        true,
-    );
-    add(
-        "highlight",
-        "Method",
-        Group::Highlights,
-        "Highlight reconstruction for clipped photosites.",
-        Kind::Choice(
-            registries
-                .highlights
-                .iter()
-                .map(|h| choice(h.name(), &fallback(h.name(), h.label()), h.description()))
-                .collect(),
-        ),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "lowpass",
-        "Lowpass",
-        Group::Demosaic,
-        vkraw_core::postfilter::LOWPASS_HELP,
-        Kind::Bool,
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "sharpen",
-        vkraw_core::postfilter::SHARPEN.label,
-        Group::Demosaic,
-        vkraw_core::postfilter::SHARPEN.help,
-        setting_kind(&vkraw_core::postfilter::SHARPEN),
-        "",
-        Processing,
-        false,
-    );
-    for algorithm in registries.algorithms {
-        for setting in algorithm.settings() {
-            let id = format!("algorithm.{}.{}", algorithm.name(), setting.id);
-            let label = format!(
-                "{} {}",
-                fallback(algorithm.name(), algorithm.label()),
-                setting.label.to_lowercase()
-            );
-            list.push(Descriptor {
-                default: Settings::default()
-                    .get(registries, &id)
-                    .expect("algorithm binding"),
-                id,
-                label,
-                group: Group::Demosaic,
-                help: setting.help.into(),
-                kind: setting_kind(setting),
-                unit: setting.unit,
-                invalidation: Processing,
-                advanced: false,
-                hidden: false,
-            });
-        }
-    }
-    for method in registries.highlights {
-        for setting in method.settings() {
-            let kind = setting_kind(setting);
-            let id = format!("highlight.{}.{}", method.name(), setting.id);
-            let label = format!(
-                "{} {}",
-                fallback(method.name(), method.label()),
-                setting.label.to_lowercase()
-            );
-            let advanced = setting.id != "dome";
-            list.push(Descriptor {
-                default: Settings::default()
-                    .get(registries, &id)
-                    .expect("method binding"),
-                id,
-                label,
-                group: Group::Highlights,
-                help: setting.help.into(),
-                kind,
-                unit: setting.unit,
-                invalidation: Processing,
-                advanced,
-                hidden: false,
-            });
-        }
-    }
-    let mut add = |id: &str,
-                   label: &str,
-                   group: Group,
-                   help: &str,
-                   kind: Kind,
-                   unit: &'static str,
-                   invalidation: Invalidation,
-                   advanced: bool| {
-        let default = defaults
-            .get(registries, id)
-            .unwrap_or_else(|| panic!("no binding for {id}"));
-        list.push(Descriptor {
-            id: id.into(),
-            label: label.into(),
-            group,
-            help: help.into(),
-            kind,
-            default,
-            unit,
-            invalidation,
-            advanced,
-            hidden: HIDDEN.contains(&id),
-        });
-    };
-    add(
-        "white-balance",
-        "Mode",
-        Group::WhiteBalance,
-        "Applied after the demosaic transfer is inverted.",
-        Kind::Choice(vec![
-            choice(
-                "camera",
-                "Camera (as shot)",
-                "Each frame's recorded white balance.",
-            ),
-            choice("none", "None", "Camera RGB without white balance."),
-            choice(
-                "gains",
-                "RGB gains",
-                "Explicit multipliers, normalized so green is 1.",
-            ),
-            choice(
-                "kelvin",
-                "Kelvin and tint",
-                "A correlated colour temperature and tint.",
-            ),
-        ]),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "wb-gains",
-        "Gains (R G B)",
-        Group::WhiteBalance,
-        "Positive multipliers; normalized so green is 1.",
-        Kind::Floats(3),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "wb-kelvin",
-        "Temperature",
-        Group::WhiteBalance,
-        "Correlated colour temperature from 2000 to 50000 K.",
-        Kind::Float {
-            min: 2000.,
-            max: 50000.,
-            min_exclusive: false,
-            log: true,
-            slider: Some((2000., 12000.)),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(vkraw_core::backend::widen(s.hot_pixel_threshold)),
+        set: |s, v| v.float().map(|v| s.hot_pixel_threshold = v as f32),
+        inactive: |s| {
+            raw_cfa(s).or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
         },
-        "K",
-        Processing,
-        false,
-    );
-    add(
-        "wb-tint",
-        "Tint",
-        Group::WhiteBalance,
-        "Signed CIE 1960 delta uv; positive is greener. Kelvin mode only.",
-        Kind::Float {
+    },
+    Field {
+        id: "mode",
+        label: "Export CFA",
+        group: Group::Cfa,
+        help: "Write the undemosaiced sensor mosaic instead of developed RGB: each photosite in its own colour's channel, the other two zero. Bypasses highlight reconstruction and demosaicing; settings that do not apply are disabled.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.mode == Mode::Cfa),
+        set: |s, v| {
+            v.bool()
+                .map(|cfa| s.mode = if cfa { Mode::Cfa } else { Mode::Developed })
+        },
+        inactive: applies,
+    },
+    Field {
+        id: "cfa-level",
+        label: "CFA level",
+        group: Group::Cfa,
+        help: "How much processing a CFA export applies; each level includes the previous ones.",
+        kind: |_| {
+            Kind::Choice(
+                CfaMode::ALL
+                    .iter()
+                    .map(|m| choice(&m.number().to_string(), m.label(), m.description()))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.cfa_level.to_string()),
+        set: |s, v| v.choice()?.parse().ok().map(|n| s.cfa_level = n),
+        inactive: cfa_only,
+    },
+    Field {
+        id: "algorithm",
+        label: "Algorithm",
+        group: Group::Demosaic,
+        help: "Demosaic algorithm; docs/ALGORITHMS.md compares them.",
+        kind: |r| {
+            Kind::Choice(
+                r.algorithms
+                    .iter()
+                    .map(|a| choice(a.name(), &fallback(a.name(), a.label()), a.description()))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.algorithm.clone()),
+        set: |s, v| v.choice().map(|c| s.algorithm = c),
+        inactive: demosaic_bypassed,
+    },
+    Field {
+        id: "demosaic-transfer",
+        label: "Interpolation transfer",
+        group: Group::Demosaic,
+        help: "Curve the mosaic is interpolated through, inverted after interpolation. Separate from the viewer's display gamma.",
+        kind: |r| {
+            Kind::Choice(
+                r.transfers
+                    .iter()
+                    .map(|t| choice(t.name(), &fallback(t.name(), t.label()), t.description()))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: true,
+        // Mirrors a hidden command-line option.
+        hidden: true,
+        get: |s| Value::Choice(s.demosaic_transfer.clone()),
+        set: |s, v| v.choice().map(|c| s.demosaic_transfer = c),
+        inactive: demosaic_bypassed,
+    },
+    Field {
+        id: "highlight",
+        label: "Method",
+        group: Group::Highlights,
+        help: "Highlight reconstruction for clipped photosites.",
+        kind: |r| {
+            Kind::Choice(
+                r.highlights
+                    .iter()
+                    .map(|h| choice(h.name(), &fallback(h.name(), h.label()), h.description()))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.highlight.clone()),
+        set: |s, v| v.choice().map(|c| s.highlight = c),
+        inactive: demosaic_bypassed,
+    },
+    Field {
+        id: "lowpass",
+        label: "Lowpass",
+        group: Group::Demosaic,
+        help: vkraw_core::postfilter::LOWPASS_HELP,
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.lowpass),
+        set: |s, v| v.bool().map(|b| s.lowpass = b),
+        inactive: post_filter_absent,
+    },
+    Field {
+        id: "sharpen",
+        label: vkraw_core::postfilter::SHARPEN.label,
+        group: Group::Demosaic,
+        help: vkraw_core::postfilter::SHARPEN.help,
+        kind: |_| setting_kind(&vkraw_core::postfilter::SHARPEN),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.sharpen),
+        set: |s, v| v.float().map(|v| s.sharpen = v),
+        inactive: |s| {
+            post_filter_absent(s)
+                .or_else(|| (!s.lowpass).then_some("Enable the post-filter to use"))
+        },
+    },
+    Field {
+        id: "white-balance",
+        label: "Mode",
+        group: Group::WhiteBalance,
+        help: "Applied after the demosaic transfer is inverted.",
+        kind: |_| Kind::Choice(WhiteBalanceMode::ALL.map(white_balance_choice).to_vec()),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.white_balance.mode.id().into()),
+        set: |s, v| {
+            find(&WhiteBalanceMode::ALL, WhiteBalanceMode::id, &v.choice()?)
+                .map(|m| s.white_balance.mode = m)
+        },
+        inactive: white_balance_off,
+    },
+    Field {
+        id: "wb-gains",
+        label: "Gains (R G B)",
+        group: Group::WhiteBalance,
+        help: "Positive multipliers; normalized so green is 1.",
+        kind: |_| Kind::Floats(3),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Floats(s.white_balance.gains.to_vec()),
+        set: |s, v| v.floats().map(|g| s.white_balance.gains = g),
+        inactive: |s| {
+            white_balance_mode(
+                s,
+                WhiteBalanceMode::Gains,
+                "Applies to RGB-gain white balance",
+            )
+        },
+    },
+    Field {
+        id: "wb-kelvin",
+        label: "Temperature",
+        group: Group::WhiteBalance,
+        help: "Correlated colour temperature from 2000 to 50000 K.",
+        kind: |_| Kind::Float {
+            min: *KELVIN.start(),
+            max: *KELVIN.end(),
+            log: true,
+            slider: Some((*KELVIN.start(), 12000.)),
+        },
+        unit: "K",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.white_balance.kelvin),
+        set: |s, v| v.float().map(|k| s.white_balance.kelvin = k),
+        inactive: |s| {
+            white_balance_mode(
+                s,
+                WhiteBalanceMode::Kelvin,
+                "Applies to Kelvin white balance",
+            )
+        },
+    },
+    Field {
+        id: "wb-tint",
+        label: "Tint",
+        group: Group::WhiteBalance,
+        help: "Signed CIE 1960 delta uv; positive is greener. Kelvin mode only.",
+        kind: |_| Kind::Float {
             min: -0.05,
             max: 0.05,
-            min_exclusive: false,
             log: false,
             slider: Some((-0.02, 0.02)),
         },
-        "Δuv",
-        Processing,
-        false,
-    );
-    add(
-        "gamut",
-        "Gamut",
-        Group::Gamut,
-        "Output RGB primaries. XYZ is stored in the RGB channels. The viewer shows these numbers without further conversion.",
-        Kind::Choice(vec![
-            choice("native", "Camera native", "Camera RGB, white balanced."),
-            choice("builtin", "Built-in", "A registered working gamut."),
-            choice(
-                "primaries",
-                "Custom primaries",
-                "Eight xy chromaticities: rx ry gx gy bx by wx wy.",
-            ),
-            choice(
-                "matrix",
-                "Custom matrix",
-                "A row-major 3×3 RGB-to-XYZ matrix whose white has Y=1.",
-            ),
-        ]),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "gamut-builtin",
-        "Built-in gamut",
-        Group::Gamut,
-        "Registered output gamuts.",
-        Kind::Choice(
-            registries
-                .gamuts
-                .iter()
-                .map(|g| choice(g, Gamut::builtin_label(g), ""))
-                .collect(),
-        ),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "gamut-primaries",
-        "Primaries",
-        Group::Gamut,
-        "Eight xy chromaticities, rx ry gx gy bx by wx wy, separated by spaces or commas (as -g on the command line).",
-        Kind::List(8),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "gamut-matrix",
-        "RGB-to-XYZ matrix",
-        Group::Gamut,
-        "Nine row-major RGB-to-XYZ values separated by spaces or commas (as -g on the command line); the white (sum of columns) must have Y=1.",
-        Kind::List(9),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "crop",
-        "Crop",
-        Group::Geometry,
-        "Image area to keep, in output orientation.",
-        Kind::Choice(
-            Crop::ALL
-                .iter()
-                .map(|c| choice(c.id(), c.core().label(), ""))
-                .collect(),
-        ),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "ignore-orientation",
-        "Ignore orientation",
-        Group::Geometry,
-        "Write the image as the sensor stored it, ignoring the camera's recorded orientation: no rotation or mirroring. The recorded value is still saved in the EXR metadata.",
-        Kind::Bool,
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "cfa-layout",
-        "Layout",
-        Group::Cfa,
-        "Conform every CFA output to one Bayer layout by trimming up to one photosite per edge after orientation; never resampled.",
-        Kind::Choice(
-            std::iter::once(choice(
-                "source",
-                "Source layout",
-                "Keep the sensor's layout.",
-            ))
-            .chain(
-                BayerPattern::ALL
-                    .iter()
-                    .map(|p| choice(p.name(), p.name(), "")),
+        unit: "Δuv",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.white_balance.tint),
+        set: |s, v| v.float().map(|t| s.white_balance.tint = t),
+        inactive: |s| {
+            white_balance_mode(
+                s,
+                WhiteBalanceMode::Kelvin,
+                "Applies to Kelvin white balance",
             )
-            .collect(),
-        ),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "cfa-clip-normalize",
-        "Clip normalize",
-        Group::Cfa,
-        "Divide by the estimated sensor clip (the lowest colour), so the first channel to clip reaches 1; before white balance. Levels 2–4.",
-        Kind::Bool,
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "sample-type",
-        "Precision",
-        Group::Exr,
-        "Channel precision. Half output does not imply half-precision processing.",
-        Kind::Choice(vec![
-            choice(
-                "half",
-                "Half (16-bit)",
-                "Values above 65504 are rejected, not clamped.",
-            ),
-            choice("float", "Float (32-bit)", ""),
-        ]),
-        "",
-        Export,
-        false,
-    );
-    add(
-        "compression",
-        "Compression",
-        Group::Exr,
-        "DWAA is lossy; the others are lossless.",
-        Kind::Choice(
-            registries
-                .compressions
-                .iter()
-                .map(|c| {
-                    choice(
-                        c.name(),
-                        c.label(),
-                        if c.lossy() { "Lossy" } else { "Lossless" },
-                    )
-                })
+        },
+    },
+    Field {
+        id: "gamut",
+        label: "Gamut",
+        group: Group::Gamut,
+        help: "Output RGB primaries. XYZ is stored in the RGB channels. The viewer shows these numbers without further conversion.",
+        kind: |_| Kind::Choice(GamutMode::ALL.map(gamut_choice).to_vec()),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.gamut.mode.id().into()),
+        set: |s, v| find(&GamutMode::ALL, GamutMode::id, &v.choice()?).map(|m| s.gamut.mode = m),
+        inactive: gamut_off,
+    },
+    Field {
+        id: "gamut-builtin",
+        label: "Built-in gamut",
+        group: Group::Gamut,
+        help: "Registered output gamuts.",
+        kind: |r| {
+            Kind::Choice(
+                r.gamuts
+                    .iter()
+                    .map(|g| choice(g, Gamut::builtin_label(g), ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.gamut.builtin.clone()),
+        set: |s, v| v.choice().map(|c| s.gamut.builtin = c),
+        inactive: |s| gamut_mode(s, GamutMode::Builtin, "Applies to built-in gamuts"),
+    },
+    Field {
+        id: "gamut-primaries",
+        label: "Primaries",
+        group: Group::Gamut,
+        help: "Eight xy chromaticities, rx ry gx gy bx by wx wy, separated by spaces or commas (as -g on the command line).",
+        kind: |_| Kind::List(8),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Floats(s.gamut.primaries.to_vec()),
+        set: |s, v| v.floats().map(|p| s.gamut.primaries = p),
+        inactive: |s| gamut_mode(s, GamutMode::Primaries, "Applies to custom primaries"),
+    },
+    Field {
+        id: "gamut-matrix",
+        label: "RGB-to-XYZ matrix",
+        group: Group::Gamut,
+        help: "Nine row-major RGB-to-XYZ values separated by spaces or commas (as -g on the command line); the white (sum of columns) must have Y=1.",
+        kind: |_| Kind::List(9),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Floats(s.gamut.matrix.to_vec()),
+        set: |s, v| v.floats().map(|m| s.gamut.matrix = m),
+        inactive: |s| gamut_mode(s, GamutMode::Matrix, "Applies to a custom matrix"),
+    },
+    Field {
+        id: "crop",
+        label: "Crop",
+        group: Group::Geometry,
+        help: "Image area to keep, in output orientation.",
+        kind: |_| {
+            Kind::Choice(
+                Crop::ALL
+                    .iter()
+                    .map(|c| choice(c.id(), c.core().label(), ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.crop.id().into()),
+        set: |s, v| find(&Crop::ALL, Crop::id, &v.choice()?).map(|c| s.crop = c),
+        inactive: applies,
+    },
+    Field {
+        id: "ignore-orientation",
+        label: "Ignore orientation",
+        group: Group::Geometry,
+        help: "Write the image as the sensor stored it, ignoring the camera's recorded orientation: no rotation or mirroring. The recorded value is still saved in the EXR metadata.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.orientation.ignore_metadata),
+        set: |s, v| v.bool().map(|b| s.orientation.ignore_metadata = b),
+        inactive: applies,
+    },
+    Field {
+        id: "cfa-layout",
+        label: "Layout",
+        group: Group::Cfa,
+        help: "Conform every CFA output to one Bayer layout by trimming up to one photosite per edge after orientation; never resampled.",
+        kind: |_| {
+            Kind::Choice(
+                std::iter::once(choice(
+                    "source",
+                    "Source layout",
+                    "Keep the sensor's layout.",
+                ))
+                .chain(
+                    BayerPattern::ALL
+                        .iter()
+                        .map(|p| choice(p.name(), p.name(), "")),
+                )
                 .collect(),
-        ),
-        "",
-        Export,
-        false,
-    );
-    add(
-        "dwa-level",
-        "DWAA level",
-        Group::Exr,
-        "Higher values give smaller files with more loss.",
-        Kind::Float {
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.cfa_layout.clone().unwrap_or("source".into())),
+        set: |s, v| {
+            let c = v.choice()?;
+            s.cfa_layout = match c.as_str() {
+                "source" => None,
+                name => Some(parse_cfa_layout(name)?.name().into()),
+            };
+            Some(())
+        },
+        inactive: cfa_only,
+    },
+    Field {
+        id: "cfa-clip-normalize",
+        label: "Clip normalize",
+        group: Group::Cfa,
+        help: "Divide by the estimated sensor clip (the lowest colour), so the first channel to clip reaches 1; before white balance. Levels 2–4.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.cfa_clip_normalize),
+        set: |s, v| v.bool().map(|b| s.cfa_clip_normalize = b),
+        inactive: |s| {
+            cfa_only(s).or_else(|| {
+                (s.cfa() == Some(CfaMode::Raw))
+                    .then_some("Clip normalization requires CFA level 2 or above")
+            })
+        },
+    },
+    Field {
+        id: "sample-type",
+        label: "Precision",
+        group: Group::Exr,
+        help: "Channel precision. Half output does not imply half-precision processing.",
+        kind: |_| Kind::Choice(SampleType::ALL.map(sample_type_choice).to_vec()),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.sample_type.id().into()),
+        set: |s, v| find(&SampleType::ALL, SampleType::id, &v.choice()?).map(|t| s.sample_type = t),
+        inactive: applies,
+    },
+    Field {
+        id: "compression",
+        label: "Compression",
+        group: Group::Exr,
+        help: "DWAA is lossy; the others are lossless.",
+        kind: |r| {
+            Kind::Choice(
+                r.compressions
+                    .iter()
+                    .map(|c| {
+                        choice(
+                            c.name(),
+                            c.label(),
+                            if c.lossy() { "Lossy" } else { "Lossless" },
+                        )
+                    })
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.compression.clone()),
+        set: |s, v| v.choice().map(|c| s.compression = c),
+        inactive: applies,
+    },
+    Field {
+        id: "dwa-level",
+        label: "DWAA level",
+        group: Group::Exr,
+        help: "Higher values give smaller files with more loss.",
+        kind: |_| Kind::Float {
             min: 0.,
             max: f32::MAX as f64,
-            min_exclusive: false,
             log: false,
             slider: Some((0., 200.)),
         },
-        "",
-        Export,
-        false,
-    );
-    add(
-        "existing",
-        "Replace existing files",
-        Group::Output,
-        "Write a new EXR atomically over an existing output. Off keeps existing files and skips their inputs.",
-        Kind::Bool,
-        "",
-        Export,
-        false,
-    );
-    add(
-        "backend",
-        "Backend",
-        Group::Performance,
-        "Auto uses a Vulkan GPU when available, otherwise the CPU. CFA export always uses the CPU.",
-        Kind::Choice(vec![
-            choice("auto", "Auto", "GPU when available, otherwise CPU."),
-            choice("cpu", "CPU", ""),
-            choice(
-                "gpu",
-                "GPU (Vulkan)",
-                "Fails if no Vulkan device initializes.",
-            ),
-        ]),
-        "",
-        Processing,
-        false,
-    );
-    add(
-        "parallel",
-        "Frames in flight",
-        Group::Performance,
-        "Most frames processed at once, also limited by the memory budget.",
-        Kind::Integer {
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(vkraw_core::backend::widen(s.dwa_level)),
+        set: |s, v| v.float().map(|v| s.dwa_level = v as f32),
+        inactive: |s| {
+            (!ExrCompression::parse(&s.compression).is_ok_and(|c| c.uses_level()))
+                .then_some("Applies to DWAA compression")
+        },
+    },
+    Field {
+        id: "existing",
+        label: "Replace existing files",
+        group: Group::Output,
+        help: "Write a new EXR atomically over an existing output. Off keeps existing files and skips their inputs.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.existing == Existing::Replace),
+        set: |s, v| {
+            v.bool().map(|replace| {
+                s.existing = if replace {
+                    Existing::Replace
+                } else {
+                    Existing::Skip
+                }
+            })
+        },
+        inactive: applies,
+    },
+    Field {
+        id: "backend",
+        label: "Backend",
+        group: Group::Performance,
+        help: "Auto uses a Vulkan GPU when available, otherwise the CPU. CFA export always uses the CPU.",
+        kind: |_| Kind::Choice(BackendChoice::ALL.map(backend_choice).to_vec()),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.backend.id().into()),
+        set: |s, v| {
+            find(&BackendChoice::ALL, BackendChoice::id, &v.choice()?).map(|b| s.backend = b)
+        },
+        inactive: cpu_only,
+    },
+    Field {
+        id: "parallel",
+        label: "Frames in flight",
+        group: Group::Performance,
+        help: "Most frames processed at once, also limited by the memory budget.",
+        kind: |_| Kind::Integer {
             min: 1,
             max: 64,
             auto: None,
             slider: Some((1., 16.)),
         },
-        "",
-        Resources,
-        true,
-    );
-    add(
-        "threads",
-        "CPU threads",
-        Group::Performance,
-        "Worker threads; Auto uses every logical CPU.",
-        Kind::Integer {
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Integer(Some(s.parallel as u64)),
+        set: |s, v| v.integer()?.map(|n| s.parallel = n as usize),
+        inactive: applies,
+    },
+    Field {
+        id: "threads",
+        label: "CPU threads",
+        group: Group::Performance,
+        help: "Worker threads; Auto uses every logical CPU.",
+        kind: |_| Kind::Integer {
             min: 1,
             max: 4096,
             auto: Some("Auto"),
             slider: None,
         },
-        "",
-        Resources,
-        true,
-    );
-    add(
-        "memory-limit",
-        "Host memory",
-        Group::Performance,
-        "Auto keeps 20% of available memory free. K/M/G/T and KiB/MiB/GiB/TiB are powers of 1024; KB/MB/GB/TB powers of 1000.",
-        Kind::Size,
-        "",
-        Resources,
-        true,
-    );
-    add(
-        "gpu-memory-limit",
-        "GPU memory",
-        Group::Performance,
-        "Default uses the backend's device policy; Auto keeps 10% of video memory free; or a size.",
-        Kind::GpuSize,
-        "",
-        Resources,
-        true,
-    );
-    add(
-        "encoder-blocks",
-        "Encoder blocks",
-        Group::Performance,
-        "Concurrent EXR compression blocks; Auto chooses from workers and the memory budget.",
-        Kind::Integer {
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Integer(s.threads.map(|n| n as u64)),
+        set: |s, v| v.integer().map(|n| s.threads = n.map(|n| n as usize)),
+        inactive: applies,
+    },
+    Field {
+        id: "memory-limit",
+        label: "Host memory",
+        group: Group::Performance,
+        help: "Auto keeps 20% of available memory free. K/M/G/T and KiB/MiB/GiB/TiB are powers of 1024; KB/MB/GB/TB powers of 1000.",
+        kind: |_| Kind::Size,
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Size(s.memory_limit),
+        set: |s, v| match v {
+            Value::Size(n) => {
+                s.memory_limit = n;
+                Some(())
+            }
+            _ => None,
+        },
+        inactive: applies,
+    },
+    Field {
+        id: "gpu-memory-limit",
+        label: "GPU memory",
+        group: Group::Performance,
+        help: "Default uses the backend's device policy; Auto keeps 10% of video memory free; or a size.",
+        kind: |_| Kind::GpuSize,
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Gpu(s.gpu_memory_limit),
+        set: |s, v| match v {
+            Value::Gpu(g) => {
+                s.gpu_memory_limit = g;
+                Some(())
+            }
+            _ => None,
+        },
+        inactive: |s| {
+            cpu_only(s).or_else(|| {
+                (s.backend == BackendChoice::Cpu).then_some("Applies to the Auto and GPU backends")
+            })
+        },
+    },
+    Field {
+        id: "encoder-blocks",
+        label: "Encoder blocks",
+        group: Group::Performance,
+        help: "Concurrent EXR compression blocks; Auto chooses from workers and the memory budget.",
+        kind: |_| Kind::Integer {
             min: 1,
             max: 4096,
             auto: Some("Auto"),
             slider: None,
         },
-        "",
-        Resources,
-        true,
-    );
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Integer(s.encoder_blocks.map(|n| n as u64)),
+        set: |s, v| {
+            v.integer()
+                .map(|n| s.encoder_blocks = n.map(|n| n as usize))
+        },
+        inactive: applies,
+    },
+];
+fn field(id: &str) -> Option<&'static Field> {
+    FIELDS.iter().find(|f| f.id == id)
+}
+
+/// A registered algorithm's or highlight method's own setting, by its
+/// `algorithm.<name>.<setting>` or `highlight.<name>.<setting>` id.
+#[derive(Clone, Copy)]
+enum Owned<'a> {
+    Algorithm(&'a str, &'a str),
+    Highlight(&'a str, &'a str),
+}
+impl<'a> Owned<'a> {
+    fn parse(id: &'a str) -> Option<Self> {
+        if let Some((name, setting)) = id
+            .strip_prefix("algorithm.")
+            .and_then(|r| r.split_once('.'))
+        {
+            return Some(Self::Algorithm(name, setting));
+        }
+        let (name, setting) = id.strip_prefix("highlight.")?.split_once('.')?;
+        Some(Self::Highlight(name, setting))
+    }
+    fn setting(self, registries: &Registries) -> Option<vkraw_core::backend::Setting> {
+        let (settings, id) = match self {
+            Self::Algorithm(name, id) => (registries.algorithm(name)?.settings(), id),
+            Self::Highlight(name, id) => (registries.highlight(name)?.settings(), id),
+        };
+        settings.iter().find(|s| s.id == id).copied()
+    }
+}
+
+/// Every setting: the fixed ones in table order, then each registered
+/// algorithm's and highlight method's own settings.
+pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
+    let defaults = Settings::default();
+    let mut list: Vec<_> = FIELDS
+        .iter()
+        .map(|f| Descriptor {
+            id: f.id.into(),
+            label: f.label.into(),
+            group: f.group,
+            help: f.help.into(),
+            kind: (f.kind)(registries),
+            default: (f.get)(&defaults),
+            unit: f.unit,
+            advanced: f.advanced,
+            hidden: f.hidden,
+        })
+        .collect();
+    let owned =
+        |id: String, owner: String, setting: &vkraw_core::backend::Setting, group| Descriptor {
+            id,
+            label: format!("{owner} {}", setting.label.to_lowercase()),
+            group,
+            help: setting.help.into(),
+            kind: setting_kind(setting),
+            default: setting_value(setting, setting.default),
+            unit: setting.unit,
+            advanced: false,
+            hidden: false,
+        };
+    for algorithm in registries.algorithms {
+        for setting in algorithm.settings() {
+            list.push(owned(
+                format!("algorithm.{}.{}", algorithm.name(), setting.id),
+                fallback(algorithm.name(), algorithm.label()),
+                setting,
+                Group::Demosaic,
+            ));
+        }
+    }
+    for method in registries.highlights {
+        for setting in method.settings() {
+            list.push(Descriptor {
+                advanced: setting.id != "dome",
+                ..owned(
+                    format!("highlight.{}.{}", method.name(), setting.id),
+                    fallback(method.name(), method.label()),
+                    setting,
+                    Group::Highlights,
+                )
+            });
+        }
+    }
     list
 }
 
 /// Parse a list typed as on the command line: `count` finite numbers
 /// separated by spaces or commas.
 pub fn parse_list(text: &str, count: usize) -> Result<Vec<f64>, String> {
-    let text = text.trim();
-    if text.split(',').any(|part| part.trim().is_empty()) && text.contains(',') {
-        return Err("a value is missing between commas".into());
-    }
-    let values = text
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|v| !v.is_empty())
+    let values = list_items(text)
+        .ok_or("a value is missing between commas")?
+        .into_iter()
         .map(|v| {
             v.parse::<f64>()
                 .ok()
@@ -818,6 +1051,19 @@ pub fn parse_list(text: &str, count: usize) -> Result<Vec<f64>, String> {
     }
     Ok(values)
 }
+/// The items of a list typed as on the command line, separated by spaces
+/// or commas; None when a value is missing between commas.
+pub(crate) fn list_items(text: &str) -> Option<Vec<&str>> {
+    let text = text.trim();
+    if text.contains(',') && text.split(',').any(|part| part.trim().is_empty()) {
+        return None;
+    }
+    Some(
+        text.split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|v| !v.is_empty())
+            .collect(),
+    )
+}
 /// A list as [`parse_list`] reads it back, with full precision.
 pub fn format_list(values: &[f64]) -> String {
     values
@@ -829,241 +1075,63 @@ pub fn format_list(values: &[f64]) -> String {
 impl Settings {
     /// The current value bound to a descriptor id.
     pub fn get(&self, registries: &Registries, id: &str) -> Option<Value> {
-        Some(match id {
-            "hot-pixels" => Value::Bool(self.hot_pixels),
-            "hot-pixel-threshold" => {
-                Value::Float(vkraw_core::backend::widen(self.hot_pixel_threshold))
-            }
-            "mode" => Value::Bool(self.mode == Mode::Cfa),
-            "cfa-level" => Value::Choice(self.cfa_level.to_string()),
-            "algorithm" => Value::Choice(self.algorithm.clone()),
-            "lowpass" => Value::Bool(self.lowpass),
-            "sharpen" => Value::Float(self.sharpen),
-            "demosaic-transfer" => Value::Choice(self.demosaic_transfer.clone()),
-            "highlight" => Value::Choice(self.highlight.clone()),
-            "white-balance" => Value::Choice(
-                match self.white_balance.mode {
-                    WhiteBalanceMode::Camera => "camera",
-                    WhiteBalanceMode::None => "none",
-                    WhiteBalanceMode::Gains => "gains",
-                    WhiteBalanceMode::Kelvin => "kelvin",
-                }
-                .into(),
-            ),
-            "wb-gains" => Value::Floats(self.white_balance.gains.to_vec()),
-            "wb-kelvin" => Value::Float(self.white_balance.kelvin),
-            "wb-tint" => Value::Float(self.white_balance.tint),
-            "gamut" => Value::Choice(
-                match self.gamut.mode {
-                    GamutMode::Native => "native",
-                    GamutMode::Builtin => "builtin",
-                    GamutMode::Primaries => "primaries",
-                    GamutMode::Matrix => "matrix",
-                }
-                .into(),
-            ),
-            "gamut-builtin" => Value::Choice(self.gamut.builtin.clone()),
-            "gamut-primaries" => Value::Floats(self.gamut.primaries.to_vec()),
-            "gamut-matrix" => Value::Floats(self.gamut.matrix.to_vec()),
-            "crop" => Value::Choice(self.crop.id().into()),
-            "ignore-orientation" => Value::Bool(self.orientation.ignore_metadata),
-            "cfa-layout" => Value::Choice(self.cfa_layout.clone().unwrap_or("source".into())),
-            "cfa-clip-normalize" => Value::Bool(self.cfa_clip_normalize),
-            "sample-type" => Value::Choice(
-                match self.sample_type {
-                    SampleType::Half => "half",
-                    SampleType::Float => "float",
-                }
-                .into(),
-            ),
-            "compression" => Value::Choice(self.compression.clone()),
-            "dwa-level" => Value::Float(vkraw_core::backend::widen(self.dwa_level)),
-            "existing" => Value::Bool(self.existing == Existing::Replace),
-            "backend" => Value::Choice(self.backend.id().into()),
-            "parallel" => Value::Integer(Some(self.parallel as u64)),
-            "threads" => Value::Integer(self.threads.map(|n| n as u64)),
-            "memory-limit" => Value::Size(self.memory_limit),
-            "gpu-memory-limit" => Value::Gpu(self.gpu_memory_limit),
-            "encoder-blocks" => Value::Integer(self.encoder_blocks.map(|n| n as u64)),
-            id => {
-                if let Some((algorithm, setting)) = id
-                    .strip_prefix("algorithm.")
-                    .and_then(|r| r.split_once('.'))
-                {
-                    let s = registries
-                        .algorithm(algorithm)
-                        .and_then(|a| a.settings().iter().find(|s| s.id == setting).copied())?;
-                    return Some(setting_value(&s, self.algorithm_value(algorithm, &s)));
-                }
-                let (method, setting) = id.strip_prefix("highlight.")?.split_once('.')?;
-                let s = registries
-                    .highlight(method)
-                    .and_then(|m| m.settings().iter().find(|s| s.id == setting).copied())?;
-                setting_value(&s, self.highlight_value(method, &s))
-            }
-        })
+        if let Some(field) = field(id) {
+            return Some((field.get)(self));
+        }
+        let owned = Owned::parse(id)?;
+        let setting = owned.setting(registries)?;
+        let value = match owned {
+            Owned::Algorithm(name, _) => self.algorithm_value(name, &setting),
+            Owned::Highlight(name, _) => self.highlight_value(name, &setting),
+        };
+        Some(setting_value(&setting, value))
     }
     /// Store `value` for a descriptor. Type and choice membership are checked
-    /// here; ranges and combinations are validated by [`Settings::resolve`].
+    /// here, choices ignoring ASCII case and stored by their listed id;
+    /// ranges and combinations are validated by [`Settings::resolve`].
     pub fn set(&mut self, registries: &Registries, id: &str, value: Value) -> Result<(), String> {
-        let mismatch = || format!("wrong value type for {id}");
-        let choice = |value: &Value| match value {
-            Value::Choice(c) => Ok(c.clone()),
-            _ => Err(mismatch()),
-        };
-        let float = |value: &Value| match value {
-            Value::Float(v) => Ok(*v),
-            _ => Err(mismatch()),
-        };
-        let floats = |value: &Value, n: usize| match value {
-            Value::Floats(v) if v.len() == n => Ok(v.clone()),
-            _ => Err(mismatch()),
-        };
-        let integer = |value: &Value| match value {
-            Value::Integer(v) => Ok(*v),
-            _ => Err(mismatch()),
-        };
-        let unknown = |c: &str| format!("unknown choice {c} for {id}");
-        match id {
-            "hot-pixels" => match value {
-                Value::Bool(on) => self.hot_pixels = on,
-                _ => return Err(mismatch()),
-            },
-            "hot-pixel-threshold" => self.hot_pixel_threshold = float(&value)? as f32,
-            "mode" => match value {
-                Value::Bool(cfa) => self.mode = if cfa { Mode::Cfa } else { Mode::Developed },
-                _ => return Err(mismatch()),
-            },
-            "cfa-level" => {
-                let c = choice(&value)?;
-                self.cfa_level = c
-                    .parse()
-                    .ok()
-                    .filter(|n| CfaMode::from_number(*n).is_some())
-                    .ok_or_else(|| unknown(&c))?;
-            }
-            "algorithm" => self.algorithm = choice(&value)?,
-            "lowpass" => match value {
-                Value::Bool(on) => self.lowpass = on,
-                _ => return Err(mismatch()),
-            },
-            "sharpen" => self.sharpen = float(&value)?,
-            "demosaic-transfer" => self.demosaic_transfer = choice(&value)?,
-            "highlight" => self.highlight = choice(&value)?,
-            "white-balance" => {
-                self.white_balance.mode = match choice(&value)?.as_str() {
-                    "camera" => WhiteBalanceMode::Camera,
-                    "none" => WhiteBalanceMode::None,
-                    "gains" => WhiteBalanceMode::Gains,
-                    "kelvin" => WhiteBalanceMode::Kelvin,
-                    c => return Err(unknown(c)),
-                }
-            }
-            "wb-gains" => {
-                self.white_balance.gains = floats(&value, 3)?.try_into().unwrap();
-            }
-            "wb-kelvin" => self.white_balance.kelvin = float(&value)?,
-            "wb-tint" => self.white_balance.tint = float(&value)?,
-            "gamut" => {
-                self.gamut.mode = match choice(&value)?.as_str() {
-                    "native" => GamutMode::Native,
-                    "builtin" => GamutMode::Builtin,
-                    "primaries" => GamutMode::Primaries,
-                    "matrix" => GamutMode::Matrix,
-                    c => return Err(unknown(c)),
-                }
-            }
-            "gamut-builtin" => self.gamut.builtin = choice(&value)?,
-            "gamut-primaries" => {
-                self.gamut.primaries = floats(&value, 8)?.try_into().unwrap();
-            }
-            "gamut-matrix" => self.gamut.matrix = floats(&value, 9)?.try_into().unwrap(),
-            "crop" => {
-                let c = choice(&value)?;
-                self.crop = Crop::ALL
-                    .into_iter()
-                    .find(|crop| crop.id() == c)
-                    .ok_or_else(|| unknown(&c))?;
-            }
-            "cfa-layout" => {
-                let c = choice(&value)?;
-                if c != "source" && !BayerPattern::ALL.iter().any(|p| p.name() == c) {
-                    return Err(unknown(&c));
-                }
-                self.cfa_layout = (c != "source").then_some(c);
-            }
-            "cfa-clip-normalize" => match value {
-                Value::Bool(b) => self.cfa_clip_normalize = b,
-                _ => return Err(mismatch()),
-            },
-            "ignore-orientation" => match value {
-                Value::Bool(b) => self.orientation.ignore_metadata = b,
-                _ => return Err(mismatch()),
-            },
-            "sample-type" => {
-                self.sample_type = match choice(&value)?.as_str() {
-                    "half" => SampleType::Half,
-                    "float" => SampleType::Float,
-                    c => return Err(unknown(c)),
-                }
-            }
-            "compression" => self.compression = choice(&value)?,
-            "dwa-level" => self.dwa_level = float(&value)? as f32,
-            "existing" => match value {
-                Value::Bool(replace) => {
-                    self.existing = if replace {
-                        Existing::Replace
-                    } else {
-                        Existing::Skip
-                    }
-                }
-                _ => return Err(mismatch()),
-            },
-            "backend" => {
-                self.backend = match choice(&value)?.as_str() {
-                    "auto" => BackendChoice::Auto,
-                    "cpu" => BackendChoice::Cpu,
-                    "gpu" => BackendChoice::Gpu,
-                    c => return Err(unknown(c)),
-                }
-            }
-            "parallel" => self.parallel = integer(&value)?.ok_or_else(mismatch)? as usize,
-            "threads" => self.threads = integer(&value)?.map(|n| n as usize),
-            "encoder-blocks" => self.encoder_blocks = integer(&value)?.map(|n| n as usize),
-            "memory-limit" => match value {
-                Value::Size(v) => self.memory_limit = v,
-                _ => return Err(mismatch()),
-            },
-            "gpu-memory-limit" => match value {
-                Value::Gpu(v) => self.gpu_memory_limit = v,
-                _ => return Err(mismatch()),
-            },
-            id => {
-                if let Some((algorithm, setting)) = id
-                    .strip_prefix("algorithm.")
-                    .and_then(|r| r.split_once('.'))
-                {
-                    let found = registries
-                        .algorithm(algorithm)
-                        .and_then(|a| a.settings().iter().find(|s| s.id == setting).copied())
-                        .ok_or_else(|| format!("unknown setting {id}"))?;
-                    let number = setting_number(id, &found, value)?;
-                    self.set_algorithm_value(algorithm, setting, number);
-                    return Ok(());
-                }
-                let (method, setting) = id
-                    .strip_prefix("highlight.")
-                    .and_then(|rest| rest.split_once('.'))
-                    .ok_or_else(|| format!("unknown setting {id}"))?;
-                let found = registries
-                    .highlight(method)
-                    .and_then(|m| m.settings().iter().find(|s| s.id == setting).copied())
-                    .ok_or_else(|| format!("unknown setting {id}"))?;
-                let number = setting_number(id, &found, value)?;
-                self.set_highlight_value(method, setting, number);
-            }
+        if let Some(field) = field(id) {
+            let value = match ((field.kind)(registries), value) {
+                (Kind::Choice(choices), Value::Choice(c)) => Value::Choice(
+                    choices
+                        .into_iter()
+                        .find(|choice| choice.id.eq_ignore_ascii_case(&c))
+                        .ok_or_else(|| format!("unknown choice {c} for {id}"))?
+                        .id,
+                ),
+                (_, value) => value,
+            };
+            return (field.set)(self, value).ok_or_else(|| format!("wrong value type for {id}"));
+        }
+        let unknown = || format!("unknown setting {id}");
+        let owned = Owned::parse(id).ok_or_else(unknown)?;
+        let setting = owned.setting(registries).ok_or_else(unknown)?;
+        let number = setting_number(id, &setting, value)?;
+        match owned {
+            Owned::Algorithm(name, setting) => self.set_algorithm_value(name, setting, number),
+            Owned::Highlight(name, setting) => self.set_highlight_value(name, setting, number),
         }
         Ok(())
+    }
+    /// None when `id` (a descriptor id) applies, otherwise the reason.
+    pub fn inactive(&self, id: &str) -> Inactive {
+        if let Some(field) = field(id) {
+            return (field.inactive)(self);
+        }
+        match Owned::parse(id)? {
+            Owned::Algorithm(name, _) => {
+                if self.mode != Mode::Developed {
+                    return Some("CFA export bypasses demosaicing");
+                }
+                (name != self.algorithm).then_some("Only configures its own algorithm")
+            }
+            Owned::Highlight(name, _) => {
+                if self.mode != Mode::Developed {
+                    return Some("CFA export bypasses highlight reconstruction");
+                }
+                (name != self.highlight).then_some("Only configures its own highlight method")
+            }
+        }
     }
 }
 
@@ -1113,21 +1181,16 @@ mod tests {
             if let Kind::Choice(choices) = &d.kind {
                 for c in choices {
                     let mut s = Settings::default();
+                    s.set(&registries, &d.id, Value::Choice(c.id.to_lowercase()))
+                        .unwrap();
+                    assert_eq!(s.get(&registries, &d.id), Some(Value::Choice(c.id.clone())));
                     s.set(&registries, &d.id, Value::Choice(c.id.clone()))
                         .unwrap();
                     assert_eq!(s.get(&registries, &d.id), Some(Value::Choice(c.id.clone())));
                 }
                 assert!(
                     s.set(&registries, &d.id, Value::Choice("no-such".into()))
-                        .is_err()
-                        || [
-                            "algorithm",
-                            "demosaic-transfer",
-                            "highlight",
-                            "gamut-builtin",
-                            "compression"
-                        ]
-                        .contains(&d.id.as_str()),
+                        .is_err(),
                     "{}",
                     d.id
                 );
@@ -1162,5 +1225,30 @@ mod tests {
             assert!(ids.contains(id), "{id}");
         }
         assert!(list.iter().any(|d| d.matches("tone dome")));
+    }
+    #[test]
+    fn resolve_describes_results_by_descriptor_ids() {
+        let registries = Registries::BUILTIN;
+        let ids: Vec<_> = descriptors(&registries).into_iter().map(|d| d.id).collect();
+        let mut developed = Settings {
+            hot_pixels: true,
+            compression: "dwaa".into(),
+            ..Default::default()
+        };
+        developed.white_balance.mode = WhiteBalanceMode::Kelvin;
+        let mut gains = developed.clone();
+        gains.white_balance.mode = WhiteBalanceMode::Gains;
+        let cfa = Settings {
+            mode: Mode::Cfa,
+            cfa_level: 4,
+            cfa_layout: Some("RGGB".into()),
+            ..Default::default()
+        };
+        for s in [developed, gains, cfa] {
+            let e = s.resolve(&registries).unwrap();
+            for (id, _) in e.processing.iter().chain(&e.export) {
+                assert!(ids.contains(id), "{id}");
+            }
+        }
     }
 }

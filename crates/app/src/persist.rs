@@ -77,7 +77,7 @@ impl StoredPath {
         self.os().map(PathBuf::from)
     }
 }
-pub fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(windows) { "windows" } else { "unix" }
 }
 
@@ -141,20 +141,9 @@ fn header(table: &toml::Table, format: &str) -> Result<()> {
     );
     Ok(())
 }
-/// Every key the settings model writes, including optional ones.
-fn known_keys() -> toml::Table {
-    let full = Settings {
-        threads: Some(1),
-        memory_limit: Some(1),
-        encoder_blocks: Some(1),
-        cfa_layout: Some("RGGB".into()),
-        ..Default::default()
-    };
-    match toml::Value::try_from(full).expect("settings serialize") {
-        toml::Value::Table(t) => t,
-        _ => unreachable!(),
-    }
-}
+/// Report keys of `found` that are absent from `known`, the same settings
+/// as the model reads and writes them back: a key the model ignored does
+/// not survive the round trip.
 fn unknown_keys(found: &toml::Table, known: &toml::Table, prefix: &str, notes: &mut Vec<String>) {
     for (key, value) in found {
         let id = format!("{prefix}{key}");
@@ -172,11 +161,13 @@ fn unknown_keys(found: &toml::Table, known: &toml::Table, prefix: &str, notes: &
     }
 }
 fn settings_from(raw: toml::Value, registries: &Registries) -> Result<(Settings, Vec<String>)> {
+    let settings: Settings = raw.clone().try_into().context("invalid settings values")?;
     let mut notes = Vec::new();
-    if let toml::Value::Table(table) = &raw {
-        unknown_keys(table, &known_keys(), "", &mut notes);
+    if let (toml::Value::Table(found), toml::Value::Table(known)) =
+        (&raw, toml::Value::try_from(&settings)?)
+    {
+        unknown_keys(found, &known, "", &mut notes);
     }
-    let settings: Settings = raw.try_into().context("invalid settings values")?;
     if registries.algorithm(&settings.algorithm).is_none() {
         notes.push(format!(
             "demosaic algorithm '{}' is not available in this build; choose another",
@@ -409,10 +400,10 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             platform()
         ));
     }
-    let path = |stored: &StoredPath, notes: &mut Vec<String>| match stored.path() {
+    let path = |stored: &StoredPath, info: &mut Vec<String>| match stored.path() {
         Ok(p) => Some(p),
         Err(e) => {
-            notes.push(format!("{e:#}"));
+            info.push(format!("{e:#}"));
             None
         }
     };
@@ -528,6 +519,24 @@ mod tests {
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
         assert_eq!(loaded.value, ("night".into(), s));
+    }
+    #[test]
+    fn every_optional_setting_round_trips_without_notes() {
+        let mut s = Settings {
+            threads: Some(6),
+            memory_limit: Some(1 << 30),
+            encoder_blocks: Some(2),
+            cfa_layout: Some("RGGB".into()),
+            gpu_memory_limit: crate::settings::GpuMemory::Fixed(1 << 30),
+            ..Default::default()
+        };
+        s.orientation.ignore_metadata = true;
+        s.set_algorithm_value("dmod", "diag", 0.);
+        s.set_highlight_value("rhi", "dome", 2.);
+        let text = preset_text("full", &s).unwrap();
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        assert_eq!(loaded.value.1, s);
     }
     #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {

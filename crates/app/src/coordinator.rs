@@ -12,7 +12,7 @@ use crate::{
     discovery::DiscoveredInput,
     output::{self, Action, Collisions, Destination},
     queue::FrameId,
-    settings::{Effective, Settings},
+    settings::{Effective, Existing},
     view::ViewImage,
 };
 use anyhow::Result;
@@ -24,12 +24,9 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use vkraw_core::scheduling::{self, Event as CoreEvent, Retention, SharedResources, Stage};
-
-/// Version of [`RunSpec`] records.
-pub const RUN_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunKind {
@@ -43,16 +40,12 @@ pub enum RunKind {
 /// An immutable export submission.
 #[derive(Clone)]
 pub struct RunSpec {
-    pub version: u32,
     pub id: u64,
     pub kind: RunKind,
     pub frames: Vec<(FrameId, DiscoveredInput)>,
     /// The output folder; frames keep their source tree beneath it.
     pub directory: PathBuf,
     pub effective: Effective,
-    /// The settings as captured, for run details.
-    pub settings: Settings,
-    pub created: SystemTime,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
@@ -68,15 +61,15 @@ impl FrameTimings {
         self.decode + self.demosaic + self.highlight.unwrap_or_default() + self.color + self.encode
     }
 }
-impl From<scheduling::Timings> for FrameTimings {
-    fn from(t: scheduling::Timings) -> Self {
+impl From<&scheduling::Timings> for FrameTimings {
+    fn from(t: &scheduling::Timings) -> Self {
         Self {
             decode: t.decode,
             demosaic: t.demosaic,
             highlight: t.highlight,
             color: t.color,
             encode: t.encode,
-            warnings: t.warnings,
+            warnings: t.warnings.clone(),
         }
     }
 }
@@ -133,21 +126,6 @@ pub enum ExportEvent {
         summary: RunSummary,
     },
 }
-/// Identifies the source file a preview was developed from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SourceKey {
-    pub len: u64,
-    pub modified: Option<SystemTime>,
-}
-impl SourceKey {
-    pub fn of(path: &std::path::Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        Some(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
-    }
-}
 #[derive(Clone)]
 pub struct PreviewRequest {
     pub frame: FrameId,
@@ -161,7 +139,6 @@ pub struct PreviewImage {
     pub frame: FrameId,
     pub revision: u64,
     pub processing_key: u64,
-    pub source: Option<SourceKey>,
     pub view: ViewImage,
     pub timings: FrameTimings,
     pub warnings: Vec<String>,
@@ -194,7 +171,6 @@ pub enum PreviewEvent {
     Failed {
         revision: u64,
         frame: FrameId,
-        processing_key: u64,
         message: String,
     },
 }
@@ -280,6 +256,8 @@ impl<T> Latest<T> {
         self.changed.notify_all();
     }
 }
+/// Backends kept for reuse while idle (e.g. CPU for CFA and GPU).
+const IDLE_BACKENDS: usize = 2;
 #[derive(Default)]
 struct Resources {
     shared: Option<Arc<SharedResources>>,
@@ -342,9 +320,8 @@ impl Inner {
             Some(b) => b.clone(),
             None => {
                 let built = Arc::new(backend::build(effective.backend)?);
-                // Keep at most two idle backends (e.g. CPU for CFA and GPU).
                 r.backends.retain(|b| Arc::strong_count(b) > 1);
-                while r.backends.len() >= 2 {
+                while r.backends.len() >= IDLE_BACKENDS {
                     r.backends.remove(0);
                 }
                 r.backends.push(built.clone());
@@ -354,6 +331,10 @@ impl Inner {
         Ok((shared, backend))
     }
 }
+
+/// An export is already running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Busy;
 
 pub struct Coordinator {
     inner: Arc<Inner>,
@@ -406,14 +387,14 @@ impl Coordinator {
     pub fn try_event(&self) -> Option<Event> {
         self.events.try_recv().ok()
     }
-    /// Start an export unless one is running; otherwise hand it back.
-    pub fn submit(&self, spec: RunSpec) -> Result<(), Box<RunSpec>> {
+    /// Start an export unless one is running.
+    pub fn submit(&self, spec: RunSpec) -> Result<(), Busy> {
         let mut export = self.inner.export.lock().unwrap();
         if export
             .as_ref()
             .is_some_and(|a| a.running.load(Ordering::Acquire))
         {
-            return Err(Box::new(spec));
+            return Err(Busy);
         }
         // The previous run's thread has sent its last event; let it exit.
         if let Some(previous) = export.take() {
@@ -494,6 +475,13 @@ impl Drop for Coordinator {
     }
 }
 
+fn existing(overwrite: bool) -> Existing {
+    if overwrite {
+        Existing::Replace
+    } else {
+        Existing::Skip
+    }
+}
 fn run_plan(request: PlanRequest) -> PlanOutcome {
     let inputs: Vec<_> = request.frames.iter().map(|(_, i)| i.clone()).collect();
     let result = if inputs.is_empty() {
@@ -502,7 +490,7 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
         output::plan(
             &inputs,
             Destination::Directory(&request.directory),
-            request.overwrite,
+            existing(request.overwrite),
             Collisions::Reject,
         )
         .map(|plan| {
@@ -533,7 +521,6 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         inner.emit(Event::Preview(PreviewEvent::Failed {
             revision,
             frame,
-            processing_key,
             message,
         }))
     };
@@ -544,7 +531,6 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         Ok(r) => r,
         Err(e) => return fail(format!("{e:#}")),
     };
-    let source = SourceKey::of(&path);
     let schedule = effective.schedule(cancel.clone());
     let batch_active = || inner.batch_backend().is_some();
     let pool = shared.pool();
@@ -576,9 +562,8 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
                 frame,
                 revision,
                 processing_key,
-                source,
                 view: preview.value,
-                timings: preview.timings.into(),
+                timings: (&preview.timings).into(),
                 warnings: preview.warnings,
                 backend: backend.describe(),
                 processing: effective.processing.clone(),
@@ -590,6 +575,12 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         Err(_) if cancel.load(Ordering::Relaxed) => {}
         Err(e) => fail(format!("{e:#}")),
     }
+}
+
+/// Whether a frame stopped because its run was cancelled.
+fn is_cancelled(e: &anyhow::Error) -> bool {
+    // TODO(core Cancelled): e.downcast_ref::<scheduling::Cancelled>().is_some()
+    e.to_string() == "cancelled"
 }
 
 fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Arc<AtomicBool>) {
@@ -620,7 +611,7 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
     let plan = match output::plan(
         &inputs,
         Destination::Directory(&spec.directory),
-        spec.effective.exr.overwrite,
+        existing(spec.effective.exr.overwrite),
         Collisions::Reject,
     ) {
         Ok(plan) => plan,
@@ -680,17 +671,8 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
                 }
                 CoreEvent::Frame(report) => {
                     let outcome = match &report.result {
-                        Ok(t) => FrameOutcome::Succeeded(FrameTimings {
-                            decode: t.decode,
-                            demosaic: t.demosaic,
-                            highlight: t.highlight,
-                            color: t.color,
-                            encode: t.encode,
-                            warnings: t.warnings.clone(),
-                        }),
-                        Err(e)
-                            if cancel.load(Ordering::Relaxed) && e.to_string() == "cancelled" =>
-                        {
+                        Ok(t) => FrameOutcome::Succeeded(t.into()),
+                        Err(e) if cancel.load(Ordering::Relaxed) && is_cancelled(e) => {
                             FrameOutcome::Cancelled
                         }
                         Err(e) => FrameOutcome::Failed(format!(

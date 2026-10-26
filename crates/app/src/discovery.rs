@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use glob::{MatchOptions, Pattern};
 use std::{
     collections::HashMap,
-    ffi::OsString,
-    fs,
+    ffi::{OsStr, OsString},
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 use vkraw_core::raw;
@@ -36,29 +36,64 @@ pub fn supported(path: &Path) -> bool {
                 .any(|e| e.eq_ignore_ascii_case(extension))
         })
 }
+/// `path` with its folder resolved (directory aliases removed) but its own
+/// filename kept, so a file symlink retains its name.
+pub(crate) fn located(path: &Path) -> io::Result<PathBuf> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("input has no filename"))?;
+    Ok(parent.canonicalize()?.join(name))
+}
+/// The output path relative to the destination: `inside` (the input's path
+/// below its source root, or its filename) under the root's `namespace`,
+/// with `.exr`.
+pub(crate) fn relative_output(namespace: Option<&OsStr>, inside: &Path) -> PathBuf {
+    let mut relative = namespace
+        .map_or_else(PathBuf::new, PathBuf::from)
+        .join(inside);
+    relative.set_extension("exr");
+    relative
+}
+/// What a directory entry is, following file symlinks. Directory symlinks
+/// are reported rather than followed, so walks cannot cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    Directory,
+    File,
+    DirectoryLink,
+    /// Neither a regular file nor a directory.
+    Other,
+}
+pub(crate) fn entry_kind(entry: &fs::DirEntry) -> io::Result<EntryKind> {
+    let link = entry.file_type()?.is_symlink();
+    let metadata = if link {
+        fs::metadata(entry.path())?
+    } else {
+        entry.metadata()?
+    };
+    Ok(match (metadata.is_dir(), metadata.is_file()) {
+        (true, _) if link => EntryKind::DirectoryLink,
+        (true, _) => EntryKind::Directory,
+        (_, true) => EntryKind::File,
+        _ => EntryKind::Other,
+    })
+}
 fn add(path: &Path, root: Option<&Root>, inputs: &mut Vec<DiscoveredInput>) -> Result<()> {
     let canonical = path
         .canonicalize()
         .with_context(|| format!("read input {}", path.display()))?;
-    // Resolve directory aliases while retaining a file symlink's own filename.
-    let located = path
-        .parent()
-        .context("input has no parent")?
-        .canonicalize()?
-        .join(path.file_name().context("input has no filename")?);
-    let mut relative = match root {
-        Some(root) => {
-            let inside = located
-                .strip_prefix(&root.path)
-                .context("glob matched outside its source root")?;
-            root.namespace
-                .as_ref()
-                .map_or_else(PathBuf::new, PathBuf::from)
-                .join(inside)
-        }
-        None => PathBuf::from(path.file_name().context("input has no filename")?),
+    let located = located(path).with_context(|| format!("read input {}", path.display()))?;
+    let inside = match root {
+        Some(root) => located
+            .strip_prefix(&root.path)
+            .context("glob matched outside its source root")?,
+        None => Path::new(path.file_name().context("input has no filename")?),
     };
-    relative.set_extension("exr");
+    let relative = relative_output(root.and_then(|r| r.namespace.as_deref()), inside);
     inputs.push(DiscoveredInput {
         located,
         path: canonical,
@@ -68,34 +103,29 @@ fn add(path: &Path, root: Option<&Root>, inputs: &mut Vec<DiscoveredInput>) -> R
     });
     Ok(())
 }
-fn children(directory: &Path) -> Result<Vec<PathBuf>> {
+/// A directory's entries in natural order, without directory links
+/// (including cycles); file links are still inputs.
+fn children(directory: &Path) -> Result<Vec<(PathBuf, EntryKind)>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(directory)
         .with_context(|| format!("read directory {}", directory.display()))?
     {
         let entry =
             entry.with_context(|| format!("read directory entry in {}", directory.display()))?;
-        let kind = entry.file_type()?;
-        // Skip directory links, including cycles; file links are still inputs.
-        if kind.is_symlink()
-            && fs::metadata(entry.path())
-                .with_context(|| format!("read link {}", entry.path().display()))?
-                .is_dir()
-        {
-            continue;
+        match entry_kind(&entry).with_context(|| format!("read {}", entry.path().display()))? {
+            EntryKind::DirectoryLink => {}
+            kind => paths.push((entry.path(), kind)),
         }
-        paths.push(entry.path());
     }
-    paths.sort_by(|a, b| natural(&a.to_string_lossy(), &b.to_string_lossy()));
+    paths.sort_by(|(a, _), (b, _)| natural(&a.to_string_lossy(), &b.to_string_lossy()));
     Ok(paths)
 }
 fn directory(path: &Path, root: &Root, inputs: &mut Vec<DiscoveredInput>) -> Result<()> {
-    for child in children(path)? {
-        let metadata = fs::metadata(&child)?;
-        if metadata.is_dir() {
-            directory(&child, root, inputs)?;
-        } else if metadata.is_file() && supported(&child) {
-            add(&child, Some(root), inputs)?;
+    for (child, kind) in children(path)? {
+        match kind {
+            EntryKind::Directory => directory(&child, root, inputs)?,
+            EntryKind::File if supported(&child) => add(&child, Some(root), inputs)?,
+            _ => {}
         }
     }
     Ok(())
@@ -112,7 +142,7 @@ fn expand(path: &Path, parts: &[&str], matches: &mut Vec<PathBuf>) -> Result<()>
     }
     if *part == "**" {
         expand(path, tail, matches)?;
-        for child in children(path)? {
+        for (child, _) in children(path)? {
             expand(&child, parts, matches)?;
         }
     } else if *part == "." || *part == ".." {
@@ -124,7 +154,7 @@ fn expand(path: &Path, parts: &[&str], matches: &mut Vec<PathBuf>) -> Result<()>
             require_literal_separator: true,
             require_literal_leading_dot: false,
         };
-        for child in children(path)? {
+        for (child, _) in children(path)? {
             if child
                 .file_name()
                 .and_then(|n| n.to_str())

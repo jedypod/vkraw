@@ -552,7 +552,12 @@ fn convert(c: Cli) -> Result<()> {
             );
         }
     }
-    let (jobs, skipped) = output::jobs(&paths, c.output.as_deref(), c.overwrite)?;
+    let existing = if c.overwrite {
+        app::Existing::Replace
+    } else {
+        app::Existing::Skip
+    };
+    let (jobs, skipped) = output::jobs(&paths, c.output.as_deref(), existing)?;
     let options = effective.develop.clone();
     let settings = effective.exr.clone();
     let schedule = effective.schedule(Default::default());

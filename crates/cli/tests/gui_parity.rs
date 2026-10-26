@@ -7,10 +7,10 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use vkraw_app::{
-    coordinator::{Coordinator, Event, ExportEvent, RUN_VERSION, RunKind, RunSpec},
+    coordinator::{Coordinator, Event, ExportEvent, RunKind, RunSpec},
     queue::{Added, Candidate, Queue},
     registry::Registries,
     settings::{BackendChoice, Existing, GamutMode, Mode, SampleType, Settings, WhiteBalanceMode},
@@ -52,14 +52,11 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
     let coordinator = Coordinator::new(|| {});
     coordinator
         .submit(RunSpec {
-            version: RUN_VERSION,
             id: 1,
             kind: RunKind::Selection,
             frames: vec![(id, queue.input(id).unwrap())],
             directory: output.to_owned(),
             effective: settings.resolve(&Registries::BUILTIN).unwrap(),
-            settings: settings.clone(),
-            created: SystemTime::now(),
         })
         .ok()
         .unwrap();

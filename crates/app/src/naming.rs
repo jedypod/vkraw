@@ -39,6 +39,19 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     }
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
+/// A precomputed [`natural`] sort key.
+#[derive(PartialEq, Eq)]
+pub struct NaturalKey(pub String);
+impl Ord for NaturalKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        natural(&self.0, &other.0)
+    }
+}
+impl PartialOrd for NaturalKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 /// [`natural`] over platform paths, compared through their lossy display.
 pub fn natural_path(a: &std::path::Path, b: &std::path::Path) -> Ordering {
     natural(&a.to_string_lossy(), &b.to_string_lossy())

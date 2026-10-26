@@ -130,13 +130,10 @@ impl Display {
     pub fn scale(&self) -> f32 {
         self.exposure.exp2()
     }
-    pub fn exposed(&self, linear: f32) -> f32 {
-        linear * self.scale()
-    }
     /// D for one channel; None for a nonfinite sample (shown as a marker).
     pub fn encode(&self, linear: f32) -> Option<f32> {
         linear.is_finite().then(|| {
-            let x = self.exposed(linear);
+            let x = linear * self.scale();
             let x = if self.tonescale { tonescale(x) } else { x };
             encode(x, 1., self.gamma)
         })
@@ -145,15 +142,6 @@ impl Display {
 /// clamp(L·scale)^(1/G).
 pub fn encode(linear: f32, scale: f32, gamma: f32) -> f32 {
     (linear * scale).clamp(0., 1.).powf(1. / gamma)
-}
-/// The sRGB EOTF. An attachment that sRGB-encodes on write turns
-/// `srgb_to_linear(D)` back into D, so presentation stays D.
-pub fn srgb_to_linear(encoded: f32) -> f32 {
-    if encoded <= 0.04045 {
-        encoded / 12.92
-    } else {
-        ((encoded + 0.055) / 1.055).powf(2.4)
-    }
 }
 pub fn linear_to_srgb(linear: f32) -> f32 {
     if linear <= 0.0031308 {
@@ -166,6 +154,14 @@ pub fn linear_to_srgb(linear: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The sRGB EOTF.
+    fn srgb_to_linear(encoded: f32) -> f32 {
+        if encoded <= 0.04045 {
+            encoded / 12.92
+        } else {
+            ((encoded + 0.055) / 1.055).powf(2.4)
+        }
+    }
     #[test]
     fn default_tonescale_compresses_highlights_after_exposure_before_gamma() {
         let display = Display {
