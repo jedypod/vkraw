@@ -161,7 +161,7 @@ impl DevelopOptions {
     /// which then develops with highlight reconstruction off.
     pub fn highlight_unsupported(&self, kind: CfaKind) -> bool {
         self.cfa.is_none()
-            && self.highlight.requirements().cfa != kind
+            && !self.highlight.supports(kind)
             && self.highlight.name() != highlight::HighlightReconstruction::name(&highlight::OFF)
     }
     /// The interpolation transfer frames are demosaiced through: the selected
@@ -299,7 +299,9 @@ pub(crate) fn prepare_highlights(
     let start = Instant::now();
     let analysis = if match options.cfa {
         Some(_) => options.cfa_clip_normalize,
-        None => options.highlight.uses_clipping(),
+        // The plateau estimator reads Bayer phases; X-Trans highlight methods
+        // use the normalization references.
+        None => options.highlight.uses_clipping() && frame.mosaic.pattern.kind() == CfaKind::Bayer,
     } {
         Some(highlight::clipping::estimate(
             &frame.mosaic,
@@ -670,10 +672,12 @@ pub(crate) fn develop_prepared(
         ("highlight", highlight_name.clone()),
         (
             "highlight-stage",
-            if bayer_highlights {
-                "linear-bayer"
-            } else {
+            if !bayer_highlights {
                 "white-balanced-rgb"
+            } else if kind == CfaKind::XTrans {
+                "linear-xtrans"
+            } else {
+                "linear-bayer"
             }
             .into(),
         ),

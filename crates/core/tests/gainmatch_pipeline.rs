@@ -4,14 +4,18 @@ use vkraw_core::{
     develop::{self, DevelopOptions, DevelopedPixels},
     encoding::ExrSettings,
     highlight::{self, GAINMATCH, OFF},
-    image::{BayerPattern, CfaImage, Orientation, Plane, Rect, Size},
+    image::{BayerPattern, CfaImage, CfaPattern, Orientation, Plane, Rect, Size, XTransPattern},
     raw::{CameraMetadata, RawFrame},
     scheduling,
 };
 
 fn frame(size: Size, value: f32) -> RawFrame {
+    frame_with(size, value, BayerPattern::Gbrg.into())
+}
+
+fn frame_with(size: Size, value: f32, pattern: CfaPattern) -> RawFrame {
     RawFrame {
-        mosaic: CfaImage::new(Plane::from_fn(size, |_, _| value), BayerPattern::Gbrg).unwrap(),
+        mosaic: CfaImage::new(Plane::from_fn(size, |_, _| value), pattern).unwrap(),
         crop: Rect::full(size),
         active_area: Rect::full(size),
         source_orientation: Orientation(1),
@@ -55,6 +59,31 @@ fn gainmatch_neutralizes_clipped_white_before_demosaic() {
     let (dark_off, _) = centre(std::sync::Arc::new(OFF), 0.3);
     let (dark, _) = centre(std::sync::Arc::new(GAINMATCH), 0.3);
     assert_eq!(dark, dark_off);
+}
+
+#[test]
+fn gainmatch_neutralizes_clipped_white_on_xtrans() {
+    let size = Size::new(24, 18).unwrap();
+    let tile = XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG").unwrap();
+    let options = DevelopOptions {
+        highlight: highlight::lookup("gainmatch").unwrap(),
+        white_balance: WhiteBalance::Gains([2., 1., 1.5]),
+        ..Default::default()
+    };
+    let developed =
+        develop::develop(frame_with(size, 1., tile.into()), &options, &CpuBackend).unwrap();
+    let DevelopedPixels::Rgb(rgb) = &developed.pixels else {
+        panic!("expected RGB")
+    };
+    let repaired = rgb.get(12, 9);
+    for v in repaired {
+        assert!((v - 2.).abs() <= 1e-4, "{repaired:?}");
+    }
+    assert_eq!(developed.metadata["highlight"], "gainmatch");
+    assert_eq!(developed.metadata["highlight-stage"], "linear-xtrans");
+    // Normalization references: the plateau estimator reads Bayer phases.
+    assert!(!developed.metadata.contains_key("highlight-clipping"));
+    assert!(developed.warnings.is_empty());
 }
 
 #[test]
