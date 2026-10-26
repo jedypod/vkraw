@@ -133,8 +133,9 @@ pub struct DevelopOptions {
 }
 impl DevelopOptions {
     /// These options as a frame with a `kind` CFA runs them. Every registered
-    /// algorithm demosaics Bayer; X-Trans frames run DMOD's X-Trans form with
-    /// the configured post-filter ([`algorithms::xtrans`]). A highlight method that needs a Bayer sensor is
+    /// algorithm demosaics Bayer; X-Trans frames run DMOD's X-Trans form, or
+    /// half size's when `half` is configured, with the configured post-filter
+    /// ([`algorithms::xtrans`]). A highlight method that needs a Bayer sensor is
     /// turned off on other frames ([`Self::highlight_unsupported`]).
     pub fn for_cfa(&self, kind: CfaKind) -> Result<Cow<'_, Self>> {
         let mut options = Cow::Borrowed(self);
@@ -150,7 +151,7 @@ impl DevelopOptions {
                 demosaics.name(),
                 kind.name()
             );
-            options.to_mut().algorithm = algorithms::xtrans(self.algorithm.post_filter());
+            options.to_mut().algorithm = algorithms::xtrans(&self.algorithm);
         }
         if self.highlight_unsupported(kind) {
             options.to_mut().highlight = std::sync::Arc::new(highlight::OFF);

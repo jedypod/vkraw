@@ -122,6 +122,32 @@ fn xtrans_frames_run_dmod_with_the_configured_post_filter_and_without_diag() {
 }
 
 #[test]
+fn xtrans_frames_run_half_size_when_half_is_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = xtrans_dng(dir.path());
+    let options = DevelopOptions {
+        algorithm: algorithms::configure(&algorithms::HALF, &[]).unwrap(),
+        ..Default::default()
+    };
+    let xtrans = options.for_cfa(CfaKind::XTrans).unwrap();
+    let d = xtrans.algorithm.descriptor();
+    assert_eq!((d.cfa, d.downsample), (CfaKind::XTrans, 2));
+    assert_eq!(xtrans.algorithm.name(), "half");
+    let frame = raw::load(&path).unwrap();
+    let size = frame.mosaic.size();
+    let developed = develop::develop_cpu(frame, &options).unwrap();
+    assert_eq!(developed.metadata["algorithm"], "half");
+    assert_eq!(developed.metadata["output-scale"], "1/2");
+    let DevelopedPixels::Rgb(rgb) = developed.pixels else {
+        panic!("RGB output")
+    };
+    assert_eq!(
+        (rgb.size().width, rgb.size().height),
+        (size.width.div_ceil(2), size.height.div_ceil(2))
+    );
+}
+
+#[test]
 fn an_xtrans_algorithm_takes_the_post_filter_and_bayer_only_highlights_are_off() {
     let dir = tempfile::tempdir().unwrap();
     let path = xtrans_dng(dir.path());

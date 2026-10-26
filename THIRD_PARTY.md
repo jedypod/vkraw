@@ -8,6 +8,11 @@ disable publishing.
   `demosaic/halfsize.comp`, under vkdt's default BSD-2-Clause license. The full
   notice is in [licenses/vkdt-BSD-2-Clause.txt](licenses/vkdt-BSD-2-Clause.txt).
   Source: [vkdt demosaic](https://github.com/hanatos/vkdt/tree/master/src/pipe/modules/demosaic).
+  Its X-Trans form follows the approach of Dave Coffin's dcraw `half_size`
+  (2×2 binning, then `pre_interpolate` filling the all-green blocks from their
+  horizontal neighbours), which LibRaw (LGPL-2.1 or CDDL-1.0) shares. It is
+  reimplemented from that description; no dcraw or LibRaw code is copied.
+  Source: [dcraw](https://dechifro.org/dcraw/), [LibRaw](https://github.com/LibRaw/LibRaw).
 
 - DWI interpolation (equations 1–13, `post=0`) and GDWI are ported from Jed Smith's demosaic-rs `gdwi.rs`, `mdwi_gf.rs`, and
   `dwi.rs`. Green follows Wang & Jeon (2015), DOI 10.1109/LSP.2015.2458934;

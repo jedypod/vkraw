@@ -436,7 +436,7 @@ impl VKrawApp {
     }
 
     /// Whether the queue holds frames and all of them are X-Trans, which run
-    /// DMOD's X-Trans form whatever the demosaic algorithm settings.
+    /// an X-Trans form without settings whatever the algorithm settings.
     pub fn xtrans_only(&self) -> bool {
         let mut frames = self.queue.frames().peekable();
         frames.peek().is_some() && frames.all(|f| f.cfa == Some(CfaKind::XTrans))

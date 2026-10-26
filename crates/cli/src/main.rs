@@ -220,7 +220,7 @@ fn cfa_help() -> String {
 /// `-a` help: the registered algorithms and their settings.
 fn algorithm_help() -> String {
     let mut help = format!(
-        "{} Settings follow as NAME:key=value,... X-Trans frames always run DMOD's X-Trans form, which has no settings (no diag), with the configured lowpass. Algorithms: ",
+        "{} Settings follow as NAME:key=value,... X-Trans frames run half size's X-Trans form when half is selected and otherwise DMOD's X-Trans form, which has no settings (no diag), with the configured lowpass. Algorithms: ",
         help("algorithm")
     );
     help.push_str(

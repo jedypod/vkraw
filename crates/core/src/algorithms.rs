@@ -15,7 +15,7 @@ pub use dmod::{DMOD, Dmod};
 pub use dmodx::{DMODX, DeviceTables, Dmodx};
 pub use dwi::{DWI, Dwi};
 pub use gdwi::{GDWI, Gdwi};
-pub use half::{HALF, Half};
+pub use half::{HALF, HALFX, Half};
 pub use mlri::{MLRI, Mlri};
 pub use ri::{RI, Ri};
 use std::sync::Arc;
@@ -31,14 +31,19 @@ pub fn lookup(name: &str) -> Result<&'static dyn DemosaicAlgorithm> {
 pub fn default_bayer() -> Algorithm {
     crate::postfilter::Filtered::wrap(Arc::new(DMOD), crate::postfilter::PostFilter::DEFAULT)
 }
-/// The algorithm X-Trans frames run whatever the configured one: DMOD's
-/// X-Trans form, which has no settings, followed by the configured
-/// algorithm's post-filter.
-pub fn xtrans(post_filter: Option<crate::postfilter::PostFilter>) -> Algorithm {
-    let dmod: Algorithm = Arc::new(DMODX);
-    match post_filter {
-        Some(filter) => crate::postfilter::Filtered::wrap(dmod, filter),
-        None => dmod,
+/// The algorithm X-Trans frames run in place of `configured`, a Bayer
+/// algorithm: half size's X-Trans form when `half` is configured, otherwise
+/// DMOD's X-Trans form, which has no settings; either followed by the
+/// configured algorithm's post-filter.
+pub fn xtrans(configured: &Algorithm) -> Algorithm {
+    let base: Algorithm = if configured.name() == HALF.name() {
+        Arc::new(Static(&HALFX))
+    } else {
+        Arc::new(DMODX)
+    };
+    match configured.post_filter() {
+        Some(filter) => crate::postfilter::Filtered::wrap(base, filter),
+        None => base,
     }
 }
 /// A registered algorithm configured with `values` ([`DemosaicAlgorithm::settings`]

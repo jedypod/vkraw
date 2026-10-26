@@ -8,9 +8,10 @@ demosaicing; the post-filter that follows them by default does not (see below).
 Later white balance and color processing can change those values.
 
 The methods below are for Bayer sensors. A Fujifilm X-Trans sensor repeats a
-6×6 tile instead; its frames always run DMOD's X-Trans form (below) with the
-configured post-filter, whatever `-a` selects. That form has no settings, so
-DMOD's `diag` does not apply to X-Trans frames.
+6×6 tile instead; its frames run DMOD's X-Trans form (below) with the
+configured post-filter, whatever `-a` selects, except that `half` runs its own
+X-Trans form. Neither has settings, so DMOD's `diag` does not apply to X-Trans
+frames.
 
 An edge is a sudden brightness or color change. Averaging across it can blur
 detail or invent colors. Directional methods give more weight to neighbors
@@ -128,18 +129,29 @@ Source: Daisuke Kiku, Yusuke Monno, Masayuki Tanaka and Masatoshi Okutomi,
 IEEE Transactions on Image Processing, 2016.
 [Paper](https://doi.org/10.1109/TIP.2016.2518082).
 
-## half — Half-size Bayer blocks
+## half — Half-size blocks
 
-Each 2×2 Bayer block becomes one output pixel: its red and blue photosites
-and the mean of its two greens, in scene-linear values (the interpolation
-transfer is bypassed). Nothing is interpolated, so it is the fastest method
-and never invents detail or colour fringes, but the EXR is half the width and
-height of the sensor (rounded up; an odd last row or column reuses the
-same-colour photosite two sites back). Crops are rounded outward to whole
-blocks and the EXR records `output-scale` = 1/2. It runs on the CPU at about
-memory speed and is never tiled. Useful for previews, proxies and dailies.
+Each 2×2 block of photosites becomes one output pixel: the mean of each
+colour's samples in it, in scene-linear values (the interpolation transfer is
+bypassed). On Bayer that is the red and blue photosites and the mean of the
+two greens. Nothing is interpolated on Bayer, so it is the fastest method and
+never invents detail, but the EXR is half the width and height of the sensor
+(rounded up; an odd last row or column reads the block one photosite back).
+Crops are rounded outward to whole blocks and the EXR records `output-scale` =
+1/2. It runs on the CPU at about memory speed and is never tiled. Useful for
+previews, proxies and dailies.
 
-Source: [vkdt half-size demosaic](https://github.com/hanatos/vkdt/blob/master/src/pipe/modules/demosaic/halfsize.comp) (Bayer branch).
+X-Trans frames use the same 2×2 blocks, as dcraw and LibRaw do. In every phase
+of the 6×6 tile a block holds either one red, two greens and one blue, like
+Bayer, or four greens (one block in nine). The blocks two photosites to either
+side of an all-green block hold red and blue, so it takes the mean of theirs:
+the one place half size interpolates. dcraw keeps one sample of each colour per block and leaves edge columns
+unfilled; vkraw averages duplicate greens and fills edge blocks from their one
+in-frame side.
+
+Source: [vkdt half-size demosaic](https://github.com/hanatos/vkdt/blob/master/src/pipe/modules/demosaic/halfsize.comp)
+(Bayer branch); X-Trans after dcraw's `half_size` and `pre_interpolate`
+(also in LibRaw), reimplemented from their description.
 
 ## DMOD on X-Trans sensors
 
