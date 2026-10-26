@@ -178,9 +178,9 @@ Why it is built this way:
   file to the finalizer, so the next frame can start while the disk catches up.
 
 When the overlapping pipeline helps most: fast algorithms (`dwi`, `gdwi`,
-`mhc`) are often limited by decode and encode time, so overlap gives large
-gains. Slow algorithms (`ari`) spend most of their time demosaicing, so overlap
-helps less.
+`dmod`) are often limited by decode and encode time, so overlap gives large
+gains. Slow algorithms (`mlri` and `ri` on the CPU) spend most of their time
+demosaicing, so overlap helps less.
 
 ---
 
@@ -205,12 +205,12 @@ Design choices on the CPU side:
   Each separate pass reads and writes three large planes, so fusing them cut
   the colour stage from about 106–114 ms to about 23–25 ms on a 24.5 MP frame,
   with byte-identical output ([COLOR_PERFORMANCE.md](COLOR_PERFORMANCE.md)).
-- **Wider maths where it matters.** Guided-filter statistics in `ri`, `mlri` and
-  `ari` subtract nearly equal numbers, which loses precision in 32-bit floats.
+- **Wider maths where it matters.** Guided-filter statistics in `ri` and `mlri`
+  subtract nearly equal numbers, which loses precision in 32-bit floats.
   The CPU keeps those sums in 64-bit; the image itself stays 32-bit.
 - **Memory per pixel.** A CPU frame needs 16 bytes per pixel for the mosaic plus
   three RGB planes, plus each algorithm's declared scratch: small for `dwi`
-  (8 bytes) and large for `ari` (384 bytes).
+  (8 bytes) and large for `ri` and `mlri` (224 bytes).
 - **Always available.** The CPU path needs no driver and supports every
   algorithm, every highlight method and every option. It is also the fallback
   whenever the GPU cannot finish a job.
@@ -271,7 +271,7 @@ Design choices on the GPU side:
   analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
   would cost more than it saves. With `--backend gpu` it runs on the device.
 - **Shaders are compiled on demand.** The quick algorithms' shaders compile at
-  start-up. The large `ri`/`ari` shader sets compile only when first used, so
+  start-up. The large `ri` shader set compiles only when first used, so
   `dwi` users do not pay for them.
 
 ### How much faster is the GPU?
@@ -287,8 +287,8 @@ It depends on the algorithm. Measured on an 8 MP frame with an RTX 3060 and a
 
 Two things follow:
 
-1. The heavier the algorithm, the more the GPU helps. `ri`, `mlri` and `ari`
-   gain the most.
+1. The heavier the algorithm, the more the GPU helps. `ri` and `mlri` gain the
+   most.
 2. The GPU has a one-off start-up cost: finding the device, creating buffers and
    compiling shaders. For a single small frame with `dwi`, the whole process can
    finish sooner on the CPU. Over a batch the cost is paid once.
@@ -432,13 +432,11 @@ Each algorithm declares how far its influence reaches:
 
 | Algorithm | Halo per side | Why |
 |---|---:|---|
-| `mhc` | 2 px | Fixed 5×5 filter |
 | `dmod` | 9 px | Demodulation, one-sided runs and chroma |
 | `dwi` | 6 px | Short directional chain |
 | `gdwi` | 7 px | Green, chroma and median chain |
 | `mlri` | 27 px | Guided filters stacked over several passes |
 | `ri` | 28 px | Guided filters stacked over several passes |
-| `ari` | 320 px | Eleven growing iterations plus chroma refinement |
 | `half` | — | Half-size output; never tiled |
 | `dmod (X-Trans)` | 11 px | One-sided runs, chroma fill and smoothing (X-Trans frames) |
 
@@ -463,7 +461,7 @@ How vkraw picks tile sizes:
 
 What tiling does **not** do: decoding and EXR writing still hold the whole frame
 in memory. In practice a 24 MP frame needs about 250 MB minimum with half-float
-output for most algorithms. `ari` needs about 620 MB because of its large halo.
+output.
 Highlight reconstruction always works on the whole frame, because a clipped
 region can be any size.
 
@@ -498,7 +496,7 @@ flowchart TB
 - **The GPU workspace** is kept after a frame finishes. If the next frame uses
   the same algorithm and is no larger, vkraw reuses every buffer and only updates
   a small parameter block. A larger or different frame (another algorithm, or
-  a wider `ari` frame that needs longer padded rows) releases the old workspace
+  a wider X-Trans frame that needs longer padded rows) releases the old workspace
   before allocating a new one, so the two never coexist.
 - **Cached memory is charged to the budget.** Retained buffers count against
   the memory limit even when idle. If a new frame needs the space, the idle
@@ -520,7 +518,7 @@ flowchart TB
   interpolation, inversion and chromatic adaptation, and converted to 32-bit once
   for the per-pixel step.
 - **The GPU uses compensated arithmetic.** GPUs have no fast 64-bit maths, so
-  precision-sensitive sums in `ri`, `mlri` and `ari` carry the rounding error
+  precision-sensitive sums in `ri` and `mlri` carry the rounding error
   alongside each value in a second float ("paired" or compensated arithmetic).
   This keeps them close to the CPU's 64-bit results.
 - **Half-float rounding is exact.** WGSL lets the GPU round to half precision in
@@ -582,7 +580,7 @@ See [GUI.md](GUI.md).
 | You want… | Do this | Why |
 |---|---|---|
 | Fastest batch | One `vkraw` command for the whole folder, `--backend auto` | Pays GPU start-up and shader compilation once; keeps the workspace cached |
-| Best speed on heavy algorithms | Use a GPU for `ri`, `mlri`, `ari` | These gain the most (≈15× for `mlri` above) |
+| Best speed on heavy algorithms | Use a GPU for `ri`, `mlri` | These gain the most (≈15× for `mlri` above) |
 | Lower memory use | Lower `--parallel`, keep half-float output, set `--memory-limit` | Fewer frames in flight; half-float tiles need ~10 instead of 16 bytes/pixel |
 | To share the GPU with other apps | `--gpu-memory-limit 2G` | vkraw tiles to stay inside it |
 | To run in a container | Leave `--memory-limit auto` (it reads cgroup limits) and allow ~0.5 GB extra | The budget covers pixel storage, not process overhead |

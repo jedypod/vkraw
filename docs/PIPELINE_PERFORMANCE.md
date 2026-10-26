@@ -6,8 +6,6 @@ a separate timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
 
 
 Historical measurements from before the CLI and algorithm simplification.
-The ARI timings below refer to the retired 2015 implementation. Current `ari`
-uses the extended Sensors 2017 algorithm, so these timings do not describe it.
 
 Measured on 2026-10-08 using the actual NVIDIA GeForce RTX 3060, 32 CPU workers,
 FP32 Vulkan demosaicing, signed sRGB transfer, as-shot white balance, the
@@ -53,15 +51,14 @@ times with rotated ordering and the same 16 GiB cap.
 | Algorithm | Previous, admission cap 8 | New, admission cap 1 | New, admission cap 8 | Wall-time reduction vs previous |
 | --- | ---: | ---: | ---: | ---: |
 | GDWI | 7.508 s | 6.902 s | 4.597 s | 38.8% |
-| ARI | 28.875 s | 28.588 s | 25.923 s | 10.2% |
 
-Both algorithms reach four admitted frames with the new eight-frame setting;
-both single-frame controls and the previous executable remain at one. New peak
-reservations are 5821.5 MiB for GDWI and 10467.2 MiB for ARI. Maximum observed
-process RSS across the three repetitions is 1728.8 MiB and 1659.8 MiB respectively.
+GDWI reaches four admitted frames with the new eight-frame setting; the
+single-frame control and the previous executable remain at one. The new peak
+reservation is 5821.5 MiB. Maximum observed process RSS across the three
+repetitions is 1728.8 MiB.
 Reservations cover planned host, codec and shared device storage and are not RSS.
 More queueing uses additional host storage to hide decode and encoding time;
-benefits are smaller when demosaicing dominates, as in ARI.
+benefits are smaller when demosaicing dominates.
 
 All 16 float EXR comparisons have exactly matching pixels, zero nonfinite values
 and matching processing metadata. The shaders, precision and processing formulas

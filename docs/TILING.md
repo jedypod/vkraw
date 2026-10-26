@@ -53,13 +53,11 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 
 | Algorithm | Halo on each side | CPU scratch B/px | GPU B/px | Bound |
 | --- | ---: | ---: | ---: | --- |
-| MHC | 2 | 0 | 34 | Direct stencil |
 | DMOD | 9 | 8 | 36 | Demodulation reach 3 + one-sided runs 5, chroma 1 |
 | DWI | 6 | 8 | 36 | Directional interpolation chain |
 | GDWI | 7 | 8 | 36 | Green, chroma and median chain |
 | MLRI | 27 | 224 | 140 | Guided filters, residuals and GBTF/chroma reconstruction |
 | RI | 28 | 224 | 132 | Guided filters, residuals and GBTF/chroma reconstruction |
-| ARI | 320 | 384 | 236 | Adaptive green followed by diagonal and axial chroma refinement |
 | HALF | — | 0 | — | Half-size output from whole 2×2 blocks; CPU only, never tiled |
 | DMOD (X-Trans) | 11 | 60 | 40 | X-Trans frames: one-sided runs 3 + 5, chroma fill 2 and 3×3 smoothing; CPU: eleven float32 planes of the padded domain; GPU: the mosaic and readback per pixel plus six padded float32 planes |
 
@@ -69,17 +67,11 @@ and its device layout (storage per pixel including the readback, fixed bytes,
 padded buffers and shader set). Admission, tile planning and GPU workspace are
 derived from it, and a test checks this table against the descriptors. The
 lowpass/sharpen post-filter (on by default) wraps the algorithm and adds 4 to its
-halo and 4 B/px to both working sets. ARI also
-pads four 16 B/px device buffers by 3 pixels on each side, and DMOD's X-Trans
-form its 24 B/px of planes by 12. An algorithm without
+halo and 4 B/px to both working sets. DMOD's X-Trans form also pads its
+24 B/px of planes by 12. An algorithm without
 a proven halo declares none and remains untiled. Selections and blending are
 per-pixel rather than whole-image reductions. Do not assume a single-pass window
 radius covers chained filters.
-
-ARI green starts at radius 1. Eleven MLRI refinements reach radius 232;
-criterion gradients and Gaussian smoothing reach 234. The diagonal and axial
-chroma stages conservatively add 26 and 19 pixels, reaching 279. The 320-pixel
-halo leaves further margin.
 
 ## Reservation and limitations
 
@@ -125,10 +117,11 @@ the resolved host/codec bytes and shared workspace, allowing following
 known-size frames to overlap processing and encoding. Its frame count remains
 charged until output completes. Another unknown-size decode still waits for all
 active frames, since its allocation cannot be predicted safely.
-ARI compatibility checks both image-pixel and extended-row capacities. Changing
-from a square frame to a wider, shorter frame can increase `(width+6)*(height+6)`
-even when pixel count and total reserved bytes decrease. Such a change releases
-the old workspace before allocating the larger row buffers.
+Padded-plane compatibility (DMOD's X-Trans form) checks both image-pixel and
+padded-pixel capacities. Changing from a square frame to a wider, shorter frame
+can increase the padded area even when pixel count and total reserved bytes
+decrease. Such a change releases the old workspace before allocating the larger
+buffers.
 
 The processing worker uses the allowance left by its own lease, including its
 resolved encoder block count. It never expands a tile beyond that reservation.
@@ -140,7 +133,7 @@ Tiling does not stream raw decode or EXR output: the full mosaic and output
 image remain resident. Decoding alone needs about 5–7 bytes per photosite plus
 the source file across the supported formats, so streamed output would lower a
 24 MP floor only modestly (≈263 MB to ≈230 MB). For 24.5 MP frames the floor is
-about 246–251M for every algorithm except ARI (617M, its 320-pixel halo); RHI
+about 246–251M for every algorithm; RHI
 adds its measured graph, which raises the floor only for frames with extensive
 clipping. DNG/CR3/CR2/NEF/ARW/RW2/ORF/RAF sensor dimensions are probed from
 metadata, including decoder row-layout corrections, without dummy decoding or
@@ -160,8 +153,7 @@ done; constrained containers should allow for this headroom.
 
 `crates/core/tests/tiling.rs` compares full versus tiled CPU results for every
 algorithm and Bayer pattern, linear/log transfer, odd tile phases, true borders,
-near-flat windows, signed/HDR input and diagonal detail. ARI seam tests use
-wide and tall frames exceeding their halos. Encoded photosites must be exact;
+near-flat windows, signed/HDR input and diagonal detail. Encoded photosites must be exact;
 scene-linear RGB must agree within `1e-5 * max(1, abs(reference))`.
 
 Simulated-device tests cover binding limits, workspace limits, allocation retries,

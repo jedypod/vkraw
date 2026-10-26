@@ -7,7 +7,7 @@ balance, highlights and gamut conversion. Linear bypass performs no dispatch.
 ```text
 one linear Bayer upload
   -> float32 forward transfer, in-place
-  -> MHC / DWI / GDWI / MLRI / RI / ARI
+  -> DMOD / DWI / GDWI / MLRI / RI
   -> float32 inverse transfer, in-place on RGB
 one linear RGB readback
 ```

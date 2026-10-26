@@ -1043,7 +1043,6 @@ mod tests {
             assert!(help.contains(option), "missing option {option}");
         }
         for removed in [
-            "formerly ARI2",
             "as-shot",
             "--gains",
             "--kelvin",

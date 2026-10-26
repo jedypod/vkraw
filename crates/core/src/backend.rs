@@ -161,10 +161,8 @@ pub struct Padding {
 pub enum DeviceKernel {
     Dwi,
     Gdwi,
-    Mhc,
     Mlri,
     Ri,
-    Ari,
     Dmod,
     /// X-Trans: [`crate::algorithms::Dmodx`].
     Dmodx,

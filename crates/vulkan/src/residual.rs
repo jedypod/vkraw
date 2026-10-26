@@ -1,22 +1,18 @@
-//! Device-resident RI and ARI with reusable separable guided-filter scratch.
-//! A single uniform arena and three filter/finish binding configurations avoid
-//! allocating resources for each of ARI's 176 iterative guided filters.
+//! Device-resident RI with reusable separable guided-filter scratch. A single
+//! uniform arena and three filter/finish binding configurations serve every
+//! guided filter.
 use crate::VulkanBackend;
 use anyhow::Result;
 use std::num::NonZeroU64;
-use std::sync::OnceLock;
 use vkraw_core::image::CfaImage;
 
 pub(crate) struct ResidualPipelines {
-    green: OnceLock<super::ari_green::GreenFilters>,
-    chroma: OnceLock<super::ari::ChromaPipelines>,
     layout: wgpu::BindGroupLayout,
     ri_filter: [wgpu::ComputePipeline; 4],
-    finish: [wgpu::ComputePipeline; 11],
+    finish: [wgpu::ComputePipeline; 5],
 }
 #[derive(Clone, Copy)]
 struct Stage {
-    paired: bool,
     filter: bool,
     pipeline: usize,
     parameters: u32,
@@ -47,7 +43,7 @@ impl ResidualPipelines {
             })
             .collect();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("RI/ARI buffers"),
+            label: Some("RI buffers"),
             entries: &entries,
         });
         let ri_filter = super::mlri::pipelines(
@@ -67,12 +63,6 @@ impl ResidualPipelines {
             &layout,
             &source,
             [
-                "initialize",
-                "errors",
-                "criterion_horizontal",
-                "select_and_refine",
-                "accumulate",
-                "combine_ari",
                 "differences",
                 "gradients_horizontal",
                 "gradients_vertical",
@@ -81,8 +71,6 @@ impl ResidualPipelines {
             ],
         );
         Self {
-            green: OnceLock::new(),
-            chroma: OnceLock::new(),
             layout,
             ri_filter,
             finish,
@@ -94,7 +82,6 @@ impl ResidualPipelines {
         backend: &VulkanBackend,
         input: &CfaImage<D>,
         bytes: u64,
-        ari: bool,
         tail: super::Tail<'_>,
     ) -> Result<super::Readback> {
         let device = &backend.device;
@@ -108,7 +95,7 @@ impl ResidualPipelines {
             size.height as u32,
             red_origin.0 as u32,
             red_origin.1 as u32,
-            ari as u32,
+            0,
             0,
             0,
             0,
@@ -128,7 +115,6 @@ impl ResidualPipelines {
         };
         let finish = |stages: &mut Vec<Stage>, pipeline, parameters, output| {
             stages.push(Stage {
-                paired: false,
                 filter: false,
                 pipeline,
                 parameters,
@@ -138,7 +124,6 @@ impl ResidualPipelines {
         let filter = |stages: &mut Vec<Stage>, parameters| {
             for pipeline in 0..4 {
                 stages.push(Stage {
-                    paired: false,
                     filter: true,
                     pipeline,
                     parameters,
@@ -146,93 +131,42 @@ impl ResidualPipelines {
                 });
             }
         };
-        if ari {
-            for lap in 0..2 {
-                for direction in 0..2 {
-                    let mut p = base;
-                    p[6] = direction;
-                    p[11] = lap;
-                    let common = add(p);
-                    finish(&mut stages, 0, common, 1);
-                    for k in 0..11 {
-                        let (along, across) = if lap == 0 { (2 + k, 1 + k) } else { (4 + k, k) };
-                        let (rx, ry) = if direction == 0 {
-                            (along, across)
-                        } else {
-                            (across, along)
-                        };
-                        p[9] = rx;
-                        p[10] = ry;
-                        if lap == 1 {
-                            stages.push(Stage {
-                                paired: true,
-                                filter: true,
-                                pipeline: 4,
-                                parameters: add(p),
-                                output: 0,
-                            });
-                        }
-                        for color in [0, 2] {
-                            p[7] = color;
-                            let parameters = add(p);
-                            for pipeline in 0..4 {
-                                stages.push(Stage {
-                                    paired: true,
-                                    filter: true,
-                                    pipeline,
-                                    parameters,
-                                    output: 0,
-                                });
-                            }
-                        }
-                        for pipeline in [2, 3] {
-                            finish(&mut stages, pipeline, common, 1);
-                        }
-                    }
-                    finish(&mut stages, 4, common, 1);
+        for direction in 0..2 {
+            let mut p = base;
+            p[6] = direction;
+            p[9] = if direction == 0 { 5 } else { 0 };
+            p[10] = if direction == 0 { 0 } else { 5 };
+            let common = add(p);
+            for color in [0, 2] {
+                for target in [0, 1] {
+                    p[7] = color;
+                    p[8] = target;
+                    filter(&mut stages, add(p));
                 }
             }
-            finish(&mut stages, 5, add(base), 1);
-        } else {
-            for direction in 0..2 {
-                let mut p = base;
-                p[6] = direction;
-                p[9] = if direction == 0 { 5 } else { 0 };
-                p[10] = if direction == 0 { 0 } else { 5 };
-                let common = add(p);
-                for color in [0, 2] {
-                    for target in [0, 1] {
-                        p[7] = color;
-                        p[8] = target;
-                        filter(&mut stages, add(p));
-                    }
-                }
-                finish(&mut stages, 6, common, 1);
-            }
-            let common = add(base);
-            for pipeline in [7, 8, 9] {
-                finish(&mut stages, pipeline, common, 1);
-            }
+            finish(&mut stages, 0, common, 1);
         }
-        if !ari {
-            for (output, color) in [(0, 0), (2, 2)] {
-                let mut p = base;
-                p[5] = 1;
-                p[7] = color;
-                let common = add(p);
-                filter(&mut stages, common);
-                finish(&mut stages, 10, common, output);
-            }
+        let common = add(base);
+        for pipeline in [1, 2, 3] {
+            finish(&mut stages, pipeline, common, 1);
+        }
+        for (output, color) in [(0, 0), (2, 2)] {
+            let mut p = base;
+            p[5] = 1;
+            p[7] = color;
+            let common = add(p);
+            filter(&mut stages, common);
+            finish(&mut stages, 4, common, output);
         }
         let uniform = backend.workspace_upload(
             state,
-            "RI/ARI uniform arena",
+            "RI uniform arena",
             bytemuck::cast_slice(&parameters),
             wgpu::BufferUsages::UNIFORM,
         );
         let mosaic = backend.workspace_upload(
             state,
-            "RI/ARI Bayer",
+            "RI Bayer",
             bytemuck::cast_slice(input.samples()),
             wgpu::BufferUsages::STORAGE,
         );
@@ -246,29 +180,17 @@ impl ResidualPipelines {
                     | wgpu::BufferUsages::COPY_DST,
             )
         };
-        let state_buffer = buffer("RI/ARI state", bytes * 2);
-        let padded = (size.width as u64 + 6) * (size.height as u64 + 6) * 16;
-        let estimates = buffer("RI/ARI estimates", if ari { padded } else { bytes * 4 });
-        let scratch: [wgpu::Buffer; 8] = std::array::from_fn(|i| {
+        let state_buffer = buffer("RI state", bytes * 2);
+        let estimates = buffer("RI estimates", bytes * 4);
+        // The filter's row2/row3 bindings are unused by RI's four moments.
+        let scratch: [wgpu::Buffer; 6] = std::array::from_fn(|i| {
             buffer(
-                "RI/ARI reusable scratch",
-                if !ari && (i == 2 || i == 3 || i >= 6) {
-                    16
-                } else {
-                    if ari && (3..=4).contains(&i) {
-                        (size.width as u64 + 6) * (size.height as u64 + 6) * 16
-                    } else {
-                        bytes * 4
-                    }
-                },
+                "RI reusable scratch",
+                if i == 2 || i == 3 { 16 } else { bytes * 4 },
             )
         });
-        let chroma_rows = ari.then(|| buffer("ARI extended reduction rows", padded));
-        let laps = ari.then(|| buffer("shared ARI Laplacians", bytes * 4));
-        let ri_differences = (!ari).then(|| buffer("RI persistent differences", bytes * 4));
-        let selected = buffer("ARI best iteration", if ari { bytes * 2 } else { 16 });
-        let accumulation = buffer("ARI weighted green", if ari { bytes * 4 } else { 16 });
-        let rgb: [wgpu::Buffer; 3] = std::array::from_fn(|_| buffer("RI/ARI RGB", bytes));
+        let ri_differences = buffer("RI persistent differences", bytes * 4);
+        let rgb: [wgpu::Buffer; 3] = std::array::from_fn(|_| buffer("RI RGB", bytes));
         let group = |buffers: [&wgpu::Buffer; 8]| {
             let mut entries: Vec<_> = buffers
                 .iter()
@@ -289,7 +211,7 @@ impl ResidualPipelines {
             backend.workspace_group(
                 state,
                 &wgpu::BindGroupDescriptor {
-                    label: Some("RI/ARI frame"),
+                    label: Some("RI frame"),
                     layout: &self.layout,
                     entries: &entries,
                 },
@@ -315,6 +237,7 @@ impl ResidualPipelines {
             &estimates,
             &scratch[5],
         ]);
+        // Finishes leave bindings 5 and 6 unused; the placeholders fill them.
         let finishes: Vec<_> = rgb
             .iter()
             .map(|out| {
@@ -322,76 +245,28 @@ impl ResidualPipelines {
                     &mosaic,
                     &state_buffer,
                     &estimates,
-                    ri_differences.as_ref().unwrap_or(&scratch[2]),
-                    if ari { &scratch[3] } else { &scratch[4] },
-                    &selected,
-                    &accumulation,
+                    &ri_differences,
+                    &scratch[4],
+                    &scratch[2],
+                    &scratch[3],
                     out,
                 ])
             })
             .collect();
-        // Evaluation reuses scratch[4] for errors after the second color. The
-        // old chroma filters still use scratch[2], so their bindings stay distinct.
-        let green_finishes: Vec<_> = if ari {
-            rgb.iter()
-                .map(|out| {
-                    group([
-                        &mosaic,
-                        &state_buffer,
-                        &estimates,
-                        &scratch[4],
-                        &scratch[3],
-                        &selected,
-                        &accumulation,
-                        out,
-                    ])
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("RI/ARI stages"),
-        });
-        let paired = ari.then(|| {
-            self.green
-                .get_or_init(|| super::ari_green::GreenFilters::new(device))
-        });
-        let paired_groups = paired.map(|p| {
-            p.groups(
-                backend,
-                state,
-                &uniform,
-                &state_buffer,
-                laps.as_ref().unwrap(),
-                &scratch,
-                &estimates,
-            )
+            label: Some("RI stages"),
         });
         backend.begin_profiled_encoder(&mut encoder);
         backend.forward_transfer(state, &mut encoder, &mosaic, size, tail.transfer);
-        if ari {
-            encoder.clear_buffer(&accumulation, 0, Some(bytes * 4));
-        }
         // Off-line estimates are read before every site has been evaluated.
         encoder.clear_buffer(&estimates, 0, Some(bytes * 4));
-        let mut iteration = 0;
         for stage in stages {
             let p = parameters[stage.parameters as usize / 256];
-            if stage.paired {
-                iteration = p[9].min(p[10]) - u32::from(p[11] == 0);
-            }
             let stamp = backend.profile_stage_started(&mut encoder, || {
                 let names = if stage.filter {
-                    &["moments", "fit", "models", "evaluate", "laplacians"][..]
+                    &["moments", "fit", "models", "evaluate"][..]
                 } else {
                     &[
-                        "initialize",
-                        "errors",
-                        "criterion_horizontal",
-                        "select_refine",
-                        "accumulate",
-                        "combine",
                         "differences",
                         "gradients_horizontal",
                         "gradients_vertical",
@@ -400,20 +275,14 @@ impl ResidualPipelines {
                     ][..]
                 };
                 format!(
-                    "{}/{}/{}/k{iteration}/{}/{}",
+                    "{}/ri/{}/{}/{}",
                     if p[5] == 0 { "green" } else { "chroma" },
-                    if p[11] == 0 { "ri" } else { "mlri" },
                     p[6],
                     p[7],
                     names[stage.pipeline]
                 )
             });
-            let (pipeline, bindings) = if stage.paired {
-                (
-                    &paired.unwrap().pipelines[p[11] as usize][stage.pipeline],
-                    &paired_groups.as_ref().unwrap()[stage.pipeline],
-                )
-            } else if stage.filter {
+            let (pipeline, bindings) = if stage.filter {
                 (
                     &self.ri_filter[stage.pipeline],
                     if stage.pipeline == 3 {
@@ -423,28 +292,15 @@ impl ResidualPipelines {
                     },
                 )
             } else {
-                (
-                    &self.finish[stage.pipeline],
-                    if ari && p[5] == 0 {
-                        &green_finishes[stage.output]
-                    } else {
-                        &finishes[stage.output]
-                    },
-                )
+                (&self.finish[stage.pipeline], &finishes[stage.output])
             };
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("RI/ARI"),
+                label: Some("RI"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bindings, &[stage.parameters]);
-            let (wx, wy) = if stage.paired {
-                match stage.pipeline {
-                    0 | 2 => (64, 2),
-                    1 | 3 => (2, 64),
-                    _ => (16, 16),
-                }
-            } else if stage.filter {
+            let (wx, wy) = if stage.filter {
                 match stage.pipeline {
                     0 | 2 => (16, 4),
                     1 | 3 => (4, 16),
@@ -460,32 +316,6 @@ impl ResidualPipelines {
             );
             drop(pass);
             backend.profile_stage_finished(&mut encoder, stamp);
-        }
-        if ari {
-            let allocating = backend.profile_allocation_started();
-            let chroma = self
-                .chroma
-                .get_or_init(|| super::ari::ChromaPipelines::new(device));
-            backend.record_profile_allocation(allocating);
-            chroma.encode(
-                state,
-                backend,
-                &mut encoder,
-                super::ari::Frame {
-                    raw: &mosaic,
-                    green: &rgb[1],
-                    base: &state_buffer,
-                    state: &scratch[7],
-                    estimates: &estimates,
-                    scratch: &scratch,
-                    rows: chroma_rows.as_ref().unwrap(),
-                    laps: laps.as_ref().unwrap(),
-                    accumulation: &accumulation,
-                    red: &rgb[0],
-                    blue: &rgb[2],
-                },
-                base,
-            );
         }
         backend.read_rgb(
             state,

@@ -3,7 +3,7 @@
 A Bayer sensor measures one color at each pixel: red, green, or blue. Half of
 the pixels measure green; a quarter each measure red and blue. Demosaicing
 estimates the two missing colors so that every pixel has a complete RGB value.
-All seven full-resolution methods here retain the measured color samples during
+All five full-resolution methods here retain the measured color samples during
 demosaicing; the post-filter that follows them by default does not (see below).
 Later white balance and color processing can change those values.
 
@@ -92,23 +92,6 @@ on Multi-Directional Weighted Interpolation and Guided Filter," IEEE Signal
 Processing Letters, 2015. [Paper](https://doi.org/10.1109/LSP.2015.2458934).
 Red/blue interpolation follows the Lu–Tan 2003 paper cited above.
 
-## mhc — Malvar–He–Cutler interpolation
-
-Approach: fixed 5×5 filters combine a neighborhood average with a correction
-from the measured color's local curvature. Filter coefficients depend on the
-Bayer position, rather than on an estimated edge direction.
-
-Advantages: simple arithmetic, very small working storage, and a useful
-baseline when computational cost matters.
-
-Limitations: fixed filters cannot adapt to each edge. Sharp boundaries can
-show ringing (light/dark ripples), and fine textures can develop false colors.
-The coefficients here are alpha=1/2, beta=5/8, gamma=3/4.
-
-Source: Henrique S. Malvar, Li-wei He and Ross Cutler, "High-quality Linear
-Interpolation for Demosaicing of Bayer-patterned Color Images," ICASSP, 2004.
-[Paper](https://www.microsoft.com/en-us/research/publication/high-quality-linear-interpolation-for-demosaicing-of-bayer-patterned-color-images/).
-
 ## ri — Residual interpolation
 
 Approach: fit tentative color estimates to a guide, interpolate the residual
@@ -144,28 +127,6 @@ Source: Daisuke Kiku, Yusuke Monno, Masayuki Tanaka and Masatoshi Okutomi,
 "Beyond Color Difference: Residual Interpolation for Color Image Demosaicking,"
 IEEE Transactions on Image Processing, 2016.
 [Paper](https://doi.org/10.1109/TIP.2016.2518082).
-
-## ari — Adaptive residual interpolation
-
-Approach: iterate both RI and MLRI with growing neighborhoods, selecting an
-iteration and blending the methods separately at each pixel. The extended
-2017 variant here uses eleven green iterations, two diagonal chroma refinements
-and two axial chroma refinements.
-
-Advantages: local choices allow different image regions to use different
-neighborhoods and residual models, rather than one fixed setting everywhere.
-
-Limitations: multiple model fits increase computation and working storage;
-large neighborhoods also increase tiling overhead. Local selection can still
-misinterpret fine textures or aliasing. ARI is not a universal quality winner.
-
-Source: Yusuke Monno, Daisuke Kiku, Masayuki Tanaka and Masatoshi Okutomi,
-"Adaptive Residual Interpolation for Color and Multispectral Image Demosaicking,"
-Sensors, 2017. [Paper](https://doi.org/10.3390/s17122787).
-Implementation analysis: Qiyu Jin, Yu Guo, Jean-Michel Morel and Gabriele
-Facciolo, "A Mathematical Analysis and Implementation of Residual Interpolation
-Demosaicking Algorithms," IPOL, 2021.
-[Analysis and code](https://www.ipol.im/pub/art/2021/358/).
 
 ## half — Half-size Bayer blocks
 
@@ -233,11 +194,10 @@ available to every algorithm here, in demosaic-py and in dcraw_dmod.
 ## Choosing and comparing
 
 Start with dmod. Try dwi or gdwi for the plain directional interpolations, and
-compare ri, mlri and ari on difficult detail. Use mhc as a compact fixed-filter
-baseline. Compare with the post-filter off (`--lowpass off`) to see each method's
+compare ri and mlri on difficult detail. Compare with the post-filter off (`--lowpass off`) to see each method's
 own reconstruction. These are qualitative tradeoffs, not measured speed or
 quality rankings. Runtime depends on image size, CPU/GPU, memory caps and tiling.
-The seven full-resolution methods and DMOD's X-Trans form support CPU and Vulkan;
+The five full-resolution methods and DMOD's X-Trans form support CPU and Vulkan;
 use half when a half-resolution image is enough.
 
 Inspect fabric, foliage, thin lines and high-contrast edges at 100% in the same
@@ -255,7 +215,7 @@ Float storage and lossless compression help isolate demosaic differences:
     vkraw frame.DNG -a dmod -o dmod.exr --sample-type float
     vkraw frame.DNG -a dmod:diag=0 --lowpass off -o dmod-plain.exr --sample-type float
     vkraw frame.DNG -a ri -o ri.exr --sample-type float
-    vkraw frame.DNG -a ari -o ari-linear.exr --sample-type float \
+    vkraw frame.DNG -a mlri -o mlri-linear.exr --sample-type float \
       --demosaic-transfer linear --highlight off -w none --lowpass off
 
 All commands above use the default lossless ZIPS compression.

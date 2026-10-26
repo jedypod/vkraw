@@ -712,12 +712,6 @@ pub(crate) fn develop_prepared(
     ] {
         metadata.insert(key.into(), value);
     }
-    if options.algorithm.name() == "ari" {
-        metadata.insert(
-            "algorithm-variant".into(),
-            "extended ARI (Sensors 2017; formerly ARI2)".into(),
-        );
-    }
     if let Some(gamut) = &color.camera_gamut {
         camera_metadata(&mut metadata, gamut);
     }

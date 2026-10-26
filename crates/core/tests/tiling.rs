@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 use vkraw_core::{
-    algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
+    algorithms::{DWI, GDWI, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
     encoding::ExrSampleType,
     image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Size},
@@ -68,7 +68,7 @@ fn local_algorithms_match_full_frames_at_odd_tile_seams_in_both_domains() {
         .build()
         .unwrap();
     pool.install(|| {
-        for algorithm in [&MHC as &dyn DemosaicAlgorithm, &DWI, &GDWI, &MLRI, &RI] {
+        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
             for pattern in BayerPattern::ALL {
                 for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
                     for near_flat in [false, true] {
@@ -90,35 +90,6 @@ fn local_algorithms_match_full_frames_at_odd_tile_seams_in_both_domains() {
                     &LINEAR,
                     false,
                 );
-            }
-        }
-    });
-}
-
-#[test]
-fn adaptive_algorithms_cover_chained_dependencies_across_horizontal_and_vertical_seams() {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build()
-        .unwrap();
-    pool.install(|| {
-        for algorithm in [&ARI as &dyn DemosaicAlgorithm] {
-            for pattern in BayerPattern::ALL {
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
-                    for (size, interior) in [
-                        (Size::new(773, 11).unwrap(), Size::new(95, 11).unwrap()),
-                        (Size::new(11, 773).unwrap(), Size::new(11, 95).unwrap()),
-                    ] {
-                        compare_tiles(
-                            algorithm,
-                            size,
-                            interior,
-                            pattern,
-                            curve,
-                            curve.name() == "log",
-                        );
-                    }
-                }
             }
         }
     });
@@ -187,11 +158,11 @@ fn backend_limits_and_shared_workspace_trigger_bounded_tiles() {
         calls: Mutex::new(vec![]),
     };
     let limited = MemoryLimitedBackend::new(&device, 1_500_000);
-    let bytes = limited.working_bytes(size, &MHC).unwrap();
-    assert!(bytes <= limited.workspace_limit && bytes < device.working_bytes(size, &MHC).unwrap());
+    let bytes = limited.working_bytes(size, &DWI).unwrap();
+    assert!(bytes <= limited.workspace_limit && bytes < device.working_bytes(size, &DWI).unwrap());
     let input = input(size);
-    let actual = limited.demosaic(&MHC, &input).unwrap();
-    let expected = CpuBackend.demosaic(&MHC, &input).unwrap();
+    let actual = limited.demosaic(&DWI, &input).unwrap();
+    let expected = CpuBackend.demosaic(&DWI, &input).unwrap();
     for (a, b) in actual.planes().iter().zip(expected.planes()) {
         assert_eq!(a.data(), b.data());
     }
@@ -204,7 +175,7 @@ fn backend_limits_and_shared_workspace_trigger_bounded_tiles() {
             .all(|size| size.pixels() <= 3000)
     );
     let impossible = MemoryLimitedBackend::new(&device, size.pixels() * 16 - 1);
-    assert!(impossible.working_bytes(size, &MHC).unwrap() > impossible.workspace_limit);
+    assert!(impossible.working_bytes(size, &DWI).unwrap() > impossible.workspace_limit);
 }
 
 #[test]
@@ -217,8 +188,8 @@ fn runtime_memory_failures_retry_smaller_tiles_and_stop_at_minimum_halo() {
     };
     let limited = MemoryLimitedBackend::new(&device, 2_100_000);
     let input = input(size);
-    let actual = limited.demosaic(&MHC, &input).unwrap();
-    let expected = CpuBackend.demosaic(&MHC, &input).unwrap();
+    let actual = limited.demosaic(&DWI, &input).unwrap();
+    let expected = CpuBackend.demosaic(&DWI, &input).unwrap();
     for (a, b) in actual.planes().iter().zip(expected.planes()) {
         assert_eq!(a.data(), b.data());
     }
@@ -231,7 +202,7 @@ fn runtime_memory_failures_retry_smaller_tiles_and_stop_at_minimum_halo() {
     let limited = MemoryLimitedBackend::new(&exhausted, 2_100_000);
     assert!(
         limited
-            .demosaic(&MHC, &input)
+            .demosaic(&DWI, &input)
             .unwrap_err()
             .downcast_ref::<AllocationFailure>()
             .is_some()
@@ -258,8 +229,7 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
         [-0.21, 1.37, -0.16],
         [0.04, -0.33, 1.29],
     ];
-    // ARI's 320-pixel halo exceeds this frame; it cannot tile here.
-    for algorithm in [&MHC as &dyn DemosaicAlgorithm, &DWI, &GDWI, &MLRI, &RI] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
         let color = PixelColor::new([2., 1., 1.5], matrix);
         let encoded = transfer::encode_bayer(linear(), &LOG);
         let mut expected =

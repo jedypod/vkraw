@@ -294,11 +294,11 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
 }
 
 #[test]
-fn every_new_algorithm_converts_a_dng_and_records_its_name() {
+fn every_algorithm_converts_a_dng_and_records_its_name() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
     let source = d.path().join("frame.DNG");
-    for algorithm in ["mhc", "ri", "ari"] {
+    for algorithm in ["dwi", "gdwi", "mlri", "ri"] {
         let output = d.path().join(format!("{algorithm}.exr"));
         let result = run(&[
             source.as_os_str(),
@@ -616,7 +616,7 @@ fn white_balance_forms_apply_equivalent_gains_and_temperature_to_saved_pixels() 
             "--backend".as_ref(),
             "cpu".as_ref(),
             "-a".as_ref(),
-            "mhc".as_ref(),
+            "dwi".as_ref(),
             "-c".as_ref(),
             "none".as_ref(),
             "-g".as_ref(),

@@ -1,13 +1,9 @@
 //! Registered CPU algorithms; interpolation transfer is independently selectable.
-mod ari;
-mod ari_green;
-mod ari_window;
 mod dmod;
 mod dmodx;
 mod dwi;
 mod gdwi;
 mod half;
-mod mhc;
 mod mlri;
 mod mlri_filter;
 mod mlri_residual;
@@ -15,18 +11,15 @@ mod ri;
 mod ri_filter;
 use crate::backend::{Algorithm, DemosaicAlgorithm};
 use anyhow::Result;
-pub use ari::{ARI, Ari};
 pub use dmod::{DMOD, Dmod};
 pub use dmodx::{DMODX, DeviceTables, Dmodx};
 pub use dwi::{DWI, Dwi};
 pub use gdwi::{GDWI, Gdwi};
 pub use half::{HALF, Half};
-pub use mhc::{MHC, Mhc};
 pub use mlri::{MLRI, Mlri};
 pub use ri::{RI, Ri};
 use std::sync::Arc;
-pub static REGISTRY: [&dyn DemosaicAlgorithm; 8] =
-    [&DMOD, &DWI, &GDWI, &MLRI, &MHC, &RI, &ARI, &HALF];
+pub static REGISTRY: [&dyn DemosaicAlgorithm; 6] = [&DMOD, &DWI, &GDWI, &MLRI, &RI, &HALF];
 pub fn lookup(name: &str) -> Result<&'static dyn DemosaicAlgorithm> {
     REGISTRY
         .iter()

@@ -4,6 +4,11 @@ vkraw is licensed under either the [Apache License, Version 2.0](LICENSE-APACHE)
 or the [MIT license](LICENSE-MIT), at your option. All workspace packages
 disable publishing.
 
+- The half-size algorithm follows the Bayer branch of Johannes Hanika's vkdt
+  `demosaic/halfsize.comp`, under vkdt's default BSD-2-Clause license. The full
+  notice is in [licenses/vkdt-BSD-2-Clause.txt](licenses/vkdt-BSD-2-Clause.txt).
+  Source: [vkdt demosaic](https://github.com/hanatos/vkdt/tree/master/src/pipe/modules/demosaic).
+
 - DWI interpolation (equations 1–13, `post=0`) and GDWI are ported from Jed Smith's demosaic-rs `gdwi.rs`, `mdwi_gf.rs`, and
   `dwi.rs`. Green follows Wang & Jeon (2015), DOI 10.1109/LSP.2015.2458934;
   chroma follows Lu & Tan (2003), DOI 10.1109/TIP.2003.816004. Reference parity
@@ -16,21 +21,9 @@ disable publishing.
   The Vulkan port uses compensated f32 statistics and direct squared residual
   costs, with explicit intermediate rounding boundaries; interpolation parity
   tolerances and measured differences are documented in README.md.
-- MHC, RI and ARI equations are ported from Jed Smith's demosaic-rs
-  `mhc.rs`, `ri.rs`, `ari.rs`, `iri.rs`, `residual.rs` and `guided_filter.rs`
-  at revision `00cf31927529735d9f27b23fac46b3bfc892580b`.
-  MHC follows [Malvar, He & Cutler (2004)](https://www.microsoft.com/en-us/research/publication/high-quality-linear-interpolation-for-demosaicing-of-bayer-patterned-color-images/),
-  DOI 10.1109/ICASSP.2004.1326587, Fig. 2.
+- RI equations are ported from Jed Smith's demosaic-rs `ri.rs`, `residual.rs`
+  and `guided_filter.rs` at revision `00cf31927529735d9f27b23fac46b3bfc892580b`.
   RI follows Kiku et al. (ICIP 2013), DOI 10.1109/ICIP.2013.6738475.
-  The retained ARI green reconstruction follows Monno et al. (ICIP 2015),
-  DOI 10.1109/ICIP.2015.7351528, preserving the symmetric vertical red-mask
-  correction, unclamped values and epsilon `1e-4/255²` for floating RAW data.
-  The registered `ari` uses extended [Sensors 2017 ARI](https://pmc.ncbi.nlm.nih.gov/articles/PMC5751666/)
-  chroma, following Jin, Guo & Morel, IPOL 2021 Algorithms 9/10. It is
-  implemented from the papers and checked against the authors' MATLAB
-  implementation. The independent test oracle `crates/core/tests/reference/ari.py`
-  was cross-checked against the official IPOL source; its BSD-2-Clause notice
-  is retained in `crates/core/tests/reference/LICENSE-ipol.txt`.
 - Robertson isotemperature data comes from Robertson (1968), as tabulated by
   Wyszecki & Stiles (2000), table 1(3.11).
 - rawler v0.8.0 is LGPL-2.1; its license text is in

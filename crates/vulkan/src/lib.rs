@@ -1,10 +1,7 @@
-//! Vulkan DMOD (Bayer and X-Trans), MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
-mod ari;
-mod ari_green;
+//! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
 mod dmodx;
 mod laplacian;
 mod memory;
-mod mhc;
 mod mlri;
 mod output;
 mod postfilter;
@@ -64,8 +61,6 @@ pub(crate) struct DeviceState {
     pub workspace: workspace::Workspace,
     /// Pooled Laplacian solve buffers, counted as retained device storage.
     pub laplacian: Option<laplacian::Pool>,
-    /// The retained MHC frame.
-    pub mhc: Option<mhc::Frame>,
 }
 /// The device state as seen by the holder of the device lock: kernels share
 /// it through closures and each helper borrows it only for its own call.
@@ -82,11 +77,7 @@ impl DeviceState {
     }
     fn evict(&mut self, entry: Retained) {
         match entry {
-            // The MHC frame lives in the workspace's storage.
-            Retained::Workspace => {
-                self.workspace = workspace::Workspace::default();
-                self.mhc = None;
-            }
+            Retained::Workspace => self.workspace = workspace::Workspace::default(),
             Retained::Laplacian => self.laplacian = None,
         }
     }
@@ -481,21 +472,10 @@ impl VulkanBackend {
         }
         if matches!(
             kernel(algorithm),
-            Some(DeviceKernel::Mlri | DeviceKernel::Ri | DeviceKernel::Ari)
+            Some(DeviceKernel::Mlri | DeviceKernel::Ri)
         ) {
             mlri::MlriPipelines::validate_size(&self.device, bytes)?;
-            if kernel(algorithm) == Some(DeviceKernel::Ari) {
-                let padded = (size.width as u64 + 6) * (size.height as u64 + 6) * 16;
-                ensure!(
-                    padded <= u64::from(self.device.limits().max_storage_buffer_binding_size)
-                        && padded <= self.device.limits().max_buffer_size,
-                    "ARI extended rows exceed Vulkan storage limit"
-                );
-            }
-            if matches!(
-                kernel(algorithm),
-                Some(DeviceKernel::Ri | DeviceKernel::Ari)
-            ) {
+            if kernel(algorithm) == Some(DeviceKernel::Ri) {
                 let maximum = self.device.limits().max_compute_workgroups_per_dimension as usize;
                 ensure!(
                     size.width.div_ceil(2) <= maximum && size.height.div_ceil(2) <= maximum,
@@ -521,9 +501,6 @@ impl VulkanBackend {
             algorithm.name()
         );
         let size = input.size();
-        if kernel(algorithm) != Some(DeviceKernel::Mhc) {
-            state.borrow_mut().mhc = None;
-        }
         let bytes = self.validate_algorithm_size(size, algorithm)?;
         let retained = state.borrow().retained();
         let required = device_working_bytes(size, algorithm, self.profiling)?;
@@ -556,9 +533,6 @@ impl VulkanBackend {
                 .borrow_mut()
                 .workspace
                 .begin(&key, size.pixels(), extended_pixels, required);
-        if !reused && kernel(algorithm) == Some(DeviceKernel::Mhc) {
-            state.borrow_mut().mhc = None;
-        }
         self.publish(state);
         if self.profiling {
             *self.last_profile.lock().expect("profile lock") = None;
@@ -585,9 +559,6 @@ impl VulkanBackend {
                 color,
                 half,
             };
-            if kernel(algorithm) == Some(DeviceKernel::Mhc) {
-                return self.execute_mhc(state, input, bytes, tail);
-            }
             if kernel(algorithm) == Some(DeviceKernel::Dmodx) {
                 return self
                     .dmodx
@@ -600,16 +571,12 @@ impl VulkanBackend {
                     .get_or_init(|| mlri::MlriPipelines::new(&self.device))
                     .execute(state, self, input, bytes, tail);
             }
-            if matches!(
-                kernel(algorithm),
-                Some(DeviceKernel::Ri | DeviceKernel::Ari)
-            ) {
-                // Keep fast methods free of ARI shader compilation at startup.
-                let pipelines = self
+            if kernel(algorithm) == Some(DeviceKernel::Ri) {
+                // Keep fast methods free of RI shader compilation at startup.
+                return self
                     .residual
-                    .get_or_init(|| residual::ResidualPipelines::new(&self.device));
-                let ari = kernel(algorithm) == Some(DeviceKernel::Ari);
-                return pipelines.execute(state, self, input, bytes, ari, tail);
+                    .get_or_init(|| residual::ResidualPipelines::new(&self.device))
+                    .execute(state, self, input, bytes, tail);
             }
             let input_buffer = self.workspace_upload(
                 state,
@@ -750,23 +717,10 @@ impl VulkanBackend {
     fn read_rgb(
         &self,
         state: &crate::State,
-        encoder: wgpu::CommandEncoder,
-        planes: [&wgpu::Buffer; 3],
-        size: Size,
-        bytes: u64,
-        tail: Tail<'_>,
-    ) -> Result<Readback> {
-        self.read_rgb_buffer(state, encoder, planes, size, bytes, None, tail)
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn read_rgb_buffer(
-        &self,
-        state: &crate::State,
         mut encoder: wgpu::CommandEncoder,
         planes: [&wgpu::Buffer; 3],
         size: Size,
         bytes: u64,
-        cached: Option<&wgpu::Buffer>,
         tail: Tail<'_>,
     ) -> Result<Readback> {
         if let Some(filter) = tail.post {
@@ -792,15 +746,12 @@ impl VulkanBackend {
             .as_ref()
             .map_or(bytes * 3, |_| output::packed_bytes(size));
         let allocation = Instant::now();
-        let owned = cached.is_none().then(|| {
-            self.workspace_buffer(
-                state,
-                "RGB readback",
-                download,
-                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            )
-        });
-        let readback = cached.unwrap_or_else(|| owned.as_ref().unwrap());
+        let readback = &self.workspace_buffer(
+            state,
+            "RGB readback",
+            download,
+            wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        );
         let allocation_ms = allocation.elapsed().as_secs_f64() * 1000.;
         if self.profiling
             && let Some(frame) = self.profile_frame.lock().expect("profile lock").as_mut()
@@ -1468,7 +1419,7 @@ fn fallback_working_bytes(
 mod tests {
     use super::*;
     use vkraw_core::{
-        algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
+        algorithms::{DWI, GDWI, MLRI, RI},
         develop::DevelopOptions,
         encoding::ExrSettings,
         image::{BayerPattern, CfaKind},
@@ -1484,14 +1435,12 @@ mod tests {
         let sizes = [(1, 1), (241, 233), (6064, 4042)];
         type Bytes = [(usize, usize, usize); 3];
         #[rustfmt::skip]
-        let expected: [(&str, usize, Bytes); 7] = [
+        let expected: [(&str, usize, Bytes); 5] = [
             ("dmod", 9, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
             ("dwi", 6, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
             ("gdwi", 7, [(24, 68, 84), (1347672, 2021540, 2919988), (588256512, 882384800, 1274555808)]),
             ("mlri", 27, [(240, 2204, 2220), (13476720, 7863484, 8761932), (5882565120, 3431498384, 3823669392)]),
-            ("mhc", 2, [(16, 74, 90), (898448, 1909242, 2807690), (392171008, 833363432, 1225534440)]),
             ("ri", 28, [(240, 8340, 8356), (13476720, 7420404, 8318852), (5882565120, 3235419024, 3627590032)]),
-            ("ari", 320, [(400, 68860, 68876), (22461200, 13501980, 14400428), (9804275200, 5788470928, 6180641936)]),
         ];
         for (name, halo, bytes) in expected {
             let algorithm = vkraw_core::algorithms::lookup(name).unwrap();
@@ -1555,12 +1504,10 @@ mod tests {
                     .unwrap();
                 let held = gpu.lock_state();
                 let held = held.borrow();
-                let workspace: u64 = held.workspace.buffers.iter().map(wgpu::Buffer::size).sum();
-                let mhc = held.mhc.as_ref().map_or(0, mhc::Frame::bytes);
-                let allocated = (workspace + mhc) as usize;
+                let allocated: u64 = held.workspace.buffers.iter().map(wgpu::Buffer::size).sum();
+                let allocated = allocated as usize;
                 // Parameter uniforms may exceed the fixed allowance by a few
-                // bytes; MHC reserves 6 B/px for half output that the
-                // smaller half readback offsets.
+                // bytes; the half readback is smaller than the float one.
                 assert!(
                     allocated <= estimate + 128 && allocated * 5 >= estimate * 4,
                     "{} {sample_type:?}: allocated {allocated}, descriptor {estimate}",
@@ -1774,7 +1721,7 @@ mod tests {
         .unwrap();
         let original: Vec<_> = input.samples().iter().map(|v| v.to_bits()).collect();
         assert!(
-            auto.try_demosaic_with_transfer(&MHC, &input, &LOG)
+            auto.try_demosaic_with_transfer(&DWI, &input, &LOG)
                 .unwrap()
                 .is_none()
         );
@@ -1789,8 +1736,8 @@ mod tests {
             original
         );
         let encoded = transfer::encode_bayer(input, &LOG);
-        let expected = CpuBackend.demosaic(&MHC, &encoded).unwrap();
-        let actual = auto.demosaic(&MHC, &encoded).unwrap();
+        let expected = CpuBackend.demosaic(&DWI, &encoded).unwrap();
+        let actual = auto.demosaic(&DWI, &encoded).unwrap();
         for (a, b) in actual
             .planes()
             .iter()
@@ -1826,14 +1773,7 @@ mod tests {
             ..Default::default()
         };
         let limit = vkraw_core::memory::FALLBACK_BYTES;
-        for algorithm in [
-            &MHC as &dyn DemosaicAlgorithm,
-            &DWI,
-            &GDWI,
-            &MLRI,
-            &RI,
-            &ARI,
-        ] {
+        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
             for fallback in [false, true] {
                 let backend = ResidualAdmission { fallback };
                 // Demosaic/tiling admission only: RHI's size-only graph
@@ -1882,14 +1822,7 @@ mod tests {
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
         };
-        for algorithm in [
-            &MHC as &dyn DemosaicAlgorithm,
-            &DWI,
-            &GDWI,
-            &MLRI,
-            &RI,
-            &ARI,
-        ] {
+        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
             if !auto.gpu.as_ref().unwrap().supports(algorithm) {
                 assert!(
                     std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
@@ -1898,16 +1831,10 @@ mod tests {
                 );
                 continue;
             }
-            let adaptive = matches!(algorithm.name(), "ari");
-            let size = if adaptive {
-                Size::new(773, 11).unwrap()
-            } else {
-                Size::new(241, 233).unwrap()
-            };
+            let size = Size::new(241, 233).unwrap();
             // Each cap forces device tiles while leaving the wide-halo
             // algorithms tiles large enough to be efficient.
             let cap = match algorithm.name() {
-                "ari" => 2_250_000,
                 "mlri" | "ri" => 4 * 1024 * 1024,
                 _ => 1024 * 1024,
             };
@@ -1949,7 +1876,7 @@ mod tests {
                         transfer::decode_rgb(actual, curve),
                         transfer::decode_rgb(expected, curve),
                     );
-                    let tolerance = if matches!(algorithm.name(), "mlri" | "ari") {
+                    let tolerance = if algorithm.name() == "mlri" {
                         3e-4
                     } else {
                         1e-5
@@ -2038,23 +1965,22 @@ mod tests {
     }
     #[test]
     fn residual_admission_covers_fixed_buffers_and_each_sequential_fallback() {
-        for algorithm in [&RI as &dyn DemosaicAlgorithm, &ARI] {
-            for size in [Size::new(1, 1).unwrap(), Size::new(6064, 4042).unwrap()] {
-                let gpu = frame_working_bytes(size, algorithm, false).unwrap();
-                let cpu = CpuBackend.working_bytes(size, algorithm).unwrap();
-                let auto = fallback_working_bytes(size, algorithm, gpu).unwrap();
-                assert!(auto >= gpu && auto >= cpu);
-                assert!(gpu >= 16 * size.pixels() + 8192);
-                assert_eq!(
-                    frame_working_bytes(size, algorithm, true).unwrap(),
-                    gpu + profile::RESERVED_BYTES
-                );
-                if size.pixels() == 1 {
-                    assert_eq!(auto, gpu); // Fixed allocations dominate tiny frames.
-                } else {
-                    assert!(gpu < cpu);
-                    assert_eq!(auto, cpu);
-                }
+        let algorithm = &RI;
+        for size in [Size::new(1, 1).unwrap(), Size::new(6064, 4042).unwrap()] {
+            let gpu = frame_working_bytes(size, algorithm, false).unwrap();
+            let cpu = CpuBackend.working_bytes(size, algorithm).unwrap();
+            let auto = fallback_working_bytes(size, algorithm, gpu).unwrap();
+            assert!(auto >= gpu && auto >= cpu);
+            assert!(gpu >= 16 * size.pixels() + 8192);
+            assert_eq!(
+                frame_working_bytes(size, algorithm, true).unwrap(),
+                gpu + profile::RESERVED_BYTES
+            );
+            if size.pixels() == 1 {
+                assert_eq!(auto, gpu); // Fixed allocations dominate tiny frames.
+            } else {
+                assert!(gpu < cpu);
+                assert_eq!(auto, cpu);
             }
         }
     }
@@ -2072,22 +1998,21 @@ mod tests {
             disabled: AtomicBool::new(false),
         };
         let size = Size::new(6064, 4042).unwrap();
-        for algorithm in [&RI as &dyn DemosaicAlgorithm, &ARI] {
-            let gpu = auto.gpu.as_ref().unwrap();
-            let explicit = gpu.working_bytes(size, algorithm).unwrap();
-            assert_eq!(
-                explicit,
-                frame_working_bytes(size, algorithm, false).unwrap()
-            );
-            assert!(explicit < CpuBackend.working_bytes(size, algorithm).unwrap());
-            assert_eq!(
-                auto.working_bytes(size, algorithm).unwrap(),
-                CpuBackend.working_bytes(size, algorithm).unwrap()
-            );
-        }
+        let algorithm = &RI;
+        let gpu = auto.gpu.as_ref().unwrap();
+        let explicit = gpu.working_bytes(size, algorithm).unwrap();
+        assert_eq!(
+            explicit,
+            frame_working_bytes(size, algorithm, false).unwrap()
+        );
+        assert!(explicit < CpuBackend.working_bytes(size, algorithm).unwrap());
+        assert_eq!(
+            auto.working_bytes(size, algorithm).unwrap(),
+            CpuBackend.working_bytes(size, algorithm).unwrap()
+        );
     }
     #[test]
-    fn mhc_workspace_is_reused_and_released_before_incompatible_admission() {
+    fn benchmark_profile_reports_each_execution() {
         let gpu = match VulkanBackend::new_profiled() {
             Ok(g) => g,
             Err(e) => {
@@ -2095,12 +2020,6 @@ mod tests {
                 return;
             }
         };
-        for (w, h) in [(1, 1), (1, 2), (2, 1), (3, 5)] {
-            let tiny = Size::new(w, h).unwrap();
-            // Retained raw/RGB/readback plus fixed uniforms/dummy bindings,
-            // host raw/RGB and optional timestamp buffers fit admission.
-            assert!(gpu.working_bytes(tiny, &MHC).unwrap() >= 44 * tiny.pixels() + 24 + 64);
-        }
         let size = Size::new(27, 25).unwrap();
         for pattern in BayerPattern::ALL {
             let input = CfaImage::new(
@@ -2108,16 +2027,15 @@ mod tests {
                 pattern,
             )
             .unwrap();
-            let expected = CpuBackend.demosaic(&MHC, &input).unwrap();
-            let actual = gpu.demosaic(&MHC, &input).unwrap();
-            assert!(gpu.lock_state().borrow().mhc.is_some());
+            let expected = CpuBackend.demosaic(&DWI, &input).unwrap();
+            let actual = gpu.demosaic(&DWI, &input).unwrap();
             for (a, b) in actual
                 .planes()
                 .iter()
                 .flat_map(|p| p.data())
                 .zip(expected.planes().iter().flat_map(|p| p.data()))
             {
-                assert!((a - b).abs() < 1e-6);
+                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.));
             }
             let p = gpu.last_benchmark_profile().unwrap();
             assert!(p.total_ms > 0. && p.host_encode_submit_ms >= 0. && p.mapping_wait_ms >= 0.);
@@ -2134,14 +2052,6 @@ mod tests {
                     .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
             );
         }
-        gpu.working_bytes(size, &MHC).unwrap();
-        assert!(gpu.lock_state().borrow().mhc.is_some());
-        gpu.release_workspace();
-        assert!(gpu.lock_state().borrow().mhc.is_none());
-        let input = CfaImage::new(Plane::from_fn(size, |_, _| 0.4), BayerPattern::Rggb).unwrap();
-        gpu.demosaic(&MHC, &input).unwrap();
-        gpu.demosaic(&GDWI, &input).unwrap();
-        assert!(gpu.lock_state().borrow().mhc.is_none());
     }
     /// Each device kernel takes its own CFA kind only: DMOD's X-Trans form runs X-Trans
     /// mosaics on the device and declines Bayer ones, the Bayer kernels decline
@@ -2374,8 +2284,7 @@ mod tests {
             BayerPattern::Grbg,
         )
         .unwrap();
-        // ARI's 320-pixel halo exceeds this frame; it cannot tile here.
-        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
+        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
             let whole = gpu
                 .try_develop(algorithm, &input, &LOG, &color, ExrSampleType::Half)
                 .unwrap()
@@ -2429,14 +2338,7 @@ mod tests {
                 [0.04, -0.33, 1.29],
             ],
         };
-        for algorithm in [
-            &DWI as &dyn DemosaicAlgorithm,
-            &GDWI,
-            &MHC,
-            &MLRI,
-            &RI,
-            &ARI,
-        ] {
+        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
             if !gpu.supports(algorithm) {
                 continue;
             }
@@ -2484,14 +2386,7 @@ mod tests {
                 [0.04, -0.33, 1.29],
             ],
         };
-        for algorithm in [
-            &DWI as &dyn DemosaicAlgorithm,
-            &GDWI,
-            &MHC,
-            &MLRI,
-            &RI,
-            &ARI,
-        ] {
+        for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
             if !gpu.supports(algorithm) {
                 continue;
             }
@@ -2687,14 +2582,7 @@ mod tests {
                     return;
                 }
             };
-            for algorithm in [
-                &ARI as &dyn DemosaicAlgorithm,
-                &RI,
-                &MLRI,
-                &GDWI,
-                &DWI,
-                &MHC,
-            ] {
+            for algorithm in [&RI as &dyn DemosaicAlgorithm, &MLRI, &GDWI, &DWI] {
                 if !gpu.supports(algorithm) {
                     continue;
                 }
@@ -2744,7 +2632,7 @@ mod tests {
                 return;
             }
         };
-        if !gpu.supports(&ARI) {
+        if !gpu.supports(&RI) {
             return;
         }
         let size = Size::new(7, 9).unwrap();
@@ -2754,8 +2642,8 @@ mod tests {
                 BayerPattern::Gbrg,
             )
             .unwrap();
-            let actual = gpu.demosaic(&ARI, &input).unwrap();
-            let expected = CpuBackend.demosaic(&ARI, &input).unwrap();
+            let actual = gpu.demosaic(&RI, &input).unwrap();
+            let expected = CpuBackend.demosaic(&RI, &input).unwrap();
             for (a, b) in actual
                 .planes()
                 .iter()
@@ -2864,7 +2752,7 @@ mod tests {
         );
     }
     #[test]
-    fn ari_profiling_covers_all_stages_without_changing_output() {
+    fn ri_profiling_covers_all_stages_without_changing_output() {
         let gpu = match VulkanBackend::new_profiled() {
             Ok(gpu) => gpu,
             Err(error) => {
@@ -2875,10 +2763,10 @@ mod tests {
                 return;
             }
         };
-        if !gpu.supports(&ARI) {
+        if !gpu.supports(&RI) {
             assert!(
                 std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
-                "required ARI GPU unavailable"
+                "required RI GPU unavailable"
             );
             return;
         }
@@ -2888,8 +2776,8 @@ mod tests {
             BayerPattern::Grbg,
         )
         .unwrap();
-        let expected = CpuBackend.demosaic(&ARI, &input).unwrap();
-        let actual = gpu.demosaic(&ARI, &input).unwrap();
+        let expected = CpuBackend.demosaic(&RI, &input).unwrap();
+        let actual = gpu.demosaic(&RI, &input).unwrap();
         for (a, b) in actual
             .planes()
             .iter()
@@ -2899,9 +2787,11 @@ mod tests {
             assert!((a - b).abs() < 1e-4 * b.abs().max(1.));
         }
         let profile = gpu.last_benchmark_profile().unwrap();
-        assert_eq!(profile.stages.len(), 642);
+        // Two green directions of four filters and a difference pass, three
+        // green finishes, then two chroma filters and finishes.
+        assert_eq!(profile.stages.len(), 47);
         assert_eq!(profile.processed_pixels, size.pixels());
-        for phase in ["green/ri", "green/mlri", "diagonal/ri", "cardinal/mlri"] {
+        for phase in ["green/ri", "chroma/ri"] {
             assert!(profile.stages.iter().any(|s| s.name.starts_with(phase)));
         }
         if let Some(total) = profile.gpu_execution_ms {
@@ -2916,9 +2806,7 @@ mod tests {
         for (algorithm, limit) in [
             (&GDWI as &dyn DemosaicAlgorithm, 64),
             (&MLRI, 128),
-            (&MHC, 64),
             (&RI, 128),
-            (&ARI, 128),
         ] {
             let gpu = match pollster::block_on(VulkanBackend::initialize(Some(limit))) {
                 Ok(g) => g,

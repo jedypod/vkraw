@@ -29,7 +29,7 @@ def main():
     parser.add_argument("--baseline", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--algorithms", nargs="+", default=["gdwi", "ari"])
+    parser.add_argument("--algorithms", nargs="+", default=["gdwi", "ri"])
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--threads", type=int, default=32)
     parser.add_argument("--backend", choices=["cpu", "gpu"], default="gpu")

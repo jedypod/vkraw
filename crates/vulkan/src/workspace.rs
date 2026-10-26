@@ -22,8 +22,8 @@ impl Workspace {
         extended_pixels: usize,
         reserved: usize,
     ) -> bool {
-        // ARI's extended row arrays depend on aspect ratio too. A smaller
-        // frame can have larger padded rows despite a lower total reservation.
+        // Padded planes depend on aspect ratio too. A smaller frame can
+        // have larger padded rows despite a lower total reservation.
         let reuse = self.algorithm == algorithm
             && self.pixels >= pixels
             && self.extended_pixels >= extended_pixels

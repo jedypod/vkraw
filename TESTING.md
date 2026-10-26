@@ -70,7 +70,6 @@ No remote Actions run is required for local development.
 | --- | --- |
 | Core `dmod_reference`, `data/dmod-linear.csv`, `reference/generate_dmod.py`, `postfilter` unit tests, Vulkan `dmod` | DMOD against its float64 Python reference (diag on/off and the default post-filter; maximum error 7e-7), post-filter taps and Bayer-grid zero, CPU/GPU parity for every setting, tiled and half output |
 | Core `dwi_reference`, `gdwi_reference`, `mlri_reference`, `residual_reference` | Independent interpolation references, signed data and exact photosites |
-| Core `ari_reference`, `data/ari-linear.csv`, `reference/ari.py` | Extended Sensors 2017 ARI, adapted MATLAB/IPOL oracle, all Bayer phases, flat/near-flat/detail/HDR input; CPU maximum error 2e-5 |
 | Core `color_reference`, `color_processing` | Independent DNG matrix references, fused colour pixel equality and nonfinite rejection |
 | Core `highlight::gainmatch` unit tests, `gainmatch_pipeline` | Pointwise Nuke-kernel parity on uniform colour for all Bayer phases, gain orders and per-channel clipping; bit-identical unmasked samples; clipped white to the lead gain; borders/small sizes; invalid inputs; pre-demosaic stage metadata and scratch admission |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
@@ -103,7 +102,6 @@ cargo test -p vkraw-core --lib scheduling --release --locked
 cargo test -p vkraw-core --test metadata --test raw_export --release --locked
 cargo test -p vkraw --test cli --release --locked
 VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --lib --release --locked paired_flat_guide_statistics
-VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test parity --release --locked float32_ari_fine_lines
 ```
 
 Fixture/oracle source notices remain in the committed helpers and
@@ -114,22 +112,18 @@ black levels, colour calibration, orientation and EXIF fields.
 ## Profiling and camera batches
 
 ```sh
-cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- cpu /path/to/frame.DNG 5 32 log
-cargo run --release --locked -p vkraw-vulkan --example mhc_stages -- gpu /path/to/frame.DNG 5 32 log device
-cargo run --release --locked -p vkraw-vulkan --example benchmark -- ari /path/to/frame.DNG 5 --profile
+cargo run --release --locked -p vkraw-vulkan --example benchmark -- ri /path/to/frame.DNG 5 --profile
 ```
 
-Append `host` in `mhc_stages` to compare transfer placement. Calculation precision
-is fixed. GPU timestamps distinguish forward transfer, stencil, inverse transfer
-and readback. Mapping/wait includes GPU completion, so do not add it to GPU time.
-The benchmark reports cold and warm runs, host intervals, stages and allocation
+Calculation precision is fixed. Mapping/wait includes GPU completion, so do not
+add it to GPU time. The benchmark reports cold and warm runs, host intervals, stages and allocation
 reuse. `--gpu-only` compares repeated GPU output against its cold result, measuring
 determinism rather than CPU parity. `--dump /external/output.f32` retains planar
 scene-linear RGB before colour processing. Unsupported timestamp fields are `None`.
 
 `tests/benchmark_batch.py` compares repeated same-CLI baseline/candidate builds,
 records adapter, wall time, stage totals, peak RSS/admitted frames, and compares
-native-reader EXR pixels. Its default GPU algorithms are GDWI and ARI. Use builds
+native-reader EXR pixels. Its default GPU algorithms are GDWI and RI. Use builds
 with this CLI for both sides; archived pre-simplification binaries require their
 archived benchmark helper. Keep RAW footage, renders, reports and environments
 outside Git. Run measurements sequentially. Admission reservations are not RSS

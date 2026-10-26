@@ -1,5 +1,5 @@
-//! Stable, linear-time rectangular statistics for RI and ARI.
-//! Equations ported from Jed Smith's demosaic-rs guided_filter.rs and ari.rs.
+//! Stable, linear-time rectangular statistics for RI.
+//! Equations ported from Jed Smith's demosaic-rs guided_filter.rs.
 use crate::image::{Plane, Size, reflect};
 use rayon::prelude::*;
 /// Fit directly from banded window sums. No full-frame products or moment sums.

@@ -5,9 +5,7 @@ method has since been removed. Current highlight methods run on Bayer data, with
 a separate timer; see [HIGHLIGHTS.md](HIGHLIGHTS.md).
 
 
-Historical measurements: ARI here refers to the retired 2015 implementation.
-The current `ari` is the extended Sensors 2017 algorithm. The color optimization
-remains shared by every algorithm. Device-resident transfer has since been added;
+Historical measurements. The color optimization remains shared by every algorithm. Device-resident transfer has since been added;
 the discussion of a separate GPU pass records the pipeline at measurement time.
 
 The `color` timer covered white balance, RGB highlight reconstruction,
@@ -25,7 +23,7 @@ includes the inverse transfer; GPU transfer work is still charged to `demosaic`.
 ## Measured cost and retained changes
 
 AMD EPYC 7302P, 32 Rayon workers, release mode, the same retained scene-linear
-ARI outputs used in the demosaic audit. Camera metadata supplies as-shot gains
+demosaiced outputs used in the demosaic audit. Camera metadata supplies as-shot gains
 and clipping, with EGamut 2 output and the then-default RGB highlight method. Matrix preparation,
 input/reset copying, metadata and EXR encoding are outside this isolated timer.
 Each value below is the median of five warm repetitions, in two rounds.
@@ -62,7 +60,7 @@ combinations and clipping transitions. They also cover custom image-wide
 highlight fallback and nonfinite values late in every plane. Existing highlight
 golden pixels and FP64 NumPy matrix fixtures passed unchanged.
 
-A separate end-to-end CLI check on `alley-east-van.dng` (24.5 MP, Vulkan ARI,
+A separate end-to-end CLI check on `alley-east-van.dng` (24.5 MP, Vulkan demosaic,
 32 workers, 16 GiB host limit, EGamut 2, default WB/highlights, float PIZ EXR) measured
 **111.128 ms before and 20.326 ms after** for the reported color stage. Native
 OpenEXR comparison confirmed bit-identical FP32 pixels, identical metadata and

@@ -21,7 +21,7 @@ pub struct TileCost {
 }
 
 impl TileCost {
-    /// Host threads. Measured at 24.5 MP across MHC, DWI, GDWI, MLRI and RI
+    /// Host threads. Measured at 24.5 MP across DWI, GDWI, MLRI and RI
     /// with 16 threads: one tile cost 8k–82k pixels of each algorithm's
     /// throughput, highest where small tiles parallelize poorly.
     pub const CPU: Self = Self {

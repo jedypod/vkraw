@@ -867,8 +867,30 @@ impl std::error::Error for TransferUnavailable {}
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
-    use crate::algorithms::ARI;
+    use crate::backend::{DemosaicAlgorithm, Descriptor};
+    use crate::image::CfaKind;
     use crate::transfer::DemosaicTransfer;
+    /// A wide-halo algorithm, so efficient tiles are much larger than the halo.
+    struct WideHalo;
+    static WIDE: WideHalo = WideHalo;
+    impl DemosaicAlgorithm for WideHalo {
+        fn name(&self) -> &'static str {
+            "wide-halo"
+        }
+        fn descriptor(&self) -> Descriptor {
+            Descriptor {
+                halo: Some(320),
+                scratch_bytes_per_pixel: 384,
+                cfa: CfaKind::Bayer,
+                device: None,
+                downsample: 1,
+                linear: false,
+            }
+        }
+        fn run_cpu(&self, _: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+            unreachable!("geometry only")
+        }
+    }
     struct DeviceLimit;
     impl ComputeBackend for DeviceLimit {
         fn name(&self) -> &'static str {
@@ -896,7 +918,7 @@ mod geometry_tests {
     fn constrained_tiles_exceed_2048_and_reduce_halo_work() {
         let size = Size::new(6064, 4042).unwrap();
         let limited = MemoryLimitedBackend::new(&DeviceLimit, 4 * 1024 * 1024 * 1024);
-        let Plan::Tiles(layout, ..) = limited.plan(size, &ARI, false, Route::Generic).unwrap()
+        let Plan::Tiles(layout, ..) = limited.plan(size, &WIDE, false, Route::Generic).unwrap()
         else {
             panic!("device cap requires tiles")
         };
@@ -905,7 +927,7 @@ mod geometry_tests {
         let old = TileLayout::new(
             size,
             Size::new(2048, 2048).unwrap(),
-            ARI.tiling_radius().unwrap(),
+            WIDE.tiling_radius().unwrap(),
         )
         .unwrap();
         assert!(layout.processed_pixels() < old.processed_pixels());
@@ -915,33 +937,33 @@ mod geometry_tests {
     fn workspace_too_small_for_efficient_tiles_is_not_tiled() {
         let size = Size::new(6064, 4042).unwrap();
         let host = size.pixels() * 16;
-        let source = |side: usize| DeviceLimit.working_bytes(Size::new(side, side).unwrap(), &ARI);
-        // Room for ~100-pixel sources only, against ARI's 320-pixel halo:
+        let source = |side: usize| DeviceLimit.working_bytes(Size::new(side, side).unwrap(), &WIDE);
+        // Room for ~100-pixel sources only, against a 320-pixel halo:
         // many times the halo work and thousands of dispatches. Admission
         // must see the frame as too large, needing its smallest efficient
         // tiles rather than the untiled frame.
         let tiny = MemoryLimitedBackend::new(&DeviceLimit, host + source(100).unwrap());
-        let Plan::Tiles(floor, needed, _) = tiny.plan(size, &ARI, false, Route::Generic).unwrap()
+        let Plan::Tiles(floor, needed, _) = tiny.plan(size, &WIDE, false, Route::Generic).unwrap()
         else {
             panic!("report the smallest efficient tiles")
         };
         assert!(floor.is_efficient(TileCost::CPU));
         assert!(needed > tiny.workspace_limit);
-        assert!(needed < DeviceLimit.working_bytes(size, &ARI).unwrap());
-        assert_eq!(tiny.working_bytes(size, &ARI).unwrap(), needed);
+        assert!(needed < DeviceLimit.working_bytes(size, &WIDE).unwrap());
+        assert_eq!(tiny.working_bytes(size, &WIDE).unwrap(), needed);
         let input = CfaImage::new(
             Plane::new(size, vec![0.5; size.pixels()]).unwrap(),
             crate::image::BayerPattern::Rggb,
         )
         .unwrap();
-        assert!(tiny.demosaic(&ARI, &input).is_err());
+        assert!(tiny.demosaic(&WIDE, &input).is_err());
         // The reported floor is sufficient on its own.
         let floor = MemoryLimitedBackend::new(&DeviceLimit, needed);
         assert!(
-            matches!(floor.plan(size, &ARI, false, Route::Generic).unwrap(), Plan::Tiles(_, bytes, _) if bytes <= needed)
+            matches!(floor.plan(size, &WIDE, false, Route::Generic).unwrap(), Plan::Tiles(_, bytes, _) if bytes <= needed)
         );
         let roomy = MemoryLimitedBackend::new(&DeviceLimit, host + source(3400).unwrap());
-        let Plan::Tiles(layout, bytes, _) = roomy.plan(size, &ARI, false, Route::Generic).unwrap()
+        let Plan::Tiles(layout, bytes, _) = roomy.plan(size, &WIDE, false, Route::Generic).unwrap()
         else {
             panic!("efficient tiles fit")
         };

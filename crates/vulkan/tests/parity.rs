@@ -1,5 +1,5 @@
 use vkraw_core::{
-    algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
+    algorithms::{DWI, GDWI, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerPattern, CfaImage, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
@@ -13,7 +13,7 @@ fn cpu_fallback_without_adapter() {
 }
 
 #[test]
-fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
+fn dwi_device_transfer_matches_cpu_precision_and_tiled_output() {
     let base = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
@@ -21,10 +21,10 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
             return;
         }
     };
-    eprintln!("MHC device transfer on {}", base.adapter_name());
+    eprintln!("DWI device transfer on {}", base.adapter_name());
     {
         let gpu = VulkanBackend::new().unwrap();
-        assert!(gpu.supports(&MHC));
+        assert!(gpu.supports(&DWI));
         for pattern in BayerPattern::ALL {
             for (w, h) in [(2, 2), (5, 7), (137, 133)] {
                 let size = Size::new(w, h).unwrap();
@@ -46,9 +46,9 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                         curve,
                     );
                     let expected =
-                        transfer::decode_rgb(CpuBackend.demosaic(&MHC, &encoded).unwrap(), curve);
+                        transfer::decode_rgb(CpuBackend.demosaic(&DWI, &encoded).unwrap(), curve);
                     let actual = gpu
-                        .try_demosaic_with_transfer(&MHC, &input, curve)
+                        .try_demosaic_with_transfer(&DWI, &input, curve)
                         .unwrap()
                         .unwrap();
                     for y in 0..h {
@@ -71,14 +71,14 @@ fn mhc_device_transfer_matches_cpu_precision_and_tiled_output() {
                     if w == 137 {
                         let limited = VulkanBackend::new()
                             .unwrap()
-                            .with_memory_limit(30000)
+                            .with_memory_limit(400_000)
                             .unwrap();
                         let limited = vkraw_core::tiling::MemoryLimitedBackend::new(
                             &limited,
-                            gpu.working_bytes(size, &MHC).unwrap(),
+                            gpu.working_bytes(size, &DWI).unwrap(),
                         );
                         let tiled = limited
-                            .try_demosaic_with_transfer(&MHC, &input, curve)
+                            .try_demosaic_with_transfer(&DWI, &input, curve)
                             .unwrap()
                             .unwrap();
                         for (a, b) in actual
@@ -123,14 +123,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
             }
         }
     }
-    for algorithm in [
-        &MHC as &dyn DemosaicAlgorithm,
-        &DWI,
-        &GDWI,
-        &MLRI,
-        &RI,
-        &ARI,
-    ] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
         assert!(gpu.supports_transfer(algorithm, &LOG));
         for pattern in BayerPattern::ALL {
             let size = Size::new(35, 31).unwrap();
@@ -182,12 +175,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                     }
                 }
                 if pattern == BayerPattern::Rggb {
-                    let adaptive = matches!(algorithm.name(), "ari");
-                    let size = if adaptive {
-                        Size::new(773, 11).unwrap()
-                    } else {
-                        Size::new(157, 151).unwrap()
-                    };
+                    let size = Size::new(157, 151).unwrap();
                     let input = CfaImage::new(
                         Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 40. - 0.2),
                         pattern,
@@ -199,11 +187,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                         .unwrap();
                     let layout = vkraw_core::tiling::TileLayout::new(
                         size,
-                        if adaptive {
-                            Size::new(387, 7).unwrap()
-                        } else {
-                            Size::new(79, 77).unwrap()
-                        },
+                        Size::new(79, 77).unwrap(),
                         algorithm.tiling_radius().unwrap(),
                     )
                     .unwrap();
@@ -241,7 +225,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
 }
 
 #[test]
-fn mhc_large_download_preserves_pixels_across_worker_counts() {
+fn large_download_preserves_pixels_across_worker_counts() {
     let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
@@ -264,14 +248,14 @@ fn mhc_large_download_preserves_pixels_across_worker_counts() {
             .unwrap(),
             &LOG,
         );
-        let cpu = CpuBackend.demosaic(&MHC, &input).unwrap();
+        let cpu = CpuBackend.demosaic(&DWI, &input).unwrap();
         let mut reference = None;
         for threads in [1, 4] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            let actual = pool.install(|| gpu.demosaic(&MHC, &input)).unwrap();
+            let actual = pool.install(|| gpu.demosaic(&DWI, &input)).unwrap();
             for ((actual, expected), channel) in actual.planes().iter().zip(cpu.planes()).zip(0..) {
                 for (i, (&a, &b)) in actual.data().iter().zip(expected.data()).enumerate() {
                     assert!((a - b).abs() < 1e-5 * b.abs().max(1.));
@@ -312,14 +296,7 @@ fn parity() {
     };
     eprintln!("Testing {}", gpu.adapter_name());
     let mut max = 0f32;
-    for algorithm in [
-        &DWI as &dyn DemosaicAlgorithm,
-        &GDWI,
-        &MLRI,
-        &MHC,
-        &RI,
-        &ARI,
-    ] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
         if !gpu.supports(algorithm) {
             assert!(
                 std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
@@ -393,7 +370,7 @@ fn stress() {
         }
     };
     let size = Size::new(43, 39).unwrap();
-    for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &MHC, &RI, &ARI] {
+    for algorithm in [&MLRI as &dyn DemosaicAlgorithm, &RI] {
         if !gpu.supports(algorithm) {
             assert!(
                 std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
@@ -453,93 +430,6 @@ fn stress() {
                 );
                 if kind == 0 || kind == 2 {
                     assert!(max_scaled < 0.003);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn float32_ari_fine_lines_match_cpu_with_host_and_device_transfer() {
-    let gpu = match VulkanBackend::new_profiled() {
-        Ok(gpu) => gpu,
-        Err(error) => {
-            assert!(
-                std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
-                "{error:#}"
-            );
-            return;
-        }
-    };
-    eprintln!("Fine-line regression on {}", gpu.adapter_name());
-    for (w, h) in [(128, 96), (129, 97)] {
-        let size = Size::new(w, h).unwrap();
-        for pattern in BayerPattern::ALL {
-            for shallow in [false, true] {
-                let samples: Vec<_> = (0..size.pixels())
-                    .map(|i| {
-                        let (x, y) = ((i % w) as f64, (i / w) as f64);
-                        let coverage = if shallow {
-                            (1.2 - (y - (30. + 0.13 * x)).abs()).clamp(0., 1.)
-                        } else {
-                            (1.3 - (x - (35. + 0.31 * y)).abs()).clamp(0., 1.)
-                        };
-                        (0.03 + 0.77 * coverage) as f32
-                    })
-                    .collect();
-                for curve in [&LINEAR as &dyn DemosaicTransfer, &LOG] {
-                    let input =
-                        CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap();
-                    let encoded = transfer::encode_bayer(
-                        CfaImage::new(Plane::new(size, samples.clone()).unwrap(), pattern).unwrap(),
-                        curve,
-                    );
-                    for algorithm in [&ARI as &dyn DemosaicAlgorithm] {
-                        let expected = transfer::decode_rgb(
-                            CpuBackend.demosaic(algorithm, &encoded).unwrap(),
-                            curve,
-                        );
-                        let host =
-                            transfer::decode_rgb(gpu.demosaic(algorithm, &encoded).unwrap(), curve);
-                        let device = gpu
-                            .try_demosaic_with_transfer(algorithm, &input, curve)
-                            .unwrap()
-                            .unwrap();
-                        for (path, output) in [("host", host), ("device", device)] {
-                            let mut maximum = 0_f32;
-                            let mut squared = 0_f64;
-                            for y in 0..h {
-                                for x in 0..w {
-                                    for (a, b) in
-                                        output.get(x, y).into_iter().zip(expected.get(x, y))
-                                    {
-                                        assert!(a.is_finite());
-                                        maximum = maximum.max((a - b).abs());
-                                        squared += f64::from(a - b).powi(2);
-                                    }
-                                    let measured = samples[y * w + x];
-                                    assert!(
-                                        (output.get(x, y)[pattern.channel(x, y)] - measured).abs()
-                                            < 1e-6
-                                    );
-                                }
-                            }
-                            let rms = (squared / (size.pixels() * 3) as f64).sqrt();
-                            eprintln!(
-                                "{} {pattern:?} {w}x{h} shallow={shallow} {} {path}: max={maximum}, RMS={rms}",
-                                algorithm.name(),
-                                curve.name()
-                            );
-                            // The previous scalar/contracted paths reached 0.038
-                            // despite passing the broad whole-image RMS gates.
-                            assert!(
-                                maximum < 1e-5 && rms < 1e-6,
-                                "{} {pattern:?} {} {path}: max={maximum}, RMS={rms}",
-                                algorithm.name(),
-                                curve.name()
-                            );
-                        }
-                    }
                 }
             }
         }

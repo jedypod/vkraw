@@ -826,7 +826,7 @@ fn develop_frame(
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
-    cancel: &Arc<AtomicBool>,
+    cancel: &AtomicBool,
     priority: Priority,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<develop::DevelopedFrame> {
@@ -856,18 +856,16 @@ fn develop_frame(
         half_tiles,
         transfer: options.cfa.is_none().then_some(transfer),
     };
-    let developed = shared.pool().install(|| {
-        crate::cancel::scope(cancel, || match (frame, highlights) {
-            (raw::Decoded::Cfa(frame), Some(highlights)) => develop::develop_prepared(
-                frame,
-                options,
-                &limited,
-                resources.settings.sample_type,
-                highlights,
-            ),
-            (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options),
-            (raw::Decoded::Cfa(_), None) => unreachable!("Bayer highlights"),
-        })
+    let developed = shared.pool().install(|| match (frame, highlights) {
+        (raw::Decoded::Cfa(frame), Some(highlights)) => develop::develop_prepared(
+            frame,
+            options,
+            &limited,
+            resources.settings.sample_type,
+            highlights,
+        ),
+        (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options),
+        (raw::Decoded::Cfa(_), None) => unreachable!("Bayer highlights"),
     });
     budget.retain_cache(backend.cached_workspace_bytes(), || {
         backend.release_workspace()

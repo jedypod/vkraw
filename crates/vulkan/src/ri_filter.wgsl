@@ -1,8 +1,8 @@
 // RI (ICIP 2013): specialized four-moment, unweighted guided filter.
 // Separable compensated moments; 16 bytes/pixel maximum per binding.
 struct Params { width:u32,height:u32,red_x:u32,red_y:u32,
-    ari:u32,chroma:u32,direction:u32,color:u32,
-    target_green:u32,rx:u32,ry:u32,lap:u32 }
+    pad0:u32,chroma:u32,direction:u32,color:u32,
+    target_green:u32,rx:u32,ry:u32,pad1:u32 }
 @group(0) @binding(0) var<storage,read> mosaic:array<f32>;
 @group(0) @binding(1) var<storage,read_write> state:array<vec2<f32>>;
 @group(0) @binding(2) var<storage,read_write> row0:array<vec4<f32>>;

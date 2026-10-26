@@ -1,4 +1,4 @@
-//! cargo run --release -p vkraw-vulkan --example benchmark -- mhc,mlri synthetic 5 --profile
+//! cargo run --release -p vkraw-vulkan --example benchmark -- dwi,mlri synthetic 5 --profile
 use std::{path::Path, time::Instant};
 use vkraw_core::{
     algorithms,
@@ -11,7 +11,7 @@ use vkraw_vulkan::VulkanBackend;
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let names = args.first().map_or("mhc", String::as_str);
+    let names = args.first().map_or("dwi", String::as_str);
     let source = args.get(1).map_or("synthetic", String::as_str);
     let repeats = args.get(2).map_or(Ok(5), |v| v.parse::<usize>())?;
     anyhow::ensure!(repeats > 0, "repeats must be positive");

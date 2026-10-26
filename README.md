@@ -245,21 +245,15 @@ strength, default 0.2).
 | `dmod` (default) | Demodulation of the colour difference with a blend of four sides and four diagonals (`-a dmod:diag=0` turns the diagonals off); this project's method |
 | `dwi` | Lu–Tan directional interpolation, without median post-processing |
 | `gdwi` | Wang–Jeon gradient directional interpolation |
-| `mhc` | Malvar–He–Cutler fixed 5×5 stencil |
 | `ri` | Residual interpolation, ICIP 2013 |
 | `mlri` | Weighted minimized-Laplacian residual interpolation, TIP 2016 MLRI2 |
-| `ari` | Extended adaptive residual interpolation, Sensors 2017, previously named ARI2 |
-
-`ari` uses eleven adaptive green iterations followed by two diagonal and two
-axial chroma refinements. Its [implementation notes](docs/ARI.md) document the
-floating-RAW adaptations and upstream attribution.
 
 The [algorithm guide](docs/ALGORITHMS.md) is a beginner's introduction with
 approaches, advantages, limitations, paper authors and source links.
 
 `--backend auto` selects GPU when available and falls back to CPU after device
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
-uses CPU. All six algorithms support bounded halo tiling. GPU processing uses
+uses CPU. All seven algorithms support bounded halo tiling. GPU processing uses
 one Bayer upload and one RGB readback per frame or tile. GPU transfers share
 that submission. With a Bayer highlight method or none, white balance and gamut
 conversion are a fixed epilogue of GPU development, whole frame or tile, half or
