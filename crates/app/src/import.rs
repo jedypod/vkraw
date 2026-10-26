@@ -56,6 +56,9 @@ pub struct ImportSummary {
 }
 
 const PROBE_THREADS: usize = 4;
+// Make frames available and observe cancellation without waiting for a whole
+// sequence to finish validation, while amortizing probe thread creation.
+const PROBE_BATCH: usize = 16;
 struct Scan<'a> {
     cancel: &'a AtomicBool,
     emit: &'a mut dyn FnMut(ImportEvent),
@@ -80,6 +83,18 @@ impl Scan<'_> {
     }
     /// Probe and commit files, preserving their order.
     fn commit(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            self.commit_batch(&[]);
+            return;
+        }
+        for batch in files.chunks(PROBE_BATCH) {
+            if self.cancelled() {
+                break;
+            }
+            self.commit_batch(batch);
+        }
+    }
+    fn commit_batch(&mut self, files: &[PathBuf]) {
         let probe = self.probe;
         let one = |path: PathBuf| {
             let located = located(&path);
@@ -403,6 +418,50 @@ mod tests {
             .flatten()
             .collect()
     }
+    #[test]
+    fn large_folder_commits_before_all_probes_and_cancels_between_batches() {
+        use std::sync::atomic::AtomicUsize;
+        let directory = tempfile::tempdir().unwrap();
+        for index in 0..40 {
+            file(directory.path(), &format!("frame_{index:04}.dng"));
+        }
+        let cancel = AtomicBool::new(false);
+        let probed = AtomicUsize::new(0);
+        let mut admitted = Vec::new();
+        let summary = scan(
+            &[directory.path().to_owned()],
+            &cancel,
+            &|_| {
+                probed.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            &mut |event| {
+                if let ImportEvent::Frames(frames) = event {
+                    assert!(
+                        probed.load(Ordering::Relaxed) < 40,
+                        "whole folder probed before first admission"
+                    );
+                    admitted.extend(frames);
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert!(summary.cancelled);
+        assert_eq!(summary.found, admitted.len());
+        assert_eq!(probed.load(Ordering::Relaxed), admitted.len());
+        assert!(!admitted.is_empty());
+        assert!(
+            admitted
+                .windows(2)
+                .all(|pair| pair[0].located < pair[1].located)
+        );
+        let (events, complete) = run(&[directory.path().to_owned()]);
+        let all = frames(&events);
+        assert_eq!(complete.found, 40);
+        assert!(!complete.cancelled);
+        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
     #[test]
     fn mixed_imports_probe_and_report_without_losing_valid_frames() {
         let d = tempfile::tempdir().unwrap();
