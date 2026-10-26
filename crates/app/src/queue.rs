@@ -8,7 +8,7 @@
 //! Removing a frame only removes it from the queue; source files are never
 //! modified by this module.
 use crate::{
-    discovery::DiscoveredInput,
+    discovery::{DiscoveredInput, relative_output},
     naming::natural_path,
     sequence::{self, Sequence},
 };
@@ -408,20 +408,14 @@ impl Queue {
     pub fn input(&self, id: FrameId) -> Option<DiscoveredInput> {
         let frame = self.frames.get(&id)?;
         let root = frame.root.and_then(|r| self.root(r));
-        let mut relative = match root {
-            Some(root) => PathBuf::from(&root.namespace).join(
-                frame
-                    .located
-                    .strip_prefix(&root.path)
-                    .unwrap_or(Path::new(frame.located.file_name()?)),
-            ),
-            None => PathBuf::from(frame.located.file_name()?),
-        };
-        relative.set_extension("exr");
+        let name = Path::new(frame.located.file_name()?);
+        let inside = root.map_or(name, |r| {
+            frame.located.strip_prefix(&r.path).unwrap_or(name)
+        });
         Some(DiscoveredInput {
             located: frame.located.clone(),
             path: frame.path.clone(),
-            relative_output: relative,
+            relative_output: relative_output(root.map(|r| r.namespace.as_os_str()), inside),
             root: root.map(|r| r.path.clone()),
             namespace: root.map(|r| r.namespace.clone()),
         })

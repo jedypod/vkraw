@@ -8,7 +8,10 @@
 //! cannot recurse forever. A failure in one folder does not discard others.
 //! Files with a recognized extension are probed by the decoder before they
 //! are added; a recognized extension alone does not admit a frame.
-use crate::{discovery, queue::Candidate};
+use crate::{
+    discovery::{self, EntryKind, entry_kind, located},
+    queue::Candidate,
+};
 use std::{
     collections::HashSet,
     ffi::OsString,
@@ -184,38 +187,12 @@ impl Scan<'_> {
                     }
                 };
                 let path = entry.path();
-                let kind = match entry.file_type() {
-                    Ok(kind) => kind,
-                    Err(e) => {
-                        self.error(&path, format!("read file type: {e}"));
-                        continue;
-                    }
-                };
-                let metadata = if kind.is_symlink() {
-                    match fs::metadata(&path) {
-                        Ok(m) if m.is_dir() => {
-                            self.summary.skipped_links += 1;
-                            continue;
-                        }
-                        Ok(m) => m,
-                        Err(e) => {
-                            self.error(&path, format!("read link: {e}"));
-                            continue;
-                        }
-                    }
-                } else {
-                    match entry.metadata() {
-                        Ok(m) => m,
-                        Err(e) => {
-                            self.error(&path, format!("read metadata: {e}"));
-                            continue;
-                        }
-                    }
-                };
-                if metadata.is_dir() {
-                    folders.push(path);
-                } else if metadata.is_file() && discovery::supported(&path) {
-                    files.push(path);
+                match entry_kind(&entry) {
+                    Ok(EntryKind::Directory) => folders.push(path),
+                    Ok(EntryKind::File) if discovery::supported(&path) => files.push(path),
+                    Ok(EntryKind::DirectoryLink) => self.summary.skipped_links += 1,
+                    Ok(_) => {}
+                    Err(e) => self.error(&path, format!("read metadata: {e}")),
                 }
             }
             files.sort_by(|a, b| crate::naming::natural_path(a, b));
@@ -225,16 +202,6 @@ impl Scan<'_> {
             stack.extend(folders);
         }
     }
-}
-fn located(path: &Path) -> std::io::Result<PathBuf> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
-        _ => PathBuf::from("."),
-    };
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("input has no filename"))?;
-    Ok(parent.canonicalize()?.join(name))
 }
 /// Decoder validation used for imports, and the sensor's CFA kind: metadata
 /// only.
@@ -323,18 +290,26 @@ pub(crate) fn scan_glob(
                     });
                 }
             }
-            let frames: Vec<_> = inputs
+            let mut frames = Vec::new();
+            for input in inputs
                 .into_iter()
                 .take_while(|_| !cancel.load(Ordering::Relaxed))
-                .filter_map(|input| {
-                    let located = located(&input.path).ok()?;
-                    Some(Candidate {
+            {
+                match located(&input.path) {
+                    Ok(located) => frames.push(Candidate {
                         path: input.path,
                         located,
                         cfa: None,
-                    })
-                })
-                .collect();
+                    }),
+                    Err(e) => {
+                        summary.errors += 1;
+                        emit(ImportEvent::Error {
+                            path: input.path,
+                            message: format!("read input: {e}"),
+                        });
+                    }
+                }
+            }
             summary.found = frames.len();
             emit(ImportEvent::Frames(frames));
         }
