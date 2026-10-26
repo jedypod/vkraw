@@ -6,7 +6,7 @@
 //! taps, floors in 0..1 units, epsilon 1e-13, reflected borders and no clamps.
 use super::{
     mlri_filter::{Laplacian, weighted_minimized_laplacian_filter},
-    mlri_residual::{self, Direction},
+    mlri_residual::{self, Direction, Mask},
 };
 use crate::{
     backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
@@ -16,7 +16,7 @@ use anyhow::Result;
 pub struct Mlri;
 pub static MLRI: Mlri = Mlri;
 
-fn filter(guide: &Plane, samples: &Plane, mask: &Plane, kind: Laplacian, radius: usize) -> Plane {
+fn filter(guide: &Plane, samples: &Plane, mask: Mask, kind: Laplacian, radius: usize) -> Plane {
     weighted_minimized_laplacian_filter(
         guide,
         samples,

@@ -1,5 +1,6 @@
 //! Stable, linear-time rectangular statistics for RI.
 //! Equations ported from Jed Smith's demosaic-rs guided_filter.rs.
+use super::mlri_residual::Mask;
 use crate::image::{Plane, Size, reflect};
 use rayon::prelude::*;
 /// Fit directly from banded window sums. No full-frame products or moment sums.
@@ -89,7 +90,7 @@ pub(super) fn window_reduce<const N: usize, T: Send + Sync + Default + Clone>(
 pub(super) fn rect_guided_filter(
     guide: &Plane,
     input: &Plane,
-    mask: &Plane,
+    mask: Mask,
     rx: usize,
     ry: usize,
     min_var: f32,

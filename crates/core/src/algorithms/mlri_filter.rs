@@ -1,6 +1,7 @@
 //! Weighted minimized-Laplacian filter, ported from Jed Smith's demosaic-rs guided_filter.rs.
 //! Kiku et al., TIP 2016, equations 6–10. Rebased f64 running moment sums,
 //! banded storage and f32 model averaging match the supplied reference.
+use super::mlri_residual::Mask;
 use crate::image::{Plane, Size, reflect};
 use rayon::prelude::*;
 /// The weighted minimised-Laplacian guided filter exactly as Kiku et al.'s
@@ -25,7 +26,7 @@ use rayon::prelude::*;
 pub fn weighted_minimized_laplacian_filter(
     guide: &Plane,
     input: &Plane,
-    mask: &Plane,
+    mask: Mask,
     kind: Laplacian,
     radius: usize,
     eps: f64,
@@ -34,9 +35,8 @@ pub fn weighted_minimized_laplacian_filter(
 ) -> Plane {
     let (width, height) = (guide.size().width, guide.size().height);
     assert!(
-        (width, height) == (input.size().width, input.size().height)
-            && (width, height) == (mask.size().width, mask.size().height),
-        "guide, input and mask sizes differ"
+        (width, height) == (input.size().width, input.size().height),
+        "guide and input sizes differ"
     );
     let masked = |plane: &Plane| {
         Plane::from_fn(Size { width, height }, |x, y| {

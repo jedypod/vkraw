@@ -1,6 +1,6 @@
 //! Residual-interpolation/GBTF stages, ported from Jed Smith's demosaic-rs residual.rs.
 use super::mlri_filter::{Laplacian, box_sum};
-use crate::image::{CfaImage, Interpolation, Plane, Size};
+use crate::image::{CfaImage, CfaPattern, Interpolation, Plane, Size, Window};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Direction {
     Horizontal,
@@ -27,10 +27,45 @@ impl Direction {
     }
 }
 
+/// The photosites a guided filter fits: those of `channel` or, with `line` a
+/// direction's step, the greens whose line along it carries `channel`.
+#[derive(Clone, Copy)]
+pub(super) struct Mask {
+    pattern: CfaPattern,
+    channel: usize,
+    line: Option<(isize, isize)>,
+}
+impl Mask {
+    pub(super) fn contains(self, x: usize, y: usize) -> bool {
+        match self.line {
+            None => self.pattern.channel(x, y) == self.channel,
+            Some((sx, sy)) => {
+                self.pattern.channel(x, y) == 1
+                    && self.pattern.channel(x + sx as usize, y + sy as usize) == self.channel
+            }
+        }
+    }
+    /// 1 inside and 0 outside: the factor the filters weight samples by.
+    pub(super) fn get(self, x: usize, y: usize) -> f32 {
+        if self.contains(x, y) { 1.0 } else { 0.0 }
+    }
+}
+
+/// `value` inside `mask`, 0 elsewhere.
+fn masked(size: Size, mask: Mask, value: impl Fn(usize, usize) -> f32 + Sync) -> Plane {
+    Plane::from_fn(size, |x, y| {
+        if mask.contains(x, y) {
+            value(x, y)
+        } else {
+            0.0
+        }
+    })
+}
+
 /// A guided filter for sparse samples: `(guide, samples, mask, direction)` →
-/// the tentative estimate everywhere. `samples` is 0 where `mask` is 0.
+/// the tentative estimate everywhere. `samples` is 0 outside `mask`.
 pub(super) type DirectionalFilter<'a> =
-    &'a (dyn Fn(&Plane, &Plane, &Plane, Direction) -> Plane + Sync);
+    &'a (dyn Fn(&Plane, &Plane, Mask, Direction) -> Plane + Sync);
 
 /// The colour differences `G − k·R` (`G − k·B`) along one direction at every
 /// pixel, from directional residual interpolation: the estimated green minus
@@ -49,7 +84,7 @@ pub(super) fn directional_differences(
     k: f32,
     filter: DirectionalFilter,
 ) -> Plane {
-    let (width, height) = (mosaic.size().width, mosaic.size().height);
+    let size = mosaic.size();
     let (sx, sy) = direction.step();
     let color = |x: usize, y: usize| mosaic.pattern.channel(x, y);
     // The colour (red or blue) of the line through (x, y) along the direction.
@@ -63,49 +98,50 @@ pub(super) fn directional_differences(
         (m.at(-sx, -sy) + m.at(sx, sy)) / 2.0
     };
     // The green guide: green photosites kept, the others interpolated.
-    let guide_g = Plane::from_fn(Size { width, height }, |x, y| {
+    let guide_g = Plane::from_fn(size, |x, y| {
         if color(x, y) == 1 {
             mosaic.plane.get(x, y)
         } else {
             along(x, y)
         }
     });
-    let plane = |f: &(dyn Fn(usize, usize) -> bool + Sync),
-                 value: &(dyn Fn(usize, usize) -> f32 + Sync)| {
-        Plane::from_fn(Size { width, height }, |x, y| {
-            if f(x, y) { value(x, y) } else { 0.0 }
-        })
-    };
     let sample = |x: usize, y: usize| mosaic.plane.get(x, y);
 
     // For each of red and blue: the tentative estimates of that colour (at the
     // greens of its lines) and of green (at its photosites), and the residuals
     // at the samples.
     let estimates = |c: usize| {
-        let is_c = move |x: usize, y: usize| color(x, y) == c;
-        let is_g = move |x: usize, y: usize| color(x, y) == 1 && line_color(x, y) == c;
-        let mask_c = plane(&is_c, &|_, _| 1.0);
-        let mask_g = plane(&is_g, &|_, _| 1.0);
-        let samples_c = plane(&is_c, &sample);
-        let samples_g = plane(&is_g, &sample);
+        let mask_c = Mask {
+            pattern: mosaic.pattern,
+            channel: c,
+            line: None,
+        };
+        let mask_g = Mask {
+            line: Some((sx, sy)),
+            ..mask_c
+        };
+        let samples_c = masked(size, mask_c, sample);
+        let samples_g = masked(size, mask_g, sample);
         // The guide for green: this colour kept, interpolated at its line's greens.
-        let guide_c = plane(&|x, y| is_c(x, y) || is_g(x, y), &|x, y| {
-            if is_c(x, y) {
+        let guide_c = Plane::from_fn(size, |x, y| {
+            if mask_c.contains(x, y) {
                 sample(x, y)
-            } else {
+            } else if mask_g.contains(x, y) {
                 along(x, y)
+            } else {
+                0.0
             }
         });
-        let tentative_c = filter(&guide_g, &samples_c, &mask_c, direction);
-        let tentative_g = filter(&guide_c, &samples_g, &mask_g, direction);
-        let residual_c = plane(&is_c, &|x, y| sample(x, y) - tentative_c.get(x, y));
-        let residual_g = plane(&is_g, &|x, y| sample(x, y) - tentative_g.get(x, y));
+        let tentative_c = filter(&guide_g, &samples_c, mask_c, direction);
+        let tentative_g = filter(&guide_c, &samples_g, mask_g, direction);
+        let residual_c = masked(size, mask_c, |x, y| sample(x, y) - tentative_c.get(x, y));
+        let residual_g = masked(size, mask_g, |x, y| sample(x, y) - tentative_g.get(x, y));
         [tentative_c, tentative_g, residual_c, residual_g]
     };
     let red = estimates(0);
     let blue = estimates(2);
 
-    Plane::from_fn(Size { width, height }, |x, y| {
+    Plane::from_fn(size, |x, y| {
         let [tentative_c, tentative_g, residual_c, residual_g] =
             if line_color(x, y) == 0 { &red } else { &blue };
         // The tentative estimate plus the residuals of the two neighbours
@@ -160,20 +196,21 @@ pub(super) fn gbtf_green(
         let (sh, sv) = (sum_h.window(x, y), sum_v.window(x, y));
         let (dh, dv) = (dif_h.window(x, y), dif_v.window(x, y));
         // (weight, smoothed difference) towards W, E, N, S.
-        let side = |sum: f32, dif: &dyn Fn(isize) -> f32| {
+        // Towards the unit step (ux, uy).
+        let side = |sum: f32, dif: Window<'_>, (ux, uy): (isize, isize)| {
             let w = 1.0 / ((sum as f64).powi(2) + weight_eps);
             let d: f64 = taps
                 .iter()
                 .enumerate()
-                .map(|(k, t)| t * dif(k as isize) as f64)
+                .map(|(k, t)| t * dif.at(ux * k as isize, uy * k as isize) as f64)
                 .sum();
             (w, d)
         };
         let sides = [
-            side(sh.at(-o, 0), &|k| dh.at(-k, 0)),
-            side(sh.at(o, 0), &|k| dh.at(k, 0)),
-            side(sv.at(0, -o), &|k| dv.at(0, -k)),
-            side(sv.at(0, o), &|k| dv.at(0, k)),
+            side(sh.at(-o, 0), dh, (-1, 0)),
+            side(sh.at(o, 0), dh, (1, 0)),
+            side(sv.at(0, -o), dv, (0, -1)),
+            side(sv.at(0, o), dv, (0, 1)),
         ];
         let weights: f64 = sides.iter().map(|s| s.0).sum();
         let dif = sides.iter().map(|s| s.0 * s.1).sum::<f64>() / weights;
@@ -188,30 +225,21 @@ pub(super) fn red_blue(
     mosaic: &CfaImage<Interpolation>,
     green: &Plane,
     channel: usize,
-    filter: &dyn Fn(&Plane, &Plane, &Plane) -> Plane,
+    filter: &dyn Fn(&Plane, &Plane, Mask) -> Plane,
 ) -> Plane {
-    let (width, height) = (mosaic.size().width, mosaic.size().height);
-    let sampled = |x, y| mosaic.pattern.channel(x, y) == channel;
-    let mask = Plane::from_fn(Size { width, height }, |x, y| {
-        if sampled(x, y) { 1.0 } else { 0.0 }
+    let size = mosaic.size();
+    let mask = Mask {
+        pattern: mosaic.pattern,
+        channel,
+        line: None,
+    };
+    let samples = masked(size, mask, |x, y| mosaic.plane.get(x, y));
+    let tentative = filter(green, &samples, mask);
+    let residual = masked(size, mask, |x, y| {
+        mosaic.plane.get(x, y) - tentative.get(x, y)
     });
-    let samples = Plane::from_fn(Size { width, height }, |x, y| {
-        if sampled(x, y) {
-            mosaic.plane.get(x, y)
-        } else {
-            0.0
-        }
-    });
-    let tentative = filter(green, &samples, &mask);
-    let residual = Plane::from_fn(Size { width, height }, |x, y| {
-        if sampled(x, y) {
-            mosaic.plane.get(x, y) - tentative.get(x, y)
-        } else {
-            0.0
-        }
-    });
-    Plane::from_fn(Size { width, height }, |x, y| {
-        if sampled(x, y) {
+    Plane::from_fn(size, |x, y| {
+        if mask.contains(x, y) {
             return mosaic.plane.get(x, y);
         }
         // Bilinear: only this colour's photosites have a residual, so this
