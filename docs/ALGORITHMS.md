@@ -196,7 +196,9 @@ demultiplexer that demodulates each of the tile's chroma carriers (green
 against magenta at 1/3 cycle per pixel on the axes and diagonals, red against
 blue near Nyquist) separately and trusts the carriers luminance has not
 invaded, which removes the green-and-magenta moiré every one-dimensional
-estimate leaves on fine grey detail. Red and blue are green plus the colour
+estimate leaves on fine grey detail. That candidate costs about two thirds of
+the method's time; the `hq` setting (on by default; `-a dmodx:hq=0` turns it
+off) leaves it out for speed, at the price of that moiré. Red and blue are green plus the colour
 difference: the sides' directional estimate, the extra candidates' share from
 an isotropic fill, smoothed by a 3×3 triangle, exact at the photosites.
 
@@ -210,7 +212,7 @@ Limitations: saturated colour edges without a green edge are the weak point of
 every colour-difference method, and Markesteijn's homogeneity vote stays ahead
 there (about half a decibel on McMaster); CPU only in this version, so the GPU
 backend falls back for X-Trans frames; the lowpass post-filter, whose notch is
-the Bayer grid frequency, does not apply. No settings. Fixed constants: SPAN 4,
+the Bayer grid frequency, does not apply. Fixed constants: SPAN 4,
 window 7, polynomial degree 2, 2-D roughness scale 4, multi-carrier Gaussians
 σ 2 and 3, roughness power 2.
 
