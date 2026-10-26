@@ -55,7 +55,7 @@ impl OutputPlan {
             })
             .collect()
     }
-    pub fn skipped(&self) -> usize {
+    pub(crate) fn skipped(&self) -> usize {
         self.entries
             .iter()
             .filter(|e| e.action == Action::Skip)
@@ -109,7 +109,7 @@ fn trailing_separator(path: &Path) -> bool {
 }
 /// The command line's single `--output`: an existing directory, or a file
 /// for one input unless the path looks like a directory.
-pub fn infer_destination(path: &Path, count: usize) -> Result<Destination<'_>> {
+pub(crate) fn infer_destination(path: &Path, count: usize) -> Result<Destination<'_>> {
     Ok(match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => Destination::Directory(path),
         Ok(metadata) if metadata.is_file() => {

@@ -4,7 +4,7 @@ mod dng;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use vkraw_app::{
     coordinator::{
@@ -95,7 +95,6 @@ fn shoot(dir: &Path, names: &[&str]) -> (Queue, Vec<FrameId>) {
 }
 fn spec(id: u64, queue: &Queue, frames: &[FrameId], directory: PathBuf, s: &Settings) -> RunSpec {
     RunSpec {
-        version: vkraw_app::coordinator::RUN_VERSION,
         id,
         kind: RunKind::Queue,
         frames: frames
@@ -104,8 +103,6 @@ fn spec(id: u64, queue: &Queue, frames: &[FrameId], directory: PathBuf, s: &Sett
             .collect(),
         directory,
         effective: s.resolve(&Registries::BUILTIN).unwrap(),
-        settings: s.clone(),
-        created: SystemTime::now(),
     }
 }
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -453,7 +450,6 @@ fn navigating_keeps_previous_pixels_until_the_latest_target_is_ready() {
     assert!(!viewer.apply(PreviewEvent::Failed {
         revision: obsolete.revision,
         frame: obsolete.frame,
-        processing_key: effective.processing_key(),
         message: "obsolete failure".into()
     }));
     assert!(matches!(
@@ -468,7 +464,6 @@ fn navigating_keeps_previous_pixels_until_the_latest_target_is_ready() {
     viewer.apply(PreviewEvent::Failed {
         revision: latest.revision,
         frame: latest.frame,
-        processing_key: effective.processing_key(),
         message: "decode failed".into(),
     });
     assert!(matches!(

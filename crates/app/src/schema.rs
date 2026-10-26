@@ -70,16 +70,6 @@ impl Group {
         )
     }
 }
-/// Which work a change invalidates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Invalidation {
-    /// Developed pixels: previews re-render.
-    Processing,
-    /// Encoder or existing-file policy: export planning only.
-    Export,
-    /// Scheduling resources: no pixels change.
-    Resources,
-}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Choice {
     pub id: String,
@@ -100,7 +90,6 @@ pub enum Kind {
     Float {
         min: f64,
         max: f64,
-        min_exclusive: bool,
         log: bool,
         slider: Option<(f64, f64)>,
     },
@@ -133,7 +122,6 @@ pub struct Descriptor {
     pub kind: Kind,
     pub default: Value,
     pub unit: &'static str,
-    pub invalidation: Invalidation,
     /// Shown only when the group's advanced controls are open.
     pub advanced: bool,
     /// Not shown by front ends (hidden command-line options); still part of
@@ -184,15 +172,9 @@ fn setting_kind(setting: &vkraw_core::backend::Setting) -> Kind {
             auto: None,
             slider: setting.slider,
         },
-        SettingKind::Float {
+        SettingKind::Float { min, max, log, .. } => Kind::Float {
             min,
             max,
-            min_exclusive,
-            log,
-        } => Kind::Float {
-            min,
-            max,
-            min_exclusive,
             log,
             slider: setting.slider,
         },
@@ -285,7 +267,6 @@ struct Field {
     /// The control; registry-backed choices are listed from the registries.
     kind: fn(&Registries) -> Kind,
     unit: &'static str,
-    invalidation: Invalidation,
     advanced: bool,
     hidden: bool,
     get: fn(&Settings) -> Value,
@@ -387,7 +368,6 @@ static FIELDS: &[Field] = &[
         help: vkraw_core::hot_pixels::TOOLTIP,
         kind: |_| Kind::Bool,
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Bool(s.hot_pixels),
@@ -402,12 +382,10 @@ static FIELDS: &[Field] = &[
         kind: |_| Kind::Float {
             min: 0.,
             max: f32::MAX as f64,
-            min_exclusive: false,
             log: false,
             slider: Some((0., 0.1)),
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Float(vkraw_core::backend::widen(s.hot_pixel_threshold)),
@@ -423,7 +401,6 @@ static FIELDS: &[Field] = &[
         help: "Write the undemosaiced sensor mosaic instead of developed RGB: each photosite in its own colour's channel, the other two zero. Bypasses highlight reconstruction and demosaicing; settings that do not apply are disabled.",
         kind: |_| Kind::Bool,
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Bool(s.mode == Mode::Cfa),
@@ -447,7 +424,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.cfa_level.to_string()),
@@ -468,7 +444,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.algorithm.clone()),
@@ -489,7 +464,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: true,
         // Mirrors a hidden command-line option.
         hidden: true,
@@ -511,7 +485,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.highlight.clone()),
@@ -525,7 +498,6 @@ static FIELDS: &[Field] = &[
         help: vkraw_core::postfilter::LOWPASS_HELP,
         kind: |_| Kind::Bool,
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Bool(s.lowpass),
@@ -539,7 +511,6 @@ static FIELDS: &[Field] = &[
         help: vkraw_core::postfilter::SHARPEN.help,
         kind: |_| setting_kind(&vkraw_core::postfilter::SHARPEN),
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Float(s.sharpen),
@@ -556,7 +527,6 @@ static FIELDS: &[Field] = &[
         help: "Applied after the demosaic transfer is inverted.",
         kind: |_| Kind::Choice(WhiteBalanceMode::ALL.map(white_balance_choice).to_vec()),
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.white_balance.mode.id().into()),
@@ -573,7 +543,6 @@ static FIELDS: &[Field] = &[
         help: "Positive multipliers; normalized so green is 1.",
         kind: |_| Kind::Floats(3),
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Floats(s.white_balance.gains.to_vec()),
@@ -594,12 +563,10 @@ static FIELDS: &[Field] = &[
         kind: |_| Kind::Float {
             min: *KELVIN.start(),
             max: *KELVIN.end(),
-            min_exclusive: false,
             log: true,
             slider: Some((*KELVIN.start(), 12000.)),
         },
         unit: "K",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Float(s.white_balance.kelvin),
@@ -620,12 +587,10 @@ static FIELDS: &[Field] = &[
         kind: |_| Kind::Float {
             min: -0.05,
             max: 0.05,
-            min_exclusive: false,
             log: false,
             slider: Some((-0.02, 0.02)),
         },
         unit: "Δuv",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Float(s.white_balance.tint),
@@ -645,7 +610,6 @@ static FIELDS: &[Field] = &[
         help: "Output RGB primaries. XYZ is stored in the RGB channels. The viewer shows these numbers without further conversion.",
         kind: |_| Kind::Choice(GamutMode::ALL.map(gamut_choice).to_vec()),
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.gamut.mode.id().into()),
@@ -666,7 +630,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.gamut.builtin.clone()),
@@ -680,7 +643,6 @@ static FIELDS: &[Field] = &[
         help: "Eight xy chromaticities, rx ry gx gy bx by wx wy, separated by spaces or commas (as -g on the command line).",
         kind: |_| Kind::List(8),
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Floats(s.gamut.primaries.to_vec()),
@@ -694,7 +656,6 @@ static FIELDS: &[Field] = &[
         help: "Nine row-major RGB-to-XYZ values separated by spaces or commas (as -g on the command line); the white (sum of columns) must have Y=1.",
         kind: |_| Kind::List(9),
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Floats(s.gamut.matrix.to_vec()),
@@ -715,7 +676,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.crop.id().into()),
@@ -729,7 +689,6 @@ static FIELDS: &[Field] = &[
         help: "Write the image as the sensor stored it, ignoring the camera's recorded orientation: no rotation or mirroring. The recorded value is still saved in the EXR metadata.",
         kind: |_| Kind::Bool,
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Bool(s.orientation.ignore_metadata),
@@ -757,7 +716,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.cfa_layout.clone().unwrap_or("source".into())),
@@ -778,7 +736,6 @@ static FIELDS: &[Field] = &[
         help: "Divide by the estimated sensor clip (the lowest colour), so the first channel to clip reaches 1; before white balance. Levels 2–4.",
         kind: |_| Kind::Bool,
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Bool(s.cfa_clip_normalize),
@@ -797,7 +754,6 @@ static FIELDS: &[Field] = &[
         help: "Channel precision. Half output does not imply half-precision processing.",
         kind: |_| Kind::Choice(SampleType::ALL.map(sample_type_choice).to_vec()),
         unit: "",
-        invalidation: Invalidation::Export,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.sample_type.id().into()),
@@ -824,7 +780,6 @@ static FIELDS: &[Field] = &[
             )
         },
         unit: "",
-        invalidation: Invalidation::Export,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.compression.clone()),
@@ -839,12 +794,10 @@ static FIELDS: &[Field] = &[
         kind: |_| Kind::Float {
             min: 0.,
             max: f32::MAX as f64,
-            min_exclusive: false,
             log: false,
             slider: Some((0., 200.)),
         },
         unit: "",
-        invalidation: Invalidation::Export,
         advanced: false,
         hidden: false,
         get: |s| Value::Float(vkraw_core::backend::widen(s.dwa_level)),
@@ -861,7 +814,6 @@ static FIELDS: &[Field] = &[
         help: "Write a new EXR atomically over an existing output. Off keeps existing files and skips their inputs.",
         kind: |_| Kind::Bool,
         unit: "",
-        invalidation: Invalidation::Export,
         advanced: false,
         hidden: false,
         get: |s| Value::Bool(s.existing == Existing::Replace),
@@ -883,7 +835,6 @@ static FIELDS: &[Field] = &[
         help: "Auto uses a Vulkan GPU when available, otherwise the CPU. CFA export always uses the CPU.",
         kind: |_| Kind::Choice(BackendChoice::ALL.map(backend_choice).to_vec()),
         unit: "",
-        invalidation: Invalidation::Processing,
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.backend.id().into()),
@@ -904,7 +855,6 @@ static FIELDS: &[Field] = &[
             slider: Some((1., 16.)),
         },
         unit: "",
-        invalidation: Invalidation::Resources,
         advanced: true,
         hidden: false,
         get: |s| Value::Integer(Some(s.parallel as u64)),
@@ -923,7 +873,6 @@ static FIELDS: &[Field] = &[
             slider: None,
         },
         unit: "",
-        invalidation: Invalidation::Resources,
         advanced: true,
         hidden: false,
         get: |s| Value::Integer(s.threads.map(|n| n as u64)),
@@ -937,7 +886,6 @@ static FIELDS: &[Field] = &[
         help: "Auto keeps 20% of available memory free. K/M/G/T and KiB/MiB/GiB/TiB are powers of 1024; KB/MB/GB/TB powers of 1000.",
         kind: |_| Kind::Size,
         unit: "",
-        invalidation: Invalidation::Resources,
         advanced: true,
         hidden: false,
         get: |s| Value::Size(s.memory_limit),
@@ -957,7 +905,6 @@ static FIELDS: &[Field] = &[
         help: "Default uses the backend's device policy; Auto keeps 10% of video memory free; or a size.",
         kind: |_| Kind::GpuSize,
         unit: "",
-        invalidation: Invalidation::Resources,
         advanced: true,
         hidden: false,
         get: |s| Value::Gpu(s.gpu_memory_limit),
@@ -986,7 +933,6 @@ static FIELDS: &[Field] = &[
             slider: None,
         },
         unit: "",
-        invalidation: Invalidation::Resources,
         advanced: true,
         hidden: false,
         get: |s| Value::Integer(s.encoder_blocks.map(|n| n as u64)),
@@ -1042,7 +988,6 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
             kind: (f.kind)(registries),
             default: (f.get)(&defaults),
             unit: f.unit,
-            invalidation: f.invalidation,
             advanced: f.advanced,
             hidden: f.hidden,
         })
@@ -1056,7 +1001,6 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
             kind: setting_kind(setting),
             default: setting_value(setting, setting.default),
             unit: setting.unit,
-            invalidation: Invalidation::Processing,
             advanced: false,
             hidden: false,
         };

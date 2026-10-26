@@ -11,12 +11,12 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use vkraw_app::{
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
-        RUN_VERSION, RunKind, RunSpec, RunSummary,
+        RunKind, RunSpec, RunSummary,
     },
     import::{ImportEvent, Importer},
     output::Action,
@@ -453,7 +453,6 @@ impl VKrawApp {
         let id = self.next_run;
         self.next_run += 1;
         let spec = RunSpec {
-            version: RUN_VERSION,
             id,
             kind: kind.clone(),
             frames: frames
@@ -461,8 +460,6 @@ impl VKrawApp {
                 .filter_map(|f| Some((*f, self.queue.input(*f)?)))
                 .collect(),
             directory,
-            settings: self.settings.clone(),
-            created: SystemTime::now(),
             effective: effective.clone(),
         };
         let mut captured = effective.processing.clone();

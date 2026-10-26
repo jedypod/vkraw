@@ -24,7 +24,7 @@ use vkraw_core::{image::CfaKind, scheduling::Stage};
 pub type FrameId = u64;
 pub type RootId = u32;
 /// Undo groups retained for queue removal.
-pub const UNDO_LIMIT: usize = 64;
+pub(crate) const UNDO_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Root {
@@ -82,9 +82,6 @@ impl Status {
             Self::Cancelled => "Cancelled",
             Self::Interrupted => "Interrupted",
         }
-    }
-    pub fn is_terminal(&self) -> bool {
-        !matches!(self, Self::Queued | Self::Stage(_))
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

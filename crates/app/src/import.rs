@@ -238,7 +238,7 @@ fn located(path: &Path) -> std::io::Result<PathBuf> {
 }
 /// Decoder validation used for imports, and the sensor's CFA kind: metadata
 /// only.
-pub fn probe(path: &Path) -> anyhow::Result<CfaKind> {
+pub(crate) fn probe(path: &Path) -> anyhow::Result<CfaKind> {
     vkraw_core::raw::probe(path)?;
     vkraw_core::raw::probe_cfa(path)
 }
@@ -303,7 +303,7 @@ pub fn scan(
     summary
 }
 /// Import a command-line style glob (quoted pattern), as `vkraw` would.
-pub fn scan_glob(
+pub(crate) fn scan_glob(
     pattern: &Path,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(ImportEvent),

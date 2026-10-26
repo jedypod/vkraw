@@ -77,7 +77,7 @@ impl StoredPath {
         self.os().map(PathBuf::from)
     }
 }
-pub fn platform() -> &'static str {
+pub(crate) fn platform() -> &'static str {
     if cfg!(windows) { "windows" } else { "unix" }
 }
 

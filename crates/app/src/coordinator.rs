@@ -12,7 +12,7 @@ use crate::{
     discovery::DiscoveredInput,
     output::{self, Action, Collisions, Destination},
     queue::FrameId,
-    settings::{Effective, Settings},
+    settings::Effective,
     view::ViewImage,
 };
 use anyhow::Result;
@@ -24,12 +24,9 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use vkraw_core::scheduling::{self, Event as CoreEvent, Retention, SharedResources, Stage};
-
-/// Version of [`RunSpec`] records.
-pub const RUN_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunKind {
@@ -43,16 +40,12 @@ pub enum RunKind {
 /// An immutable export submission.
 #[derive(Clone)]
 pub struct RunSpec {
-    pub version: u32,
     pub id: u64,
     pub kind: RunKind,
     pub frames: Vec<(FrameId, DiscoveredInput)>,
     /// The output folder; frames keep their source tree beneath it.
     pub directory: PathBuf,
     pub effective: Effective,
-    /// The settings as captured, for run details.
-    pub settings: Settings,
-    pub created: SystemTime,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
@@ -133,21 +126,6 @@ pub enum ExportEvent {
         summary: RunSummary,
     },
 }
-/// Identifies the source file a preview was developed from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SourceKey {
-    pub len: u64,
-    pub modified: Option<SystemTime>,
-}
-impl SourceKey {
-    pub fn of(path: &std::path::Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        Some(Self {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
-    }
-}
 #[derive(Clone)]
 pub struct PreviewRequest {
     pub frame: FrameId,
@@ -161,7 +139,6 @@ pub struct PreviewImage {
     pub frame: FrameId,
     pub revision: u64,
     pub processing_key: u64,
-    pub source: Option<SourceKey>,
     pub view: ViewImage,
     pub timings: FrameTimings,
     pub warnings: Vec<String>,
@@ -194,7 +171,6 @@ pub enum PreviewEvent {
     Failed {
         revision: u64,
         frame: FrameId,
-        processing_key: u64,
         message: String,
     },
 }
@@ -355,6 +331,10 @@ impl Inner {
     }
 }
 
+/// An export is already running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Busy;
+
 pub struct Coordinator {
     inner: Arc<Inner>,
     events: mpsc::Receiver<Event>,
@@ -406,14 +386,14 @@ impl Coordinator {
     pub fn try_event(&self) -> Option<Event> {
         self.events.try_recv().ok()
     }
-    /// Start an export unless one is running; otherwise hand it back.
-    pub fn submit(&self, spec: RunSpec) -> Result<(), Box<RunSpec>> {
+    /// Start an export unless one is running.
+    pub fn submit(&self, spec: RunSpec) -> Result<(), Busy> {
         let mut export = self.inner.export.lock().unwrap();
         if export
             .as_ref()
             .is_some_and(|a| a.running.load(Ordering::Acquire))
         {
-            return Err(Box::new(spec));
+            return Err(Busy);
         }
         // The previous run's thread has sent its last event; let it exit.
         if let Some(previous) = export.take() {
@@ -533,7 +513,6 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         inner.emit(Event::Preview(PreviewEvent::Failed {
             revision,
             frame,
-            processing_key,
             message,
         }))
     };
@@ -544,7 +523,6 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         Ok(r) => r,
         Err(e) => return fail(format!("{e:#}")),
     };
-    let source = SourceKey::of(&path);
     let schedule = effective.schedule(cancel.clone());
     let batch_active = || inner.batch_backend().is_some();
     let pool = shared.pool();
@@ -576,7 +554,6 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
                 frame,
                 revision,
                 processing_key,
-                source,
                 view: preview.value,
                 timings: (&preview.timings).into(),
                 warnings: preview.warnings,
