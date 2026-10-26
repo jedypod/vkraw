@@ -415,6 +415,9 @@ const TOP: f32 = 1.25;
 const BINS: usize = ((TOP - START) / BIN) as usize + 1;
 /// The plateau cluster: samples within `BAND` of the colour's maximum.
 const BAND: f32 = 0.006;
+/// Lowest accepted plateau, times the reference: X-T1 blue saturates at
+/// 0.983. A flat unclipped area below it stays measured.
+const FLOOR: f32 = 0.98;
 
 /// Per colour: samples above the threshold, their maximum and histogram.
 #[derive(Clone)]
@@ -444,7 +447,8 @@ impl Saturation {
     /// Each colour's saturation level for the blend's upper end, at most its
     /// reference: the 5% quantile of the samples within 0.6% of the colour's
     /// robust maximum, when they hold at least half (and 64) of the samples
-    /// above the threshold; otherwise the reference. The robust maximum skips
+    /// above the threshold and it is at least `FLOOR` times the reference;
+    /// otherwise the reference. The robust maximum skips
     /// the highest 1% of those samples (hot pixels, a sparse tail above the
     /// plateau).
     pub fn levels(&self, clips: [f32; 3]) -> [f32; 3] {
@@ -480,7 +484,8 @@ impl Saturation {
                 seen += n as usize;
                 if seen >= target {
                     let level = (START + (lo + i) as f32 * BIN) * clip;
-                    return level.max(top - BAND * clip).min(top).min(clip);
+                    let level = level.max(top - BAND * clip).min(top).min(clip);
+                    return if level < FLOOR * clip { clip } else { level };
                 }
             }
             clip
@@ -794,6 +799,18 @@ mod tests {
             [1.; 3],
         );
         assert_eq!(found, [1.; 3]);
+        // Below the floor: a flat unclipped area, not a plateau.
+        let found = levels(
+            |x, y, c| {
+                if clipped(x, y) && c > 0 {
+                    [1., 0.97, 0.975][c]
+                } else {
+                    scene(x, y)
+                }
+            },
+            [1.; 3],
+        );
+        assert_eq!(found, [1.; 3]);
         // Inert without a plateau: samples spread over the threshold band,
         // too few samples, or a cluster that is not the majority.
         let spread = levels(
@@ -847,7 +864,7 @@ mod tests {
         let found = levels(
             |x, y, c| {
                 if clipped(x, y) {
-                    [0.5, 0.49, 0.8][c]
+                    [0.5, 0.495, 0.8][c]
                 } else {
                     0.1
                 }
@@ -855,7 +872,7 @@ mod tests {
             [0.5, 0.5, 0.8],
         );
         assert!(
-            (found[0] - 0.5).abs() < 1e-4 && (found[1] - 0.49).abs() < 1e-4,
+            (found[0] - 0.5).abs() < 1e-4 && (found[1] - 0.495).abs() < 1e-4,
             "{found:?}"
         );
         assert!((found[2] - 0.8).abs() < 1e-4, "{found:?}");

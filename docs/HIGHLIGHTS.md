@@ -274,7 +274,9 @@ never-lower blend, with the same settings and defaults.
   measurement and prediction, phase by phase. Each colour's blend now ends at
   its measured plateau: the 5% quantile of the samples within 0.6% of the
   colour's maximum, when they hold at least half (and 64) of the samples above
-  the threshold, never above the reference; otherwise the reference. The
+  the threshold, never above the reference and only from `0.98 * reference`
+  up (a flat unclipped area just below the clip stays measured); otherwise
+  the reference. The
   maximum skips the highest 1% of those samples, so hot pixels and a sparse
   tail above the plateau do not hide it. Donors and
   unknowns are still split at `0.96 * reference`. The maximum and a histogram
