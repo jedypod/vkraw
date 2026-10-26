@@ -68,15 +68,15 @@ impl FrameTimings {
         self.decode + self.demosaic + self.highlight.unwrap_or_default() + self.color + self.encode
     }
 }
-impl From<scheduling::Timings> for FrameTimings {
-    fn from(t: scheduling::Timings) -> Self {
+impl From<&scheduling::Timings> for FrameTimings {
+    fn from(t: &scheduling::Timings) -> Self {
         Self {
             decode: t.decode,
             demosaic: t.demosaic,
             highlight: t.highlight,
             color: t.color,
             encode: t.encode,
-            warnings: t.warnings,
+            warnings: t.warnings.clone(),
         }
     }
 }
@@ -578,7 +578,7 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
                 processing_key,
                 source,
                 view: preview.value,
-                timings: preview.timings.into(),
+                timings: (&preview.timings).into(),
                 warnings: preview.warnings,
                 backend: backend.describe(),
                 processing: effective.processing.clone(),
@@ -590,6 +590,12 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         Err(_) if cancel.load(Ordering::Relaxed) => {}
         Err(e) => fail(format!("{e:#}")),
     }
+}
+
+/// Whether a frame stopped because its run was cancelled.
+fn is_cancelled(e: &anyhow::Error) -> bool {
+    // TODO(core Cancelled): e.downcast_ref::<scheduling::Cancelled>().is_some()
+    e.to_string() == "cancelled"
 }
 
 fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Arc<AtomicBool>) {
@@ -680,17 +686,8 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
                 }
                 CoreEvent::Frame(report) => {
                     let outcome = match &report.result {
-                        Ok(t) => FrameOutcome::Succeeded(FrameTimings {
-                            decode: t.decode,
-                            demosaic: t.demosaic,
-                            highlight: t.highlight,
-                            color: t.color,
-                            encode: t.encode,
-                            warnings: t.warnings.clone(),
-                        }),
-                        Err(e)
-                            if cancel.load(Ordering::Relaxed) && e.to_string() == "cancelled" =>
-                        {
+                        Ok(t) => FrameOutcome::Succeeded(t.into()),
+                        Err(e) if cancel.load(Ordering::Relaxed) && is_cancelled(e) => {
                             FrameOutcome::Cancelled
                         }
                         Err(e) => FrameOutcome::Failed(format!(
