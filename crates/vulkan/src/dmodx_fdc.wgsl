@@ -52,23 +52,44 @@ fn energy(@builtin(local_invocation_index) lid:u32,@builtin(workgroup_id) group:
     for(var k=0u;k<ENERGY_TAPS;k++) {e+=tables[ENERGY+k]*band_energy[lid+k];}
     energy_rows[at(x,y)]=e;
 }
+// The accumulate pass's caches for a 16x16 tile: the row-smoothed energy
+// with the energy filter's reach above and below, and the modulated rows
+// with the lowpass reach left and right.
+var<workgroup> energy_tile:array<f32,16u*(16u+ENERGY_TAPS-1u)>;
+var<workgroup> band_tile:array<vec2<f32>,16u*(16u+LOWPASS_TAPS-1u)>;
 @compute @workgroup_size(16,16)
-fn accumulate(@builtin(global_invocation_id) id:vec3<u32>) {
-    if !inside(id) {return;}
-    let x=i32(id.x); let y=i32(id.y);
+fn accumulate(@builtin(global_invocation_id) id:vec3<u32>,
+              @builtin(local_invocation_id) local_id:vec3<u32>,
+              @builtin(local_invocation_index) local_index:u32,
+              @builtin(workgroup_id) group:vec3<u32>) {
     let base=carrier_base(params.carrier);
     let kx=u32(tables[base+1u]);
+    let w=i32(params.pw); let h=i32(params.ph);
+    let corner=vec2<i32>(group.xy)*16;
+    // Threads beyond the domain fill from its last row or column; unused.
+    for(var k=i32(local_index);k<16*(16+2*ER);k+=256) {
+        let x=min(corner.x+k%16,w-1);
+        energy_tile[k]=energy_rows[at(x,reflect(corner.y+k/16-ER,h))];
+    }
+    let span=16+2*LR;
+    for(var k=i32(local_index);k<16*span;k+=256) {
+        let y=min(corner.y+k/span,h-1);
+        band_tile[k]=modulated(reflect(corner.x+k%span-LR,w),y,kx);
+    }
+    workgroupBarrier();
+    if !inside(id) {return;}
+    let lx=i32(local_id.x); let ly=i32(local_id.y);
     var e=0.;
     for(var k=0;k<i32(ENERGY_TAPS);k++) {
-        e+=tables[ENERGY+u32(k)]*energy_rows[at(x,reflect(y+k-ER,i32(params.ph)))];
+        e+=tables[ENERGY+u32(k)]*energy_tile[(ly+k)*16+lx];
     }
     var b=vec2(0.);
     for(var k=0;k<i32(LOWPASS_TAPS);k++) {
-        b+=tables[LOWPASS+u32(k)]*modulated(reflect(x+k-LR,i32(params.pw)),y,kx);
+        b+=tables[LOWPASS+u32(k)]*band_tile[ly*span+lx+k];
     }
     let weight=1./(e+FDC_EPS);
     let estimate=b.x*tables[base+3u]-b.y*tables[base+4u];
-    let i=at(x,y);
+    let i=at(i32(id.x),i32(id.y));
     if tables[base+2u]==0. {
         sum1[i]+=weight*estimate; total1[i]+=weight;
     } else {

@@ -205,38 +205,49 @@ impl Pipelines {
             });
         backend.begin_profiled_encoder(&mut encoder);
         backend.forward_transfer(state, &mut encoder, &raw, size, tail.transfer);
-        mlri::dispatch(&mut encoder, &self.pad, &frame, pw, ph);
         if hq {
             for accumulator in &x[3..7] {
                 encoder.clear_buffer(accumulator, 0, None);
             }
+        }
+        let encoder_ref = &mut encoder;
+        let mut run = |name: &str, pipeline, group, groups| {
+            let stage = backend.profile_stage_started(encoder_ref, || name.to_owned());
+            dispatch(encoder_ref, pipeline, group, groups);
+            backend.profile_stage_finished(encoder_ref, stage);
+        };
+        let padded = [pw.div_ceil(16), ph.div_ceil(16)];
+        run("pad", &self.pad, &frame, padded);
+        if hq {
             let ky = |k: usize| tables.data[DeviceTables::carrier(k)].to_bits();
             for (k, (main, fdc)) in bands.iter().enumerate() {
                 if k == 0 || ky(k) != ky(k - 1) {
-                    mlri::dispatch(&mut encoder, &self.vertical, main, pw, ph);
+                    run("FDC-X columns", &self.vertical, main, padded);
                 }
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("DMOD-X energy"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.energy);
-                pass.set_bind_group(0, fdc, &[]);
-                pass.dispatch_workgroups(pw.div_ceil(256), ph, 1);
-                drop(pass);
-                mlri::dispatch(&mut encoder, &self.accumulate, fdc, pw, ph);
+                run("FDC-X energy", &self.energy, fdc, [pw.div_ceil(256), ph]);
+                run("FDC-X accumulate", &self.accumulate, fdc, padded);
             }
-            mlri::dispatch(&mut encoder, &self.difference, &bands[0].1, pw, ph);
+            run("FDC-X difference", &self.difference, &bands[0].1, padded);
         }
-        for pipeline in [&self.blend, &self.chroma] {
-            mlri::dispatch(&mut encoder, pipeline, &frame, pw, ph);
-        }
-        mlri::dispatch(
-            &mut encoder,
-            &self.assemble,
-            &frame,
-            size.width as u32,
-            size.height as u32,
-        );
+        run("blend", &self.blend, &frame, padded);
+        run("chroma", &self.chroma, &frame, padded);
+        let output = [size.width, size.height].map(|n| (n as u32).div_ceil(16));
+        run("assemble", &self.assemble, &frame, output);
         backend.read_rgb(state, encoder, [&x[2], &x[4], &raw], size, bytes, tail)
     }
+}
+
+fn dispatch(
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::ComputePipeline,
+    bindings: &wgpu::BindGroup,
+    [x, y]: [u32; 2],
+) {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label: Some("DMOD-X"),
+        timestamp_writes: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bindings, &[]);
+    pass.dispatch_workgroups(x, y, 1);
 }
