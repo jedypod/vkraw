@@ -88,6 +88,8 @@ struct State {
     peak_bytes: usize,
     peak_count: usize,
     workspaces: std::collections::BTreeMap<usize, usize>,
+    /// Develop turns in the slot at once; each holds a workspace.
+    lanes: usize,
     cache_bytes: usize,
     /// Host bytes charged to retained results. They are already allocated, so
     /// a live reading of available memory has subtracted them once already.
@@ -150,10 +152,14 @@ impl Share {
     }
 }
 impl State {
-    /// Shared storage is charged once: the largest active workspace or the
-    /// idle backend cache, whichever is larger.
+    /// Shared storage is charged once per develop turn: the largest active
+    /// workspace for each turn in the slot, or the backend cache, whichever
+    /// is larger.
     fn shared(&self) -> usize {
-        self.active().max(self.cache_bytes)
+        self.working().max(self.cache_bytes)
+    }
+    fn working(&self) -> usize {
+        self.active() * self.lanes.max(1)
     }
     fn active(&self) -> usize {
         self.workspaces.last_key_value().map_or(0, |(n, _)| *n)
@@ -349,9 +355,9 @@ impl Budget {
     /// the reservation above the hard limit.
     fn retain_cache(&self, bytes: usize, release: impl FnOnce()) {
         let mut s = self.state.lock().unwrap();
-        let active = s.active();
+        let working = s.working();
         let previous = s.shared();
-        if s.bytes - previous + active.max(bytes) <= self.ceiling(self.limits(), &s, 0) {
+        if s.bytes - previous + working.max(bytes) <= self.ceiling(self.limits(), &s, 0) {
             self.charge_cache(&mut s, bytes);
             return;
         }
@@ -360,13 +366,29 @@ impl Budget {
         self.set_cache(0);
     }
     fn charge_cache(&self, s: &mut State, bytes: usize) {
-        let active = s.active();
+        let working = s.working();
         let previous = s.shared();
         s.cache_bytes = bytes;
-        let current = active.max(bytes);
+        let current = working.max(bytes);
         s.bytes = s.bytes - previous + current;
         s.peak_bytes = s.peak_bytes.max(s.bytes);
         self.changed.notify_all();
+    }
+    /// Charge `lanes` develop turns a workspace each. Adding a turn fails,
+    /// changing nothing, when its workspace would exceed the ceiling.
+    fn set_lanes(&self, lanes: usize) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let (previous, before) = (s.shared(), s.lanes);
+        s.lanes = lanes;
+        let bytes = s.bytes - previous + s.shared();
+        if lanes > before.max(1) && bytes > self.ceiling(self.limits(), &s, 0) {
+            s.lanes = before;
+            return false;
+        }
+        s.bytes = bytes;
+        s.peak_bytes = s.peak_bytes.max(s.bytes);
+        self.changed.notify_all();
+        true
     }
     #[cfg(test)]
     fn acquire(self: &Arc<Self>, bytes: usize, exclusive: bool) -> Result<Lease> {
@@ -433,7 +455,9 @@ impl Budget {
                 bytes
             };
             let workspace = workspace.min(bytes);
-            let additional = bytes - workspace + workspace.saturating_sub(s.shared());
+            // A larger workspace is charged once per develop turn.
+            let shared = (workspace.max(s.active()) * s.lanes.max(1)).max(s.cache_bytes);
+            let additional = bytes - workspace + shared - s.shared();
             if s.count == 0
                 && s.cache_bytes > 0
                 && (exclusive || additional > available_limit.saturating_sub(s.bytes))
@@ -592,11 +616,14 @@ enum Message {
     Stage(usize, Stage),
     Done(FrameReport),
 }
-/// The one development slot: batch frames and previews take turns in it,
-/// alternating when both wait, and a turn owns the shared processing
-/// workspace and the compute device for its whole development. Device
-/// backends keep a single internal lock that a turn's development is the only
-/// contender for. Waits for a turn can be cancelled.
+/// The development slot: batch frames and previews take turns in it,
+/// alternating when both wait, and a turn owns a processing workspace for
+/// its whole development. Usually one turn holds the slot. A backend that
+/// reads one frame back while the next records ([`ComputeBackend::develop_lanes`])
+/// admits a second turn when the budget can charge it a second workspace.
+/// Device backends keep a single internal lock, held only to record and
+/// submit, never while waiting for another frame, so turns cannot deadlock
+/// on it. Waits for a turn can be cancelled.
 #[derive(Default)]
 pub struct DevelopSlot {
     state: Mutex<GateState>,
@@ -604,22 +631,43 @@ pub struct DevelopSlot {
 }
 #[derive(Default)]
 struct GateState {
-    busy: bool,
+    busy: usize,
+    /// The fewest lanes any current turn allows.
+    width: usize,
     turns: Turns,
 }
 /// A development turn; dropping it hands the slot to the next waiter.
 pub struct DevelopTurn<'a> {
     slot: &'a DevelopSlot,
+    budget: Option<&'a Budget>,
 }
 impl DevelopSlot {
+    /// A turn that develops alone.
     pub fn enter(&self, priority: Priority, cancel: &AtomicBool) -> Result<DevelopTurn<'_>> {
+        self.enter_beside(priority, cancel, 1, None)
+    }
+    /// A turn that may develop beside others while every turn allows
+    /// `lanes` at once and `budget` can charge the extra workspace.
+    fn enter_beside<'a>(
+        &'a self,
+        priority: Priority,
+        cancel: &AtomicBool,
+        lanes: usize,
+        budget: Option<&'a Budget>,
+    ) -> Result<DevelopTurn<'a>> {
         let mut s = self.state.lock().unwrap();
         s.turns.enqueue(priority);
         let entered = loop {
             if cancel.load(Ordering::Relaxed) {
                 break false;
             }
-            if !s.busy && !s.turns.yields(priority) {
+            // Lock order: the slot, then the budget; the budget never
+            // takes the slot.
+            if !s.turns.yields(priority)
+                && (s.busy == 0
+                    || (s.busy < lanes.min(s.width)
+                        && budget.is_some_and(|b| b.set_lanes(s.busy + 1))))
+            {
                 break true;
             }
             s = self
@@ -630,17 +678,27 @@ impl DevelopSlot {
         };
         s.turns.dequeue(priority);
         if entered {
-            s.busy = true;
+            s.width = if s.busy == 0 {
+                lanes
+            } else {
+                s.width.min(lanes)
+            };
+            s.busy += 1;
             s.turns.admitted(priority);
         }
         self.changed.notify_all();
         ensure!(entered, Cancelled);
-        Ok(DevelopTurn { slot: self })
+        Ok(DevelopTurn { slot: self, budget })
     }
 }
 impl Drop for DevelopTurn<'_> {
     fn drop(&mut self) {
-        self.slot.state.lock().unwrap().busy = false;
+        let mut s = self.slot.state.lock().unwrap();
+        s.busy -= 1;
+        if let Some(budget) = self.budget {
+            budget.set_lanes(s.busy);
+        }
+        drop(s);
         self.slot.changed.notify_all();
     }
 }
@@ -722,6 +780,16 @@ impl SharedResources {
     /// Processing frames currently admitted (retained results excluded).
     pub fn active_frames(&self) -> usize {
         self.budget.state.lock().unwrap().count
+    }
+    /// A develop turn for a frame whose backend allows `lanes` at once.
+    fn enter_develop(
+        &self,
+        priority: Priority,
+        cancel: &AtomicBool,
+        lanes: usize,
+    ) -> Result<DevelopTurn<'_>> {
+        self.slot
+            .enter_beside(priority, cancel, lanes, Some(&self.budget))
     }
     fn reset_peaks(&self) {
         let mut s = self.budget.state.lock().unwrap();
@@ -828,31 +896,47 @@ fn decode_frame(
         highlights,
     })
 }
-/// Develop a decoded frame inside the shared development stage.
+/// A develop turn for a decoded frame, and the lanes its backend allows.
+fn enter_develop<'a>(
+    frame: &raw::Decoded,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    shared: &'a SharedResources,
+    cancel: &AtomicBool,
+    priority: Priority,
+) -> Result<(DevelopTurn<'a>, usize)> {
+    let lanes = match frame {
+        raw::Decoded::Cfa(frame) if options.cfa.is_none() => {
+            let options = options.for_cfa(frame.mosaic.pattern.kind())?;
+            backend.develop_lanes(frame.mosaic.size(), options.algorithm.as_ref())
+        }
+        _ => 1,
+    };
+    Ok((shared.enter_develop(priority, cancel, lanes)?, lanes))
+}
+/// Develop a decoded frame during its turn in the development stage.
 #[allow(clippy::too_many_arguments)]
 fn develop_frame(
+    (_turn, lanes): (DevelopTurn<'_>, usize),
     frame: raw::Decoded,
     highlights: Option<develop::PreparedHighlights>,
     resources: &planning::ProcessingResources,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
-    cancel: &AtomicBool,
-    priority: Priority,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<develop::DevelopedFrame> {
-    ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
-    let _stage = shared.slot.enter(priority, cancel)?;
     on_stage(Stage::Developing);
     let workspace_limit = resources.processing_allowance;
     let half_tiles = resources.half_tile_allowance;
     let budget = &shared.budget;
-    // Retained storage must fit the workspace of either output.
+    // Retained storage must fit the workspace of either output, once per
+    // lane: overlapping develops keep a workspace each.
     let size = frame.size();
     let trim = half_tiles.map_or(workspace_limit, |half| {
         workspace_limit.min(half.saturating_add(size.pixels() * 6))
     });
-    backend.trim_workspace(trim, size);
+    backend.trim_workspace(trim.saturating_mul(lanes), size);
     budget.retain_cache(backend.cached_workspace_bytes(), || {
         backend.release_workspace()
     });
@@ -939,15 +1023,15 @@ pub fn develop_preview<T>(
             resources,
             highlights,
         } = decoded;
+        let turn = enter_develop(&frame, options, backend, shared, cancel, Priority::Preview)?;
         let frame = develop_frame(
+            turn,
             frame,
             highlights,
             &resources,
             options,
             backend,
             shared,
-            cancel,
-            Priority::Preview,
             &mut on_stage,
         )?;
         let timings = Timings {
@@ -1076,6 +1160,7 @@ fn run_with_events_and_probe(
     };
     shared.reset_peaks();
     let (decoded_tx, decoded_rx) = mpsc::sync_channel(schedule.max_inflight);
+    let decoded_rx = Mutex::new(decoded_rx);
     let (processed_tx, processed_rx) = mpsc::sync_channel(schedule.max_inflight);
     let (report_tx, report_rx) = mpsc::channel();
     let start = Instant::now();
@@ -1125,46 +1210,75 @@ fn run_with_events_and_probe(
                 }
             }
         });
-        let tx = report_tx.clone();
-        let failure = &record_failure;
-        scope.spawn(move || {
-            for (index, job, decoded) in decoded_rx {
-                let DecodedFrame {
-                    frame,
-                    lease,
-                    decode_time,
-                    resources,
-                    highlights,
-                } = decoded;
-                let mut on_stage = |stage| {
-                    let _ = tx.send(Message::Stage(index, stage));
-                };
-                let developed = guarded(|| {
-                    develop_frame(
-                        frame,
-                        highlights,
-                        &resources,
-                        options,
-                        backend,
-                        shared,
-                        cancel,
-                        Priority::Batch,
-                        &mut on_stage,
-                    )
-                });
-                match developed {
-                    Ok(frame) => {
-                        if processed_tx
-                            .send((index, job, frame, lease, decode_time, resources.settings))
-                            .is_err()
-                        {
+        // Two developers, so a backend with two develop lanes develops the
+        // next frame while this one's download is copied out. Each takes its
+        // turn before it releases the queue: frames enter in decode order.
+        let decoded_rx = &decoded_rx;
+        for _ in 0..2 {
+            let tx = report_tx.clone();
+            let failure = &record_failure;
+            let processed_tx = processed_tx.clone();
+            scope.spawn(move || {
+                loop {
+                    let (index, job, decoded, turn) = {
+                        let queue = decoded_rx.lock().unwrap();
+                        let Ok((index, job, decoded)) = queue.recv() else {
                             break;
+                        };
+                        let turn = enter_develop(
+                            &decoded.frame,
+                            options,
+                            backend,
+                            shared,
+                            cancel,
+                            Priority::Batch,
+                        );
+                        (index, job, decoded, turn)
+                    };
+                    let turn = match turn {
+                        Ok(turn) => turn,
+                        Err(e) => {
+                            failure(index, job, e, &tx);
+                            continue;
                         }
+                    };
+                    let DecodedFrame {
+                        frame,
+                        lease,
+                        decode_time,
+                        resources,
+                        highlights,
+                    } = decoded;
+                    let mut on_stage = |stage| {
+                        let _ = tx.send(Message::Stage(index, stage));
+                    };
+                    let developed = guarded(|| {
+                        develop_frame(
+                            turn,
+                            frame,
+                            highlights,
+                            &resources,
+                            options,
+                            backend,
+                            shared,
+                            &mut on_stage,
+                        )
+                    });
+                    match developed {
+                        Ok(frame) => {
+                            if processed_tx
+                                .send((index, job, frame, lease, decode_time, resources.settings))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(e) => failure(index, job, e, &tx),
                     }
-                    Err(e) => failure(index, job, e, &tx),
                 }
-            }
-        });
+            });
+        }
+        drop(processed_tx);
         // Storage sync and atomic publication run here, overlapping the next
         // frame's compression. Pixels and their lease are already released.
         let (written_tx, written_rx) =
@@ -2319,5 +2433,130 @@ mod tests {
         assert_eq!(report.frames.len(), 2);
         assert!(report.frames.iter().all(|r| r.result.is_err()));
         assert!(!jobs[0].output.exists());
+    }
+    #[test]
+    fn each_develop_lane_is_charged_a_workspace_and_reverses_exactly() {
+        let b = budget(200, 4);
+        let a = b.acquire_workspace(100, 80, false).unwrap();
+        let c = b.acquire_workspace(100, 80, false).unwrap();
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        // One turn is already charged; a second needs another workspace.
+        assert!(b.set_lanes(1));
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        assert!(b.set_lanes(2));
+        assert_eq!(b.state.lock().unwrap().bytes, 200);
+        // A third would exceed the limit and changes nothing.
+        assert!(!b.set_lanes(3));
+        assert_eq!(b.state.lock().unwrap().bytes, 200);
+        // An idle cache no larger than two workspaces is already covered.
+        b.set_cache(150);
+        assert_eq!(b.state.lock().unwrap().bytes, 200);
+        b.set_cache(0);
+        assert!(b.set_lanes(1));
+        assert_eq!(b.state.lock().unwrap().bytes, 120);
+        assert!(b.set_lanes(0));
+        drop((a, c));
+        assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    /// A backend with two develop lanes develops two batch frames at once
+    /// when the budget can charge both workspaces, and one at a time when
+    /// it cannot.
+    #[test]
+    fn batch_frames_overlap_development_when_two_workspaces_fit() {
+        use crate::{
+            backend::DemosaicAlgorithm,
+            image::{CfaImage, Interpolation, RgbImage},
+        };
+        use std::sync::atomic::AtomicUsize;
+        const WORKSPACE: usize = 256 << 20;
+        struct OverlappingBackend {
+            active: AtomicUsize,
+            peak: AtomicUsize,
+            wait: Duration,
+        }
+        impl ComputeBackend for OverlappingBackend {
+            fn name(&self) -> &'static str {
+                "overlapping"
+            }
+            fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+                true
+            }
+            fn working_bytes(
+                &self,
+                size: Size,
+                algorithm: &dyn DemosaicAlgorithm,
+            ) -> Result<usize> {
+                Ok(CpuBackend.working_bytes(size, algorithm)? + WORKSPACE)
+            }
+            fn develop_lanes(&self, _: Size, _: &dyn DemosaicAlgorithm) -> usize {
+                2
+            }
+            fn demosaic(
+                &self,
+                algorithm: &dyn DemosaicAlgorithm,
+                input: &CfaImage<Interpolation>,
+            ) -> Result<RgbImage<Interpolation>> {
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.peak.fetch_max(active, Ordering::SeqCst);
+                // Give the other frame time to develop beside this one.
+                let start = Instant::now();
+                while self.peak.load(Ordering::SeqCst) < 2 && start.elapsed() < self.wait {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let output = CpuBackend.demosaic(algorithm, input);
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                output
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let jobs: Vec<_> = (0..2)
+            .map(|index| {
+                let input = dir.path().join(format!("{index}.DNG"));
+                std::fs::write(&input, test_dng::fixture()).unwrap();
+                Job {
+                    input,
+                    output: dir.path().join(format!("{index}.exr")),
+                }
+            })
+            .collect();
+        let options = DevelopOptions {
+            highlight: Arc::new(crate::highlight::OFF),
+            ..Default::default()
+        };
+        for (limit, wait, overlapped) in [
+            (WORKSPACE * 3, Duration::from_secs(5), true),
+            (WORKSPACE * 3 / 2, Duration::from_millis(300), false),
+        ] {
+            for job in &jobs {
+                let _ = std::fs::remove_file(&job.output);
+            }
+            let backend = OverlappingBackend {
+                active: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                wait,
+            };
+            let batch = run(
+                &jobs,
+                &options,
+                &ExrSettings::default(),
+                &ScheduleOptions {
+                    memory_limit: limit,
+                    memory_policy: MemoryPolicy::Fixed(limit),
+                    max_inflight: 2,
+                    threads: 2,
+                    ..Default::default()
+                },
+                &backend,
+            )
+            .unwrap();
+            assert!(
+                batch.frames.iter().all(|frame| frame.result.is_ok()),
+                "{:?}",
+                batch.frames
+            );
+            assert_eq!(backend.peak.into_inner() == 2, overlapped, "limit {limit}");
+            assert_eq!(batch.peak_inflight, 2);
+            assert!(batch.peak_reserved_bytes <= limit);
+        }
     }
 }
