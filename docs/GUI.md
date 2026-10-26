@@ -57,6 +57,14 @@ the viewer are added to the queue without changing the viewer's frame.
   a walk are skipped, as on the command line; an explicitly chosen link is
   followed. Submissions wait until scans finish. *Cancel scan* keeps what was
   already added.
+- The probe also reads each file's sensor kind (Bayer or X-Trans). When
+  imports finish, the demosaic algorithm follows the frames they added, as an
+  edit in the settings panel would, with a line in the log: X-Trans frames
+  select the X-Trans default (`dmodx`) unless a Bayer frame is queued, which
+  an X-Trans algorithm cannot develop; Bayer frames select the Bayer default
+  (`dmod`) when the algorithm is X-Trans only. Either way X-Trans frames
+  develop with an X-Trans algorithm, substituted per frame. Restored sessions
+  and glob imports are not probed and keep the setting.
 - **Remove from queue** never deletes or moves source files. Selecting a
   folder removes every frame below it. *Undo* restores the most recent
   removals (64 groups) with their status. Frames in a running batch are

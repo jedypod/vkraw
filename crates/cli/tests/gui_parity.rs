@@ -45,6 +45,7 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
     let Added::New(id) = queue.add(Candidate {
         path: path.clone(),
         located: path,
+        cfa: None,
     }) else {
         panic!()
     };

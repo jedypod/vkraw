@@ -1,4 +1,4 @@
-"""Regenerate crates/core/tests/data/dmodx-linear.csv from the Python DMOD-X reference.
+"""Regenerate crates/core/tests/data/dmodx-linear.csv from the Python DMODX reference.
 
 Run from the repository root with the demosaic-py virtual environment that has the
 demosaic_xtrans plugin installed (demosaic-dev/XTRANS_v1):
@@ -7,7 +7,7 @@ demosaic_xtrans plugin installed (demosaic-dev/XTRANS_v1):
 
 Input is a synthetic mosaic in float64 with the linear (identity) transfer:
 ((3x² + 5y² + 7xy + 17x + 31y) % 97)/63 − 0.3, so that every candidate has a real
-roughness. Two variants (the registry applies no post-filter): `hq`, DMOD-X with its
+roughness. Two variants (the registry applies no post-filter): `hq`, DMODX with its
 defaults, and `fast`, without the multi-carrier candidate (vkraw's `hq` = 0). Each on
 Fujifilm's layout and four other phases of it, at the smallest size the reference accepts
 (6x6), an odd size and one larger than the 21-pixel reach.

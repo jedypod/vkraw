@@ -172,7 +172,7 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
 fn xtrans_rotate_first_matches_rotate_after_for_every_orientation() {
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (67u32, 52u32);
-    // The default (DMOD-X through the Bayer default's fallback) and hq off.
+    // The default (DMODX through the Bayer default's fallback) and hq off.
     let variants = [
         ("hq", DevelopOptions::default()),
         (

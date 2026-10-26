@@ -84,6 +84,7 @@ fn shoot(dir: &Path, names: &[&str]) -> (Queue, Vec<FrameId>) {
             match queue.add(Candidate {
                 path: path.clone(),
                 located: path,
+                cfa: None,
             }) {
                 vkraw_app::queue::Added::New(id) => id,
                 _ => panic!(),
@@ -260,6 +261,7 @@ fn collisions_are_rejected_before_any_directory_is_created() {
         if let vkraw_app::queue::Added::New(id) = queue.add(Candidate {
             path: path.clone(),
             located: path,
+            cfa: None,
         }) {
             ids.push(id);
         }
