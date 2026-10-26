@@ -530,12 +530,14 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     let before = frame.mosaic.samples().to_vec();
     let gains = [2., 1., 1.5];
     GAINMATCH
-        .apply_bayer(
+        .apply_cfa(
             &mut frame.mosaic,
+            vkraw_core::image::Rect::full(size),
             frame.clipping,
             gains,
             &vkraw_core::backend::CpuBackend,
         )
+        .unwrap()
         .unwrap();
     assert_ne!(before, frame.mosaic.samples());
     // Explicit stages establish the CLI contract independently of develop().

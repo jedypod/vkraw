@@ -90,12 +90,14 @@ fn rhi_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
     let size = Size::new(13, 11).unwrap();
     let mut reference = frame(size);
     let original = reference.mosaic.samples().to_vec();
-    RHI.apply_bayer(
+    RHI.apply_cfa(
         &mut reference.mosaic,
+        Rect::full(size),
         reference.clipping,
         [2., 1., 1.5],
         &CpuBackend,
     )
+    .unwrap()
     .unwrap();
     assert_ne!(reference.mosaic.samples(), &original);
     for device_transfer in [false, true] {
@@ -176,16 +178,17 @@ impl HighlightReconstruction for CheckingClipping {
     fn name(&self) -> &'static str {
         "checking"
     }
-    fn apply_bayer(
+    fn apply_cfa(
         &self,
         _: &mut CfaImage<Linear>,
+        _: Rect,
         clipping: [f32; 3],
         gains: [f32; 3],
         _: &dyn ComputeBackend,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<Vec<(String, String)>>> {
         assert_eq!(clipping, self.0);
         assert_eq!(gains, [2., 1., 1.5]);
-        Ok(true)
+        Ok(Some(Vec::new()))
     }
 }
 

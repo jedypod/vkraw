@@ -54,63 +54,37 @@ pub trait HighlightReconstruction: Send + Sync {
     fn supports(&self, kind: CfaKind) -> bool {
         self.requirements().cfa == kind
     }
-    /// Optional linear Bayer stage, before the demosaic transfer. `clipping`
-    /// is in camera space; `gains` are the selected downstream white balance.
-    /// `backend` may execute image-wide solves. Return true when handled.
-    fn apply_bayer(
+    /// The linear CFA stage, before the demosaic transfer. `area` is the
+    /// sensor's active area: photosites outside it are not image and must not
+    /// inform repairs; methods that work per photosite may ignore it.
+    /// `clipping` is in camera space; `gains` are the selected downstream
+    /// white balance. `backend` may execute image-wide solves. Returns
+    /// metadata measured from this frame (such as levels the method
+    /// estimated), or None when the method has no CFA stage.
+    fn apply_cfa(
         &self,
-        _: &mut CfaImage<Linear>,
-        _: [f32; 3],
-        _: [f32; 3],
-        _: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        Ok(false)
-    }
-    /// [`Self::apply_bayer`] restricted to `area`, the sensor's active area:
-    /// photosites outside it are not image and must not inform repairs.
-    /// Methods that work per photosite may ignore it.
-    fn apply_bayer_within(
-        &self,
-        image: &mut CfaImage<Linear>,
+        _image: &mut CfaImage<Linear>,
         _area: Rect,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        self.apply_bayer(image, clipping, gains, backend)
-    }
-    /// [`Self::apply_bayer_within`], also returning metadata measured from
-    /// this frame (such as levels the method estimated). None when the
-    /// method has no CFA stage.
-    fn apply_cfa_within(
-        &self,
-        image: &mut CfaImage<Linear>,
-        area: Rect,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
+        _clipping: [f32; 3],
+        _gains: [f32; 3],
+        _backend: &dyn ComputeBackend,
     ) -> Result<Option<Vec<(String, String)>>> {
-        Ok(self
-            .apply_bayer_within(image, area, clipping, gains, backend)?
-            .then(Vec::new))
+        Ok(None)
     }
     /// True when admission should measure [`Self::scratch_bytes`] from the
     /// decoded CFA instead of reserving `scratch_bytes_per_pixel` up front.
     fn measures_scratch(&self) -> bool {
         false
     }
-    /// Bayer-stage host scratch for this decoded frame (`measures_scratch`).
-    fn scratch_bytes(&self, _: &CfaImage<Linear>, _: [f32; 3]) -> Result<usize> {
-        Ok(0)
-    }
-    /// [`Self::scratch_bytes`] for [`Self::apply_bayer_within`].
-    fn scratch_bytes_within(
+    /// Host scratch of [`Self::apply_cfa`] for this decoded frame
+    /// (`measures_scratch`).
+    fn scratch_bytes(
         &self,
-        image: &CfaImage<Linear>,
+        _image: &CfaImage<Linear>,
         _area: Rect,
-        clipping: [f32; 3],
+        _clipping: [f32; 3],
     ) -> Result<usize> {
-        self.scratch_bytes(image, clipping)
+        Ok(0)
     }
     /// Method settings recorded in output metadata.
     fn metadata(&self) -> Vec<(String, String)> {

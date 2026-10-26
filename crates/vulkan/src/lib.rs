@@ -2510,7 +2510,12 @@ mod tests {
             let mut image =
                 CfaImage::<Linear>::new(Plane::new(size, raw.data().to_vec()).unwrap(), pattern)
                     .unwrap();
-            assert!(RHI.apply_bayer(&mut image, [1.; 3], [1.; 3], &gpu).unwrap());
+            let area = vkraw_core::image::Rect::full(image.size());
+            assert!(
+                RHI.apply_cfa(&mut image, area, [1.; 3], [1.; 3], &gpu)
+                    .unwrap()
+                    .is_some()
+            );
             image.samples().to_vec()
         };
         gpu.demosaic(&DWI, &CfaImage::new(raw.clone(), pattern).unwrap())

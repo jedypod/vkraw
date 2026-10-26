@@ -533,7 +533,7 @@ pub(crate) fn develop_prepared(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let start = Instant::now();
-    let cfa_highlights = options.highlight.apply_cfa_within(
+    let cfa_highlights = options.highlight.apply_cfa(
         &mut frame.mosaic,
         frame.active_area,
         highlights.clipping,

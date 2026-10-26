@@ -209,23 +209,29 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         fn measures_scratch(&self) -> bool {
             true
         }
-        fn scratch_bytes(&self, i: &CfaImage<Linear>, c: [f32; 3]) -> anyhow::Result<usize> {
+        fn scratch_bytes(
+            &self,
+            i: &CfaImage<Linear>,
+            _: Rect,
+            c: [f32; 3],
+        ) -> anyhow::Result<usize> {
             assert_eq!(i.samples(), self.expected);
             assert_eq!(c, self.clipping);
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(0)
         }
-        fn apply_bayer(
+        fn apply_cfa(
             &self,
             i: &mut CfaImage<Linear>,
+            _: Rect,
             c: [f32; 3],
             _: [f32; 3],
             _: &dyn ComputeBackend,
-        ) -> anyhow::Result<bool> {
+        ) -> anyhow::Result<Option<Vec<(String, String)>>> {
             assert_eq!(i.samples(), self.expected);
             assert_eq!(c, self.clipping);
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(true)
+            Ok(Some(Vec::new()))
         }
     }
     let dir = tempfile::tempdir().unwrap();

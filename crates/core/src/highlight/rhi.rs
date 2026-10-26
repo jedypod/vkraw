@@ -284,29 +284,7 @@ impl HighlightReconstruction for Rhi {
             cfa: CfaKind::Bayer,
         }
     }
-    fn apply_bayer(
-        &self,
-        image: &mut CfaImage<Linear>,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        let area = image::Rect::full(image.size());
-        self.apply_bayer_within(image, area, clipping, gains, backend)
-    }
-    fn apply_bayer_within(
-        &self,
-        image: &mut CfaImage<Linear>,
-        area: image::Rect,
-        clipping: [f32; 3],
-        gains: [f32; 3],
-        backend: &dyn ComputeBackend,
-    ) -> Result<bool> {
-        Ok(self
-            .apply_cfa_within(image, area, clipping, gains, backend)?
-            .is_some())
-    }
-    fn apply_cfa_within(
+    fn apply_cfa(
         &self,
         image: &mut CfaImage<Linear>,
         area: image::Rect,
@@ -326,15 +304,7 @@ impl HighlightReconstruction for Rhi {
     fn measures_scratch(&self) -> bool {
         true
     }
-    fn scratch_bytes(&self, image: &CfaImage<Linear>, clipping: [f32; 3]) -> Result<usize> {
-        scratch_bytes(
-            image,
-            image::Rect::full(image.size()),
-            clipping,
-            self.settings,
-        )
-    }
-    fn scratch_bytes_within(
+    fn scratch_bytes(
         &self,
         image: &CfaImage<Linear>,
         area: image::Rect,

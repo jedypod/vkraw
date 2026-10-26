@@ -157,11 +157,11 @@ impl<'a> FrameResourcePlan<'a> {
         let options = self.options.for_cfa(frame.mosaic.pattern.kind())?;
         let substituted = matches!(options, std::borrow::Cow::Owned(_));
         let scratch = if options.cfa.is_none() && options.highlight.measures_scratch() {
-            Some(options.highlight.scratch_bytes_within(
-                &frame.mosaic,
-                frame.active_area,
-                clipping,
-            )?)
+            Some(
+                options
+                    .highlight
+                    .scratch_bytes(&frame.mosaic, frame.active_area, clipping)?,
+            )
         } else {
             None
         };

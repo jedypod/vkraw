@@ -4,7 +4,7 @@ use vkraw_core::{
         HighlightReconstruction,
         rhi::{Rhi, Settings},
     },
-    image::{BayerPattern, CfaImage, Linear, Plane, Size, XTransPattern},
+    image::{BayerPattern, CfaImage, Linear, Plane, Rect, Size, XTransPattern},
 };
 use vkraw_vulkan::VulkanBackend;
 #[test]
@@ -49,10 +49,18 @@ fn rhi_actual_device_matches_cpu_and_preserves_measured_samples() {
             )
             .unwrap();
             Rhi { settings }
-                .apply_bayer(&mut cpu, [1.; 3], [1.; 3], &CpuBackend)
+                .apply_cfa(
+                    &mut cpu,
+                    Rect::full(raw.size()),
+                    [1.; 3],
+                    [1.; 3],
+                    &CpuBackend,
+                )
+                .unwrap()
                 .unwrap();
             Rhi { settings }
-                .apply_bayer(&mut device, [1.; 3], [1.; 3], &gpu)
+                .apply_cfa(&mut device, Rect::full(raw.size()), [1.; 3], [1.; 3], &gpu)
+                .unwrap()
                 .unwrap();
             let error = cpu
                 .samples()
@@ -119,10 +127,18 @@ fn rhi_xtrans_directional_solves_on_the_device_match_cpu() {
             };
             let (mut cpu, mut device) = (copy(), copy());
             Rhi { settings }
-                .apply_bayer(&mut cpu, [1.; 3], [1.; 3], &CpuBackend)
+                .apply_cfa(
+                    &mut cpu,
+                    Rect::full(raw.size()),
+                    [1.; 3],
+                    [1.; 3],
+                    &CpuBackend,
+                )
+                .unwrap()
                 .unwrap();
             Rhi { settings }
-                .apply_bayer(&mut device, [1.; 3], [1.; 3], &gpu)
+                .apply_cfa(&mut device, Rect::full(raw.size()), [1.; 3], [1.; 3], &gpu)
+                .unwrap()
                 .unwrap();
             let error = cpu
                 .samples()

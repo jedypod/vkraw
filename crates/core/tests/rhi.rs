@@ -1,11 +1,35 @@
 use vkraw_core::{
-    backend::CpuBackend,
+    backend::{ComputeBackend, CpuBackend},
     highlight::{
         HighlightReconstruction, RHI,
         rhi::{Rhi, Settings},
     },
     image::{BayerPattern, CfaImage, Linear, Plane, Rect, Size},
 };
+/// The CFA stage over the whole mosaic; true when it ran.
+trait ApplyFull {
+    fn apply_full(
+        &self,
+        image: &mut CfaImage<Linear>,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> anyhow::Result<bool>;
+}
+impl<T: HighlightReconstruction> ApplyFull for T {
+    fn apply_full(
+        &self,
+        image: &mut CfaImage<Linear>,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> anyhow::Result<bool> {
+        let area = Rect::full(image.size());
+        Ok(self
+            .apply_cfa(image, area, clipping, gains, backend)?
+            .is_some())
+    }
+}
 fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> CfaImage<Linear> {
     CfaImage::new(Plane::new(Size::new(w, h).unwrap(), data).unwrap(), pattern).unwrap()
 }
@@ -50,7 +74,7 @@ fn accepted_cpp_reference_all_patterns_edges_and_caps() {
                     ..Settings::ORIGINAL
                 }
             }
-            .apply_bayer(&mut out, [1.; 3], [1.; 3], &CpuBackend)
+            .apply_full(&mut out, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap()
         );
         for (p, (&v, &e)) in out.samples().iter().zip(&expected).enumerate() {
@@ -100,7 +124,7 @@ fn zero_and_one_iteration_are_finite_previews_and_settings_are_validated() {
             ..Settings::default()
         };
         Rhi { settings }
-            .apply_bayer(&mut out, [1.; 3], [4., 1., 2.], &CpuBackend)
+            .apply_full(&mut out, [1.; 3], [4., 1., 2.], &CpuBackend)
             .unwrap();
         assert!(out.samples().iter().all(|v| v.is_finite()));
         for (a, b) in raw.samples().iter().zip(out.samples()) {
@@ -126,7 +150,7 @@ fn no_donors_and_nonpositive_min_remain_exact() {
     for pattern in BayerPattern::ALL {
         let mut all = image(27, 19, pattern, vec![1.; 27 * 19]);
         let before = all.samples().to_vec();
-        RHI.apply_bayer(&mut all, [1.; 3], [1.; 3], &CpuBackend)
+        RHI.apply_full(&mut all, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
         assert!(all.samples().iter().all(|v| v.is_finite()));
         // Uniform saturated data is also a uniform observed ratio, so it stays flat.
@@ -140,7 +164,7 @@ fn no_donors_and_nonpositive_min_remain_exact() {
         });
         let mut dark = CfaImage::<Linear>::new(plane, pattern).unwrap();
         let bits: Vec<_> = dark.samples().iter().map(|v| v.to_bits()).collect();
-        RHI.apply_bayer(&mut dark, [1.; 3], [1.; 3], &CpuBackend)
+        RHI.apply_full(&mut dark, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
         assert_eq!(
             bits,
@@ -163,15 +187,14 @@ fn white_balance_does_not_change_raw_reconstruction_and_channel_clips_are_honore
         a.pattern,
     )
     .unwrap();
-    RHI.apply_bayer(&mut a, [1.; 3], [1.; 3], &CpuBackend)
+    RHI.apply_full(&mut a, [1.; 3], [1.; 3], &CpuBackend)
         .unwrap();
-    RHI.apply_bayer(&mut b, [1.; 3], [8., 1., 3.], &CpuBackend)
+    RHI.apply_full(&mut b, [1.; 3], [8., 1., 3.], &CpuBackend)
         .unwrap();
     assert_eq!(a.samples(), b.samples());
     let raw = b.samples().to_vec();
     let clips = [0.8, 1.1, 1.4];
-    RHI.apply_bayer(&mut b, clips, [1.; 3], &CpuBackend)
-        .unwrap();
+    RHI.apply_full(&mut b, clips, [1.; 3], &CpuBackend).unwrap();
     for (p, &v) in raw.iter().enumerate() {
         if v as f64 <= 0.96 * clips[pattern.channel(p % 41, p / 41)] as f64 {
             assert_eq!(v.to_bits(), b.samples()[p].to_bits());
@@ -235,7 +258,8 @@ fn only_the_active_area_informs_or_receives_repairs() {
             pattern,
         )
         .unwrap();
-        RHI.apply_bayer_within(&mut within, area, [1.; 3], [1.; 3], &CpuBackend)
+        RHI.apply_cfa(&mut within, area, [1.; 3], [1.; 3], &CpuBackend)
+            .unwrap()
             .unwrap();
         let mut cropped = CfaImage::<Linear>::new(
             Plane::from_fn(Size::new(area.width, area.height).unwrap(), |x, y| {
@@ -244,7 +268,7 @@ fn only_the_active_area_informs_or_receives_repairs() {
             pattern.shifted(area.x, area.y),
         )
         .unwrap();
-        RHI.apply_bayer(&mut cropped, [1.; 3], [1.; 3], &CpuBackend)
+        RHI.apply_full(&mut cropped, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
         for y in 0..h {
             for x in 0..w {
@@ -276,7 +300,7 @@ fn only_the_active_area_informs_or_receives_repairs() {
             pattern,
         )
         .unwrap();
-        RHI.apply_bayer(&mut unrestricted, [1.; 3], [1.; 3], &CpuBackend)
+        RHI.apply_full(&mut unrestricted, [1.; 3], [1.; 3], &CpuBackend)
             .unwrap();
         assert_ne!(unrestricted.samples(), within.samples(), "{pattern:?}");
     }

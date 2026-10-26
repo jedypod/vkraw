@@ -15,7 +15,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{CfaImage, CfaKind, Linear, Plane},
+    image::{CfaImage, CfaKind, Linear, Plane, Rect},
 };
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -142,13 +142,26 @@ impl HighlightReconstruction for GainMatch {
             ),
         ]
     }
-    fn apply_bayer(
+    /// Works per photosite, so the active area does not matter.
+    fn apply_cfa(
+        &self,
+        image: &mut CfaImage<Linear>,
+        _: Rect,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        _: &dyn ComputeBackend,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        self.repair(image, clipping, gains)?;
+        Ok(Some(Vec::new()))
+    }
+}
+impl GainMatch {
+    fn repair(
         &self,
         image: &mut CfaImage<Linear>,
         clipping: [f32; 3],
         gains: [f32; 3],
-        _: &dyn ComputeBackend,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.settings.validate()?;
         let bayer = image.pattern.kind() == CfaKind::Bayer;
         let model = Model::new(clipping, gains, self.settings)?;
@@ -174,7 +187,7 @@ impl HighlightReconstruction for GainMatch {
                 Ok(())
             })?;
         image.plane = Plane::new(size, output)?;
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -328,10 +341,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        backend::CpuBackend,
-        image::{BayerPattern, CfaPattern, Size, XTransPattern},
-    };
+    use crate::image::{BayerPattern, CfaPattern, Size, XTransPattern};
 
     const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
 
@@ -426,9 +436,7 @@ mod tests {
                     for pattern in patterns() {
                         let mut image = mosaic(size, pattern, camera);
                         let original = image.samples().to_vec();
-                        GAINMATCH
-                            .apply_bayer(&mut image, clipping, gains, &CpuBackend)
-                            .unwrap();
+                        GAINMATCH.repair(&mut image, clipping, gains).unwrap();
                         for y in 0..size.height {
                             for x in 0..size.width {
                                 let c = pattern.channel(x, y);
@@ -469,7 +477,7 @@ mod tests {
                 let mut image = mosaic(size, pattern, rgb);
                 let original = image.samples().to_vec();
                 GAINMATCH
-                    .apply_bayer(&mut image, [1.; 3], [1.97, 1., 1.62], &CpuBackend)
+                    .repair(&mut image, [1.; 3], [1.97, 1., 1.62])
                     .unwrap();
                 let same = image
                     .samples()
@@ -487,9 +495,7 @@ mod tests {
         let gains = [1.97, 1., 1.62];
         for pattern in patterns() {
             let mut image = mosaic(size, pattern, [1.; 3]);
-            GAINMATCH
-                .apply_bayer(&mut image, [1.; 3], gains, &CpuBackend)
-                .unwrap();
+            GAINMATCH.repair(&mut image, [1.; 3], gains).unwrap();
             for y in 0..size.height {
                 for x in 0..size.width {
                     if !complete(pattern, size, x, y) {
@@ -563,7 +569,7 @@ mod tests {
                 )
                 .unwrap();
                 GAINMATCH
-                    .apply_bayer(&mut image, [1.; 3], [2., 1., 1.5], &CpuBackend)
+                    .repair(&mut image, [1.; 3], [2., 1., 1.5])
                     .unwrap();
                 assert!(image.samples().iter().all(|v| v.is_finite()));
             }
@@ -579,11 +585,7 @@ mod tests {
             ([1.; 3], [1., f32::NAN, 1.]),
             ([1.; 3], [-1., 1., 1.]),
         ] {
-            assert!(
-                GAINMATCH
-                    .apply_bayer(&mut image, clipping, gains, &CpuBackend)
-                    .is_err()
-            );
+            assert!(GAINMATCH.repair(&mut image, clipping, gains).is_err());
         }
         let invalid = GainMatch {
             settings: Settings {
@@ -592,10 +594,6 @@ mod tests {
             },
         };
         let mut image = mosaic(size, BayerPattern::Rggb, [1.; 3]);
-        assert!(
-            invalid
-                .apply_bayer(&mut image, [1.; 3], [1.; 3], &CpuBackend)
-                .is_err()
-        );
+        assert!(invalid.repair(&mut image, [1.; 3], [1.; 3]).is_err());
     }
 }
