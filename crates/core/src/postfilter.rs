@@ -11,7 +11,7 @@
 //! algorithms' (phase-preserving reflection).
 use crate::{
     backend::{Algorithm, DemosaicAlgorithm, Descriptor, Parameter, Setting, SettingKind},
-    image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage, reflect},
+    image::{CfaImage, Interpolation, Plane, RgbImage, reflect},
 };
 use anyhow::Result;
 use rayon::prelude::*;
@@ -130,11 +130,10 @@ pub struct Filtered {
 }
 impl Filtered {
     /// `inner` followed by `filter`; algorithms whose output is not at sensor
-    /// resolution (`half`) or that demosaic another CFA than Bayer have no
-    /// Bayer-grid frequency to remove and are returned unchanged.
+    /// resolution (`half`) are returned unchanged.
     pub fn wrap(inner: Algorithm, filter: PostFilter) -> Algorithm {
         let d = inner.descriptor();
-        if d.downsample != 1 || d.cfa != CfaKind::Bayer {
+        if d.downsample != 1 {
             return inner;
         }
         std::sync::Arc::new(Self { inner, filter })
