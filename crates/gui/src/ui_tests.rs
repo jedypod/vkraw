@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 mod dng;
 use crate::{
-    app::{Startup, VKrawApp},
+    app::{ImportSource, Startup, VKrawApp},
     render::ImageRenderer,
 };
 use eframe::egui;
@@ -64,6 +64,11 @@ fn harness_scaled(output: &Path, scale: f32) -> Option<Harness<'static, VKrawApp
         });
     Some(harness)
 }
+/// Import `paths` as the Add buttons do.
+fn add(h: &mut Harness<'static, VKrawApp>, paths: Vec<PathBuf>) {
+    let ctx = h.ctx.clone();
+    h.state_mut().import(&ctx, paths, ImportSource::Paths);
+}
 fn viewer(app: &VKrawApp) -> std::sync::MutexGuard<'_, crate::viewer_ui::ViewerShared> {
     app.viewer.lock().unwrap()
 }
@@ -113,7 +118,7 @@ fn queue_curation_processing_and_the_single_viewer() {
     let Some(mut h) = harness(&out) else {
         return;
     };
-    h.state_mut().import(vec![root.clone()], false, false);
+    add(&mut h, vec![root.clone()]);
     until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 4);
     // The imported root is expanded; nested folders and frames are rows.
     h.get_by_label("b");
@@ -237,7 +242,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         return;
     };
     h.state_mut().set_detect_sequences(true);
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "sequence import", |a| {
         !a.scanning() && a.queue.len() == 3
     });
@@ -347,7 +352,7 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
     };
     h.state_mut().set_detect_sequences(true);
     h.state_mut().pending_view = Some(root.join("take_000000.DNG").canonicalize().unwrap());
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "sequence preview", |a| {
         viewer(a).state.image().is_some()
     });
@@ -410,7 +415,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     };
     h.state_mut().set_detect_sequences(true);
     h.state_mut().pending_view = Some(root.join("f0.dng").canonicalize().unwrap());
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "preview", |a| viewer(a).state.image().is_some());
     let original = viewer(h.state()).state.image().unwrap().clone();
     h.get_by_label("Snapshot").click_accesskit();
@@ -596,7 +601,7 @@ fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
     let Some(mut h) = harness(&out) else {
         return;
     };
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 1);
     fn field<'h>(h: &'h Harness<'static, VKrawApp>) -> egui_kittest::Node<'h> {
         h.get_by_role_and_label(egui::accesskit::Role::TextInput, "RHI tone dome")
@@ -700,10 +705,10 @@ fn xtrans_imports_keep_dmod_and_make_diag_inactive() {
             .collect();
         let app = h.state_mut();
         app.scan_tx
-            .send((false, ImportEvent::Frames(batch)))
+            .send((ImportSource::Paths, ImportEvent::Frames(batch)))
             .unwrap();
         let finished = ImportEvent::Finished(Default::default());
-        app.scan_tx.send((false, finished)).unwrap();
+        app.scan_tx.send((ImportSource::Paths, finished)).unwrap();
         h.step();
     };
     let diag = |h: &Harness<'static, VKrawApp>| {
@@ -767,7 +772,7 @@ fn an_unchanged_viewer_requests_exactly_one_preview() {
     };
     let file = root.join("f2.dng");
     h.state_mut().pending_view = Some(file.canonicalize().unwrap());
-    h.state_mut().import(vec![file, root], false, false);
+    add(&mut h, vec![file, root]);
     until(&mut h, "first preview", |a| {
         viewer(a).state.image().is_some()
     });
@@ -791,7 +796,7 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
     };
     let file = root.join("f0.dng").canonicalize().unwrap();
     h.state_mut().pending_view = Some(file);
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "preview", |a| viewer(a).state.image().is_some());
     {
         // Clip every positive sample to white so the image is easy to find.
@@ -881,7 +886,7 @@ fn viewer_keys_and_gestures() {
     };
     let first = root.join("b/f1.dng").canonicalize().unwrap();
     h.state_mut().pending_view = Some(first);
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "preview", |a| viewer(a).state.image().is_some());
     h.step();
     // Hover the image so the embedded viewer receives keys.
@@ -1205,7 +1210,7 @@ fn queue_selection_follows_the_viewer_without_overriding_folders() {
         return;
     };
     h.state_mut().pending_view = Some(root.join("f2.dng").canonicalize().unwrap());
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "viewer", |a| viewer(a).state.target().is_some());
     h.step();
     let target = viewer(h.state()).state.target().unwrap().frame;
@@ -1238,7 +1243,7 @@ fn render_selection_includes_frames_inside_selected_folders() {
     let Some(mut h) = harness(&out) else {
         return;
     };
-    h.state_mut().import(vec![root], false, false);
+    add(&mut h, vec![root]);
     until(&mut h, "import", |a| a.queue.len() == 6);
     h.get_by_label("⊞ Expand all").click_accesskit();
     h.step();

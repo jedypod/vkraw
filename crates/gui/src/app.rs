@@ -52,13 +52,13 @@ pub struct FrameRecord {
 pub struct RunView {
     pub id: u64,
     pub kind: RunKind,
-    pub submitted: usize,
+    pub(crate) submitted: usize,
     pub started: Instant,
     pub writes: HashMap<FrameId, PathBuf>,
     pub preflight: bool,
-    pub succeeded: usize,
-    pub failed: usize,
-    pub skipped: usize,
+    pub(crate) succeeded: usize,
+    pub(crate) failed: usize,
+    pub(crate) skipped: usize,
     pub cancelled: usize,
     pub backend: String,
     pub cancelling: bool,
@@ -84,17 +84,12 @@ struct SessionVersion {
     geometry: Option<vkraw_app::persist::Geometry>,
     viewer_open: bool,
 }
-struct Scan {
-    importer: Importer,
-}
 /// Command-line choices applied once the window starts.
 #[derive(Default)]
 pub struct Startup {
     pub detect_sequences: Option<bool>,
     pub output: Option<PathBuf>,
     pub view: Option<PathBuf>,
-    /// Session file; None uses the platform data folder.
-    pub session: Option<PathBuf>,
     /// Neither restore nor save a session.
     pub ephemeral: bool,
 }
@@ -117,8 +112,16 @@ pub struct PlanView {
     pub changed_at: Option<Instant>,
 }
 
+/// Where an import came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImportSource {
+    Paths,
+    /// One pattern, expanded as the command line does.
+    Glob,
+    /// Dropped on the viewer, which reports the result.
+    ViewerDrop,
+}
 pub struct VKrawApp {
-    pub ctx: egui::Context,
     started: Instant,
     pub registries: Registries,
     pub settings: Settings,
@@ -126,28 +129,28 @@ pub struct VKrawApp {
     /// Typed text that does not parse yet, by descriptor id.
     pub field_errors: HashMap<String, String>,
     pub compatibility: Vec<String>,
-    pub last_edit: Instant,
+    last_edit: Instant,
     pub queue: Queue,
     pub removed: Vec<PathBuf>,
     pub queue_view: QueueView,
     pub settings_view: SettingsView,
-    pub records: HashMap<FrameId, FrameRecord>,
+    records: HashMap<FrameId, FrameRecord>,
     pub output_directory: Option<PathBuf>,
     pub plan: PlanView,
-    pub coordinator: Coordinator,
+    pub(crate) coordinator: Coordinator,
     pub run: Option<RunView>,
     next_run: u64,
-    scans: Vec<Scan>,
-    pub(crate) scan_tx: mpsc::Sender<(bool, ImportEvent)>,
-    scan_rx: mpsc::Receiver<(bool, ImportEvent)>,
-    pub scan: ScanStatus,
-    pub log: Vec<LogEntry>,
-    pub show_log: bool,
-    pub viewer: Arc<Mutex<ViewerShared>>,
+    scans: Vec<Importer>,
+    pub(crate) scan_tx: mpsc::Sender<(ImportSource, ImportEvent)>,
+    scan_rx: mpsc::Receiver<(ImportSource, ImportEvent)>,
+    scan: ScanStatus,
+    log: Vec<LogEntry>,
+    show_log: bool,
+    pub(crate) viewer: Arc<Mutex<ViewerShared>>,
     pub dialogs: Dialogs,
     pub details: Option<FrameId>,
-    pub about: bool,
-    pub glob_entry: Option<String>,
+    about: bool,
+    glob_entry: Option<String>,
     session_path: Option<PathBuf>,
     /// Bumped by [`Self::settings_changed`].
     settings_revision: u64,
@@ -158,10 +161,10 @@ pub struct VKrawApp {
     saving: Option<std::thread::JoinHandle<()>>,
     confirm_close: bool,
     quitting: bool,
-    pub render_info: String,
+    render_info: String,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub last_directory: Option<PathBuf>,
-    pub pending_view: Option<PathBuf>,
+    pub(crate) pending_view: Option<PathBuf>,
     /// The viewer frame the queue selection was last matched to.
     synced_target: Option<FrameId>,
 }
@@ -192,7 +195,6 @@ impl VKrawApp {
         let registries = Registries::BUILTIN;
         let settings = Settings::default();
         let mut app = Self {
-            ctx: cc.egui_ctx.clone(),
             started: Instant::now(),
             effective: settings.resolve(&registries),
             registries,
@@ -224,10 +226,7 @@ impl VKrawApp {
             session_path: if startup.ephemeral {
                 None
             } else {
-                startup
-                    .session
-                    .clone()
-                    .or_else(|| eframe::storage_dir("vkraw").map(|d| d.join("session.toml")))
+                eframe::storage_dir("vkraw").map(|d| d.join("session.toml"))
             },
             settings_revision: 0,
             saved: None,
@@ -251,7 +250,7 @@ impl VKrawApp {
         }
         app.pending_view = startup.view.and_then(|p| p.canonicalize().ok());
         if !paths.is_empty() {
-            app.import(paths, false, false);
+            app.import(&cc.egui_ctx, paths, ImportSource::Paths);
         }
         app
     }
@@ -314,7 +313,7 @@ impl VKrawApp {
     }
 
     // ---- imports -----------------------------------------------------
-    pub fn import(&mut self, paths: Vec<PathBuf>, glob: bool, from_viewer: bool) {
+    pub fn import(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, source: ImportSource) {
         if paths.is_empty() {
             return;
         }
@@ -322,22 +321,22 @@ impl VKrawApp {
             self.last_directory = Some(parent.to_owned());
         }
         let tx = self.scan_tx.clone();
-        let ctx = self.ctx.clone();
-        let kind = if glob {
+        let ctx = ctx.clone();
+        let kind = if source == ImportSource::Glob {
             ImportKind::Glob
         } else {
             ImportKind::Paths
         };
         let importer = Importer::spawn(paths, kind, move |event| {
-            let _ = tx.send((from_viewer, event));
+            let _ = tx.send((source, event));
             ctx.request_repaint();
         });
         self.scan.active += 1;
-        self.scans.push(Scan { importer });
+        self.scans.push(importer);
     }
     pub fn cancel_scans(&mut self) {
-        for scan in &self.scans {
-            scan.importer
+        for importer in &self.scans {
+            importer
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -346,7 +345,7 @@ impl VKrawApp {
         self.scan.active > 0
     }
     fn poll_imports(&mut self) {
-        while let Ok((from_viewer, event)) = self.scan_rx.try_recv() {
+        while let Ok((source, event)) = self.scan_rx.try_recv() {
             match event {
                 ImportEvent::Root { path, namespace } => {
                     let root = self.queue.add_root(path, namespace);
@@ -406,7 +405,7 @@ impl VKrawApp {
                         },
                         text.clone(),
                     );
-                    if from_viewer {
+                    if source == ImportSource::ViewerDrop {
                         self.viewer.lock().unwrap().import_note = Some(text);
                     }
                     if self.scan.active == 0 {
@@ -418,7 +417,7 @@ impl VKrawApp {
                 }
             }
         }
-        self.scans.retain(|s| !s.importer.is_finished());
+        self.scans.retain(|importer| !importer.is_finished());
     }
 
     /// Whether the queue holds frames and all of them are X-Trans, which run
@@ -717,8 +716,7 @@ impl VKrawApp {
             match event {
                 Event::Export(e) => self.on_export(e),
                 Event::Preview(p) => {
-                    let mut viewer = self.viewer.lock().unwrap();
-                    viewer.apply(p);
+                    self.viewer.lock().unwrap().state.apply(p);
                 }
                 Event::Plan(outcome) => {
                     if outcome.revision == self.plan.revision {
@@ -889,7 +887,7 @@ impl VKrawApp {
             self.coordinator.request_preview(request);
         }
     }
-    fn viewer_commands(&mut self) {
+    fn viewer_commands(&mut self, ctx: &egui::Context) {
         let (requested, step, current, drops, closed) = {
             let mut viewer = self.viewer.lock().unwrap();
             let current = viewer.state.target().map(|t| t.frame);
@@ -929,7 +927,7 @@ impl VKrawApp {
             }
         }
         if !drops.is_empty() {
-            self.import(drops, false, true);
+            self.import(ctx, drops, ImportSource::ViewerDrop);
         }
     }
 
@@ -1026,12 +1024,12 @@ impl VKrawApp {
             }
         }));
     }
-    fn on_dialog(&mut self, request: Request, paths: Vec<PathBuf>) {
+    fn on_dialog(&mut self, ctx: &egui::Context, request: Request, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
         match request {
-            Request::AddFiles | Request::AddFolders => self.import(paths, false, false),
+            Request::AddFiles | Request::AddFolders => self.import(ctx, paths, ImportSource::Paths),
             Request::OutputDirectory => self.output_directory = Some(paths[0].clone()),
             Request::SavePreset => {
                 let path = paths[0].with_extension("toml");
@@ -1114,9 +1112,9 @@ impl eframe::App for VKrawApp {
         self.poll_coordinator();
         self.poll_imports();
         while let Some(reply) = self.dialogs.poll() {
-            self.on_dialog(reply.request, reply.paths);
+            self.on_dialog(ctx, reply.request, reply.paths);
         }
-        self.viewer_commands();
+        self.viewer_commands(ctx);
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -1125,7 +1123,7 @@ impl eframe::App for VKrawApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.import(dropped, false, false);
+            self.import(ctx, dropped, ImportSource::Paths);
         }
 
         self.toolbar(ctx);
@@ -1527,7 +1525,7 @@ impl VKrawApp {
                 });
             if let Some(pattern) = submit {
                 self.glob_entry = None;
-                self.import(vec![PathBuf::from(pattern)], true, false);
+                self.import(ctx, vec![PathBuf::from(pattern)], ImportSource::Glob);
             } else if !open {
                 self.glob_entry = None;
             }

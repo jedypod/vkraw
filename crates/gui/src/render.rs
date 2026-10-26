@@ -8,6 +8,7 @@
 //! Tiles are uploaded on demand into a cache with its own GPU byte budget,
 //! separate from the processing budget; the rendering device may differ
 //! from the compute device.
+use eframe::egui;
 use std::collections::HashMap;
 use vkraw_app::{display::Display, view::ViewImage};
 use wgpu::util::DeviceExt;
@@ -513,7 +514,6 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
         }
     }
 }
-use eframe::egui;
 
 #[cfg(test)]
 mod tests {

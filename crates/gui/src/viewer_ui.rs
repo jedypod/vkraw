@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use vkraw_app::{
-    coordinator::{PreviewEvent, PreviewImage},
+    coordinator::PreviewImage,
     display::{self, Channels},
     persist::Geometry,
     queue::FrameId,
@@ -170,9 +170,6 @@ impl ViewerShared {
         self.gamma_text = format!("{:.2}", self.state.display.gamma);
         self.exposure_error = None;
         self.gamma_error = None;
-    }
-    pub fn apply(&mut self, event: PreviewEvent) {
-        self.state.apply(event);
     }
 }
 /// Show (or keep showing) the viewer; call every frame while it is open.
