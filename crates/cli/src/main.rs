@@ -265,7 +265,7 @@ fn highlight_settings(c: &Cli) -> Result<highlight::rhi::Settings> {
 /// `-a` help: the registered algorithms and their settings.
 fn algorithm_help() -> String {
     let mut help = String::from(
-        "Demosaic algorithm, with optional settings as NAME:key=value,...; docs/ALGORITHMS.md compares them. Algorithms: ",
+        "Demosaic algorithm, with optional settings as NAME:key=value,...; docs/ALGORITHMS.md compares them. An algorithm applies to its CFA kind, Bayer unless marked; frames of another kind run that kind's default. Algorithms: ",
     );
     help.push_str(
         &algorithms::REGISTRY
@@ -276,10 +276,16 @@ fn algorithm_help() -> String {
                     .iter()
                     .map(|s| format!("{}={}", s.id, setting_default(s)))
                     .collect();
-                if settings.is_empty() {
+                let cfa = a.descriptor().cfa;
+                let name = if cfa == vkraw_core::image::CfaKind::Bayer {
                     a.name().to_string()
                 } else {
-                    format!("{} ({})", a.name(), settings.join(", "))
+                    format!("{} [{}]", a.name(), cfa.name())
+                };
+                if settings.is_empty() {
+                    name
+                } else {
+                    format!("{name} ({})", settings.join(", "))
                 }
             })
             .collect::<Vec<_>>()
@@ -558,13 +564,14 @@ fn convert(c: Cli) -> Result<()> {
             .parallel_blocks
             .map_or_else(|| "auto".into(), |n| n.to_string())
     );
+    let mut reported = std::collections::HashSet::new();
     let report = scheduling::run_with_progress(
         &jobs,
         &options,
         &settings,
         &schedule,
         backend.as_ref(),
-        print_frame,
+        |frame| print_frame(frame, &mut reported),
     )?;
     let failures = report
         .frames
@@ -675,10 +682,14 @@ fn format_duration(duration: Duration) -> String {
         format!("{:.3}s", duration.as_secs_f64())
     }
 }
-fn print_frame(frame: &scheduling::FrameReport) {
+/// Print a completed frame. A warning already `reported` in this run is not
+/// repeated, so one about the batch's settings appears once.
+fn print_frame(frame: &scheduling::FrameReport, reported: &mut std::collections::HashSet<String>) {
     if let Ok(t) = &frame.result {
         for warning in &t.warnings {
-            eprintln!("warning: {}: {warning}", frame.job.input.display());
+            if reported.insert(warning.clone()) {
+                eprintln!("warning: {}: {warning}", frame.job.input.display());
+            }
         }
     }
     match &frame.result {
