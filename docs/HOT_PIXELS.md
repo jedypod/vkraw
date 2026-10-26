@@ -3,6 +3,7 @@
 Off by default. Enable with `--hot-pixels`; change the default threshold of
 0.02 with `--hot-pixel-threshold 0.03`. This can be useful for older sensors
 with hot pixels. Lower thresholds repair more sites and can remove fine detail.
+Repair assumes the Bayer layout: enabling it for an X-Trans frame is an error.
 The filter also repairs isolated cold pixels. Very small stars, sharp glints
 and saturated coloured points can resemble defective photosites.
 

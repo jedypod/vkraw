@@ -7,6 +7,11 @@ All seven full-resolution methods here retain the measured color samples during
 demosaicing; the post-filter that follows them by default does not (see below).
 Later white balance and color processing can change those values.
 
+Each algorithm demosaics one kind of colour filter array. The methods below are
+for Bayer sensors; a Fujifilm X-Trans sensor repeats a 6×6 tile instead, and its
+frames are demosaiced by the registered X-Trans algorithm regardless of `-a`.
+Choosing an X-Trans algorithm with `-a` makes Bayer frames an error.
+
 An edge is a sudden brightness or color change. Averaging across it can blur
 detail or invent colors. Directional methods give more weight to neighbors
 along an edge. A gradient measures local change; a small gradient usually

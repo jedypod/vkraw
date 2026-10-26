@@ -2,7 +2,8 @@
 
 `--highlight rhi` (formerly `minrest`) is the default, based on the accepted **BayerSharedGreen_v1**
 Nuke prototype. It runs on camera-space linear Bayer data before the demosaic
-transfer, demosaicing and white balance. Only the measured scalar CFA is needed;
+transfer, demosaicing and white balance. RHI and gainmatch need a Bayer sensor:
+X-Trans frames develop with highlights off, recorded in the `highlight` metadata. Only the measured scalar CFA is needed;
 no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
 
 1. Align the four Bayer phase lattices at each photosite. Integer positions need
