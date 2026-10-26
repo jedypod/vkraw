@@ -190,7 +190,7 @@ Source: this project's method (demosaic-dev/XTRANS_v1 `dmodx` with
 
 ## Post-filter: lowpass and sharpen
 
-Every full-resolution method is followed by default by a separable 9-tap
+Every method is followed by default by a separable 9-tap
 lowpass/sharpen filter on each channel, applied in the interpolation transfer
 domain before the inverse transfer. It is the sum of two parts: a raised-cosine
 low-pass flat to 0.25 cycles/pixel and zero at 0.5, the 2×2 Bayer-grid frequency
@@ -199,8 +199,11 @@ the low-pass alone) times a zero-sum second difference over the two-pixel
 same-colour pitch that gives the mid band back. Measured photosites change when
 it is on; `--lowpass off` gives the unfiltered reconstruction and `--sharpen K`
 sets the strength (there is no sharpening without the low-pass). The filter adds
-4 pixels to the algorithm's tiling halo and one plane to its working set. `half`
-output has no Bayer-grid frequency and is never filtered. Designed with DMOD and
+4 pixels to the algorithm's tiling halo and one plane to its working set. On
+`half` output it runs at the output's resolution, in linear values since half
+bypasses the transfer: there is no Bayer-grid frequency to remove there, so the
+low-pass softens the top octave of real detail (half-size pixels) and the
+sharpen term works over four photosites. Designed with DMOD and
 available to every algorithm here, in demosaic-py and in dcraw_dmod.
 
 ## Choosing and comparing

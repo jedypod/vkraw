@@ -145,6 +145,20 @@ fn xtrans_frames_run_half_size_when_half_is_configured() {
         (rgb.size().width, rgb.size().height),
         (size.width.div_ceil(2), size.height.div_ceil(2))
     );
+    // A configured post-filter follows it on X-Trans frames too.
+    let filtered = DevelopOptions {
+        algorithm: Filtered::wrap(options.algorithm.clone(), PostFilter::DEFAULT),
+        ..options
+    };
+    let xtrans = filtered.for_cfa(CfaKind::XTrans).unwrap();
+    assert_eq!(xtrans.algorithm.name(), "half");
+    assert_eq!(xtrans.algorithm.descriptor().cfa, CfaKind::XTrans);
+    assert_eq!(xtrans.algorithm.post_filter(), Some(PostFilter::DEFAULT));
+    let developed = develop::develop_cpu(raw::load(&path).unwrap(), &filtered).unwrap();
+    assert_eq!(
+        developed.metadata["post-filter"],
+        PostFilter::DEFAULT.describe()
+    );
 }
 
 #[test]

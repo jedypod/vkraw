@@ -473,18 +473,16 @@ impl Settings {
                             Err(e) => issue("algorithm", format!("{e:#}")),
                         }
                     }
-                    // The post-filter follows every full-resolution algorithm.
-                    if found.descriptor().downsample == 1 {
-                        record("lowpass", self.lowpass.to_string());
-                        if self.lowpass {
-                            match vkraw_core::postfilter::PostFilter::new(self.sharpen as f32) {
-                                Ok(filter) => {
-                                    record("sharpen", self.sharpen.to_string());
-                                    algorithm =
-                                        vkraw_core::postfilter::Filtered::wrap(algorithm, filter);
-                                }
-                                Err(e) => issue("sharpen", format!("{e:#}")),
+                    // The post-filter follows every algorithm.
+                    record("lowpass", self.lowpass.to_string());
+                    if self.lowpass {
+                        match vkraw_core::postfilter::PostFilter::new(self.sharpen as f32) {
+                            Ok(filter) => {
+                                record("sharpen", self.sharpen.to_string());
+                                algorithm =
+                                    vkraw_core::postfilter::Filtered::wrap(algorithm, filter);
                             }
+                            Err(e) => issue("sharpen", format!("{e:#}")),
                         }
                     }
                 }
@@ -862,9 +860,16 @@ mod tests {
         let e = resolved(&s);
         assert_eq!(e.develop.algorithm.name(), "dwi");
         assert!(e.develop.algorithm.post_filter().is_some());
+        // Half-size output is filtered too.
         s.algorithm = "half".into();
-        assert!(s.inactive("lowpass").is_some());
-        assert_eq!(resolved(&s).develop.algorithm.post_filter(), None);
+        assert!(s.inactive("lowpass").is_none());
+        assert!(s.inactive("sharpen").is_none());
+        let e = resolved(&s);
+        assert_eq!(e.develop.algorithm.name(), "half");
+        assert_eq!(
+            e.develop.algorithm.post_filter().map(|f| f.sharpen),
+            Some(0.15)
+        );
     }
     #[test]
     fn inactive_values_are_retained_but_never_validated_or_applied() {

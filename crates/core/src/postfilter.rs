@@ -112,7 +112,7 @@ pub static SHARPEN: Setting = Setting {
     unit: "",
     slider: Some((0., 0.5)),
 };
-pub const LOWPASS_HELP: &str = "Post-demosaic filter on every channel, two parts: a Bayer-grid lowpass that removes zipper and maze artifacts, plus the sharpen term. Applied in the log transfer domain. Measured photosites change when it is on.";
+pub const LOWPASS_HELP: &str = "Post-demosaic filter on every channel, two parts: a Bayer-grid lowpass that removes zipper and maze artifacts, plus the sharpen term. Applied in the demosaic transfer domain (linear for half size). Measured photosites change when it is on.";
 
 /// An algorithm followed by the post-filter. Everything is forwarded; the
 /// halo grows by the filter radius and both backends' working sets by one
@@ -122,13 +122,8 @@ pub struct Filtered {
     filter: PostFilter,
 }
 impl Filtered {
-    /// `inner` followed by `filter`; algorithms whose output is not at sensor
-    /// resolution (`half`) are returned unchanged.
+    /// `inner` followed by `filter`, at `inner`'s output resolution.
     pub fn wrap(inner: Algorithm, filter: PostFilter) -> Algorithm {
-        let d = inner.descriptor();
-        if d.downsample != 1 {
-            return inner;
-        }
         std::sync::Arc::new(Self { inner, filter })
     }
 }
@@ -214,6 +209,32 @@ mod tests {
         for y in 4..13 {
             for x in 4..19 {
                 assert!((out.get(x, y) - 0.5).abs() < 2e-5, "{}", out.get(x, y));
+            }
+        }
+    }
+    #[test]
+    fn half_size_output_is_filtered_at_its_own_resolution() {
+        use crate::{
+            algorithms::{HALF, HALFX},
+            image::{BayerPattern, CfaPattern, XTransPattern},
+        };
+        let size = Size::new(19, 14).unwrap();
+        let mosaic = Plane::from_fn(size, |x, y| ((x * 7 + y * 13) % 11) as f32 / 10.);
+        let xtrans = XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG").unwrap();
+        for (half, pattern) in [
+            (&HALF, CfaPattern::Bayer(BayerPattern::Rggb)),
+            (&HALFX, xtrans.into()),
+        ] {
+            let input = CfaImage::<Interpolation>::new(mosaic.clone(), pattern).unwrap();
+            let algorithm = crate::algorithms::configure(half, &[]).unwrap();
+            let filtered = Filtered::wrap(algorithm, PostFilter::DEFAULT);
+            assert_eq!(filtered.post_filter(), Some(PostFilter::DEFAULT));
+            assert_eq!(filtered.descriptor().downsample, 2);
+            let expected = PostFilter::DEFAULT.apply_rgb(half.run_cpu(&input).unwrap());
+            let out = filtered.run_cpu(&input).unwrap();
+            assert_eq!(out.size(), Size::new(10, 7).unwrap());
+            for (a, b) in out.planes().iter().zip(expected.planes()) {
+                assert_eq!(a.data(), b.data());
             }
         }
     }

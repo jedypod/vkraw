@@ -810,6 +810,37 @@ fn xtrans_imports_keep_dmod_and_make_diag_inactive() {
     assert_eq!(diag(&h), None);
 }
 
+/// Half-size output takes the post-filter: the Lowpass checkbox stays
+/// enabled with Half size selected and the resolved settings carry it.
+#[test]
+fn lowpass_stays_enabled_for_half_size() {
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.set_size(egui::vec2(1500., 2400.));
+    h.state_mut().settings.algorithm = "half".into();
+    h.state_mut().settings_changed();
+    h.step();
+    h.step();
+    let lowpass = h.get_by_role_and_label(Role::CheckBox, "Lowpass");
+    assert!(!lowpass.accesskit_node().is_disabled());
+    assert!(crate::settings_ui::inactive(h.state(), "sharpen").is_none());
+    let filter = |h: &Harness<'static, VKrawApp>| {
+        let effective = h.state().valid_effective().unwrap();
+        assert_eq!(effective.develop.algorithm.name(), "half");
+        effective.develop.algorithm.post_filter()
+    };
+    assert_eq!(filter(&h).map(|f| f.sharpen), Some(0.15));
+    // Clicking it turns the filter off, as on any other algorithm.
+    lowpass.click();
+    h.step();
+    h.step();
+    assert!(!h.state().settings.lowpass);
+    assert_eq!(filter(&h), None);
+}
+
 /// Main-window frame time with a 10,000-frame queue (synthetic paths, no
 /// files). Run with `cargo test --release -p vkraw-gui -- --ignored --nocapture`.
 #[test]

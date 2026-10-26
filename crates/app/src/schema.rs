@@ -286,10 +286,6 @@ fn demosaic_bypassed(s: &Settings) -> Inactive {
     (s.mode != Mode::Developed)
         .then_some("CFA export bypasses demosaicing and highlight reconstruction")
 }
-fn post_filter_absent(s: &Settings) -> Inactive {
-    demosaic_bypassed(s)
-        .or_else(|| (s.algorithm == "half").then_some("Half-size output has no post-filter"))
-}
 fn raw_cfa(s: &Settings) -> Inactive {
     (s.cfa() == Some(CfaMode::Raw))
         .then_some("CFA level 1 keeps raw sensor values, so repair is bypassed")
@@ -502,7 +498,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Bool(s.lowpass),
         set: |s, v| v.bool().map(|b| s.lowpass = b),
-        inactive: post_filter_absent,
+        inactive: demosaic_bypassed,
     },
     Field {
         id: "sharpen",
@@ -516,8 +512,7 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Float(s.sharpen),
         set: |s, v| v.float().map(|v| s.sharpen = v),
         inactive: |s| {
-            post_filter_absent(s)
-                .or_else(|| (!s.lowpass).then_some("Enable the post-filter to use"))
+            demosaic_bypassed(s).or_else(|| (!s.lowpass).then_some("Enable the post-filter to use"))
         },
     },
     Field {
