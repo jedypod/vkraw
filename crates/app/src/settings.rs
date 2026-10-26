@@ -619,10 +619,7 @@ impl Settings {
         let mut cfa_clip_normalize = false;
         if let Some(mode) = cfa {
             if let Some(name) = &self.cfa_layout {
-                match BayerPattern::ALL
-                    .into_iter()
-                    .find(|p| p.name().eq_ignore_ascii_case(name))
-                {
+                match parse_cfa_layout(name) {
                     Some(layout) => cfa_layout = Some(layout),
                     None => issue(
                         "cfa-layout",
@@ -763,6 +760,12 @@ impl Settings {
             export,
         })
     }
+}
+/// A Bayer layout by name, ignoring ASCII case.
+pub fn parse_cfa_layout(name: &str) -> Option<BayerPattern> {
+    BayerPattern::ALL
+        .into_iter()
+        .find(|p| p.name().eq_ignore_ascii_case(name))
 }
 /// Why a temperature outside [`KELVIN`] is rejected.
 pub fn kelvin_message() -> String {

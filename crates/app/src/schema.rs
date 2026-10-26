@@ -9,7 +9,7 @@ use crate::{
     registry::Registries,
     settings::{
         BackendChoice, Crop, Existing, GamutMode, GpuMemory, Inactive, KELVIN, Mode, SampleType,
-        Settings, WhiteBalanceMode,
+        Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use vkraw_core::{
@@ -762,8 +762,12 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Choice(s.cfa_layout.clone().unwrap_or("source".into())),
         set: |s, v| {
-            v.choice()
-                .map(|c| s.cfa_layout = (c != "source").then_some(c))
+            let c = v.choice()?;
+            s.cfa_layout = match c.as_str() {
+                "source" => None,
+                name => Some(parse_cfa_layout(name)?.name().into()),
+            };
+            Some(())
         },
         inactive: cfa_only,
     },
@@ -1139,14 +1143,20 @@ impl Settings {
         Some(setting_value(&setting, value))
     }
     /// Store `value` for a descriptor. Type and choice membership are checked
-    /// here; ranges and combinations are validated by [`Settings::resolve`].
+    /// here, choices ignoring ASCII case and stored by their listed id;
+    /// ranges and combinations are validated by [`Settings::resolve`].
     pub fn set(&mut self, registries: &Registries, id: &str, value: Value) -> Result<(), String> {
         if let Some(field) = field(id) {
-            if let (Kind::Choice(choices), Value::Choice(c)) = (&(field.kind)(registries), &value)
-                && !choices.iter().any(|choice| choice.id == *c)
-            {
-                return Err(format!("unknown choice {c} for {id}"));
-            }
+            let value = match ((field.kind)(registries), value) {
+                (Kind::Choice(choices), Value::Choice(c)) => Value::Choice(
+                    choices
+                        .into_iter()
+                        .find(|choice| choice.id.eq_ignore_ascii_case(&c))
+                        .ok_or_else(|| format!("unknown choice {c} for {id}"))?
+                        .id,
+                ),
+                (_, value) => value,
+            };
             return (field.set)(self, value).ok_or_else(|| format!("wrong value type for {id}"));
         }
         let unknown = || format!("unknown setting {id}");
@@ -1227,6 +1237,9 @@ mod tests {
             if let Kind::Choice(choices) = &d.kind {
                 for c in choices {
                     let mut s = Settings::default();
+                    s.set(&registries, &d.id, Value::Choice(c.id.to_lowercase()))
+                        .unwrap();
+                    assert_eq!(s.get(&registries, &d.id), Some(Value::Choice(c.id.clone())));
                     s.set(&registries, &d.id, Value::Choice(c.id.clone()))
                         .unwrap();
                     assert_eq!(s.get(&registries, &d.id), Some(Value::Choice(c.id.clone())));

@@ -2,7 +2,7 @@
 //! Vulkan device when one initializes and otherwise the CPU; GPU requires
 //! one. The actual backend is reported separately from the request.
 use crate::settings::{BackendChoice, BackendRequest};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use vkraw_core::backend::{ComputeBackend, CpuBackend};
 
 pub struct Backend {
@@ -35,10 +35,6 @@ pub fn vulkan_compiled() -> bool {
     cfg!(feature = "vulkan")
 }
 pub fn build(request: BackendRequest) -> Result<Backend> {
-    ensure!(
-        request.choice != BackendChoice::Cpu || request.gpu_memory.is_none(),
-        "--gpu-memory-limit requires auto or gpu backend"
-    );
     if request.choice == BackendChoice::Cpu {
         return Ok(Backend {
             compute: Box::new(CpuBackend),
@@ -78,6 +74,7 @@ pub fn build(request: BackendRequest) -> Result<Backend> {
     }
     #[cfg(not(feature = "vulkan"))]
     {
+        use anyhow::ensure;
         ensure!(
             request.gpu_memory.is_none(),
             "this binary was built without Vulkan support"
