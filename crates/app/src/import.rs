@@ -7,13 +7,18 @@
 //! folders are tracked by canonical identity, so aliases and mount loops
 //! cannot recurse forever. A failure in one folder does not discard others.
 //! Files with a recognized extension are probed by the decoder before they
-//! are added; a recognized extension alone does not admit a frame.
+//! are added; a recognized extension alone does not admit a frame. Frames of
+//! one sequence share their properties, so of the numbered files in a folder
+//! with the same prefix, extension and padding only the first is probed; the
+//! rest take its CFA kind unopened. If the first is rejected, the rest are
+//! probed one by one.
 use crate::{
     discovery::{self, EntryKind, entry_kind, located},
     queue::Candidate,
+    sequence,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -85,27 +90,53 @@ impl Scan<'_> {
             message,
         });
     }
-    /// Probe and commit files, preserving their order.
+    /// Probe and commit files, preserving their order. A sequence run's
+    /// first file ends its batch, so the rest of the run can take its kind.
     fn commit(&mut self, files: Vec<PathBuf>) {
         if files.is_empty() {
             self.commit_batch(&[]);
             return;
         }
-        for batch in files.chunks(PROBE_BATCH) {
-            if self.cancelled() {
-                break;
+        let keys: Vec<_> = files.iter().map(|path| run_key(path)).collect();
+        let mut members = HashMap::<_, usize>::new();
+        for key in keys.iter().flatten() {
+            *members.entry(key).or_default() += 1;
+        }
+        // Each run's first file's kind once committed; None if rejected.
+        let mut runs = HashMap::new();
+        let mut batch = Vec::with_capacity(PROBE_BATCH);
+        for (path, key) in files.iter().zip(&keys) {
+            let known = key.as_ref().and_then(|key| runs.get(key));
+            let first = match key {
+                Some(key) if known.is_none() && members[key] > 1 => Some(key),
+                _ => None,
+            };
+            batch.push((path.clone(), known.copied().flatten()));
+            if first.is_some() || batch.len() == PROBE_BATCH {
+                if self.cancelled() {
+                    return;
+                }
+                let kind = self.commit_batch(&std::mem::take(&mut batch));
+                if let Some(key) = first {
+                    runs.insert(key, kind);
+                }
             }
-            self.commit_batch(batch);
+        }
+        if !batch.is_empty() && !self.cancelled() {
+            self.commit_batch(&batch);
         }
     }
-    fn commit_batch(&mut self, files: &[PathBuf]) {
+    /// Commit `files`, probing those without a known kind. Returns the last
+    /// file's kind when it was admitted.
+    fn commit_batch(&mut self, files: &[(PathBuf, Option<CfaKind>)]) -> Option<CfaKind> {
         let probe = self.probe;
-        let one = |path: PathBuf| {
+        let one = |(path, known): (PathBuf, Option<CfaKind>)| {
             let located = located(&path);
             let canonical = path.canonicalize();
-            let result = match (&canonical, &located) {
-                (Ok(_), Ok(_)) => probe(&path).map_err(|e| format!("{e:#}")),
-                (Err(e), _) | (_, Err(e)) => Err(format!("read input: {e}")),
+            let result = match (&canonical, &located, known) {
+                (Ok(_), Ok(_), Some(kind)) => Ok(kind),
+                (Ok(_), Ok(_), None) => probe(&path).map_err(|e| format!("{e:#}")),
+                (Err(e), _, _) | (_, Err(e), _) => Err(format!("read input: {e}")),
             };
             (path, canonical, located, result)
         };
@@ -126,7 +157,9 @@ impl Scan<'_> {
                 .collect()
         });
         let mut frames = Vec::new();
+        let mut last = None;
         for (path, canonical, located, result) in probed {
+            last = result.as_ref().ok().copied();
             match result {
                 Ok(cfa) => frames.push(Candidate {
                     path: canonical.unwrap(),
@@ -150,6 +183,7 @@ impl Scan<'_> {
             folders: self.folders,
             files: self.summary.found,
         });
+        last
     }
     fn walk(&mut self, directory: &Path) {
         let mut stack = vec![directory.to_owned()];
@@ -202,6 +236,11 @@ impl Scan<'_> {
             stack.extend(folders);
         }
     }
+}
+/// The sequence run a file belongs to: its folder, prefix, extension and
+/// number padding.
+fn run_key(path: &Path) -> Option<(sequence::Key, usize)> {
+    sequence::parse(path).map(|(key, _, padding)| (key, padding))
 }
 /// Decoder validation used for imports, and the sensor's CFA kind: metadata
 /// only.
@@ -410,8 +449,9 @@ mod tests {
     fn large_folder_commits_before_all_probes_and_cancels_between_batches() {
         use std::sync::atomic::AtomicUsize;
         let directory = tempfile::tempdir().unwrap();
+        // Not a sequence: every file is probed.
         for index in 0..40 {
-            file(directory.path(), &format!("frame_{index:04}.dng"));
+            file(directory.path(), &format!("frame_{index:04}_x.dng"));
         }
         let cancel = AtomicBool::new(false);
         let probed = AtomicUsize::new(0);
@@ -450,6 +490,99 @@ mod tests {
         assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
+    /// Scan `root`, recording which files `probe` was called for.
+    fn run_counting(
+        root: &Path,
+        probe: impl Fn(&Path) -> anyhow::Result<CfaKind> + Sync,
+    ) -> (Vec<ImportEvent>, ImportSummary, Vec<PathBuf>) {
+        let probed = std::sync::Mutex::new(Vec::new());
+        let mut events = Vec::new();
+        let summary = scan(
+            &[root.to_owned()],
+            &AtomicBool::new(false),
+            &|path| {
+                probed.lock().unwrap().push(path.to_owned());
+                probe(path)
+            },
+            &mut |e| events.push(e),
+        );
+        let mut probed = probed.into_inner().unwrap();
+        probed.sort();
+        (events, summary, probed)
+    }
+    #[test]
+    fn sequence_runs_probe_only_their_first_frame() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let sequence: Vec<_> = (1..=40)
+            .map(|i| file(&root, &format!("clip_{i:04}.dng")))
+            .collect();
+        // Loose files, and runs broken by padding, prefix or extension.
+        let loose = [
+            file(&root, "clip_7.dng"),
+            file(&root, "clip_8.dng"),
+            file(&root, "clip_0041.nef"),
+            file(&root, "other_0001.dng"),
+            file(&root, "still.dng"),
+        ];
+        let (events, summary, probed) = run_counting(&root, |path| {
+            Ok(if path.to_string_lossy().contains("clip_0") {
+                CfaKind::XTrans
+            } else {
+                CfaKind::Bayer
+            })
+        });
+        assert_eq!(summary.found, 45);
+        let mut expected = vec![
+            sequence[0].clone(),
+            loose[0].clone(),
+            loose[2].clone(),
+            loose[3].clone(),
+            loose[4].clone(),
+        ];
+        expected.sort();
+        assert_eq!(probed, expected);
+        let admitted: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ImportEvent::Frames(f) => Some(f.iter()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // Every member takes the first frame's kind, in natural order.
+        let members: Vec<_> = admitted
+            .iter()
+            .filter(|c| c.cfa == Some(CfaKind::XTrans))
+            .map(|c| c.located.clone())
+            .collect();
+        assert_eq!(members, [&sequence[..], &loose[2..3]].concat());
+        // The first frame commits alone; the rest follow in probe batches.
+        let sizes: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                ImportEvent::Frames(f) => Some(f.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes[0], 1);
+        assert!(sizes.iter().all(|&size| size <= PROBE_BATCH));
+    }
+    #[test]
+    fn a_rejected_first_frame_probes_the_rest_of_its_run() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let sequence: Vec<_> = (1..=20)
+            .map(|i| file(&root, &format!("clip_{i:04}.dng")))
+            .collect();
+        let (events, summary, probed) = run_counting(&root, |path| {
+            anyhow::ensure!(!path.ends_with("clip_0001.dng"), "truncated");
+            Ok(CfaKind::Bayer)
+        });
+        assert_eq!(probed, sequence);
+        assert_eq!((summary.found, summary.unsupported), (19, 1));
+        assert_eq!(frames(&events), sequence[1..]);
+    }
     #[test]
     fn mixed_imports_probe_and_report_without_losing_valid_frames() {
         let d = tempfile::tempdir().unwrap();
