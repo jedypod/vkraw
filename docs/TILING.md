@@ -140,9 +140,9 @@ the source file across the supported formats, so streamed output would lower a
 24 MP floor only modestly (≈263 MB to ≈230 MB). For 24.5 MP frames the floor is
 about 246–251M for every algorithm except ARI (617M, its 320-pixel halo); RHI
 adds its measured graph, which raises the floor only for frames with extensive
-clipping. DNG/CR3/CR2/NEF/ARW/RW2/ORF sensor dimensions are probed from metadata,
-including decoder row-layout corrections, without dummy decoding or preview
-estimates. Legacy/unhandled raw layouts still reserve the entire budget
+clipping. DNG/CR3/CR2/NEF/ARW/RW2/ORF/RAF sensor dimensions are probed from
+metadata, including decoder row-layout corrections, without dummy decoding or
+preview estimates. Legacy/unhandled raw layouts still reserve the entire budget
 exclusively during decode. Larger adaptive halos repeat more work; small tile
 budgets cost throughput (MLRI at its floor demosaics in about 2 s against 1.2 s
 whole).
