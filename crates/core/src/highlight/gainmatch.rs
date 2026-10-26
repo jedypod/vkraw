@@ -6,9 +6,12 @@
 //! their gain gap, and lift every channel toward the lead gain by that ratio.
 //! A mask restricts the repair to bright, near-neutral photosites.
 //!
-//! Runs pointwise on linear Bayer data before demosaicing, so the demosaicer
-//! never interpolates across inconsistent clipped channels. Missing colours at a
-//! photosite are the mean of that colour's sites in its 3x3 window.
+//! Runs pointwise on linear Bayer or X-Trans data before demosaicing, so the
+//! demosaicer never interpolates across inconsistent clipped channels. Missing
+//! colours at a photosite are the mean of that colour's sites in its 3x3
+//! window. Every X-Trans 3x3 window holds all three colours (a green sees two
+//! red and two blue, red and blue see five green and three of the other), so
+//! the window means need no layout tables.
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
@@ -124,8 +127,11 @@ impl HighlightReconstruction for GainMatch {
             cfa: CfaKind::Bayer,
         }
     }
+    fn supports(&self, _: CfaKind) -> bool {
+        true
+    }
     fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        bail!("gainmatch highlights require linear Bayer data before demosaicing")
+        bail!("gainmatch highlights require linear CFA data before demosaicing")
     }
     fn rgb_identity(&self) -> bool {
         true
@@ -150,10 +156,7 @@ impl HighlightReconstruction for GainMatch {
         _: &dyn ComputeBackend,
     ) -> Result<bool> {
         self.settings.validate()?;
-        ensure!(
-            image.pattern.kind() == CfaKind::Bayer,
-            "gainmatch needs a Bayer sensor"
-        );
+        let bayer = image.pattern.kind() == CfaKind::Bayer;
         let model = Model::new(clipping, gains, self.settings)?;
         let size = image.size();
         let (w, h) = (size.width, size.height);
@@ -164,7 +167,8 @@ impl HighlightReconstruction for GainMatch {
             .enumerate()
             .try_for_each(|(y, row)| -> Result<()> {
                 for (x, out) in row.iter_mut().enumerate() {
-                    let interior = x > 0 && y > 0 && x + 1 < w && y + 1 < h;
+                    // X-Trans windows take the general window means.
+                    let interior = bayer && x > 0 && y > 0 && x + 1 < w && y + 1 < h;
                     let repaired = if interior {
                         model.interior(image, samples, x, y)
                     } else {
@@ -253,7 +257,8 @@ impl Model {
         }
         self.finish(std::array::from_fn(|c| raw[c] / self.clipping[c]), own)
     }
-    /// Border photosite: means over the in-bounds part of the 3x3 window.
+    /// Border or X-Trans photosite: means over the in-bounds part of the 3x3
+    /// window.
     fn border(&self, image: &CfaImage<Linear>, x: usize, y: usize) -> Option<f32> {
         let size = image.size();
         let own = image.pattern.channel(x, y);
@@ -266,8 +271,12 @@ impl Model {
                 counts[c] += 1;
             }
         }
-        // Bayer images are at least 2x2, so every window holds all colours.
-        debug_assert!(!counts.contains(&0));
+        // Every Bayer window holds all colours, and every full X-Trans one;
+        // an X-Trans edge window can lack one (a corner green block), so that
+        // photosite keeps its recorded value.
+        if counts.contains(&0) {
+            return None;
+        }
         let mut raw: [f32; 3] =
             std::array::from_fn(|c| sums[c] / counts[c] as f32 / self.clipping[c]);
         raw[own] = image.plane.get(x, y) / self.clipping[own];
@@ -327,8 +336,20 @@ mod tests {
     use super::*;
     use crate::{
         backend::CpuBackend,
-        image::{BayerPattern, Size},
+        image::{BayerPattern, CfaPattern, Size, XTransPattern},
     };
+
+    const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
+
+    /// Every Bayer layout and the X-Trans tile seen from each of its phases.
+    fn patterns() -> Vec<CfaPattern> {
+        let tile = XTransPattern::from_name(FUJI).unwrap();
+        BayerPattern::ALL
+            .into_iter()
+            .map(CfaPattern::from)
+            .chain((0..36).map(|i| tile.shifted(i % 6, i / 6).into()))
+            .collect()
+    }
 
     /// Independent transcription of the pointwise Nuke kernel (GainMatch.cpp),
     /// on unbalanced RGB normalized to sensor white.
@@ -362,7 +383,19 @@ mod tests {
         std::array::from_fn(|c| wb[c] + (repaired[c] - wb[c]) * mix)
     }
 
-    fn mosaic(size: Size, pattern: BayerPattern, rgb: [f32; 3]) -> CfaImage<Linear> {
+    /// Whether the in-bounds 3x3 window at (x, y) holds every colour.
+    fn complete(pattern: CfaPattern, size: Size, x: usize, y: usize) -> bool {
+        let mut seen = [false; 3];
+        for ny in y.saturating_sub(1)..(y + 2).min(size.height) {
+            for nx in x.saturating_sub(1)..(x + 2).min(size.width) {
+                seen[pattern.channel(nx, ny)] = true;
+            }
+        }
+        seen == [true; 3]
+    }
+
+    fn mosaic(size: Size, pattern: impl Into<CfaPattern>, rgb: [f32; 3]) -> CfaImage<Linear> {
+        let pattern = pattern.into();
         CfaImage::new(
             Plane::from_fn(size, |x, y| rgb[pattern.channel(x, y)]),
             pattern,
@@ -396,7 +429,7 @@ mod tests {
                 for normalized in colours {
                     let expected = kernel(normalized, effective, Settings::DEFAULT);
                     let camera: [f32; 3] = std::array::from_fn(|c| normalized[c] * clipping[c]);
-                    for pattern in BayerPattern::ALL {
+                    for pattern in patterns() {
                         let mut image = mosaic(size, pattern, camera);
                         let original = image.samples().to_vec();
                         GAINMATCH
@@ -406,6 +439,10 @@ mod tests {
                             for x in 0..size.width {
                                 let c = pattern.channel(x, y);
                                 let i = y * size.width + x;
+                                if !complete(pattern, size, x, y) {
+                                    assert_eq!(image.samples()[i].to_bits(), original[i].to_bits());
+                                    continue;
+                                }
                                 let actual = image.samples()[i] * gains[c];
                                 let tolerance = 2e-6 * expected[c].abs().max(1.);
                                 assert!(
@@ -434,7 +471,7 @@ mod tests {
             [-0.0, 1., 1.],
             [1., 0., 0.5],
         ] {
-            for pattern in BayerPattern::ALL {
+            for pattern in patterns() {
                 let mut image = mosaic(size, pattern, rgb);
                 let original = image.samples().to_vec();
                 GAINMATCH
@@ -454,19 +491,40 @@ mod tests {
     fn clipped_neutral_balances_to_the_lead_gain() {
         let size = Size::new(6, 6).unwrap();
         let gains = [1.97, 1., 1.62];
-        for pattern in BayerPattern::ALL {
+        for pattern in patterns() {
             let mut image = mosaic(size, pattern, [1.; 3]);
             GAINMATCH
                 .apply_bayer(&mut image, [1.; 3], gains, &CpuBackend)
                 .unwrap();
             for y in 0..size.height {
                 for x in 0..size.width {
+                    if !complete(pattern, size, x, y) {
+                        continue;
+                    }
                     let c = pattern.channel(x, y);
                     let balanced = image.samples()[y * size.width + x] * gains[c];
                     assert!((balanced - 1.97).abs() <= 1e-6, "{pattern:?} {balanced}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn xtrans_edge_windows_without_a_colour_keep_their_sample() {
+        let size = Size::new(12, 12).unwrap();
+        let mut incomplete = 0;
+        for pattern in patterns() {
+            for y in 0..size.height {
+                for x in 0..size.width {
+                    let interior = x > 0 && y > 0 && x + 1 < size.width && y + 1 < size.height;
+                    // Full windows always hold every colour.
+                    assert!(!interior || complete(pattern, size, x, y), "{pattern:?}");
+                    incomplete += usize::from(!complete(pattern, size, x, y));
+                }
+            }
+        }
+        // A green 2x2 block in a frame corner.
+        assert!(incomplete > 0);
     }
 
     #[test]
@@ -499,9 +557,12 @@ mod tests {
 
     #[test]
     fn borders_and_narrow_frames_stay_finite() {
-        for (w, h) in [(2, 2), (3, 2), (2, 5), (5, 3), (17, 11)] {
+        for (w, h) in [(2, 2), (3, 2), (2, 5), (5, 3), (6, 6), (7, 9), (17, 11)] {
             let size = Size::new(w, h).unwrap();
-            for pattern in BayerPattern::ALL {
+            for pattern in patterns() {
+                if pattern.kind() == CfaKind::XTrans && w.min(h) < 6 {
+                    continue;
+                }
                 let mut image = CfaImage::new(
                     Plane::from_fn(size, |x, y| 0.6 + 0.07 * ((x * 3 + y * 5) % 9) as f32),
                     pattern,

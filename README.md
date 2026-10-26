@@ -209,7 +209,7 @@ between stages.
 
 Decode and linearization → black subtraction and normalization → highlight
 reconstruction → interpolation transfer → demosaic → inverse transfer → white
-balance → output gamut. Highlight reconstruction runs on normalized linear Bayer
+balance → output gamut. Highlight reconstruction runs on normalized linear CFA
 data, before the interpolation transfer.
 Pixel buffers, GPU arithmetic and transfer evaluation use float32. CPU guided
 filters retain wider statistics/model reductions where cancellation requires
@@ -291,7 +291,7 @@ MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 
 `-h off` disables reconstruction and `-h gainmatch` removes the white-balance
-cast from clipped Bayer highlights. The separate `highlights` timer measures
+cast from clipped Bayer or X-Trans highlights. The separate `highlights` timer measures
 Bayer preparation, solve and writeback; it is not added to `color` again. Frames
 without a Bayer stage show `fused/bypass`. Bayer export still bypasses reconstruction.
 See [highlight reconstruction](docs/HIGHLIGHTS.md) for the model, settings,

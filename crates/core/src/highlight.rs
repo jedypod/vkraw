@@ -50,6 +50,10 @@ pub trait HighlightReconstruction: Send + Sync {
             cfa: CfaKind::Bayer,
         }
     }
+    /// Whether the linear CFA stage can run on a `kind` sensor.
+    fn supports(&self, kind: CfaKind) -> bool {
+        self.requirements().cfa == kind
+    }
     fn apply(&self, image: &mut RgbImage<Linear>, clipping: [f32; 3]) -> Result<()>;
     /// Optional linear Bayer stage, before the demosaic transfer. `clipping`
     /// is in camera space; `gains` are the selected downstream white balance.

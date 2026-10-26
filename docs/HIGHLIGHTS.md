@@ -2,8 +2,9 @@
 
 `--highlight rhi` (formerly `minrest`) is the default, based on the accepted **BayerSharedGreen_v1**
 Nuke prototype. It runs on camera-space linear Bayer data before the demosaic
-transfer, demosaicing and white balance. RHI and gainmatch need a Bayer sensor:
-X-Trans frames develop with highlights off, recorded in the `highlight` metadata. Only the measured scalar CFA is needed;
+transfer, demosaicing and white balance. RHI needs a Bayer sensor: X-Trans
+frames develop with RHI off, recorded in the `highlight` metadata (GainMatch
+runs on both). Only the measured scalar CFA is needed;
 no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
 
 1. Align the four Bayer phase lattices at each photosite. Integer positions need
@@ -227,8 +228,9 @@ not a claimed reproduction of an external highlight-reconstruction paper.
 ## GainMatch
 
 `--highlight gainmatch` removes the white-balance cast from clipped highlights
-on the linear Bayer image, before the demosaic transfer and demosaicing. It is
-the accepted GainMatchCFA Nuke prototype. RHI remains the default.
+on the linear Bayer or X-Trans image, before the demosaic transfer and
+demosaicing. It is the accepted GainMatchCFA Nuke prototype. RHI remains the
+default.
 
 White balance turns a clipped neutral into the colour of the gains: the
 channel with the largest effective gain (the *lead*, `sensor clipping * gain`;
@@ -254,7 +256,20 @@ to camera space. Samples with zero mask, including dark, negative and
 saturated-colour samples, remain bit-identical. The regular demosaic transfer,
 demosaic, inverse transfer, white balance and output-gamut stages follow; RGB
 reconstruction is bypassed. EXR metadata records `highlight=gainmatch`,
-`highlight-stage=linear-bayer` and both thresholds. Bayer export bypasses it.
+`highlight-stage=linear-bayer` (or `linear-xtrans`) and both thresholds. CFA
+export bypasses it.
+
+**X-Trans.** Every 3x3 window of the 6x6 X-Trans tile holds all three colours:
+a green sees two red and two blue, red and blue see five green and three of the
+other. So the same window means apply with no layout tables. They are less
+centred than on Bayer: for 32 of the 36 tile phases (the greens that do not sit
+at a block centre) the red and blue means lie half a photosite off the site,
+which matters only on edges inside the mask. A frame-corner window can lack a
+colour (a green 2x2 block); that photosite keeps its recorded value. The
+spatial clipping estimator reads Bayer phases, so X-Trans frames use the
+normalization references. On clipped X-T1/X-T2/X-T20 frames the magenta cast
+became neutral with no tile pattern at 8x; the clip-edge fringe is the one the
+frame has with highlights off.
 
 Repairing before demosaicing keeps the demosaicer from interpolating across
 inconsistent clipped channels, which leaves green/cyan photosites and yellow

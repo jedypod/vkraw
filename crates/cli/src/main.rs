@@ -103,7 +103,7 @@ struct Cli {
     hot_pixel_threshold: f32,
     #[arg(short = 'h', long, default_value = "rhi", value_parser = PossibleValuesParser::new(highlight::REGISTRY.iter().map(|h| h.name()).collect::<Vec<_>>()),
         help_heading = "Color",
-        help="Highlight method: rhi (Bayer), gainmatch (Bayer WB cast) or off")]
+        help="Highlight method: rhi (Bayer), gainmatch (WB cast; Bayer and X-Trans) or off")]
     highlight: String,
     #[arg(short = 'w', long, value_name = "WB", value_parser = white_balance::parse,
         help_heading = "Color",
