@@ -3,7 +3,7 @@
 //! same-colour site within distance 2, so each of the 36 phases lists its own
 //! neighbours, and the colour-difference guide tests one line direction at a
 //! time (docs/HOT_PIXELS.md).
-use super::{mn, mx, outside};
+use super::{guide_gain, mn, mx, outside};
 use crate::image::{Plane, Size, XTransPattern};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -158,7 +158,7 @@ fn guided(
             sv += at(dx, dy);
             sg += line_at((dx, dy), direction);
         }
-        let k = mx(mn(sv / mx(sg, 1e-12), 4.), 0.);
+        let k = guide_gain(sv, sg);
         for &(dx, dy) in &site.neighbours {
             let p = at(dx, dy) + k * (gc - line_at((dx, dy), direction));
             hi = mx(hi, p);

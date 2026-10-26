@@ -235,42 +235,40 @@ pub fn compile_with_camera(
     let shot_xy = matches!(wb, WhiteBalance::AsShot)
         && !meta.tags.contains_key(&50728)
         && meta.tags.contains_key(&50729);
-    let profile = if gamut.is_some() || matches!(wb, WhiteBalance::Temperature { .. }) || shot_xy {
-        Some(CameraProfile::from_metadata(meta)?)
-    } else {
-        None
+    // A white chromaticity (temperature, AsShotWhiteXY) needs the profile
+    // for its gains; returns the white, the profile and the gains.
+    let for_white = |white: [f64; 2]| -> Result<_> {
+        let profile = CameraProfile::from_metadata(meta)?;
+        let gains = profile.gains_for_white(white)?;
+        Ok((Some(white), Some(profile), gains))
     };
-    let requested = match wb {
-        WhiteBalance::Temperature { kelvin, tint } => Some(temperature::white(*kelvin, *tint)?),
+    let (requested, profile, gains) = match wb {
+        WhiteBalance::Temperature { kelvin, tint } => {
+            for_white(temperature::white(*kelvin, *tint)?)?
+        }
         WhiteBalance::AsShot if shot_xy => {
             let v = &meta.tags[&50729];
             ensure!(v.len() == 2, "invalid AsShotWhiteXY");
-            Some([v[0], v[1]])
+            for_white([v[0], v[1]])?
         }
-        _ => None,
-    };
-    let gains = match wb {
         WhiteBalance::AsShot => {
-            if shot_xy {
-                profile
-                    .as_ref()
-                    .unwrap()
-                    .gains_for_white(requested.unwrap())?
-            } else if let Some(n) = meta.tags.get(&50728) {
+            let gains = if let Some(n) = meta.tags.get(&50728) {
                 ensure!(n.len() == 3, "invalid AsShotNeutral");
                 normalize_gains([1. / n[0], 1. / n[1], 1. / n[2]])?
             } else {
                 normalize_gains(meta.as_shot_gains.context(
                     "missing as-shot white balance; select --white-balance none or explicit gains",
                 )?)?
-            }
+            };
+            (None, None, gains)
         }
-        WhiteBalance::None => [1.; 3],
-        WhiteBalance::Gains(g) => normalize_gains(*g)?,
-        WhiteBalance::Temperature { .. } => profile
-            .as_ref()
-            .unwrap()
-            .gains_for_white(requested.unwrap())?,
+        WhiteBalance::None => (None, None, [1.; 3]),
+        WhiteBalance::Gains(g) => (None, None, normalize_gains(*g)?),
+    };
+    // A requested gamut needs the profile too.
+    let profile = match profile {
+        None if gamut.is_some() => Some(CameraProfile::from_metadata(meta)?),
+        profile => profile,
     };
     // Native output remains available when a camera has no usable calibration.
     // A requested conversion requires calibration and propagates its errors.

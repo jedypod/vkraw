@@ -60,10 +60,10 @@ pub fn direction(dx: i32, dy: i32) -> Option<usize> {
 
 /// One fine row: positive diagonal minus neighbor conductances.
 ///
-/// Structured rows (`N = 4`, [`Hierarchy::new`]): neighbor slot `k` must step
+/// Structured rows (`N = 4`): neighbor slot `k` must step
 /// in the same lattice direction for every row, so that 2x2 aggregation keeps
-/// each slot pointing at one coarse neighbor. Directional rows (`N = SLOTS`,
-/// [`Hierarchy::new_directional`]): slot `k` holds the neighbor whose lattice
+/// each slot pointing at one coarse neighbor. Directional rows (`N = SLOTS`):
+/// slot `k` holds the neighbor whose lattice
 /// coordinates differ by the step [`direction`] maps to `k`. Every edge is then
 /// a king move between distinct coordinates, and so is every coarse edge,
 /// because `|a/2 - b/2| <= 1` whenever `|a - b| <= 1`; aggregation recomputes
@@ -112,28 +112,9 @@ pub struct Hierarchy {
 }
 
 impl Hierarchy {
-    /// Structured rows; `xy` are nonnegative lattice coordinates of the fine
-    /// rows.
-    pub fn new(
-        rows: Vec<Row>,
-        xy: Vec<[i32; 2]>,
-        rhs: Vec<f32>,
-        initial: f32,
-        scale: f32,
-    ) -> Result<Self> {
-        Self::from_rows(rows, xy, rhs, initial, scale)
-    }
-    /// Directional rows (see [`Row`]); the edges are checked.
-    pub fn new_directional(
-        rows: Vec<Row<SLOTS>>,
-        xy: Vec<[i32; 2]>,
-        rhs: Vec<f32>,
-        initial: f32,
-        scale: f32,
-    ) -> Result<Self> {
-        Self::from_rows(rows, xy, rhs, initial, scale)
-    }
-    /// [`Self::new`] for 4-slot rows, [`Self::new_directional`] for 8.
+    /// Structured (4-slot) or directional (8-slot) rows, see [`Row`]; `xy`
+    /// are nonnegative lattice coordinates of the fine rows. Directional
+    /// edges are checked.
     pub fn from_rows<const N: usize>(
         rows: Vec<Row<N>>,
         xy: Vec<[i32; 2]>,
@@ -671,7 +652,7 @@ mod tests {
         let mut xy = Vec::new();
         for y in 0..h {
             for x in 0..w {
-                let mut row = Row::default();
+                let mut row: Row = Row::default();
                 let mut b_value = 0.;
                 for (k, (dx, dy)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
                     let (xx, yy) = (x as isize + dx, y as isize + dy);
@@ -693,7 +674,7 @@ mod tests {
                 xy.push([x as i32, y as i32]);
             }
         }
-        Hierarchy::new(rows, xy, rhs, (a + b) / 2., a.abs().max(b.abs())).unwrap()
+        Hierarchy::from_rows(rows, xy, rhs, (a + b) / 2., a.abs().max(b.abs())).unwrap()
     }
     #[test]
     fn hierarchy_partitions_every_level_and_solves_a_ramp() {
@@ -854,7 +835,7 @@ mod tests {
                 xy.push([x as i32, y as i32]);
             }
         }
-        Hierarchy::new_directional(rows, xy, rhs, (a + b) / 2., a.abs().max(b.abs())).unwrap()
+        Hierarchy::from_rows(rows, xy, rhs, (a + b) / 2., a.abs().max(b.abs())).unwrap()
     }
     #[test]
     fn a_directional_hierarchy_keeps_king_moves_and_solves_a_ramp() {
@@ -908,11 +889,8 @@ mod tests {
             },
         ];
         assert!(
-            Hierarchy::new_directional(rows.clone(), vec![[0, 0], [1, 0]], vec![0.; 2], 0., 1.)
-                .is_err()
+            Hierarchy::from_rows(rows.clone(), vec![[0, 0], [1, 0]], vec![0.; 2], 0., 1.).is_err()
         );
-        assert!(
-            Hierarchy::new_directional(rows, vec![[2, 0], [0, 0]], vec![0.; 2], 0., 1.).is_err()
-        );
+        assert!(Hierarchy::from_rows(rows, vec![[2, 0], [0, 0]], vec![0.; 2], 0., 1.).is_err());
     }
 }

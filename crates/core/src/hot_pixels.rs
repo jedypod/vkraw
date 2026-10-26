@@ -115,6 +115,17 @@ fn baseline<const EDGE: bool>(rows: &[&[f32]; 7], x: usize, green: bool, thresho
     )
 }
 
+/// Largest gain of the colour-difference guide.
+const MAX_GUIDE_GAIN: f32 = 4.;
+/// Guards the gain's division where the neighbouring green sums to zero.
+const GREEN_FLOOR: f32 = 1e-12;
+/// The colour-difference guide's gain: the ratio of a pixel's same-colour
+/// neighbour sum to the green sum at those neighbours, within 0..=4.
+#[inline(always)]
+fn guide_gain(colour: f32, green: f32) -> f32 {
+    mx(mn(colour / mx(green, GREEN_FLOOR), MAX_GUIDE_GAIN), 0.)
+}
+
 #[inline(always)]
 fn guided<const EDGE: bool>(rows: &[&[f32]; 7], x: usize, threshold: f32) -> f32 {
     let at = |dx, dy| at::<EDGE>(rows, x, dx, dy);
@@ -127,7 +138,7 @@ fn guided<const EDGE: bool>(rows: &[&[f32]; 7], x: usize, threshold: f32) -> f32
     let gn = LATTICE.map(|(dx, dy)| green_at(dx, dy));
     let sr: f32 = values.iter().sum();
     let sg: f32 = gn.iter().sum();
-    let k = mx(mn(sr / mx(sg, 1e-12), 4.), 0.);
+    let k = guide_gain(sr, sg);
     for (rn, g) in values.into_iter().zip(gn) {
         let p = rn + k * (gc - g);
         hi = mx(hi, p);

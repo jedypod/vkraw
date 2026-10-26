@@ -111,21 +111,8 @@ impl Gamut {
         primaries: [[f64; 2]; 3],
     ) -> Result<Self> {
         validate_white(white_point)?;
-        let cols = primaries.map(xyz);
-        let cols = [
-            cols[0]
-                .as_ref()
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .to_owned(),
-            cols[1]
-                .as_ref()
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .to_owned(),
-            cols[2]
-                .as_ref()
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .to_owned(),
-        ];
+        let [r, g, b] = primaries;
+        let cols = [xyz(r)?, xyz(g)?, xyz(b)?];
         let p = std::array::from_fn(|i| std::array::from_fn(|j| cols[j][i]));
         let scale = vector(inverse(p)?, xyz(white_point)?);
         Ok(Self {

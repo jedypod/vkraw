@@ -174,7 +174,7 @@ pub(super) fn gaussian_taps() -> [f64; 5] {
 /// Four one-sided weights `1 / (S² + weight_eps)`, where S sums the gradients
 /// `|d(−1) − d(+1)|` of the difference along its direction over a
 /// (2·`box_radius`+1)² box centred `box_radius` pixels to the W, E, N or S
-/// (GBTF and RI: 5x5 boxes two pixels off, [`ri::combine`](super::ri::combine);
+/// (GBTF and RI: 5x5 boxes two pixels off, [`super::ri`];
 /// MLRI 2016: 3x3 boxes one pixel off, its eq. 17). Each side's differences at
 /// distances 0..4 are averaged with `taps`; the four are combined with the
 /// weights and added to the photosite.

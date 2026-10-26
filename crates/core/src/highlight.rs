@@ -93,12 +93,11 @@ pub type Method = Arc<dyn HighlightReconstruction>;
 pub static REGISTRY: [&dyn HighlightReconstruction; 3] = [&RHI, &GAINMATCH, &OFF];
 /// A registered method with default settings.
 pub fn lookup(name: &str) -> Result<Method> {
-    Ok(match name {
-        "rhi" => Arc::new(RHI),
-        "gainmatch" => Arc::new(GAINMATCH),
-        "off" => Arc::new(Off),
-        _ => anyhow::bail!("unknown highlight method: {name}"),
-    })
+    let method = REGISTRY
+        .iter()
+        .find(|method| method.name() == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown highlight method: {name}"))?;
+    method.configure(&method.setting_values())
 }
 impl HighlightReconstruction for Off {
     fn name(&self) -> &'static str {

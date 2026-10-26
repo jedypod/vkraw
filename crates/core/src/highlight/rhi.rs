@@ -139,7 +139,12 @@ const DOME_BUDGET: laplacian::Budget = laplacian::Budget {
     tolerance: 1e-5,
     guard: false,
 };
+/// Smallest usable minimum-channel estimate; also the floor of its logarithm.
 const MINIMUM: f32 = 1e-6;
+/// Narrowest blend from the threshold to the ceiling, relative to the threshold.
+const MIN_BLEND_WIDTH: f32 = 1e-3;
+/// Floor of the dome's exit-time solve where the slope is divided by it.
+const MIN_EXIT_TIME: f32 = 1e-9;
 const GUIDE_SCALE: f32 = 0.1;
 const EDGE_SIGMA: f32 = 0.1;
 /// Lattice step: every neighbor of a repair vertex lies within two pixels.
@@ -849,31 +854,31 @@ fn repair(
     let low = thresholds[field.color];
     // Where the blend ends: Bayer, the reference; X-Trans, the measured
     // plateau, kept above the threshold.
-    let high = ceilings[field.color].max(low + 1e-3 * low);
-    let solved: Vec<(usize, f32)> = field
+    let high = ceilings[field.color].max(low + MIN_BLEND_WIDTH * low);
+    let results: Vec<(usize, f32)> = field
         .pixels
-        .iter()
-        .copied()
-        .zip(ratios.iter().copied())
-        .chain(field.exact.iter().copied())
-        .collect();
-    let results: Vec<f32> = solved
         .par_iter()
-        .map(|&(p, q)| {
+        .copied()
+        .zip(ratios.par_iter().copied())
+        .chain(field.exact.par_iter().copied())
+        .map(|(p, q)| {
             let measured = view.raw[p];
             let (x, y) = view.position(p);
             let m = predict.map_or_else(|| minimum.at(x, y), |d| d[minimum.index(x, y)]);
             let prediction = q.max(0.) * m;
             let t = ((measured - low) / (high - low)).clamp(0., 1.);
             // Lower bound: raise a sample, never lower it.
-            measured + t * t * (3. - 2. * t) * (prediction - measured).max(0.)
+            (
+                p,
+                measured + t * t * (3. - 2. * t) * (prediction - measured).max(0.),
+            )
         })
         .collect();
     ensure!(
-        results.par_iter().all(|v| v.is_finite()),
+        results.par_iter().all(|(_, v)| v.is_finite()),
         "nonfinite rhi reconstructed sample"
     );
-    Ok(solved.into_iter().map(|(p, _)| p).zip(results).collect())
+    Ok(results)
 }
 
 /// One color field's graph and solve. `N` neighbor slots: 4 for Bayer's
@@ -1292,7 +1297,7 @@ fn dome(
     if points.is_empty() {
         return Ok(None);
     }
-    let u = |x: usize, y: usize| minimum.at(x, y).max(1e-6).log2();
+    let u = |x: usize, y: usize| minimum.at(x, y).max(MINIMUM).log2();
     struct Contact {
         row: usize,
         ring: (usize, usize),
@@ -1302,7 +1307,7 @@ fn dome(
     let mut ring_rhs = vec![0f32; points.len()];
     let mut contacts = Vec::new();
     for (i, &(x, y)) in points.iter().enumerate() {
-        let mut row = Row::default();
+        let mut row: Row = Row::default();
         for (k, &(dx, dy)) in steps.iter().enumerate() {
             // Neumann at the sensor border: no neighbor, no conductance.
             let Some((xx, yy)) = v.neighbor(x, y, dx, dy) else {
@@ -1336,7 +1341,7 @@ fn dome(
         .map(|c| f64::from(u(c.ring.0, c.ring.1)))
         .sum::<f64>()
         / contacts.len().max(1) as f64;
-    let mut system = Hierarchy::new(rows, coords, vec![1.; points.len()], 0., 1.)?;
+    let mut system = Hierarchy::from_rows(rows, coords, vec![1.; points.len()], 0., 1.)?;
     let tau = backend.solve_laplacian(&system, DOME_BUDGET)?;
     system.rhs = ring_rhs;
     system.initial = ring_mean as f32;
@@ -1345,7 +1350,7 @@ fn dome(
     for c in &contacts {
         if let Some((ox, oy)) = c.outer {
             let slope = ((u(c.ring.0, c.ring.1) - u(ox, oy)) / 2.).max(0.);
-            slope_rhs[c.row] += slope / tau[c.row].max(1e-9);
+            slope_rhs[c.row] += slope / tau[c.row].max(MIN_EXIT_TIME);
         }
     }
     system.rhs = slope_rhs;
