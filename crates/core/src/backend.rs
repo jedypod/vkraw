@@ -322,10 +322,7 @@ pub trait ComputeBackend: Send + Sync {
     fn is_memory_error(&self, _: &anyhow::Error) -> bool {
         false
     }
-    /// What a tile costs this backend, used to choose tile layouts.
-    fn tile_cost(&self) -> crate::tiling::TileCost {
-        crate::tiling::TileCost::CPU
-    }
+
     fn demosaic(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
