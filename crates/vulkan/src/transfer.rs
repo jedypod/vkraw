@@ -53,10 +53,7 @@ impl super::VulkanBackend {
         inverse: bool,
     ) {
         let allocation = self.profile_allocation_started();
-        let pipelines = self
-            .transfer
-            .lock()
-            .expect("transfer pipeline lock")
+        let pipelines = crate::lock(&self.transfer)
             .entry(parameters.curve)
             .or_insert_with(|| Arc::new(Pipelines::new(&self.device, parameters.curve)))
             .clone();

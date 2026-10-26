@@ -19,7 +19,7 @@ struct Params {
 pub(crate) fn packed_bytes(size: Size) -> u64 {
     4 + 3 * words(size) * 4
 }
-fn words(size: Size) -> u64 {
+pub(crate) fn words(size: Size) -> u64 {
     (size.pixels() as u64).div_ceil(2)
 }
 pub(crate) const NONFINITE: u32 = 1;
@@ -94,7 +94,7 @@ impl super::VulkanBackend {
         color: &PixelColor,
     ) -> anyhow::Result<()> {
         let pipelines = self.output.get_or_init(|| Pipelines::new(&self.device));
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let count = (size.pixels() as u64).div_ceil(256) as u32;
         let gx = count.min(limits.max_compute_workgroups_per_dimension);
         let gy = count.div_ceil(gx);
@@ -147,7 +147,7 @@ impl super::VulkanBackend {
     ) -> anyhow::Result<wgpu::Buffer> {
         let pipelines = self.output.get_or_init(|| Pipelines::new(&self.device));
         let words = words(size);
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let count = words.div_ceil(256) as u32;
         let gx = count.min(limits.max_compute_workgroups_per_dimension);
         let gy = count.div_ceil(gx);

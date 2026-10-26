@@ -46,13 +46,13 @@ impl MlriPipelines {
             finish,
         }
     }
-    pub(crate) fn validate_size(device: &wgpu::Device, bytes: u64) -> Result<()> {
+    pub(crate) fn validate_size(limits: &wgpu::Limits, bytes: u64) -> Result<()> {
         let packed = bytes
             .checked_mul(4)
             .context("guided-filter packed buffer overflow")?;
         ensure!(
-            packed <= u64::from(device.limits().max_storage_buffer_binding_size)
-                && packed <= device.limits().max_buffer_size,
+            packed <= u64::from(limits.max_storage_buffer_binding_size)
+                && packed <= limits.max_buffer_size,
             "guided-filter frame exceeds Vulkan packed storage limit"
         );
         Ok(())

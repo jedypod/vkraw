@@ -29,7 +29,7 @@ impl DemosaicAlgorithm for Dwi {
                 // Bayer, five planes and the RGB readback.
                 kernel: DeviceKernel::Dwi,
                 bytes_per_pixel: 36,
-                fixed_bytes: 16,
+                fixed_bytes: 32,
                 padding: None,
             }),
             downsample: 1,

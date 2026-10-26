@@ -269,7 +269,7 @@ impl super::VulkanBackend {
         }
         let guard = self.lock_state();
         let state: &crate::State = &guard;
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let stride = (std::mem::size_of::<Params>() as u64)
             .next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
         let sizes = Sizes::new(system, stride);
@@ -356,7 +356,7 @@ impl super::VulkanBackend {
         }
         .get()
         .unwrap();
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let total = system.rows();
         let n = system.rhs.len();
         let fine_groups = n.div_ceil(WORKGROUP);

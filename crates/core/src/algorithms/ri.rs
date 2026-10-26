@@ -46,7 +46,7 @@ impl DemosaicAlgorithm for Ri {
             device: Some(DeviceLayout {
                 kernel: DeviceKernel::Ri,
                 bytes_per_pixel: 132,
-                fixed_bytes: 8192,
+                fixed_bytes: 8208,
                 padding: None,
             }),
             downsample: 1,
