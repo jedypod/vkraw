@@ -12,27 +12,7 @@ struct Params {
 @group(0) @binding(6) var<storage,read_write> models:array<vec4<f32>>;
 @group(0) @binding(7) var<storage,read_write> tentative:array<f32>;
 @group(0) @binding(8) var<uniform> params:Params;
-// Paired-f32 compensated statistics and model fitting. Products use explicit
-// fused multiply-add for their rounding residual; sums carry a low component.
-fn pair_product(a:f32,b:f32)->vec2<f32> {
-    let hi=a*b;
-    return vec2(hi,fma(a,b,-hi));
-}
-fn pair_add(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {
-    let hi=a.x+b.x;
-    let v=hi-a.x;
-    let error=(a.x-(hi-v))+(b.x-v)+a.y+b.y;
-    let rounded=hi+error;
-    return vec2(rounded,error-(rounded-hi));
-}
-fn pair_mul(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {
-    return pair_add(pair_product(a.x,b.x),vec2(a.x*b.y+a.y*b.x,0.0));
-}
-fn pair_div(a:vec2<f32>,b:vec2<f32>)->vec2<f32> {
-    let hi=a.x/b.x;
-    let remainder=pair_add(a,-pair_mul(b,vec2(hi,0.0)));
-    return pair_add(vec2(hi,0.0),vec2((remainder.x+remainder.y)/b.x,0.0));
-}
+// PAIRED_ARITHMETIC
 fn reflect(i:i32,n:u32)->i32 {
     let period=2*(i32(n)-1);
     let k=abs(i)%period;

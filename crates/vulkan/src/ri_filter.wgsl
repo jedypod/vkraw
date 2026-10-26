@@ -16,7 +16,7 @@ struct Params { width:u32,height:u32,red_x:u32,red_y:u32,
 // Pack statistics into two f32 components between passes (about 48 bits).
 fn pack(v:f32)->vec2<f32> {return vec2(v,0.0);}
 fn unpack(v:vec2<f32>)->f32 { return f32(v.x)+f32(v.y); }
-// PAIRED_FP32
+// PAIRED_ARITHMETIC
 
 // Paired FP32 retains low components through covariance cancellation. Only float32 instructions.
 fn centered_statistics(si:vec2<f32>,sp:vec2<f32>,sii:vec2<f32>,sip:vec2<f32>,spp:vec2<f32>,n:f32)->array<vec2<f32>,5> {
@@ -34,7 +34,6 @@ fn fit_centered(a:vec2<f32>,mi:vec2<f32>,mp:vec2<f32>,vi:vec2<f32>,cov:vec2<f32>
     return array<vec2<f32>,3>(w,pair_mul(a,w),pair_mul(b,w));
 }
 
-fn compensating_one()->f32 {return bitcast<f32>(0x3f800000u | (params.width>>31));}
 fn reflect(i:i32,n:u32)->i32 {
     let period=2*(i32(n)-1);
     let k=abs(i)%period;

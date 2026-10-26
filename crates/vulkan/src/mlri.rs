@@ -19,7 +19,7 @@ impl MlriPipelines {
             device,
             &filter_layout,
             "MLRI filter",
-            include_str!("mlri_filter.wgsl"),
+            &crate::shader::source(include_str!("mlri_filter.wgsl")),
             [
                 "prepare",
                 "laplacians",
