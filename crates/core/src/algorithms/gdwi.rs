@@ -135,7 +135,7 @@ impl DemosaicAlgorithm for Gdwi {
                 // Bayer, five planes and the RGB readback.
                 kernel: DeviceKernel::Gdwi,
                 bytes_per_pixel: 36,
-                fixed_bytes: 16,
+                fixed_bytes: 32,
                 padding: None,
             }),
             downsample: 1,

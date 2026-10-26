@@ -49,7 +49,7 @@ impl DemosaicAlgorithm for Mlri {
                 // 128 B/px of device buffers plus the 12 B/px readback.
                 kernel: DeviceKernel::Mlri,
                 bytes_per_pixel: 140,
-                fixed_bytes: 2048,
+                fixed_bytes: 2064,
                 padding: None,
             }),
             downsample: 1,

@@ -1,4 +1,5 @@
 //! In-place transfer passes share every demosaicer's buffers and queue submission.
+use crate::gpu;
 use std::sync::Arc;
 use vkraw_core::transfer::BuiltinTransfer;
 pub(crate) struct Frame {
@@ -12,28 +13,19 @@ pub(crate) struct Pipelines {
 }
 impl Pipelines {
     pub fn new(device: &wgpu::Device, curve: BuiltinTransfer) -> Self {
-        let entries: Vec<_> = (0..2)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 1 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage { read_only: false }
-                    },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("demosaic transfer"),
-            entries: &entries,
-        });
+        let layout = gpu::layout(
+            device,
+            "demosaic transfer",
+            &[gpu::Binding::Write, gpu::Binding::Uniform],
+        );
         let source = curve.wgsl().expect("identity requires no pipeline");
-        let fp32 = super::mlri::pipelines(device, &layout, &source, ["forward", "inverse"]);
+        let fp32 = gpu::pipelines(
+            device,
+            &layout,
+            "demosaic transfer",
+            &source,
+            ["forward", "inverse"],
+        );
         Self { layout, fp32 }
     }
 }
@@ -61,29 +53,16 @@ impl super::VulkanBackend {
         inverse: bool,
     ) {
         let allocation = self.profile_allocation_started();
-        let pipelines = self
-            .transfer
-            .lock()
-            .expect("transfer pipeline lock")
+        let pipelines = crate::lock(&self.transfer)
             .entry(parameters.curve)
             .or_insert_with(|| Arc::new(Pipelines::new(&self.device, parameters.curve)))
             .clone();
-        let bindings = self.workspace_group(
+        let bindings = gpu::group(
+            self,
             state,
-            &wgpu::BindGroupDescriptor {
-                label: Some("demosaic transfer"),
-                layout: &pipelines.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: data.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: parameters.parameters.as_entire_binding(),
-                    },
-                ],
-            },
+            &pipelines.layout,
+            "demosaic transfer",
+            &[data, &parameters.parameters],
         );
         self.record_profile_allocation(allocation);
         let stage = self.profile_stage_started(encoder, || {
@@ -93,19 +72,14 @@ impl super::VulkanBackend {
                 parameters.curve
             )
         });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("demosaic transfer"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipelines.fp32[usize::from(inverse)]);
-            pass.set_bind_group(0, &bindings, &[]);
-            pass.dispatch_workgroups(
-                size.width.div_ceil(16) as u32,
-                size.height.div_ceil(16) as u32,
-                1,
-            );
-        }
+        gpu::dispatch(
+            encoder,
+            "demosaic transfer",
+            &pipelines.fp32[usize::from(inverse)],
+            &bindings,
+            &[],
+            gpu::tiles(size.width, size.height),
+        );
         self.profile_stage_finished(encoder, stage);
     }
 }
@@ -176,16 +150,7 @@ mod tests {
         let bindings = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: data.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: params.as_entire_binding(),
-                },
-            ],
+            entries: &crate::gpu::entries(&[&data, &params]),
         });
         {
             for inverse in [false, true] {
@@ -201,19 +166,14 @@ mod tests {
                 let mut encoder = gpu
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: None,
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&pipelines.fp32[usize::from(inverse)]);
-                    pass.set_bind_group(0, &bindings, &[]);
-                    pass.dispatch_workgroups(
-                        size.width.div_ceil(16) as u32,
-                        size.height.div_ceil(16) as u32,
-                        1,
-                    );
-                }
+                crate::gpu::dispatch(
+                    &mut encoder,
+                    "transfer comparison",
+                    &pipelines.fp32[usize::from(inverse)],
+                    &bindings,
+                    &[],
+                    crate::gpu::tiles(size.width, size.height),
+                );
                 encoder.copy_buffer_to_buffer(&data, 0, &readback, 0, bytes);
                 let submission = gpu.queue.submit([encoder.finish()]);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);

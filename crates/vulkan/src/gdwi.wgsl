@@ -10,23 +10,7 @@ struct Params {
 @group(0) @binding(4) var<storage,read_write> red:array<f32>;
 @group(0) @binding(5) var<storage,read_write> blue:array<f32>;
 @group(0) @binding(6) var<uniform> params:Params;
-fn reflect(i:i32,n:u32)->u32 {
-    let period=2*(i32(n)-1);
-    let k=abs(i)%period;
-    return u32(select(period-k,k,k<i32(n)));
-}
-fn index(p:vec2<i32>)->u32 {
-    return reflect(p.y,params.height)*params.width+reflect(p.x,params.width);
-}
-fn channel(p:vec2<u32>)->u32 {
-    if (p.x%2==params.red_x && p.y%2==params.red_y){
-        return 0;
-    }
-    if(p.x%2!=params.red_x && p.y%2!=params.red_y){
-        return 2;
-    }
-    return 1;
-}
+// BAYER_COMMON
 fn offset(d:u32,i:i32,j:i32,diagonal:bool)->vec2<i32>{
     if(diagonal){
         return vec2<i32>(j*select(1,-1,d%2==1),i*select(1,-1,d>=2));
@@ -81,7 +65,7 @@ const TAPS:array<f32,8>=array<f32,8>(-1.0,4.0,-11.0,40.0,40.0,-11.0,4.0,-1.0);
     }
     let pos=vec2<i32>(id.xy);
     let idx=id.y*params.width+id.x;
-    if(channel(id.xy)==1){
+    if(channel(vec2<i32>(id.xy))==1){
         green[idx]=mosaic[idx];
         return;
     }
@@ -117,7 +101,7 @@ const TAPS:array<f32,8>=array<f32,8>(-1.0,4.0,-11.0,40.0,40.0,-11.0,4.0,-1.0);
     }
     let p=vec2<i32>(id.xy);
     let idx=id.y*params.width+id.x;
-    let c=channel(id.xy);
+    let c=channel(vec2<i32>(id.xy));
     if(c==0){
         diagonal_r[idx]=mosaic[idx];
         diagonal_b[idx]=chroma(p,2,true);
@@ -137,7 +121,7 @@ const TAPS:array<f32,8>=array<f32,8>(-1.0,4.0,-11.0,40.0,40.0,-11.0,4.0,-1.0);
     }
     let p=vec2<i32>(id.xy);
     let idx=id.y*params.width+id.x;
-    if(channel(id.xy)==1){
+    if(channel(vec2<i32>(id.xy))==1){
         red[idx]=chroma(p,0,false);
         blue[idx]=chroma(p,2,false);
     }
@@ -152,7 +136,7 @@ const TAPS:array<f32,8>=array<f32,8>(-1.0,4.0,-11.0,40.0,40.0,-11.0,4.0,-1.0);
     if(id.x>=params.width || id.y>=params.height){return;}
     let pos=vec2<i32>(id.xy);
     let idx=id.y*params.width+id.x;
-    if(channel(id.xy)==1){green[idx]=mosaic[idx];return;}
+    if(channel(vec2<i32>(id.xy))==1){green[idx]=mosaic[idx];return;}
     var sum=0.0; var total=0.0;
     for(var d=0u;d<4;d+=1) {
         let estimate=m(pos,d,-1,0,false)+(m(pos,d,0,0,false)-m(pos,d,-2,0,false))/2.0;

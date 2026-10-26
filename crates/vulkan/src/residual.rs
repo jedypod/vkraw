@@ -1,9 +1,9 @@
 //! Device-resident RI with reusable separable guided-filter scratch. A single
 //! uniform arena and three filter/finish binding configurations serve every
 //! guided filter.
-use crate::VulkanBackend;
+use crate::{VulkanBackend, gpu};
 use anyhow::Result;
-use std::num::NonZeroU64;
+use bytemuck::{Pod, Zeroable};
 use vkraw_core::image::CfaImage;
 
 pub(crate) struct ResidualPipelines {
@@ -11,44 +11,50 @@ pub(crate) struct ResidualPipelines {
     ri_filter: [wgpu::ComputePipeline; 4],
     finish: [wgpu::ComputePipeline; 5],
 }
+/// One stage's parameters: `Params` in ri_filter.wgsl and residual_finish.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Params {
+    width: u32,
+    height: u32,
+    red_x: u32,
+    red_y: u32,
+    pad0: u32,
+    chroma: u32,
+    direction: u32,
+    color: u32,
+    target_green: u32,
+    rx: u32,
+    ry: u32,
+    pad1: u32,
+}
+const PARAMS_BYTES: wgpu::BufferSize =
+    wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64).unwrap();
+/// One dispatch, reading parameter block `block` of the uniform arena.
 #[derive(Clone, Copy)]
-struct Stage {
-    filter: bool,
-    pipeline: usize,
-    parameters: u32,
-    output: usize,
+enum Stage {
+    /// Pass `pass` of the guided filter.
+    Filter { pass: usize, block: usize },
+    /// Finish pipeline `pipeline`, writing RGB plane `output`.
+    Finish {
+        pipeline: usize,
+        block: usize,
+        output: usize,
+    },
 }
 impl ResidualPipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let entries: Vec<_> = (0..=8)
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 8 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage {
-                            read_only: binding == 0,
-                        }
-                    },
-                    has_dynamic_offset: binding == 8,
-                    min_binding_size: if binding == 8 {
-                        NonZeroU64::new(48)
-                    } else {
-                        None
-                    },
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("RI buffers"),
-            entries: &entries,
-        });
-        let ri_filter = super::mlri::pipelines(
+        let bindings = [
+            &[gpu::Binding::Read][..],
+            &[gpu::Binding::Write; 7],
+            &[gpu::Binding::Dynamic(PARAMS_BYTES)],
+        ]
+        .concat();
+        let layout = gpu::layout(device, "RI buffers", &bindings);
+        let ri_filter = gpu::pipelines(
             device,
             &layout,
+            "RI filter",
             &super::shader::source(include_str!("ri_filter.wgsl")),
             [
                 "moments_horizontal",
@@ -58,9 +64,10 @@ impl ResidualPipelines {
             ],
         );
         let source = super::shader::source(include_str!("residual_finish.wgsl"));
-        let finish = super::mlri::pipelines(
+        let finish = gpu::pipelines(
             device,
             &layout,
+            "RI finish",
             &source,
             [
                 "differences",
@@ -86,82 +93,78 @@ impl ResidualPipelines {
     ) -> Result<super::Readback> {
         let device = &backend.device;
         let size = input.size();
-        let red_origin = (0..2)
-            .flat_map(|y| (0..2).map(move |x| (x, y)))
-            .find(|&(x, y)| input.pattern.channel(x, y) == 0)
-            .unwrap();
-        let base = [
-            size.width as u32,
-            size.height as u32,
-            red_origin.0 as u32,
-            red_origin.1 as u32,
-            0,
-            0,
-            0,
-            0,
-            0,
-            5,
-            5,
-            0,
-        ];
-        let mut parameters = Vec::<[u32; 64]>::new();
+        let [red_x, red_y] = gpu::red_origin(input.pattern)?;
+        let base = Params {
+            width: size.width as u32,
+            height: size.height as u32,
+            red_x,
+            red_y,
+            rx: 5,
+            ry: 5,
+            ..Params::zeroed()
+        };
+        let mut blocks = Vec::<Params>::new();
         let mut stages = Vec::<Stage>::new();
-        let mut add = |p: [u32; 12]| {
-            let index = parameters.len() as u32;
-            let mut padded = [0; 64];
-            padded[..12].copy_from_slice(&p);
-            parameters.push(padded);
-            index * 256
+        let mut add = |p: Params| {
+            blocks.push(p);
+            blocks.len() - 1
         };
-        let finish = |stages: &mut Vec<Stage>, pipeline, parameters, output| {
-            stages.push(Stage {
-                filter: false,
-                pipeline,
-                parameters,
-                output,
-            })
-        };
-        let filter = |stages: &mut Vec<Stage>, parameters| {
-            for pipeline in 0..4 {
-                stages.push(Stage {
-                    filter: true,
-                    pipeline,
-                    parameters,
-                    output: 0,
-                });
-            }
+        let filter = |stages: &mut Vec<Stage>, block| {
+            stages.extend((0..4).map(|pass| Stage::Filter { pass, block }));
         };
         for direction in 0..2 {
-            let mut p = base;
-            p[6] = direction;
-            p[9] = if direction == 0 { 5 } else { 0 };
-            p[10] = if direction == 0 { 0 } else { 5 };
+            let mut p = Params {
+                direction,
+                rx: if direction == 0 { 5 } else { 0 },
+                ry: if direction == 0 { 0 } else { 5 },
+                ..base
+            };
             let common = add(p);
             for color in [0, 2] {
                 for target in [0, 1] {
-                    p[7] = color;
-                    p[8] = target;
+                    p.color = color;
+                    p.target_green = target;
                     filter(&mut stages, add(p));
                 }
             }
-            finish(&mut stages, 0, common, 1);
+            stages.push(Stage::Finish {
+                pipeline: 0,
+                block: common,
+                output: 1,
+            });
         }
         let common = add(base);
         for pipeline in [1, 2, 3] {
-            finish(&mut stages, pipeline, common, 1);
+            stages.push(Stage::Finish {
+                pipeline,
+                block: common,
+                output: 1,
+            });
         }
         for (output, color) in [(0, 0), (2, 2)] {
-            let mut p = base;
-            p[5] = 1;
-            p[7] = color;
-            let common = add(p);
+            let common = add(Params {
+                chroma: 1,
+                color,
+                ..base
+            });
             filter(&mut stages, common);
-            finish(&mut stages, 4, common, output);
+            stages.push(Stage::Finish {
+                pipeline: 4,
+                block: common,
+                output,
+            });
+        }
+        // Dynamic offsets must be multiples of the device's alignment.
+        let stride = std::mem::size_of::<Params>()
+            .next_multiple_of(backend.limits.min_uniform_buffer_offset_alignment as usize);
+        let mut arena = vec![0u8; blocks.len() * stride];
+        for (slot, block) in arena.chunks_exact_mut(stride).zip(&blocks) {
+            slot[..std::mem::size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(block));
         }
         let uniform = backend.workspace_upload(
             state,
             "RI uniform arena",
-            bytemuck::cast_slice(&parameters),
+            &arena,
             wgpu::BufferUsages::UNIFORM,
         );
         let mosaic = backend.workspace_upload(
@@ -192,20 +195,13 @@ impl ResidualPipelines {
         let ri_differences = buffer("RI persistent differences", bytes * 4);
         let rgb: [wgpu::Buffer; 3] = std::array::from_fn(|_| buffer("RI RGB", bytes));
         let group = |buffers: [&wgpu::Buffer; 8]| {
-            let mut entries: Vec<_> = buffers
-                .iter()
-                .enumerate()
-                .map(|(binding, b)| wgpu::BindGroupEntry {
-                    binding: binding as u32,
-                    resource: b.as_entire_binding(),
-                })
-                .collect();
+            let mut entries = gpu::entries(&buffers);
             entries.push(wgpu::BindGroupEntry {
                 binding: 8,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &uniform,
                     offset: 0,
-                    size: NonZeroU64::new(48),
+                    size: Some(PARAMS_BYTES),
                 }),
             });
             backend.workspace_group(
@@ -261,60 +257,54 @@ impl ResidualPipelines {
         // Off-line estimates are read before every site has been evaluated.
         encoder.clear_buffer(&estimates, 0, Some(bytes * 4));
         for stage in stages {
-            let p = parameters[stage.parameters as usize / 256];
-            let stamp = backend.profile_stage_started(&mut encoder, || {
-                let names = if stage.filter {
-                    &["moments", "fit", "models", "evaluate"][..]
-                } else {
-                    &[
+            let (pipeline, bindings, name, [wx, wy], block) = match stage {
+                Stage::Filter { pass, block } => (
+                    &self.ri_filter[pass],
+                    if pass == 3 { &evaluation } else { &filters },
+                    ["moments", "fit", "models", "evaluate"][pass],
+                    // Rows pass along x, columns along y.
+                    if pass % 2 == 0 { [16, 4] } else { [4, 16] },
+                    block,
+                ),
+                Stage::Finish {
+                    pipeline,
+                    block,
+                    output,
+                } => (
+                    &self.finish[pipeline],
+                    &finishes[output],
+                    [
                         "differences",
                         "gradients_horizontal",
                         "gradients_vertical",
                         "combine_ri",
                         "chroma_finish",
-                    ][..]
-                };
+                    ][pipeline],
+                    [16, 16],
+                    block,
+                ),
+            };
+            let p = blocks[block];
+            let stamp = backend.profile_stage_started(&mut encoder, || {
                 format!(
-                    "{}/ri/{}/{}/{}",
-                    if p[5] == 0 { "green" } else { "chroma" },
-                    p[6],
-                    p[7],
-                    names[stage.pipeline]
+                    "{}/ri/{}/{}/{name}",
+                    if p.chroma == 0 { "green" } else { "chroma" },
+                    p.direction,
+                    p.color,
                 )
             });
-            let (pipeline, bindings) = if stage.filter {
-                (
-                    &self.ri_filter[stage.pipeline],
-                    if stage.pipeline == 3 {
-                        &evaluation
-                    } else {
-                        &filters
-                    },
-                )
-            } else {
-                (&self.finish[stage.pipeline], &finishes[stage.output])
-            };
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("RI"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, bindings, &[stage.parameters]);
-            let (wx, wy) = if stage.filter {
-                match stage.pipeline {
-                    0 | 2 => (16, 4),
-                    1 | 3 => (4, 16),
-                    _ => (16, 16),
-                }
-            } else {
-                (16, 16)
-            };
-            pass.dispatch_workgroups(
+            let groups = [
                 (size.width as u32).div_ceil(wx),
                 (size.height as u32).div_ceil(wy),
-                1,
+            ];
+            gpu::dispatch(
+                &mut encoder,
+                "RI",
+                pipeline,
+                bindings,
+                &[(block * stride) as u32],
+                groups,
             );
-            drop(pass);
             backend.profile_stage_finished(&mut encoder, stamp);
         }
         backend.read_rgb(

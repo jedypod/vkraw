@@ -119,7 +119,7 @@ impl DemosaicAlgorithm for Dmod {
                 // Mosaic, two texture planes, RGB and the readback.
                 kernel: DeviceKernel::Dmod,
                 bytes_per_pixel: 36,
-                fixed_bytes: 16,
+                fixed_bytes: 32,
                 padding: None,
             }),
             downsample: 1,

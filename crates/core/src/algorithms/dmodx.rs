@@ -123,7 +123,7 @@ impl DemosaicAlgorithm for Dmodx {
                 kernel: DeviceKernel::Dmodx,
                 bytes_per_pixel: 16 + PADDED_DEVICE_BYTES,
                 // The tables and the parameter block.
-                fixed_bytes: 4 * DeviceTables::LEN + 32,
+                fixed_bytes: 4 * DeviceTables::LEN + 48,
                 padding: Some(Padding {
                     border: PAD,
                     bytes_per_pixel: PADDED_DEVICE_BYTES,

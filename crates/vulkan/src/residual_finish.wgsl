@@ -9,29 +9,7 @@ struct Params { width:u32,height:u32,red_x:u32,red_y:u32,
 @group(0) @binding(4) var<storage,read_write> scratch:array<vec4<f32>>;
 @group(0) @binding(7) var<storage,read_write> output:array<f32>;
 @group(0) @binding(8) var<uniform> params:Params;
-// PAIRED_ARITHMETIC
-fn reflect(i:i32,n:u32)->i32 {
-    let period=2*(i32(n)-1);
-    let k=abs(i)%period;
-    return select(period-k,k,k<i32(n));
-}
-fn reflected_coord(p:vec2<i32>)->vec2<i32> {
-    return vec2(reflect(p.x,params.width),reflect(p.y,params.height));
-}
-fn index(p:vec2<i32>)->u32 {
-    let q=reflected_coord(p);
-    return u32(q.y)*params.width+u32(q.x);
-}
-fn channel(p:vec2<i32>)->u32 {
-    let q=vec2<u32>(reflected_coord(p));
-    if(q.x%2==params.red_x && q.y%2==params.red_y) {
-        return 0;
-    }
-    if(q.x%2!=params.red_x && q.y%2!=params.red_y) {
-        return 2;
-    }
-    return 1;
-}
+// BAYER_COMMON
 fn step()->vec2<i32> { return select(vec2(1,0),vec2(0,1),params.direction==1); }
 fn refined(p:vec2<i32>,green:bool)->f32 {
     let q=reflected_coord(p); let i=index(q);
@@ -97,13 +75,9 @@ fn residual(p:vec2<i32>)->f32 {
     let p=vec2<i32>(id.xy); let i=index(p);
     var v=mosaic[i];
     if(channel(p)!=params.color) {
-        var sum=vec2(0.0);
-
-            let axial=residual(p-vec2(1,0))+residual(p+vec2(1,0))+residual(p-vec2(0,1))+residual(p+vec2(0,1));
-            let diagonal=residual(p-vec2(1,1))+residual(p+vec2(1,-1))+residual(p+vec2(-1,1))+residual(p+vec2(1,1));
-            sum=vec2(axial/2.0+diagonal/4.0,0.0);
-
-        v=pair_add(vec2(estimates[i].y,0.0),sum).x;
+        let axial=residual(p-vec2(1,0))+residual(p+vec2(1,0))+residual(p-vec2(0,1))+residual(p+vec2(0,1));
+        let diagonal=residual(p-vec2(1,1))+residual(p+vec2(1,-1))+residual(p+vec2(-1,1))+residual(p+vec2(1,1));
+        v=estimates[i].y+(axial/2.0+diagonal/4.0);
     }
     output[i]=v;
 }

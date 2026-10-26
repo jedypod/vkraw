@@ -7,6 +7,7 @@
 //! Directional (X-Trans) hierarchies add four diagonal neighbor slots: a
 //! second pipeline set reads them from two more bindings. Structured (Bayer)
 //! solves keep the original shader and bindings unchanged.
+use crate::gpu;
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
@@ -40,6 +41,8 @@ struct Params {
     first_child: u32,
     inverse: u32,
 }
+const PARAMS_BYTES: wgpu::BufferSize =
+    wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64).unwrap();
 /// Per-row state fields: rhs, x, r, p, ap, best, mgx, mgrhs, tmp.
 const FIELDS: u64 = 9;
 const BEST: u64 = 5;
@@ -106,7 +109,7 @@ fn product(i:u32,field:u32)->f32 {
 }";
 pub(crate) struct Pipelines {
     layout: wgpu::BindGroupLayout,
-    stages: Vec<wgpu::ComputePipeline>,
+    stages: [wgpu::ComputePipeline; NAMES.len()],
 }
 impl Pipelines {
     /// `diagonal`: the directional product, with column_hi/weight_hi at
@@ -120,58 +123,19 @@ impl Pipelines {
             source.to_owned()
         };
         device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let entries: Vec<_> = (0..if diagonal { 10 } else { 8 })
-            .map(|binding| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Buffer {
-                    ty: if binding == 7 {
-                        wgpu::BufferBindingType::Uniform
-                    } else {
-                        wgpu::BufferBindingType::Storage {
-                            read_only: !(4..8).contains(&binding),
-                        }
-                    },
-                    has_dynamic_offset: binding == 7,
-                    min_binding_size: (binding == 7)
-                        .then(|| wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64))
-                        .flatten(),
-                },
-                count: None,
-            })
-            .collect();
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("laplacian"),
-            entries: &entries,
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("laplacian"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("laplacian multigrid PCG"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let stages = NAMES
-            .iter()
-            .map(|name| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(name),
-                    layout: Some(&pl),
-                    module: &shader,
-                    entry_point: Some(name),
-                    // Every lane stores its reduction slot before the first
-                    // barrier. Skip native zero initialisation that some
-                    // MoltenVK versions cannot translate (`gl_WorkGroupSize`).
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        zero_initialize_workgroup_memory: false,
-                        ..Default::default()
-                    },
-                    cache: None,
-                })
-            })
-            .collect();
+        use gpu::Binding::{Dynamic, Read, Write};
+        // Matrix and hierarchy inputs, the solver state, then the level's
+        // parameters; diagonal slots follow at bindings 8 and 9.
+        let params = Dynamic(PARAMS_BYTES);
+        let bindings = [
+            Read, Read, Read, Read, Write, Write, Write, params, Read, Read,
+        ];
+        let layout = gpu::layout(
+            device,
+            "laplacian",
+            &bindings[..if diagonal { 10 } else { 8 }],
+        );
+        let stages = gpu::pipelines(device, &layout, "laplacian multigrid PCG", &source, NAMES);
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("laplacian shader validation: {error}");
         }
@@ -305,7 +269,7 @@ impl super::VulkanBackend {
         }
         let guard = self.lock_state();
         let state: &crate::State = &guard;
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let stride = (std::mem::size_of::<Params>() as u64)
             .next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
         let sizes = Sizes::new(system, stride);
@@ -335,9 +299,7 @@ impl super::VulkanBackend {
             let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
             (held.retained(), bytes)
         };
-        let limit = self
-            .memory_limit
-            .unwrap_or_else(|| self.memory.limit(self.memory_policy, retained, true));
+        let limit = self.memory.limit(self.memory_policy, retained, false);
         self.make_room(state, super::Retained::Laplacian, bytes, limit);
         // The pool leaves the device state while it is used.
         let mut pool = state.borrow_mut().laplacian.take();
@@ -394,7 +356,7 @@ impl super::VulkanBackend {
         }
         .get()
         .unwrap();
-        let limits = self.device.limits();
+        let limits = &self.limits;
         let total = system.rows();
         let n = system.rhs.len();
         let fine_groups = n.div_ceil(WORKGROUP);
@@ -466,14 +428,7 @@ impl super::VulkanBackend {
             &pool.partial,
             &pool.status,
         ];
-        let mut entries: Vec<_> = resources
-            .iter()
-            .enumerate()
-            .map(|(binding, b)| wgpu::BindGroupEntry {
-                binding: binding as u32,
-                resource: b.as_entire_binding(),
-            })
-            .collect();
+        let mut entries = gpu::entries(&resources);
         if system.directional() {
             for (binding, buffer) in [(8, &pool.column_hi), (9, &pool.weight_hi)] {
                 entries.push(wgpu::BindGroupEntry {
@@ -487,7 +442,7 @@ impl super::VulkanBackend {
             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: &pool.params,
                 offset: 0,
-                size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+                size: Some(PARAMS_BYTES),
             }),
         });
         let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -582,13 +537,10 @@ impl super::VulkanBackend {
         rx.recv_timeout(Duration::from_secs(1))
             .context("Laplacian download timeout")??;
         let mapped = pool.readback.slice(..bytes).get_mapped_range();
-        let out = super::readback::copy_plane(&mapped);
+        let (out, finite) = super::readback::copy_plane(&mapped);
         drop(mapped);
         pool.readback.unmap();
-        ensure!(
-            out.iter().all(|v| v.is_finite()),
-            "nonfinite Vulkan Laplacian result"
-        );
+        ensure!(finite, "nonfinite Vulkan Laplacian result");
         Ok(out)
     }
 }

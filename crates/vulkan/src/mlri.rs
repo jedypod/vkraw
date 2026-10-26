@@ -1,5 +1,8 @@
 //! Device-resident MLRI2: ten guided filters, reusable scratch, one RGB readback.
-use crate::VulkanBackend;
+use crate::{
+    VulkanBackend,
+    gpu::{dispatch, frame_layout, group, pipelines, red_origin, tiles},
+};
 use anyhow::{Context, Result, ensure};
 use vkraw_core::image::CfaImage;
 pub(crate) struct MlriPipelines {
@@ -8,108 +11,15 @@ pub(crate) struct MlriPipelines {
     filter: [wgpu::ComputePipeline; 8],
     finish: [wgpu::ComputePipeline; 4],
 }
-pub(super) fn layout(device: &wgpu::Device, storage: u32) -> wgpu::BindGroupLayout {
-    let entries: Vec<_> = (0..=storage)
-        .map(|binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: if binding == storage {
-                    wgpu::BufferBindingType::Uniform
-                } else {
-                    wgpu::BufferBindingType::Storage {
-                        read_only: binding == 0,
-                    }
-                },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        })
-        .collect();
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("MLRI buffers"),
-        entries: &entries,
-    })
-}
-pub(super) fn pipelines<const N: usize>(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    source: &str,
-    names: [&str; N],
-) -> [wgpu::ComputePipeline; N] {
-    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("MLRI"),
-        bind_group_layouts: &[layout],
-        push_constant_ranges: &[],
-    });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("MLRI"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    names.map(|entry| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&pipeline_layout),
-            module: &shader,
-            entry_point: Some(entry),
-            // Every workgroup tile element we read is loaded before its barrier.
-            // Skip native zero initialisation that some MoltenVK versions cannot
-            // translate; this helper is shared by all demosaic/transfer pipelines.
-            compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory: false,
-                ..Default::default()
-            },
-            cache: None,
-        })
-    })
-}
-pub(super) fn group(
-    backend: &VulkanBackend,
-    state: &crate::State,
-    layout: &wgpu::BindGroupLayout,
-    buffers: &[&wgpu::Buffer],
-) -> wgpu::BindGroup {
-    let entries: Vec<_> = buffers
-        .iter()
-        .enumerate()
-        .map(|(binding, buffer)| wgpu::BindGroupEntry {
-            binding: binding as u32,
-            resource: buffer.as_entire_binding(),
-        })
-        .collect();
-    backend.workspace_group(
-        state,
-        &wgpu::BindGroupDescriptor {
-            label: Some("MLRI stage"),
-            layout,
-            entries: &entries,
-        },
-    )
-}
-pub(super) fn dispatch(
-    encoder: &mut wgpu::CommandEncoder,
-    pipeline: &wgpu::ComputePipeline,
-    bindings: &wgpu::BindGroup,
-    width: u32,
-    height: u32,
-) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("MLRI"),
-        timestamp_writes: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bindings, &[]);
-    pass.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
-}
 impl MlriPipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let filter_layout = layout(device, 8);
-        let finish_layout = layout(device, 6);
+        let filter_layout = frame_layout(device, "MLRI filter", 7);
+        let finish_layout = frame_layout(device, "MLRI finish", 5);
         let filter = pipelines(
             device,
             &filter_layout,
-            include_str!("mlri_filter.wgsl"),
+            "MLRI filter",
+            &crate::shader::source(include_str!("mlri_filter.wgsl")),
             [
                 "prepare",
                 "laplacians",
@@ -125,7 +35,8 @@ impl MlriPipelines {
         let finish = pipelines(
             device,
             &finish_layout,
-            include_str!("mlri_finish.wgsl"),
+            "MLRI finish",
+            &crate::shader::source(include_str!("mlri_finish.wgsl")),
             ["differences", "gradient_sums", "green_pass", "chroma_pass"],
         );
         Self {
@@ -135,13 +46,13 @@ impl MlriPipelines {
             finish,
         }
     }
-    pub(crate) fn validate_size(device: &wgpu::Device, bytes: u64) -> Result<()> {
+    pub(crate) fn validate_size(limits: &wgpu::Limits, bytes: u64) -> Result<()> {
         let packed = bytes
             .checked_mul(4)
             .context("guided-filter packed buffer overflow")?;
         ensure!(
-            packed <= u64::from(device.limits().max_storage_buffer_binding_size)
-                && packed <= device.limits().max_buffer_size,
+            packed <= u64::from(limits.max_storage_buffer_binding_size)
+                && packed <= limits.max_buffer_size,
             "guided-filter frame exceeds Vulkan packed storage limit"
         );
         Ok(())
@@ -182,10 +93,8 @@ impl MlriPipelines {
         let tentative = [buffer(1), buffer(1), buffer(1), buffer(1)];
         let differences = [buffer(1), buffer(1)];
         let gradients = [buffer(1), buffer(1)];
-        let origin = (0..2)
-            .flat_map(|y| (0..2).map(move |x| (x, y)))
-            .find(|&(x, y)| input.pattern.channel(x, y) == 0)
-            .unwrap();
+        let [red_x, red_y] = red_origin(input.pattern)?;
+        let groups = tiles(size.width, size.height);
         let uniform = |direction, color, sample_green, radius| {
             backend.workspace_upload(
                 state,
@@ -193,8 +102,8 @@ impl MlriPipelines {
                 bytemuck::cast_slice(&[
                     width,
                     height,
-                    origin.0 as u32,
-                    origin.1 as u32,
+                    red_x,
+                    red_y,
                     direction,
                     color,
                     sample_green,
@@ -222,6 +131,7 @@ impl MlriPipelines {
                 backend,
                 state,
                 &self.filter_layout,
+                "MLRI filter",
                 &[
                     &mosaic,
                     &green,
@@ -236,7 +146,7 @@ impl MlriPipelines {
             );
             backend.record_profile_allocation(allocating);
             for pipeline in &self.filter {
-                dispatch(encoder, pipeline, &bindings, width, height);
+                dispatch(encoder, "MLRI", pipeline, &bindings, &[], groups);
             }
         };
         for direction in 0..2 {
@@ -258,6 +168,7 @@ impl MlriPipelines {
                 backend,
                 state,
                 &self.finish_layout,
+                "MLRI finish",
                 &[
                     &mosaic,
                     &tentative[0],
@@ -269,7 +180,14 @@ impl MlriPipelines {
                 ],
             );
             backend.record_profile_allocation(allocating);
-            dispatch(&mut encoder, &self.finish[0], &bindings, width, height);
+            dispatch(
+                &mut encoder,
+                "MLRI",
+                &self.finish[0],
+                &bindings,
+                &[],
+                groups,
+            );
         }
         let allocating = backend.profile_allocation_started();
         let parameters = uniform(0, 0, 0, 3);
@@ -277,6 +195,7 @@ impl MlriPipelines {
             backend,
             state,
             &self.finish_layout,
+            "MLRI finish",
             &[
                 &mosaic,
                 &differences[0],
@@ -288,8 +207,22 @@ impl MlriPipelines {
             ],
         );
         backend.record_profile_allocation(allocating);
-        dispatch(&mut encoder, &self.finish[1], &bindings, width, height);
-        dispatch(&mut encoder, &self.finish[2], &bindings, width, height);
+        dispatch(
+            &mut encoder,
+            "MLRI",
+            &self.finish[1],
+            &bindings,
+            &[],
+            groups,
+        );
+        dispatch(
+            &mut encoder,
+            "MLRI",
+            &self.finish[2],
+            &bindings,
+            &[],
+            groups,
+        );
         for (color, output) in [(0, &red), (2, &blue)] {
             filter(&mut encoder, 2, color, 0, 5, &tentative[0]);
             let allocating = backend.profile_allocation_started();
@@ -298,6 +231,7 @@ impl MlriPipelines {
                 backend,
                 state,
                 &self.finish_layout,
+                "MLRI finish",
                 &[
                     &mosaic,
                     &tentative[0],
@@ -309,7 +243,14 @@ impl MlriPipelines {
                 ],
             );
             backend.record_profile_allocation(allocating);
-            dispatch(&mut encoder, &self.finish[3], &bindings, width, height);
+            dispatch(
+                &mut encoder,
+                "MLRI",
+                &self.finish[3],
+                &bindings,
+                &[],
+                groups,
+            );
         }
         backend.read_rgb(state, encoder, [&red, &green, &blue], size, bytes, tail)
     }

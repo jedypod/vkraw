@@ -4,27 +4,38 @@ use rayon::prelude::*;
 #[cfg(any(target_endian = "little", test))]
 const COPY_CHUNK_SAMPLES: usize = 256 * 1024;
 
-pub(crate) fn copy_plane(bytes: &[u8]) -> Vec<f32> {
+/// The samples, and whether all of them are finite: each chunk is checked
+/// while it is still in cache, rather than in a second pass over the plane.
+pub(crate) fn copy_plane(bytes: &[u8]) -> (Vec<f32>, bool) {
+    let finite = |samples: &[f32]| samples.iter().all(|v| v.is_finite());
     #[cfg(target_endian = "little")]
     {
         let source = bytemuck::cast_slice::<u8, f32>(bytes);
         if source.len() < COPY_CHUNK_SAMPLES {
-            return source.to_vec();
+            return (source.to_vec(), finite(source));
         }
         // Large zeroed allocations use demand-zero pages. Fault those pages
         // and copy disjoint chunks on the caller's shared Rayon pool.
         let mut data = vec![0.; source.len()];
-        data.par_chunks_mut(COPY_CHUNK_SAMPLES)
+        let all_finite = data
+            .par_chunks_mut(COPY_CHUNK_SAMPLES)
             .zip(source.par_chunks(COPY_CHUNK_SAMPLES))
-            .for_each(|(destination, source)| destination.copy_from_slice(source));
-        data
+            .map(|(destination, source)| {
+                destination.copy_from_slice(source);
+                finite(destination)
+            })
+            // Not `all`: it would stop copying at the first nonfinite chunk.
+            .reduce(|| true, |a, b| a && b);
+        (data, all_finite)
     }
     #[cfg(target_endian = "big")]
     {
-        bytes
+        let data: Vec<f32> = bytes
             .par_chunks_exact(4)
             .map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-            .collect()
+            .collect();
+        let all_finite = data.par_chunks(COPY_CHUNK_SAMPLES).all(finite);
+        (data, all_finite)
     }
 }
 
@@ -69,7 +80,9 @@ mod tests {
         ] {
             // u32 storage provides the same alignment as a mapped GPU buffer.
             let source: Vec<_> = (0..length).map(|i| bits[i % bits.len()].to_le()).collect();
-            let output = copy_plane(bytemuck::cast_slice(&source));
+            let (output, finite) = copy_plane(bytemuck::cast_slice(&source));
+            assert!(!finite);
+            assert!(copy_plane(bytemuck::cast_slice(&vec![1f32; length])).1);
             assert_eq!(output.len(), length);
             for (i, value) in output.into_iter().enumerate() {
                 assert_eq!(value.to_bits(), bits[i % bits.len()]);

@@ -2,7 +2,12 @@
 use std::time::Instant;
 
 pub(crate) const QUERY_CAPACITY: u32 = 2048;
-pub(crate) const RESERVED_BYTES: usize = QUERY_CAPACITY as usize * 16 + 229376;
+/// Untracked profiling storage: the query set and driver-side allocations
+/// (224 KiB).
+const QUERY_SET_ALLOWANCE: usize = 7 * 32 * 1024;
+/// Device bytes reserved for profiling: the resolve and readback buffers
+/// (8 bytes per query each) and the query set allowance.
+pub(crate) const RESERVED_BYTES: usize = QUERY_CAPACITY as usize * 16 + QUERY_SET_ALLOWANCE;
 
 /// Stage names encode phase, filter, direction, iteration and color.
 #[derive(Clone, Debug)]

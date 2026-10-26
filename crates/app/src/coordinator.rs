@@ -579,8 +579,7 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
 
 /// Whether a frame stopped because its run was cancelled.
 fn is_cancelled(e: &anyhow::Error) -> bool {
-    // TODO(core Cancelled): e.downcast_ref::<scheduling::Cancelled>().is_some()
-    e.to_string() == "cancelled"
+    e.downcast_ref::<scheduling::Cancelled>().is_some()
 }
 
 fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Arc<AtomicBool>) {
