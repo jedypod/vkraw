@@ -1,6 +1,7 @@
-//! Vulkan DMOD, MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan DMOD, DMOD-X, MHC, DWI/GDWI, RI, MLRI and ARI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
 mod ari;
 mod ari_green;
+mod dmodx;
 mod laplacian;
 mod memory;
 mod mhc;
@@ -29,7 +30,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, DeviceKernel},
     color::processing::PixelColor,
     encoding::ExrSampleType,
-    image::{CfaImage, CfaKind, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, Plan, TileCost},
 };
 
@@ -131,6 +132,7 @@ pub struct VulkanBackend {
     layout: wgpu::BindGroupLayout,
     basic: OnceLock<shader::BasicPipelines>,
     dmod: OnceLock<[wgpu::ComputePipeline; 3]>,
+    dmodx: OnceLock<dmodx::Pipelines>,
     post: OnceLock<postfilter::Pipelines>,
     transfer: Mutex<HashMap<vkraw_core::transfer::BuiltinTransfer, Arc<transfer::Pipelines>>>,
     mlri: OnceLock<mlri::MlriPipelines>,
@@ -282,6 +284,7 @@ impl VulkanBackend {
             layout,
             basic,
             dmod: OnceLock::new(),
+            dmodx: OnceLock::new(),
             post: OnceLock::new(),
             transfer: Mutex::new(HashMap::new()),
             mlri,
@@ -460,6 +463,22 @@ impl VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
     ) -> Result<u64> {
         let bytes = self.validate_size(size)?;
+        if kernel(algorithm) == Some(DeviceKernel::Dmodx) {
+            let limits = self.device.limits();
+            let plane = dmodx::Pipelines::plane_bytes(size).context("GPU buffer size overflow")?;
+            ensure!(
+                plane <= u64::from(limits.max_storage_buffer_binding_size)
+                    && plane <= limits.max_buffer_size,
+                "DMOD-X padded planes exceed Vulkan storage limit"
+            );
+            let border = 2 * vkraw_core::algorithms::DeviceTables::PAD;
+            ensure!(
+                (size.width + border).div_ceil(16)
+                    <= limits.max_compute_workgroups_per_dimension as usize
+                    && size.height + border <= limits.max_compute_workgroups_per_dimension as usize,
+                "frame exceeds Vulkan dispatch limits"
+            );
+        }
         if matches!(
             kernel(algorithm),
             Some(DeviceKernel::Mlri | DeviceKernel::Ri | DeviceKernel::Ari)
@@ -520,8 +539,12 @@ impl VulkanBackend {
         // Workspace slots are positional: the colour epilogue adds slots and
         // half output allocates different readback slots, so keep each apart.
         let post = algorithm.post_filter();
+        let variant = match kernel(algorithm) {
+            Some(DeviceKernel::Dmodx) => dmodx::workspace_key(input.pattern, dmodx_hq(algorithm)),
+            _ => String::new(),
+        };
         let key = format!(
-            "{}:{curve:?}:{}:{half}:{}",
+            "{}:{curve:?}:{}:{half}:{}:{variant}",
             algorithm.name(),
             color.is_some(),
             post.is_some()
@@ -566,6 +589,12 @@ impl VulkanBackend {
             };
             if kernel(algorithm) == Some(DeviceKernel::Mhc) {
                 return self.execute_mhc(state, input, bytes, tail);
+            }
+            if kernel(algorithm) == Some(DeviceKernel::Dmodx) {
+                return self
+                    .dmodx
+                    .get_or_init(|| dmodx::Pipelines::new(&self.device))
+                    .execute(state, self, input, bytes, dmodx_hq(algorithm), tail);
             }
             if kernel(algorithm) == Some(DeviceKernel::Mlri) {
                 return self
@@ -922,7 +951,9 @@ impl ComputeBackend for VulkanBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
-        if !self.supports_transfer(algorithm, curve) || input.pattern.kind() != CfaKind::Bayer {
+        if !self.supports_transfer(algorithm, curve)
+            || input.pattern.kind() != algorithm.descriptor().cfa
+        {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -940,7 +971,9 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        if !self.supports_transfer(algorithm, curve) || input.pattern.kind() != CfaKind::Bayer {
+        if !self.supports_transfer(algorithm, curve)
+            || input.pattern.kind() != algorithm.descriptor().cfa
+        {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -963,9 +996,9 @@ impl ComputeBackend for VulkanBackend {
     fn name(&self) -> &'static str {
         "gpu"
     }
-    /// The device kernels demosaic Bayer mosaics only.
+    /// The algorithms with a device kernel, each for its own CFA kind.
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        kernel(algorithm).is_some() && algorithm.descriptor().cfa == CfaKind::Bayer
+        kernel(algorithm).is_some()
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         frame_working_bytes(size, algorithm, self.profiling)
@@ -1035,8 +1068,10 @@ impl ComputeBackend for VulkanBackend {
             algorithm.name()
         );
         ensure!(
-            input.pattern.kind() == CfaKind::Bayer,
-            "Vulkan kernels need a Bayer mosaic"
+            input.pattern.kind() == algorithm.descriptor().cfa,
+            "{} does not support a {:?} CFA",
+            algorithm.name(),
+            input.pattern.kind()
         );
         self.validate_frame(input.size(), algorithm)?;
         Ok(self.execute(algorithm, input, None, None, false)?.rgb())
@@ -1082,6 +1117,10 @@ fn device_working_bytes(
         .bytes(size)
         .and_then(|n| n.checked_add(16 + profile_bytes))
         .context("GPU workspace overflow")
+}
+/// DMOD-X's one setting: the FDC-X candidate.
+fn dmodx_hq(algorithm: &dyn DemosaicAlgorithm) -> bool {
+    algorithm.setting_values().first().is_some_and(|v| *v != 0.)
 }
 /// The device shader set for `algorithm`, from its descriptor.
 fn kernel(algorithm: &dyn DemosaicAlgorithm) -> Option<DeviceKernel> {
@@ -1438,7 +1477,7 @@ mod tests {
         algorithms::{ARI, DWI, GDWI, MHC, MLRI, RI},
         develop::DevelopOptions,
         encoding::ExrSettings,
-        image::BayerPattern,
+        image::{BayerPattern, CfaKind},
         scheduling,
         transfer::{self, DemosaicTransfer, LINEAR, LOG},
     };
@@ -1489,7 +1528,9 @@ mod tests {
     fn device_allocations_match_algorithm_descriptors() {
         let Some(gpu) = test_gpu() else { return };
         let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
-        for algorithm in vkraw_core::algorithms::REGISTRY {
+        let fast = vkraw_core::algorithms::Dmodx { hq: false };
+        let algorithms = vkraw_core::algorithms::REGISTRY.iter().copied();
+        for algorithm in algorithms.chain([&fast as &dyn DemosaicAlgorithm]) {
             assert_eq!(
                 gpu.supports(algorithm),
                 algorithm.descriptor().device.is_some(),
@@ -1500,10 +1541,17 @@ mod tests {
                 continue;
             }
             let size = Size::new(241, 233).unwrap();
-            let input = CfaImage::<Linear>::new(
-                Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23.),
-                BayerPattern::Rggb,
-            )
+            let plane = Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23.);
+            let input = match algorithm.descriptor().cfa {
+                CfaKind::Bayer => CfaImage::<Linear>::new(plane, BayerPattern::Rggb),
+                CfaKind::XTrans => CfaImage::<Linear>::new(
+                    plane,
+                    vkraw_core::image::XTransPattern::from_name(
+                        "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG",
+                    )
+                    .unwrap(),
+                ),
+            }
             .unwrap();
             let estimate = device_working_bytes(size, algorithm, false).unwrap();
             for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
@@ -2101,10 +2149,12 @@ mod tests {
         gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.lock_state().borrow().mhc.is_none());
     }
-    /// The device kernels are Bayer: X-Trans algorithms and mosaics take the
-    /// host route through the automatic backend, which stays enabled.
+    /// Each device kernel takes its own CFA kind only: DMOD-X runs X-Trans
+    /// mosaics on the device and declines Bayer ones, the Bayer kernels decline
+    /// X-Trans, and an X-Trans algorithm without a kernel takes the host route
+    /// through the automatic backend, which stays enabled.
     #[test]
-    fn xtrans_algorithms_and_mosaics_run_on_the_host() {
+    fn xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host() {
         struct Mono;
         impl DemosaicAlgorithm for Mono {
             fn name(&self) -> &'static str {
@@ -2146,6 +2196,27 @@ mod tests {
                 gpu.try_develop(dwi.as_ref(), &mosaic, &LOG, &color, ExrSampleType::Half)
                     .unwrap()
                     .is_none()
+            );
+            let dmodx: &dyn DemosaicAlgorithm = &vkraw_core::algorithms::DMODX;
+            assert!(gpu.supports(dmodx));
+            assert!(
+                gpu.try_develop(dmodx, &mosaic, &LOG, &color, ExrSampleType::Half)
+                    .unwrap()
+                    .is_some()
+            );
+            let bayer = CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| ((x * 7 + y * 3) % 11) as f32 / 11.),
+                BayerPattern::Rggb,
+            )
+            .unwrap();
+            assert!(
+                gpu.try_develop(dmodx, &bayer, &LOG, &color, ExrSampleType::Half)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                gpu.demosaic(dmodx, &transfer::encode_bayer(bayer, &LINEAR))
+                    .is_err()
             );
         }
         assert!(auto.supports(&Mono));

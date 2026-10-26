@@ -66,7 +66,10 @@
 //! Memory: twelve float32 planes of the padded domain at the peak (the blend:
 //! mosaic, six Δ, the FDC-X difference and four outputs); eleven without FDC-X.
 use crate::{
-    backend::{Algorithm, DemosaicAlgorithm, Descriptor, Setting, SettingKind},
+    backend::{
+        Algorithm, DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Padding, Setting,
+        SettingKind,
+    },
     image::{
         CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage, Size, XTransPattern,
         reflect, reflect_phase,
@@ -119,7 +122,7 @@ const RED: usize = 0;
 const GREEN: usize = 1;
 const BLUE: usize = 2;
 
-/// DMOD-X, this project's X-Trans demosaic: CPU only.
+/// DMOD-X, this project's X-Trans demosaic.
 #[derive(Debug, Clone, Copy)]
 pub struct Dmodx {
     /// The multi-carrier (FDC-X) candidate in the blend.
@@ -164,7 +167,20 @@ impl DemosaicAlgorithm for Dmodx {
             // the halo makes a little more per pixel of a small tile.
             scratch_bytes_per_pixel: SCRATCH_BYTES_PER_PIXEL + 16,
             cfa: CfaKind::XTrans,
-            device: None,
+            device: Some(DeviceLayout {
+                // Per pixel: the mosaic (whose buffer later takes blue) and
+                // the RGB readback. Per padded pixel: the padded mosaic and
+                // seven planes at the FDC-X peak (two complex demodulated
+                // rows, the energy and four accumulators), five without it.
+                kernel: DeviceKernel::Dmodx,
+                bytes_per_pixel: 16 + self.padded_device_bytes(),
+                // The tables and one parameter block per carrier.
+                fixed_bytes: 4 * DeviceTables::LEN + 32 * DeviceTables::MAX_CARRIERS,
+                padding: Some(Padding {
+                    border: PAD,
+                    bytes_per_pixel: self.padded_device_bytes(),
+                }),
+            }),
             downsample: 1,
             linear: false,
         }
@@ -174,6 +190,13 @@ impl DemosaicAlgorithm for Dmodx {
             CfaPattern::XTrans(pattern) => run(&input.plane, pattern, self.hq),
             CfaPattern::Bayer(_) => bail!("dmodx needs an X-Trans sensor"),
         }
+    }
+}
+
+impl Dmodx {
+    /// Device bytes per pixel of the padded domain: float32 planes.
+    fn padded_device_bytes(&self) -> usize {
+        if self.hq { 32 } else { 24 }
     }
 }
 
