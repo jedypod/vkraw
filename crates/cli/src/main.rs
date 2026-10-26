@@ -853,18 +853,37 @@ mod tests {
     }
 
     #[test]
-    fn command_line_defaults_resolve_like_the_shared_defaults() {
-        let cli = Cli::try_parse_from(["vkraw", "frame.DNG"]).unwrap();
-        let from_cli = settings(&cli)
-            .unwrap()
-            .resolve(&Registries::BUILTIN)
-            .unwrap();
+    fn command_line_defaults_and_overrides_resolve_like_the_shared_settings() {
+        let from_cli = resolve(&["vkraw", "frame.DNG"]).unwrap();
         let shared = Settings::default().resolve(&Registries::BUILTIN).unwrap();
         assert_eq!(from_cli.processing, shared.processing);
         assert_eq!(from_cli.export, shared.export);
         assert_eq!(from_cli.max_inflight, shared.max_inflight);
+        assert_eq!(from_cli.threads, shared.threads);
         assert_eq!(from_cli.memory_policy, shared.memory_policy);
         assert_eq!(from_cli.backend, shared.backend);
+        let scheduling = resolve(&[
+            "vkraw",
+            "frame.DNG",
+            "--threads",
+            "8",
+            "--memory-limit",
+            "1GiB",
+            "--parallel",
+            "12",
+            "--gpu-memory-limit",
+            "512MiB",
+        ])
+        .unwrap();
+        assert_eq!(
+            scheduling.memory_policy,
+            vkraw_core::memory::MemoryPolicy::Fixed(1 << 30)
+        );
+        assert_eq!((scheduling.max_inflight, scheduling.threads), (12, 8));
+        assert_eq!(
+            scheduling.backend.gpu_memory,
+            Some(vkraw_core::memory::MemoryPolicy::Fixed(512 << 20))
+        );
         let explicit = Cli::try_parse_from(normalized_cli_args(
             [
                 "vkraw",
@@ -953,49 +972,6 @@ mod tests {
         assert_eq!(format_duration(Duration::from_millis(1250)), "1.250s");
     }
     #[test]
-    fn scheduling_defaults_and_overrides_parse() {
-        let defaults = Cli::try_parse_from(["vkraw", "frame.DNG"]).unwrap();
-        assert_eq!(defaults.algorithm, "dmod");
-        assert!(defaults.lowpass);
-        assert_eq!(defaults.sharpen, 0.15);
-        assert_eq!(defaults.crop, "active");
-        assert_eq!(defaults.gamut, "native");
-        assert_eq!(defaults.sample_type, "half");
-        assert_eq!(defaults.compression, "zips");
-        assert!(defaults.white_balance.is_none());
-        assert!(!defaults.overwrite && defaults.cfa.is_none());
-        assert_eq!(defaults.gpu_memory_limit, None);
-        assert_eq!(
-            defaults.memory_limit,
-            vkraw_core::memory::MemoryPolicy::Auto
-        );
-        assert_eq!(defaults.parallel, 4);
-        assert_eq!(defaults.threads, None);
-        let explicit = Cli::try_parse_from([
-            "vkraw",
-            "frame.DNG",
-            "--threads",
-            "8",
-            "--memory-limit",
-            "1GiB",
-            "--parallel",
-            "12",
-            "--gpu-memory-limit",
-            "512MiB",
-        ])
-        .unwrap();
-        assert_eq!(
-            explicit.memory_limit,
-            vkraw_core::memory::MemoryPolicy::Fixed(1024 * 1024 * 1024)
-        );
-        assert_eq!(explicit.parallel, 12);
-        assert_eq!(explicit.threads, Some(8));
-        assert_eq!(
-            explicit.gpu_memory_limit,
-            Some(vkraw_core::memory::MemoryPolicy::Fixed(512 * 1024 * 1024))
-        );
-    }
-    #[test]
     fn help_lists_registered_choices_without_subcommands() {
         let mut command = Cli::command();
         assert_eq!(command.get_subcommands().count(), 0);
@@ -1021,18 +997,18 @@ mod tests {
         ] {
             assert!(help.contains(option), "missing option {option}");
         }
-        for removed in [
-            "as-shot",
-            "--gains",
-            "--kelvin",
-            "--gamut-file",
-            "--fail-fast",
-            "--algorithms-info",
-            "--encode-blocks",
-            "--demosaic-transfer",
-        ] {
-            assert!(!help.contains(removed), "help contains {removed}");
+        // A removed value and a hidden option.
+        for absent in ["as-shot", "--demosaic-transfer"] {
+            assert!(!help.contains(absent), "help contains {absent}");
         }
+        let hidden =
+            Cli::try_parse_from(["vkraw", "frame.DNG", "--demosaic-transfer", "linear"]).unwrap();
+        assert_eq!(hidden.demosaic_transfer, "linear");
+        let error = Cli::try_parse_from(["vkraw"]).err().unwrap();
+        assert!(error.to_string().contains("--algorithm"));
+    }
+    #[test]
+    fn algorithm_specs_and_the_post_filter_parse_and_validate() {
         assert!(Cli::try_parse_from(["vkraw", "frame.DNG", "--algorithm", "invalid"]).is_err());
         for bad in [
             "dmod:diag",
@@ -1069,22 +1045,13 @@ mod tests {
         let e = s.resolve(&Registries::BUILTIN).unwrap();
         assert_eq!(e.develop.algorithm.setting_values(), [0.]);
         assert!(e.develop.algorithm.post_filter().is_none());
-        let on =
-            settings(&Cli::try_parse_from(["vkraw", "frame.DNG", "-a", "dmod:diag=1"]).unwrap())
-                .unwrap()
-                .resolve(&Registries::BUILTIN)
-                .unwrap();
+        let on = resolve(&["vkraw", "frame.DNG", "-a", "dmod:diag=1"]).unwrap();
         assert_eq!(on.develop.algorithm.setting_values(), [1.]);
         assert_eq!(
             on.develop.algorithm.post_filter().map(|f| f.sharpen),
             Some(0.15)
         );
         assert!(Cli::try_parse_from(["vkraw", "--cfa", "--sharpen", "0.3", "frame.DNG"]).is_err());
-        let error = Cli::try_parse_from(["vkraw"]).err().unwrap();
-        assert!(error.to_string().contains("--algorithm"));
-        let hidden =
-            Cli::try_parse_from(["vkraw", "frame.DNG", "--demosaic-transfer", "linear"]).unwrap();
-        assert_eq!(hidden.demosaic_transfer, "linear");
     }
     #[test]
     fn positional_inputs_and_one_output_switch_replace_legacy_switches() {
@@ -1094,10 +1061,20 @@ mod tests {
             [PathBuf::from("one.DNG"), PathBuf::from("two.DNG")]
         );
         assert_eq!(cli.output, Some(PathBuf::from("renders")));
+        // Removed options are rejected and absent from the help.
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("-o, --output"));
         for option in [
             "--glob",
             "--out-dir",
             "--files-from",
+            "--gpu-precision",
+            "--crop-active-area",
+            "--max-inflight",
+            "--raw-bayer",
+            "--bayer",
+            "--skip-existing",
+            "--keep-existing",
             "--gains",
             "--kelvin",
             "--gamut-file",
@@ -1105,7 +1082,11 @@ mod tests {
             "--algorithms-info",
             "--encode-blocks",
         ] {
-            assert!(Cli::try_parse_from(["vkraw", option, "raw"]).is_err());
+            assert!(
+                Cli::try_parse_from(["vkraw", option, "raw"]).is_err(),
+                "{option}"
+            );
+            assert!(!help.contains(option), "help contains {option}");
         }
         for old_command in ["convert", "list"] {
             assert_eq!(
@@ -1113,11 +1094,6 @@ mod tests {
                 [PathBuf::from(old_command)]
             );
         }
-        let help = Cli::command().render_long_help().to_string();
-        assert!(!help.contains("--glob"));
-        assert!(!help.contains("--out-dir"));
-        assert!(!help.contains("--files-from"));
-        assert!(help.contains("-o, --output"));
     }
     #[test]
     fn numeric_list_normalization_preserves_input_and_named_gamut_arguments() {
