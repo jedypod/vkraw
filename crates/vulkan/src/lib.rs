@@ -29,7 +29,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, DeviceKernel},
     color::processing::PixelColor,
     encoding::ExrSampleType,
-    image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    image::{CfaImage, CfaKind, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::{FRAME_BUFFER_BYTES_PER_PIXEL, MemoryLimitedBackend, Plan, TileCost},
 };
 
@@ -922,7 +922,7 @@ impl ComputeBackend for VulkanBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
     ) -> Result<Option<RgbImage<Linear>>> {
-        if !self.supports_transfer(algorithm, curve) {
+        if !self.supports_transfer(algorithm, curve) || input.pattern.kind() != CfaKind::Bayer {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -940,7 +940,7 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        if !self.supports_transfer(algorithm, curve) {
+        if !self.supports_transfer(algorithm, curve) || input.pattern.kind() != CfaKind::Bayer {
             return Ok(None);
         }
         self.validate_frame(input.size(), algorithm)?;
@@ -963,8 +963,9 @@ impl ComputeBackend for VulkanBackend {
     fn name(&self) -> &'static str {
         "gpu"
     }
+    /// The device kernels demosaic Bayer mosaics only.
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
-        kernel(algorithm).is_some()
+        kernel(algorithm).is_some() && algorithm.descriptor().cfa == CfaKind::Bayer
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
         frame_working_bytes(size, algorithm, self.profiling)
@@ -1032,6 +1033,10 @@ impl ComputeBackend for VulkanBackend {
             self.supports(algorithm),
             "Vulkan does not support {}",
             algorithm.name()
+        );
+        ensure!(
+            input.pattern.kind() == CfaKind::Bayer,
+            "Vulkan kernels need a Bayer mosaic"
         );
         self.validate_frame(input.size(), algorithm)?;
         Ok(self.execute(algorithm, input, None, None, false)?.rgb())
@@ -2095,6 +2100,69 @@ mod tests {
         gpu.demosaic(&MHC, &input).unwrap();
         gpu.demosaic(&GDWI, &input).unwrap();
         assert!(gpu.lock_state().borrow().mhc.is_none());
+    }
+    /// The device kernels are Bayer: X-Trans algorithms and mosaics take the
+    /// host route through the automatic backend, which stays enabled.
+    #[test]
+    fn xtrans_algorithms_and_mosaics_run_on_the_host() {
+        struct Mono;
+        impl DemosaicAlgorithm for Mono {
+            fn name(&self) -> &'static str {
+                "xtrans-test"
+            }
+            fn descriptor(&self) -> vkraw_core::backend::Descriptor {
+                vkraw_core::backend::Descriptor {
+                    halo: None,
+                    scratch_bytes_per_pixel: 0,
+                    cfa: CfaKind::XTrans,
+                    device: None,
+                    downsample: 1,
+                    linear: false,
+                }
+            }
+            fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
+                let plane = Plane::new(input.size(), input.samples().to_vec())?;
+                RgbImage::from_planes([plane.clone(), plane.clone(), plane])
+            }
+        }
+        let pattern =
+            vkraw_core::image::XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG")
+                .unwrap();
+        let size = Size::new(30, 24).unwrap();
+        let mosaic = CfaImage::<Linear>::new(
+            Plane::from_fn(size, |x, y| ((x * 7 + y * 3) % 11) as f32 / 11.),
+            pattern,
+        )
+        .unwrap();
+        let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+        let auto = AutoBackend {
+            gpu: test_gpu(),
+            disabled: AtomicBool::new(false),
+        };
+        if let Some(gpu) = &auto.gpu {
+            assert!(!gpu.supports(&Mono));
+            let dwi = vkraw_core::algorithms::configure(&DWI, &[]).unwrap();
+            assert!(
+                gpu.try_develop(dwi.as_ref(), &mosaic, &LOG, &color, ExrSampleType::Half)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(auto.supports(&Mono));
+        auto.validate_frame(size, &Mono).unwrap();
+        assert_eq!(
+            auto.working_bytes(size, &Mono).unwrap(),
+            CpuBackend.working_bytes(size, &Mono).unwrap()
+        );
+        assert!(
+            auto.try_develop(&Mono, &mosaic, &LOG, &color, ExrSampleType::Half)
+                .unwrap()
+                .is_none()
+        );
+        let encoded = transfer::encode_bayer(mosaic, &LINEAR);
+        let rgb = auto.demosaic(&Mono, &encoded).unwrap();
+        assert_eq!(rgb.planes()[1].data(), encoded.samples());
+        assert_eq!(auto.name(), if auto.gpu.is_some() { "gpu" } else { "cpu" });
     }
     fn test_gpu() -> Option<VulkanBackend> {
         match VulkanBackend::new() {
