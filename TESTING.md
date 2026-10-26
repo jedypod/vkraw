@@ -75,8 +75,8 @@ No remote Actions run is required for local development.
 | Core `highlight::gainmatch` unit tests, `gainmatch_pipeline` | Pointwise Nuke-kernel parity on uniform colour for all Bayer phases, gain orders and per-channel clipping; bit-identical unmasked samples; clipped white to the lead gain; borders/small sizes; invalid inputs; pre-demosaic stage metadata and scratch admission |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
-| Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes, orientation applied at normalize for every EXIF value and `--ignore-orientation` |
-| Core `dmodx_reference` (float64 fixture from `tests/reference/generate_dmodx.py`, flat colour, measured samples, shift invariance) and the X-Trans case of `orientation` | DMOD-X parity within 2e-6 over five layouts, with `hq` on and off; exact flip/rotation equivariance within 1e-5 |
+| Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension and sensor-kind probes, orientation applied at normalize for every EXIF value and `--ignore-orientation` |
+| Core `dmodx_reference` (float64 fixture from `tests/reference/generate_dmodx.py`, flat colour, measured samples, shift invariance) and the X-Trans case of `orientation` | DMODX parity within 2e-6 over five layouts, with `hq` on and off; exact flip/rotation equivariance within 1e-5 |
 | Core `xtrans_selection`, X-Trans `raw_dng` and raw unit tests, Vulkan `xtrans_algorithms_and_mosaics_run_on_the_host` | 6x6 X-Trans patterns from rawler and a synthetic DNG, joint black/CFA statistics, per-frame algorithm and highlight substitution with metadata, Bayer-only errors (explicit X-Trans algorithm, hot pixels, `--cfa-layout`), X-Trans CFA export, scheduler planning, host fallback |
 | Core `orientation` | Rotate-first versus rotate-after development for all eight orientations, every algorithm and crop (exact geometry and metadata; orientation 1 bit-identical; scene-linear tolerance otherwise), CFA exports and conformed layouts |
 | Core `raw_export`, `openexr`, encoding unit tests | CFA bypass with oriented output and pattern metadata, `--cfa-layout` trims for every layout, `--cfa-clip-normalize` divisor with and without white balance, white-level-scaled raw/normalized/white-balanced/gamut levels, independent half/float storage, codec recovery, crop/orientation, atomic writes and overflow rejection |
@@ -231,7 +231,8 @@ the viewer pipeline into Rgba8Unorm, Bgra8Unorm and sRGB-encoding targets for
 gamma 0.2/1/2.2/4 and several exposures and compare the framebuffer with
 `clamp(L·2^E)^(1/G)`; they also check channel replication and linear-light
 downsampling. `ui_tests` import, open the viewer, retarget it by selection,
-check that exposure/gamma changes issue no processing request, process the
+check that exposure/gamma changes issue no processing request, switch the
+demosaic algorithm to the sensors an import adds, process the
 queue (including collapsed rows), skip existing outputs, remove a folder and
 undo, and type invalid and out-of-range values. A glyph test checks that every
 interface symbol exists in egui's bundled fonts. Without a GPU adapter these

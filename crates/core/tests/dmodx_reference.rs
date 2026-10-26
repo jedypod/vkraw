@@ -7,7 +7,7 @@ use vkraw_core::{
     image::{CfaImage, Interpolation, Plane, RgbImage, Size, XTransPattern},
 };
 
-/// The registered default and DMOD-X without the multi-carrier candidate,
+/// The registered default and DMODX without the multi-carrier candidate,
 /// by the fixture's variant names.
 const VARIANTS: [(&str, Dmodx); 2] = [("hq", DMODX), ("fast", Dmodx { hq: false })];
 

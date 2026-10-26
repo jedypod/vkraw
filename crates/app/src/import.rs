@@ -19,6 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use vkraw_core::image::CfaKind;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportEvent {
@@ -65,7 +66,7 @@ struct Scan<'a> {
     visited: HashSet<PathBuf>,
     summary: ImportSummary,
     folders: usize,
-    probe: &'a (dyn Fn(&Path) -> anyhow::Result<()> + Sync),
+    probe: &'a (dyn Fn(&Path) -> anyhow::Result<CfaKind> + Sync),
 }
 impl Scan<'_> {
     fn cancelled(&mut self) -> bool {
@@ -124,9 +125,10 @@ impl Scan<'_> {
         let mut frames = Vec::new();
         for (path, canonical, located, result) in probed {
             match result {
-                Ok(()) => frames.push(Candidate {
+                Ok(cfa) => frames.push(Candidate {
                     path: canonical.unwrap(),
                     located: located.unwrap(),
+                    cfa: Some(cfa),
                 }),
                 Err(reason) if canonical.is_err() || located.is_err() => {
                     self.error(&path, reason);
@@ -234,9 +236,11 @@ fn located(path: &Path) -> std::io::Result<PathBuf> {
         .ok_or_else(|| std::io::Error::other("input has no filename"))?;
     Ok(parent.canonicalize()?.join(name))
 }
-/// Decoder validation used for imports: metadata only.
-pub fn probe(path: &Path) -> anyhow::Result<()> {
-    vkraw_core::raw::probe(path).map(|_| ())
+/// Decoder validation used for imports, and the sensor's CFA kind: metadata
+/// only.
+pub fn probe(path: &Path) -> anyhow::Result<CfaKind> {
+    vkraw_core::raw::probe(path)?;
+    vkraw_core::raw::probe_cfa(path)
 }
 /// Import `paths` (files and folders, used literally). Events are emitted on
 /// the calling thread in a deterministic order; already emitted frames stay
@@ -244,7 +248,7 @@ pub fn probe(path: &Path) -> anyhow::Result<()> {
 pub fn scan(
     paths: &[PathBuf],
     cancel: &AtomicBool,
-    probe: &(dyn Fn(&Path) -> anyhow::Result<()> + Sync),
+    probe: &(dyn Fn(&Path) -> anyhow::Result<CfaKind> + Sync),
     emit: &mut dyn FnMut(ImportEvent),
 ) -> ImportSummary {
     let mut scan = Scan {
@@ -327,6 +331,7 @@ pub fn scan_glob(
                     Some(Candidate {
                         path: input.path,
                         located,
+                        cfa: None,
                     })
                 })
                 .collect();
@@ -394,12 +399,12 @@ mod tests {
         path
     }
     /// Accept files whose name does not contain "bad".
-    fn fake_probe(path: &Path) -> anyhow::Result<()> {
+    fn fake_probe(path: &Path) -> anyhow::Result<CfaKind> {
         anyhow::ensure!(
             !path.to_string_lossy().contains("bad"),
             "decoder rejected the file"
         );
-        Ok(())
+        Ok(CfaKind::Bayer)
     }
     fn run(paths: &[PathBuf]) -> (Vec<ImportEvent>, ImportSummary) {
         let mut events = Vec::new();
@@ -492,6 +497,11 @@ mod tests {
             ]
         );
         assert_eq!(summary.found, 4);
+        // Every frame carries the kind its probe reported.
+        assert!(events.iter().all(|e| match e {
+            ImportEvent::Frames(f) => f.iter().all(|c| c.cfa == Some(CfaKind::Bayer)),
+            _ => true,
+        }));
         assert_eq!(summary.unsupported, 1);
         assert_eq!(summary.errors, 1, "missing input");
         assert!(matches!(events.last(), Some(ImportEvent::Finished(_))));

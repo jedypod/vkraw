@@ -91,7 +91,7 @@ impl BayerPattern {
 /// The Fujifilm X-Trans colour filter array: a 6x6 tile with 20 green, 8 red
 /// and 8 blue photosites, every row and column holding all three colours. The
 /// tile is stored as it appears at the image origin; `name` is its 36 letters
-/// read row by row, the convention of rawler and of the DMOD-X reference.
+/// read row by row, the convention of rawler and of the DMODX reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XTransPattern {
     /// Channel (0 red, 1 green, 2 blue) at tile position `y * 6 + x`.

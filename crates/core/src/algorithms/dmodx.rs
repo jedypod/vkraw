@@ -1,4 +1,4 @@
-//! DMOD-X: colour-difference demodulation for the Fujifilm X-Trans colour
+//! DMODX: colour-difference demodulation for the Fujifilm X-Trans colour
 //! filter array. Port of this project's reference, demosaic-dev/XTRANS_v1
 //! (`demosaic_xtrans/algorithms/dmodx.py` with `fdc.py`, 2026-10-25), with its
 //! default parameters and measured constants only; float32, phase-preserving
@@ -119,7 +119,7 @@ const RED: usize = 0;
 const GREEN: usize = 1;
 const BLUE: usize = 2;
 
-/// DMOD-X, this project's X-Trans demosaic: CPU only.
+/// DMODX, this project's X-Trans demosaic: CPU only.
 #[derive(Debug, Clone, Copy)]
 pub struct Dmodx {
     /// The multi-carrier (FDC-X) candidate in the blend.
@@ -140,10 +140,10 @@ impl DemosaicAlgorithm for Dmodx {
         "dmodx"
     }
     fn label(&self) -> &'static str {
-        "DMOD-X"
+        "DMODX"
     }
     fn description(&self) -> &'static str {
-        "Least-squares demodulation of both colour differences along rows, columns and a 7x7 window, a multi-carrier candidate against the tile's colour moiré, and DMOD's roughness blend; X-Trans sensors only."
+        "The DMOD algorithm adapted to X-Trans sensors: least-squares demodulation of both colour differences, a multi-carrier candidate against the tile's colour moiré, and DMOD's roughness blend. X-Trans sensors only."
     }
     fn settings(&self) -> &'static [Setting] {
         &SETTINGS
@@ -183,7 +183,7 @@ pub fn run(mosaic: &Plane, pattern: XTransPattern, hq: bool) -> Result<RgbImage<
     let size = mosaic.size();
     ensure!(
         size.width >= PERIOD && size.height >= PERIOD,
-        "DMOD-X needs at least {PERIOD}x{PERIOD} pixels"
+        "DMODX needs at least {PERIOD}x{PERIOD} pixels"
     );
     let t = Tables::new(pattern)?;
     let m = pad_mosaic(mosaic);

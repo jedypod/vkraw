@@ -3,13 +3,13 @@ mod dimensions;
 mod dng_probe;
 
 use crate::image::{
-    BayerPattern, CfaImage, CfaPattern, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage,
-    Size, XTransPattern,
+    BayerPattern, CfaImage, CfaKind, CfaPattern, Linear, OrientOptions, Orientation, Plane, Rect,
+    RgbImage, Size, XTransPattern,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
     RawImageData,
-    decoders::{Decoder, RawDecodeParams, WellKnownIFD},
+    decoders::{Decoder, FormatHint, RawDecodeParams, WellKnownIFD},
     formats::tiff::Value,
     rawimage::RawPhotometricInterpretation,
     rawsource::RawSource,
@@ -100,6 +100,38 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
         }
     }
     dimensions::probe(&source, decoder.format_hint())
+}
+/// The colour filter array kind of a file, from metadata only: no samples
+/// are decoded. TIFF-based files report the raw IFD's CFARepeatPatternDim
+/// (6x6 is X-Trans); RAF has no such tag and is looked up in rawler's camera
+/// database, as its decoder does. Everything else is Bayer, including sources
+/// stored as linear RGB, which need no X-Trans algorithm.
+pub fn probe_cfa(path: &Path) -> Result<CfaKind> {
+    let source = RawSource::new(path)?;
+    let decoder = rawler::get_decoder(&source)?;
+    let xtrans = if decoder.format_hint() == FormatHint::RAF {
+        let meta = decoder.raw_metadata(&source, &RawDecodeParams::default())?;
+        rawler::global_loader()
+            .get_cameras()
+            .values()
+            .any(|camera| {
+                camera.clean_make == meta.make
+                    && camera.clean_model == meta.model
+                    && camera.cfa.width == 6
+                    && camera.cfa.height == 6
+            })
+    } else {
+        let raw = decoder.ifd(WellKnownIFD::Raw)?;
+        let dim = raw.as_ref().and_then(|ifd| ifd.get_entry(33421u16));
+        dim.is_some_and(|dim| {
+            dim.count() == 2 && dim.force_usize(0) == 6 && dim.force_usize(1) == 6
+        })
+    };
+    Ok(if xtrans {
+        CfaKind::XTrans
+    } else {
+        CfaKind::Bayer
+    })
 }
 fn numbers(v: &Value) -> Option<Vec<f64>> {
     Some(match v {
