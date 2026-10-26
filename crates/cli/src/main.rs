@@ -534,11 +534,11 @@ fn convert(c: Cli) -> Result<()> {
         eprintln!("GPU memory policy: {limit:?}");
     }
     eprintln!(
-        "{} frames, {skipped} skipped; {}, {} threads, {} MiB budget, {} in flight; encoder blocks {}",
+        "{} frames, {skipped} skipped; {}, {} threads, {} budget, {} in flight; encoder blocks {}",
         jobs.len(),
         backend.name(),
         schedule.threads,
-        schedule.memory_limit / 1048576,
+        units::describe(schedule.memory_limit),
         schedule.max_inflight,
         settings
             .parallel_blocks
@@ -562,8 +562,8 @@ fn convert(c: Cli) -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(peak) = peak_process_ram() {
         eprintln!(
-            "Peak process RAM: {:.1} MiB (RSS; excludes GPU)",
-            peak as f64 / 1048576.
+            "Peak process RAM: {} (RSS; excludes GPU)",
+            units::describe(peak)
         );
     }
     ensure!(
@@ -628,9 +628,9 @@ fn batch_summary(report: &scheduling::BatchReport, skipped: usize, budget: usize
     }
     let _ = write!(
         text,
-        "\nMemory reservation: peak {:.1} MiB / {:.1} MiB budget; peak {} frames in flight",
-        report.peak_reserved_bytes as f64 / 1048576.,
-        budget as f64 / 1048576.,
+        "\nMemory reservation: peak {} / {} budget; peak {} frames in flight",
+        units::describe(report.peak_reserved_bytes),
+        units::describe(budget),
         report.peak_inflight
     );
     if failures > 0 {

@@ -24,10 +24,25 @@ use vkraw_app::{
     queue::{Added, FrameId, NodeKey, Queue, Status},
     registry::Registries,
     settings::{Effective, Issue, Settings},
+    units,
     viewer::ViewTarget,
 };
 use vkraw_core::image::CfaKind;
 
+/// Outputs are replanned this long after the last queue or settings change.
+const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
+/// While a control is held or focused, previews wait this long after an edit.
+const EDIT_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Repaint interval while scans, batches or a pending plan change state.
+const BUSY_REPAINT: Duration = Duration::from_millis(250);
+/// How long after a change a plan counts as pending.
+const PLAN_PENDING: Duration = Duration::from_millis(400);
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// How often quitting checks that in-flight work has finished.
+const QUIT_POLL: Duration = Duration::from_millis(100);
+/// The log keeps at most this many entries, dropping the oldest in blocks.
+const LOG_LIMIT: usize = 5000;
+const LOG_DROP: usize = 1000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -270,8 +285,8 @@ impl VKrawApp {
             time: self.started.elapsed(),
             text: text.into(),
         });
-        if self.log.len() > 5000 {
-            self.log.drain(..1000);
+        if self.log.len() > LOG_LIMIT {
+            self.log.drain(..LOG_DROP);
         }
         if level == Level::Error {
             self.show_log = true;
@@ -681,7 +696,7 @@ impl VKrawApp {
             }
             ExportEvent::Finished { summary, .. } => {
                 let text = format!(
-                    "Run {} finished{}: {} submitted; {} succeeded, {} failed, {} skipped, {} cancelled; elapsed {}; peak reservation {:.1} MiB, peak {} frames in flight",
+                    "Run {} finished{}: {} submitted; {} succeeded, {} failed, {} skipped, {} cancelled; elapsed {}; peak reservation {}, peak {} frames in flight",
                     run.id,
                     if summary.cancel_requested {
                         " (cancelled)"
@@ -694,7 +709,7 @@ impl VKrawApp {
                     summary.skipped,
                     summary.cancelled,
                     duration(summary.elapsed),
-                    summary.peak_reserved_bytes as f64 / 1048576.,
+                    units::describe(summary.peak_reserved_bytes),
                     summary.peak_inflight
                 );
                 run.finished = Some(summary.clone());
@@ -754,7 +769,7 @@ impl VKrawApp {
         if self
             .plan
             .changed_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+            .is_some_and(|t| t.elapsed() < PLAN_DEBOUNCE)
         {
             return;
         }
@@ -879,8 +894,8 @@ impl VKrawApp {
             .state
             .image()
             .is_none_or(|image| viewer.state.target().map(|t| t.frame) != Some(image.frame));
-        if !new_frame && editing && self.last_edit.elapsed() < Duration::from_millis(150) {
-            ctx.request_repaint_after(Duration::from_millis(150));
+        if !new_frame && editing && self.last_edit.elapsed() < EDIT_DEBOUNCE {
+            ctx.request_repaint_after(EDIT_DEBOUNCE);
             return;
         }
         if let Some(request) = viewer.state.request(&effective) {
@@ -1011,7 +1026,7 @@ impl VKrawApp {
         }
     }
     fn autosave(&mut self) {
-        if self.last_save.elapsed() < Duration::from_secs(2) {
+        if self.last_save.elapsed() < AUTOSAVE_INTERVAL {
             return;
         }
         if self.saving.as_ref().is_some_and(|t| !t.is_finished()) {
@@ -1190,9 +1205,9 @@ impl eframe::App for VKrawApp {
             || self
                 .plan
                 .changed_at
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+                .is_some_and(|t| t.elapsed() < PLAN_PENDING)
         {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            ctx.request_repaint_after(BUSY_REPAINT);
         }
     }
     fn on_exit(&mut self) {
@@ -1223,7 +1238,7 @@ impl VKrawApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.quitting {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(QUIT_POLL);
         }
         if self.confirm_close {
             egui::Modal::new(egui::Id::new("confirm-close")).show(ctx, |ui| {
@@ -1468,9 +1483,9 @@ impl VKrawApp {
                 if let Some((reserved, limit)) = self.coordinator.reserved_bytes() {
                     ui.separator();
                     ui.label(format!(
-                        "Processing memory {:.0}/{:.0} MiB",
-                        reserved as f64 / 1048576.,
-                        limit as f64 / 1048576.
+                        "Processing memory {}/{}",
+                        units::describe(reserved),
+                        units::describe(limit)
                     ))
                     .on_hover_text("Admission reservations, including the viewer's retained float image");
                 }
@@ -1577,7 +1592,7 @@ impl VKrawApp {
                         ui.label(format!("Session file: {}", path.display()));
                     }
                     ui.label(format!(
-                        "Display textures: {:.0} MiB resident (separate from the processing budget)",
+                        "Display textures: {} resident (separate from the processing budget)",
                         self.render_state
                             .as_ref()
                             .and_then(|r| r
@@ -1586,8 +1601,7 @@ impl VKrawApp {
                                 .callback_resources
                                 .get::<ImageRenderer>()
                                 .map(|i| i.resident_bytes()))
-                            .unwrap_or(0) as f64
-                            / 1048576.
+                            .unwrap_or(0)
                     ));
                 });
             if !open {

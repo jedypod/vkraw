@@ -15,6 +15,17 @@ use vkraw_app::{
 };
 use vkraw_core::scheduling::Stage;
 
+/// Zoom bounds, in framebuffer pixels per image pixel. Fit never magnifies
+/// beyond `FIT_ZOOM_MAX`.
+const ZOOM_MAX: f32 = 64.;
+const ZOOM_MIN: f32 = 0.01;
+const FIT_ZOOM_MAX: f32 = 8.;
+/// Exponential zoom per wheel point and per dragged point.
+const WHEEL_ZOOM: f32 = 0.004;
+const DRAG_ZOOM: f32 = 0.01;
+/// Exposure (stops) and gamma per point dragged with E or Y held.
+const DRAG_EXPOSURE: f32 = 0.02;
+const DRAG_GAMMA: f32 = 0.01;
 pub fn id() -> ViewportId {
     ViewportId::from_hash_of("vkraw-viewer")
 }
@@ -710,11 +721,11 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         }
         if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
             s.fit = false;
-            s.zoom = (s.zoom * 2.).min(64.);
+            s.zoom = (s.zoom * 2.).min(ZOOM_MAX);
         }
         if i.key_pressed(egui::Key::Minus) {
             s.fit = false;
-            s.zoom = (s.zoom / 2.).max(0.01);
+            s.zoom = (s.zoom / 2.).max(ZOOM_MIN);
         }
     });
 }
@@ -886,7 +897,9 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         // Toggling a differently sized snapshot must keep the live view's Fit.
         let reference = s.state.image().unwrap_or(&image);
         let (fit_w, fit_h) = (reference.view.width as f32, reference.view.height as f32);
-        s.zoom = ((right - left) / fit_w).min((bottom - top) / fit_h).min(8.);
+        s.zoom = ((right - left) / fit_w)
+            .min((bottom - top) / fit_h)
+            .min(FIT_ZOOM_MAX);
         s.center = [fit_w / 2., fit_h / 2.];
     }
     // Zoom to cursor and pan.
@@ -901,7 +914,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             s.center[1] + (p[1] - centre_px[1]) / s.zoom,
         ];
         let min = ((right - left) / w).min((bottom - top) / h).min(1.) / 4.;
-        s.zoom = (s.zoom * (scroll * 0.004).exp()).clamp(min, 64.);
+        s.zoom = (s.zoom * (scroll * WHEEL_ZOOM).exp()).clamp(min, ZOOM_MAX);
         s.center = [
             image_point[0] - (p[0] - centre_px[0]) / s.zoom,
             image_point[1] - (p[1] - centre_px[1]) / s.zoom,
@@ -927,10 +940,10 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         let dx = response.drag_delta().x;
         if dx != 0. {
             if hold_e {
-                s.state.display.exposure = (s.state.display.exposure + dx * 0.02)
+                s.state.display.exposure = (s.state.display.exposure + dx * DRAG_EXPOSURE)
                     .clamp(display::EXPOSURE_MIN, display::EXPOSURE_MAX);
             } else {
-                s.state.display.gamma = (s.state.display.gamma + dx * 0.01)
+                s.state.display.gamma = (s.state.display.gamma + dx * DRAG_GAMMA)
                     .clamp(display::GAMMA_MIN, display::GAMMA_MAX);
             }
             s.sync_display_text();
@@ -960,7 +973,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
                 s.center[1] + (anchor[1] - centre_px[1]) / s.zoom,
             ];
             let min = ((right - left) / w).min((bottom - top) / h).min(1.) / 4.;
-            s.zoom = (s.zoom * (amount * 0.01).exp()).clamp(min, 64.);
+            s.zoom = (s.zoom * (amount * DRAG_ZOOM).exp()).clamp(min, ZOOM_MAX);
             s.center = [
                 image_point[0] - (anchor[0] - centre_px[0]) / s.zoom,
                 image_point[1] - (anchor[1] - centre_px[1]) / s.zoom,

@@ -17,6 +17,12 @@ use vkraw_app::{
     units,
 };
 
+/// Sizes offered when Auto is turned off: host and GPU memory.
+const HOST_SIZE: u64 = 4 << 30;
+const GPU_SIZE: u64 = 1 << 30;
+/// Shorter choice help, such as "Lossless", only repeats the label, so it is
+/// not shown under the selection.
+const CHOICE_NOTE_MIN_LEN: usize = 13;
 pub struct SettingsView {
     /// Shared with each frame's controls, which also borrow the app mutably.
     /// Help includes the unit.
@@ -253,7 +259,8 @@ impl SettingsView {
         plan(app, ui);
     }
 }
-/// Ctrl-click (Cmd-click on macOS) on a slider resets it to its default.
+/// Whether a Ctrl-click (Cmd-click on macOS) on a slider, numeric field or
+/// viewer display control asks to reset it to its default.
 pub fn reset_click(ui: &Ui, response: &egui::Response) -> bool {
     // A press or release with Ctrl recorded on the event itself, or Ctrl
     // held while the widget is clicked or dragged: the slider would apply the
@@ -328,8 +335,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                         set(app, &d.id, Value::Choice(c));
                     } else if inactive.is_none()
                         && let Some(selected) = choices.iter().find(|c| c.id == current)
-                        && !selected.help.is_empty()
-                        && selected.help.len() > 12
+                        && selected.help.len() >= CHOICE_NOTE_MIN_LEN
                     {
                         // What the selected choice does, e.g. a CFA level.
                         ui.end_row();
@@ -438,7 +444,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                         set(
                             app,
                             &d.id,
-                            Value::Size(if is_auto { None } else { Some(4 << 30) }),
+                            Value::Size(if is_auto { None } else { Some(HOST_SIZE) }),
                         );
                     }
                     if let Some(bytes) = current {
@@ -464,7 +470,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                             Value::Gpu(match choice {
                                 0 => GpuMemory::Default,
                                 1 => GpuMemory::Auto,
-                                _ => GpuMemory::Fixed(1 << 30),
+                                _ => GpuMemory::Fixed(GPU_SIZE),
                             }),
                         );
                     }
