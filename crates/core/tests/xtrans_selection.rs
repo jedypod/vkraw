@@ -12,7 +12,7 @@ use vkraw_core::{
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
     encoding::ExrSettings,
     highlight,
-    image::{BayerPattern, CfaImage, CfaKind, CfaPattern, Interpolation, Linear, Plane, RgbImage},
+    image::{BayerPattern, CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage},
     postfilter::{Filtered, PostFilter},
     raw,
     scheduling::{self, Job, ScheduleOptions},
@@ -47,9 +47,6 @@ struct BayerOnly;
 impl highlight::HighlightReconstruction for BayerOnly {
     fn name(&self) -> &'static str {
         "bayer-only"
-    }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
-        Ok(())
     }
 }
 

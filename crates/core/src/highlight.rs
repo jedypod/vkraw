@@ -1,7 +1,7 @@
-//! Extensible RGB and pre-demosaic Bayer highlight reconstruction.
+//! Extensible highlight reconstruction on the linear mosaic, before demosaic.
 use crate::{
     backend::{ComputeBackend, Parameter, Requirements, Setting},
-    image::{CfaImage, CfaKind, Linear, Rect, RgbImage},
+    image::{CfaImage, CfaKind, Linear, Rect},
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -54,11 +54,9 @@ pub trait HighlightReconstruction: Send + Sync {
     fn supports(&self, kind: CfaKind) -> bool {
         self.requirements().cfa == kind
     }
-    fn apply(&self, image: &mut RgbImage<Linear>, clipping: [f32; 3]) -> Result<()>;
     /// Optional linear Bayer stage, before the demosaic transfer. `clipping`
     /// is in camera space; `gains` are the selected downstream white balance.
-    /// `backend` may execute image-wide solves. Return true when handled, so
-    /// the pipeline skips RGB reconstruction.
+    /// `backend` may execute image-wide solves. Return true when handled.
     fn apply_bayer(
         &self,
         _: &mut CfaImage<Linear>,
@@ -118,14 +116,6 @@ pub trait HighlightReconstruction: Send + Sync {
     fn metadata(&self) -> Vec<(String, String)> {
         Vec::new()
     }
-    /// Whether the method leaves demosaiced RGB unchanged, so backends can
-    /// fuse white balance and gamut into demosaic output and tiled frames can
-    /// finish colour per tile. Methods that always reconstruct the Bayer
-    /// mosaic have no RGB stage and return true. Others keep the ordinary
-    /// apply path.
-    fn rgb_identity(&self) -> bool {
-        false
-    }
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Off;
@@ -158,12 +148,6 @@ impl HighlightReconstruction for Off {
     }
     fn uses_clipping(&self) -> bool {
         false
-    }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        Ok(())
-    }
-    fn rgb_identity(&self) -> bool {
-        true
     }
 }
 #[cfg(test)]

@@ -535,26 +535,6 @@ impl<D> RgbImage<D> {
         }
     }
 }
-impl RgbImage<Linear> {
-    pub fn apply_gains(&mut self, gains: [f32; 3]) {
-        for (p, g) in self.planes.iter_mut().zip(gains) {
-            p.data_mut().par_iter_mut().for_each(|v| *v *= g);
-        }
-    }
-    pub fn transform(&mut self, m: [[f64; 3]; 3]) {
-        let m = m.map(|row| row.map(|v| v as f32));
-        let [r, g, b] = &mut self.planes;
-        r.data_mut()
-            .par_iter_mut()
-            .zip(g.data_mut().par_iter_mut())
-            .zip(b.data_mut().par_iter_mut())
-            .for_each(|((r, g), b)| {
-                let v = [*r, *g, *b];
-                let out = m.map(|row| row.into_iter().zip(v).map(|(a, b)| a * b).sum::<f32>());
-                [*r, *g, *b] = out;
-            });
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {

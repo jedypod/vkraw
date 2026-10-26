@@ -15,9 +15,9 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{CfaImage, CfaKind, Linear, Plane, RgbImage},
+    image::{CfaImage, CfaKind, Linear, Plane},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -128,12 +128,6 @@ impl HighlightReconstruction for GainMatch {
         }
     }
     fn supports(&self, _: CfaKind) -> bool {
-        true
-    }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        bail!("gainmatch highlights require linear CFA data before demosaicing")
-    }
-    fn rgb_identity(&self) -> bool {
         true
     }
     fn metadata(&self) -> Vec<(String, String)> {

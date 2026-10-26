@@ -1,9 +1,8 @@
 use vkraw_core::{
     color::{
         matrix::{IDENTITY, Matrix},
-        processing,
+        processing::{self, PixelColor},
     },
-    highlight::{self, HighlightReconstruction},
     image::{Interpolation, Linear, Plane, RgbImage, Size},
     transfer,
 };
@@ -17,17 +16,23 @@ fn image(size: Size) -> RgbImage<Linear> {
     }))
     .unwrap()
 }
-fn sequential(
-    image: &mut RgbImage<Linear>,
-    gains: [f32; 3],
-    clipping: [f32; 3],
-    highlight: &dyn HighlightReconstruction,
-    matrix: Matrix,
-) -> anyhow::Result<()> {
-    image.apply_gains(gains);
-    highlight.apply(image, clipping)?;
-    image.transform(matrix);
-    image.ensure_finite()
+/// White balance, then the gamut matrix rounded once to f32, as two
+/// materialized passes.
+fn sequential(image: &RgbImage<Linear>, gains: [f32; 3], matrix: Matrix) -> RgbImage<Linear> {
+    let m = matrix.map(|row| row.map(|v| v as f32));
+    let size = image.size();
+    let [r, g, b] = image.planes().each_ref().map(|p| p.data());
+    let balanced: Vec<[f32; 3]> = (0..size.pixels())
+        .map(|i| [r[i] * gains[0], g[i] * gains[1], b[i] * gains[2]])
+        .collect();
+    RgbImage::from_planes(std::array::from_fn(|c| {
+        let data = balanced
+            .iter()
+            .map(|v| m[c].into_iter().zip(*v).map(|(a, b)| a * b).sum::<f32>())
+            .collect();
+        Plane::new(size, data).unwrap()
+    }))
+    .unwrap()
 }
 #[test]
 fn fused_identity_matches_materialized_stages_bit_for_bit() {
@@ -41,10 +46,9 @@ fn fused_identity_matches_materialized_stages_bit_for_bit() {
                     [0.11, -0.31, 1.21],
                 ],
             ] {
-                let mut expected = image(Size::new(w, h).unwrap());
-                let mut actual = RgbImage::from_planes((*expected.planes()).clone()).unwrap();
-                sequential(&mut expected, gains, [1.; 3], &highlight::OFF, matrix).unwrap();
-                processing::apply(&mut actual, gains, [1.; 3], &highlight::OFF, matrix).unwrap();
+                let mut actual = image(Size::new(w, h).unwrap());
+                let expected = sequential(&actual, gains, matrix);
+                PixelColor::new(gains, matrix).apply(&mut actual).unwrap();
                 for (a, b) in actual.planes().iter().zip(expected.planes()) {
                     assert!(
                         a.data()
@@ -58,41 +62,6 @@ fn fused_identity_matches_materialized_stages_bit_for_bit() {
         }
     }
 }
-struct WholeImage;
-impl HighlightReconstruction for WholeImage {
-    fn name(&self) -> &'static str {
-        "off"
-    } // Same name must not select the builtin.
-    fn apply(&self, image: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
-        let mean = image.planes()[0].data().iter().sum::<f32>() / image.size().pixels() as f32;
-        image.apply_gains([mean, 1., 1.]);
-        Ok(())
-    }
-}
-#[test]
-fn custom_image_wide_highlight_keeps_the_sequential_contract() {
-    let mut expected = image(Size::new(97, 43).unwrap());
-    let mut actual = RgbImage::from_planes((*expected.planes()).clone()).unwrap();
-    sequential(
-        &mut expected,
-        [2., 1., 1.5],
-        [2., 1., 1.5],
-        &WholeImage,
-        IDENTITY,
-    )
-    .unwrap();
-    processing::apply(
-        &mut actual,
-        [2., 1., 1.5],
-        [2., 1., 1.5],
-        &WholeImage,
-        IDENTITY,
-    )
-    .unwrap();
-    for (a, b) in actual.planes().iter().zip(expected.planes()) {
-        assert_eq!(a.data(), b.data());
-    }
-}
 #[test]
 fn parallel_and_fused_validation_reject_nonfinite_in_every_plane() {
     let size = Size::new(257, 193).unwrap();
@@ -104,7 +73,9 @@ fn parallel_and_fused_validation_reject_nonfinite_in_every_plane() {
             let mut image = RgbImage::from_planes(planes).unwrap();
             assert!(image.ensure_finite().is_err());
             assert!(
-                processing::apply(&mut image, [1.; 3], [1.; 3], &highlight::OFF, IDENTITY).is_err()
+                PixelColor::new([1.; 3], IDENTITY)
+                    .apply(&mut image)
+                    .is_err()
             );
         }
     }

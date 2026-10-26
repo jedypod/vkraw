@@ -20,7 +20,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::{ComputeBackend, Requirements},
-    image::{self, CfaImage, CfaKind, Linear, RgbImage},
+    image::{self, CfaImage, CfaKind, Linear},
     laplacian::{self, Hierarchy, Row, SLOTS},
 };
 use anyhow::{Context, Result, ensure};
@@ -284,9 +284,6 @@ impl HighlightReconstruction for Rhi {
             cfa: CfaKind::Bayer,
         }
     }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> Result<()> {
-        anyhow::bail!("rhi requires linear CFA input before demosaicing")
-    }
     fn apply_bayer(
         &self,
         image: &mut CfaImage<Linear>,
@@ -327,9 +324,6 @@ impl HighlightReconstruction for Rhi {
         }))
     }
     fn measures_scratch(&self) -> bool {
-        true
-    }
-    fn rgb_identity(&self) -> bool {
         true
     }
     fn scratch_bytes(&self, image: &CfaImage<Linear>, clipping: [f32; 3]) -> Result<usize> {

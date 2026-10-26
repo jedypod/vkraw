@@ -303,8 +303,7 @@ pub trait ComputeBackend: Send + Sync {
     /// epilogue: demosaic transfer, demosaic, inverse transfer, then `color`
     /// (white balance and gamut). Half output may also be rounded to EXR
     /// binary16 here, returning [`Developed::Half`]; otherwise the writer
-    /// rounds. Callers use it only when the RGB highlight stage is pointwise.
-    /// Samples must be finite (and, when rounded here, within the binary16
+    /// rounds. Samples must be finite (and, when rounded here, within the binary16
     /// range), or the call fails with the same errors as the host path. None
     /// requests the host path, which also handles whole-frame CPU fallback.
     fn try_develop(

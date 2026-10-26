@@ -335,12 +335,10 @@ impl Output {
     }
 }
 
-/// A frame can write half tiles when its EXR stores binary16 and any RGB
-/// highlight stage is pointwise.
+/// A frame can write half tiles when it is demosaiced and its EXR stores
+/// binary16.
 fn half_tiles(options: &DevelopOptions, settings: &ExrSettings) -> bool {
-    options.cfa.is_none()
-        && settings.sample_type == ExrSampleType::Half
-        && options.highlight.rgb_identity()
+    options.cfa.is_none() && settings.sample_type == ExrSampleType::Half
 }
 
 /// The demosaic backend that keeps a frame within `total` bytes, with an

@@ -2410,14 +2410,7 @@ mod tests {
                         .try_demosaic_with_transfer(algorithm, &input, curve)
                         .unwrap()
                         .unwrap();
-                    vkraw_core::color::processing::apply(
-                        &mut rgb,
-                        color.gains,
-                        [1.; 3],
-                        &vkraw_core::highlight::OFF,
-                        color.matrix.map(|r| r.map(f64::from)),
-                    )
-                    .unwrap();
+                    color.apply(&mut rgb).unwrap();
                     let host = HalfRgbImage::from_rgb(&rgb);
                     // Device multiply-adds may contract to FMA: allow one
                     // binary16 step, and require nearly every sample exact.

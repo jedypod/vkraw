@@ -195,7 +195,6 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         backend::ComputeBackend,
         encoding::ExrSettings,
         highlight::{self, HighlightReconstruction},
-        image::RgbImage,
         scheduling,
     };
     struct Observe {
@@ -227,9 +226,6 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
             assert_eq!(c, self.clipping);
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(true)
-        }
-        fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
-            panic!("Bayer method")
         }
     }
     let dir = tempfile::tempdir().unwrap();

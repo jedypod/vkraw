@@ -1,8 +1,8 @@
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
-    color::camera::WhiteBalance,
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
+    color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
-    encoding::ExrSettings,
+    encoding::{ExrSampleType, ExrSettings},
     highlight::{HighlightReconstruction, OFF, RHI},
     image::{
         BayerPattern, CfaImage, CfaPattern, Interpolation, Linear, Orientation, Plane, Rect,
@@ -27,19 +27,23 @@ impl ComputeBackend for ObservingBackend {
     fn working_bytes(&self, _: Size, _: &dyn DemosaicAlgorithm) -> anyhow::Result<usize> {
         Ok(0)
     }
-    fn try_demosaic_with_transfer(
+    fn try_develop(
         &self,
         _: &dyn DemosaicAlgorithm,
         image: &CfaImage<Linear>,
         _: &dyn DemosaicTransfer,
-    ) -> anyhow::Result<Option<RgbImage<Linear>>> {
+        color: &PixelColor,
+        _: ExrSampleType,
+    ) -> anyhow::Result<Option<Developed>> {
         assert_eq!(image.samples(), &self.expected);
-        Ok(self.device_transfer.then(|| {
-            RgbImage::from_planes(std::array::from_fn(|c| {
-                Plane::new(image.size(), vec![[1., 8., 27.][c]; image.size().pixels()]).unwrap()
-            }))
-            .unwrap()
-        }))
+        if !self.device_transfer {
+            return Ok(None);
+        }
+        let mut rgb = RgbImage::from_planes(std::array::from_fn(|c| {
+            Plane::new(image.size(), vec![[1., 8., 27.][c]; image.size().pixels()]).unwrap()
+        }))?;
+        color.apply(&mut rgb)?;
+        Ok(Some(Developed::Rgb(rgb)))
     }
     fn demosaic(
         &self,
@@ -171,9 +175,6 @@ struct CheckingClipping([f32; 3]);
 impl HighlightReconstruction for CheckingClipping {
     fn name(&self) -> &'static str {
         "checking"
-    }
-    fn apply(&self, _: &mut RgbImage<Linear>, _: [f32; 3]) -> anyhow::Result<()> {
-        panic!("Bayer reconstruction must bypass the RGB method")
     }
     fn apply_bayer(
         &self,

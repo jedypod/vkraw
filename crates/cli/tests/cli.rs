@@ -542,7 +542,9 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
     let encoded = transfer::encode_bayer(frame.mosaic, &transfer::LOG);
     let rgb = algorithms::DWI.run_cpu(&encoded).unwrap();
     let mut expected = transfer::decode_rgb(rgb, &transfer::LOG);
-    expected.apply_gains(gains);
+    vkraw_core::color::processing::PixelColor::new(gains, vkraw_core::color::matrix::IDENTITY)
+        .apply(&mut expected)
+        .unwrap();
     let gainmatch = root.path().join("gainmatch.exr");
     let off = root.path().join("off.exr");
     for (method, path) in [("gainmatch", &gainmatch), ("off", &off)] {
