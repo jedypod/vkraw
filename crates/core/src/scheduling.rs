@@ -845,11 +845,16 @@ fn develop_frame(
     budget.retain_cache(backend.cached_workspace_bytes(), || {
         backend.release_workspace()
     });
+    // The transfer of the algorithm this frame's CFA runs.
+    let transfer = match &frame {
+        raw::Decoded::Cfa(frame) => options.for_cfa(frame.mosaic.pattern.kind())?.transfer(),
+        raw::Decoded::Rgb(_) => options.transfer(),
+    };
     let limited = MemoryLimitedBackend {
         inner: backend,
         workspace_limit,
         half_tiles,
-        transfer: options.cfa.is_none().then(|| options.transfer()),
+        transfer: options.cfa.is_none().then_some(transfer),
     };
     let developed = shared.pool().install(|| {
         crate::cancel::scope(cancel, || match (frame, highlights) {

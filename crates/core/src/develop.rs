@@ -10,15 +10,18 @@ use crate::{
     encoding::{ExrSampleType, Metadata},
     highlight,
     image::{
-        BayerPattern, CfaPattern, HalfRgbImage, Linear, OrientOptions, Orientation, Plane, Rect,
-        RgbImage, Size,
+        BayerPattern, CfaKind, CfaPattern, HalfRgbImage, Linear, OrientOptions, Orientation, Plane,
+        Rect, RgbImage, Size,
     },
     raw::{RawFrame, RgbFrame},
     transfer::{self, DemosaicTransfer},
 };
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CropMode {
@@ -129,6 +132,45 @@ pub struct DevelopOptions {
     pub orient: OrientOptions,
 }
 impl DevelopOptions {
+    /// These options as a frame with a `kind` CFA runs them. The configured
+    /// algorithm runs when it demosaics `kind`; otherwise the default of
+    /// `kind` does ([`algorithms::default_for`]). An algorithm for another
+    /// kind is an error on a Bayer frame: the default is Bayer, so it was
+    /// chosen explicitly. A highlight method that needs a Bayer sensor is
+    /// turned off on other frames ([`Self::highlight_unsupported`]); hot-pixel
+    /// repair is an error.
+    pub fn for_cfa(&self, kind: CfaKind) -> Result<Cow<'_, Self>> {
+        anyhow::ensure!(
+            kind == CfaKind::Bayer || self.hot_pixels.is_none() || self.cfa == Some(CfaMode::Raw),
+            "hot pixel repair needs a Bayer sensor; this frame is {}",
+            kind.name()
+        );
+        let mut options = Cow::Borrowed(self);
+        if self.cfa.is_some() {
+            return Ok(options);
+        }
+        let demosaics = self.algorithm.descriptor().cfa;
+        if demosaics != kind {
+            anyhow::ensure!(
+                kind != CfaKind::Bayer,
+                "{} demosaics {} sensors and cannot develop a Bayer frame",
+                self.algorithm.name(),
+                demosaics.name()
+            );
+            options.to_mut().algorithm = algorithms::default_for(kind)?;
+        }
+        if self.highlight_unsupported(kind) {
+            options.to_mut().highlight = std::sync::Arc::new(highlight::OFF);
+        }
+        Ok(options)
+    }
+    /// Whether the configured highlight method cannot run on a `kind` frame,
+    /// which then develops with highlight reconstruction off.
+    pub fn highlight_unsupported(&self, kind: CfaKind) -> bool {
+        self.cfa.is_none()
+            && self.highlight.requirements().cfa != kind
+            && self.highlight.name() != highlight::HighlightReconstruction::name(&highlight::OFF)
+    }
     /// The interpolation transfer frames are demosaiced through: the selected
     /// one, or linear for algorithms that must see scene-linear samples.
     pub fn transfer(&self) -> &'static dyn DemosaicTransfer {
@@ -146,10 +188,7 @@ impl Default for DevelopOptions {
             cfa_layout: None,
             cfa_clip_normalize: false,
             hot_pixels: None,
-            algorithm: crate::postfilter::Filtered::wrap(
-                std::sync::Arc::new(algorithms::DMOD),
-                crate::postfilter::PostFilter::DEFAULT,
-            ),
+            algorithm: algorithms::default_bayer(),
             demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
             highlight: std::sync::Arc::new(highlight::RHI),
@@ -219,6 +258,7 @@ pub(crate) fn prepare_sensor(
     options: &DevelopOptions,
     cpu_pool: Option<&rayon::ThreadPool>,
 ) -> Result<()> {
+    let options = options.for_cfa(frame.mosaic.pattern.kind())?;
     if let Some(settings) = options.hot_pixels {
         settings.validate()?;
         if options.cfa != Some(CfaMode::Raw) {
@@ -258,6 +298,7 @@ pub(crate) fn prepare_highlights(
     frame: &RawFrame,
     options: &DevelopOptions,
 ) -> Result<PreparedHighlights> {
+    let options = options.for_cfa(frame.mosaic.pattern.kind())?;
     let start = Instant::now();
     let analysis = if match options.cfa {
         Some(_) => options.cfa_clip_normalize,
@@ -289,6 +330,9 @@ pub(crate) fn develop_prepared(
     sample_type: ExrSampleType,
     highlights: PreparedHighlights,
 ) -> Result<DevelopedFrame> {
+    let kind = frame.mosaic.pattern.kind();
+    let configured = options;
+    let options = &*configured.for_cfa(kind)?;
     let crop = output_crop(
         options.crop,
         frame.mosaic.size(),
@@ -386,11 +430,16 @@ pub(crate) fn develop_prepared(
             (
                 "channels",
                 if output_gamut.as_ref().is_some_and(|g| g.xyz) {
-                    "R=X G=Y B=Z, Bayer sensor samples at their CFA sites"
+                    format!(
+                        "R=X G=Y B=Z, {} sensor samples at their CFA sites",
+                        kind.name()
+                    )
                 } else {
-                    "RGB=Bayer sensor samples at their CFA sites, zero elsewhere"
-                }
-                .into(),
+                    format!(
+                        "RGB={} sensor samples at their CFA sites, zero elsewhere",
+                        kind.name()
+                    )
+                },
             ),
             (
                 "cfa-pattern",
@@ -554,6 +603,21 @@ pub(crate) fn develop_prepared(
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     };
     let mut metadata = frame.metadata.exif;
+    let mut warnings = Vec::new();
+    let highlight_name = if configured.highlight_unsupported(kind) {
+        let reason = format!(
+            "{} needs a {} sensor",
+            configured.highlight.name(),
+            configured.highlight.requirements().cfa.name()
+        );
+        warnings.push(format!(
+            "highlight reconstruction is off for {} frames: {reason}",
+            kind.name()
+        ));
+        format!("{} ({reason})", options.highlight.name())
+    } else {
+        options.highlight.name().into()
+    };
     hot_pixel_metadata(&mut metadata, options);
     metadata.extend(options.highlight.metadata());
     if let Some(analysis) = highlights.analysis {
@@ -602,7 +666,7 @@ pub(crate) fn develop_prepared(
         ("white-balance", format!("{:?}", options.white_balance)),
         ("rgb-gains", format!("{gains:?}")),
         ("sensor-clipping", format!("{:?}", frame.clipping)),
-        ("highlight", options.highlight.name().into()),
+        ("highlight", highlight_name.clone()),
         (
             "highlight-stage",
             if bayer_highlights {
@@ -677,7 +741,7 @@ pub(crate) fn develop_prepared(
         color_time,
         highlight_time: (bayer_highlights || highlights.analysis.is_some())
             .then_some(bayer_highlight_time),
-        warnings: Vec::new(),
+        warnings,
     })
 }
 /// Develop a source the camera stored already demosaiced. Demosaic and

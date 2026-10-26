@@ -167,6 +167,14 @@ pub enum CfaKind {
     Bayer,
     XTrans,
 }
+impl CfaKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bayer => "Bayer",
+            Self::XTrans => "X-Trans",
+        }
+    }
+}
 
 /// A frame's colour filter array, anchored at the image origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

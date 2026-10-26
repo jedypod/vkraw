@@ -628,7 +628,14 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
     assert!(!initial.exclusive);
     let scratch = 32 * 1024 * 1024;
     let resources = plan
-        .after_decode_with_scratch(size, initial.total_bytes, &CpuBackend, Some(scratch))
+        .after_decode_with_scratch(
+            &options,
+            false,
+            size,
+            initial.total_bytes,
+            &CpuBackend,
+            Some(scratch),
+        )
         .unwrap();
     let target = resources.reservation_target.unwrap();
     // Measured scratch joins the Bayer phase, which now outgrows encoding;
