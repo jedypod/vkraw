@@ -601,14 +601,23 @@ impl Minimum {
 
 /// One color field's sites inside its repair window, in lower-left scan order.
 struct Lattice {
-    green: bool,
+    kind: Kind,
     color: usize,
     window: Rect,
     /// First lattice column/row inside the window (Bayer red/blue only).
     origin: [usize; 2],
     pitch: usize,
     rows: usize,
-    xtrans: Option<XTransLattice>,
+}
+/// The lattice a colour's sites form. One per field solve, so the X-Trans
+/// tables stay inline.
+#[allow(clippy::large_enum_variant)]
+enum Kind {
+    /// Bayer green: a quincunx, indexed by window row and every other column.
+    BayerGreen,
+    /// Bayer red or blue: every other row and column from `origin`.
+    BayerChroma,
+    XTrans(XTransLattice),
 }
 /// X-Trans: compact index rows are window rows; within a row, each tile
 /// holds `per_row` slots, one per site of the colour in that tile row.
@@ -626,18 +635,17 @@ impl Lattice {
             let base = window.x[0] - window.x[0] % 6;
             let per_row = t.per_row[color];
             return Self {
-                green,
-                color,
-                window,
-                origin: [window.x[0], window.y[0]],
-                pitch: ((window.x[1] - base) / 6 + 1) * per_row,
-                rows: window.height(),
-                xtrans: Some(XTransLattice {
+                kind: Kind::XTrans(XTransLattice {
                     base,
                     per_row,
                     rank: t.rank[color],
                     steps: t.steps[color],
                 }),
+                color,
+                window,
+                origin: [window.x[0], window.y[0]],
+                pitch: ((window.x[1] - base) / 6 + 1) * per_row,
+                rows: window.height(),
             };
         }
         let (sx, sy) = (0..2)
@@ -655,13 +663,16 @@ impl Lattice {
             )
         };
         Self {
-            green,
+            kind: if green {
+                Kind::BayerGreen
+            } else {
+                Kind::BayerChroma
+            },
             color,
             window,
             origin,
             pitch,
             rows,
-            xtrans: None,
         }
     }
     /// Index of a site of this colour, or None outside the window.
@@ -669,61 +680,53 @@ impl Lattice {
         if !self.window.contains(x, y) {
             return None;
         }
-        let row = if self.green || self.xtrans.is_some() {
-            y - self.window.y[0]
-        } else {
-            (y - self.origin[1]) / 2
+        let row = match self.kind {
+            Kind::BayerChroma => (y - self.origin[1]) / 2,
+            Kind::BayerGreen | Kind::XTrans(_) => y - self.window.y[0],
         };
         Some(row * self.pitch + self.column(x, y))
     }
     fn column(&self, x: usize, y: usize) -> usize {
-        if let Some(t) = &self.xtrans {
-            return (x - t.base) / 6 * t.per_row + usize::from(t.rank[(y % 6) * 6 + x % 6]);
+        match &self.kind {
+            Kind::XTrans(t) => {
+                (x - t.base) / 6 * t.per_row + usize::from(t.rank[(y % 6) * 6 + x % 6])
+            }
+            Kind::BayerGreen => (x - self.window.x[0]) / 2,
+            Kind::BayerChroma => (x - self.origin[0]) / 2,
         }
-        (x - if self.green {
-            self.window.x[0]
-        } else {
-            self.origin[0]
-        }) / 2
     }
     /// The lower-left `y` of lattice row `row`; rows ascend in `y`.
     fn y(&self, row: usize) -> usize {
-        if self.green || self.xtrans.is_some() {
-            self.window.y[0] + row
-        } else {
-            self.origin[1] + 2 * row
+        match self.kind {
+            Kind::BayerChroma => self.origin[1] + 2 * row,
+            Kind::BayerGreen | Kind::XTrans(_) => self.window.y[0] + row,
         }
     }
     /// This field's sites on lower-left row `y`, ascending.
     fn xs<'a>(&'a self, v: &'a View<'_>, y: usize) -> impl Iterator<Item = usize> + 'a {
-        let (start, step) = if self.xtrans.is_some() {
-            (self.window.x[0], 1)
-        } else if self.green {
-            let phase = usize::from(v.color(0, y) != 1);
-            (self.window.x[0] + ((self.window.x[0] & 1) ^ phase), 2)
-        } else {
-            (self.origin[0], 2)
+        let (start, step) = match self.kind {
+            Kind::XTrans(_) => (self.window.x[0], 1),
+            Kind::BayerGreen => {
+                let phase = usize::from(v.color(0, y) != 1);
+                (self.window.x[0] + ((self.window.x[0] & 1) ^ phase), 2)
+            }
+            Kind::BayerChroma => (self.origin[0], 2),
         };
-        let all = self.xtrans.is_none();
+        let all = !matches!(self.kind, Kind::XTrans(_));
         (start..=self.window.x[1])
             .step_by(step)
             .filter(move |&x| all || v.color(x, y) == self.color)
     }
     /// Neighbor steps of a site, by slot.
     fn steps<const N: usize>(&self, x: usize, y: usize) -> [Option<(isize, isize)>; N] {
-        match &self.xtrans {
-            Some(t) => {
+        let bayer = |steps: [(isize, isize); 4]| std::array::from_fn(|k| steps.get(k).copied());
+        match &self.kind {
+            Kind::XTrans(t) => {
                 let steps = &t.steps[(y % 6) * 6 + x % 6];
                 std::array::from_fn(|k| steps[k])
             }
-            None => {
-                let steps = if self.green {
-                    [(-1, -1), (1, -1), (-1, 1), (1, 1)]
-                } else {
-                    [(-2, 0), (2, 0), (0, -2), (0, 2)]
-                };
-                std::array::from_fn(|k| steps.get(k).copied())
-            }
+            Kind::BayerGreen => bayer([(-1, -1), (1, -1), (-1, 1), (1, 1)]),
+            Kind::BayerChroma => bayer([(-2, 0), (2, 0), (0, -2), (0, 2)]),
         }
     }
 }
@@ -898,7 +901,6 @@ fn assemble<const N: usize>(
     );
     let edge_floor = settings.edge_floor;
     let lattice = Lattice::new(v, color, window, tables);
-    let green = lattice.green;
     // Fixed donors -2, unknown candidates -1, visited -4, absent -3.
     // Rows classify independently; candidates keep lower-left scan order.
     let mut index = vec![-3i32; lattice.pitch * lattice.rows];
@@ -976,14 +978,10 @@ fn assemble<const N: usize>(
     }
     let coords: Vec<[i32; 2]> = points
         .iter()
-        .map(|&(x, y)| {
-            if lattice.xtrans.is_some() {
-                xtrans::coordinate(green, x, y)
-            } else if green {
-                [(x + y) as i32 / 2, (x as i32 - y as i32 + v.h as i32) / 2]
-            } else {
-                [(x / 2) as i32, (y / 2) as i32]
-            }
+        .map(|&(x, y)| match lattice.kind {
+            Kind::XTrans(_) => xtrans::coordinate(color == 1, x, y),
+            Kind::BayerGreen => [(x + y) as i32 / 2, (x as i32 - y as i32 + v.h as i32) / 2],
+            Kind::BayerChroma => [(x / 2) as i32, (y / 2) as i32],
         })
         .collect();
     let left = coords.iter().map(|p| p[0]).min().unwrap();
