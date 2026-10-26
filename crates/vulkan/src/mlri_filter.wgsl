@@ -82,17 +82,39 @@ fn sampled_data(p:vec2<i32>)->vec2<f32> {
     }
     energy[i]=vec4(pair_product(lap.x,lap.y),pair_product(lap.x,lap.x))*data[i].z;
 }
-@compute @workgroup_size(16,16) fn moments_horizontal(@builtin(global_invocation_id) id:vec3<u32>) {
+// Row caches for the separable passes: a 16x16 tile plus its radius-wide
+// halo along the summed axis, at most 26x16 (radius five) vec4 values, each
+// cell loaded once per workgroup through index() so borders reflect exactly
+// as before. Two caches (13 KiB) fit the 16 KiB portable workgroup minimum.
+const LINE:u32=16+2*5;
+var<workgroup> line_a:array<vec4<f32>,LINE*16>;
+var<workgroup> line_b:array<vec4<f32>,LINE*16>;
+// Frame index of cache cell `k` of a `span`-cell line along x, or along y
+// when `vertical`.
+fn line_source(group:vec3<u32>,k:u32,span:u32,vertical:bool)->u32 {
+    let along=i32(k%span)-i32(params.radius);
+    let across=i32(k/span);
+    let o=select(vec2(along,across),vec2(across,along),vertical);
+    return index(vec2<i32>(group.xy)*16+o);
+}
+@compute @workgroup_size(16,16) fn moments_horizontal(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local_index:u32,@builtin(local_invocation_id) local_id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>) {
+    let span=16+2*params.radius;
+    for(var k=local_index;k<span*16;k+=256) {
+        let j=line_source(group,k,span,false);
+        line_a[k]=data[j];
+        line_b[k]=energy[j];
+    }
+    workgroupBarrier();
     if(id.x>=params.width || id.y>=params.height) {
         return;
     }
     let p=vec2<i32>(id.xy);
     let i=index(p);
     var sums:array<vec2<f32>,4>;
-    for(var dx=-i32(params.radius);dx<=i32(params.radius);dx+=1) {
-        let j=index(p+vec2(dx,0));
-        let v=data[j];
-        let e=energy[j];
+    for(var dx=0u;dx<=2*params.radius;dx+=1) {
+        let j=local_id.y*span+local_id.x+dx;
+        let v=line_a[j];
+        let e=line_b[j];
         sums[0]=pair_add(sums[0],vec2(v.x*v.z,0.0));
         sums[1]=pair_add(sums[1],vec2(v.y*v.z,0.0));
         sums[2]=pair_add(sums[2],e.xy);
@@ -150,28 +172,38 @@ var<workgroup> neighborhood:array<vec4<f32>,676>;
     models[i]=vec4(a.x*weight,b.x*weight,weight,0.0);
 }
 // Reuse the guide/sample buffer once model fitting has finished.
-@compute @workgroup_size(16,16) fn models_horizontal(@builtin(global_invocation_id) id:vec3<u32>) {
+@compute @workgroup_size(16,16) fn models_horizontal(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local_index:u32,@builtin(local_invocation_id) local_id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>) {
+    let span=16+2*params.radius;
+    for(var k=local_index;k<span*16;k+=256) {
+        line_a[k]=models[line_source(group,k,span,false)];
+    }
+    workgroupBarrier();
     if(id.x>=params.width || id.y>=params.height) {
         return;
     }
     let p=vec2<i32>(id.xy);
     let i=index(p);
     var sum=vec4(0.0);
-    for(var dx=-i32(params.radius);dx<=i32(params.radius);dx+=1) {
-        let v=models[index(p+vec2(dx,0))];
+    for(var dx=0u;dx<=2*params.radius;dx+=1) {
+        let v=line_a[local_id.y*span+local_id.x+dx];
         sum+=v;
     }
     data[i]=sum/f32(2*params.radius+1);
 }
-@compute @workgroup_size(16,16) fn evaluate(@builtin(global_invocation_id) id:vec3<u32>) {
+@compute @workgroup_size(16,16) fn evaluate(@builtin(global_invocation_id) id:vec3<u32>,@builtin(local_invocation_index) local_index:u32,@builtin(local_invocation_id) local_id:vec3<u32>,@builtin(workgroup_id) group:vec3<u32>) {
+    let span=16+2*params.radius;
+    for(var k=local_index;k<span*16;k+=256) {
+        line_a[k]=data[line_source(group,k,span,true)];
+    }
+    workgroupBarrier();
     if(id.x>=params.width || id.y>=params.height) {
         return;
     }
     let p=vec2<i32>(id.xy);
     let i=index(p);
     var sum=vec4(0.0);
-    for(var dy=-i32(params.radius);dy<=i32(params.radius);dy+=1) {
-        sum+=data[index(p+vec2(0,dy))];
+    for(var dy=0u;dy<=2*params.radius;dy+=1) {
+        sum+=line_a[local_id.x*span+local_id.y+dy];
     }
     let side=f32(2*params.radius+1);
     sum/=side;
