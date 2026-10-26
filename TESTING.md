@@ -8,7 +8,12 @@ Run from the repository root with Rust 1.89 or newer.
 
 Hot/cold pixel tests cover every Bayer phase and border, quincunx neighbours,
 green-supported detail, threshold validation, raw bypass, scheduler admission
-and pre-highlight ordering. The prepass always runs on the CPU:
+and pre-highlight ordering. X-Trans tests cover every site, border and tile
+phase, exact one-photosite lines in four directions at every phase, and parity
+with the Python reference over five layouts
+(`crates/core/tests/data/hot-pixels-xtrans.csv` from
+`crates/core/tests/reference/generate_hot_pixels_xtrans.py`). The prepass always
+runs on the CPU:
 
 ```sh
 cargo test -p vkraw-core --release --locked --test hot_pixels
@@ -77,7 +82,7 @@ No remote Actions run is required for local development.
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension and sensor-kind probes, orientation applied at normalize for every EXIF value and `--ignore-orientation` |
 | Core `dmodx_reference` (float64 fixture from `tests/reference/generate_dmodx.py`, flat colour, measured samples, shift invariance) and the X-Trans case of `orientation` | X-Trans DMOD parity within 2e-6 over five layouts (the reference's `dmodx:fdc=0`); crops exact away from their borders; exact flip/rotation equivariance within 1e-5 |
 | Vulkan `dmodx` | X-Trans DMOD CPU/GPU parity within 2e-5 relative after the inverse transfer (measured samples within 4e-6), five phases of the Fujifilm layout, 6x6 to 137x133 frames, linear and log transfers, device tiles against the whole frame within 1e-6, fused half output |
-| Core `xtrans_selection`, X-Trans `raw_dng` and raw unit tests, Vulkan `xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host` | 6x6 X-Trans patterns from rawler and a synthetic DNG, joint black/CFA statistics, per-frame substitution of X-Trans DMOD with the configured post-filter and of highlights, with metadata; Bayer-only errors (an X-Trans algorithm on a Bayer frame, hot pixels, `--cfa-layout`), X-Trans CFA export, scheduler planning, the device kernel's CFA kind, host fallback |
+| Core `xtrans_selection`, X-Trans `raw_dng` and raw unit tests, Vulkan `xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host` | 6x6 X-Trans patterns from rawler and a synthetic DNG, joint black/CFA statistics, per-frame substitution of X-Trans DMOD with the configured post-filter and of highlights, with metadata; Bayer-only errors (an X-Trans algorithm on a Bayer frame, `--cfa-layout`), X-Trans hot-pixel repair and its metadata, X-Trans CFA export, scheduler planning, the device kernel's CFA kind, host fallback |
 | Core `orientation` | Rotate-first versus rotate-after development for all eight orientations, every algorithm and crop (exact geometry and metadata; orientation 1 bit-identical; scene-linear tolerance otherwise), CFA exports and conformed layouts |
 | Core `raw_export`, `openexr`, encoding unit tests | CFA bypass with oriented output and pattern metadata, `--cfa-layout` trims for every layout, `--cfa-clip-normalize` divisor with and without white balance, white-level-scaled raw/normalized/white-balanced/gamut levels, independent half/float storage, codec recovery, crop/orientation, atomic writes and overflow rejection |
 | Core `tiling`, scheduling/progress tests | Odd tile phase, finite halos, full/tiled pixel agreement, admission/cache eviction, exclusive decode resolution, automatic unknown-size admission under falling availability before decode/after waits and cache eviction, granted-allowance encoder/tiling plans, cancellation and completion reporting |
