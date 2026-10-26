@@ -1,6 +1,6 @@
 //! Resolve destination intent and validate the complete mapping before any
 //! directory is created. Planning only reads the filesystem.
-use crate::discovery::DiscoveredInput;
+use crate::{discovery::DiscoveredInput, settings::Existing};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
@@ -136,13 +136,14 @@ pub(crate) fn infer_destination(path: &Path, count: usize) -> Result<Destination
 }
 /// Map `inputs` to outputs and validate the whole submission: source-root
 /// namespaces, input protection, file/directory ancestry, collisions under
-/// `collisions`, and existing outputs (kept unless `overwrite`).
+/// `collisions`, and `existing` outputs.
 pub fn plan(
     inputs: &[DiscoveredInput],
     destination: Destination<'_>,
-    overwrite: bool,
+    existing: Existing,
     collisions: Collisions,
 ) -> Result<OutputPlan> {
+    let overwrite = existing == Existing::Replace;
     ensure!(!inputs.is_empty(), "no discovered inputs");
     let directory = match destination {
         Destination::Directory(_) => true,
@@ -254,7 +255,7 @@ pub fn plan(
 pub fn jobs(
     inputs: &[DiscoveredInput],
     output: Option<&Path>,
-    overwrite: bool,
+    existing: Existing,
 ) -> Result<(Vec<Job>, usize)> {
     ensure!(!inputs.is_empty(), "no discovered inputs");
     let cwd = std::env::current_dir()?;
@@ -262,7 +263,7 @@ pub fn jobs(
         Some(path) => infer_destination(path, inputs.len())?,
         None => Destination::Directory(&cwd),
     };
-    let plan = plan(inputs, destination, overwrite, Collisions::LastWins)?;
+    let plan = plan(inputs, destination, existing, Collisions::LastWins)?;
     plan.create_directories()?;
     Ok((plan.jobs(), plan.skipped()))
 }

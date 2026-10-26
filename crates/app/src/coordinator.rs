@@ -12,7 +12,7 @@ use crate::{
     discovery::DiscoveredInput,
     output::{self, Action, Collisions, Destination},
     queue::FrameId,
-    settings::Effective,
+    settings::{Effective, Existing},
     view::ViewImage,
 };
 use anyhow::Result;
@@ -256,6 +256,8 @@ impl<T> Latest<T> {
         self.changed.notify_all();
     }
 }
+/// Backends kept for reuse while idle (e.g. CPU for CFA and GPU).
+const IDLE_BACKENDS: usize = 2;
 #[derive(Default)]
 struct Resources {
     shared: Option<Arc<SharedResources>>,
@@ -318,9 +320,8 @@ impl Inner {
             Some(b) => b.clone(),
             None => {
                 let built = Arc::new(backend::build(effective.backend)?);
-                // Keep at most two idle backends (e.g. CPU for CFA and GPU).
                 r.backends.retain(|b| Arc::strong_count(b) > 1);
-                while r.backends.len() >= 2 {
+                while r.backends.len() >= IDLE_BACKENDS {
                     r.backends.remove(0);
                 }
                 r.backends.push(built.clone());
@@ -474,6 +475,13 @@ impl Drop for Coordinator {
     }
 }
 
+fn existing(overwrite: bool) -> Existing {
+    if overwrite {
+        Existing::Replace
+    } else {
+        Existing::Skip
+    }
+}
 fn run_plan(request: PlanRequest) -> PlanOutcome {
     let inputs: Vec<_> = request.frames.iter().map(|(_, i)| i.clone()).collect();
     let result = if inputs.is_empty() {
@@ -482,7 +490,7 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
         output::plan(
             &inputs,
             Destination::Directory(&request.directory),
-            request.overwrite,
+            existing(request.overwrite),
             Collisions::Reject,
         )
         .map(|plan| {
@@ -603,7 +611,7 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
     let plan = match output::plan(
         &inputs,
         Destination::Directory(&spec.directory),
-        spec.effective.exr.overwrite,
+        existing(spec.effective.exr.overwrite),
         Collisions::Reject,
     ) {
         Ok(plan) => plan,

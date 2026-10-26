@@ -18,7 +18,7 @@ use vkraw_app::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
         RunKind, RunSpec, RunSummary,
     },
-    import::{ImportEvent, Importer},
+    import::{ImportEvent, ImportKind, Importer},
     output::Action,
     persist,
     queue::{Added, FrameId, NodeKey, Queue, Status},
@@ -307,7 +307,12 @@ impl VKrawApp {
         }
         let tx = self.scan_tx.clone();
         let ctx = self.ctx.clone();
-        let importer = Importer::spawn(paths, glob, move |event| {
+        let kind = if glob {
+            ImportKind::Glob
+        } else {
+            ImportKind::Paths
+        };
+        let importer = Importer::spawn(paths, kind, move |event| {
             let _ = tx.send((from_viewer, event));
             ctx.request_repaint();
         });

@@ -9,14 +9,15 @@
 //! modified by this module.
 use crate::{
     discovery::{DiscoveredInput, relative_output},
-    naming::natural_path,
+    naming::{NaturalKey, natural_path},
     sequence::{self, Sequence},
 };
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::Arc,
     time::Duration,
 };
 use vkraw_core::{image::CfaKind, scheduling::Stage};
@@ -178,7 +179,7 @@ struct SequenceIndex {
 #[derive(Default)]
 pub struct Queue {
     sequences_disabled: bool,
-    sequences: OnceLock<SequenceIndex>,
+    sequences: OnceCell<SequenceIndex>,
     roots: Vec<Root>,
     frames: BTreeMap<FrameId, Frame>,
     by_path: HashMap<PathBuf, FrameId>,
@@ -401,7 +402,8 @@ impl Queue {
     /// Every queued frame in deterministic natural path order.
     pub fn ordered(&self) -> Vec<FrameId> {
         let mut frames: Vec<_> = self.frames.values().collect();
-        frames.sort_by(|a, b| natural_path(&a.path, &b.path));
+        // One lossy name per frame rather than two per comparison.
+        frames.sort_by_cached_key(|f| NaturalKey(f.path.to_string_lossy().into_owned()));
         frames.into_iter().map(|f| f.id).collect()
     }
     /// The output mapping input for planning.

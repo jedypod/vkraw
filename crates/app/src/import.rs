@@ -325,6 +325,14 @@ pub(crate) fn scan_glob(
     emit(ImportEvent::Finished(summary.clone()));
     summary
 }
+/// How [`Importer::spawn`] reads its paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportKind {
+    /// Files and folders, used literally.
+    Paths,
+    /// Command-line style glob patterns.
+    Glob,
+}
 /// A scan on its own thread with a cancellation handle.
 pub struct Importer {
     pub cancel: Arc<AtomicBool>,
@@ -333,19 +341,20 @@ pub struct Importer {
 impl Importer {
     pub fn spawn(
         paths: Vec<PathBuf>,
-        glob: bool,
+        kind: ImportKind,
         mut emit: impl FnMut(ImportEvent) + Send + 'static,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("vkraw-import".into())
-            .spawn(move || {
-                if glob {
+            .spawn(move || match kind {
+                ImportKind::Glob => {
                     for pattern in &paths {
                         scan_glob(pattern, &flag, &mut emit);
                     }
-                } else {
+                }
+                ImportKind::Paths => {
                     scan(&paths, &flag, &probe, &mut emit);
                 }
             })
