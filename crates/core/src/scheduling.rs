@@ -978,6 +978,64 @@ pub struct Preview<T> {
     /// Charge for the retained result; drop it with the value.
     pub retention: Retention,
 }
+/// One encoder thread per frame that may be in flight.
+fn encoder_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
+    schedule.max_inflight.min(frames).max(1)
+}
+/// Record the output settings in `frame`'s metadata and write it to an
+/// unpublished file beside `job.output`, on the calling thread's pool.
+fn encode_frame(
+    job: &Job,
+    frame: &mut develop::DevelopedFrame,
+    settings: &ExrSettings,
+    lanes: usize,
+) -> Result<encoding::PendingFile> {
+    for (key, value) in [
+        ("source", job.input.to_string_lossy().into_owned()),
+        ("compression", settings.compression.name().into()),
+        ("dwaa-level", settings.dwa_level.to_string()),
+        ("sample-type", settings.sample_type.name().into()),
+        (
+            "encoder-blocks",
+            settings.parallel_blocks.unwrap().to_string(),
+        ),
+        ("encoder-lanes", lanes.to_string()),
+    ] {
+        frame.metadata.insert(key.into(), value);
+    }
+    match &frame.pixels {
+        develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
+            &job.output,
+            rgb,
+            frame.crop,
+            settings,
+            &frame.metadata,
+            frame.output_gamut.as_ref(),
+        ),
+        develop::DevelopedPixels::RgbHalf(rgb) => encoding::write_half_pending(
+            &job.output,
+            rgb,
+            frame.crop,
+            settings,
+            &frame.metadata,
+            frame.output_gamut.as_ref(),
+        ),
+        develop::DevelopedPixels::Cfa {
+            plane,
+            pattern,
+            matrix,
+        } => encoding::write_bayer_pending(
+            &job.output,
+            plane,
+            *pattern,
+            *matrix,
+            frame.crop,
+            settings,
+            &frame.metadata,
+            frame.output_gamut.as_ref(),
+        ),
+    }
+}
 /// Develop `input` for inspection. `settings` contribute encoder choices to
 /// planning only; samples stay float32. `keep` converts the developed frame
 /// while its processing reservation is still held and returns the bytes it
@@ -1101,6 +1159,7 @@ pub fn run_with_events(
         shared,
         on_event,
         raw::probe,
+        encode_frame,
     )
 }
 #[cfg(test)]
@@ -1126,6 +1185,7 @@ fn run_with_progress_and_probe(
             }
         },
         probe,
+        encode_frame,
     )
 }
 #[allow(clippy::too_many_arguments)]
@@ -1138,6 +1198,13 @@ fn run_with_events_and_probe(
     shared: Option<&SharedResources>,
     mut on_event: impl FnMut(Event<'_>),
     probe: impl Fn(&Path) -> Result<Option<Size>> + Send + Sync,
+    encode: impl Fn(
+        &Job,
+        &mut develop::DevelopedFrame,
+        &ExrSettings,
+        usize,
+    ) -> Result<encoding::PendingFile>
+    + Sync,
 ) -> Result<BatchReport> {
     if let Some(settings) = options.hot_pixels {
         settings.validate()?;
@@ -1162,6 +1229,7 @@ fn run_with_events_and_probe(
     let (decoded_tx, decoded_rx) = mpsc::sync_channel(schedule.max_inflight);
     let decoded_rx = Mutex::new(decoded_rx);
     let (processed_tx, processed_rx) = mpsc::sync_channel(schedule.max_inflight);
+    let processed_rx = Mutex::new(processed_rx);
     let (report_tx, report_rx) = mpsc::channel();
     let start = Instant::now();
     let cancel = &schedule.cancellation;
@@ -1302,85 +1370,52 @@ fn run_with_events_and_probe(
                 }
             }
         });
-        let tx = report_tx.clone();
-        let failure = &record_failure;
-        let pool = shared.pool();
-        scope.spawn(move || {
-            for (index, job, mut frame, lease, decode, frame_settings) in processed_rx {
-                let _ = tx.send(Message::Stage(index, Stage::Encoding));
-                let start = Instant::now();
-                frame
-                    .metadata
-                    .insert("source".into(), job.input.to_string_lossy().into_owned());
-                frame
-                    .metadata
-                    .insert("compression".into(), settings.compression.name().into());
-                frame
-                    .metadata
-                    .insert("dwaa-level".into(), settings.dwa_level.to_string());
-                frame.metadata.insert(
-                    "sample-type".into(),
-                    frame_settings.sample_type.name().into(),
-                );
-                frame.metadata.insert(
-                    "encoder-blocks".into(),
-                    frame_settings.parallel_blocks.unwrap().to_string(),
-                );
-                let result = guarded(|| {
-                    ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
-                    pool.install(|| match &frame.pixels {
-                        develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
-                            &job.output,
-                            rgb,
-                            frame.crop,
-                            &frame_settings,
-                            &frame.metadata,
-                            frame.output_gamut.as_ref(),
-                        ),
-                        develop::DevelopedPixels::RgbHalf(rgb) => encoding::write_half_pending(
-                            &job.output,
-                            rgb,
-                            frame.crop,
-                            &frame_settings,
-                            &frame.metadata,
-                            frame.output_gamut.as_ref(),
-                        ),
-                        develop::DevelopedPixels::Cfa {
-                            plane,
-                            pattern,
-                            matrix,
-                        } => encoding::write_bayer_pending(
-                            &job.output,
-                            plane,
-                            *pattern,
-                            *matrix,
-                            frame.crop,
-                            &frame_settings,
-                            &frame.metadata,
-                            frame.output_gamut.as_ref(),
-                        ),
-                    })
-                });
-                match result {
-                    Ok(pending) => {
-                        let timings = Timings {
-                            decode,
-                            demosaic: frame.demosaic_time,
-                            color: frame.color_time,
-                            highlight: frame.highlight_time,
-                            encode: start.elapsed(),
-                            warnings: std::mem::take(&mut frame.warnings),
-                        };
-                        // The file is complete: release pixels and their lease
-                        // before the sync, so the next frame can be admitted.
-                        drop(frame);
-                        drop(lease);
-                        let _ = written_tx.send((index, job, pending, timings));
+        // One encoder per frame in flight. A frame's encode mostly waits for
+        // the shared pool, so frames compress side by side on it. Completion
+        // order may differ from decode order.
+        let processed_rx = &processed_rx;
+        let lanes = encoder_lanes(schedule, jobs.len());
+        let encode = &encode;
+        for _ in 0..lanes {
+            let tx = report_tx.clone();
+            let failure = &record_failure;
+            let written_tx = written_tx.clone();
+            let pool = shared.pool();
+            scope.spawn(move || {
+                loop {
+                    let Ok((index, job, mut frame, lease, decode, frame_settings)) =
+                        processed_rx.lock().unwrap().recv()
+                    else {
+                        break;
+                    };
+                    let _ = tx.send(Message::Stage(index, Stage::Encoding));
+                    let start = Instant::now();
+                    let result = guarded(|| {
+                        ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
+                        pool.install(|| encode(&job, &mut frame, &frame_settings, lanes))
+                    });
+                    match result {
+                        Ok(pending) => {
+                            let timings = Timings {
+                                decode,
+                                demosaic: frame.demosaic_time,
+                                color: frame.color_time,
+                                highlight: frame.highlight_time,
+                                encode: start.elapsed(),
+                                warnings: std::mem::take(&mut frame.warnings),
+                            };
+                            // The file is complete: release pixels and their lease
+                            // before the sync, so the next frame can be admitted.
+                            drop(frame);
+                            drop(lease);
+                            let _ = written_tx.send((index, job, pending, timings));
+                        }
+                        Err(e) => failure(index, job, e, &tx),
                     }
-                    Err(e) => failure(index, job, e, &tx),
                 }
-            }
-        });
+            });
+        }
+        drop(written_tx);
         // Receive before scope joins: otherwise status is delayed until every
         // decode/develop/encode worker has exited. Drop the coordinating sender
         // so the last worker sender closes the stream when the batch is done.
@@ -1918,6 +1953,7 @@ mod tests {
                 Some(&shared),
                 |_| {},
                 |_| Ok((!unknown).then_some(size)),
+                encode_frame,
             )
             .unwrap();
             if let Err(e) = &report.frames[0].result {
@@ -2557,6 +2593,98 @@ mod tests {
             assert_eq!(backend.peak.into_inner() == 2, overlapped, "limit {limit}");
             assert_eq!(batch.peak_inflight, 2);
             assert!(batch.peak_reserved_bytes <= limit);
+        }
+    }
+    /// Each frame in flight has an encoder lane: with two in flight, two
+    /// frames encode at once; with one, they encode in turn.
+    #[test]
+    fn frames_in_flight_encode_side_by_side() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().unwrap();
+        let jobs: Vec<_> = (0..2)
+            .map(|index| {
+                let input = dir.path().join(format!("{index}.DNG"));
+                std::fs::write(&input, test_dng::fixture()).unwrap();
+                Job {
+                    input,
+                    output: dir.path().join(format!("{index}.exr")),
+                }
+            })
+            .collect();
+        let options = DevelopOptions {
+            highlight: Arc::new(crate::highlight::OFF),
+            ..Default::default()
+        };
+        for (max_inflight, wait, overlapped) in [
+            (2, Duration::from_secs(5), true),
+            (1, Duration::from_millis(300), false),
+        ] {
+            for job in &jobs {
+                let _ = std::fs::remove_file(&job.output);
+            }
+            let (active, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let mut encoding = Vec::new();
+            let mut peak_encoding = 0;
+            let batch = run_with_events_and_probe(
+                &jobs,
+                &options,
+                &ExrSettings::default(),
+                &ScheduleOptions {
+                    max_inflight,
+                    threads: 2,
+                    ..Default::default()
+                },
+                &CpuBackend,
+                None,
+                |event| match event {
+                    Event::Stage {
+                        index,
+                        stage: Stage::Encoding,
+                    } => {
+                        encoding.push(index);
+                        peak_encoding = peak_encoding.max(encoding.len());
+                    }
+                    Event::Stage { index, .. } => encoding.retain(|&i| i != index),
+                    Event::Frame(frame) => encoding.retain(|&i| i != frame.index),
+                },
+                raw::probe,
+                |job, frame, settings, lanes| {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    // Give the other frame time to start encoding beside this one.
+                    let start = Instant::now();
+                    while peak.load(Ordering::SeqCst) < 2 && start.elapsed() < wait {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let pending = encode_frame(job, frame, settings, lanes);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    pending
+                },
+            )
+            .unwrap();
+            assert!(
+                batch.frames.iter().all(|frame| frame.result.is_ok()),
+                "{:?}",
+                batch.frames
+            );
+            assert_eq!(
+                peak.into_inner() == 2,
+                overlapped,
+                "{max_inflight} in flight"
+            );
+            if overlapped {
+                assert_eq!(peak_encoding, 2);
+            }
+            for job in &jobs {
+                let exr = exr::prelude::read_first_flat_layer_from_file(&job.output).unwrap();
+                assert_eq!(
+                    exr.layer_data.attributes.other
+                        [&exr::prelude::Text::from("vkraw/encoder-lanes")],
+                    exr::meta::attribute::AttributeValue::Text(exr::prelude::Text::from(
+                        max_inflight.to_string().as_str()
+                    )),
+                );
+            }
         }
     }
 }
