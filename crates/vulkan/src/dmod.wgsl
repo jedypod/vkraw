@@ -20,14 +20,7 @@ const DTEX:f32 = 0.02;
 const DTEXR:i32 = 4;
 const LEVEL_FLOOR:f32 = 1e-4*40.;
 const DIAGS = array<vec2<i32>,4>(vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));
-fn reflect(i:i32,n:i32)->i32 {
-    if n==1 {return 0;}
-    let period=2*(n-1); let v=abs(i)%period;
-    return select(period-v,v,v<n);
-}
-fn index(p:vec2<i32>)->u32 {
-    return u32(reflect(p.y,i32(params.height)))*params.width+u32(reflect(p.x,i32(params.width)));
-}
+// BAYER_COMMON
 fn m(p:vec2<i32>)->f32 {return mosaic[index(p)];}
 // Reflection keeps the Bayer phase, so parity of the unreflected coordinate decides.
 fn is_green(p:vec2<i32>)->bool {return ((p.x+p.y)&1)!=i32((params.red_x+params.red_y)&1u);}
@@ -129,8 +122,8 @@ fn green_pass(@builtin(global_invocation_id) id:vec3<u32>,
         // that plane), so the neighbours' coordinates reflect.
         var nx:array<i32,3>; var ny:array<i32,3>;
         for(var k=0;k<3;k++) {
-            nx[k]=reflect(p.x+k-1,i32(params.width))-p.x;
-            ny[k]=reflect(p.y+k-1,i32(params.height))-p.y;
+            nx[k]=reflect(p.x+k-1,params.width)-p.x;
+            ny[k]=reflect(p.y+k-1,params.height)-p.y;
         }
         for(var d=0;d<4;d++) {
             let s=DIAGS[d];

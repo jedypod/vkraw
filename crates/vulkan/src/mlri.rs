@@ -36,7 +36,7 @@ impl MlriPipelines {
             device,
             &finish_layout,
             "MLRI finish",
-            include_str!("mlri_finish.wgsl"),
+            &crate::shader::source(include_str!("mlri_finish.wgsl")),
             ["differences", "gradient_sums", "green_pass", "chroma_pass"],
         );
         Self {

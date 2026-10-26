@@ -610,7 +610,7 @@ impl VulkanBackend {
                             &self.device,
                             &self.layout,
                             "DMOD",
-                            include_str!("dmod.wgsl"),
+                            &shader::source(include_str!("dmod.wgsl")),
                             ["texture_pass", "green_pass", "chroma_pass"],
                         )
                     })
