@@ -166,6 +166,8 @@ pub enum DeviceKernel {
     Ri,
     Ari,
     Dmod,
+    /// X-Trans: [`crate::algorithms::Dmodx`].
+    Dmodx,
 }
 
 impl DeviceLayout {

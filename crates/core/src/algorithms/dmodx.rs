@@ -301,6 +301,110 @@ impl Tables {
 fn to_f32(taps: &[f64]) -> Vec<f32> {
     taps.iter().map(|&t| t as f32).collect()
 }
+/// The layout tables flattened into one float32 array for a device kernel,
+/// built by the same f64 code as the CPU's. Offsets, in floats, are those of
+/// [`DeviceTables::LAYOUT`]; filters and carrier phases are indexed by tile
+/// phase [py][px] like the CPU's, carriers in the CPU's order.
+pub struct DeviceTables {
+    pub data: Vec<f32>,
+    /// The number of chroma carriers in use, at most [`Self::MAX_CARRIERS`].
+    pub carriers: usize,
+}
+impl DeviceTables {
+    /// The mosaic padding on each side, as the CPU's.
+    pub const PAD: usize = PAD;
+    /// The unique carriers of a 6x6 tile: 35 non-DC frequencies, 16 conjugate
+    /// pairs and three that are their own conjugates.
+    pub const MAX_CARRIERS: usize = 19;
+    /// Per carrier: ky, kx, kind, 1/ρ (re, im) and the 6x6 remodulation.
+    pub const CARRIER_STRIDE: usize = 5 + PERIOD * PERIOD;
+    const LOWPASS_TAPS: usize = 2 * (3. * SIGMA) as usize + 3;
+    const ENERGY_TAPS: usize = 2 * (3. * ESIG) as usize + 3;
+    const PHASES: usize = PERIOD * PERIOD;
+    const ROWS: usize = 0;
+    const COLUMNS: usize = Self::ROWS + Self::PHASES * 2 * TAPS;
+    const WINDOW: usize = Self::COLUMNS + Self::PHASES * 2 * TAPS;
+    const FILL_DEN: usize = Self::WINDOW + Self::PHASES * 2 * AREA;
+    const LOWPASS: usize = Self::FILL_DEN + 2 * Self::PHASES;
+    const ENERGY: usize = Self::LOWPASS + Self::LOWPASS_TAPS;
+    const FILL: usize = Self::ENERGY + Self::ENERGY_TAPS;
+    const SMOOTH: usize = Self::FILL + 2 * FILL + 1;
+    /// cos(2πk/6), then sin.
+    const UNIT: usize = Self::SMOOTH + 2 * SMOOTH + 1;
+    /// The channel (0 red, 1 green, 2 blue) at each tile phase.
+    const CHANNEL: usize = Self::UNIT + 2 * PERIOD;
+    const CARRIERS: usize = Self::CHANNEL + Self::PHASES;
+    /// Floats in [`Self::data`], whatever the carrier count.
+    pub const LEN: usize = Self::CARRIERS + Self::MAX_CARRIERS * Self::CARRIER_STRIDE;
+    /// Every offset and size a device kernel needs, by name: filters
+    /// [py][px][r, b][taps]; fill denominators [r, b][py][px].
+    pub const LAYOUT: [(&'static str, usize); 18] = [
+        ("PAD", PAD),
+        ("TAPS", TAPS),
+        ("AREA", AREA),
+        ("ROWS", Self::ROWS),
+        ("COLUMNS", Self::COLUMNS),
+        ("WINDOW", Self::WINDOW),
+        ("FILL_DEN", Self::FILL_DEN),
+        ("LOWPASS", Self::LOWPASS),
+        ("LOWPASS_TAPS", Self::LOWPASS_TAPS),
+        ("ENERGY", Self::ENERGY),
+        ("ENERGY_TAPS", Self::ENERGY_TAPS),
+        ("FILL", Self::FILL),
+        ("FILL_TAPS", 2 * FILL + 1),
+        ("SMOOTH", Self::SMOOTH),
+        ("UNIT", Self::UNIT),
+        ("CHANNEL", Self::CHANNEL),
+        ("CARRIERS", Self::CARRIERS),
+        ("CARRIER_STRIDE", Self::CARRIER_STRIDE),
+    ];
+    /// The offset of carrier `k`'s entry.
+    pub const fn carrier(k: usize) -> usize {
+        Self::CARRIERS + k * Self::CARRIER_STRIDE
+    }
+    /// The tables of `pattern`.
+    pub fn new(pattern: XTransPattern) -> Result<Self> {
+        let t = Tables::new(pattern)?;
+        ensure!(
+            t.carriers.len() <= Self::MAX_CARRIERS,
+            "X-Trans tile with {} carriers",
+            t.carriers.len()
+        );
+        let mut data = Vec::with_capacity(Self::LEN);
+        for filters in [&t.rows, &t.columns] {
+            for pair in filters.iter().flatten() {
+                data.extend(pair.r.iter().chain(&pair.b));
+            }
+        }
+        for pair in t.window.iter().flatten() {
+            data.extend(pair.r.iter().chain(&pair.b));
+        }
+        data.extend(t.fill_den.iter().flatten().flatten());
+        for taps in [&t.lowpass, &t.energy, &t.fill, &t.smooth] {
+            data.extend(taps);
+        }
+        data.extend(t.unit.iter().map(|u| u.0));
+        data.extend(t.unit.iter().map(|u| u.1));
+        data.extend((0..Self::PHASES).map(|i| pattern.channel(i % PERIOD, i / PERIOD) as f32));
+        ensure!(data.len() == Self::CARRIERS, "DMOD-X device table layout");
+        for c in &t.carriers {
+            data.extend([
+                c.ky as f32,
+                c.kx as f32,
+                c.kind as f32,
+                c.inv_rho.0,
+                c.inv_rho.1,
+            ]);
+            data.extend(c.remod.iter().flatten());
+        }
+        data.resize(Self::LEN, 0.);
+        Ok(Self {
+            data,
+            carriers: t.carriers.len(),
+        })
+    }
+}
+
 /// Normalised Gaussian of `sigma` over radius int(3σ) + 1.
 fn gaussian_taps(sigma: f64) -> Vec<f32> {
     let r = (3. * sigma) as isize + 1;

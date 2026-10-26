@@ -20,7 +20,7 @@ use crate::{
 use anyhow::{Context, Result};
 pub use ari::{ARI, Ari};
 pub use dmod::{DMOD, Dmod};
-pub use dmodx::{DMODX, Dmodx};
+pub use dmodx::{DMODX, DeviceTables, Dmodx};
 pub use dwi::{DWI, Dwi};
 pub use gdwi::{GDWI, Gdwi};
 pub use half::{HALF, Half};
