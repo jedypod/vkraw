@@ -222,7 +222,7 @@ fn the_scheduler_plans_and_develops_xtrans_frames_with_their_algorithm() {
             output: dir.path().join("bayer.exr"),
         },
     ];
-    // DMOD on the Bayer frame; the X-Trans frame substitutes DMOD-X.
+    // DMOD on the Bayer frame; the X-Trans frame substitutes DMODX.
     let report = scheduling::run(
         &jobs,
         &DevelopOptions::default(),
