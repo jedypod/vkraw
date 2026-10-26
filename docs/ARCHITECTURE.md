@@ -116,20 +116,23 @@ itself, so you can inspect or demosaic it elsewhere.
 
 A single frame passes through the stages in order. A batch of frames is
 **pipelined**: while frame 2 is demosaicing, frame 3 can be decoding and frame 1
-can be compressing. vkraw uses four dedicated worker threads joined by small
-bounded queues, all sharing a single pool of CPU workers:
+can be compressing. vkraw uses dedicated worker threads for each stage, joined
+by small bounded queues, all sharing a single pool of CPU workers:
 
 ```mermaid
 flowchart LR
     Q[(Input list)] --> D["Decoder thread<br/>admit · decode · analyse"]
     D -- "queue<br/>(≤ --parallel)" --> P["Developer thread<br/>highlights · demosaic · colour"]
-    P -- "queue<br/>(≤ --parallel)" --> E["Encoder thread<br/>compress EXR blocks"]
+    D -- "queue<br/>(≤ --parallel)" --> P2["Second developer thread<br/>(GPU overlap)"]
+    P -- "queue<br/>(≤ --parallel)" --> E["Encoder threads, one per frame in flight<br/>(--parallel) · compress EXR blocks"]
+    P2 --> E
     E -- "queue (2)" --> F["Finalizer thread<br/>fsync · atomic rename"]
     F --> R[(Finished EXRs)]
 
     POOL{{"Shared CPU worker pool (--threads)"}}
     D -.uses.-> POOL
     P -.uses.-> POOL
+    P2 -.uses.-> POOL
     E -.uses.-> POOL
 ```
 
@@ -177,6 +180,12 @@ Why it is built this way:
 - **One shared thread pool.** Every stage borrows workers from the same pool
   (`--threads`, default all cores) instead of creating its own. This avoids
   oversubscribing the CPU when stages overlap.
+- **Each frame in flight can encode at once.** There is one encoder thread per
+  frame that `--parallel` admits. A frame's encode spends most of its time
+  waiting for pool workers busy with other stages, so several frames compress
+  side by side on the same pool. Each frame's memory reservation already
+  covers its encoding, so this needs no more memory than `--parallel` allows.
+  Frames may finish in a different order than they were decoded.
 - **The finalizer runs separately.** Flushing a file to disk (`fsync`) can be
   slow. The encoder releases the frame's pixels and memory before handing the
   file to the finalizer, so the next frame can start while the disk catches up.
@@ -581,15 +590,16 @@ flowchart TB
   writes one batch while the next compresses. This took single-frame encode from
   about 0.76 s to 0.16 s in one measurement (2026-10-05 benchmark).
   The scheduler chooses how many blocks run at once from the number of workers
-  and the memory budget.
+  and the memory budget. In a batch, every frame in flight has its own encoder,
+  all on the same pool ([PERFORMANCE.md](PERFORMANCE.md#encoder-lanes-2026-10-26)).
 - **Safe publication.** Each EXR is written to a temporary file next to the
   destination, flushed to disk, then renamed into place. You never see a
   half-written EXR, even after a crash or Ctrl-C.
 - **Skip existing.** Existing outputs are skipped unless you pass `-O`, so an
   interrupted batch can be restarted cheaply.
-- **Metadata.** Processing settings (`vkraw/…`) and decoded camera EXIF
-  (`exif/…`) are stored in the file, so you can tell later exactly how a frame
-  was made.
+- **Metadata.** Processing settings (`vkraw/…`, including the encoder's
+  `encoder-blocks` and `encoder-lanes`) and decoded camera EXIF (`exif/…`) are
+  stored in the file, so you can tell later exactly how a frame was made.
 
 ---
 

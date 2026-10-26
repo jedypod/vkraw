@@ -124,3 +124,53 @@ before 769 ms, after 718 ms; `gdwi` 675 ms, 660 ms. Previews through the
 scheduler's preview path (`benchmark <algorithms> <DNG> 5 --preview`,
 decode and develop, median of five, three rounds): `dwi` 179-193 ms before,
 178-183 ms after; `mlri` 350-367 ms before, 353-372 ms after.
+
+## Encoder lanes (2026-10-26)
+
+A batch now runs one EXR encoder per frame in flight (`--parallel`), all on
+the shared pool ([ARCHITECTURE.md](ARCHITECTURE.md#processing-many-frames-at-once)).
+Same machine, DNG and lock file as above; the machine was shared (load
+average 12-22), so single runs vary by roughly ±15%.
+
+Where one half-float ZIPS frame's encode went (8-frame `dwi` batch, local
+timestamps around each phase, not committed): building the cropped output
+image under 1 ms (pixels are read in place, not copied); the finite/range
+scan 8-13 ms; temporary file and header under 1 ms; compression about 60 ms
+in four batches of 1024 one-line blocks, with every write hidden behind
+the next batch; final flush under 1 ms. That is about 75 ms when the pool is
+free. In a batch the same encode took 70-450 ms on the GPU path and up to
+1.9 s on the CPU path, almost all of it the scan and compression waiting for
+workers busy with decode and develop work, even though the pool averaged
+about 7 of 32 cores busy on the GPU path. Nothing serial inside one frame's
+encode was worth changing.
+
+Whole batches (`vkraw <8 copies> -o <dir> --backend <b> -a <alg>
+--sample-type half -O`, wall time from the summary; before and after runs
+interleaved, five each):
+
+| Algorithm | Backend | Before best / median | After best / median | Median change |
+|---|---|---:|---:|---:|
+| `dwi` | gpu | 1212 / 1293 ms | 1059 / 1192 ms | -7.8% |
+| `gdwi` | gpu | 1152 / 1274 ms | 1137 / 1199 ms | -5.9% |
+| `dmod` | gpu | 1412 / 1511 ms | 1153 / 1284 ms | -15.0% |
+| `mlri` | gpu | 2717 / 2732 ms | 2106 / 2194 ms | -19.7% |
+| `dwi` | cpu | 2307 / 3110 ms | 2315 / 2630 ms | -15% (best unchanged) |
+
+`--parallel` sweep, `dwi` on the GPU (lanes follow it; peak reservation from
+the batch summary is identical before and after at each setting):
+
+| `--parallel` | Before best | After best / median | Peak reserved |
+|---:|---:|---:|---:|
+| 1 | 1525 ms | 1515 / 1538 ms | 1.03 GiB |
+| 2 | 1307 ms | 1133 / 1224 ms | 2.06 GiB |
+| 3 | | 1091 / 1155 ms | 2.79 GiB |
+| 4 | 1212 ms | 1059 / 1192 ms | 3.53 GiB |
+| 8 | 1187 ms | 1026 / 1109 ms | 6.46 GiB |
+
+Most of the gain comes from the second lane; three or more lanes help a
+little more, within run-to-run noise. Lanes are not capped below
+`--parallel`: memory is already bounded by it, and extra lanes cost only
+an idle thread. The CPU path keeps the pool busy with demosaic work, so a
+second encode there mostly competes for the same workers and the best run
+did not change. `mlri` gained most here, probably because its frames spend longest
+developing, so its encodes meet the most pool contention; they no longer queue behind one another.
