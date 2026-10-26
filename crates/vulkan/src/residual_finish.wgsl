@@ -9,7 +9,6 @@ struct Params { width:u32,height:u32,red_x:u32,red_y:u32,
 @group(0) @binding(4) var<storage,read_write> scratch:array<vec4<f32>>;
 @group(0) @binding(7) var<storage,read_write> output:array<f32>;
 @group(0) @binding(8) var<uniform> params:Params;
-// PAIRED_ARITHMETIC
 fn reflect(i:i32,n:u32)->i32 {
     let period=2*(i32(n)-1);
     let k=abs(i)%period;
@@ -97,13 +96,9 @@ fn residual(p:vec2<i32>)->f32 {
     let p=vec2<i32>(id.xy); let i=index(p);
     var v=mosaic[i];
     if(channel(p)!=params.color) {
-        var sum=vec2(0.0);
-
-            let axial=residual(p-vec2(1,0))+residual(p+vec2(1,0))+residual(p-vec2(0,1))+residual(p+vec2(0,1));
-            let diagonal=residual(p-vec2(1,1))+residual(p+vec2(1,-1))+residual(p+vec2(-1,1))+residual(p+vec2(1,1));
-            sum=vec2(axial/2.0+diagonal/4.0,0.0);
-
-        v=pair_add(vec2(estimates[i].y,0.0),sum).x;
+        let axial=residual(p-vec2(1,0))+residual(p+vec2(1,0))+residual(p-vec2(0,1))+residual(p+vec2(0,1));
+        let diagonal=residual(p-vec2(1,1))+residual(p+vec2(1,-1))+residual(p+vec2(-1,1))+residual(p+vec2(1,1));
+        v=estimates[i].y+(axial/2.0+diagonal/4.0);
     }
     output[i]=v;
 }
