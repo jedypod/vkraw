@@ -299,9 +299,7 @@ impl super::VulkanBackend {
             let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
             (held.retained(), bytes)
         };
-        let limit = self
-            .memory_limit
-            .unwrap_or_else(|| self.memory.limit(self.memory_policy, retained, true));
+        let limit = self.memory.limit(self.memory_policy, retained, false);
         self.make_room(state, super::Retained::Laplacian, bytes, limit);
         // The pool leaves the device state while it is used.
         let mut pool = state.borrow_mut().laplacian.take();

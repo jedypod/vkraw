@@ -6,6 +6,7 @@ use std::{
 };
 use vkraw_core::memory::{FALLBACK_BYTES, MemoryPolicy, headroom};
 
+/// When telemetry was read, and the reading as (usable, total) bytes.
 type Sample = Option<(Instant, Option<(usize, usize)>)>;
 pub(crate) struct DeviceMemory {
     nvml: Option<Nvml>,
@@ -34,7 +35,11 @@ impl DeviceMemory {
             sampled: Mutex::new(None),
         }
     }
-    fn available(&self, refresh: bool) -> Option<(usize, usize)> {
+    /// Usable bytes are the free memory plus the bytes this backend retained
+    /// when it was read. Retaining or releasing storage moves both equally, so
+    /// a reading cached for 100 ms stays valid while the retained storage
+    /// changes; `refresh` reads again regardless.
+    fn available(&self, retained: usize, refresh: bool) -> Option<(usize, usize)> {
         let mut sampled = self.sampled.lock().ok()?;
         if !refresh
             && let Some((when, value)) = *sampled
@@ -55,7 +60,7 @@ impl DeviceMemory {
                 );
                 result = Some(result.map_or(item, |old| (old.0.min(item.0), old.1.min(item.1))));
             }
-            result
+            result.map(|(free, total)| (free.saturating_add(retained), total))
         })();
         *sampled = Some((Instant::now(), value));
         value
@@ -63,14 +68,13 @@ impl DeviceMemory {
     pub fn limit(&self, policy: MemoryPolicy, retained: usize, refresh: bool) -> usize {
         match policy {
             MemoryPolicy::Fixed(bytes) => bytes,
-            MemoryPolicy::Auto => auto_limit(self.available(refresh), retained),
+            MemoryPolicy::Auto => auto_limit(self.available(retained, refresh)),
         }
     }
 }
-fn auto_limit(telemetry: Option<(usize, usize)>, retained: usize) -> usize {
-    telemetry.map_or(FALLBACK_BYTES, |(free, total)| {
-        free.saturating_add(retained)
-            .saturating_sub(total - headroom(total, 10))
+fn auto_limit(telemetry: Option<(usize, usize)>) -> usize {
+    telemetry.map_or(FALLBACK_BYTES, |(usable, total)| {
+        usable.saturating_sub(total - headroom(total, 10))
     })
 }
 #[cfg(test)]
@@ -78,10 +82,9 @@ mod tests {
     use super::*;
     #[test]
     fn pressure_cache_and_missing_telemetry() {
-        assert_eq!(auto_limit(None, usize::MAX), FALLBACK_BYTES);
-        assert_eq!(auto_limit(Some((600, 1000)), 0), 500);
-        assert_eq!(auto_limit(Some((100, 1000)), 500), 500);
-        assert_eq!(auto_limit(Some((0, 1000)), 0), 0);
+        assert_eq!(auto_limit(None), FALLBACK_BYTES);
+        assert_eq!(auto_limit(Some((600, 1000))), 500);
+        assert_eq!(auto_limit(Some((0, 1000))), 0);
     }
 }
 

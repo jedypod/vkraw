@@ -143,7 +143,6 @@ pub struct VulkanBackend {
     retained: AtomicUsize,
     adapter_name: String,
     profiling: bool,
-    memory_limit: Option<usize>,
     memory_policy: vkraw_core::memory::MemoryPolicy,
     memory: memory::DeviceMemory,
     profile_frame: Mutex<Option<profile::Frame>>,
@@ -152,18 +151,14 @@ pub struct VulkanBackend {
 impl VulkanBackend {
     /// Cap device buffers/readback separately from full-frame host storage.
     /// The scheduler's common tiling layer adapts frames to this limit.
-    pub fn with_memory_limit(mut self, bytes: usize) -> Result<Self> {
-        ensure!(bytes > 0, "GPU memory limit must be positive");
-        self.memory_limit = Some(bytes);
-        self.memory_policy = vkraw_core::memory::MemoryPolicy::Fixed(bytes);
-        Ok(self)
+    pub fn with_memory_limit(self, bytes: usize) -> Result<Self> {
+        self.with_memory_policy(vkraw_core::memory::MemoryPolicy::Fixed(bytes))
     }
     pub fn with_memory_policy(mut self, policy: vkraw_core::memory::MemoryPolicy) -> Result<Self> {
         if let vkraw_core::memory::MemoryPolicy::Fixed(bytes) = policy {
-            return self.with_memory_limit(bytes);
+            ensure!(bytes > 0, "GPU memory limit must be positive");
         }
         self.memory_policy = policy;
-        self.memory_limit = None;
         Ok(self)
     }
 
@@ -273,7 +268,6 @@ impl VulkanBackend {
             memory_policy: Default::default(),
             adapter_name: info.name,
             profiling,
-            memory_limit: None,
             profile_frame: Mutex::new(None),
             last_profile: Mutex::new(None),
         })
@@ -402,11 +396,9 @@ impl VulkanBackend {
     /// Take a fresh device memory sample, so the next plan sees the free
     /// memory measured now rather than a cached reading.
     fn refresh_memory(&self) {
-        if self.memory_limit.is_none() {
-            let _ = self
-                .memory
-                .limit(self.memory_policy, self.retained_bytes(), true);
-        }
+        let _ = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), true);
     }
     fn retained_bytes(&self) -> usize {
         self.retained.load(Ordering::Relaxed)
@@ -489,9 +481,7 @@ impl VulkanBackend {
         let bytes = self.validate_algorithm_size(size, algorithm)?;
         let retained = state.borrow().retained();
         let required = device_working_bytes(size, algorithm, self.profiling)?;
-        let limit = self
-            .memory_limit
-            .unwrap_or_else(|| self.memory.limit(self.memory_policy, retained, true));
+        let limit = self.memory.limit(self.memory_policy, retained, false);
         if required > limit {
             return Err(memory::AdmissionError(required, limit).into());
         }
@@ -947,10 +937,9 @@ impl ComputeBackend for VulkanBackend {
         );
         self.validate_algorithm_size(size, algorithm)?;
         {
-            let limit = self.memory_limit.unwrap_or_else(|| {
-                self.memory
-                    .limit(self.memory_policy, self.retained_bytes(), false)
-            });
+            let limit = self
+                .memory
+                .limit(self.memory_policy, self.retained_bytes(), false);
             let bytes = device_working_bytes(size, algorithm, self.profiling)?;
             if bytes > limit {
                 return Err(memory::AdmissionError(bytes, limit).into());

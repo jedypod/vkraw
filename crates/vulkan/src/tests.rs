@@ -6,6 +6,7 @@ use vkraw_core::{
     develop::DevelopOptions,
     encoding::ExrSettings,
     image::{BayerPattern, CfaKind},
+    memory::MemoryPolicy,
     scheduling,
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
@@ -432,14 +433,14 @@ fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
                     .unwrap(),
                     curve,
                 );
-                auto.gpu.as_mut().unwrap().memory_limit = None;
+                auto.gpu.as_mut().unwrap().memory_policy = MemoryPolicy::Auto;
                 let expected = auto
                     .gpu
                     .as_ref()
                     .unwrap()
                     .demosaic(algorithm, &input)
                     .unwrap();
-                auto.gpu.as_mut().unwrap().memory_limit = Some(cap);
+                auto.gpu.as_mut().unwrap().memory_policy = MemoryPolicy::Fixed(cap);
                 assert!(
                     auto.gpu
                         .as_ref()
@@ -473,7 +474,7 @@ fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
         }
     }
     // A cap below even a useful halo still permits bounded CPU fallback.
-    auto.gpu.as_mut().unwrap().memory_limit = Some(1);
+    auto.gpu.as_mut().unwrap().memory_policy = MemoryPolicy::Fixed(1);
     let size = Size::new(5, 5).unwrap();
     let input = CfaImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
     let limited = MemoryLimitedBackend::new(&auto, 1024 * 1024);
