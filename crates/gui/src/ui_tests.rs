@@ -323,6 +323,65 @@ fn typing_an_output_folder_sets_it_and_clearing_unsets_it() {
     );
 }
 
+/// Import batches with injected sensor kinds, as the import thread reports
+/// them, and the demosaic algorithm setting that follows.
+#[test]
+fn imports_point_the_demosaic_algorithm_at_their_sensors() {
+    use vkraw_app::{import::ImportEvent, queue::Candidate};
+    use vkraw_core::image::CfaKind::{self, Bayer, XTrans};
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let import = |h: &mut Harness<'static, VKrawApp>, frames: &[(&str, CfaKind)]| {
+        let app = h.state_mut();
+        app.session_dirty = false;
+        let batch = frames
+            .iter()
+            .map(|&(name, cfa)| Candidate {
+                path: PathBuf::from(format!("/sensors/{name}")),
+                located: PathBuf::from(format!("/sensors/{name}")),
+                cfa: Some(cfa),
+            })
+            .collect();
+        app.scan_tx
+            .send((false, ImportEvent::Frames(batch)))
+            .unwrap();
+        let finished = ImportEvent::Finished(Default::default());
+        app.scan_tx.send((false, finished)).unwrap();
+        h.step();
+    };
+    let algorithm = |h: &Harness<'static, VKrawApp>| {
+        let app = h.state();
+        let effective = app.effective.as_ref().ok().unwrap();
+        assert_eq!(effective.develop.algorithm.name(), app.settings.algorithm);
+        app.settings.algorithm.clone()
+    };
+    let logged = |h: &Harness<'static, VKrawApp>, text: &str| {
+        h.state().log.iter().filter(|e| e.text == text).count()
+    };
+    assert_eq!(algorithm(&h), "dmod");
+    // Mixed: DMODX cannot develop the Bayer frame, so DMOD stays.
+    import(&mut h, &[("a.RAF", XTrans), ("b.DNG", Bayer)]);
+    assert_eq!(algorithm(&h), "dmod");
+    let bayer = h.state().queue.find(Path::new("/sensors/b.DNG")).unwrap();
+    h.state_mut().queue.remove(&[bayer]);
+    import(&mut h, &[("c.RAF", XTrans), ("d.RAF", XTrans)]);
+    assert_eq!(algorithm(&h), "dmodx");
+    assert!(h.state().session_dirty);
+    let to_dmodx = "Demosaic algorithm set to DMODX for X-Trans frames";
+    assert_eq!(logged(&h, to_dmodx), 1);
+    // Further X-Trans frames change nothing; a Bayer one returns to DMOD.
+    import(&mut h, &[("e.RAF", XTrans)]);
+    assert_eq!(logged(&h, to_dmodx), 1);
+    import(&mut h, &[("f.DNG", Bayer)]);
+    assert_eq!(algorithm(&h), "dmod");
+    assert_eq!(
+        logged(&h, "Demosaic algorithm set to DMOD for Bayer frames"),
+        1
+    );
+}
+
 /// Main-window frame time with a 10,000-frame queue (synthetic paths, no
 /// files). Run with `cargo test --release -p vkraw-gui -- --ignored --nocapture`.
 #[test]
