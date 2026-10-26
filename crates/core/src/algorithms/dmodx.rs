@@ -36,16 +36,19 @@
 //! the remodulated chroma and green = L − 2·C1/9. Its candidate is the colour
 //! difference m − G it implies, with the 3x3 variation of that as roughness.
 //!
+//! The multi-carrier candidate costs about two thirds of the time; the `hq`
+//! setting (on by default) can leave it out, five candidates in the blend.
+//!
 //! Chroma: R − G and B − G are exact at their own photosites. Elsewhere each
 //! is the blend of the four sides' one-sided estimates with the green's own
 //! weights, so it follows the direction the green chose; the share of the
-//! weight the two extra candidates took goes to the isotropic normalised
+//! weight the extra candidates took goes to the isotropic normalised
 //! triangle fill (radius 2) of the exact differences. The result is smoothed
 //! by the 3x3 triangle against the demodulation leak (exact differences kept),
 //! and R = G + (R − G), B = G + (B − G); measured samples are kept.
 //!
-//! Passes, each over the rows of the padded mosaic in parallel: (1) the
-//! carrier energies, horizontally smoothed, one plane per carrier; (2) the
+//! Passes, each over the rows of the padded mosaic in parallel (1 and 2 with
+//! `hq` only): (1) the carrier energies, horizontally smoothed, one plane per carrier; (2) the
 //! FDC-X colour difference (vertical energy smoothing, weights, remodulation;
 //! the demodulated rows are recomputed rather than stored); (3) the four 1-D
 //! and (4) the two 2-D Δ planes; (5) the blend: green, the sides' directional
@@ -57,14 +60,13 @@
 //! mirrored indices (so the padded mosaic has the same layout) and every
 //! plane is computed on the padded domain with plain mirroring at its edges.
 //! [`PAD`] ≥ [`HALO`], so no output pixel sees those edges: the result is that
-//! of the mosaic extended to infinity by phase-preserving reflection. (The
-//! reference pads by 18, below its reach of 21, so its outermost three pixels
-//! differ from these semantics by a few 1e-7.)
+//! of the mosaic extended to infinity by phase-preserving reflection, as in
+//! the reference, which pads by its reach.
 //!
 //! Memory: twelve float32 planes of the padded domain at the peak (the blend:
-//! mosaic, six Δ, the FDC-X difference and four outputs).
+//! mosaic, six Δ, the FDC-X difference and four outputs); eleven without FDC-X.
 use crate::{
-    backend::{DemosaicAlgorithm, Descriptor},
+    backend::{Algorithm, DemosaicAlgorithm, Descriptor, Setting, SettingKind},
     image::{
         CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage, Size, XTransPattern,
         reflect, reflect_phase,
@@ -72,13 +74,16 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
-use std::f64::consts::PI;
+use std::{f64::consts::PI, sync::Arc};
 
 /// Dependency radius of an output pixel on the mosaic. FDC-X: demodulation
 /// lowpass 7 and energy smoothing 10 (17), its 3x3 variation 1 (18); hence the
 /// blend weights and green 18 (the sides reach 3 + 5 = 8, the 2-D candidate
 /// 3 + 1 = 4); the chroma fill 2 (20) and the 3x3 smoothing 1: 21.
 pub const HALO: usize = 21;
+/// Without the FDC-X candidate: the green 8 (the sides), the chroma fill 2
+/// and the 3x3 smoothing 1: 11.
+pub const FAST_HALO: usize = 11;
 /// Transient bytes per pixel of the padded domain, (w + 48)(h + 48): twelve
 /// float32 planes at the peak.
 pub const SCRATCH_BYTES_PER_PIXEL: usize = 48;
@@ -114,10 +119,22 @@ const RED: usize = 0;
 const GREEN: usize = 1;
 const BLUE: usize = 2;
 
-/// DMOD-X, this project's X-Trans demosaic: no settings, CPU only.
+/// DMOD-X, this project's X-Trans demosaic: CPU only.
 #[derive(Debug, Clone, Copy)]
-pub struct Dmodx;
-pub static DMODX: Dmodx = Dmodx;
+pub struct Dmodx {
+    /// The multi-carrier (FDC-X) candidate in the blend.
+    pub hq: bool,
+}
+pub static DMODX: Dmodx = Dmodx { hq: true };
+static SETTINGS: [Setting; 1] = [Setting {
+    id: "hq",
+    label: "High quality",
+    help: "The multi-carrier candidate, which removes the green/magenta moiré on fine grey detail at one third of a cycle per pixel and costs about two thirds of the method's time; off trades that for speed.",
+    kind: SettingKind::Bool,
+    default: 1.,
+    unit: "",
+    slider: None,
+}];
 impl DemosaicAlgorithm for Dmodx {
     fn name(&self) -> &'static str {
         "dmodx"
@@ -128,9 +145,21 @@ impl DemosaicAlgorithm for Dmodx {
     fn description(&self) -> &'static str {
         "Least-squares demodulation of both colour differences along rows, columns and a 7x7 window, a multi-carrier candidate against the tile's colour moiré, and DMOD's roughness blend; X-Trans sensors only."
     }
+    fn settings(&self) -> &'static [Setting] {
+        &SETTINGS
+    }
+    fn setting_values(&self) -> Vec<f64> {
+        vec![f64::from(u8::from(self.hq))]
+    }
+    fn configure(&self, values: &[f64]) -> Result<Algorithm> {
+        crate::backend::check_settings(&SETTINGS, values)?;
+        Ok(Arc::new(Dmodx {
+            hq: values[0] != 0.,
+        }))
+    }
     fn descriptor(&self) -> Descriptor {
         Descriptor {
-            halo: Some(HALO),
+            halo: Some(if self.hq { HALO } else { FAST_HALO }),
             // Twelve planes of the padded domain: 48 B per padded pixel, which
             // the halo makes a little more per pixel of a small tile.
             scratch_bytes_per_pixel: SCRATCH_BYTES_PER_PIXEL + 16,
@@ -142,14 +171,15 @@ impl DemosaicAlgorithm for Dmodx {
     }
     fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>> {
         match input.pattern {
-            CfaPattern::XTrans(pattern) => run(&input.plane, pattern),
+            CfaPattern::XTrans(pattern) => run(&input.plane, pattern, self.hq),
             CfaPattern::Bayer(_) => bail!("dmodx needs an X-Trans sensor"),
         }
     }
 }
 
-/// Demosaic an X-Trans mosaic whose origin has layout `pattern`.
-pub fn run(mosaic: &Plane, pattern: XTransPattern) -> Result<RgbImage<Interpolation>> {
+/// Demosaic an X-Trans mosaic whose origin has layout `pattern`, with the
+/// FDC-X candidate when `hq`.
+pub fn run(mosaic: &Plane, pattern: XTransPattern, hq: bool) -> Result<RgbImage<Interpolation>> {
     let size = mosaic.size();
     ensure!(
         size.width >= PERIOD && size.height >= PERIOD,
@@ -157,10 +187,10 @@ pub fn run(mosaic: &Plane, pattern: XTransPattern) -> Result<RgbImage<Interpolat
     );
     let t = Tables::new(pattern)?;
     let m = pad_mosaic(mosaic);
-    let dfd = fdc_difference(&m, &t);
+    let dfd = hq.then(|| fdc_difference(&m, &t));
     let lines = demodulate_lines(&m, &t);
     let window = demodulate_window(&m, &t);
-    let [green, dr, db, share] = blend(&m, &t, &lines, &window, &dfd);
+    let [green, dr, db, share] = blend(&m, &t, &lines, &window, dfd.as_ref());
     drop((lines, window, dfd));
     let differences = chroma_differences(&m, &t, &green, [&dr, &db], &share);
     drop((dr, db, share));
@@ -703,11 +733,17 @@ fn variation(rows: &[Vec<f32>; 3], x: usize) -> f32 {
     total / 2.
 }
 
-/// The roughness blend of the six green candidates (sides N, S, W, E, the
-/// 2-D window, FDC-X) with w ∝ ((z_min + ε)/(z + ε))², normalised. Returns the
-/// green (measured at green sites), the sides' weighted R − G and B − G and
-/// the sides' share of the weight.
-fn blend(m: &Grid, t: &Tables, lines: &[Grid; 4], window: &[Grid; 2], dfd: &Grid) -> [Grid; 4] {
+/// The roughness blend of the green candidates (sides N, S, W, E, the 2-D
+/// window, FDC-X when `dfd` is given) with w ∝ ((z_min + ε)/(z + ε))²,
+/// normalised. Returns the green (measured at green sites), the sides'
+/// weighted R − G and B − G and the sides' share of the weight.
+fn blend(
+    m: &Grid,
+    t: &Tables,
+    lines: &[Grid; 4],
+    window: &[Grid; 2],
+    dfd: Option<&Grid>,
+) -> [Grid; 4] {
     let [dr_h, db_h, dr_v, db_v] = lines;
     let reach = SPAN + 1;
     grids(m.width, m.height, |y, [green, dr, db, share]| {
@@ -719,7 +755,7 @@ fn blend(m: &Grid, t: &Tables, lines: &[Grid; 4], window: &[Grid; 2], dfd: &Grid
                 .collect::<Vec<_>>()
         });
         let rows3 = |g: &Grid| [-1, 0, 1].map(|d| extended(g.row_at(yi + d), 1));
-        let (wr, wb, fd) = (rows3(&window[0]), rows3(&window[1]), rows3(dfd));
+        let (wr, wb, fd) = (rows3(&window[0]), rows3(&window[1]), dfd.map(rows3));
         let channels = t.channels(y);
         let pixels = green
             .iter_mut()
@@ -750,22 +786,30 @@ fn blend(m: &Grid, t: &Tables, lines: &[Grid; 4], window: &[Grid; 2], dfd: &Grid
             }
             est[4] = [wr[1][x + 1], wb[1][x + 1]];
             z[4] = Z2D * (variation(&wr, x) + variation(&wb, x));
-            est[5] = [fd[1][x + 1]; 2];
-            z[5] = ZFDC * variation(&fd, x);
+            let n = match &fd {
+                Some(fd) => {
+                    est[5] = [fd[1][x + 1]; 2];
+                    z[5] = ZFDC * variation(fd, x);
+                    6
+                }
+                None => 5,
+            };
+            let (est, z) = (&est[..n], &z[..n]);
             let zmin = z.iter().copied().fold(f32::INFINITY, f32::min);
-            let mut w = z.map(|z| {
+            let mut w = [0f32; 6];
+            for (w, z) in w.iter_mut().zip(z) {
                 let ratio = (zmin + EPS) / (z + EPS);
-                ratio * ratio
-            });
+                *w = ratio * ratio;
+            }
             let total: f32 = w.iter().sum();
             w.iter_mut().for_each(|w| *w /= total);
             *green = if channel == GREEN {
                 mv
             } else {
-                w.iter().zip(&est).map(|(w, e)| w * (mv - e[own])).sum()
+                w.iter().zip(est).map(|(w, e)| w * (mv - e[own])).sum()
             };
-            *dr = w[..4].iter().zip(&est).map(|(w, e)| w * e[0]).sum();
-            *db = w[..4].iter().zip(&est).map(|(w, e)| w * e[1]).sum();
+            *dr = w[..4].iter().zip(est).map(|(w, e)| w * e[0]).sum();
+            *db = w[..4].iter().zip(est).map(|(w, e)| w * e[1]).sum();
             *share = w[..4].iter().sum();
         }
     })
