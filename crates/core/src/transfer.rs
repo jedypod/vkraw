@@ -1,8 +1,5 @@
 //! Reversible demosaic-only transfers. Dispatch occurs once per buffer.
-use crate::{
-    backend::Parameter,
-    image::{CfaImage, Interpolation, Linear, RgbImage},
-};
+use crate::image::{CfaImage, Interpolation, Linear, RgbImage};
 mod formula;
 use anyhow::Result;
 use formula::{decode, encode};
@@ -13,14 +10,7 @@ pub trait DemosaicTransfer: Send + Sync {
     fn builtin(&self) -> Option<BuiltinTransfer> {
         None
     }
-    fn requirements(&self) -> crate::backend::Requirements {
-        crate::backend::Requirements {
-            radius: 0,
-            local: true,
-            scratch_bytes_per_pixel: self.scratch_bytes_per_pixel(),
-            cfa: crate::image::CfaKind::Bayer,
-        }
-    }
+
     /// Stable identifier.
     fn name(&self) -> &'static str;
     /// Short presentation name; defaults to the identifier.
@@ -32,9 +22,6 @@ pub trait DemosaicTransfer: Send + Sync {
         ""
     }
     fn revision(&self) -> u32;
-    fn parameters(&self) -> &'static [Parameter] {
-        &[]
-    }
     fn scratch_bytes_per_pixel(&self) -> usize {
         0
     }

@@ -14,7 +14,7 @@
 //! the window means need no layout tables.
 use super::HighlightReconstruction;
 use crate::{
-    backend::{ComputeBackend, Requirements},
+    backend::ComputeBackend,
     image::{CfaImage, CfaKind, Linear, Plane, Rect},
 };
 use anyhow::{Result, ensure};
@@ -118,14 +118,9 @@ impl HighlightReconstruction for GainMatch {
         settings.validate()?;
         Ok(std::sync::Arc::new(GainMatch { settings }))
     }
-    fn requirements(&self) -> Requirements {
-        Requirements {
-            radius: 1,
-            local: true,
-            // One f32 output mosaic; every estimate reads the original input.
-            scratch_bytes_per_pixel: 4,
-            cfa: CfaKind::Bayer,
-        }
+    fn scratch_bytes_per_pixel(&self) -> usize {
+        // One f32 output mosaic; every estimate reads the original input.
+        4
     }
     fn supports(&self, _: CfaKind) -> bool {
         true

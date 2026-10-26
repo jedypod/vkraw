@@ -42,7 +42,7 @@ impl DemosaicAlgorithm for Mono {
     }
 }
 
-/// A highlight method with the default requirements: Bayer sensors only.
+/// A highlight method with the default support: Bayer sensors only.
 struct BayerOnly;
 impl highlight::HighlightReconstruction for BayerOnly {
     fn name(&self) -> &'static str {
@@ -155,12 +155,14 @@ fn an_xtrans_algorithm_takes_the_post_filter_and_bayer_only_highlights_are_off()
     let frame = develop::develop_cpu(raw::load(&path).unwrap(), &options).unwrap();
     assert_eq!(
         frame.metadata["highlight"],
-        "off (bayer-only needs a Bayer sensor)"
+        "off (bayer-only does not support X-Trans sensors)"
     );
     assert_eq!(frame.highlight_time, None);
     assert_eq!(
         frame.warnings,
-        ["highlight reconstruction is off for X-Trans frames: bayer-only needs a Bayer sensor"]
+        [
+            "highlight reconstruction is off for X-Trans frames: bayer-only does not support X-Trans sensors"
+        ]
     );
     assert!(matches!(frame.pixels, DevelopedPixels::Rgb(_)));
     // Highlights already off: nothing is substituted or reported.

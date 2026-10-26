@@ -19,7 +19,7 @@
 //! blend (see [`xtrans`]).
 use super::HighlightReconstruction;
 use crate::{
-    backend::{ComputeBackend, Requirements},
+    backend::ComputeBackend,
     image::{self, CfaImage, CfaKind, Linear},
     laplacian::{self, Hierarchy, Row, SLOTS},
 };
@@ -272,17 +272,12 @@ impl HighlightReconstruction for Rhi {
     fn supports(&self, kind: CfaKind) -> bool {
         matches!(kind, CfaKind::Bayer | CfaKind::XTrans)
     }
-    fn requirements(&self) -> Requirements {
+    fn scratch_bytes_per_pixel(&self) -> usize {
+        // Fallback for size-only callers. Live scheduler scans decoded
+        // samples and uses scratch_bytes() instead of this dense allowance.
         // Compact graphs are image-wide. Never tile: a crop changes their
         // boundary conditions, global initialization and capped solution.
-        Requirements {
-            radius: 0,
-            local: false,
-            // Fallback for size-only callers. Live scheduler scans decoded
-            // samples and uses scratch_bytes() instead of this dense allowance.
-            scratch_bytes_per_pixel: 192,
-            cfa: CfaKind::Bayer,
-        }
+        192
     }
     fn apply_cfa(
         &self,

@@ -1164,7 +1164,7 @@ impl AutoBackend {
                 eprintln!("Vulkan {route} failed ({error:#}); using CPU");
                 break;
             }
-            if whole && algorithm.tiling_radius().is_some() {
+            if whole && algorithm.descriptor().halo.is_some() {
                 gpu.refresh_memory();
                 let plan = gpu.working_bytes(size, algorithm).and_then(|limit| {
                     MemoryLimitedBackend::new(gpu, limit).retry_plan(size, algorithm, curve)
@@ -1295,7 +1295,7 @@ impl ComputeBackend for AutoBackend {
                 // Let the minimum useful source tile take the ordinary CPU
                 // fallback path if even its halo cannot fit this device.
                 Err(_)
-                    if algorithm.tiling_radius().is_some_and(|radius| {
+                    if algorithm.descriptor().halo.is_some_and(|radius| {
                         size.width <= radius.saturating_mul(2).saturating_add(1)
                             && size.height <= radius.saturating_mul(2).saturating_add(1)
                     }) =>
@@ -1447,7 +1447,7 @@ mod tests {
         ];
         for (name, halo, bytes) in expected {
             let algorithm = vkraw_core::algorithms::lookup(name).unwrap();
-            assert_eq!(algorithm.tiling_radius(), Some(halo), "{name}");
+            assert_eq!(algorithm.descriptor().halo, Some(halo), "{name}");
             for ((w, h), (cpu, device, frame)) in sizes.into_iter().zip(bytes) {
                 let size = Size::new(w, h).unwrap();
                 assert_eq!(

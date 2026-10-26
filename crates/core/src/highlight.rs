@@ -1,6 +1,6 @@
 //! Extensible highlight reconstruction on the linear mosaic, before demosaic.
 use crate::{
-    backend::{ComputeBackend, Parameter, Requirements, Setting},
+    backend::{ComputeBackend, Setting},
     image::{CfaImage, CfaKind, Linear, Rect},
 };
 use anyhow::Result;
@@ -39,20 +39,14 @@ pub trait HighlightReconstruction: Send + Sync {
     fn uses_clipping(&self) -> bool {
         true
     }
-    fn parameters(&self) -> &'static [Parameter] {
-        &[]
-    }
-    fn requirements(&self) -> Requirements {
-        Requirements {
-            radius: 0,
-            local: true,
-            scratch_bytes_per_pixel: 0,
-            cfa: CfaKind::Bayer,
-        }
+    /// Host scratch per photosite that admission reserves for
+    /// [`Self::apply_cfa`] before the frame is decoded.
+    fn scratch_bytes_per_pixel(&self) -> usize {
+        0
     }
     /// Whether the linear CFA stage can run on a `kind` sensor.
     fn supports(&self, kind: CfaKind) -> bool {
-        self.requirements().cfa == kind
+        kind == CfaKind::Bayer
     }
     /// The linear CFA stage, before the demosaic transfer. `area` is the
     /// sensor's active area: photosites outside it are not image and must not

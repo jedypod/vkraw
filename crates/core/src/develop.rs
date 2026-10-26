@@ -583,9 +583,9 @@ pub(crate) fn develop_prepared(
     let mut warnings = Vec::new();
     let highlight_name = if configured.highlight_unsupported(kind) {
         let reason = format!(
-            "{} needs a {} sensor",
+            "{} does not support {} sensors",
             configured.highlight.name(),
-            configured.highlight.requirements().cfa.name()
+            kind.name()
         );
         warnings.push(format!(
             "highlight reconstruction is off for {} frames: {reason}",

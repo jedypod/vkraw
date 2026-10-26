@@ -1,30 +1,18 @@
 //! Kiku, Monno, Tanaka & Okutomi, ICIP 2013, DOI 10.1109/ICIP.2013.6738475.
-//! Ported from Jed Smith's demosaic-rs ri.rs. Reference defaults, no clamps.
+//! Ported from Jed Smith's demosaic-rs ri.rs. Reference defaults, no clamps:
+//! sigma=1, gradius=5, radius=5.
 use super::{
     mlri_residual::{self, Direction},
     ri_filter::rect_guided_filter,
 };
 use crate::{
-    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout, Parameter},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
     image::{CfaImage, CfaKind, Interpolation, RgbImage},
 };
 use anyhow::Result;
 pub struct Ri;
 pub static RI: Ri = Ri;
-const PARAMETERS: [Parameter; 3] = [
-    Parameter {
-        name: "sigma",
-        default: 1.,
-    },
-    Parameter {
-        name: "gradius",
-        default: 5.,
-    },
-    Parameter {
-        name: "radius",
-        default: 5.,
-    },
-];
+
 impl DemosaicAlgorithm for Ri {
     fn name(&self) -> &'static str {
         "ri"
@@ -35,9 +23,7 @@ impl DemosaicAlgorithm for Ri {
     fn description(&self) -> &'static str {
         "Residual interpolation guided by tentative estimates and local gradients."
     }
-    fn parameters(&self) -> &'static [Parameter] {
-        &PARAMETERS
-    }
+
     fn descriptor(&self) -> Descriptor {
         Descriptor {
             halo: Some(28),

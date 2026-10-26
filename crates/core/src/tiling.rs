@@ -391,7 +391,7 @@ impl<'a> MemoryLimitedBackend<'a> {
         algorithm: &dyn DemosaicAlgorithm,
         output: TileOutput,
     ) -> Result<Option<Plan>> {
-        let Some(halo) = algorithm.tiling_radius() else {
+        let Some(halo) = algorithm.descriptor().halo else {
             return Ok(None);
         };
         let model = self.inner.tile_cost();
@@ -446,7 +446,8 @@ impl<'a> MemoryLimitedBackend<'a> {
         max_side: usize,
     ) -> Result<Plan> {
         let halo = algorithm
-            .tiling_radius()
+            .descriptor()
+            .halo
             .with_context(|| format!("{} has no validated tiling support", algorithm.name()))?;
         let model = self.inner.tile_cost();
         let host = size
@@ -822,7 +823,7 @@ impl MemoryLimitedBackend<'_> {
                 Ok(rgb) => return Ok(rgb),
                 Err(error)
                     if self.inner.is_memory_error(&error)
-                        && algorithm.tiling_radius().is_some() =>
+                        && algorithm.descriptor().halo.is_some() =>
                 {
                     self.inner.release_workspace();
                     let Ok(smaller) =
@@ -927,7 +928,7 @@ mod geometry_tests {
         let old = TileLayout::new(
             size,
             Size::new(2048, 2048).unwrap(),
-            WIDE.tiling_radius().unwrap(),
+            WIDE.descriptor().halo.unwrap(),
         )
         .unwrap();
         assert!(layout.processed_pixels() < old.processed_pixels());

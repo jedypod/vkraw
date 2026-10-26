@@ -433,7 +433,7 @@ fn host_bytes(
             if scratch.is_some() {
                 0
             } else {
-                options.highlight.requirements().scratch_bytes_per_pixel
+                options.highlight.scratch_bytes_per_pixel()
             },
             if options.highlight.uses_clipping() {
                 crate::highlight::clipping::SCRATCH_BYTES

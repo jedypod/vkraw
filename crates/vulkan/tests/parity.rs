@@ -188,7 +188,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                     let layout = vkraw_core::tiling::TileLayout::new(
                         size,
                         Size::new(79, 77).unwrap(),
-                        algorithm.tiling_radius().unwrap(),
+                        algorithm.descriptor().halo.unwrap(),
                     )
                     .unwrap();
                     let tiled = layout
