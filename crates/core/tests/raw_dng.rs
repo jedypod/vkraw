@@ -2,12 +2,12 @@
 //! Exercises linearization, odd sensor size, active-area CFA origin, repeating
 //! black levels, black deltas, as-shot neutral, crop and EXIF orientation.
 use vkraw_core::{
-    image::{BayerPattern, OrientOptions, Orientation, Rect, Size},
+    image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size, XTransPattern},
     raw,
 };
 #[path = "../../../tests/support/dng.rs"]
 mod dng;
-use dng::{fixture, fixture_with_orientation};
+use dng::{fixture, fixture_with_cfa, fixture_with_orientation};
 fn sensor_layout(path: &std::path::Path) -> raw::RawFrame {
     let ignore = OrientOptions {
         ignore_metadata: true,
@@ -226,5 +226,66 @@ fn rgb(
     match &frame.pixels {
         vkraw_core::develop::DevelopedPixels::Rgb(rgb) => rgb,
         _ => panic!("expected RGB"),
+    }
+}
+
+#[test]
+fn xtrans_dng_loads_its_6x6_pattern_normalized_and_oriented() {
+    const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
+    let tile: Vec<u8> = FUJI
+        .bytes()
+        .map(|b| match b {
+            b'R' => 0,
+            b'G' => 1,
+            _ => 2,
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xtrans.DNG");
+    std::fs::write(&path, fixture_with_cfa(13, 11, [0, 0], [12, 10], 6, &tile)).unwrap();
+    let sensor = sensor_layout(&path);
+    // The DNG pattern is relative to the active-area origin, (1, 1). rawler
+    // re-anchors it at the sensor origin by shifting it forwards rather than
+    // back, which only Bayer's period 2 cannot tell apart, so this checks the
+    // tile up to a translation.
+    let fuji = CfaPattern::XTrans(XTransPattern::from_name(FUJI).unwrap());
+    assert!((0..36).any(|i| sensor.mosaic.pattern.shifted(i % 6, i / 6) == fuji));
+    // Repeating 2x2 black levels anchored at the active area; no deltas.
+    let black = |x: usize, y: usize| [64., 65., 66., 67.][((y - 1) % 2) * 2 + (x - 1) % 2];
+    let scale = 8191. - 67.;
+    let mut clipping = [f32::INFINITY; 3];
+    for y in 1..11 {
+        for x in 1..13 {
+            let decoded = ((16 + ((y * 13 + x) % 25) * 211) / 100 * 200) as f32;
+            let expected = (decoded - black(x, y)) / scale;
+            let sample = sensor.mosaic.samples()[y * 13 + x];
+            assert!(
+                (sample - expected).abs() < 1e-7,
+                "({x},{y}): {sample} vs {expected}"
+            );
+            let c = sensor.mosaic.pattern.channel(x, y);
+            clipping[c] = clipping[c].min((8191. - black(x, y)) / scale);
+        }
+    }
+    assert_eq!(sensor.clipping, clipping);
+    let frame = raw::load(&path).unwrap();
+    let (o, size) = (Orientation(6), Size::new(13, 11).unwrap());
+    assert_eq!(
+        frame.mosaic.pattern,
+        sensor.mosaic.pattern.oriented(o, size)
+    );
+    let out = o.output_size(size);
+    for y in 0..out.height {
+        for x in 0..out.width {
+            let (sx, sy) = o.source_pixel(x, y, size);
+            assert_eq!(
+                frame.mosaic.samples()[y * out.width + x],
+                sensor.mosaic.samples()[sy * 13 + sx]
+            );
+            assert_eq!(
+                frame.mosaic.pattern.channel(x, y),
+                sensor.mosaic.pattern.channel(sx, sy)
+            );
+        }
     }
 }

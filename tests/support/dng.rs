@@ -33,7 +33,22 @@ pub fn fixture_with_orientation(
     crop_size: [u32; 2],
     orientation: u16,
 ) -> Vec<u8> {
+    fixture_with_cfa(width, height, origin, crop_size, orientation, &[0, 1, 1, 2])
+}
+/// [`fixture_with_orientation`] with a square CFA `pattern` (channel indices
+/// row by row, relative to the active-area origin): 2x2 Bayer or 6x6 X-Trans.
+pub fn fixture_with_cfa(
+    width: u32,
+    height: u32,
+    origin: [u32; 2],
+    crop_size: [u32; 2],
+    orientation: u16,
+    pattern: &[u8],
+) -> Vec<u8> {
     assert!(width > 1 && height > 1);
+    let dim = (1..=6)
+        .find(|d| d * d == pattern.len())
+        .expect("square CFA") as u16;
     let delta_h = if width == 5 {
         rationals(&[(0, 4), (1, 4), (-1, 4), (2, 4)])
     } else {
@@ -59,8 +74,8 @@ pub fn fixture_with_orientation(
         (277, 3, 1, words(&[1])),
         (278, 4, 1, longs(&[height])),
         (279, 4, 1, longs(&[2 * width * height])),
-        (33421, 3, 2, words(&[2, 2])),
-        (33422, 1, 4, vec![0, 1, 1, 2]),
+        (33421, 3, 2, words(&[dim, dim])),
+        (33422, 1, pattern.len() as u32, pattern.to_vec()),
         (33434, 5, 1, rationals(&[(1, 200)])),
         (33437, 5, 1, rationals(&[(28, 10)])),
         (34855, 3, 1, words(&[400])),
