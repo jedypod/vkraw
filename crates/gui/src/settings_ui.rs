@@ -218,19 +218,12 @@ impl SettingsView {
                         .clicked()
                     {
                         let defaults = Settings::default();
-                        for d in app
-                            .settings_view
-                            .descriptors
-                            .iter()
-                            .filter(|d| d.group == group)
-                        {
+                        for d in descriptors.iter().filter(|d| d.group == group) {
                             if let Some(v) = defaults.get(&app.registries, &d.id) {
-                                let _ = app.settings.set(&app.registries, &d.id, v);
+                                set(app, &d.id, v);
                             }
-                            app.field_errors.remove(&d.id);
                         }
                         app.settings_view.reset_text();
-                        app.settings_changed();
                     }
                 });
             }
@@ -605,15 +598,12 @@ fn list(
     if edit.changed {
         app.settings_view.text.insert(id.to_owned(), text.clone());
         match schema::parse_list(&text, count) {
-            Ok(values) => {
-                let _ = app.settings.set(&app.registries, id, Value::Floats(values));
-                app.field_errors.remove(id);
-            }
+            Ok(values) => set(app, id, Value::Floats(values)),
             Err(message) => {
                 app.field_errors.insert(id.to_owned(), message);
+                app.settings_changed();
             }
         }
-        app.settings_changed();
     }
     if response.lost_focus() && !app.field_errors.contains_key(id) {
         app.settings_view.text.remove(id);
@@ -627,16 +617,16 @@ fn reset_field(app: &mut VKrawApp, field: &str) {
         .iter()
         .find(|d| d.id == field)
         .map(|d| d.default.clone());
-    if let Some(default) = default {
-        let _ = app.settings.set(&app.registries, field, default);
-    }
     let prefix = format!("{field}#");
     app.settings_view
         .text
         .retain(|k, _| k != field && !k.starts_with(&prefix));
     app.field_errors
         .retain(|k, _| k != field && !k.starts_with(&prefix));
-    app.settings_changed();
+    match default {
+        Some(default) => set(app, field, default),
+        None => app.settings_changed(),
+    }
 }
 fn size(
     app: &mut VKrawApp,
@@ -665,16 +655,14 @@ fn size(
             Ok(0) => {
                 app.field_errors
                     .insert(id.to_owned(), "size must be positive".into());
+                app.settings_changed();
             }
-            Ok(n) => {
-                let _ = app.settings.set(&app.registries, id, make(Some(n as u64)));
-                app.field_errors.remove(id);
-            }
+            Ok(n) => set(app, id, make(Some(n as u64))),
             Err(e) => {
                 app.field_errors.insert(id.to_owned(), format!("{e:#}"));
+                app.settings_changed();
             }
         }
-        app.settings_changed();
     }
     if response.lost_focus() && !app.field_errors.contains_key(id) {
         app.settings_view.text.remove(id);

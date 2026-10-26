@@ -933,11 +933,20 @@ impl VKrawApp {
 
     // ---- session -------------------------------------------------------
     fn restore_session(&mut self) {
-        let Some(path) = &self.session_path else {
+        let Some(path) = self.session_path.clone() else {
             return;
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // No session yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.info(
+                    Level::Warning,
+                    format!("Session {} could not be read: {e}", path.display()),
+                );
+                return;
+            }
         };
         match persist::parse_session(&text, &self.registries) {
             Ok(loaded) => {
@@ -974,7 +983,7 @@ impl VKrawApp {
             ),
         }
     }
-    fn session_text(&self) -> Option<String> {
+    fn session_text(&self) -> anyhow::Result<String> {
         let viewer = self.viewer.lock().unwrap();
         let expanded: Vec<NodeKey> = self.queue_view.expanded.iter().cloned().collect();
         persist::session_text(&persist::SessionRef {
@@ -987,7 +996,6 @@ impl VKrawApp {
             viewer_open: viewer.state.open,
             removed: &self.removed,
         })
-        .ok()
     }
     /// Changes whenever the saved session would.
     fn session_version(&self) -> SessionVersion {
@@ -1013,11 +1021,19 @@ impl VKrawApp {
         if self.saved.as_ref() == Some(&version) {
             return;
         }
-        let (Some(path), Some(text)) = (self.session_path.clone(), self.session_text()) else {
+        let Some(path) = self.session_path.clone() else {
             return;
         };
+        // A failure is reported once per change, not on every attempt.
         self.saved = Some(version);
         self.last_save = Instant::now();
+        let text = match self.session_text() {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("session autosave failed: {e:#}");
+                return;
+            }
+        };
         self.saving = Some(std::thread::spawn(move || {
             if let Err(e) = persist::write_atomic(&path, &text) {
                 eprintln!("session autosave failed: {e:#}");
@@ -1060,7 +1076,6 @@ impl VKrawApp {
             },
             Request::SaveSession => match self
                 .session_text()
-                .ok_or_else(|| anyhow::anyhow!("session could not be serialized"))
                 .and_then(|text| persist::write_atomic(&paths[0].with_extension("toml"), &text))
             {
                 Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
@@ -1182,8 +1197,12 @@ impl eframe::App for VKrawApp {
     }
     fn on_exit(&mut self) {
         self.coordinator.shutdown();
-        if let (Some(path), Some(text)) = (self.session_path.clone(), self.session_text()) {
-            let _ = persist::write_atomic(&path, &text);
+        if let Some(path) = &self.session_path
+            && let Err(e) = self
+                .session_text()
+                .and_then(|text| persist::write_atomic(path, &text))
+        {
+            eprintln!("session not saved on exit: {e:#}");
         }
     }
 }
