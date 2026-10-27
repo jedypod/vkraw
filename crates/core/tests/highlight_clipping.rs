@@ -45,11 +45,13 @@ fn detects_independent_plateaus_in_every_bayer_phase_without_modifying_samples()
 
 #[test]
 fn dark_flat_ramp_and_isolated_defects_fall_back_exactly() {
-    let cases: [fn(usize, usize) -> f32; 6] = [
+    let cases: [fn(usize, usize) -> f32; 7] = [
         |x, y| 0.02 + 0.002 * noise(x, y),
         |_, _| 0.99,
         |_, _| 1.3,
         ramp,
+        // Clipping exactly at the declared level needs no estimate.
+        |x, y| ramp(x, y).min(1.),
         |x, y| if x % 8 == 2 && y % 8 == 2 { 1.3 } else { 0.02 },
         |x, y| {
             if x > 256 {
@@ -153,5 +155,21 @@ fn references_remain_in_camera_units_with_nonuniform_fallback() {
     assert_eq!(result.changed, [true; 3]);
     for (level, declared) in result.levels.into_iter().zip(fallback) {
         assert!((level - declared * 1.3).abs() < 0.001);
+    }
+}
+
+#[test]
+fn small_raises_and_plateaus_just_above_the_search_floor_are_found() {
+    // Canon frames clip 1.6% above their declared level; 1.008 lies a few
+    // bins above the search floor, so its shoulder extends under the floor.
+    for level in [1.016, 1.008] {
+        for pattern in BayerPattern::ALL {
+            let raw = image(pattern, |x, y| ramp(x, y).min(level));
+            let result = clipping::estimate(&raw, Rect::full(raw.size()), [1.; 3]).unwrap();
+            assert_eq!(result.changed, [true; 3], "{level} {pattern:?}: {result:?}");
+            for v in result.levels {
+                assert!((v - level).abs() < 0.001, "{result:?}");
+            }
+        }
     }
 }

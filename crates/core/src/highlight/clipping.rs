@@ -7,9 +7,14 @@
 use crate::image::{CfaImage, CfaKind, Linear, Rect};
 use anyhow::{Result, ensure};
 
-const BINS: usize = 2048;
-const LOWER: f32 = 1.02;
+/// Plateau bins from `LOWER` to `UPPER`, after `SHOULDER` bins below `LOWER`:
+/// a plateau just above `LOWER` still has its full shoulder.
+const PLATEAU_BINS: usize = 2048;
+const SHOULDER: usize = 16;
+const BINS: usize = SHOULDER + PLATEAU_BINS;
+const LOWER: f32 = 1.005;
 const UPPER: f32 = 2.;
+const SCALE: f32 = PLATEAU_BINS as f32 / (UPPER - LOWER);
 const STEP: usize = 8;
 const BAND: usize = 4;
 const FLAT_RANGE: f32 = 0.003;
@@ -105,6 +110,11 @@ pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> R
                     let ratio = value / reference;
                     if ratio < LOWER {
                         below[phase] += 1;
+                        // Shoulder only: no plateau is searched below LOWER.
+                        let under = ((LOWER - ratio) * SCALE).ceil() as usize;
+                        if under <= SHOULDER {
+                            histogram[phase * BINS + SHOULDER - under].count += 1;
+                        }
                         continue;
                     }
                     eligible[phase] += 1;
@@ -112,7 +122,7 @@ pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> R
                         overflow[phase] += 1;
                         continue;
                     }
-                    let index = ((ratio - LOWER) * (BINS as f32 / (UPPER - LOWER))) as usize;
+                    let index = SHOULDER + ((ratio - LOWER) * SCALE) as usize;
                     let bin = &mut histogram[phase * BINS + index.min(BINS - 1)];
                     bin.count += 1;
                     let mut min = value;
@@ -168,9 +178,13 @@ pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> R
 
 fn plateau(histogram: &[Bin], eligible: u32, overflow: u32) -> Option<Plateau> {
     // Sliding window avoids a phase-dependent decision at histogram bin edges.
-    let mut count: u32 = histogram[..=2 * BAND].iter().map(|b| b.flat).sum();
-    let (mut best, mut center) = (count, BAND);
-    for i in BAND + 1..BINS - BAND {
+    let first = SHOULDER + BAND;
+    let mut count: u32 = histogram[SHOULDER..=first + BAND]
+        .iter()
+        .map(|b| b.flat)
+        .sum();
+    let (mut best, mut center) = (count, first);
+    for i in first + 1..BINS - BAND {
         count += histogram[i + BAND].flat;
         count -= histogram[i - BAND - 1].flat;
         if count > best {
@@ -188,10 +202,7 @@ fn plateau(histogram: &[Bin], eligible: u32, overflow: u32) -> Option<Plateau> {
     let near: u32 = histogram[hi..tail_end].iter().map(|b| b.count).sum();
     let above: u32 = histogram[tail_end..].iter().map(|b| b.count).sum::<u32>() + overflow;
     let flat_above: u32 = histogram[hi..].iter().map(|b| b.flat).sum();
-    let shoulder: u32 = histogram[lo.saturating_sub(16)..lo]
-        .iter()
-        .map(|b| b.count)
-        .sum();
+    let shoulder: u32 = histogram[lo - SHOULDER..lo].iter().map(|b| b.count).sum();
     if best < MIN_SUPPORT
         || total < 2 * MIN_SUPPORT
         || best < total / 2

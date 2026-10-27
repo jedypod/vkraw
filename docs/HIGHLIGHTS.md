@@ -88,12 +88,16 @@ to divide the export by the lowest estimated reference.
 The conservative v1 detector only **raises** normalization-derived references.
 It samples all four Bayer phases every eight sensor pixels and checks 3x3
 same-phase neighborhoods (a five-pixel sensor footprint). Candidate samples
-must lie between 1.02 and 2 times their declared reference. A nine-bin window
-in each 2048-bin histogram must contain at least 64 samples and 32 spatially
-flat patches, with at least half its samples supported by flat patches. A
-patch is flat when its range is at most 0.003 times the declared reference.
-The cluster must dominate the nearby lower shoulder, with at least four
-shoulder samples and 32 samples below the candidate search range.
+must lie between 1.005 and 2 times their declared reference: on 49 clipped
+Bayer frames, sensors clip either exactly at the declared level (within 0.01%)
+or at least 1.45% above it (several Canon bodies clip at about 1.016). A
+nine-bin window in each 2048-bin histogram must contain at least 64 samples and
+32 spatially flat patches, with at least half its samples supported by flat
+patches. A patch is flat when its range is at most 0.003 times the declared
+reference. The cluster must dominate the nearby lower shoulder, the 16 bins
+below it (which may reach under 1.005, so a plateau near the floor is judged
+like any other), with at least four shoulder samples and 32 samples below the
+candidate search range.
 The cluster must also contain at least 2% of samples in/above the search range
 and at least four times the nearby shoulder population.
 
