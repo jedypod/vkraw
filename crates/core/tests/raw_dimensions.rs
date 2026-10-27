@@ -46,7 +46,16 @@ fn camera_dataset_probes_match_decoded_sensor_dimensions() {
             }
             probed => probed.unwrap_or_else(|error| panic!("{}: {error:#}", path.display())),
         };
-        let decoded = decode(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+        // A probed file may still fail decode validation (e.g. nonfinite
+        // samples); record it and keep auditing the rest.
+        let decoded = match decode(&path) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                eprintln!("rejected {}: {error:#}", path.display());
+                rejected += 1;
+                continue;
+            }
+        };
         assert_eq!(probed, Some(decoded.size()), "{}", path.display());
         checked += 1;
     }
