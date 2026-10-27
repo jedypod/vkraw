@@ -171,7 +171,7 @@ fn sequence_detection_and_bypass_export_identical_frames_with_original_names() {
     let d = tempfile::tempdir().unwrap();
     let source = d.path().join("take");
     std::fs::create_dir(&source).unwrap();
-    let names = ["clip_000001", "clip_3", "clip_000010"];
+    let names = ["clip_000001", "clip_2", "clip_000003"];
     for name in names {
         std::fs::write(
             source.join(format!("{name}.DNG")),

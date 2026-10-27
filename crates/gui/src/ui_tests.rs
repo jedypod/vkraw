@@ -235,7 +235,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     let root = d.path().join("sequence");
     let out = d.path().join("out");
     std::fs::create_dir(&root).unwrap();
-    for name in ["take_000001.DNG", "take_3.DNG", "take_000010.DNG"] {
+    for name in ["take_000001.DNG", "take_3.DNG", "take_000004.DNG", "take_5.DNG"] {
         std::fs::write(root.join(name), dng::fixture_with_size(40, 30)).unwrap();
     }
     let Some(mut h) = harness(&out) else {
@@ -244,7 +244,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     h.state_mut().set_detect_sequences(true);
     add(&mut h, vec![root]);
     until(&mut h, "sequence import", |a| {
-        !a.scanning() && a.queue.len() == 3
+        !a.scanning() && a.queue.len() == 4
     });
     let group = h.state().queue.sequences()[0].clone();
     let key = NodeKey::Sequence(group.key.clone());
@@ -260,7 +260,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     assert!(h.state().queue_view.selected.contains(&key));
     assert_eq!(
         h.state().queue_view.selected_frames(&h.state().queue).len(),
-        3
+        4
     );
     let slider = h.get_by_label("Sequence frame").rect();
     let [left, _, right, bottom] = viewer(h.state()).last_layout.unwrap().0;
@@ -291,7 +291,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     assert!(h.state().queue_view.selected.contains(&key));
     assert_eq!(
         h.state().queue_view.selected_frames(&h.state().queue).len(),
-        3
+        4
     );
     {
         let viewer = viewer(h.state());
@@ -304,7 +304,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     h.step();
     assert_eq!(
         h.state().queue_view.selected_frames(&h.state().queue).len(),
-        3,
+        4,
         "fully filtered sequence selections retain every member"
     );
     h.state_mut().queue_view.filter.text.clear();
@@ -318,7 +318,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     assert!(viewer(h.state()).sequence.is_none());
     assert_eq!(
         h.state().queue_view.selected_frames(&h.state().queue).len(),
-        3
+        4
     );
     assert_eq!(revision(h.state()), first);
     h.get_by_label("Detect image sequences").click_accesskit();
@@ -329,8 +329,8 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         a.run.as_ref().is_some_and(|r| r.finished.is_some())
     });
     let run = h.state().run.as_ref().unwrap();
-    assert_eq!((run.submitted, run.succeeded, run.failed), (3, 3, 0));
-    for stem in ["take_000001", "take_3", "take_000010"] {
+    assert_eq!((run.submitted, run.succeeded, run.failed), (4, 4, 0));
+    for stem in ["take_000001", "take_3", "take_000004", "take_5"] {
         assert!(out.join("sequence").join(format!("{stem}.exr")).is_file());
     }
 }

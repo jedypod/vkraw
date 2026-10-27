@@ -778,8 +778,8 @@ mod tests {
         q.add_root("/shoot".into(), "shoot".into());
         let ids: Vec<_> = [
             "/shoot/take_0001.dng",
-            "/shoot/take_9.DNG",
-            "/shoot/take_010.dng",
+            "/shoot/take_2.DNG",
+            "/shoot/take_003.dng",
         ]
         .map(|p| match q.add(candidate(p)) {
             Added::New(id) => id,
@@ -793,7 +793,7 @@ mod tests {
         assert_eq!(group.frames, ids);
         assert_eq!(group.children.len(), 3);
         let filtered = q.tree(&Filter {
-            text: "010".into(),
+            text: "003".into(),
             statuses: None,
         });
         let group = &filtered[0].children[0];

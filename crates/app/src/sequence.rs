@@ -38,6 +38,9 @@ impl<T> Sequence<T> {
         )
     }
 }
+/// The fraction of a group's numbered range that must be present for it to
+/// be a sequence.
+pub const MIN_FILL: f64 = 0.8;
 /// Split the final maximal run of ASCII decimal digits, retaining native names.
 pub fn parse(path: &Path) -> Option<(Key, u64, usize)> {
     let (prefix, digits) = split_stem(path.file_stem()?)?;
@@ -80,8 +83,10 @@ fn split_stem(stem: &OsStr) -> Option<(OsString, String)> {
     let digits = String::from_utf16(&units[start..]).ok()?;
     Some((OsString::from_wide(&units[..start]), digits))
 }
-/// Require two members and unique numbers; ambiguous aliases stay ordinary files.
-/// Sort numbers numerically, ignoring padding differences and retaining gaps.
+/// Require two members, unique numbers and at least [`MIN_FILL`] of the
+/// numbered range present; ambiguous aliases and sparsely numbered stills stay
+/// ordinary files. Sort numbers numerically, ignoring padding differences and
+/// retaining gaps.
 pub fn detect<'a, T: Copy>(inputs: impl IntoIterator<Item = (T, &'a Path)>) -> Vec<Sequence<T>> {
     let mut groups: BTreeMap<Key, Vec<Member<T>>> = BTreeMap::new();
     for (id, path) in inputs {
@@ -101,6 +106,10 @@ pub fn detect<'a, T: Copy>(inputs: impl IntoIterator<Item = (T, &'a Path)>) -> V
             }
             members.sort_by_key(|m| m.number);
             if members.windows(2).any(|w| w[0].number == w[1].number) {
+                return None;
+            }
+            let span = members[members.len() - 1].number - members[0].number + 1;
+            if (members.len() as f64) < MIN_FILL * span as f64 {
                 return None;
             }
             Some(Sequence { key, members })
@@ -140,7 +149,9 @@ mod tests {
     fn groups_keep_gaps_and_isolate_folders_prefixes_and_extensions() {
         let paths = [
             "/a/f1.dng",
-            "/a/f0009.DNG",
+            "/a/f0002.DNG",
+            "/a/f4.dng",
+            "/a/f5.dng",
             "/b/f2.dng",
             "/a/x2.dng",
             "/a/f2.nef",
@@ -154,9 +165,24 @@ mod tests {
                 .iter()
                 .map(|m| (m.number, m.id))
                 .collect::<Vec<_>>(),
-            [(1, 0), (9, 1)]
+            [(1, 0), (2, 1), (4, 2), (5, 3)]
         );
-        assert_eq!(seqs[0].label(), "f[1-0009].dng");
+        assert_eq!(seqs[0].label(), "f[1-5].dng");
+    }
+    #[test]
+    fn sparsely_numbered_groups_stay_ordinary_files() {
+        let detect_numbers = |numbers: &[u64]| {
+            let paths: Vec<_> = numbers
+                .iter()
+                .map(|n| PathBuf::from(format!("/a/IMG_{n:04}.CR2")))
+                .collect();
+            detect(paths.iter().enumerate().map(|(i, p)| (i, p.as_path())))
+        };
+        // 4 of 5 frames: exactly the minimum fill.
+        assert_eq!(detect_numbers(&[1, 2, 3, 5]).len(), 1);
+        assert!(detect_numbers(&[1, 2, 5]).is_empty());
+        assert!(detect_numbers(&[12, 47, 103]).is_empty());
+        assert!(detect_numbers(&[1, 3]).is_empty());
     }
     #[test]
     fn duplicate_frame_numbers_leave_the_entire_group_ungrouped() {

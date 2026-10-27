@@ -85,7 +85,10 @@ form one sequence. Any separator, or none, is accepted; padding may vary.
 Different folders and extensions stay separate. Detection uses the files you
 import; opening a single numbered RAW does not import its siblings.
 
-Sequences require at least two frames. Gaps stay in one sequence. Duplicate
+Sequences require at least two frames, and at least 80% of the numbered range
+must be present: `take_1`, `take_3`, `take_4`, `take_5` is one sequence with a
+gap, while camera stills such as `IMG_0012`, `IMG_0047` and `IMG_0103` stay
+individual images. Duplicate
 numbers such as `take1.dng` and `take01.dng` make that candidate group ambiguous,
 so its files stay individual images. Numeric suffixes beyond the unsigned
 64-bit range also stay individual images.

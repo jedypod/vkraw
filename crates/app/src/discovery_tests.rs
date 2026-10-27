@@ -13,7 +13,7 @@ fn file(root: &Path, relative: &str) -> PathBuf {
 fn sequence_detection_groups_only_supplied_inputs() {
     let d = tempfile::tempdir().unwrap();
     let first = file(d.path(), "take_000001.DNG");
-    file(d.path(), "take_000003.DNG");
+    file(d.path(), "take_000002.DNG");
     let single = discover(&[first]).unwrap();
     assert_eq!(
         single.len(),
@@ -34,7 +34,7 @@ fn sequence_detection_groups_only_supplied_inputs() {
             .iter()
             .map(|m| m.number)
             .collect::<Vec<_>>(),
-        [1, 3]
+        [1, 2]
     );
 }
 #[cfg(unix)]
