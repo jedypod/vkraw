@@ -72,7 +72,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("vkraw")
             .with_app_id("vkraw")
-            .with_inner_size([1280., 820.])
+            .with_inner_size([1440., 960.])
             .with_min_inner_size([760., 480.])
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,

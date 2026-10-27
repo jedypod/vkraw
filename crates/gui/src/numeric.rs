@@ -1,4 +1,5 @@
-//! Numeric entry fields: typed text plus keyboard and pointer stepping.
+//! Numeric entry fields: typed text plus keyboard and pointer stepping; and
+//! the application's sliders.
 //!
 //! Up/Down step the digit at the text cursor (the digit after the cursor):
 //! with `0.01` and the cursor before `1`, Up gives `0.02`. At the end of a
@@ -7,6 +8,11 @@
 //! same digit. Alt+drag steps the digit under the pointer where the drag
 //! started, right or up to increase. Ctrl+click asks the caller to reset.
 use eframe::egui::{self, Key, Modifiers, Ui};
+
+/// Slider handle width relative to its height.
+const HANDLE_ASPECT: f32 = 0.35;
+/// Even slider ticks, as fractions of the track.
+pub const TICKS: [f32; 5] = [0., 0.25, 0.5, 0.75, 1.];
 
 /// Pixels of horizontal drag per step.
 const DRAG_STEP: f32 = 6.;
@@ -202,6 +208,43 @@ fn step_at_cursor(ui: &Ui, text: &mut String, id: egui::Id, steps: i32) -> bool 
         )));
     state.store(ui.ctx(), id);
     true
+}
+
+/// Add a slider with a thin handle outlined in dark, and dark ticks hanging
+/// from the rail at `ticks` (fractions of the track, left to right).
+pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>, ticks: &[f32]) -> egui::Response {
+    ui.scope(|ui| {
+        let outline = egui::Stroke::new(1_f32, egui::Color32::from_black_alpha(180));
+        let widgets = &mut ui.visuals_mut().widgets;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            // Without a shown value the stroke only outlines the handle.
+            state.fg_stroke = outline;
+        }
+        // Reserved so the ticks are painted beneath the rail and handle.
+        let ticks_shape = ui.painter().add(egui::Shape::Noop);
+        let response = ui.add(slider.handle_shape(egui::style::HandleShape::Rect {
+            aspect_ratio: HANDLE_ASPECT,
+        }));
+        // The handle's centre travels the rect less its half width, which
+        // egui takes as the rect's height / 2.5 times the aspect ratio.
+        let rect = response.rect;
+        let inset = rect.height() / 2.5 * HANDLE_ASPECT;
+        // From inside the rail to just below it, so each tick joins the rail.
+        let rail = ui.spacing().slider_rail_height / 2.;
+        let (top, bottom) = (rect.center().y, rect.center().y + rail + 3.);
+        let lines = ticks.iter().map(|t| {
+            let x = rect.left() + inset + t * (rect.width() - 2. * inset);
+            egui::Shape::line_segment([egui::pos2(x, top), egui::pos2(x, bottom)], outline)
+        });
+        ui.painter()
+            .set(ticks_shape, egui::Shape::Vec(lines.collect()));
+        response
+    })
+    .inner
 }
 
 #[cfg(test)]

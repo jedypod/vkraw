@@ -1,4 +1,4 @@
-//! The main window: queue, settings, output planning and batch status.
+//! The main window: viewer, queue, settings, output planning and batch status.
 use crate::{
     dialogs::{Dialogs, Request},
     queue_ui::QueueView,
@@ -181,6 +181,10 @@ pub struct VKrawApp {
     pub(crate) pending_view: Option<PathBuf>,
     /// The viewer frame the queue selection was last matched to.
     synced_target: Option<FrameId>,
+    /// The docked viewer's area in the last frame; its keys take precedence there.
+    pub(crate) docked_viewer: Option<egui::Rect>,
+    /// The frame last viewed in each sequence, to return to it.
+    clip_frames: HashMap<vkraw_app::sequence::Key, FrameId>,
 }
 
 impl VKrawApp {
@@ -253,6 +257,8 @@ impl VKrawApp {
             last_directory: None,
             pending_view: None,
             synced_target: None,
+            docked_viewer: None,
+            clip_frames: HashMap::new(),
         };
         app.restore_session();
         app.saved = Some(app.session_version());
@@ -286,9 +292,6 @@ impl VKrawApp {
         });
         if self.log.len() > LOG_LIMIT {
             self.log.drain(..LOG_DROP);
-        }
-        if level == Level::Error {
-            self.show_log = true;
         }
     }
 
@@ -452,6 +455,8 @@ impl VKrawApp {
         None
     }
     pub fn submit(&mut self, kind: RunKind, frames: Vec<FrameId>) {
+        // The log reports the run, or why it was not submitted.
+        self.show_log = true;
         let Some(directory) = self.output_directory.clone() else {
             return;
         };
@@ -791,27 +796,52 @@ impl VKrawApp {
     pub fn open_viewer(&mut self, frame: FrameId, ctx: &egui::Context) {
         let target = self.view_target(frame);
         let mut viewer = self.viewer.lock().unwrap();
-        let was_open = viewer.state.open;
-        viewer.state.open = true;
+        let floating = viewer.floating;
         let sequence = self.queue.sequence_for(frame).cloned();
         viewer.set_target(target, sequence);
         drop(viewer);
-        if was_open {
+        if floating {
             ctx.send_viewport_cmd_to(viewer_ui::id(), egui::ViewportCommand::Focus);
         }
     }
-    /// Show the previous or next frame in the queue's listed order, moving
-    /// into the next folder after a folder's last frame. Selection follows.
-    fn step_viewer(&mut self, current: FrameId, step: i32) {
+    /// Step within the viewed frame's sequence, stopping at its ends.
+    fn step_frame(&mut self, current: FrameId, step: i32) {
+        let Some(sequence) = self.queue.sequence_for(current) else {
+            return;
+        };
+        let members = &sequence.members;
+        let Some(index) = members.iter().position(|m| m.id == current) else {
+            return;
+        };
+        let next = (index as i64 + step as i64).clamp(0, members.len() as i64 - 1) as usize;
+        if next != index {
+            let frame = members[next].id;
+            self.queue_view.navigate(&self.queue, frame);
+        }
+    }
+    /// Show the previous or next clip (a sequence, or a frame outside one) in
+    /// the queue's listed order; a sequence opens at the frame last viewed.
+    fn step_clip(&mut self, current: FrameId, step: i32) {
         let order = self.queue_view.frame_order();
+        let clip = |f: FrameId| self.queue.sequence_for(f).map(|s| &s.key);
+        let starts: Vec<usize> = (0..order.len())
+            .filter(|&i| i == 0 || clip(order[i]).is_none() || clip(order[i]) != clip(order[i - 1]))
+            .collect();
         let Some(index) = order.iter().position(|f| *f == current) else {
             return;
         };
-        let next = (index as i64 + step as i64).clamp(0, order.len() as i64 - 1) as usize;
-        if next != index {
-            let frame = order[next];
-            self.queue_view.navigate(&self.queue, frame);
+        let here = starts.partition_point(|&start| start <= index) - 1;
+        let there = (here as i64 + step as i64).clamp(0, starts.len() as i64 - 1) as usize;
+        if there == here {
+            return;
         }
+        let first = order[starts[there]];
+        let frame = clip(first)
+            .and_then(|key| self.clip_frames.get(key))
+            .copied()
+            .filter(|f| clip(*f).is_some() && clip(*f) == clip(first))
+            .unwrap_or(first);
+        self.queue_view.navigate(&self.queue, frame);
     }
     fn view_target(&self, frame: FrameId) -> Option<ViewTarget> {
         let f = self.queue.frame(frame)?;
@@ -852,6 +882,9 @@ impl VKrawApp {
         viewer.sequence = target
             .and_then(|frame| self.queue.sequence_for(frame))
             .cloned();
+        if let (Some(frame), Some(sequence)) = (target, &viewer.sequence) {
+            self.clip_frames.insert(sequence.key.clone(), frame);
+        }
         if target == self.synced_target {
             return;
         }
@@ -895,19 +928,15 @@ impl VKrawApp {
         }
     }
     fn viewer_commands(&mut self, ctx: &egui::Context) {
-        let (requested, step, current, drops, closed) = {
+        let (requested, step, clip_step, current, drops) = {
             let mut viewer = self.viewer.lock().unwrap();
             let current = viewer.state.target().map(|t| t.frame);
-            let closed = std::mem::take(&mut viewer.close_requested);
-            if closed {
-                viewer.state.close();
-            }
             (
                 viewer.requested_frame.take(),
                 std::mem::take(&mut viewer.step),
+                std::mem::take(&mut viewer.clip_step),
                 current,
                 std::mem::take(&mut viewer.drops),
-                closed,
             )
         };
         if let Some(frame) = requested
@@ -915,22 +944,12 @@ impl VKrawApp {
         {
             self.queue_view.navigate(&self.queue, frame);
         }
-        if let Some(current) = current
-            && step != 0
-        {
-            self.step_viewer(current, step);
-        }
-        if closed {
-            // Release the live preview and pending work; an explicit snapshot stays.
-            self.coordinator.cancel_preview();
-            if let Some(render) = self.render_state.as_ref()
-                && let Some(r) = render
-                    .renderer
-                    .write()
-                    .callback_resources
-                    .get_mut::<ImageRenderer>()
-            {
-                r.clear();
+        if let Some(current) = current {
+            if step != 0 {
+                self.step_frame(current, step);
+            }
+            if clip_step != 0 {
+                self.step_clip(current, clip_step);
             }
         }
         if !drops.is_empty() {
@@ -1148,26 +1167,35 @@ impl eframe::App for VKrawApp {
             self.import(ctx, dropped, ImportSource::Paths);
         }
 
-        self.toolbar(ctx);
         self.status_strip(ctx);
-        if self.show_log {
-            self.log_panel(ctx);
+        // Read once: a toggle during this frame applies from the next.
+        let (floating, full_frame) = {
+            let viewer = self.viewer.lock().unwrap();
+            (viewer.floating, viewer.full_frame)
+        };
+        if floating {
+            self.docked_viewer = None;
+            if self.show_log {
+                self.log_panel(ctx);
+            }
+            egui::CentralPanel::default().show(ctx, |ui| self.workspace(ui));
+        } else {
+            if !full_frame {
+                if self.show_log {
+                    self.log_panel(ctx);
+                }
+                egui::TopBottomPanel::bottom("workspace")
+                    .resizable(true)
+                    .default_height(360.)
+                    .min_height(160.)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| self.workspace(ui));
+            }
+            let panel = egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| self.viewer_area(ui, false));
+            self.docked_viewer = Some(panel.inner);
         }
-        egui::SidePanel::right("settings")
-            .resizable(true)
-            .default_width(430.)
-            .min_width(340.)
-            .show(ctx, |ui| SettingsView::show(self, ui));
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::TopBottomPanel::bottom("output")
-                .resizable(true)
-                .frame(
-                    egui::Frame::side_top_panel(&ctx.style())
-                        .fill(ctx.style().visuals.faint_bg_color),
-                )
-                .show_inside(ui, |ui| SettingsView::output_pane(self, ui));
-            QueueView::show(self, ui);
-        });
         self.windows(ctx);
         self.drop_overlay(ctx);
 
@@ -1179,16 +1207,26 @@ impl eframe::App for VKrawApp {
             self.queue_view.select_frame(frame);
             self.open_viewer(frame, ctx);
         }
-        let viewer_open = {
+        {
             let shared = self.viewer.clone();
             let mut viewer = shared.lock().unwrap();
             self.follow_selection(&mut viewer);
             self.update_preview(ctx, &mut viewer);
-            viewer.state.open
-        };
+        }
         self.update_plan();
-        if viewer_open {
-            viewer_ui::show(ctx, self.viewer.clone());
+        if floating {
+            self.floating_viewer(ctx);
+        }
+        {
+            // The viewer was drawn before the main window's state changed
+            // this frame, and its own requests are handled in the next.
+            let mut viewer = self.viewer.lock().unwrap();
+            if viewer_ui::changed(&mut viewer)
+                || viewer_ui::pending(&viewer)
+                || (viewer.floating, viewer.full_frame) != (floating, full_frame)
+            {
+                ctx.request_repaint();
+            }
         }
         self.close_requests(ctx);
         self.autosave();
@@ -1254,8 +1292,9 @@ impl VKrawApp {
             });
         }
     }
-    fn toolbar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        egui::TopBottomPanel::top("toolbar").show_inside(ui, |ui| {
             ui.add_space(4.);
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -1356,30 +1395,6 @@ impl VKrawApp {
                 ui.separator();
                 ui.label(format!("{} frames queued", self.queue.len()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button("☰ Menu", |ui| {
-                        if ui.button("Save processing preset…").clicked() {
-                            self.dialogs.open(ctx, Request::SavePreset, None, Some("preset.toml".into()));
-                            ui.close();
-                        }
-                        if ui.button("Load processing preset…").clicked() {
-                            self.dialogs.open(ctx, Request::LoadPreset, None, None);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Save session as…").clicked() {
-                            self.dialogs.open(ctx, Request::SaveSession, None, Some("session.toml".into()));
-                            ui.close();
-                        }
-                        if ui.button("Open session…").clicked() {
-                            self.dialogs.open(ctx, Request::OpenSession, None, None);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("About and diagnostics").clicked() {
-                            self.about = true;
-                            ui.close();
-                        }
-                    });
                     if ui
                         .selectable_label(self.show_log, "📋 Log")
                         .on_hover_text("Errors, warnings, per-frame timings and run summaries")
@@ -1390,6 +1405,36 @@ impl VKrawApp {
                 });
             });
             ui.add_space(2.);
+        });
+    }
+    /// Presets, sessions and diagnostics.
+    pub(crate) fn menu(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        ui.menu_button("☰ Menu", |ui| {
+            if ui.button("Save processing preset…").clicked() {
+                self.dialogs
+                    .open(ctx, Request::SavePreset, None, Some("preset.toml".into()));
+                ui.close();
+            }
+            if ui.button("Load processing preset…").clicked() {
+                self.dialogs.open(ctx, Request::LoadPreset, None, None);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Save session as…").clicked() {
+                self.dialogs
+                    .open(ctx, Request::SaveSession, None, Some("session.toml".into()));
+                ui.close();
+            }
+            if ui.button("Open session…").clicked() {
+                self.dialogs.open(ctx, Request::OpenSession, None, None);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("About and diagnostics").clicked() {
+                self.about = true;
+                ui.close();
+            }
         });
     }
     fn status_strip(&mut self, ctx: &egui::Context) {
@@ -1481,6 +1526,17 @@ impl VKrawApp {
                     ))
                     .on_hover_text("Admission reservations, including the viewer's retained float image");
                 }
+                let backend = self
+                    .viewer
+                    .lock()
+                    .unwrap()
+                    .displayed_image()
+                    .map(|i| i.backend.to_string());
+                if let Some(backend) = backend {
+                    ui.separator();
+                    ui.label(format!("Preview: {backend}"))
+                        .on_hover_text("Where the viewer's image was developed");
+                }
             });
         });
     }
@@ -1532,6 +1588,63 @@ impl VKrawApp {
                         }
                     });
             });
+    }
+    /// The toolbar and queue, with the output settings to their right.
+    fn workspace(&mut self, ui: &mut egui::Ui) {
+        let style = ui.style().clone();
+        egui::SidePanel::right("output")
+            .resizable(true)
+            .default_width(430.)
+            .min_width(300.)
+            .frame(egui::Frame::side_top_panel(&style).fill(style.visuals.faint_bg_color))
+            .show_inside(ui, |ui| SettingsView::output_settings(self, ui));
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            self.toolbar(ui);
+            QueueView::show(self, ui);
+        });
+    }
+    /// The viewer with the settings to its right; returns the viewer's area.
+    fn viewer_area(&mut self, ui: &mut egui::Ui, native: bool) -> egui::Rect {
+        if !self.viewer.lock().unwrap().full_frame {
+            egui::SidePanel::right("settings")
+                .resizable(true)
+                .default_width(430.)
+                .min_width(340.)
+                .show_inside(ui, |ui| SettingsView::show(self, ui));
+        }
+        let viewer = self.viewer.clone();
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show_inside(ui, |ui| {
+                viewer_ui::view(ui, &mut viewer.lock().unwrap(), native)
+            })
+            .response
+            .rect
+    }
+    /// The floating viewer and settings; drawn with the main window, since
+    /// the settings edit its state.
+    fn floating_viewer(&mut self, ctx: &egui::Context) {
+        let builder = viewer_ui::builder(ctx, &mut self.viewer.lock().unwrap());
+        ctx.show_viewport_immediate(viewer_ui::id(), builder, |ctx, class| {
+            if class == egui::ViewportClass::Embedded {
+                // Without native child windows the viewer is an inner window.
+                let mut open = true;
+                egui::Window::new("Viewer")
+                    .id(egui::Id::new("vkraw-viewer-embedded"))
+                    .open(&mut open)
+                    .default_size([1200., 640.])
+                    .show(ctx, |ui| self.viewer_area(ui, false));
+                if !open {
+                    viewer_ui::dock(&mut self.viewer.lock().unwrap());
+                }
+            } else {
+                viewer_ui::window_input(ctx, &mut self.viewer.lock().unwrap());
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| self.viewer_area(ui, true));
+                viewer_ui::drop_overlay(ctx);
+            }
+        });
     }
     fn windows(&mut self, ctx: &egui::Context) {
         if let Some(text) = &mut self.glob_entry {

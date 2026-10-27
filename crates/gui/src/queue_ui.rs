@@ -294,12 +294,15 @@ impl QueueView {
             ui.label("No queued frames match the filter. Process queue still includes every queued frame.");
             return;
         }
-        // Not while typing, and not while the pointer is over a floating
-        // window such as an embedded viewer, which has its own keys.
+        // Not while typing, and not while the pointer is over the docked
+        // viewer or a floating window such as an embedded viewer, which have
+        // their own keys.
         let over_window = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| {
-            ui.ctx()
-                .layer_id_at(p)
-                .is_some_and(|l| l.order != egui::Order::Background)
+            app.docked_viewer.is_some_and(|r| r.contains(p))
+                || ui
+                    .ctx()
+                    .layer_id_at(p)
+                    .is_some_and(|l| l.order != egui::Order::Background)
         });
         let keyboard = ui.memory(|m| m.focused().is_none()) && !over_window;
         if keyboard {

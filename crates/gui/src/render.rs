@@ -270,8 +270,9 @@ impl ImageRenderer {
     pub fn resident_bytes(&self) -> usize {
         self.tiles.values().map(|t| t.bytes).sum()
     }
-    /// Release every texture, e.g. when the viewer closes.
-    pub fn clear(&mut self) {
+    /// Release every texture.
+    #[cfg(test)]
+    fn clear(&mut self) {
         self.tiles.clear();
         self.draws.clear();
         self.image = None;

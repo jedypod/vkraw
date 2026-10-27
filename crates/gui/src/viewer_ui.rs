@@ -1,10 +1,8 @@
-//! The single viewer window: a native child viewport with a stable id.
+//! The single viewer: docked in the main window, or floating with the
+//! settings as a child viewport with a stable id.
 use crate::render::{ImageCallback, ImageRenderer, Placement, layout};
 use eframe::egui::{self, Color32, RichText, Sense, Ui, ViewportBuilder, ViewportId, pos2, vec2};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc};
 use vkraw_app::{
     coordinator::PreviewImage,
     display::{self, Channels},
@@ -26,6 +24,22 @@ const DRAG_ZOOM: f32 = 0.01;
 /// Exposure (stops) and gamma per point dragged with E or Y held.
 const DRAG_EXPOSURE: f32 = 0.02;
 const DRAG_GAMMA: f32 = 0.01;
+/// Zooms offered in the zoom menu.
+const ZOOM_PRESETS: [f32; 3] = [1., 2., 4.];
+const ZOOM_HELP: &str = "F fits the frame in the view; H fills the view with it.\n\
+1–5 zoom in to 100–500%; Alt+1–5 zoom out to 100%, 50%, 33%, 25%, 20%.\n\
++/− double or halve; the wheel zooms at the cursor.\n\
+Double-click to type a zoom.";
+/// How the frame is scaled to the view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Framing {
+    /// The whole frame shows; set for each newly targeted frame.
+    Fit,
+    /// The frame covers the view.
+    Fill,
+    /// `zoom` and `center` as the user left them.
+    Manual,
+}
 pub fn id() -> ViewportId {
     ViewportId::from_hash_of("vkraw-viewer")
 }
@@ -40,8 +54,9 @@ struct Snapshot {
 pub struct ViewerShared {
     pub state: ViewerState,
     snapshot: Option<Snapshot>,
-    /// Fit the frame to the window; set for each newly targeted frame.
-    pub fit: bool,
+    pub framing: Framing,
+    /// Zoom being typed, after a double-click on the zoom menu.
+    pub(crate) zoom_text: Option<String>,
     /// Framebuffer pixels per image pixel.
     pub zoom: f32,
     /// Image coordinate at the centre of the view.
@@ -53,9 +68,10 @@ pub struct ViewerShared {
     /// Paths dropped on the viewer, for the main window to import.
     pub drops: Vec<PathBuf>,
     pub import_note: Option<String>,
-    pub close_requested: bool,
+    /// Shown in its own window instead of docked in the main window.
+    pub floating: bool,
     pub geometry: Option<Geometry>,
-    /// Restore geometry when the window is created.
+    /// Restore geometry when the floating window is created.
     fresh: bool,
     exposure_text: String,
     gamma_text: String,
@@ -65,8 +81,12 @@ pub struct ViewerShared {
     /// The image area (framebuffer pixels: left, top, right, bottom) and
     /// placement of the last drawn frame.
     pub last_layout: Option<([f32; 4], Placement)>,
-    /// Move the viewer by this many queued frames.
+    /// Move the viewer by this many frames within its sequence.
     pub step: i32,
+    /// Move the viewer by this many clips: sequences, or frames outside one.
+    pub clip_step: i32,
+    /// Hide the main window's other panes and the settings column.
+    pub full_frame: bool,
     pub sequence: Option<Arc<Sequence<FrameId>>>,
     pub requested_frame: Option<FrameId>,
     /// The viewer is its own native window (keys apply whenever it has focus).
@@ -91,7 +111,7 @@ struct Shown {
     batch_active: bool,
     sequence: Option<vkraw_app::sequence::Key>,
     display: display::Display,
-    view: (bool, f32, [f32; 2]),
+    view: (Framing, f32, [f32; 2]),
 }
 /// Inner window sizes (points) before and as requested by a window fit.
 #[derive(Clone, Copy)]
@@ -104,7 +124,8 @@ impl ViewerShared {
         let mut shared = Self {
             state: ViewerState::default(),
             snapshot: None,
-            fit: true,
+            framing: Framing::Fit,
+            zoom_text: None,
             zoom: 1.,
             center: [0., 0.],
             processing_key: None,
@@ -113,7 +134,7 @@ impl ViewerShared {
             mode_label: String::new(),
             drops: Vec::new(),
             import_note: None,
-            close_requested: false,
+            floating: false,
             geometry: None,
             fresh: true,
             exposure_text: String::new(),
@@ -123,6 +144,8 @@ impl ViewerShared {
             render_state: None,
             last_layout: None,
             step: 0,
+            clip_step: 0,
+            full_frame: false,
             sequence: None,
             requested_frame: None,
             native: false,
@@ -131,6 +154,8 @@ impl ViewerShared {
             pending_fit: None,
             shown: None,
         };
+        // Docked, the viewer is always shown.
+        shared.state.open = true;
         shared.sync_display_text();
         shared
     }
@@ -169,8 +194,8 @@ impl ViewerShared {
                 .as_ref()
                 .zip(sequence.as_ref())
                 .is_some_and(|(a, b)| a.key == b.key);
-        if self.state.set_target(target) && !same_sequence {
-            self.fit = true;
+        if self.state.set_target(target) && !same_sequence && self.framing == Framing::Manual {
+            self.framing = Framing::Fit;
         }
         self.sequence = sequence;
     }
@@ -181,76 +206,61 @@ impl ViewerShared {
         self.gamma_error = None;
     }
 }
-/// Show (or keep showing) the viewer; call every frame while it is open.
-pub fn show(ctx: &egui::Context, shared: Arc<Mutex<ViewerShared>>) {
-    let builder = {
-        let mut s = shared.lock().unwrap();
-        let title = title(&s);
-        let mut builder = ViewportBuilder::default()
-            .with_title(&title)
-            .with_min_inner_size([420., 300.])
-            .with_drag_and_drop(true);
-        if std::mem::take(&mut s.fresh) {
-            s.shown = None;
-            match s.geometry {
-                Some(g) if g.width > 100. && g.height > 100. => {
-                    // A size saved on a larger monitor would open off-screen.
-                    let size = vec2(g.width, g.height);
-                    let size = ctx
-                        .input(|i| i.viewport().monitor_size)
-                        .map_or(size, |m| size.min(m));
-                    builder = builder.with_position(pos2(g.x, g.y)).with_inner_size(size);
-                }
-                _ => builder = builder.with_inner_size([1000., 760.]),
+/// The floating window's builder; it restores the saved geometry when the
+/// window is created.
+pub fn builder(ctx: &egui::Context, s: &mut ViewerShared) -> ViewportBuilder {
+    let mut builder = ViewportBuilder::default()
+        .with_title(title(s))
+        .with_min_inner_size([420., 300.])
+        .with_drag_and_drop(true);
+    if std::mem::take(&mut s.fresh) {
+        match s.geometry {
+            Some(g) if g.width > 100. && g.height > 100. => {
+                // A size saved on a larger monitor would open off-screen.
+                let size = vec2(g.width, g.height);
+                let size = ctx
+                    .input(|i| i.viewport().monitor_size)
+                    .map_or(size, |m| size.min(m));
+                builder = builder.with_position(pos2(g.x, g.y)).with_inner_size(size);
             }
+            _ => builder = builder.with_inner_size([1400., 800.]),
         }
-        let shown = Shown {
-            title,
-            presentation: s.state.presentation(s.processing_key),
-            settings_error: s.settings_error.clone(),
-            import_note: s.import_note.clone(),
-            batch_active: s.batch_active,
-            sequence: s.sequence.as_ref().map(|q| q.key.clone()),
-            display: s.state.display,
-            view: (s.fit, s.zoom, s.center),
-        };
-        if s.shown.as_ref() != Some(&shown) {
-            s.shown = Some(shown);
-            ctx.request_repaint_of(id());
-        }
-        builder
+    }
+    builder
+}
+/// Draw the viewer; `native` when it is its own native window.
+pub fn view(ui: &mut Ui, s: &mut ViewerShared, native: bool) {
+    s.native = native;
+    body(ui, s);
+}
+/// Requests the main window handles at the start of its next frame.
+pub fn pending(s: &ViewerShared) -> bool {
+    s.step != 0 || s.clip_step != 0 || s.requested_frame.is_some() || !s.drops.is_empty()
+}
+/// Whether what the viewer draws from main window state changed since this
+/// last returned true.
+pub fn changed(s: &mut ViewerShared) -> bool {
+    let shown = Shown {
+        title: title(s),
+        presentation: s.state.presentation(s.processing_key),
+        settings_error: s.settings_error.clone(),
+        import_note: s.import_note.clone(),
+        batch_active: s.batch_active,
+        sequence: s.sequence.as_ref().map(|q| q.key.clone()),
+        display: s.state.display,
+        view: (s.framing, s.zoom, s.center),
     };
-    ctx.show_viewport_deferred(id(), builder, move |ctx, class| {
-        let mut s = shared.lock().unwrap();
-        let saved = (s.state.display, s.geometry);
-        s.native = class != egui::ViewportClass::Embedded;
-        if class == egui::ViewportClass::Embedded {
-            // Without native child windows the viewer is an inner window.
-            let mut open = true;
-            egui::Window::new("Viewer")
-                .id(egui::Id::new("vkraw-viewer-embedded"))
-                .open(&mut open)
-                .default_size([900., 640.])
-                .show(ctx, |ui| body(ui, &mut s));
-            if !open {
-                s.close_requested = true;
-                s.fresh = true;
-            }
-        } else {
-            viewport(ctx, &mut s);
-        }
-        // Requests for the main window (queue steps, drops, display
-        // changes to save) are handled in its update, which input to this
-        // window alone does not run.
-        if s.step != 0
-            || s.requested_frame.is_some()
-            || !s.drops.is_empty()
-            || s.close_requested
-            || (s.state.display, s.geometry) != saved
-        {
-            ctx.request_repaint_of(ViewportId::ROOT);
-        }
-    });
+    if s.shown.as_ref() == Some(&shown) {
+        return false;
+    }
+    s.shown = Some(shown);
+    true
+}
+/// Return the floating viewer to the main window.
+pub fn dock(s: &mut ViewerShared) {
+    s.floating = false;
+    s.fresh = true;
+    s.pending_fit = None;
 }
 fn title(s: &ViewerShared) -> String {
     if let Some(snapshot) = s.showing_snapshot() {
@@ -285,7 +295,8 @@ fn title(s: &ViewerShared) -> String {
         target.name, s.mode_label, gamut
     )
 }
-fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
+/// Read the native floating window's close request, geometry and drops.
+pub fn window_input(ctx: &egui::Context, s: &mut ViewerShared) {
     let (close, geometry, drops) = ctx.input(|i| {
         let v = i.viewport();
         let geometry = match (v.outer_rect, v.inner_rect) {
@@ -308,8 +319,7 @@ fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
         )
     });
     if close {
-        s.close_requested = true;
-        s.fresh = true;
+        dock(s);
     }
     if geometry.is_some() && geometry != s.geometry {
         s.geometry = geometry;
@@ -319,9 +329,9 @@ fn viewport(ctx: &egui::Context, s: &mut ViewerShared) {
         s.drops.extend(drops);
         s.import_note = Some("Adding dropped items to the queue…".into());
     }
-    egui::CentralPanel::default()
-        .frame(egui::Frame::NONE)
-        .show(ctx, |ui| body(ui, s));
+}
+/// While files are dragged over the native floating window.
+pub fn drop_overlay(ctx: &egui::Context) {
     if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
         let rect = ctx.content_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -431,7 +441,7 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         .text("Sequence frame")
         .custom_formatter(|v, _| sequence.members[v.round() as usize].number.to_string());
     // The slider visits only existing frames, including across gaps.
-    let response = ui.add(slider).on_hover_text(
+    let response = crate::numeric::slider(ui, slider, &crate::numeric::TICKS).on_hover_text(
         "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. No realtime playback.",
     );
     let jump = if response.has_focus() {
@@ -457,16 +467,17 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
 fn controls(ui: &mut Ui, s: &mut ViewerShared) {
     ui.add_space(3.);
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Fit").on_hover_text("Fit to window (F)").clicked() {
-            s.fit = true;
-        }
-        if ui
-            .button("100%")
-            .on_hover_text("One image pixel per physical display pixel (1)")
-            .clicked()
-        {
-            s.fit = false;
-            s.zoom = 1.;
+        let (label, hover) = if s.floating {
+            ("Dock Viewer", "Return the viewer to the main window")
+        } else {
+            ("Float Viewer", "Show the viewer in its own window")
+        };
+        if ui.button(label).on_hover_text(hover).clicked() {
+            if s.floating {
+                dock(s);
+            } else {
+                s.floating = true;
+            }
         }
         if s.native
             && ui
@@ -480,17 +491,21 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         {
             s.resize_window = true;
         }
-        ui.label(format!("{:.0}%", s.zoom * 100.));
+        zoom_menu(ui, s);
+        ui.separator();
+        for c in Channels::ALL {
+            if ui
+                .selectable_label(s.state.display.channels == c, c.label())
+                .on_hover_text("Channel shown; a single channel is replicated to grey before exposure, tonescale and gamma")
+                .clicked()
+            {
+                s.state.display.channels = c;
+            }
+        }
         ui.separator();
         ui.label("Exposure").on_hover_text(
             "Stops applied before tonescale and gamma: X = L·2^E. Display only; exports are unchanged. Ctrl-click the slider or value to reset to 0 EV.",
         );
-        let mut e = s.state.display.exposure;
-        if exposure_slider(ui, &mut e) {
-            s.state.display.exposure = e;
-            s.exposure_text = format!("{e:+.2}");
-            s.exposure_error = None;
-        }
         let edit = crate::numeric::edit(
             ui,
             &mut s.exposure_text,
@@ -516,6 +531,12 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.exposure_text = format!("{:+.2}", s.state.display.exposure);
         }
         ui.label("EV");
+        let mut e = s.state.display.exposure;
+        if exposure_slider(ui, &mut e) {
+            s.state.display.exposure = e;
+            s.exposure_text = format!("{e:+.2}");
+            s.exposure_error = None;
+        }
         ui.separator();
         ui.checkbox(&mut s.state.display.tonescale, "tonescale")
             .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.");
@@ -523,21 +544,6 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         ui.label("Gamma").on_hover_text(
             "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
         );
-        let mut g = s.state.display.gamma;
-        let r = ui
-            .add(
-                egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX)
-                    .show_value(false),
-            )
-            .on_hover_text("Ctrl-click resets to 2.2. Hold Y and drag over the image to adjust.");
-        if crate::settings_ui::reset_click(ui, &r) {
-            s.state.display.gamma = display::GAMMA_DEFAULT;
-            s.sync_display_text();
-        } else if r.changed() {
-            s.state.display.gamma = g;
-            s.gamma_text = format!("{g:.2}");
-            s.gamma_error = None;
-        }
         let edit = crate::numeric::edit(
             ui,
             &mut s.gamma_text,
@@ -562,16 +568,22 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         if r.lost_focus() && s.gamma_error.is_none() {
             s.gamma_text = format!("{:.2}", s.state.display.gamma);
         }
-        ui.separator();
-        for c in Channels::ALL {
-            if ui
-                .selectable_label(s.state.display.channels == c, c.label())
-                .on_hover_text("Channel shown; a single channel is replicated to grey before exposure, tonescale and gamma")
-                .clicked()
-            {
-                s.state.display.channels = c;
-            }
+        let mut g = s.state.display.gamma;
+        let r = crate::numeric::slider(
+            ui,
+            egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX).show_value(false),
+            &crate::numeric::TICKS,
+        )
+        .on_hover_text("Ctrl-click resets to 2.2. Hold Y and drag over the image to adjust.");
+        if crate::settings_ui::reset_click(ui, &r) {
+            s.state.display.gamma = display::GAMMA_DEFAULT;
+            s.sync_display_text();
+        } else if r.changed() {
+            s.state.display.gamma = g;
+            s.gamma_text = format!("{g:.2}");
+            s.gamma_error = None;
         }
+        ui.separator();
         if ui
             .button("Reset display")
             .on_hover_text("Exposure 0 EV, tonescale on, gamma 2.2, RGB (Shift+R)")
@@ -590,6 +602,89 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
     }
     ui.add_space(2.);
+}
+/// The zoom: a menu of framings and preset zooms that shows the current zoom;
+/// a double-click types one instead.
+fn zoom_menu(ui: &mut Ui, s: &mut ViewerShared) {
+    let id = egui::Id::new("vkraw-viewer-zoom");
+    if let Some(text) = &mut s.zoom_text {
+        let zoom = parse_zoom(text);
+        let color = zoom.is_err().then(|| ui.visuals().error_fg_color);
+        let r = ui
+            .add(
+                egui::TextEdit::singleline(text)
+                    .id(id)
+                    .desired_width(64.)
+                    .text_color_opt(color),
+            )
+            .on_hover_text(match &zoom {
+                Ok(_) => "Enter applies; Escape cancels".to_owned(),
+                Err(e) => e.clone(),
+            });
+        // Focused once it exists; losing focus later ends the entry.
+        if !r.has_focus() && !r.lost_focus() && ui.memory(|m| m.focused().is_none()) {
+            r.request_focus();
+        }
+        if r.lost_focus() {
+            match zoom {
+                Ok(zoom) if ui.input(|i| i.key_pressed(egui::Key::Enter)) => {
+                    s.framing = Framing::Manual;
+                    s.zoom = zoom;
+                    s.zoom_text = None;
+                }
+                // Enter on an invalid zoom keeps it for correction.
+                Err(_) if ui.input(|i| i.key_pressed(egui::Key::Enter)) => r.request_focus(),
+                _ => s.zoom_text = None,
+            }
+        }
+        return;
+    }
+    let percent = format!("{:.0}%", s.zoom * 100.);
+    let label = match s.framing {
+        Framing::Fit => format!("Fit · {percent}"),
+        Framing::Fill => format!("Fill · {percent}"),
+        Framing::Manual => percent,
+    };
+    let r = ui
+        .add(egui::Button::new(format!("{label} ⏷")).min_size(vec2(96., 0.)))
+        .on_hover_text(ZOOM_HELP);
+    if r.double_clicked() {
+        // The double-click's clicks opened and closed the menu.
+        s.zoom_text = Some(format!("{:.0}", s.zoom * 100.));
+    }
+    egui::Popup::menu(&r).show(|ui| {
+        for (label, framing) in [("Fit (F)", Framing::Fit), ("Fill (H)", Framing::Fill)] {
+            if ui.selectable_label(s.framing == framing, label).clicked() {
+                s.framing = framing;
+            }
+        }
+        ui.separator();
+        for zoom in ZOOM_PRESETS {
+            let current = s.framing == Framing::Manual && s.zoom == zoom;
+            if ui
+                .selectable_label(current, format!("{:.0}%", zoom * 100.))
+                .clicked()
+            {
+                s.framing = Framing::Manual;
+                s.zoom = zoom;
+            }
+        }
+    });
+}
+/// A typed zoom in percent, with or without the sign.
+fn parse_zoom(text: &str) -> Result<f32, String> {
+    let text = text.trim();
+    let percent: f32 = text
+        .strip_suffix('%')
+        .unwrap_or(text)
+        .trim()
+        .parse()
+        .map_err(|_| "Enter a zoom in percent, such as 150".to_owned())?;
+    let (min, max) = (ZOOM_MIN * 100., ZOOM_MAX * 100.);
+    if !(min..=max).contains(&percent) {
+        return Err(format!("Zoom must be {min}% to {max}%"));
+    }
+    Ok(percent / 100.)
 }
 /// Click captures, then toggles between the snapshot and the live preview;
 /// Ctrl-click takes a new snapshot and Shift-click clears it.
@@ -627,22 +722,14 @@ fn snapshot_button(ui: &mut Ui, s: &mut ViewerShared) {
 /// zero; ticks mark −6, −2, 0, +2 and +6 EV. Double-click resets.
 fn exposure_slider(ui: &mut Ui, exposure: &mut f32) -> bool {
     let mut u = display::slider_from_exposure(*exposure);
-    let response = ui.add(
+    let ticks = display::EXPOSURE_TICKS.map(|tick| (display::slider_from_exposure(tick) + 1.) / 2.);
+    let response = crate::numeric::slider(
+        ui,
         egui::Slider::new(&mut u, -1.0..=1.0)
             .show_value(false)
             .custom_formatter(|u, _| format!("{:+.2} EV", display::exposure_from_slider(u as f32))),
+        &ticks,
     );
-    let rect = response.rect;
-    let painter = ui.painter();
-    let inset = rect.height() / 2.;
-    for tick in display::EXPOSURE_TICKS {
-        let t = (display::slider_from_exposure(tick) + 1.) / 2.;
-        let x = rect.left() + inset + t * (rect.width() - 2. * inset);
-        painter.line_segment(
-            [pos2(x, rect.bottom() - 3.), pos2(x, rect.bottom() + 1.)],
-            ui.visuals().widgets.noninteractive.fg_stroke,
-        );
-    }
     let response = response.on_hover_text(
         "Ticks: −6, −2, 0, +2, +6 EV. Ctrl-click or double-click resets to 0. Hold E and drag over the image to adjust.",
     );
@@ -707,7 +794,16 @@ fn fit_geometry(
 }
 /// Viewer keys: R/G/B toggle a channel, Shift+R resets exposure, gamma and
 /// channels, Ctrl+Shift+R (Cmd on macOS) fits the window to the image, Left/Right step
-/// through the queue (Shift jumps ten), F or 0 fits, 1–4 zoom to 100–400%, +/− double or halve.
+/// through a sequence (Shift jumps ten), Up/Down step through the queue's clips,
+/// Space toggles full frame, F or 0 fits, H fills, 1–5 zoom to 100–500% and
+/// Alt+1–5 to 100–20%, +/− double or halve.
+const ZOOM_KEYS: [(egui::Key, f32); 5] = [
+    (egui::Key::Num1, 1.),
+    (egui::Key::Num2, 2.),
+    (egui::Key::Num3, 3.),
+    (egui::Key::Num4, 4.),
+    (egui::Key::Num5, 5.),
+];
 fn keys(ui: &Ui, s: &mut ViewerShared) {
     let toggle = |s: &mut ViewerShared, c: Channels| {
         s.state.display.channels = if s.state.display.channels == c {
@@ -727,7 +823,9 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         {
             s.resize_window = s.native;
         }
-        if i.modifiers.is_none() || i.modifiers.matches_exact(egui::Modifiers::SHIFT) {
+        if s.sequence.is_some()
+            && (i.modifiers.is_none() || i.modifiers.matches_exact(egui::Modifiers::SHIFT))
+        {
             let step = if i.modifiers.shift { 10 } else { 1 };
             if i.key_pressed(egui::Key::ArrowLeft) {
                 s.step -= step;
@@ -736,8 +834,25 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
                 s.step += step;
             }
         }
+        if i.modifiers.matches_exact(egui::Modifiers::ALT) {
+            for (key, zoom) in ZOOM_KEYS {
+                if i.key_pressed(key) {
+                    s.framing = Framing::Manual;
+                    s.zoom = 1. / zoom;
+                }
+            }
+        }
         if i.modifiers.any() {
             return;
+        }
+        if i.key_pressed(egui::Key::ArrowUp) {
+            s.clip_step -= 1;
+        }
+        if i.key_pressed(egui::Key::ArrowDown) {
+            s.clip_step += 1;
+        }
+        if i.key_pressed(egui::Key::Space) {
+            s.full_frame = !s.full_frame;
         }
         if i.key_pressed(egui::Key::R) {
             toggle(s, Channels::Red);
@@ -749,25 +864,23 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
             toggle(s, Channels::Green);
         }
         if i.key_pressed(egui::Key::F) || i.key_pressed(egui::Key::Num0) {
-            s.fit = true;
+            s.framing = Framing::Fit;
         }
-        for (key, zoom) in [
-            (egui::Key::Num1, 1.),
-            (egui::Key::Num2, 2.),
-            (egui::Key::Num3, 3.),
-            (egui::Key::Num4, 4.),
-        ] {
+        if i.key_pressed(egui::Key::H) {
+            s.framing = Framing::Fill;
+        }
+        for (key, zoom) in ZOOM_KEYS {
             if i.key_pressed(key) {
-                s.fit = false;
+                s.framing = Framing::Manual;
                 s.zoom = zoom;
             }
         }
         if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
-            s.fit = false;
+            s.framing = Framing::Manual;
             s.zoom = (s.zoom * 2.).min(ZOOM_MAX);
         }
         if i.key_pressed(egui::Key::Minus) {
-            s.fit = false;
+            s.framing = Framing::Manual;
             s.zoom = (s.zoom / 2.).max(ZOOM_MIN);
         }
     });
@@ -805,29 +918,9 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
             let Some(image) = image else {
                 return;
             };
-            let crop = image.view.crop();
             ui.label(format!(
-                "{}×{} · orientation {} ({}) · crop {}×{} at {},{} · r{} · {}",
-                image.view.width,
-                image.view.height,
-                image.view.orientation(),
-                match image.view.orientation() {
-                    1 => "as recorded",
-                    2 => "mirrored",
-                    3 => "rotated 180°",
-                    4 => "flipped",
-                    5 => "transposed",
-                    6 => "rotated 90° clockwise",
-                    7 => "transversed",
-                    8 => "rotated 90° counter-clockwise",
-                    _ => "unknown",
-                },
-                crop.width,
-                crop.height,
-                crop.x,
-                crop.y,
-                image.revision,
-                image.backend,
+                "{}×{} · r{}",
+                image.view.width, image.view.height, image.revision,
             ));
             ui.label("|");
             let t = &image.timings;
@@ -922,7 +1015,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let image_size = vec2(w, h) * s.zoom / ppp;
     if std::mem::take(&mut s.resize_window) {
         s.pending_fit = fit_window(&ctx, rect.size(), image_size);
-        s.fit = false;
+        s.framing = Framing::Manual;
         s.center = [w / 2., h / 2.];
     } else if let Some(pending) = s.pending_fit {
         // Once the resize lands the toolbar and status bar may wrap
@@ -936,13 +1029,17 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             }
         }
     }
-    if s.fit {
-        // Toggling a differently sized snapshot must keep the live view's Fit.
+    if s.framing != Framing::Manual {
+        // Toggling a differently sized snapshot must keep the live view's framing.
         let reference = s.state.image().unwrap_or(&image);
         let (fit_w, fit_h) = (reference.view.width as f32, reference.view.height as f32);
-        s.zoom = ((right - left) / fit_w)
-            .min((bottom - top) / fit_h)
-            .min(FIT_ZOOM_MAX);
+        let (x, y) = ((right - left) / fit_w, (bottom - top) / fit_h);
+        let zoom = if s.framing == Framing::Fit {
+            x.min(y)
+        } else {
+            x.max(y)
+        };
+        s.zoom = zoom.min(FIT_ZOOM_MAX);
         s.center = [fit_w / 2., fit_h / 2.];
     }
     // Zoom to cursor and pan.
@@ -962,7 +1059,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             image_point[0] - (p[0] - centre_px[0]) / s.zoom,
             image_point[1] - (p[1] - centre_px[1]) / s.zoom,
         ];
-        s.fit = false;
+        s.framing = Framing::Manual;
     }
     let (delta, modifiers, primary, middle, origin_press) = ui.input(|i| {
         (
@@ -1000,7 +1097,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         let d = response.drag_delta();
         s.center[0] -= d.x * ppp / s.zoom;
         s.center[1] -= d.y * ppp / s.zoom;
-        s.fit = false;
+        s.framing = Framing::Manual;
     }
     // Ctrl+left-drag or Alt+middle-drag zooms: right or up zooms in, around
     // the point where the drag started.
@@ -1021,7 +1118,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
                 image_point[0] - (anchor[0] - centre_px[0]) / s.zoom,
                 image_point[1] - (anchor[1] - centre_px[1]) / s.zoom,
             ];
-            s.fit = false;
+            s.framing = Framing::Manual;
         }
     } else {
         s.zoom_anchor = None;

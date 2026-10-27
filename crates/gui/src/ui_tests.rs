@@ -7,6 +7,7 @@ mod dng;
 use crate::{
     app::{ImportSource, Startup, VKrawApp},
     render::ImageRenderer,
+    viewer_ui::Framing,
 };
 use eframe::egui;
 use egui_kittest::{
@@ -279,7 +280,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     );
     {
         let mut viewer = viewer(h.state());
-        viewer.fit = false;
+        viewer.framing = Framing::Manual;
         viewer.zoom = 4.;
         viewer.center = [13., 11.];
     }
@@ -300,7 +301,11 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     );
     {
         let viewer = viewer(h.state());
-        assert!(!viewer.fit, "sequence navigation preserves manual zoom/pan");
+        assert_eq!(
+            viewer.framing,
+            Framing::Manual,
+            "sequence navigation preserves manual zoom/pan"
+        );
         assert_eq!(viewer.zoom, 4.);
         assert_eq!(viewer.center, [13., 11.]);
     }
@@ -364,7 +369,7 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
     let sequence = h.state().queue.sequences()[0].clone();
     {
         let mut viewer = viewer(h.state());
-        viewer.fit = false;
+        viewer.framing = Framing::Manual;
         viewer.zoom = 3.;
         viewer.center = [12., 11.];
     }
@@ -403,7 +408,7 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
                     .is_some_and(|i| i.frame == sequence.members[index].id)
         });
         let viewer = viewer(h.state());
-        assert!(!viewer.fit);
+        assert_eq!(viewer.framing, Framing::Manual);
         assert_eq!(viewer.zoom, 3.);
         assert_eq!(viewer.center, [12., 11.]);
     }
@@ -439,7 +444,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     });
     {
         let mut viewer = viewer(h.state());
-        viewer.fit = false;
+        viewer.framing = Framing::Manual;
         viewer.zoom = 4.;
         viewer.center = [20., 15.];
         viewer.state.display.exposure = -1.;
@@ -452,7 +457,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     assert!(Arc::ptr_eq(v.displayed_image().unwrap(), &original));
     assert_eq!(v.state.display.exposure, -1.);
     assert_eq!(v.state.display.gamma, 1.8);
-    assert!(!v.fit);
+    assert_eq!(v.framing, Framing::Manual);
     assert_eq!(v.zoom, 4.);
     assert_eq!(v.center, [20., 15.]);
     drop(v);
@@ -564,7 +569,10 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     );
     h.key_up(egui::Key::T);
     h.step();
-    // The button sits to the right of Reset display.
+    // The button sits to the right of Reset display, when the row fits.
+    h.set_size(egui::vec2(2000., 950.));
+    h.step();
+    h.step();
     let reset = h.get_by_label("Reset display").rect();
     let button = h.get_by_label("Toggle Snapshot").rect();
     assert!(
@@ -623,7 +631,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         Arc::ptr_eq(viewer(h.state()).displayed_image().unwrap(), &full),
         "processing continues while showing the snapshot"
     );
-    viewer(h.state()).fit = true;
+    viewer(h.state()).framing = Framing::Fit;
     h.step();
     let pose = {
         let v = viewer(h.state());
@@ -712,7 +720,8 @@ fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
         h.state().field_errors
     );
     assert!(h.state().submit_blocker().is_some());
-    assert!(h.query_by_label_contains("enter a number").is_some());
+    // Inline, and in the docked viewer that stops updating.
+    assert_eq!(h.query_all_by_label_contains("enter a number").count(), 2);
     // An out-of-range number parses but fails shared validation.
     for _ in 0.."2.x".len() {
         h.key_press(egui::Key::Backspace);
@@ -722,9 +731,10 @@ fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
     h.step();
     assert!(h.state().field_errors.is_empty());
     assert!(h.state().submit_blocker().is_some());
-    assert!(
-        h.query_by_label_contains("Extrapolate must be at least 0 and at most 8")
-            .is_some()
+    assert_eq!(
+        h.query_all_by_label_contains("Extrapolate must be at least 0 and at most 8")
+            .count(),
+        2
     );
     // A valid value clears every error.
     h.key_press(egui::Key::Backspace);
@@ -989,7 +999,7 @@ fn fit_and_one_to_one_placement_at_fractional_scaling() {
     check(&mut h, true);
     {
         let mut v = viewer(h.state());
-        v.fit = false;
+        v.framing = Framing::Manual;
         v.zoom = 1.;
     }
     check(&mut h, false);
@@ -1148,16 +1158,19 @@ fn viewer_keys_and_gestures() {
     assert!(zoom(&h) < zoomed);
     hover(&mut h, centre);
 
-    // Left/Right follow the tree order: subfolder b (f1, f3), then f0, f2.
+    // Up/Down follow the tree order: subfolder b (f1, f3), then f0, f2;
+    // Left/Right only step within a sequence.
     let name =
         |h: &Harness<'static, VKrawApp>| viewer(h.state()).state.target().unwrap().name.clone();
+    tap(&mut h, egui::Key::ArrowRight);
+    assert_eq!(name(&h), "f1.dng");
     let mut seen = vec![name(&h)];
     for _ in 0..4 {
-        tap(&mut h, egui::Key::ArrowRight);
+        tap(&mut h, egui::Key::ArrowDown);
         seen.push(name(&h));
     }
     assert_eq!(seen, ["f1.dng", "f3.dng", "f0.dng", "f2.dng", "f2.dng"]);
-    tap(&mut h, egui::Key::ArrowLeft);
+    tap(&mut h, egui::Key::ArrowUp);
     assert_eq!(name(&h), "f0.dng");
     assert_eq!(
         h.state().queue_view.active,
@@ -1203,8 +1216,16 @@ fn settings_resets_cfa_checkbox_and_output_pane() {
     );
     assert!(h.state().valid_effective().unwrap().develop.cfa.is_some());
 
-    // The output pane holds the destination and the replace checkbox.
-    h.get_by_label("Output");
+    // The output settings hold the destination and the replace checkbox,
+    // the format (EXR) and performance.
+    h.get_by_label("Output Settings");
+    h.get_by_label("Format");
+    h.get_by_label("Performance");
+    let process = h.get_by_label("Process Settings").rect();
+    assert!(
+        h.get_by_label("☰ Menu").rect().top() < process.bottom(),
+        "menu in the process settings header"
+    );
     assert!(h.query_by_label("Existing files").is_none());
     h.get_by_role_and_label(Role::CheckBox, "Replace existing files")
         .click();
@@ -1224,6 +1245,7 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     let Some(mut h) = harness(&d.path().join("out")) else {
         return;
     };
+    h.set_size(egui::vec2(1500., 2400.));
     let dome = |h: &Harness<'static, VKrawApp>| {
         h.state()
             .settings
@@ -1235,6 +1257,11 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     fn field<'h>(h: &'h Harness<'static, VKrawApp>) -> egui_kittest::Node<'h> {
         h.get_by_role_and_label(Role::TextInput, "RHI extrapolate")
     }
+    // The number comes before its slider.
+    let slider = h
+        .get_by_role_and_label(Role::Slider, "RHI extrapolate")
+        .rect();
+    assert!(field(&h).rect().right() < slider.left());
     field(&h).focus();
     // A person presses keys at least a frame after focusing.
     h.step();
@@ -1313,7 +1340,7 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     h.step();
 
     // Ctrl+F over the settings panel focuses its search field.
-    let over = h.get_by_label("Settings").rect().center();
+    let over = h.get_by_label("Process Settings").rect().center();
     h.input_mut().events.push(egui::Event::PointerMoved(over));
     h.step();
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F);
@@ -1421,11 +1448,13 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
     };
     assert!(h.query_by_label("Interpolation transfer").is_none());
     assert!(h.query_by_label("Repair hot and cold pixels").is_some());
-    // EXR settings are in the settings panel; Replace existing files is in
-    // the output pane on the left, which no longer lists outputs.
+    // EXR settings are in the settings panel beside the viewer; Replace
+    // existing files is in the output pane under the queue, which no longer
+    // lists outputs.
     let replace = h.get_by_label("Replace existing files").rect();
-    let exr = h.get_by_label("EXR").rect();
-    assert!(replace.left() < 1000. && exr.left() > 1000.);
+    let exr = h.get_by_label("Format").rect();
+    let docked = h.state().docked_viewer.unwrap();
+    assert!(exr.left() > docked.right() && replace.top() > docked.bottom());
     assert!(h.query_by_label("Prospective outputs").is_none());
     assert!(h.query_by_label_contains("Render frame").is_none());
 
@@ -1459,9 +1488,10 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
     field(&h).type_text("0.708 0.292 0.170");
     h.step();
     h.step();
-    assert!(
-        h.query_by_label_contains("expected 8 values separated by spaces or commas, got 3")
-            .is_some()
+    assert_eq!(
+        h.query_all_by_label_contains("expected 8 values separated by spaces or commas, got 3")
+            .count(),
+        2
     );
     assert!(h.state().submit_blocker().is_some());
     assert_eq!(
@@ -1561,4 +1591,264 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
         seen.iter().all(|&y| y >= rest - 0.5),
         "{seen:?} rest {rest}"
     );
+}
+
+/// The viewer starts docked above the queue, floats in its own window and
+/// docks again; only a native floating viewer can fit its window.
+#[test]
+fn the_viewer_docks_and_floats() {
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.step();
+    let docked = h.state().docked_viewer.expect("docked by default");
+    let queue = h
+        .get_by_label_contains("Folders are searched recursively")
+        .rect();
+    assert!(docked.bottom() <= queue.top(), "viewer above the queue");
+    assert!(h.query_by_label("⛶ Fit window").is_none());
+    h.get_by_label("Float Viewer").click();
+    h.step();
+    h.step();
+    assert!(viewer(h.state()).floating);
+    assert!(h.state().docked_viewer.is_none());
+    // The test harness has no native child windows, so the viewer is an
+    // inner window that cannot fit itself.
+    assert!(h.query_by_label("⛶ Fit window").is_none());
+    h.get_by_label("Dock Viewer").click();
+    h.step();
+    h.step();
+    assert!(!viewer(h.state()).floating);
+    assert!(h.state().docked_viewer.is_some());
+    assert!(h.query_by_label("Float Viewer").is_some());
+}
+
+/// Up/Down step clips in the tree order and return to the frame last viewed
+/// in a sequence; Left/Right stay within the sequence.
+#[test]
+fn up_and_down_step_clips_left_and_right_step_sequence_frames() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    for dir in ["a", "b", "c"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("a/solo.DNG"), dng::fixture_with_size(40, 30)).unwrap();
+    for i in 0..5 {
+        std::fs::write(
+            root.join(format!("b/take_{i:06}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("c/last.DNG"), dng::fixture_with_size(40, 30)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().pending_view = Some(root.join("b/take_000000.DNG").canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (l + r) / 2.,
+            (t + b) / 2.,
+        )));
+    h.step();
+    let name =
+        |h: &Harness<'static, VKrawApp>| viewer(h.state()).state.target().unwrap().name.clone();
+    let press = |h: &mut Harness<'static, VKrawApp>, modifiers, key| {
+        h.key_press_modifiers(modifiers, key);
+        h.step();
+        h.step();
+        name(h)
+    };
+    let none = egui::Modifiers::NONE;
+    assert_eq!(
+        press(&mut h, none, egui::Key::ArrowRight),
+        "take_000001.DNG"
+    );
+    assert_eq!(
+        press(&mut h, none, egui::Key::ArrowRight),
+        "take_000002.DNG"
+    );
+    assert_eq!(press(&mut h, none, egui::Key::ArrowDown), "last.DNG");
+    assert_eq!(press(&mut h, none, egui::Key::ArrowRight), "last.DNG");
+    assert_eq!(press(&mut h, none, egui::Key::ArrowUp), "take_000002.DNG");
+    assert_eq!(press(&mut h, none, egui::Key::ArrowUp), "solo.DNG");
+    assert_eq!(press(&mut h, none, egui::Key::ArrowUp), "solo.DNG");
+    assert_eq!(press(&mut h, none, egui::Key::ArrowDown), "take_000002.DNG");
+    let shift = egui::Modifiers::SHIFT;
+    assert_eq!(
+        press(&mut h, shift, egui::Key::ArrowRight),
+        "take_000004.DNG"
+    );
+    assert_eq!(
+        press(&mut h, shift, egui::Key::ArrowLeft),
+        "take_000000.DNG"
+    );
+}
+
+/// Space over the viewer shows it alone, docked or floating.
+#[test]
+fn space_toggles_full_frame() {
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.step();
+    let viewer_rect = h.state().docked_viewer.unwrap();
+    let docked = viewer_rect.size();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(viewer_rect.center()));
+    h.step();
+    h.key_press(egui::Key::Space);
+    h.step();
+    h.step();
+    assert!(viewer(h.state()).full_frame);
+    assert!(h.query_by_label("Process Settings").is_none());
+    assert!(h.query_all_by_label("➕ Add files…").next().is_none());
+    let full = h.state().docked_viewer.unwrap().size();
+    assert!(
+        full.x > docked.x && full.y > docked.y,
+        "{full:?} > {docked:?}"
+    );
+    h.key_press(egui::Key::Space);
+    h.step();
+    h.step();
+    assert!(!viewer(h.state()).full_frame);
+    assert!(h.query_by_label("Process Settings").is_some());
+    // Floating, the settings column moves with the viewer and full frame
+    // closes it; the main window keeps the queue.
+    h.get_by_label("Float Viewer").click();
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Process Settings").is_some());
+    viewer(h.state()).full_frame = true;
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Process Settings").is_none());
+    assert!(h.query_all_by_label("➕ Add files…").next().is_some());
+}
+
+/// F fits and H fills; 1–5 zoom in and Alt+1–5 out; the zoom menu shows the
+/// zoom, offers framings and presets, and a double-click types a zoom.
+#[test]
+fn zoom_keys_and_menu() {
+    let d = tempfile::tempdir().unwrap();
+    // Large enough that neither framing reaches the magnification limit.
+    let root = d.path().join("frame.dng");
+    std::fs::write(&root, dng::fixture_with_size(400, 300)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root]);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 1);
+    let frame = h.state().queue.ordered()[0];
+    let ctx = h.ctx.clone();
+    h.state_mut().open_viewer(frame, &ctx);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (l + r) / 2.,
+            (t + b) / 2.,
+        )));
+    h.step();
+    let press = |h: &mut Harness<'static, VKrawApp>, modifiers, key| {
+        h.key_press_modifiers(modifiers, key);
+        h.step();
+        h.step();
+        let v = viewer(h.state());
+        (v.framing, v.zoom)
+    };
+    let none = egui::Modifiers::NONE;
+    let (framing, fit) = press(&mut h, none, egui::Key::F);
+    assert_eq!(framing, Framing::Fit);
+    // The view is wider than the frame, so filling magnifies it.
+    let (framing, fill) = press(&mut h, none, egui::Key::H);
+    assert_eq!(framing, Framing::Fill);
+    assert!(fill > fit, "fill {fill} > fit {fit}");
+    assert!(h.query_by_label_contains("Fill · ").is_some());
+    assert_eq!(press(&mut h, none, egui::Key::Num5), (Framing::Manual, 5.));
+    assert_eq!(
+        press(&mut h, egui::Modifiers::ALT, egui::Key::Num2),
+        (Framing::Manual, 0.5)
+    );
+    assert!(h.query_by_label("50% ⏷").is_some());
+    h.get_by_label("50% ⏷").click();
+    h.step();
+    h.get_by_label("200%").click();
+    h.step();
+    h.step();
+    assert_eq!(viewer(h.state()).zoom, 2.);
+    h.get_by_label("200% ⏷").click();
+    h.step();
+    h.get_by_label("Fit (F)").click();
+    h.step();
+    h.step();
+    assert_eq!(viewer(h.state()).framing, Framing::Fit);
+    // Typing a zoom; an invalid one stays for correction.
+    let button = h.get_by_label_contains("Fit · ").rect().center();
+    for _ in 0..2 {
+        h.input_mut().events.extend([
+            egui::Event::PointerMoved(button),
+            egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: none,
+            },
+            egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: none,
+            },
+        ]);
+        h.step();
+    }
+    h.step();
+    let typing = |h: &Harness<'static, VKrawApp>| {
+        h.query_all_by_role(egui::accesskit::Role::TextInput)
+            .any(|n| n.accesskit_node().is_focused())
+    };
+    let enter = |h: &mut Harness<'static, VKrawApp>, text: &str| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.input_mut().events.push(egui::Event::Text(text.into()));
+        h.step();
+        h.key_press(egui::Key::Enter);
+        h.step();
+        h.step();
+    };
+    assert!(typing(&h), "a double-click types a zoom");
+    enter(&mut h, "abc");
+    assert!(
+        viewer(h.state()).zoom_text.is_some(),
+        "an invalid zoom stays for correction"
+    );
+    enter(&mut h, "150%");
+    let v = viewer(h.state());
+    assert_eq!((v.framing, v.zoom), (Framing::Manual, 1.5));
+}
+
+/// The log starts hidden and opens when a render is submitted.
+#[test]
+fn the_log_opens_on_submission() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root]);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 1);
+    assert!(h.query_by_label("Log").is_none());
+    h.get_by_label("⏩ Process queue").click();
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Log").is_some());
 }

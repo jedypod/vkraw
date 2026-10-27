@@ -83,8 +83,9 @@ impl SettingsView {
         let over_panel = ui.rect_contains_pointer(ui.max_rect());
         ui.add_space(4.);
         ui.horizontal(|ui| {
-            ui.heading("Settings");
+            ui.heading("Process Settings");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                app.menu(ui);
                 if ui
                     .button("Reset all")
                     .on_hover_text("Restore every processing, export and performance default")
@@ -180,58 +181,18 @@ impl SettingsView {
                     .iter()
                     .filter(|d| d.group == group && !d.hidden && d.matches(&search))
                     .collect();
-                // Output settings live in the output pane.
-                if members.is_empty() || group == Group::Output {
+                if members.is_empty() || OUTPUT_GROUPS.contains(&group) {
                     continue;
                 }
-                let mut header = egui::CollapsingHeader::new(RichText::new(group.label()).strong())
-                    .id_salt(group)
-                    .default_open(group.common());
-                if !search.is_empty() {
-                    header = header.open(Some(true));
-                }
-                header.show(ui, |ui| {
-                    let (common, advanced): (Vec<_>, Vec<_>) = members
-                        .into_iter()
-                        .partition(|d| !d.advanced || !search.is_empty());
-                    for d in common {
-                        control(app, ui, d);
-                    }
-                    if !advanced.is_empty() {
-                        let open = app.settings_view.advanced.contains(&group);
-                        if ui
-                            .small_button(if open {
-                                "⏷ Hide advanced"
-                            } else {
-                                "⏵ Advanced…"
-                            })
-                            .clicked()
-                        {
-                            if open {
-                                app.settings_view.advanced.remove(&group);
-                            } else {
-                                app.settings_view.advanced.insert(group);
-                            }
-                        }
-                        if open {
-                            for d in advanced {
-                                control(app, ui, d);
-                            }
-                        }
-                    }
-                    if ui
-                        .small_button(format!("Reset {}", group.label().to_lowercase()))
-                        .clicked()
-                    {
-                        let defaults = Settings::default();
-                        for d in descriptors.iter().filter(|d| d.group == group) {
-                            if let Some(v) = defaults.get(&app.registries, &d.id) {
-                                set(app, &d.id, v);
-                            }
-                        }
-                        app.settings_view.reset_text();
-                    }
-                });
+                section(
+                    app,
+                    ui,
+                    group,
+                    group.label(),
+                    members,
+                    &search,
+                    &descriptors,
+                );
             }
             if search.is_empty() {
                 ui.add_space(8.);
@@ -242,22 +203,112 @@ impl SettingsView {
         app.settings_view.max_offset =
             (scrolled.content_size.y - scrolled.inner_rect.height()).max(0.);
     }
-    /// The output pane: destination, existing-file policy and the output
-    /// plan's summary.
-    pub fn output_pane(app: &mut VKrawApp, ui: &mut Ui) {
+    /// The output settings: destination, existing-file policy and the
+    /// output plan's summary, then the file format and performance.
+    pub fn output_settings(app: &mut VKrawApp, ui: &mut Ui) {
         ui.style_mut().interaction.selectable_labels = false;
         ui.add_space(4.);
-        ui.heading("Output");
-        destination(app, ui);
+        ui.heading("Output Settings");
         let descriptors = app.settings_view.descriptors.clone();
-        for d in descriptors
-            .iter()
-            .filter(|d| d.group == Group::Output && !d.hidden)
-        {
+        let members = |group| -> Vec<&Descriptor> {
+            descriptors
+                .iter()
+                .filter(|d| d.group == group && !d.hidden)
+                .collect()
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("output-settings")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                destination(app, ui);
+                for d in members(Group::Output) {
+                    control(app, ui, d);
+                }
+                plan(app, ui);
+                // More output formats will join EXR here.
+                section(
+                    app,
+                    ui,
+                    Group::Exr,
+                    "Format",
+                    members(Group::Exr),
+                    "",
+                    &descriptors,
+                );
+                let performance = members(Group::Performance);
+                section(
+                    app,
+                    ui,
+                    Group::Performance,
+                    Group::Performance.label(),
+                    performance,
+                    "",
+                    &descriptors,
+                );
+            });
+    }
+}
+/// Groups shown with the output settings rather than the process settings.
+const OUTPUT_GROUPS: [Group; 3] = [Group::Output, Group::Exr, Group::Performance];
+/// A collapsible group of settings, with its advanced settings behind a
+/// toggle (shown while searching) and a reset.
+fn section(
+    app: &mut VKrawApp,
+    ui: &mut Ui,
+    group: Group,
+    label: &str,
+    members: Vec<&Descriptor>,
+    search: &str,
+    descriptors: &[Descriptor],
+) {
+    let mut header = egui::CollapsingHeader::new(RichText::new(label).strong())
+        .id_salt(group)
+        .default_open(group.common());
+    if !search.is_empty() {
+        header = header.open(Some(true));
+    }
+    header.show(ui, |ui| {
+        let (common, advanced): (Vec<_>, Vec<_>) = members
+            .into_iter()
+            .partition(|d| !d.advanced || !search.is_empty());
+        for d in common {
             control(app, ui, d);
         }
-        plan(app, ui);
-    }
+        if !advanced.is_empty() {
+            let open = app.settings_view.advanced.contains(&group);
+            if ui
+                .small_button(if open {
+                    "⏷ Hide advanced"
+                } else {
+                    "⏵ Advanced…"
+                })
+                .clicked()
+            {
+                if open {
+                    app.settings_view.advanced.remove(&group);
+                } else {
+                    app.settings_view.advanced.insert(group);
+                }
+            }
+            if open {
+                for d in advanced {
+                    control(app, ui, d);
+                }
+            }
+        }
+        if ui
+            .small_button(format!("Reset {}", label.to_lowercase()))
+            .clicked()
+        {
+            let defaults = Settings::default();
+            for d in descriptors.iter().filter(|d| d.group == group) {
+                if let Some(v) = defaults.get(&app.registries, &d.id) {
+                    set(app, &d.id, v);
+                }
+            }
+            app.settings_view.reset_text();
+        }
+    });
 }
 /// Whether a Ctrl-click (Cmd-click on macOS) on a slider, numeric field or
 /// viewer display control asks to reset it to its default.
@@ -354,16 +405,23 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     },
                     Value::Float(current),
                 ) => {
+                    number(app, ui, &d.id, current, &d.help, label, |v| {
+                        Ok(Value::Float(v))
+                    });
+                    if !d.unit.is_empty() {
+                        ui.label(d.unit);
+                    }
                     if let Some((lo, hi)) = slider {
                         let mut v = current;
-                        let r = ui
-                            .add(
-                                egui::Slider::new(&mut v, lo.max(*min)..=hi.min(*max))
-                                    .logarithmic(*log)
-                                    .clamping(egui::SliderClamping::Never)
-                                    .show_value(false),
-                            )
-                            .labelled_by(label);
+                        let r = numeric::slider(
+                            ui,
+                            egui::Slider::new(&mut v, lo.max(*min)..=hi.min(*max))
+                                .logarithmic(*log)
+                                .clamping(egui::SliderClamping::Never)
+                                .show_value(false),
+                            &numeric::TICKS,
+                        )
+                        .labelled_by(label);
                         if reset_click(ui, &r) {
                             app.settings_view.text.remove(&d.id);
                             set(app, &d.id, d.default.clone());
@@ -371,12 +429,6 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                             app.settings_view.text.remove(&d.id);
                             set(app, &d.id, Value::Float(v));
                         }
-                    }
-                    number(app, ui, &d.id, current, &d.help, label, |v| {
-                        Ok(Value::Float(v))
-                    });
-                    if !d.unit.is_empty() {
-                        ui.label(d.unit);
                     }
                 }
                 (
@@ -399,24 +451,6 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                         }
                     }
                     if let Some(n) = current {
-                        if let Some((lo, hi)) = slider {
-                            let mut v = n as f64;
-                            let r = ui
-                                .add(
-                                    egui::Slider::new(&mut v, *lo..=*hi)
-                                        .integer()
-                                        .clamping(egui::SliderClamping::Never)
-                                        .show_value(false),
-                                )
-                                .labelled_by(label);
-                            if reset_click(ui, &r) {
-                                app.settings_view.text.remove(&d.id);
-                                set(app, &d.id, d.default.clone());
-                            } else if r.changed() {
-                                app.settings_view.text.remove(&d.id);
-                                set(app, &d.id, Value::Integer(Some(v.round() as u64)));
-                            }
-                        }
                         let (min, max) = (*min, *max);
                         number(app, ui, &d.id, n as f64, &d.help, label, move |v| {
                             if v.fract() != 0. || v < min as f64 || v > max as f64 {
@@ -425,6 +459,25 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                                 Ok(Value::Integer(Some(v as u64)))
                             }
                         });
+                        if let Some((lo, hi)) = slider {
+                            let mut v = n as f64;
+                            let r = numeric::slider(
+                                ui,
+                                egui::Slider::new(&mut v, *lo..=*hi)
+                                    .integer()
+                                    .clamping(egui::SliderClamping::Never)
+                                    .show_value(false),
+                                &numeric::TICKS,
+                            )
+                            .labelled_by(label);
+                            if reset_click(ui, &r) {
+                                app.settings_view.text.remove(&d.id);
+                                set(app, &d.id, d.default.clone());
+                            } else if r.changed() {
+                                app.settings_view.text.remove(&d.id);
+                                set(app, &d.id, Value::Integer(Some(v.round() as u64)));
+                            }
+                        }
                     }
                 }
                 (Kind::Size, Value::Size(current)) => {
