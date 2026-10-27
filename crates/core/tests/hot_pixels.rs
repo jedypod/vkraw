@@ -3,7 +3,9 @@ use vkraw_core::{
     color::camera::WhiteBalance,
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
     hot_pixels::{self, Settings},
-    image::{BayerPattern, CfaImage, Linear, Orientation, Plane, Rect, Size, XTransPattern},
+    image::{
+        BayerPattern, CfaImage, CfaPattern, Linear, Orientation, Plane, Rect, Size, XTransPattern,
+    },
     raw::{CameraMetadata, RawFrame},
 };
 
@@ -29,13 +31,61 @@ fn hot_and_cold_defects_at_every_site_including_all_borders_and_phases() {
                                 pattern,
                                 |i, j| if (i, j) == (x, y) { value } else { 0.1 },
                             );
-                        let filtered = hot_pixels::filter(&input, Settings::default()).unwrap();
+                        let filtered = hot_pixels::filter(
+                            &input,
+                            Rect::full(input.size()),
+                            Settings::default(),
+                        )
+                        .unwrap();
                         assert!(
                             filtered.data().iter().all(|&v| v == 0.1),
                             "{pattern:?} {x},{y}: {value}"
                         );
                         assert_eq!(input.samples()[y * w + x], value, "input changed");
                     }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_area_repairs_defects_at_its_borders_from_its_own_samples_only() {
+    // A dark masked border around a bright active area, as on a sensor whose
+    // highlights clip at the frame edge.
+    let size = Size::new(19, 16).unwrap();
+    let area = Rect {
+        x: 3,
+        y: 1,
+        width: 13,
+        height: 12,
+    };
+    let inside = |x: usize, y: usize| {
+        (area.x..area.x + area.width).contains(&x) && (area.y..area.y + area.height).contains(&y)
+    };
+    let patterns = BayerPattern::ALL
+        .map(CfaPattern::from)
+        .into_iter()
+        .chain(xtrans_phases().map(CfaPattern::from));
+    for pattern in patterns {
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                for value in [0.3, 1.] {
+                    let flat = |i, j| if inside(i, j) { 0.8 } else { 0. };
+                    let plane =
+                        Plane::from_fn(
+                            size,
+                            |i, j| {
+                                if (i, j) == (x, y) { value } else { flat(i, j) }
+                            },
+                        );
+                    let input = CfaImage::<Linear>::new(plane, pattern).unwrap();
+                    let filtered = hot_pixels::filter(&input, area, Settings::default()).unwrap();
+                    assert_eq!(
+                        filtered.data(),
+                        Plane::from_fn(size, flat).data(),
+                        "{pattern:?} {x},{y}: {value}"
+                    );
                 }
             }
         }
@@ -59,7 +109,9 @@ fn quincunx_green_and_green_supported_rb_features_survive() {
                         0.1
                     }
                 });
-                let output = hot_pixels::filter(&input, Settings::default()).unwrap();
+                let output =
+                    hot_pixels::filter(&input, Rect::full(input.size()), Settings::default())
+                        .unwrap();
                 assert_eq!(output.get(x, y), 0.3, "{pattern:?} ({x},{y}) green={green}");
             }
         }
@@ -78,7 +130,7 @@ fn threshold_validation_and_passthrough_contracts() {
             ((x + y * 7) % 5) as f32
         });
         assert_eq!(
-            hot_pixels::filter(&input, Settings::default())
+            hot_pixels::filter(&input, Rect::full(input.size()), Settings::default())
                 .unwrap()
                 .data(),
             input.samples()
@@ -88,7 +140,7 @@ fn threshold_validation_and_passthrough_contracts() {
     for value in [-0.01, 0., 0.1, 2.] {
         let input = image(size, BayerPattern::Bggr, |_, _| value);
         assert_eq!(
-            hot_pixels::filter(&input, Settings::default())
+            hot_pixels::filter(&input, Rect::full(input.size()), Settings::default())
                 .unwrap()
                 .data(),
             input.samples()
@@ -98,13 +150,17 @@ fn threshold_validation_and_passthrough_contracts() {
         if (x, y) == (8, 8) { 0.15 } else { 0.1 }
     });
     assert_eq!(
-        hot_pixels::filter(&input, Settings { threshold: 0.1 })
-            .unwrap()
-            .get(8, 8),
+        hot_pixels::filter(
+            &input,
+            Rect::full(input.size()),
+            Settings { threshold: 0.1 }
+        )
+        .unwrap()
+        .get(8, 8),
         0.15
     );
     assert_eq!(
-        hot_pixels::filter(&input, Settings::default())
+        hot_pixels::filter(&input, Rect::full(input.size()), Settings::default())
             .unwrap()
             .get(8, 8),
         0.1
@@ -238,7 +294,7 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
     let path = dir.path().join("test.dng");
     std::fs::write(&path, dng::fixture_with_size(19, 17)).unwrap();
     let raw = vkraw_core::raw::load(&path).unwrap();
-    let filtered = hot_pixels::filter(&raw.mosaic, Settings::default()).unwrap();
+    let filtered = hot_pixels::filter(&raw.mosaic, raw.active_area, Settings::default()).unwrap();
     assert_ne!(filtered.data(), raw.mosaic.samples());
     let reference = CfaImage::new(filtered, raw.mosaic.pattern).unwrap();
     let clipping = highlight::clipping::estimate(&reference, raw.active_area, raw.clipping)
@@ -303,7 +359,12 @@ fn xtrans_hot_and_cold_defects_at_every_site_border_and_phase() {
                                 pattern,
                                 |i, j| if (i, j) == (x, y) { value } else { 0.1 },
                             );
-                        let filtered = hot_pixels::filter(&input, Settings::default()).unwrap();
+                        let filtered = hot_pixels::filter(
+                            &input,
+                            Rect::full(input.size()),
+                            Settings::default(),
+                        )
+                        .unwrap();
                         assert!(
                             filtered.data().iter().all(|&v| v == 0.1),
                             "{} {x},{y}: {value}",
@@ -338,7 +399,9 @@ fn xtrans_one_photosite_lines_survive_in_every_direction_and_phase() {
                         pattern,
                         |x, y| if on(x, y) { line } else { background },
                     );
-                    let output = hot_pixels::filter(&input, Settings::default()).unwrap();
+                    let output =
+                        hot_pixels::filter(&input, Rect::full(input.size()), Settings::default())
+                            .unwrap();
                     assert_eq!(
                         output.data(),
                         input.samples(),
@@ -357,7 +420,7 @@ fn xtrans_flat_mosaics_pass_through() {
     for value in [-0.01, 0., 0.1, 2.] {
         let input = xtrans(Size::new(16, 16).unwrap(), fuji, |_, _| value);
         assert_eq!(
-            hot_pixels::filter(&input, Settings::default())
+            hot_pixels::filter(&input, Rect::full(input.size()), Settings::default())
                 .unwrap()
                 .data(),
             input.samples()
@@ -406,7 +469,8 @@ fn xtrans_matches_the_python_reference_in_every_layout() {
                 };
                 v as f32 / 256.
             });
-            let output = hot_pixels::filter(&input, Settings::default()).unwrap();
+            let output =
+                hot_pixels::filter(&input, Rect::full(input.size()), Settings::default()).unwrap();
             let changed = expected.remove(&(pattern.name(), w, h)).unwrap_or_default();
             let mut listed = vec![false; w * h];
             for &(x, y, value) in &changed {

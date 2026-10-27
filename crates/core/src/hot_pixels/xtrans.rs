@@ -4,7 +4,7 @@
 //! neighbours, and the colour-difference guide tests one line direction at a
 //! time (docs/HOT_PIXELS.md).
 use super::{guide_gain, mn, mx, outside};
-use crate::image::{Plane, Size, XTransPattern};
+use crate::image::{Rect, XTransPattern};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
@@ -168,24 +168,34 @@ fn guided(
     outside(at(0, 0), lo, hi, threshold)
 }
 
-/// One output plane, always reading the original samples. Each row runs as six
-/// stride-6 passes, one per tile column, so a pass has fixed neighbour taps.
+/// Repairs `area` of `output`, a copy of `samples` with row stride `stride`;
+/// `pattern` is relative to the area's origin. Each row runs as six stride-6
+/// passes, one per tile column, so a pass has fixed neighbour taps. Areas
+/// smaller than one tile pass through.
 pub(super) fn filter(
     samples: &[f32],
-    size: Size,
+    stride: usize,
+    area: Rect,
     pattern: XTransPattern,
     threshold: f32,
-) -> Result<Plane> {
+    output: &mut [f32],
+) -> Result<()> {
+    if area.width < 6 || area.height < 6 {
+        return Ok(());
+    }
     let sites = sites(pattern)?;
-    let width = size.width;
-    let mut output = vec![0.; size.pixels()];
+    let width = area.width;
     output
-        .par_chunks_mut(width)
+        .par_chunks_mut(stride)
+        .skip(area.y)
+        .take(area.height)
         .enumerate()
         .for_each(|(y, row)| {
+            let row = &mut row[area.x..area.x + width];
             let rows: [&[f32]; ROWS] = std::array::from_fn(|j| {
-                let ny = inward(y, j as isize - REACH as isize, size.height);
-                &samples[ny * width..(ny + 1) * width]
+                let start = (area.y + inward(y, j as isize - REACH as isize, area.height)) * stride
+                    + area.x;
+                &samples[start..start + width]
             });
             let row_at = |dy: isize| rows[(dy + REACH as isize) as usize];
             let mut taps: Vec<(&[f32], isize)> = Vec::new();
@@ -216,5 +226,5 @@ pub(super) fn filter(
                 }
             }
         });
-    Plane::new(size, output)
+    Ok(())
 }

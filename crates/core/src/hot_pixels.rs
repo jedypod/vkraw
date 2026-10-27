@@ -1,7 +1,7 @@
 //! Pre-clipping, sensor-linear hot/cold photosite repair. Port of the project's
 //! HotPixelFilter_v4 / hot_pixel_v3.h experiment: quincunx green, guided R/B;
 //! X-Trans mosaics use the same method over per-phase tables ([`xtrans`]).
-use crate::image::{CfaImage, CfaPattern, Linear, Plane};
+use crate::image::{CfaImage, CfaPattern, Linear, Plane, Rect};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
@@ -147,48 +147,82 @@ fn guided<const EDGE: bool>(rows: &[&[f32]; 7], x: usize, threshold: f32) -> f32
     outside(at(0, 0), lo, hi, threshold)
 }
 
-/// One output plane, always reading the original samples. Bayer images smaller
-/// than 8x8 pass through: the prototype's opposite-neighbour rule needs this
-/// extent. X-Trans mosaics run the per-phase form in [`xtrans`].
-pub fn filter(input: &CfaImage<Linear>, settings: Settings) -> Result<Plane> {
+/// One output plane, always reading the original samples. Only sites inside
+/// `area` are repaired, and only from samples inside it: its edges are the
+/// filter's borders, so a dark masked border cannot hide a defect beside it.
+/// Sites outside pass through. Bayer areas smaller than 8x8 pass through: the
+/// prototype's opposite-neighbour rule needs this extent. X-Trans mosaics run
+/// the per-phase form in [`xtrans`].
+pub fn filter(input: &CfaImage<Linear>, area: Rect, settings: Settings) -> Result<Plane> {
     settings.validate()?;
     let size = input.size();
-    if let CfaPattern::XTrans(pattern) = input.pattern {
-        return xtrans::filter(input.samples(), size, pattern, settings.threshold);
+    let area = area.validate(size)?;
+    let mut output = input.samples().to_vec();
+    match input.pattern.shifted(area.x, area.y) {
+        CfaPattern::XTrans(pattern) => xtrans::filter(
+            input.samples(),
+            size.width,
+            area,
+            pattern,
+            settings.threshold,
+            &mut output,
+        )?,
+        CfaPattern::Bayer(pattern) if area.width >= 8 && area.height >= 8 => {
+            let phase = usize::from(pattern.channel(0, 0) == 1);
+            bayer(
+                input.samples(),
+                size.width,
+                area,
+                phase,
+                settings.threshold,
+                &mut output,
+            )
+        }
+        CfaPattern::Bayer(_) => {}
     }
-    if size.width < 8 || size.height < 8 {
-        return Plane::new(size, input.samples().to_vec());
-    }
-    let phase = usize::from(input.pattern.channel(0, 0) == 1);
-    let mut output = vec![0.; size.pixels()];
+    Plane::new(size, output)
+}
+
+/// Repairs `area` of `output`, a copy of `samples` with row stride `stride`.
+fn bayer(
+    samples: &[f32],
+    stride: usize,
+    area: Rect,
+    phase: usize,
+    threshold: f32,
+    output: &mut [f32],
+) {
+    let width = area.width;
     output
-        .par_chunks_mut(size.width)
+        .par_chunks_mut(stride)
+        .skip(area.y)
+        .take(area.height)
         .enumerate()
         .for_each(|(y, row)| {
+            let row = &mut row[area.x..area.x + width];
             let rows: [&[f32]; 7] = std::array::from_fn(|j| {
-                let ny = neighbour(y, j as isize - 3, size.height);
-                &input.samples()[ny * size.width..(ny + 1) * size.width]
+                let start = (area.y + neighbour(y, j as isize - 3, area.height)) * stride + area.x;
+                &samples[start..start + width]
             });
             for (x, out) in row.iter_mut().enumerate().take(3) {
-                *out = baseline::<true>(&rows, x, ((x + y + phase) & 1) != 0, settings.threshold);
+                *out = baseline::<true>(&rows, x, ((x + y + phase) & 1) != 0, threshold);
             }
-            for (x, out) in row.iter_mut().enumerate().take(size.width - 3).skip(3) {
-                *out = baseline::<false>(&rows, x, ((x + y + phase) & 1) != 0, settings.threshold);
+            for (x, out) in row.iter_mut().enumerate().take(width - 3).skip(3) {
+                *out = baseline::<false>(&rows, x, ((x + y + phase) & 1) != 0, threshold);
             }
-            for (x, out) in row.iter_mut().enumerate().skip(size.width - 3) {
-                *out = baseline::<true>(&rows, x, ((x + y + phase) & 1) != 0, settings.threshold);
+            for (x, out) in row.iter_mut().enumerate().skip(width - 3) {
+                *out = baseline::<true>(&rows, x, ((x + y + phase) & 1) != 0, threshold);
             }
             // The guide can only widen bounds. Check the rare R/B candidates in
             // a separate loop, keeping the common neighbour pass vectorizable.
-            for x in (((y + phase) & 1)..size.width).step_by(2) {
+            for x in (((y + phase) & 1)..width).step_by(2) {
                 if row[x] != rows[3][x] {
-                    row[x] = if x >= 3 && x < size.width - 3 {
-                        guided::<false>(&rows, x, settings.threshold)
+                    row[x] = if x >= 3 && x < width - 3 {
+                        guided::<false>(&rows, x, threshold)
                     } else {
-                        guided::<true>(&rows, x, settings.threshold)
+                        guided::<true>(&rows, x, threshold)
                     };
                 }
             }
         });
-    Plane::new(size, output)
 }

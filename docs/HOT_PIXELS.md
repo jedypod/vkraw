@@ -20,6 +20,11 @@ experiments (`experiments/hot-pixel/HotPixelFilter_v4.cpp`, `hot_pixel_v3.h`):
   median smoothing. The implementation uses the prototype's squared tests.
 - Border offsets that leave the image use the opposite neighbour across the
   current site, preserving CFA parity. Images smaller than 8x8 pass through.
+- When the output is cropped (active area or camera default crop), only the
+  active area is filtered and its edges are the borders above. The masked
+  border is dark and discarded, so it must not set the lower bound of the
+  active sites beside it; otherwise cold defects in the first two rows and
+  columns survive. `--crop none` filters the whole decoded mosaic.
 
 ## X-Trans
 

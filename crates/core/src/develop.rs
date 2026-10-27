@@ -256,7 +256,13 @@ pub(crate) fn prepare_sensor(
     if let Some(settings) = options.hot_pixels {
         settings.validate()?;
         if options.cfa != Some(CfaMode::Raw) {
-            let filter = || crate::hot_pixels::filter(&frame.mosaic, settings);
+            // A cropped output discards the masked border; its samples must
+            // not bound the repair of the active sites beside it.
+            let area = match options.crop {
+                CropMode::Full => Rect::full(frame.mosaic.size()),
+                CropMode::ActiveArea | CropMode::Default => frame.active_area,
+            };
+            let filter = || crate::hot_pixels::filter(&frame.mosaic, area, settings);
             frame.mosaic.plane = match cpu_pool {
                 Some(pool) => pool.install(filter),
                 None => filter(),
