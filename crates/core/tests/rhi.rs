@@ -135,7 +135,7 @@ fn white_balance_does_not_change_raw_reconstruction_and_channel_clips_are_honore
 }
 
 #[test]
-fn guidance_threshold_and_donor_minimum_are_validated() {
+fn guidance_and_threshold_are_validated() {
     let valid = |s: Settings| s.validate().is_ok();
     for guide_sigma in [0., -0.1, f32::NAN, f32::INFINITY] {
         assert!(!valid(Settings {
@@ -149,42 +149,11 @@ fn guidance_threshold_and_donor_minimum_are_validated() {
             ..Default::default()
         }));
     }
-    for donor_minimum in [-0.01, 0.96, f32::NAN] {
-        assert!(!valid(Settings {
-            donor_minimum,
-            ..Default::default()
-        }));
-    }
     assert!(valid(Settings {
         guide_sigma: 0.5,
         threshold: 0.5,
-        donor_minimum: 0.95,
         ..Default::default()
     }));
-}
-
-#[test]
-fn rejected_boundary_donors_leave_unanchored_regions_unchanged() {
-    let input: Vec<_> = (0..17 * 17)
-        .map(|i| {
-            if (5..12).contains(&(i % 17)) && (5..12).contains(&(i / 17)) {
-                1.
-            } else {
-                0.5
-            }
-        })
-        .collect();
-    let mut out = image(17, 17, BayerPattern::Rggb, input.clone());
-    Rhi {
-        settings: Settings {
-            donor_minimum: 0.6,
-            dome_peak: 0.,
-            ..Settings::DEFAULT
-        },
-    }
-    .apply_full(&mut out, [1.; 3], [1.; 3], &CpuBackend)
-    .unwrap();
-    assert_eq!(out.samples(), input);
 }
 
 #[test]

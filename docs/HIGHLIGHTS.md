@@ -15,9 +15,7 @@ needed; no sparse RGB conversion, WB pass, dilated mask or padded processing can
    (`--rhi-threshold`, default **0.95**, range 0.5–1, capped at 0.99 times the
    colour's saturation level: its reference, or on X-Trans its measured
    plateau) with `m > 1e-6`
-   are fixed donors, with ratio `q=raw/m`; `--rhi-donor-minimum` (default
-   0) also rejects donors with `m` at or below that fraction of the lowest
-   clipping level. Higher samples with
+   are fixed donors, with ratio `q=raw/m`. Higher samples with
    usable MIN are unknowns. Negative samples and nonpositive MIN are absent
    graph vertices, not fabricated donors. Donor-free components remain raw.
 3. Red/blue use two-pixel axial neighbors; both greens share diagonal neighbors
@@ -145,8 +143,8 @@ Library callers set `DevelopOptions.highlight` to
 returns registered methods with default settings. Methods record their own
 settings in EXR metadata under the same names as their `--rhi-*` options
 (`rhi-extrapolate`, `rhi-threshold`, `rhi-iterations`, `rhi-tolerance`,
-`rhi-color-spread`, `rhi-donor-minimum`). Extrapolate,
-threshold, iteration cap, tolerance, colour spread and donor minimum are exposed
+`rhi-color-spread`). Extrapolate,
+threshold, iteration cap, tolerance and colour spread are exposed
 RHI controls, in that order; extrapolate and threshold are shown by default, the
 rest are advanced.
 The edge floor (0.003), per-region start and exact region size (256) are fixed. Median, dilation, donor rejection, interior attraction,

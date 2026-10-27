@@ -290,8 +290,7 @@ are 10 iterations per color field and residual tolerance 0.001. Change them with
 tolerance is stricter. These budgets apply only to RHI.
 `--rhi-color-spread` (default 0.1 stops) sets how far restored colour
 spreads across changes in highlight level: smaller changes are crossed freely, larger
-ones act as edges, and `--rhi-donor-minimum` (default 0)
-rejects donors whose MIN is at or below that fraction of the lowest clip.
+ones act as edges.
 Each clipped region's solve starts at its own donor mean and regions of at most
 256 unknowns are solved exactly. `--rhi-extrapolate STOPS`
 optionally continues the highlight gradient upward into areas where every

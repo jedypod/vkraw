@@ -40,8 +40,6 @@ pub struct Settings {
     /// blending in up to the clip; samples at or below it are donors. Capped
     /// at [`HEADROOM`] times each colour's saturation level.
     pub threshold: f32,
-    /// Minimum donor MIN relative to the lowest channel clip; 0 accepts all.
-    pub donor_minimum: f32,
     /// Extrapolation (tone dome) peak in stops above the clip; 0 disables. In cores where
     /// MIN itself is clipped, MIN's outward slope continues inward instead of
     /// a flat plateau; each core keeps that natural shape, scaled down as a
@@ -54,7 +52,6 @@ impl Settings {
         tolerance: 0.001,
         guide_sigma: 0.1,
         threshold: 0.95,
-        donor_minimum: 0.,
         dome_peak: 0.,
     };
     pub fn validate(self) -> Result<()> {
@@ -73,10 +70,6 @@ impl Settings {
         ensure!(
             self.threshold.is_finite() && (0.5..=1.).contains(&self.threshold),
             "rhi threshold must be in [.5, 1]"
-        );
-        ensure!(
-            self.donor_minimum.is_finite() && (0. ..=0.95).contains(&self.donor_minimum),
-            "rhi donor minimum must be in [0, .95]"
         );
         ensure!(
             self.dome_peak.is_finite() && (0. ..=8.).contains(&self.dome_peak),
@@ -134,7 +127,7 @@ const MIN_EXIT_TIME: f32 = 1e-9;
 const GUIDE_SCALE: f32 = 0.1;
 /// Lattice step: every neighbor of a repair vertex lies within two pixels.
 const REACH: usize = 2;
-static SETTINGS: [crate::backend::Setting; 6] = {
+static SETTINGS: [crate::backend::Setting; 5] = {
     use crate::backend::{Setting, SettingKind};
     [
         Setting {
@@ -205,20 +198,6 @@ static SETTINGS: [crate::backend::Setting; 6] = {
             unit: "stops",
             slider: Some((0.01, 1.)),
         },
-        Setting {
-            id: "donor-minimum",
-            label: "Boundary MIN minimum",
-            help: "Reject boundary donors whose MIN is at or below this fraction of the lowest channel clip. 0 accepts every donor.",
-            kind: SettingKind::Float {
-                min: 0.,
-                max: 0.95,
-                min_exclusive: false,
-                log: false,
-            },
-            default: 0.,
-            unit: "",
-            slider: Some((0., 0.95)),
-        },
     ]
 };
 impl HighlightReconstruction for Rhi {
@@ -242,7 +221,6 @@ impl HighlightReconstruction for Rhi {
             s.max_iterations as f64,
             s.tolerance,
             crate::backend::widen(s.guide_sigma),
-            crate::backend::widen(s.donor_minimum),
         ]
     }
     fn configure(&self, values: &[f64]) -> Result<super::Method> {
@@ -253,7 +231,6 @@ impl HighlightReconstruction for Rhi {
             max_iterations: values[2] as usize,
             tolerance: values[3],
             guide_sigma: values[4] as f32,
-            donor_minimum: values[5] as f32,
         };
         settings.validate()?;
         Ok(std::sync::Arc::new(Rhi { settings }))
@@ -308,10 +285,6 @@ impl HighlightReconstruction for Rhi {
                 self.settings.guide_sigma.to_string(),
             ),
             ("rhi-threshold".into(), self.settings.threshold.to_string()),
-            (
-                "rhi-donor-minimum".into(),
-                self.settings.donor_minimum.to_string(),
-            ),
             (
                 "rhi-extrapolate".into(),
                 self.settings.dome_peak.to_string(),
@@ -859,7 +832,6 @@ fn restore(
     let view = View::new(image, area);
     let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
     let (clipped, thresholds, highs) = levels(&view, clips, settings.threshold);
-    let donor_floor = settings.donor_minimum * clips.into_iter().fold(f32::INFINITY, f32::min);
     // Cheap no-op: do not allocate guide/maps for ordinary unclipped frames.
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
         return Ok(highs);
@@ -896,22 +868,12 @@ fn restore(
                 thresholds,
                 color,
                 settings,
-                donor_floor,
                 EXACT_MAX,
                 window,
                 Some(t),
             ),
             None => assemble::<4>(
-                view,
-                &minimum,
-                &tiles,
-                thresholds,
-                color,
-                settings,
-                donor_floor,
-                EXACT_MAX,
-                window,
-                None,
+                view, &minimum, &tiles, thresholds, color, settings, EXACT_MAX, window, None,
             ),
         })
     };
@@ -999,8 +961,7 @@ fn repair(
 }
 
 /// One color field's graph and solve. `N` neighbor slots: 4 for Bayer's
-/// structured lattices, [`SLOTS`] for X-Trans (`tables`). Donors need MIN
-/// above `donor_floor`. Regions of at most
+/// structured lattices, [`SLOTS`] for X-Trans (`tables`). Regions of at most
 /// `exact_max` unknowns are solved exactly: [`EXACT_MAX`], or 0 in tests
 /// that inspect the capped solve's hierarchy.
 #[allow(clippy::too_many_arguments)]
@@ -1011,7 +972,6 @@ fn assemble<const N: usize>(
     thresholds: [f32; 3],
     color: usize,
     settings: Settings,
-    donor_floor: f32,
     exact_max: usize,
     window: Rect,
     tables: Option<&xtrans::Tables>,
@@ -1042,9 +1002,7 @@ fn assemble<const N: usize>(
                     continue;
                 }
                 if s <= thresholds[color] {
-                    if minimum.at(x, y) > donor_floor {
-                        slots[lattice.column(x, y)] = -2;
-                    }
+                    slots[lattice.column(x, y)] = -2;
                 } else {
                     found.push((x, y));
                 }
@@ -1815,7 +1773,6 @@ mod tests {
                         [0.96; 3],
                         color,
                         settings,
-                        0.,
                         0,
                         full,
                         Some(t),
@@ -1827,7 +1784,6 @@ mod tests {
                         [0.96; 3],
                         color,
                         settings,
-                        0.,
                         0,
                         full,
                         None,
@@ -2167,14 +2123,13 @@ mod tests {
                         thresholds,
                         color,
                         NO_DOME,
-                        0.,
                         0,
                         full,
                         None,
                     )
                     .unwrap();
                     let b = assemble::<4>(
-                        &view, &windowed, &tiles, thresholds, color, NO_DOME, 0., 0, window, None,
+                        &view, &windowed, &tiles, thresholds, color, NO_DOME, 0, window, None,
                     )
                     .unwrap();
                     let (Some(a), Some(b)) = (a, b) else {
@@ -2296,7 +2251,6 @@ mod tests {
                         thresholds,
                         color,
                         NO_DOME,
-                        0.,
                         0,
                         window,
                         Some(&tables),

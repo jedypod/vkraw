@@ -1213,7 +1213,6 @@ mod tests {
             "highlight.rhi.tolerance",
             "highlight.rhi.color-spread",
             "highlight.rhi.threshold",
-            "highlight.rhi.donor-minimum",
             "highlight.rhi.extrapolate",
             "highlight.gainmatch.luminance-threshold",
             "highlight.gainmatch.chrominance-threshold",
