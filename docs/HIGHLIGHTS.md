@@ -146,13 +146,18 @@ small-region solves run in f64. The
 tolerance option is parsed as f64, validated for float32 representability and
 converted once; it does not select processing precision.
 
-One parallel CFA pass finds each color's clipped extent. MIN and field
-classification run only inside that rectangle grown by the two-pixel lattice
-reach: no repair vertex or donor contact exists outside it, so this is exactly
-the full-frame result without the marking cost of the rejected sparse support
-evaluation. Interior MIN sites skip lattice clamps but keep the same operand
-order. Rows classify in parallel; component discovery stays sequential so
-vertex numbering is unchanged. Edge weights are evaluated per row in parallel
+One parallel CFA pass finds each color's clipped extent. A second pass over
+that rectangle marks 32-photosite tiles holding a clipped sample, grown by one
+tile. Field classification, and on Bayer also MIN, run only in those tiles
+inside the rectangle grown by the two-pixel lattice reach: every repair
+vertex, donor contact and dome sample lies within a tile of a clipped sample,
+so this is exactly the full-frame result. Scattered lights no longer cost
+their bounding rectangle. X-Trans MIN stays dense for its notch filter.
+Interior MIN sites skip lattice clamps but keep the same operand order. Rows
+classify in parallel; components are found by a parallel lock-free
+union-find whose roots are each component's first candidate in scan order.
+Vertices are numbered by component in that order, members in scan order, so
+numbering does not depend on worker count. Edge weights are evaluated per row in parallel
 (both ends of an edge compute identical values), and the Galerkin hierarchy
 uses a dense coarse-cell lookup with per-row parallel accumulation in fine
 order. Pre-smoothing starts from zero, so its first sweep needs no product.

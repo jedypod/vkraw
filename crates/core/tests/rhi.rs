@@ -305,3 +305,52 @@ fn only_the_active_area_informs_or_receives_repairs() {
         assert_ne!(unrestricted.samples(), within.samples(), "{pattern:?}");
     }
 }
+
+#[test]
+fn worker_count_does_not_change_bits() {
+    // One large disc, many small discs and a thin diagonal: parallel
+    // labelling on every shape.
+    let (w, h) = (400, 300);
+    let input: Vec<_> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let disc = |cx: f32, cy: f32, r: f32| (x - cx).powi(2) + (y - cy).powi(2) < r * r;
+            let small = disc(
+                (x / 20.).floor() * 20. + 10.,
+                (y / 20.).floor() * 20. + 10.,
+                1. + (x / 20.) % 4.,
+            );
+            if disc(120., 150., 70.) || (x > 250. && small) || (x - y - 100.).abs() < 1.5 {
+                1.2
+            } else {
+                0.3 + 0.5 * x / w as f32 + 0.1 * (i % 3) as f32
+            }
+        })
+        .collect();
+    let run = |threads: usize| {
+        let mut out = image(w, h, BayerPattern::Rggb, input.clone());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                Rhi {
+                    settings: Settings {
+                        dome_peak: 0.,
+                        ..Settings::DEFAULT
+                    },
+                }
+                .apply_full(&mut out, [1.; 3], [1.; 3], &CpuBackend)
+                .unwrap()
+            });
+        out.samples().to_vec()
+    };
+    let one = run(1);
+    assert_ne!(one, input, "repaired nothing");
+    assert!(
+        one.iter()
+            .zip(run(8))
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "worker count changed bits"
+    );
+}

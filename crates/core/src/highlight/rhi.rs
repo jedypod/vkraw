@@ -25,6 +25,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 mod xtrans;
 
 /// Where each capped solve starts.
@@ -601,6 +602,93 @@ impl Minimum {
     }
 }
 
+impl Minimum {
+    /// MIN only inside `tiles`; elsewhere 0. Nothing reads it there: every
+    /// repair vertex, donor and dome sample lies within a hot tile's margin.
+    fn sparse(view: &View<'_>, window: Rect, tiles: &Tiles) -> Self {
+        let w = window.width();
+        let mut data = vec![0.; w * window.height()];
+        data.par_chunks_mut(w).enumerate().for_each(|(i, row)| {
+            let y = window.y[0] + i;
+            for (lo, hi) in tiles.spans(None, y, window) {
+                view.minimum_row(y, lo, &mut row[lo - window.x[0]..=hi - window.x[0]]);
+            }
+        });
+        Self { window, data }
+    }
+}
+
+/// Side of a [`Tiles`] cell, in photosites. At least every lattice step and
+/// [`DOME_REACH`], so one tile of margin holds every sample a vertex reads.
+const TILE: usize = 32;
+/// Tiles holding a sample above its colour's threshold (or NaN), grown by
+/// one tile. Scattered highlights span the frame; their tiles do not.
+struct Tiles {
+    columns: usize,
+    hot: Vec<[bool; 3]>,
+}
+impl Tiles {
+    fn new(view: &View<'_>, thresholds: [f32; 3], extent: Rect) -> Self {
+        let (columns, rows) = (view.w.div_ceil(TILE), view.h.div_ceil(TILE));
+        let mut seed = vec![[false; 3]; columns * rows];
+        seed.par_chunks_mut(columns)
+            .enumerate()
+            .for_each(|(ty, tiles)| {
+                let y0 = (ty * TILE).max(extent.y[0]);
+                let y1 = ((ty + 1) * TILE - 1).min(extent.y[1]);
+                for y in y0..=y1 {
+                    for x in extent.x[0]..=extent.x[1] {
+                        let s = view.raw(x, y);
+                        let c = view.color(x, y);
+                        if s > thresholds[c] || s.is_nan() {
+                            tiles[x / TILE][c] = true;
+                        }
+                    }
+                }
+            });
+        let hot = (0..columns * rows)
+            .into_par_iter()
+            .map(|t| {
+                let (tx, ty) = (t % columns, t / columns);
+                let mut any = [false; 3];
+                for yy in ty.saturating_sub(1)..=(ty + 1).min(rows - 1) {
+                    for xx in tx.saturating_sub(1)..=(tx + 1).min(columns - 1) {
+                        let s = seed[yy * columns + xx];
+                        any = std::array::from_fn(|c| any[c] || s[c]);
+                    }
+                }
+                any
+            })
+            .collect();
+        Self { columns, hot }
+    }
+    /// Inclusive `x` spans of hot tiles (of `color`, or any) on row `y`,
+    /// clipped to `window`.
+    fn spans(&self, color: Option<usize>, y: usize, window: Rect) -> Vec<(usize, usize)> {
+        let row = &self.hot[y / TILE * self.columns..][..self.columns];
+        let hot = |t: [bool; 3]| color.map_or(t.iter().any(|&h| h), |c| t[c]);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let first = window.x[0] / TILE;
+        for (tx, &tile) in row
+            .iter()
+            .enumerate()
+            .take(window.x[1] / TILE + 1)
+            .skip(first)
+        {
+            if !hot(tile) {
+                continue;
+            }
+            let lo = (tx * TILE).max(window.x[0]);
+            let hi = ((tx + 1) * TILE - 1).min(window.x[1]);
+            match spans.last_mut() {
+                Some(last) if last.1 + 1 == lo => last.1 = hi,
+                _ => spans.push((lo, hi)),
+            }
+        }
+        spans
+    }
+}
+
 /// One color field's sites inside its repair window, in lower-left scan order.
 struct Lattice {
     kind: Kind,
@@ -704,18 +792,24 @@ impl Lattice {
             Kind::BayerGreen | Kind::XTrans(_) => self.window.y[0] + row,
         }
     }
-    /// This field's sites on lower-left row `y`, ascending.
-    fn xs<'a>(&'a self, v: &'a View<'_>, y: usize) -> impl Iterator<Item = usize> + 'a {
+    /// This field's sites on lower-left row `y` within `lo..=hi`, ascending.
+    fn xs<'a>(
+        &'a self,
+        v: &'a View<'_>,
+        y: usize,
+        lo: usize,
+        hi: usize,
+    ) -> impl Iterator<Item = usize> + 'a {
         let (start, step) = match self.kind {
-            Kind::XTrans(_) => (self.window.x[0], 1),
+            Kind::XTrans(_) => (lo, 1),
             Kind::BayerGreen => {
                 let phase = usize::from(v.color(0, y) != 1);
-                (self.window.x[0] + ((self.window.x[0] & 1) ^ phase), 2)
+                (lo + ((lo & 1) ^ phase), 2)
             }
-            Kind::BayerChroma => (self.origin[0], 2),
+            Kind::BayerChroma => (lo + ((lo ^ self.origin[0]) & 1), 2),
         };
         let all = !matches!(self.kind, Kind::XTrans(_));
-        (start..=self.window.x[1])
+        (start..=hi)
             .step_by(step)
             .filter(move |&x| all || v.color(x, y) == self.color)
     }
@@ -788,7 +882,13 @@ fn restore(
     } else {
         REACH
     };
-    let mut minimum = Minimum::new(&view, union.grow(reach, w, h));
+    let tiles = Tiles::new(&view, thresholds, union);
+    // X-Trans notching filters MIN beyond the tiles' margin: keep it dense.
+    let mut minimum = if tables.is_some() {
+        Minimum::new(&view, union.grow(reach, w, h))
+    } else {
+        Minimum::sparse(&view, union.grow(reach, w, h), &tiles)
+    };
     if tables.is_some() {
         xtrans::notch(&view, &mut minimum, thresholds);
     }
@@ -797,10 +897,19 @@ fn restore(
     let budget = settings.budget();
     let field = |view: &View<'_>, color: usize| -> Result<Option<Field>> {
         windows[color].map_or(Ok(None), |window| match &tables {
-            Some(t) => {
-                assemble::<SLOTS>(view, &minimum, thresholds, color, settings, window, Some(t))
-            }
-            None => assemble::<4>(view, &minimum, thresholds, color, settings, window, None),
+            Some(t) => assemble::<SLOTS>(
+                view,
+                &minimum,
+                &tiles,
+                thresholds,
+                color,
+                settings,
+                window,
+                Some(t),
+            ),
+            None => assemble::<4>(
+                view, &minimum, &tiles, thresholds, color, settings, window, None,
+            ),
         })
     };
     // Color fields are independent: each reads and writes only its own
@@ -888,9 +997,11 @@ fn repair(
 
 /// One color field's graph and solve. `N` neighbor slots: 4 for Bayer's
 /// structured lattices, [`SLOTS`] for X-Trans (`tables`).
+#[allow(clippy::too_many_arguments)]
 fn assemble<const N: usize>(
     v: &View<'_>,
     minimum: &Minimum,
+    tiles: &Tiles,
     thresholds: [f32; 3],
     color: usize,
     settings: Settings,
@@ -903,78 +1014,138 @@ fn assemble<const N: usize>(
     );
     let edge_floor = settings.edge_floor;
     let lattice = Lattice::new(v, color, window, tables);
-    // Fixed donors -2, unknown candidates -1, visited -4, absent -3.
-    // Rows classify independently; candidates keep lower-left scan order.
+    // Fixed donors -2, absent -3; candidates hold their scan-order rank, then
+    // their vertex number. Rows classify independently, only in hot tiles: a
+    // donor matters only next to a candidate.
     let mut index = vec![-3i32; lattice.pitch * lattice.rows];
-    let candidates: Vec<(usize, usize)> = index
-        .par_chunks_mut(lattice.pitch.max(1))
+    let pitch = lattice.pitch.max(1);
+    let found: Vec<Vec<(usize, usize)>> = index
+        .par_chunks_mut(pitch)
         .enumerate()
-        .flat_map_iter(|(row, slots)| {
+        .map(|(row, slots)| {
             let y = lattice.y(row);
             let mut found = Vec::new();
-            for x in lattice.xs(v, y) {
+            let spans = tiles.spans(Some(color), y, window);
+            for x in spans
+                .into_iter()
+                .flat_map(|(lo, hi)| lattice.xs(v, y, lo, hi))
+            {
                 let s = v.raw(x, y);
                 if s < 0. || minimum.at(x, y) <= MINIMUM {
                     continue;
                 }
-                let slot = &mut slots[lattice.column(x, y)];
                 if s <= thresholds[color] {
-                    *slot = -2;
+                    slots[lattice.column(x, y)] = -2;
                 } else {
-                    *slot = -1;
                     found.push((x, y));
                 }
             }
             found
         })
         .collect();
+    let mut first = Vec::with_capacity(found.len());
+    let mut n = 0usize;
+    for row in &found {
+        first.push(n);
+        n += row.len();
+    }
+    ensure!(
+        i32::try_from(n).is_ok(),
+        "rhi field has too many repair candidates"
+    );
+    index
+        .par_chunks_mut(pitch)
+        .zip(found.par_iter().zip(&first))
+        .for_each(|(slots, (row, &first))| {
+            for (k, &(x, y)) in row.iter().enumerate() {
+                slots[lattice.column(x, y)] = (first + k) as i32;
+            }
+        });
+    let candidates: Vec<(usize, usize)> = found.into_par_iter().flatten().collect();
     let neighbors = |x: usize, y: usize| {
         lattice.steps::<N>(x, y).map(|d| {
             d.and_then(|(dx, dy)| v.neighbor(x, y, dx, dy))
                 .and_then(|(xx, yy)| Some((xx, yy, lattice.slot(xx, yy)?)))
         })
     };
-    let mut points = Vec::new();
-    // Anchored components occupy contiguous vertex ranges, in vertex order.
-    let mut components: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut queue = Vec::new();
-    // Drop components without any measured donor. They are singular Neumann
-    // systems and contain no information to restore; leave raw unchanged.
-    for (x, y) in candidates {
-        let slot = lattice.slot(x, y).unwrap();
-        if index[slot] != -1 {
-            continue;
+    // Lock-free union-find over ranks. Links always point to a lower rank,
+    // so each root is its component's first candidate in scan order.
+    let parent: Vec<AtomicU32> = (0..n as u32).into_par_iter().map(AtomicU32::new).collect();
+    let find = |mut i: u32| loop {
+        let p = parent[i as usize].load(Relaxed);
+        if p == i {
+            break i;
         }
-        queue.clear();
-        queue.push((x, y, slot));
-        index[slot] = -4;
-        let mut anchor = false;
-        let mut i = 0;
-        while i < queue.len() {
-            let (x, y, _) = queue[i];
-            i += 1;
-            for (xx, yy, j) in neighbors(x, y).into_iter().flatten() {
-                if index[j] == -2 {
-                    anchor = true;
-                } else if index[j] == -1 {
-                    index[j] = -4;
-                    queue.push((xx, yy, j));
+        // Path halving: a non-root only ever moves to another ancestor.
+        let g = parent[p as usize].load(Relaxed);
+        if g != p {
+            parent[i as usize].store(g, Relaxed);
+        }
+        i = p;
+    };
+    let anchored: Vec<AtomicBool> = (0..n)
+        .into_par_iter()
+        .map(|_| AtomicBool::new(false))
+        .collect();
+    candidates.par_iter().enumerate().for_each(|(i, &(x, y))| {
+        for (_, _, slot) in neighbors(x, y).into_iter().flatten() {
+            let j = index[slot];
+            if j == -2 {
+                anchored[i].store(true, Relaxed);
+            } else if j >= 0 {
+                let (mut a, mut b) = (find(i as u32), find(j as u32));
+                while a != b {
+                    let (high, low) = (a.max(b), a.min(b));
+                    match parent[high as usize].compare_exchange(high, low, Relaxed, Relaxed) {
+                        Ok(_) => break,
+                        Err(_) => (a, b) = (find(high), find(low)),
+                    }
                 }
             }
         }
-        let first = points.len();
-        for &(x, y, slot) in &queue {
-            if anchor {
-                index[slot] = i32::try_from(points.len())?;
-                points.push((x, y));
-            } else {
-                index[slot] = -3;
-            }
+    });
+    let root: Vec<u32> = (0..n as u32).into_par_iter().map(find).collect();
+    (0..n).into_par_iter().for_each(|i| {
+        if anchored[i].load(Relaxed) {
+            anchored[root[i] as usize].store(true, Relaxed);
         }
-        if anchor {
-            components.push(first..points.len());
+    });
+    // Anchored components occupy contiguous vertex ranges, in order of their
+    // first candidate; members keep scan order. Drop components without any
+    // measured donor. They are singular Neumann systems and contain no
+    // information to restore; leave raw unchanged.
+    let mut component = vec![u32::MAX; n];
+    let mut sizes: Vec<usize> = Vec::new();
+    for i in 0..n {
+        let r = root[i] as usize;
+        if r == i && anchored[i].load(Relaxed) {
+            component[i] = sizes.len() as u32;
+            sizes.push(0);
+        }
+        if let Some(size) = sizes.get_mut(component[r] as usize) {
+            *size += 1;
         }
     }
+    let mut components: Vec<std::ops::Range<usize>> = Vec::with_capacity(sizes.len());
+    let mut next = Vec::with_capacity(sizes.len());
+    for size in sizes {
+        let start = components.last().map_or(0, |r| r.end);
+        next.push(start);
+        components.push(start..start + size);
+    }
+    let mut points = vec![(0, 0); components.last().map_or(0, |r| r.end)];
+    for (i, &(x, y)) in candidates.iter().enumerate() {
+        let slot = lattice.slot(x, y).unwrap();
+        index[slot] = match next.get_mut(component[root[i] as usize] as usize) {
+            Some(k) => {
+                points[*k] = (x, y);
+                *k += 1;
+                (*k - 1) as i32
+            }
+            None => -3,
+        };
+    }
+    drop((candidates, parent, anchored, root, component));
     if points.is_empty() {
         return Ok(None);
     }
@@ -1556,6 +1727,14 @@ mod tests {
     use crate::image::{BayerPattern, CfaPattern, Plane, Size, XTransPattern};
     const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
     /// The Fujifilm layout seen from each of its 36 tile phases.
+    /// Tiles that visit the whole frame, as before tiling.
+    fn every_tile(view: &View<'_>) -> Tiles {
+        let columns = view.w.div_ceil(TILE);
+        Tiles {
+            columns,
+            hot: vec![[true; 3]; columns * view.h.div_ceil(TILE)],
+        }
+    }
     fn xtrans_layouts() -> Vec<XTransPattern> {
         let fuji = XTransPattern::from_name(FUJI).unwrap();
         (0..36).map(|p| fuji.shifted(p % 6, p / 6)).collect()
@@ -1639,13 +1818,23 @@ mod tests {
                     Some(t) => assemble::<SLOTS>(
                         &view,
                         &minimum,
+                        &every_tile(&view),
                         [0.96; 3],
                         color,
                         settings,
                         full,
                         Some(t),
                     ),
-                    None => assemble::<4>(&view, &minimum, [0.96; 3], color, settings, full, None),
+                    None => assemble::<4>(
+                        &view,
+                        &minimum,
+                        &every_tile(&view),
+                        [0.96; 3],
+                        color,
+                        settings,
+                        full,
+                        None,
+                    ),
                 };
                 let Some(field) = field.unwrap() else {
                     return 0;
@@ -1923,12 +2112,14 @@ mod tests {
                 let thresholds = [0.96; 3];
                 let clipped = summarize(&view, thresholds);
                 let union = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union);
-                let windowed = Minimum::new(&view, union.unwrap().grow(REACH, w, h));
+                let tiles = Tiles::new(&view, thresholds, union.unwrap());
+                let windowed = Minimum::sparse(&view, union.unwrap().grow(REACH, w, h), &tiles);
                 for (color, clipped) in clipped.iter().enumerate() {
                     let window = clipped.extent.unwrap().grow(REACH, w, h);
                     let a = assemble::<4>(
                         &view,
                         &dense,
+                        &every_tile(&view),
                         thresholds,
                         color,
                         Settings::ORIGINAL,
@@ -1939,6 +2130,7 @@ mod tests {
                     let b = assemble::<4>(
                         &view,
                         &windowed,
+                        &tiles,
                         thresholds,
                         color,
                         Settings::ORIGINAL,
@@ -2039,10 +2231,12 @@ mod tests {
             let windowed = Minimum::new(&view, union.unwrap().grow(REACH, w, h));
             for (color, clipped) in clipped.iter().enumerate() {
                 let window = clipped.extent.unwrap().grow(REACH, w, h);
-                let field = |minimum: &Minimum, window: Rect| {
+                let tiles = Tiles::new(&view, thresholds, union.unwrap());
+                let field = |minimum: &Minimum, tiles: &Tiles, window: Rect| {
                     assemble::<SLOTS>(
                         &view,
                         minimum,
+                        tiles,
                         thresholds,
                         color,
                         Settings::ORIGINAL,
@@ -2052,7 +2246,10 @@ mod tests {
                     .unwrap()
                     .unwrap()
                 };
-                let (a, b) = (field(&dense, full), field(&windowed, window));
+                let (a, b) = (
+                    field(&dense, &every_tile(&view), full),
+                    field(&windowed, &tiles, window),
+                );
                 assert_eq!(a.pixels, b.pixels, "{i}");
                 let (a, b) = (a.system.unwrap(), b.system.unwrap());
                 assert!(a.directional());
