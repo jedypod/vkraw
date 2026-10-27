@@ -11,6 +11,7 @@ use rawler::{
     RawImageData,
     decoders::{Decoder, FormatHint, RawDecodeParams, WellKnownIFD},
     formats::tiff::Value,
+    imgop::raw::apply_linearization_table,
     rawimage::RawPhotometricInterpretation,
     rawsource::RawSource,
 };
@@ -200,7 +201,13 @@ pub fn load_with(path: &Path, normalize: Normalize) -> Result<RawFrame> {
 pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
-    let raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
+    let mut raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
+    // rawler leaves a DNG LinearizationTable for the caller to apply.
+    if let (Some(table), RawImageData::Integer(samples)) =
+        (raw.linearization_table.take(), &mut raw.data)
+    {
+        apply_linearization_table(samples, raw.width * raw.cpp, &table);
+    }
     ensure!(
         raw.fuji_rotation_width.is_none(),
         "unsupported rotated sensor"

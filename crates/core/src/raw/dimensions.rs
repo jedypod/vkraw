@@ -1,4 +1,4 @@
-//! Metadata-only sizing for rawler v0.8.0's CR3/CR2/NEF/ARW/RW2/ORF/RAF layouts.
+//! Metadata-only sizing for rawler's CR3/CR2/NEF/ARW/RW2/ORF/RAF layouts.
 //! Raw selection and sensor dimension corrections follow its corresponding
 //! decoders. Preview sizes and dummy decode (which allocates sample storage)
 //! must not be used for memory admission.

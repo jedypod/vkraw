@@ -31,12 +31,15 @@ disable publishing.
   RI follows Kiku et al. (ICIP 2013), DOI 10.1109/ICIP.2013.6738475.
 - Robertson isotemperature data comes from Robertson (1968), as tabulated by
   Wyszecki & Stiles (2000), table 1(3.11).
-- rawler v0.8.0 is LGPL-2.1; its license text is in
+- rawler 0.8.0 (dnglab `main` at revision
+  `c4eec9e1ddd5cad1d3df5c6ea9d41fac843d3aed`) is LGPL-2.1; its license text is in
   [licenses/rawler-LGPL-2.1.txt](licenses/rawler-LGPL-2.1.txt). Release binaries
   link it statically. Its complete source is available from
-  [dnglab v0.8.0](https://github.com/dnglab/dnglab/tree/v0.8.0/rawler) and under
+  [dnglab c4eec9e](https://github.com/dnglab/dnglab/tree/c4eec9e1ddd5cad1d3df5c6ea9d41fac843d3aed/rawler) and under
   `vendor/` in each release's source archive, so vkraw can be rebuilt against a
   modified rawler.
+- option-ext 0.2.0, used unmodified by rawler through `dirs`, is MPL-2.0. Its
+  source is under `vendor/` in each release's source archive.
 - exr 1.74.2 is BSD-3-Clause. Every other dependency uses a permissive license
   (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0 or CC0-1.0, often as a choice).
   See the locked upstream packages for their license notices and full
