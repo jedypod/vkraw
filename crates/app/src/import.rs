@@ -6,19 +6,15 @@
 //! command line, while an explicitly chosen symlink is followed. Visited
 //! folders are tracked by canonical identity, so aliases and mount loops
 //! cannot recurse forever. A failure in one folder does not discard others.
-//! Files with a recognized extension are probed by the decoder before they
-//! are added; a recognized extension alone does not admit a frame. Frames of
-//! one sequence share their properties, so of the numbered files in a folder
-//! with the same prefix, extension and padding only the first is probed; the
-//! rest take its CFA kind unopened. If the first is rejected, the rest are
-//! probed one by one.
+//! Files are admitted by extension without being opened: the decoder first
+//! reads a frame when it is previewed or exported, and reports files it
+//! rejects then.
 use crate::{
     discovery::{self, EntryKind, entry_kind, located},
     queue::Candidate,
-    sequence,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -27,7 +23,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use vkraw_core::image::CfaKind;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImportEvent {
@@ -36,9 +31,9 @@ pub enum ImportEvent {
         path: PathBuf,
         namespace: OsString,
     },
-    /// Probed frames ready to add, committed as a batch.
+    /// Frames ready to add, committed as a batch.
     Frames(Vec<Candidate>),
-    /// A file with a RAW extension the decoder rejected.
+    /// An explicitly chosen file without a RAW extension.
     Unsupported {
         path: PathBuf,
         reason: String,
@@ -64,17 +59,12 @@ pub struct ImportSummary {
     pub cancelled: bool,
 }
 
-const PROBE_THREADS: usize = 4;
-// Make frames available and observe cancellation without waiting for a whole
-// sequence to finish validation, while amortizing probe thread creation.
-const PROBE_BATCH: usize = 16;
 struct Scan<'a> {
     cancel: &'a AtomicBool,
     emit: &'a mut dyn FnMut(ImportEvent),
     visited: HashSet<PathBuf>,
     summary: ImportSummary,
     folders: usize,
-    probe: &'a (dyn Fn(&Path) -> anyhow::Result<CfaKind> + Sync),
 }
 impl Scan<'_> {
     fn cancelled(&mut self) -> bool {
@@ -90,89 +80,13 @@ impl Scan<'_> {
             message,
         });
     }
-    /// Probe and commit files, preserving their order. A sequence run's
-    /// first file ends its batch, so the rest of the run can take its kind.
+    /// Commit `files` as one batch, preserving their order.
     fn commit(&mut self, files: Vec<PathBuf>) {
-        if files.is_empty() {
-            self.commit_batch(&[]);
-            return;
-        }
-        let keys: Vec<_> = files.iter().map(|path| run_key(path)).collect();
-        let mut members = HashMap::<_, usize>::new();
-        for key in keys.iter().flatten() {
-            *members.entry(key).or_default() += 1;
-        }
-        // Each run's first file's kind once committed; None if rejected.
-        let mut runs = HashMap::new();
-        let mut batch = Vec::with_capacity(PROBE_BATCH);
-        for (path, key) in files.iter().zip(&keys) {
-            let known = key.as_ref().and_then(|key| runs.get(key));
-            let first = match key {
-                Some(key) if known.is_none() && members[key] > 1 => Some(key),
-                _ => None,
-            };
-            batch.push((path.clone(), known.copied().flatten()));
-            if first.is_some() || batch.len() == PROBE_BATCH {
-                if self.cancelled() {
-                    return;
-                }
-                let kind = self.commit_batch(&std::mem::take(&mut batch));
-                if let Some(key) = first {
-                    runs.insert(key, kind);
-                }
-            }
-        }
-        if !batch.is_empty() && !self.cancelled() {
-            self.commit_batch(&batch);
-        }
-    }
-    /// Commit `files`, probing those without a known kind. Returns the last
-    /// file's kind when it was admitted.
-    fn commit_batch(&mut self, files: &[(PathBuf, Option<CfaKind>)]) -> Option<CfaKind> {
-        let probe = self.probe;
-        let one = |(path, known): (PathBuf, Option<CfaKind>)| {
-            let located = located(&path);
-            let canonical = path.canonicalize();
-            let result = match (&canonical, &located, known) {
-                (Ok(_), Ok(_), Some(kind)) => Ok(kind),
-                (Ok(_), Ok(_), None) => probe(&path).map_err(|e| format!("{e:#}")),
-                (Err(e), _, _) | (_, Err(e), _) => Err(format!("read input: {e}")),
-            };
-            (path, canonical, located, result)
-        };
-        // Metadata probes are I/O bound: a few short-lived threads, not the
-        // shared compute pool or Rayon's global pool.
-        let chunk = files.len().div_ceil(PROBE_THREADS).max(1);
-        let probed: Vec<_> = std::thread::scope(|scope| {
-            let workers: Vec<_> = files
-                .chunks(chunk)
-                .map(|part| {
-                    let part = part.to_vec();
-                    scope.spawn(move || part.into_iter().map(one).collect::<Vec<_>>())
-                })
-                .collect();
-            workers
-                .into_iter()
-                .flat_map(|w| w.join().expect("probe thread"))
-                .collect()
-        });
-        let mut frames = Vec::new();
-        let mut last = None;
-        for (path, canonical, located, result) in probed {
-            last = result.as_ref().ok().copied();
-            match result {
-                Ok(cfa) => frames.push(Candidate {
-                    path: canonical.unwrap(),
-                    located: located.unwrap(),
-                    cfa: Some(cfa),
-                }),
-                Err(reason) if canonical.is_err() || located.is_err() => {
-                    self.error(&path, reason);
-                }
-                Err(reason) => {
-                    self.summary.unsupported += 1;
-                    (self.emit)(ImportEvent::Unsupported { path, reason });
-                }
+        let mut frames = Vec::with_capacity(files.len());
+        for path in files {
+            match (path.canonicalize(), located(&path)) {
+                (Ok(path), Ok(located)) => frames.push(Candidate { path, located }),
+                (Err(e), _) | (_, Err(e)) => self.error(&path, format!("read input: {e}")),
             }
         }
         if !frames.is_empty() {
@@ -183,7 +97,6 @@ impl Scan<'_> {
             folders: self.folders,
             files: self.summary.found,
         });
-        last
     }
     fn walk(&mut self, directory: &Path) {
         let mut stack = vec![directory.to_owned()];
@@ -237,23 +150,12 @@ impl Scan<'_> {
         }
     }
 }
-/// The sequence run a file belongs to: its folder, prefix, extension and
-/// number padding.
-fn run_key(path: &Path) -> Option<(sequence::Key, usize)> {
-    sequence::parse(path).map(|(key, _, padding)| (key, padding))
-}
-/// Decoder validation used for imports, and the sensor's CFA kind: metadata
-/// only.
-pub(crate) fn probe(path: &Path) -> anyhow::Result<CfaKind> {
-    Ok(vkraw_core::raw::probe_frame(path)?.cfa)
-}
 /// Import `paths` (files and folders, used literally). Events are emitted on
 /// the calling thread in a deterministic order; already emitted frames stay
 /// committed if the scan is cancelled.
 pub fn scan(
     paths: &[PathBuf],
     cancel: &AtomicBool,
-    probe: &(dyn Fn(&Path) -> anyhow::Result<CfaKind> + Sync),
     emit: &mut dyn FnMut(ImportEvent),
 ) -> ImportSummary {
     let mut scan = Scan {
@@ -262,7 +164,6 @@ pub fn scan(
         visited: HashSet::new(),
         summary: ImportSummary::default(),
         folders: 0,
-        probe,
     };
     for path in paths {
         if scan.cancelled() {
@@ -337,7 +238,6 @@ pub(crate) fn scan_glob(
                     Ok(located) => frames.push(Candidate {
                         path: input.path,
                         located,
-                        cfa: None,
                     }),
                     Err(e) => {
                         summary.errors += 1;
@@ -393,7 +293,7 @@ impl Importer {
                     }
                 }
                 ImportKind::Paths => {
-                    scan(&paths, &flag, &probe, &mut emit);
+                    scan(&paths, &flag, &mut emit);
                 }
             })
             .expect("spawn import thread");
@@ -420,19 +320,9 @@ mod tests {
         fs::write(&path, []).unwrap();
         path
     }
-    /// Accept files whose name does not contain "bad".
-    fn fake_probe(path: &Path) -> anyhow::Result<CfaKind> {
-        anyhow::ensure!(
-            !path.to_string_lossy().contains("bad"),
-            "decoder rejected the file"
-        );
-        Ok(CfaKind::Bayer)
-    }
     fn run(paths: &[PathBuf]) -> (Vec<ImportEvent>, ImportSummary) {
         let mut events = Vec::new();
-        let summary = scan(paths, &AtomicBool::new(false), &fake_probe, &mut |e| {
-            events.push(e)
-        });
+        let summary = scan(paths, &AtomicBool::new(false), &mut |e| events.push(e));
         (events, summary)
     }
     fn frames(events: &[ImportEvent]) -> Vec<PathBuf> {
@@ -445,146 +335,29 @@ mod tests {
             .flatten()
             .collect()
     }
+    #[cfg(unix)]
     #[test]
-    fn large_folder_commits_before_all_probes_and_cancels_between_batches() {
-        use std::sync::atomic::AtomicUsize;
-        let directory = tempfile::tempdir().unwrap();
-        // Not a sequence: every file is probed.
-        for index in 0..40 {
-            file(directory.path(), &format!("frame_{index:04}_x.dng"));
+    fn files_are_admitted_without_being_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let files: Vec<_> = (0..40)
+            .map(|i| file(&root, &format!("frame_{i:04}_x.dng")))
+            .collect();
+        for path in &files {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
         }
-        let cancel = AtomicBool::new(false);
-        let probed = AtomicUsize::new(0);
-        let mut admitted = Vec::new();
-        let summary = scan(
-            &[directory.path().to_owned()],
-            &cancel,
-            &|_| {
-                probed.fetch_add(1, Ordering::Relaxed);
-                Ok(CfaKind::Bayer)
-            },
-            &mut |event| {
-                if let ImportEvent::Frames(frames) = event {
-                    assert!(
-                        probed.load(Ordering::Relaxed) < 40,
-                        "whole folder probed before first admission"
-                    );
-                    admitted.extend(frames);
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
-        );
-        assert!(summary.cancelled);
-        assert_eq!(summary.found, admitted.len());
-        assert_eq!(probed.load(Ordering::Relaxed), admitted.len());
-        assert!(!admitted.is_empty());
-        assert!(
-            admitted
-                .windows(2)
-                .all(|pair| pair[0].located < pair[1].located)
-        );
-        let (events, complete) = run(&[directory.path().to_owned()]);
-        let all = frames(&events);
-        assert_eq!(complete.found, 40);
-        assert!(!complete.cancelled);
-        assert!(all.windows(2).all(|pair| pair[0] < pair[1]));
-    }
-
-    /// Scan `root`, recording which files `probe` was called for.
-    fn run_counting(
-        root: &Path,
-        probe: impl Fn(&Path) -> anyhow::Result<CfaKind> + Sync,
-    ) -> (Vec<ImportEvent>, ImportSummary, Vec<PathBuf>) {
-        let probed = std::sync::Mutex::new(Vec::new());
-        let mut events = Vec::new();
-        let summary = scan(
-            &[root.to_owned()],
-            &AtomicBool::new(false),
-            &|path| {
-                probed.lock().unwrap().push(path.to_owned());
-                probe(path)
-            },
-            &mut |e| events.push(e),
-        );
-        let mut probed = probed.into_inner().unwrap();
-        probed.sort();
-        (events, summary, probed)
+        let (events, summary) = run(std::slice::from_ref(&root));
+        assert_eq!(frames(&events), files);
+        assert_eq!((summary.found, summary.unsupported), (40, 0));
+        let batches = events
+            .iter()
+            .filter(|e| matches!(e, ImportEvent::Frames(_)))
+            .count();
+        assert_eq!(batches, 1, "a folder commits as one batch");
     }
     #[test]
-    fn sequence_runs_probe_only_their_first_frame() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap();
-        let sequence: Vec<_> = (1..=40)
-            .map(|i| file(&root, &format!("clip_{i:04}.dng")))
-            .collect();
-        // Loose files, and runs broken by padding, prefix or extension.
-        let loose = [
-            file(&root, "clip_7.dng"),
-            file(&root, "clip_8.dng"),
-            file(&root, "clip_0041.nef"),
-            file(&root, "other_0001.dng"),
-            file(&root, "still.dng"),
-        ];
-        let (events, summary, probed) = run_counting(&root, |path| {
-            Ok(if path.to_string_lossy().contains("clip_0") {
-                CfaKind::XTrans
-            } else {
-                CfaKind::Bayer
-            })
-        });
-        assert_eq!(summary.found, 45);
-        let mut expected = vec![
-            sequence[0].clone(),
-            loose[0].clone(),
-            loose[2].clone(),
-            loose[3].clone(),
-            loose[4].clone(),
-        ];
-        expected.sort();
-        assert_eq!(probed, expected);
-        let admitted: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                ImportEvent::Frames(f) => Some(f.iter()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        // Every member takes the first frame's kind, in natural order.
-        let members: Vec<_> = admitted
-            .iter()
-            .filter(|c| c.cfa == Some(CfaKind::XTrans))
-            .map(|c| c.located.clone())
-            .collect();
-        assert_eq!(members, [&sequence[..], &loose[2..3]].concat());
-        // The first frame commits alone; the rest follow in probe batches.
-        let sizes: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                ImportEvent::Frames(f) => Some(f.len()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(sizes[0], 1);
-        assert!(sizes.iter().all(|&size| size <= PROBE_BATCH));
-    }
-    #[test]
-    fn a_rejected_first_frame_probes_the_rest_of_its_run() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap();
-        let sequence: Vec<_> = (1..=20)
-            .map(|i| file(&root, &format!("clip_{i:04}.dng")))
-            .collect();
-        let (events, summary, probed) = run_counting(&root, |path| {
-            anyhow::ensure!(!path.ends_with("clip_0001.dng"), "truncated");
-            Ok(CfaKind::Bayer)
-        });
-        assert_eq!(probed, sequence);
-        assert_eq!((summary.found, summary.unsupported), (19, 1));
-        assert_eq!(frames(&events), sequence[1..]);
-    }
-    #[test]
-    fn mixed_imports_probe_and_report_without_losing_valid_frames() {
+    fn mixed_imports_report_without_losing_valid_frames() {
         let d = tempfile::tempdir().unwrap();
         let base = d.path().canonicalize().unwrap();
         let root = base.join("shoot");
@@ -606,19 +379,15 @@ mod tests {
         assert_eq!(
             frames(&events),
             [
+                root.join("a/bad.dng"),
                 root.join("a/one.DNG"),
                 root.join("b/f2.cr3"),
                 root.join("b/f10.CR3"),
                 wild
             ]
         );
-        assert_eq!(summary.found, 4);
-        // Every frame carries the kind its probe reported.
-        assert!(events.iter().all(|e| match e {
-            ImportEvent::Frames(f) => f.iter().all(|c| c.cfa == Some(CfaKind::Bayer)),
-            _ => true,
-        }));
-        assert_eq!(summary.unsupported, 1);
+        assert_eq!(summary.found, 5);
+        assert_eq!(summary.unsupported, 0);
         assert_eq!(summary.errors, 1, "missing input");
         assert!(matches!(events.last(), Some(ImportEvent::Finished(_))));
     }
@@ -683,17 +452,12 @@ mod tests {
         }
         let cancel = AtomicBool::new(false);
         let mut batches = 0;
-        let summary = scan(
-            std::slice::from_ref(&root),
-            &cancel,
-            &fake_probe,
-            &mut |e| {
-                if matches!(e, ImportEvent::Frames(_)) {
-                    batches += 1;
-                    cancel.store(true, Ordering::Relaxed);
-                }
-            },
-        );
+        let summary = scan(std::slice::from_ref(&root), &cancel, &mut |e| {
+            if matches!(e, ImportEvent::Frames(_)) {
+                batches += 1;
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
         assert!(summary.cancelled);
         assert_eq!((batches, summary.found), (1, 1));
     }

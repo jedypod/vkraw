@@ -2,9 +2,7 @@
 //! Exercises linearization, odd sensor size, active-area CFA origin, repeating
 //! black levels, black deltas, as-shot neutral, crop and EXIF orientation.
 use vkraw_core::{
-    image::{
-        BayerPattern, CfaKind, CfaPattern, OrientOptions, Orientation, Rect, Size, XTransPattern,
-    },
+    image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size, XTransPattern},
     raw,
 };
 #[path = "../../../tests/support/dng.rs"]
@@ -33,35 +31,6 @@ fn dimension_probe_uses_dng_contents_without_decoding_samples() {
         Some(vkraw_core::image::Size::new(5, 5).unwrap())
     );
     assert!(raw::load(&path).is_err());
-}
-#[test]
-fn cfa_probe_reads_the_pattern_dimensions_without_decoding_samples() {
-    let dir = tempfile::tempdir().unwrap();
-    let write = |name: &str, mut bytes: Vec<u8>| {
-        // Metadata only: the sample strip (the file's tail) is cut off.
-        bytes.truncate(bytes.len() - 13 * 11 * 2);
-        let path = dir.path().join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
-    };
-    let bayer = write(
-        "bayer.DNG",
-        fixture_with_cfa(13, 11, [0, 0], [12, 10], 1, &[0, 1, 1, 2]),
-    );
-    let tile: Vec<u8> = (0..36).map(|i| [1, 0, 1, 1, 2, 1][i % 6]).collect();
-    let xtrans = write(
-        "xtrans.DNG",
-        fixture_with_cfa(13, 11, [0, 0], [12, 10], 1, &tile),
-    );
-    for (path, cfa) in [(bayer, CfaKind::Bayer), (xtrans, CfaKind::XTrans)] {
-        assert_eq!(
-            raw::probe_frame(&path).unwrap(),
-            raw::Probed {
-                size: Some(Size::new(13, 11).unwrap()),
-                cfa
-            }
-        );
-    }
 }
 #[test]
 fn decode_dng_preserves_linear_samples_and_metadata() {

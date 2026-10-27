@@ -79,7 +79,7 @@ No remote Actions run is required for local development.
 | Core `highlight::gainmatch` unit tests, `gainmatch_pipeline` | Pointwise Nuke-kernel parity on uniform colour for all Bayer phases and all 36 X-Trans tile phases (frame-edge windows lacking a colour stay bit-identical), an X-Trans develop to the lead gain, gain orders and per-channel clipping; bit-identical unmasked samples; clipped white to the lead gain; borders/small sizes; invalid inputs; pre-demosaic stage metadata and scratch admission |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
-| Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension and sensor-kind probes, orientation applied at normalize for every EXIF value and `--ignore-orientation` |
+| Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes, orientation applied at normalize for every EXIF value and `--ignore-orientation` |
 | Core `dmodx_reference` (float64 fixture from `tests/reference/generate_dmodx.py`, flat colour, measured samples, shift invariance) and the X-Trans case of `orientation` | X-Trans DMOD parity within 2e-6 over five layouts (the reference's `dmodx:fdc=0`); crops exact away from their borders; exact flip/rotation equivariance within 1e-5 |
 | Vulkan `dmodx` | X-Trans DMOD CPU/GPU parity within 2e-5 relative after the inverse transfer (measured samples within 4e-6), five phases of the Fujifilm layout, 6x6 to 137x133 frames, linear and log transfers, device tiles against the whole frame within 1e-6, fused half output |
 | Core `xtrans_selection`, X-Trans `raw_dng` and raw unit tests, Vulkan `xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host` | 6x6 X-Trans patterns from rawler and a synthetic DNG, joint black/CFA statistics, per-frame substitution of X-Trans DMOD with the configured post-filter and of highlights, with metadata; Bayer-only errors (an X-Trans algorithm on a Bayer frame, `--cfa-layout`), X-Trans hot-pixel repair and its metadata, X-Trans CFA export, scheduler planning, the device kernel's CFA kind, host fallback |
@@ -230,7 +230,7 @@ planning with strict collisions and no writes, frozen submissions, single-frame
 renders, skip/cancel terminal counts, stale-preview rejection, preview pixels
 equal to a float EXR export, exposure mapping and the display formula,
 sequence detection (padding, separators, gaps, duplicates, native names and
-symlink names), grouping through filtering/removal/undo, incremental import and
+symlink names), grouping through filtering/removal/undo, import without opening files and
 cancellation within a large folder, presets/sessions with lossless paths,
 and identical CLI and GUI EXR pixels and
 metadata. Core tests cover shared admission with preview/batch alternation,

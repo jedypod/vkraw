@@ -51,17 +51,18 @@ the viewer are added to the queue without changing the viewer's frame.
   file or an overlapping folder again does not duplicate it or reset its
   status. A later import of a parent folder moves existing frames under it
   (keeping their identity) and the output preview changes to match.
-- Imports run in the background. Files are first filtered by RAW extension
-  and then probed by the decoder; files it rejects are listed in the log, not
-  queued. A failing folder does not discard others. Directory symlinks inside
-  a walk are skipped, as on the command line; an explicitly chosen link is
-  followed. Submissions wait until scans finish. *Cancel scan* keeps what was
-  already added.
-- The probe also reads each file's sensor kind (Bayer or X-Trans). X-Trans
-  frames always develop with DMOD's X-Trans form and the configured lowpass,
-  whatever the demosaic algorithm; while every queued frame is X-Trans, the
-  algorithm settings (DMOD's diag among them) are inactive, since that form
-  has none. Restored sessions and glob imports are not probed.
+- Imports run in the background and add files by RAW extension without
+  opening them, so large folders import quickly. A file the decoder cannot
+  read is reported when it is previewed or exported, and that frame fails.
+  A failing folder does not discard others. Directory symlinks inside a walk
+  are skipped, as on the command line; an explicitly chosen link is followed.
+  Submissions wait until scans finish. *Cancel scan* keeps what was already
+  added.
+- X-Trans frames always develop with DMOD's X-Trans form (half size's when
+  Half size is selected) and the configured lowpass, whatever the demosaic
+  algorithm. Settings look the same whatever sensors are queued; the viewer
+  shows a warning when a previewed X-Trans frame uses a different algorithm
+  than the one selected.
 - **Remove from queue** never deletes or moves source files. Selecting a
   folder removes every frame below it. *Undo* restores the most recent
   removals (64 groups) with their status. Frames in a running batch are

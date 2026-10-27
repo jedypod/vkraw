@@ -3,13 +3,13 @@ mod dimensions;
 mod dng_probe;
 
 use crate::image::{
-    BayerPattern, CfaImage, CfaKind, CfaPattern, Linear, OrientOptions, Orientation, Plane, Rect,
-    RgbImage, Size, XTransPattern,
+    BayerPattern, CfaImage, CfaPattern, Linear, OrientOptions, Orientation, Plane, Rect, RgbImage,
+    Size, XTransPattern,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
     RawImageData,
-    decoders::{Decoder, FormatHint, RawDecodeParams, WellKnownIFD},
+    decoders::{Decoder, RawDecodeParams, WellKnownIFD},
     formats::tiff::Value,
     imgop::raw::apply_linearization_table,
     rawimage::RawPhotometricInterpretation,
@@ -91,39 +91,6 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
     let decoder = rawler::get_decoder(&source)?;
     decoder_size(&source, decoder.as_ref())
 }
-/// What admitting a file needs from its metadata, from one parse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Probed {
-    /// As [`probe`] reports it.
-    pub size: Option<Size>,
-    /// The colour filter array kind, from metadata only: no samples are
-    /// decoded. TIFF-based files report the raw IFD's CFARepeatPatternDim
-    /// (6x6 is X-Trans); RAF has no such tag and is looked up in rawler's
-    /// camera database, as its decoder does. Everything else is Bayer,
-    /// including sources stored as linear RGB, which need no X-Trans
-    /// algorithm.
-    pub cfa: CfaKind,
-}
-/// [`probe`] and the CFA kind together, reading the metadata once.
-pub fn probe_frame(path: &Path) -> Result<Probed> {
-    if is_dng(path) {
-        let mut file = dng_probe::open(path)?;
-        if let Ok(Some(ifd)) = dng_probe::raw_ifd(&mut file)
-            && let Ok(Some(size)) = dng_probe::ifd_size(&ifd)
-        {
-            return Ok(Probed {
-                size: Some(size),
-                cfa: dng_probe::ifd_cfa(&ifd),
-            });
-        }
-    }
-    let source = RawSource::new(path)?;
-    let decoder = rawler::get_decoder(&source)?;
-    Ok(Probed {
-        size: decoder_size(&source, decoder.as_ref())?,
-        cfa: decoder_cfa(&source, decoder.as_ref())?,
-    })
-}
 fn is_dng(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
@@ -135,28 +102,6 @@ fn decoder_size(source: &RawSource, decoder: &dyn Decoder) -> Result<Option<Size
         return Ok(Some(size));
     }
     dimensions::probe(source, decoder.format_hint())
-}
-fn decoder_cfa(source: &RawSource, decoder: &dyn Decoder) -> Result<CfaKind> {
-    if decoder.format_hint() != FormatHint::RAF {
-        return Ok(decoder
-            .ifd(WellKnownIFD::Raw)?
-            .map_or(CfaKind::Bayer, |ifd| dng_probe::ifd_cfa(&ifd)));
-    }
-    let meta = decoder.raw_metadata(source, &RawDecodeParams::default())?;
-    let xtrans = rawler::global_loader()
-        .get_cameras()
-        .values()
-        .any(|camera| {
-            camera.clean_make == meta.make
-                && camera.clean_model == meta.model
-                && camera.cfa.width == 6
-                && camera.cfa.height == 6
-        });
-    Ok(if xtrans {
-        CfaKind::XTrans
-    } else {
-        CfaKind::Bayer
-    })
 }
 fn numbers(v: &Value) -> Option<Vec<f64>> {
     Some(match v {

@@ -1,5 +1,5 @@
 //! Seek-based DNG metadata probing, without prefetching the pixel payload.
-use crate::image::{CfaKind, Size};
+use crate::image::Size;
 use anyhow::{Result, ensure};
 use rawler::{
     decoders::{Decoder, WellKnownIFD, dng::DngDecoder},
@@ -109,19 +109,6 @@ pub(super) fn ifd_size(ifd: &IFD) -> Result<Option<Size>> {
     }
 }
 
-/// The CFA kind from a raw IFD's CFARepeatPatternDim: 6x6 is X-Trans, anything
-/// else (2x2, or none for linear sources) counts as Bayer.
-pub(super) fn ifd_cfa(ifd: &IFD) -> CfaKind {
-    let xtrans = ifd
-        .get_entry(33421u16)
-        .is_some_and(|dim| dim.count() == 2 && dim.force_usize(0) == 6 && dim.force_usize(1) == 6);
-    if xtrans {
-        CfaKind::XTrans
-    } else {
-        CfaKind::Bayer
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,18 +199,6 @@ mod tests {
         assert!(reader.read < 4096);
     }
     #[test]
-    fn cfa_kind_comes_from_the_raw_ifd_pattern_dimensions() {
-        for (dims, expected) in [
-            (None, CfaKind::Bayer),
-            (Some((2, 2)), CfaKind::Bayer),
-            (Some((6, 6)), CfaKind::XTrans),
-        ] {
-            let mut reader = Cursor::new(fixture_with_cfa(dims));
-            let ifd = raw_ifd(&mut reader).unwrap().unwrap();
-            assert_eq!(ifd_cfa(&ifd), expected, "{dims:?}");
-        }
-    }
-    #[test]
     fn metadata_past_the_head_is_read_from_the_file() {
         let bytes = fixture_with_cfa(Some((6, 6)));
         // Heads ending in the header, in the first IFD, mid-entry in the raw
@@ -236,7 +211,6 @@ mod tests {
                 Some(Size::new(4096, 2160).unwrap()),
                 "{length}"
             );
-            assert_eq!(ifd_cfa(&ifd), CfaKind::XTrans, "{length}");
         }
     }
     #[test]

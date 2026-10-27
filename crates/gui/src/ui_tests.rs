@@ -235,7 +235,12 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     let root = d.path().join("sequence");
     let out = d.path().join("out");
     std::fs::create_dir(&root).unwrap();
-    for name in ["take_000001.DNG", "take_3.DNG", "take_000004.DNG", "take_5.DNG"] {
+    for name in [
+        "take_000001.DNG",
+        "take_3.DNG",
+        "take_000004.DNG",
+        "take_5.DNG",
+    ] {
         std::fs::write(root.join(name), dng::fixture_with_size(40, 30)).unwrap();
     }
     let Some(mut h) = harness(&out) else {
@@ -769,47 +774,6 @@ fn typing_an_output_folder_sets_it_and_clearing_unsets_it() {
     );
 }
 
-/// Import batches with injected sensor kinds, as the import thread reports
-/// them: the demosaic algorithm stays DMOD, whose X-Trans form has no
-/// settings, so its diag is inactive while every queued frame is X-Trans.
-#[test]
-fn xtrans_imports_keep_dmod_and_make_diag_inactive() {
-    use vkraw_app::{import::ImportEvent, queue::Candidate};
-    use vkraw_core::image::CfaKind::{self, Bayer, XTrans};
-    let d = tempfile::tempdir().unwrap();
-    let Some(mut h) = harness(&d.path().join("out")) else {
-        return;
-    };
-    let import = |h: &mut Harness<'static, VKrawApp>, frames: &[(&str, CfaKind)]| {
-        let batch = frames
-            .iter()
-            .map(|&(name, cfa)| Candidate {
-                path: PathBuf::from(format!("/sensors/{name}")),
-                located: PathBuf::from(format!("/sensors/{name}")),
-                cfa: Some(cfa),
-            })
-            .collect();
-        let app = h.state_mut();
-        app.scan_tx
-            .send((ImportSource::Paths, ImportEvent::Frames(batch)))
-            .unwrap();
-        let finished = ImportEvent::Finished(Default::default());
-        app.scan_tx.send((ImportSource::Paths, finished)).unwrap();
-        h.step();
-    };
-    let diag = |h: &Harness<'static, VKrawApp>| {
-        crate::settings_ui::inactive(h.state(), "algorithm.dmod.diag")
-    };
-    assert_eq!(diag(&h), None, "an empty queue");
-    import(&mut h, &[("a.RAF", XTrans), ("b.RAF", XTrans)]);
-    assert_eq!(h.state().settings.algorithm, "dmod");
-    assert!(diag(&h).is_some());
-    assert!(crate::settings_ui::inactive(h.state(), "lowpass").is_none());
-    import(&mut h, &[("c.DNG", Bayer)]);
-    assert_eq!(h.state().settings.algorithm, "dmod");
-    assert_eq!(diag(&h), None);
-}
-
 /// Half-size output takes the post-filter: the Lowpass checkbox stays
 /// enabled with Half size selected and the resolved settings carry it.
 #[test]
@@ -826,7 +790,7 @@ fn lowpass_stays_enabled_for_half_size() {
     h.step();
     let lowpass = h.get_by_role_and_label(Role::CheckBox, "Lowpass");
     assert!(!lowpass.accesskit_node().is_disabled());
-    assert!(crate::settings_ui::inactive(h.state(), "sharpen").is_none());
+    assert!(h.state().settings.inactive("sharpen").is_none());
     let filter = |h: &Harness<'static, VKrawApp>| {
         let effective = h.state().valid_effective().unwrap();
         assert_eq!(effective.develop.algorithm.name(), "half");
@@ -858,7 +822,6 @@ fn ten_thousand_frame_queue_frame_time() {
             app.queue.add(vkraw_app::queue::Candidate {
                 path: path.clone(),
                 located: path,
-                cfa: None,
             });
         }
         app.queue_view

@@ -433,8 +433,6 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             path: p,
             located,
             root: None,
-            // Not stored: sessions restore without reading every frame.
-            cfa: None,
             status: match &frame.status {
                 StoredStatus::Ready => Status::Ready,
                 StoredStatus::Succeeded => Status::Succeeded {
@@ -583,7 +581,6 @@ mod tests {
             let Added::New(id) = queue.add(Candidate {
                 path: path.clone(),
                 located: path,
-                cfa: None,
             }) else {
                 panic!()
             };

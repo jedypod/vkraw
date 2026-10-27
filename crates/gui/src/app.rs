@@ -27,7 +27,6 @@ use vkraw_app::{
     units,
     viewer::ViewTarget,
 };
-use vkraw_core::image::CfaKind;
 
 /// Outputs are replanned this long after the last queue or settings change.
 const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -433,13 +432,6 @@ impl VKrawApp {
             }
         }
         self.scans.retain(|importer| !importer.is_finished());
-    }
-
-    /// Whether the queue holds frames and all of them are X-Trans, which run
-    /// an X-Trans form without settings whatever the algorithm settings.
-    pub fn xtrans_only(&self) -> bool {
-        let mut frames = self.queue.frames().peekable();
-        frames.peek().is_some() && frames.all(|f| f.cfa == Some(CfaKind::XTrans))
     }
 
     // ---- submissions ---------------------------------------------------
