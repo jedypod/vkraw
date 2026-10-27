@@ -357,3 +357,67 @@ fn the_scheduler_plans_and_develops_xtrans_frames_with_their_algorithm() {
     assert_eq!(attribute("vkraw/highlight"), text("rhi"));
     assert_eq!(attribute("vkraw/highlight-stage"), text("linear-xtrans"));
 }
+
+/// Previews warn when an X-Trans frame develops with another algorithm than
+/// the configured one; exports fall back silently.
+#[test]
+fn only_previews_warn_when_xtrans_frames_fall_back() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let xtrans = xtrans_dng(dir.path());
+    let bayer = bayer_dng(dir.path());
+    let dwi = DevelopOptions {
+        algorithm: algorithms::configure(&algorithms::DWI, &[]).unwrap(),
+        ..Default::default()
+    };
+    let half = DevelopOptions {
+        algorithm: algorithms::configure(&algorithms::HALF, &[]).unwrap(),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions::default();
+    let shared = scheduling::SharedResources::new(&schedule).unwrap();
+    let preview = |input: &std::path::Path, options: &DevelopOptions| {
+        scheduling::develop_preview(
+            input,
+            options,
+            &ExrSettings::default(),
+            &schedule,
+            &CpuBackend,
+            &shared,
+            &Arc::new(AtomicBool::new(false)),
+            |_| Ok(((), 0)),
+            |_| {},
+        )
+        .unwrap()
+        .warnings
+    };
+    assert_eq!(
+        preview(&xtrans, &dwi),
+        ["X-Trans sensor: DWI has no X-Trans form; developed with DMOD"]
+    );
+    // DMOD and half size have X-Trans forms; Bayer frames run DWI itself.
+    assert!(preview(&xtrans, &DevelopOptions::default()).is_empty());
+    assert!(preview(&xtrans, &half).is_empty());
+    assert!(preview(&xtrans, &mono()).is_empty());
+    assert!(preview(&bayer, &dwi).is_empty());
+    let job = Job {
+        input: xtrans,
+        output: dir.path().join("xtrans.exr"),
+    };
+    let report = scheduling::run(
+        &[job],
+        &dwi,
+        &ExrSettings::default(),
+        &schedule,
+        &CpuBackend,
+    )
+    .unwrap();
+    assert!(
+        report.frames[0]
+            .result
+            .as_ref()
+            .unwrap()
+            .warnings
+            .is_empty()
+    );
+}

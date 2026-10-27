@@ -1081,6 +1081,12 @@ pub fn develop_preview<T>(
             resources,
             highlights,
         } = decoded;
+        let mut warnings: Vec<_> = match &frame {
+            raw::Decoded::Cfa(cfa) => options.algorithm_fallback(cfa.mosaic.pattern.kind()),
+            raw::Decoded::Rgb(_) => None,
+        }
+        .into_iter()
+        .collect();
         let turn = enter_develop(&frame, options, backend, shared, cancel, Priority::Preview)?;
         let frame = develop_frame(
             turn,
@@ -1100,7 +1106,7 @@ pub fn develop_preview<T>(
             encode: Duration::ZERO,
             warnings: Vec::new(),
         };
-        let warnings = frame.warnings.clone();
+        warnings.extend_from_slice(&frame.warnings);
         let (value, bytes) = keep(frame)?;
         let retention = lease.into_retention(bytes)?;
         Ok(Preview {

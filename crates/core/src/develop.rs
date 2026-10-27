@@ -158,6 +158,24 @@ impl DevelopOptions {
         }
         Ok(options)
     }
+    /// Why a `kind` frame develops with another demosaic algorithm than the
+    /// configured one: X-Trans frames run [`algorithms::xtrans`], an X-Trans
+    /// form of DMOD or half size. Previews report it; exports do not.
+    pub fn algorithm_fallback(&self, kind: CfaKind) -> Option<String> {
+        if self.cfa.is_some() || kind == self.algorithm.descriptor().cfa {
+            return None;
+        }
+        let used = algorithms::xtrans(&self.algorithm);
+        (used.name() != self.algorithm.name()).then(|| {
+            format!(
+                "{} sensor: {} has no {} form; developed with {}",
+                kind.name(),
+                self.algorithm.label(),
+                kind.name(),
+                used.label()
+            )
+        })
+    }
     /// Whether the configured highlight method cannot run on a `kind` frame,
     /// which then develops with highlight reconstruction off.
     pub fn highlight_unsupported(&self, kind: CfaKind) -> bool {

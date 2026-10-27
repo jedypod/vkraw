@@ -865,6 +865,48 @@ fn an_unchanged_viewer_requests_exactly_one_preview() {
     assert!(!h.state().coordinator.preview_busy());
 }
 
+/// X-Trans frames look like any other in the settings; the viewer's status
+/// bar warns while the selected algorithm is not the one that ran.
+#[test]
+fn xtrans_previews_warn_about_the_algorithm_fallback() {
+    let d = tempfile::tempdir().unwrap();
+    let tile: Vec<u8> = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG"
+        .bytes()
+        .map(|b| match b {
+            b'R' => 0,
+            b'G' => 1,
+            _ => 2,
+        })
+        .collect();
+    let file = d.path().join("xtrans.DNG");
+    std::fs::write(
+        &file,
+        dng::fixture_with_cfa(13, 11, [0, 0], [12, 10], 1, &tile),
+    )
+    .unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().settings.algorithm = "dwi".into();
+    h.state_mut().settings_changed();
+    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
+    add(&mut h, vec![file]);
+    until(&mut h, "fallback preview", |a| {
+        viewer(a).state.image().is_some()
+    });
+    h.step();
+    let warning = "⚠ X-Trans sensor: DWI has no X-Trans form; developed with DMOD";
+    h.get_by_label(warning);
+    let first = revision(h.state());
+    h.state_mut().settings.algorithm = "dmod".into();
+    h.state_mut().settings_changed();
+    until(&mut h, "DMOD preview", |a| {
+        viewer(a).state.image().is_some_and(|i| i.revision > first)
+    });
+    h.step();
+    assert!(h.query_by_label(warning).is_none());
+}
+
 /// At 125% display scaling, Fit centres the frame in the image area and
 /// 100% maps one image pixel to one physical framebuffer pixel.
 #[test]
