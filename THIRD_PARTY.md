@@ -38,8 +38,9 @@ disable publishing.
   [dnglab c4eec9e](https://github.com/dnglab/dnglab/tree/c4eec9e1ddd5cad1d3df5c6ea9d41fac843d3aed/rawler) and under
   `vendor/` in each release's source archive, so vkraw can be rebuilt against a
   modified rawler.
-- option-ext 0.2.0, used unmodified by rawler through `dirs`, is MPL-2.0. Its
-  source is under `vendor/` in each release's source archive.
+- option-ext 0.2.0, used unmodified by rawler through `dirs`, is MPL-2.0; its
+  license text is in [licenses/option-ext-MPL-2.0.txt](licenses/option-ext-MPL-2.0.txt).
+  Its source is under `vendor/` in each release's source archive.
 - exr 1.74.2 is BSD-3-Clause. Every other dependency uses a permissive license
   (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0 or CC0-1.0, often as a choice).
   See the locked upstream packages for their license notices and full
