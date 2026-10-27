@@ -34,74 +34,6 @@ fn image(w: usize, h: usize, pattern: BayerPattern, data: Vec<f32>) -> CfaImage<
     CfaImage::new(Plane::new(Size::new(w, h).unwrap(), data).unwrap(), pattern).unwrap()
 }
 #[test]
-// Float32 cannot promise bit-identical trajectories to this float64 reference.
-// Keep a tight image-value gate, plus exact constraints on every measured donor.
-fn accepted_cpp_reference_all_patterns_edges_and_caps() {
-    let mut lines = include_str!("reference/rhi.txt")
-        .lines()
-        .filter(|s| !s.starts_with('#'));
-    let mut largest_error = 0f32;
-    while let Some(header) = lines.next() {
-        let fields: Vec<_> = header.split_whitespace().collect();
-        assert_eq!(fields[0], "case");
-        let w: usize = fields[2].parse().unwrap();
-        let h: usize = fields[3].parse().unwrap();
-        let pattern = [
-            BayerPattern::Rggb,
-            BayerPattern::Bggr,
-            BayerPattern::Grbg,
-            BayerPattern::Gbrg,
-        ][fields[4].parse::<usize>().unwrap()];
-        let mut input = Vec::new();
-        let mut expected = Vec::new();
-        for _ in 0..w * h {
-            let parts: Vec<f32> = lines
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .map(|s| s.parse().unwrap())
-                .collect();
-            input.push(parts[0]);
-            expected.push(parts[1]);
-        }
-        let mut out = image(w, h, pattern, input.clone());
-        assert!(
-            Rhi {
-                // The frozen reference is the original model: global start,
-                // no exact regions, no dome.
-                settings: Settings {
-                    edge_floor: 0.02,
-                    ..Settings::ORIGINAL
-                }
-            }
-            .apply_full(&mut out, [1.; 3], [1.; 3], &CpuBackend)
-            .unwrap()
-        );
-        for (p, (&v, &e)) in out.samples().iter().zip(&expected).enumerate() {
-            // The frozen reference predates the lower bound, which applies after the blend.
-            let e = e.max(input[p]);
-            assert!(
-                v >= input[p],
-                "{} p={p} lowered {} -> {v}",
-                fields[1],
-                input[p]
-            );
-            largest_error = largest_error.max((v - e).abs() / e.abs().max(1.));
-            assert!(
-                (v - e).abs() < 1e-4 * e.abs().max(1.),
-                "{} p={p} rust={v} cpp={e}",
-                fields[1]
-            );
-            if input[p] <= 0.96 {
-                assert_eq!(v.to_bits(), input[p].to_bits());
-            }
-        }
-    }
-    eprintln!(
-        "Float32 versus frozen float64 reference: maximum normalized error {largest_error:e}"
-    );
-}
-#[test]
 fn zero_and_one_iteration_are_finite_previews_and_settings_are_validated() {
     let size = Size::new(63, 51).unwrap();
     let plane = Plane::from_fn(size, |x, y| {
@@ -203,28 +135,98 @@ fn white_balance_does_not_change_raw_reconstruction_and_channel_clips_are_honore
 }
 
 #[test]
-fn edge_floor_is_positive_and_configurable() {
-    for edge_floor in [0., -0.01, 1.01, f32::NAN, f32::INFINITY] {
-        assert!(
-            Settings {
-                edge_floor,
-                ..Default::default()
-            }
-            .validate()
-            .is_err()
-        );
+fn guidance_threshold_and_donor_minimum_are_validated() {
+    let valid = |s: Settings| s.validate().is_ok();
+    for guide_sigma in [0., -0.1, f32::NAN, f32::INFINITY] {
+        assert!(!valid(Settings {
+            guide_sigma,
+            ..Default::default()
+        }));
     }
-    for edge_floor in [0.001, 0.01, 0.02, 1.] {
-        assert!(
-            Settings {
-                edge_floor,
-                ..Default::default()
-            }
-            .validate()
-            .is_ok()
-        );
+    for threshold in [0.49, 1.01, f32::NAN] {
+        assert!(!valid(Settings {
+            threshold,
+            ..Default::default()
+        }));
     }
-    assert_eq!(Settings::default().edge_floor, 0.01);
+    for donor_minimum in [-0.01, 0.96, f32::NAN] {
+        assert!(!valid(Settings {
+            donor_minimum,
+            ..Default::default()
+        }));
+    }
+    assert!(valid(Settings {
+        guide_sigma: 0.5,
+        threshold: 0.5,
+        donor_minimum: 0.95,
+        ..Default::default()
+    }));
+}
+
+#[test]
+fn rejected_boundary_donors_leave_unanchored_regions_unchanged() {
+    let input: Vec<_> = (0..17 * 17)
+        .map(|i| {
+            if (5..12).contains(&(i % 17)) && (5..12).contains(&(i / 17)) {
+                1.
+            } else {
+                0.5
+            }
+        })
+        .collect();
+    let mut out = image(17, 17, BayerPattern::Rggb, input.clone());
+    Rhi {
+        settings: Settings {
+            donor_minimum: 0.6,
+            dome_peak: 0.,
+            ..Settings::DEFAULT
+        },
+    }
+    .apply_full(&mut out, [1.; 3], [1.; 3], &CpuBackend)
+    .unwrap();
+    assert_eq!(out.samples(), input);
+}
+
+#[test]
+fn a_lower_threshold_repairs_ratios_that_converge_below_the_clip() {
+    // RGGB: green twice red and blue outside; inside, green has compressed
+    // toward red and blue without reaching the default threshold.
+    let inside = |i: usize| (6..14).contains(&(i % 20)) && (6..14).contains(&(i / 20));
+    let green = |i: usize| (i % 20 + i / 20) % 2 == 1;
+    let input: Vec<f32> = (0..20 * 20)
+        .map(|i| match (inside(i), green(i)) {
+            (false, false) => 0.2,
+            (false, true) => 0.4,
+            (true, false) => 0.85,
+            (true, true) => 0.9,
+        })
+        .collect();
+    let run = |threshold| {
+        let mut out = image(20, 20, BayerPattern::Rggb, input.clone());
+        Rhi {
+            settings: Settings {
+                threshold,
+                dome_peak: 0.,
+                ..Settings::DEFAULT
+            },
+        }
+        .apply_full(&mut out, [1.; 3], [1.; 3], &CpuBackend)
+        .unwrap();
+        out.samples().to_vec()
+    };
+    assert_eq!(run(0.96), input);
+    let out = run(0.8);
+    for (i, (&before, &after)) in input.iter().zip(&out).enumerate() {
+        assert!(after >= before);
+        if before <= 0.8 {
+            assert_eq!(before.to_bits(), after.to_bits());
+        }
+        // Edge MIN sees the dark surround; check the interior.
+        let core = (8..12).contains(&(i % 20)) && (8..12).contains(&(i / 20));
+        if core && green(i) {
+            assert!(after > 1., "{i}: {after}");
+        }
+    }
 }
 
 #[test]

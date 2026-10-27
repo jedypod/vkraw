@@ -532,7 +532,7 @@ mod tests {
         };
         s.orientation.ignore_metadata = true;
         s.set_algorithm_value("dmod", "diag", 0.);
-        s.set_highlight_value("rhi", "dome", 2.);
+        s.set_highlight_value("rhi", "extrapolate", 2.);
         let text = preset_text("full", &s).unwrap();
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);

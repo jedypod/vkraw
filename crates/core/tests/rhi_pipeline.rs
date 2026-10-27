@@ -113,8 +113,8 @@ fn rhi_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
         let developed = develop::develop(frame(size), &options, &backend).unwrap();
         assert_eq!(developed.metadata["highlight"], "rhi");
         assert!(developed.highlight_time.is_some());
-        assert_eq!(developed.metadata["highlight-iterations"], "8");
-        assert_eq!(developed.metadata["highlight-tolerance"], "0.001");
+        assert_eq!(developed.metadata["rhi-iterations"], "10");
+        assert_eq!(developed.metadata["rhi-tolerance"], "0.001");
         assert_eq!(developed.metadata["highlight-stage"], "linear-bayer");
         assert_eq!(developed.metadata["rgb-gains"], "[2.0, 1.0, 1.5]");
         let DevelopedPixels::Rgb(rgb) = developed.pixels else {

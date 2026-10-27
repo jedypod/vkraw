@@ -183,7 +183,7 @@ fn an_xtrans_algorithm_takes_the_post_filter_and_bayer_only_highlights_are_off()
     );
     assert_eq!(frame.metadata["highlight"], "rhi");
     assert_eq!(frame.metadata["highlight-stage"], "linear-xtrans");
-    assert!(frame.metadata.contains_key("highlight-edge-floor"));
+    assert!(frame.metadata.contains_key("rhi-threshold"));
     assert!(frame.highlight_time.is_some());
     assert!(frame.warnings.is_empty());
     // A Bayer-only method is turned off and reported.

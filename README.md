@@ -278,17 +278,25 @@ white balance, for example `-w 6500k -t 0.005`; positive tint shifts toward gree
 linear Bayer or X-Trans data using aligned MINRGB tonality and guided harmonic ratios,
 including one shared green field. On X-Trans it also removes the sensor's 6x6
 phase response from MIN and ends each colour's blend at its measured saturation
-plateau (`highlight-saturation` metadata). Defaults are 8 iterations per color field
-and residual tolerance 0.001. Change them with `--highlight-iterations 16`
-and `--highlight-tolerance 0.00001`; smaller tolerance is stricter. These budgets
-apply only to RHI. `--highlight-edge-floor` sets its minimum edge
-conductance (default 0.01; valid range greater than zero through one).
+plateau (`highlight-saturation` metadata). `--rhi-threshold` (default
+0.95, range 0.5–1) is the fraction of each channel's clip above which samples
+are repaired, blending in up to the clip; samples at or below it are donors.
+It never exceeds 99% of the level where each channel actually saturates (its
+reference, or the measured X-Trans plateau), so a soft-saturating channel is
+still repaired.
+Lower it when colours already converge toward white below the clip. Defaults
+are 10 iterations per color field and residual tolerance 0.001. Change them with
+`--rhi-iterations 16` and `--rhi-tolerance 0.00001`; smaller
+tolerance is stricter. These budgets apply only to RHI.
+`--rhi-color-spread` (default 0.1 stops) sets how far restored colour
+spreads across changes in highlight level: smaller changes are crossed freely, larger
+ones act as edges, and `--rhi-donor-minimum` (default 0)
+rejects donors whose MIN is at or below that fraction of the lowest clip.
 Each clipped region's solve starts at its own donor mean and regions of at most
-256 unknowns are solved exactly (`--highlight-iterations 8 --highlight-start global
---highlight-exact-max 0` restore the previous model). `--highlight-dome STOPS`
-optionally continues the brightness slope into areas where every channel clipped,
-as a smooth dome whose peak is at most STOPS above the clip level; the default
-is 1 stop, and 0 disables it.
+256 unknowns are solved exactly. `--rhi-extrapolate STOPS`
+optionally continues the highlight gradient upward into areas where every
+channel clipped instead of a flat clip, rising at most STOPS above the clip
+level; the default 0 disables it.
 MIN, graph construction and both CPU/Vulkan solvers use float32. Capped solves
 return the best finite estimate.
 

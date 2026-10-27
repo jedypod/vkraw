@@ -169,13 +169,12 @@ cargo test -p vkraw
 VKRAW_REQUIRE_VULKAN=1 cargo test -p vkraw-vulkan --test rhi -- --nocapture
 ```
 
-`crates/core/tests/reference/rhi.txt` freezes accepted C++ CPU results
-(eight steps, .0001 tolerance, **.02 edge floor**, no median) for synthetic Bayer fixtures. Tests
-check float32 parity within 1e-4 normalized error, fixed measurements, negative samples, nonpositive MIN, no-donor
-fallback, WB independence, channel clipping, configurable caps, placement before
+Tests check fixed measurements, negative samples, nonpositive MIN, no-donor
+fallback, rejected donors, the threshold, WB independence, channel clipping,
+configurable caps, exact small-region solves against a converged iterative
+solve, placement before
 host/device demosaic transfer, RGB bypass, metadata and admission. Actual Vulkan
 tests check 0/1/8/20-step parity for all Bayer layouts without CPU fallback.
-The default edge floor is .01; tests of frozen .02 references select it explicitly.
 Internal tests check that windowed MIN and field assembly match full-frame evaluation
 bit for bit, bound sparse disconnected graph hierarchies and exercise reservation
 growth while other frames finish. CLI tests cover completion averages and failures.
@@ -208,15 +207,6 @@ exact-solve allowance cannot hide under-counting. To check real frames as well:
 ```sh
 VKRAW_RHI_MEMORY_RAWS=a.RAF:b.CR2 cargo test --release -p vkraw-core --test rhi_memory -- --nocapture
 ```
-
-Regenerate the synthetic fixture when deliberately updating the accepted C++
-reference, using the Nuke experiment root containing `build/libshared_green_test.so`:
-
-```sh
-python3 crates/core/tests/reference/generate_rhi.py /path/to/highlight-reconstruction
-```
-
-The generator requires NumPy; it writes only synthetic reference values.
 
 ## GUI and application services
 

@@ -11,24 +11,33 @@ needed; no sparse RGB conversion, WB pass, dilated mask or padded processing can
    only direct samples, two-sample averages and four-sample averages. Average
    the two aligned greens, take `m=max(0,min(R,G,B))`, and freeze this MINRGB field.
    Borders clamp within each phase lattice, including odd dimensions.
-2. In each color field, samples from zero through `0.96 * sensor_clipping[color]`
-   with `m > 1e-6` are fixed donors, with ratio `q=raw/m`. Higher samples with
+2. In each color field, samples from zero through `threshold * sensor_clipping[color]`
+   (`--rhi-threshold`, default **0.95**, range 0.5–1, capped at 0.99 times the
+   colour's saturation level: its reference, or on X-Trans its measured
+   plateau) with `m > 1e-6`
+   are fixed donors, with ratio `q=raw/m`; `--rhi-donor-minimum` (default
+   0) also rejects donors with `m` at or below that fraction of the lowest
+   clipping level. Higher samples with
    usable MIN are unknowns. Negative samples and nonpositive MIN are absent
    graph vertices, not fabricated donors. Donor-free components remain raw.
 3. Red/blue use two-pixel axial neighbors; both greens share diagonal neighbors
    on one quincunx. Guide `g=log2(1+m/0.1)` gives conductance
-   `w=edge_floor+(1-edge_floor)*exp(-.5*((g_i-g_j)/.1)^2)`. Solve the fixed-donor weighted harmonic
+   `w=.003+(1-.003)*exp(-.5*((g_i-g_j)/sigma)^2)`, with colour spread
+   `sigma` (`--rhi-color-spread`, default 0.1; `g` is roughly stops of MIN
+   in highlights, so sigma is roughly the change in highlight level, in stops, that colour
+   crosses freely). The 0.003 floor keeps every
+   region that touches a donor solvable. Solve the fixed-donor weighted harmonic
    equation on compact unknowns only. No RGB guided filter is involved.
 4. Connected clipped regions with at most **256** unknowns are solved exactly
    (dense double-precision Cholesky). The rest share one symmetric Galerkin
    multigrid-PCG per color field: each region **starts at the mean of its own
    donor contacts**, then two weighted-Jacobi sweeps before/after coarse
-   correction and an exact small terminal solve. Defaults: **8 iterations per
+   correction and an exact small terminal solve. Defaults: **10 iterations per
    color field**, normalized residual tolerance **0.001**. Recompute true
    residuals and return the best finite iterate when capped; reaching the budget
    is not an error.
 5. Predict `m*max(q,0)` and blend with the measured photosite via
-   `raw + smoothstep(.96*clip,clip,raw)*max(prediction-raw,0)`. Samples
+   `raw + smoothstep(threshold*clip,clip,raw)*max(prediction-raw,0)`. Samples
    at/below the threshold remain bit-identical, and a repaired sample is never
    lower than its measurement: a clipped sample only underestimates the scene.
    Without this bound, a prediction below the clip (MIN and ratio donors taken
@@ -36,18 +45,16 @@ needed; no sparse RGB conversion, WB pass, dilated mask or padded processing can
    line; slightly softer clip edges are the accepted trade-off.
 
 Step 4's start and exact regions change only where the iteration cap stops:
-both converge to the same answer as before. With one field-wide start, a frame
+both converge to the same answer as the original model's single field-wide start. With one field-wide start, a frame
 holding differently colored highlights started every region at a compromise
 color, and 8 iterations did not fully correct it (a white lamp next to blue and
 red ones stayed tinted). On five clipped camera frames, the mean distance of the
 8-iteration result from a converged solve fell by up to 3x (tommytusberg1:
-0.023 → 0.007 stops, maximum 0.72 → 0.09). `--highlight-iterations 8
---highlight-tolerance 0.0001 --highlight-start global --highlight-exact-max 0`
-reproduces the previous model bit for bit. The default budget is 8 iterations
-with tolerance 0.001 (previously 16 and 0.0001), trading some convergence for
-speed; the tolerance still stops earlier where it is met.
+0.023 → 0.007 stops, maximum 0.72 → 0.09). Both are fixed; the original model
+is no longer selectable. The default budget is 10 iterations with tolerance
+0.001; the tolerance still stops earlier where it is met.
 
-**Tone dome** (`--highlight-dome STOPS`, default 1 stop; 0 disables it). Where every channel
+**Extrapolate** (`--rhi-extrapolate STOPS`, a tone dome; default 0, off). Where every channel
 clipped, MIN itself is flat at the clip level and so is the reconstruction. The
 dome continues log2 MIN's outward slope into such cores: `u = H[u_ring] + H[s/τ]·τ`,
 with `τ` the torsion function of the core (`−∇²τ = 1`, zero on its one-pixel
@@ -57,15 +64,14 @@ over the two pixels outside the ring. On a disc this is the biharmonic solution
 higher than STOPS above the clip is scaled down as a whole so its peak is exactly
 STOPS, so the dome stays smooth (no flat top). The rise multiplies MIN for the
 prediction only; graph, guide and donors keep plain MIN, so colors are unchanged. A core is
-a photosite whose MIN reaches `0.96 ×` the lowest clipping level and which is
+a photosite whose MIN reaches the threshold times the lowest clipping level and which is
 itself clipped. Its three Poisson/Laplace solves run on the same backend as the
 fields, without the ratio solves' divergence guard. The dome invents tone: it
 suits rounded light sources; on hard-edged flat lights it follows the Bayer-softened
 edge of MIN.
 
-The production edge floor defaults to **0.01**, as requested after testing;
-the captured Nuke reference uses 0.02 and predates the lower bound. Set `--highlight-edge-floor 0.02` to
-compare with those original settings. Per-channel reconstruction clipping levels are respected without scaling
+The edge floor is fixed at **0.003** (it was a 0.01 setting; the captured Nuke
+reference used 0.02). Per-channel reconstruction clipping levels are respected without scaling
 MIN by WB gains or normalizing by the observed frame maximum. The method
 cannot invent tone when every channel is saturated; it extends available color
 and retains the accepted MIN-based tonality model.
@@ -122,21 +128,24 @@ at decode; crop does not alter the analysis. Timing is excluded from EXR metadat
 ## Budgets and backend
 
 ```sh
-vkraw frame.CR2                         # rhi, up to 16 steps, .0001
-vkraw frame.CR2 --highlight-iterations 24 --highlight-tolerance 0.00001
-vkraw frame.CR2 --highlight-edge-floor 0.02
-vkraw frame.CR2 --highlight-dome 2       # tone dome in fully clipped cores, peak at most 2 stops
-vkraw frame.CR2 --highlight-iterations 8 --highlight-start global --highlight-exact-max 0   # previous model
+vkraw frame.CR2                         # rhi, up to 10 steps, .001
+vkraw frame.CR2 --rhi-iterations 24 --rhi-tolerance 0.00001
+vkraw frame.CR2 --rhi-threshold 0.8   # repair from 80% of each clip
+vkraw frame.CR2 --rhi-color-spread 0.2
+vkraw frame.CR2 --rhi-extrapolate 2       # tone dome in fully clipped cores, peak at most 2 stops
 vkraw frame.CR2 --backend cpu            # same model, float32 CPU solve
 ```
 
 Library callers set `DevelopOptions.highlight` to
 `Arc::new(Rhi { settings })` (`rhi::Settings`); `highlight::lookup`
 returns registered methods with default settings. Methods record their own
-settings in EXR metadata (`highlight-start`, `highlight-exact-max`,
-`highlight-dome-peak` as well). Iteration cap,
-tolerance, minimum edge conductance, start, exact region size and the dome are
-exposed RHI controls; median, dilation, donor rejection, interior attraction,
+settings in EXR metadata under the same names as their `--rhi-*` options
+(`rhi-extrapolate`, `rhi-threshold`, `rhi-iterations`, `rhi-tolerance`,
+`rhi-color-spread`, `rhi-donor-minimum`). Extrapolate,
+threshold, iteration cap, tolerance, colour spread and donor minimum are exposed
+RHI controls, in that order; extrapolate and threshold are shown by default, the
+rest are advanced.
+The edge floor (0.003), per-region start and exact region size (256) are fixed. Median, dilation, donor rejection, interior attraction,
 independent-green and edge-aware MIN paths are intentionally absent (edge-gated
 MIN interpolation was prototyped and rejected after photographic testing).
 
@@ -203,17 +212,17 @@ The per-frame `highlights` time includes MIN preparation, graph/hierarchy
 assembly, CPU/GPU solve, transfers and CFA writeback. It is separate from
 `demosaic` and `color`; totals include it once. Frames without a Bayer stage
 show `fused/bypass`. EXR metadata records `highlight=rhi`,
-`highlight-stage=linear-bayer` (`linear-xtrans`), `highlight-iterations`,
-`highlight-tolerance` and `highlight-edge-floor`; X-Trans frames also record
+`highlight-stage=linear-bayer` (`linear-xtrans`) and the `rhi-*` settings; X-Trans frames also record
 `highlight-saturation`, the level each colour's blend ends at.
 All CFA export modes bypass reconstruction.
 
 ## Validation and reference
 
-Retained synthetic C++ fixtures cover every Bayer layout, odd/small borders,
-texture, clipping and negative samples. The initial float64 CPU port matched six full-frame prototype captures bit for
-bit. The float32 CPU revision uses numerical tolerances against this retained
-reference; it no longer promises bit-for-bit float64 parity. Actual-device tests cover 0/1/8/20 iterations and
+The initial float64 CPU port matched six full-frame prototype captures bit for
+bit, and the float32 revision matched retained synthetic C++ fixtures within
+1e-4. Those fixtures froze the original model (field-wide start, no exact
+regions, 0.02 edge floor) and were retired once its settings were removed.
+Actual-device tests cover 0/1/8/20 iterations and
 all layouts. The six camera GPU captures differed by at most 2.47e-5 normalized
 error from C++; fixed donors remain bit-identical. These are numerical port
 checks, not new ground-truth reconstruction-quality claims.
@@ -280,13 +289,17 @@ never-lower blend, with the same settings and defaults.
   measurement and prediction, phase by phase. Each colour's blend now ends at
   its measured plateau: the 5% quantile of the samples within 0.6% of the
   colour's maximum, when they hold at least half (and 64) of the samples above
-  the threshold, never above the reference and only from `0.98 * reference`
+  `0.96 * reference`, never above the reference and only from `0.98 * reference`
   up (a flat unclipped area just below the clip stays measured); otherwise
   the reference. The
   maximum skips the highest 1% of those samples, so hot pixels and a sparse
-  tail above the plateau do not hide it. Donors and
-  unknowns are still split at `0.96 * reference`. The maximum and a histogram
-  come from the same pass that finds the clipped extents.
+  tail above the plateau do not hide it. The plateau is a sensor property, so
+  it is measured over this fixed band whatever the threshold; donors and
+  unknowns are split, and the blend starts, at `threshold * reference`, but
+  never above 0.99 times the plateau: a threshold at or above a plateau that
+  sits under the reference would leave that colour unrepaired. The maximum and
+  a histogram come from the same pass that finds the clipped extents; a capped
+  threshold recounts the clipped samples.
 
 Measured on six clipped X-T1/X-T2/X-T20 frames and a same-scene study (six
 unclipped Bayer frames, clipped through both mosaics; `xtrans-rhi` research
@@ -303,7 +316,7 @@ notes):
   0.0070, and G and B reach the highlights-off level (0.0047 vs 0.0042). The
   rest is unclipped red's own phase response through demosaicing.
 - 16 iterations stay as close to a converged solve as on Bayer
-  (mean 0.0004-0.004 stops); the default is now 8 iterations.
+  (mean 0.0004-0.004 stops); the default is now 10 iterations.
 - Vulkan matches the CPU to 6e-5 relative on directional fields; measured
   samples below the threshold stay bit-identical.
 - On the local RTX 3060 (32 CPU workers, a busy host), the highlights stage of

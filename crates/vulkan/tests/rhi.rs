@@ -30,7 +30,7 @@ fn rhi_actual_device_matches_cpu_and_preserves_measured_samples() {
             (l * [1., 0.9, 0.6][c]).min(1.)
         });
         let raw = CfaImage::<Linear>::new(plane, pattern).unwrap();
-        // Defaults (per-component start, exact small regions) and the tone dome.
+        // Defaults (per-component start, exact small regions) and extrapolation (tone dome).
         for (max_iterations, dome_peak) in [(0, 0.), (1, 0.), (8, 0.), (20, 0.), (8, 2.)] {
             let settings = Settings {
                 max_iterations,

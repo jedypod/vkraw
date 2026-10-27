@@ -97,7 +97,7 @@ fn command_line_and_gui_exports_decode_identically() {
     developed.white_balance.tint = 0.002;
     developed.gamut.mode = GamutMode::Builtin;
     developed.gamut.builtin = "rec2020".into();
-    developed.set_highlight_value("rhi", "dome", 2.);
+    developed.set_highlight_value("rhi", "extrapolate", 2.);
     developed.hot_pixels = true;
     developed.hot_pixel_threshold = 0.03;
     let mut cfa = base.clone();
@@ -118,7 +118,7 @@ fn command_line_and_gui_exports_decode_identically() {
                 "0.002",
                 "-g",
                 "rec2020",
-                "--highlight-dome",
+                "--rhi-extrapolate",
                 "2",
                 "--hot-pixels",
                 "--hot-pixel-threshold",

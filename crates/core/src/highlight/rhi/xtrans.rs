@@ -17,7 +17,7 @@
 //! - Plateau: X-T1 frames saturate over a ~0.5% spread and blue below the
 //!   normalization reference. A blend ending at the reference left such
 //!   samples part-way between measurement and prediction, phase by phase.
-use super::{Clipped, MINIMUM, Minimum, Rect, START, View};
+use super::{Clipped, MINIMUM, Minimum, Rect, View};
 use crate::laplacian::{self, SLOTS};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -408,22 +408,26 @@ impl Taps {
     }
 }
 
-/// Plateau histogram: samples between `START` and `TOP` times the reference,
-/// in bins of `BIN` times the reference.
+/// Plateau histogram: samples between `LOW` and `TOP` times the reference,
+/// in bins of `BIN` times the reference. The plateau is a sensor property, so
+/// it is measured over this fixed band whatever the repair threshold.
+const LOW: f32 = 0.96;
 const BIN: f32 = 1e-4;
 const TOP: f32 = 1.25;
-const BINS: usize = ((TOP - START) / BIN) as usize + 1;
+const BINS: usize = ((TOP - LOW) / BIN) as usize + 1;
 /// The plateau cluster: samples within `BAND` of the colour's maximum.
 const BAND: f32 = 0.006;
 /// Lowest accepted plateau, times the reference: X-T1 blue saturates at
 /// 0.983. A flat unclipped area below it stays measured.
 const FLOOR: f32 = 0.98;
 
-/// Per colour: samples above the threshold, their maximum and histogram.
+/// Per colour: samples above the threshold; the maximum, count and
+/// histogram of those above `LOW`.
 #[derive(Clone)]
 pub(super) struct Saturation {
     pub clipped: [Clipped; 3],
     top: [f32; 3],
+    high: [usize; 3],
     histogram: Vec<u32>,
 }
 impl Saturation {
@@ -431,6 +435,7 @@ impl Saturation {
         Self {
             clipped: [Clipped::default(); 3],
             top: [f32::NEG_INFINITY; 3],
+            high: [0; 3],
             histogram: vec![0; 3 * BINS],
         }
     }
@@ -438,6 +443,7 @@ impl Saturation {
         for c in 0..3 {
             self.clipped[c] = self.clipped[c].merge(other.clipped[c]);
             self.top[c] = self.top[c].max(other.top[c]);
+            self.high[c] += other.high[c];
         }
         for (a, b) in self.histogram.iter_mut().zip(&other.histogram) {
             *a += b;
@@ -447,14 +453,14 @@ impl Saturation {
     /// Each colour's saturation level for the blend's upper end, at most its
     /// reference: the 5% quantile of the samples within 0.6% of the colour's
     /// robust maximum, when they hold at least half (and 64) of the samples
-    /// above the threshold and it is at least `FLOOR` times the reference;
+    /// above `LOW` and it is at least `FLOOR` times the reference;
     /// otherwise the reference. The robust maximum skips
     /// the highest 1% of those samples (hot pixels, a sparse tail above the
     /// plateau).
     pub fn levels(&self, clips: [f32; 3]) -> [f32; 3] {
         std::array::from_fn(|c| {
             let clip = clips[c];
-            let above = self.clipped[c].count;
+            let above = self.high[c];
             if above < 64 {
                 return clip;
             }
@@ -471,8 +477,8 @@ impl Saturation {
             if highest == BINS - 1 {
                 return clip;
             }
-            let top = self.top[c].min((START + (highest + 1) as f32 * BIN) * clip);
-            let bin = |v: f32| (((v / clip - START) / BIN).max(0.) as usize).min(BINS - 1);
+            let top = self.top[c].min((LOW + (highest + 1) as f32 * BIN) * clip);
+            let bin = |v: f32| (((v / clip - LOW) / BIN).max(0.) as usize).min(BINS - 1);
             let (lo, hi) = (bin(top - BAND * clip), bin(top));
             let cluster: usize = hist[lo..=hi].iter().map(|&n| n as usize).sum();
             if cluster < 64 || 2 * cluster < above {
@@ -483,7 +489,7 @@ impl Saturation {
             for (i, &n) in hist[lo..=hi].iter().enumerate() {
                 seen += n as usize;
                 if seen >= target {
-                    let level = (START + (lo + i) as f32 * BIN) * clip;
+                    let level = (LOW + (lo + i) as f32 * BIN) * clip;
                     let level = level.max(top - BAND * clip).min(top).min(clip);
                     return if level < FLOOR * clip { clip } else { level };
                 }
@@ -505,11 +511,12 @@ pub(super) fn summarize(view: &View<'_>, thresholds: [f32; 3], clips: [f32; 3]) 
                 let c = view.color(x, y);
                 if v > thresholds[c] || v.is_nan() {
                     acc.clipped[c].add(x, y);
-                    if v.is_finite() {
-                        acc.top[c] = acc.top[c].max(v);
-                        let i = ((v / clips[c] - START) / BIN) as usize;
-                        acc.histogram[c * BINS + i.min(BINS - 1)] += 1;
-                    }
+                }
+                if v > LOW * clips[c] && v.is_finite() {
+                    acc.top[c] = acc.top[c].max(v);
+                    acc.high[c] += 1;
+                    let i = ((v / clips[c] - LOW) / BIN) as usize;
+                    acc.histogram[c * BINS + i.min(BINS - 1)] += 1;
                 }
             }
             acc
@@ -772,9 +779,30 @@ mod tests {
     fn levels(values: impl Fn(usize, usize, usize) -> f32 + Sync, clips: [f32; 3]) -> [f32; 3] {
         let image = frame(97, 89, values);
         let view = View::new(&image, crate::image::Rect::full(image.size()));
-        summarize(&view, clips.map(|c| START * c), clips).levels(clips)
+        summarize(&view, clips.map(|c| LOW * c), clips).levels(clips)
     }
 
+    #[test]
+    fn a_lower_threshold_does_not_hide_the_plateau() {
+        // Blue saturates at 0.985 inside a soft falloff that spends most of
+        // its samples between 0.75 and 0.96 of the reference.
+        let clipped = |x: usize, y: usize| (30..60).contains(&x) && (25..55).contains(&y);
+        let falloff = |x: usize, y: usize| (20..70).contains(&x) && (10..60).contains(&y);
+        let image = frame(97, 89, |x, y, c| {
+            if clipped(x, y) && c == 2 {
+                0.985
+            } else if falloff(x, y) {
+                0.76 + 0.004 * ((x * 7 + y * 3) % 50) as f32
+            } else {
+                0.3
+            }
+        });
+        let view = View::new(&image, crate::image::Rect::full(image.size()));
+        for threshold in [0.96, 0.75] {
+            let found = summarize(&view, [threshold; 3], [1.; 3]).levels([1.; 3]);
+            assert!((found[2] - 0.985).abs() < 2e-4, "{threshold}: {found:?}");
+        }
+    }
     #[test]
     fn the_plateau_is_measured_below_the_reference_and_never_above_it() {
         let clipped = |x: usize, y: usize| (20..70).contains(&x) && (10..60).contains(&y);

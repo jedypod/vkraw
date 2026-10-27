@@ -690,7 +690,7 @@ fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
     add(&mut h, vec![root]);
     until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 1);
     fn field<'h>(h: &'h Harness<'static, VKrawApp>) -> egui_kittest::Node<'h> {
-        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "RHI tone dome")
+        h.get_by_role_and_label(egui::accesskit::Role::TextInput, "RHI extrapolate")
     }
     // Incomplete text: an inline error, the previous value stays in force.
     field(&h).focus();
@@ -718,7 +718,7 @@ fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
     assert!(h.state().field_errors.is_empty());
     assert!(h.state().submit_blocker().is_some());
     assert!(
-        h.query_by_label_contains("Tone dome must be at least 0 and at most 8")
+        h.query_by_label_contains("Extrapolate must be at least 0 and at most 8")
             .is_some()
     );
     // A valid value clears every error.
@@ -733,7 +733,7 @@ fn invalid_typed_values_block_submission_and_keep_the_last_valid_value() {
         field(&h).value()
     );
     let rhi = &h.state().settings.highlight_settings["rhi"];
-    assert_eq!(rhi["dome"], 2.5);
+    assert_eq!(rhi["extrapolate"], 2.5);
 }
 
 #[test]
@@ -1171,14 +1171,17 @@ fn settings_resets_cfa_checkbox_and_output_pane() {
     };
     h.state_mut()
         .settings
-        .set_highlight_value("rhi", "dome", 3.);
+        .set_highlight_value("rhi", "extrapolate", 3.);
     h.state_mut().settings_changed();
     h.step();
-    h.get_by_role_and_label(Role::Slider, "RHI tone dome")
+    h.get_by_role_and_label(Role::Slider, "RHI extrapolate")
         .click_modifiers(egui::Modifiers::CTRL);
     h.step();
     h.step();
-    assert_eq!(h.state().settings.highlight_settings["rhi"]["dome"], 1.);
+    assert_eq!(
+        h.state().settings.highlight_settings["rhi"]["extrapolate"],
+        0.
+    );
 
     assert!(h.query_by_label("Processing mode").is_none());
     h.set_size(egui::vec2(1500., 2400.));
@@ -1221,25 +1224,25 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
             .settings
             .highlight_settings
             .get("rhi")
-            .and_then(|m| m.get("dome").copied())
+            .and_then(|m| m.get("extrapolate").copied())
             .unwrap_or(0.)
     };
     fn field<'h>(h: &'h Harness<'static, VKrawApp>) -> egui_kittest::Node<'h> {
-        h.get_by_role_and_label(Role::TextInput, "RHI tone dome")
+        h.get_by_role_and_label(Role::TextInput, "RHI extrapolate")
     }
     field(&h).focus();
     // A person presses keys at least a frame after focusing.
     h.step();
     h.step();
-    // "1" (the default) with the cursor at the end: Up steps the units digit.
+    // "0" (the default) with the cursor at the end: Up steps the units digit.
     h.key_press(egui::Key::ArrowUp);
     h.step();
     h.key_press(egui::Key::ArrowUp);
-    h.step();
-    assert_eq!(dome(&h), 3.);
-    h.key_press(egui::Key::ArrowDown);
     h.step();
     assert_eq!(dome(&h), 2.);
+    h.key_press(egui::Key::ArrowDown);
+    h.step();
+    assert_eq!(dome(&h), 1.);
     h.key_press(egui::Key::Escape);
     h.step();
     // Alt+drag right by 13 px: two steps of the digit under the pointer.
@@ -1270,12 +1273,12 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     });
     h.input_mut().modifiers = egui::Modifiers::NONE;
     h.step();
-    assert_eq!(dome(&h), 4.);
+    assert_eq!(dome(&h), 3.);
     // Ctrl+click restores the default.
     field(&h).click_modifiers(egui::Modifiers::CTRL);
     h.step();
     h.step();
-    assert_eq!(dome(&h), 1.);
+    assert_eq!(dome(&h), 0.);
     // The wheel over the focused field steps it: a notch per step, and
     // touchpad travel accumulates. The panel does not scroll.
     field(&h).focus();
@@ -1292,11 +1295,11 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
         h.step();
     };
     wheel(&mut h, egui::MouseWheelUnit::Line, 2.);
-    assert_eq!(dome(&h), 3.);
-    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
-    assert_eq!(dome(&h), 3.);
+    assert_eq!(dome(&h), 2.);
     wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
     assert_eq!(dome(&h), 2.);
+    wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
+    assert_eq!(dome(&h), 1.);
     for _ in 0..10 {
         h.step();
     }

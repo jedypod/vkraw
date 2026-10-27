@@ -99,22 +99,22 @@ struct Cli {
     tint: f64,
     #[arg(long, conflicts_with = "cfa", help_heading = "Color",
         help = help_with_default("highlight.rhi.iterations"))]
-    highlight_iterations: Option<u64>,
+    rhi_iterations: Option<u64>,
     #[arg(long, conflicts_with = "cfa", help_heading = "Color",
         help = help_with_default("highlight.rhi.tolerance"))]
-    highlight_tolerance: Option<f64>,
+    rhi_tolerance: Option<f64>,
     #[arg(long, conflicts_with = "cfa", help_heading = "Color",
-        help = help_with_default("highlight.rhi.edge-floor"))]
-    highlight_edge_floor: Option<f64>,
-    #[arg(long, conflicts_with = "cfa", value_parser = choices("highlight.rhi.start"),
-        help_heading = "Color", help = help_with_default("highlight.rhi.start"))]
-    highlight_start: Option<String>,
-    #[arg(long, value_name = "N", conflicts_with = "cfa", help_heading = "Color",
-        help = help_with_default("highlight.rhi.exact-max"))]
-    highlight_exact_max: Option<u64>,
+        help = help_with_default("highlight.rhi.color-spread"))]
+    rhi_color_spread: Option<f64>,
+    #[arg(long, conflicts_with = "cfa", help_heading = "Color",
+        help = help_with_default("highlight.rhi.threshold"))]
+    rhi_threshold: Option<f64>,
+    #[arg(long, conflicts_with = "cfa", help_heading = "Color",
+        help = help_with_default("highlight.rhi.donor-minimum"))]
+    rhi_donor_minimum: Option<f64>,
     #[arg(long, value_name = "STOPS", conflicts_with = "cfa", help_heading = "Color",
-        help = help_with_default("highlight.rhi.dome"))]
-    highlight_dome: Option<f64>,
+        help = help_with_default("highlight.rhi.extrapolate"))]
+    rhi_extrapolate: Option<f64>,
     #[arg(
         short = 'g',
         long,
@@ -387,25 +387,22 @@ fn settings(c: &Cli) -> Result<Settings> {
     let rhi = [
         (
             "highlight.rhi.iterations",
-            c.highlight_iterations.map(|n| Value::Integer(Some(n))),
+            c.rhi_iterations.map(|n| Value::Integer(Some(n))),
+        ),
+        ("highlight.rhi.tolerance", c.rhi_tolerance.map(Value::Float)),
+        (
+            "highlight.rhi.color-spread",
+            c.rhi_color_spread.map(Value::Float),
+        ),
+        ("highlight.rhi.threshold", c.rhi_threshold.map(Value::Float)),
+        (
+            "highlight.rhi.donor-minimum",
+            c.rhi_donor_minimum.map(Value::Float),
         ),
         (
-            "highlight.rhi.tolerance",
-            c.highlight_tolerance.map(Value::Float),
+            "highlight.rhi.extrapolate",
+            c.rhi_extrapolate.map(Value::Float),
         ),
-        (
-            "highlight.rhi.edge-floor",
-            c.highlight_edge_floor.map(Value::Float),
-        ),
-        (
-            "highlight.rhi.start",
-            c.highlight_start.as_deref().map(choice),
-        ),
-        (
-            "highlight.rhi.exact-max",
-            c.highlight_exact_max.map(|n| Value::Integer(Some(n))),
-        ),
-        ("highlight.rhi.dome", c.highlight_dome.map(Value::Float)),
     ];
     let rhi_given = rhi.iter().any(|(_, v)| v.is_some());
     values.extend(rhi.into_iter().filter_map(|(id, v)| Some((id, v?))));
@@ -440,7 +437,7 @@ fn settings(c: &Cli) -> Result<Settings> {
             (
                 rhi_given,
                 "highlight.rhi.iterations",
-                "highlight settings require --highlight rhi",
+                "rhi settings require --highlight rhi",
             ),
         ],
     )?;
@@ -937,12 +934,12 @@ mod tests {
                 "overwrite" => "existing",
                 "tint" => "wb-tint",
                 "cfa" => "cfa-level",
-                "highlight_iterations" => "highlight.rhi.iterations",
-                "highlight_tolerance" => "highlight.rhi.tolerance",
-                "highlight_edge_floor" => "highlight.rhi.edge-floor",
-                "highlight_start" => "highlight.rhi.start",
-                "highlight_exact_max" => "highlight.rhi.exact-max",
-                "highlight_dome" => "highlight.rhi.dome",
+                "rhi_iterations" => "highlight.rhi.iterations",
+                "rhi_tolerance" => "highlight.rhi.tolerance",
+                "rhi_color_spread" => "highlight.rhi.color-spread",
+                "rhi_threshold" => "highlight.rhi.threshold",
+                "rhi_donor_minimum" => "highlight.rhi.donor-minimum",
+                "rhi_extrapolate" => "highlight.rhi.extrapolate",
                 other => &other.replace('_', "-"),
             };
             let Some(shared) = descriptors.iter().find(|d| d.id == descriptor) else {
@@ -1223,40 +1220,36 @@ mod tests {
     #[test]
     fn rhi_defaults_budgets_and_method_specific_validation() {
         let rhi = |args: &[&str]| resolve(args).map(|e| e.develop.highlight.setting_values());
-        // iterations, tolerance, edge floor, start, exact maximum, dome
+        // extrapolate, threshold, iterations, tolerance, color spread, donor minimum
         assert_eq!(
             rhi(&["vkraw", "test.dng"]).unwrap(),
-            [8., 0.001, 0.01, 0., 256., 1.]
+            [0., 0.95, 10., 0.001, 0.1, 0.]
         );
         assert_eq!(
             rhi(&[
                 "vkraw",
-                "--highlight-iterations",
+                "--rhi-iterations",
                 "24",
-                "--highlight-tolerance",
+                "--rhi-tolerance",
                 "0.001",
-                "--highlight-edge-floor",
-                "0.02",
-                "--highlight-start",
-                "global",
+                "--rhi-color-spread",
+                "0.25",
+                "--rhi-threshold",
+                "0.75",
+                "--rhi-donor-minimum",
+                "0.5",
                 "test.dng",
             ])
             .unwrap(),
-            [24., 0.001, 0.02, 1., 256., 1.]
+            [0., 0.75, 24., 0.001, 0.25, 0.5]
         );
         assert_eq!(
-            rhi(&[
-                "vkraw",
-                "-h",
-                "off",
-                "--highlight-iterations",
-                "8",
-                "test.dng"
-            ])
-            .unwrap_err(),
-            "highlight settings require --highlight rhi"
+            rhi(&["vkraw", "-h", "off", "--rhi-iterations", "8", "test.dng"]).unwrap_err(),
+            "rhi settings require --highlight rhi"
         );
-        assert!(rhi(&["vkraw", "--highlight-tolerance", "0", "test.dng"]).is_err());
+        assert!(rhi(&["vkraw", "--rhi-tolerance", "0", "test.dng"]).is_err());
+        assert!(rhi(&["vkraw", "--rhi-threshold", "1.01", "test.dng"]).is_err());
+        assert!(rhi(&["vkraw", "--rhi-threshold", "1", "test.dng"]).is_ok());
     }
     #[test]
     fn options_that_do_not_apply_are_rejected() {

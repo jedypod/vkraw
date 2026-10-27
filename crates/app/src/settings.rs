@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(e.exr.compression, ExrCompression::Zips);
         assert!(!e.exr.overwrite);
         assert_eq!(e.memory_policy, MemoryPolicy::Auto);
-        assert_eq!(e.develop.highlight.setting_values()[..2], [8., 0.001]);
+        assert_eq!(e.develop.highlight.setting_values()[2..4], [10., 0.001]);
         assert_eq!(e.develop.algorithm.setting_values(), [1.]);
         assert_eq!(
             e.develop.algorithm.post_filter(),
@@ -927,16 +927,16 @@ mod tests {
     fn method_settings_only_configure_their_method() {
         let mut s = Settings::default();
         s.set_highlight_value("gainmatch", "luminance-threshold", 7.);
-        s.set_highlight_value("rhi", "dome", 2.);
+        s.set_highlight_value("rhi", "extrapolate", 2.);
         let e = resolved(&s);
-        assert_eq!(e.develop.highlight.setting_values()[5], 2.);
+        assert_eq!(e.develop.highlight.setting_values()[0], 2.);
         s.highlight = "gainmatch".into();
         let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
         assert_eq!(issues[0].field, "highlight.gainmatch.luminance-threshold");
         s.set_highlight_value("gainmatch", "luminance-threshold", 0.25);
         let e = resolved(&s);
         assert_eq!(e.develop.highlight.setting_values(), [0.25, 0.4]);
-        assert!(s.inactive("highlight.rhi.dome").is_some());
+        assert!(s.inactive("highlight.rhi.extrapolate").is_some());
     }
     #[test]
     fn white_balance_gamut_and_resources_validate_like_the_command_line() {

@@ -5,11 +5,11 @@
 //! guided harmonic raw/MIN ratios supply color. Both green phases share one
 //! quincunx graph, avoiding separate-green disagreement on flat clipped areas.
 //!
-//! This deliberately retains the tested global-per-field initialization and
-//! Galerkin-PCG preconditioner: with an eight-step cap, replacing either by a
-//! local mean or Jacobi is an algorithm change, not a harmless optimization.
-//! No donor rejection/bias, mask dilation or MIN median is present: those
-//! experiments altered useful color or suppressed detail. A repaired photosite
+//! Each clipped region's capped Galerkin-PCG solve starts at the mean of its
+//! own donor contacts, so it is not pulled toward other highlights' colors;
+//! regions of at most [`EXACT_MAX`] unknowns are solved exactly instead. No
+//! donor bias, mask dilation or MIN median is present: those experiments
+//! altered useful color or suppressed detail. A repaired photosite
 //! never goes below its measurement: a clipped sample only underestimates the
 //! scene, and predictions below it (from MIN or ratio donors across a sharp
 //! color edge) darkened clip edges into a Bayer-aliased line.
@@ -28,37 +28,21 @@ use rayon::prelude::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 mod xtrans;
 
-/// Where each capped solve starts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Start {
-    /// One mean of every donor contact in the color field.
-    Global,
-    /// Each connected clipped region at the mean of its own donor contacts, so
-    /// a capped solve is not pulled toward other highlights' colors.
-    Component,
-}
-impl Start {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Global => "global",
-            Self::Component => "component",
-        }
-    }
-}
-
 /// The accepted defaults are budgets, not a promise of full convergence.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub max_iterations: usize,
     pub tolerance: f64,
-    /// Minimum neighbor conductance; positive values keep fixed donors coupled.
-    pub edge_floor: f32,
-    /// Initial value of the capped solve. Converged results do not depend on it.
-    pub start: Start,
-    /// Clipped regions with at most this many unknowns are solved exactly
-    /// (dense Cholesky) instead of by capped multigrid-PCG; 0 disables.
-    pub exact_max: usize,
-    /// Tone dome peak in stops above the clip; 0 disables. In cores where
+    /// Color spread: MIN guide differences, roughly stops of MIN, below
+    /// about this width are smoothed over; larger ones are tone edges.
+    pub guide_sigma: f32,
+    /// Samples above this fraction of their channel clip are repaired,
+    /// blending in up to the clip; samples at or below it are donors. Capped
+    /// at [`HEADROOM`] times each colour's saturation level.
+    pub threshold: f32,
+    /// Minimum donor MIN relative to the lowest channel clip; 0 accepts all.
+    pub donor_minimum: f32,
+    /// Extrapolation (tone dome) peak in stops above the clip; 0 disables. In cores where
     /// MIN itself is clipped, MIN's outward slope continues inward instead of
     /// a flat plateau; each core keeps that natural shape, scaled down as a
     /// whole if it would rise higher than this. Invents tone: opt-in.
@@ -66,22 +50,12 @@ pub struct Settings {
 }
 impl Settings {
     pub const DEFAULT: Self = Self {
-        max_iterations: 8,
+        max_iterations: 10,
         tolerance: 0.001,
-        edge_floor: 0.01,
-        start: Start::Component,
-        exact_max: 256,
-        dome_peak: 1.,
-    };
-    /// The original model: 8 iterations, tolerance 0.0001, global start, no
-    /// exact solves, no dome.
-    pub const ORIGINAL: Self = Self {
-        max_iterations: 8,
-        tolerance: 0.0001,
-        start: Start::Global,
-        exact_max: 0,
+        guide_sigma: 0.1,
+        threshold: 0.95,
+        donor_minimum: 0.,
         dome_peak: 0.,
-        ..Self::DEFAULT
     };
     pub fn validate(self) -> Result<()> {
         ensure!(
@@ -93,13 +67,16 @@ impl Settings {
             "rhi tolerance must be finite and positive"
         );
         ensure!(
-            self.edge_floor.is_finite() && self.edge_floor > 0. && self.edge_floor <= 1.,
-            "rhi edge floor must be finite and in (0, 1]"
+            self.guide_sigma.is_finite() && self.guide_sigma > 0.,
+            "rhi color spread must be finite and positive"
         );
-        // Dense Cholesky costs n^3/3; 4096 rows is a few seconds at most.
         ensure!(
-            self.exact_max <= EXACT_LIMIT,
-            "rhi exact region size must be at most {EXACT_LIMIT}"
+            self.threshold.is_finite() && (0.5..=1.).contains(&self.threshold),
+            "rhi threshold must be in [.5, 1]"
+        );
+        ensure!(
+            self.donor_minimum.is_finite() && (0. ..=0.95).contains(&self.donor_minimum),
+            "rhi donor minimum must be in [0, .95]"
         );
         ensure!(
             self.dome_peak.is_finite() && (0. ..=8.).contains(&self.dome_peak),
@@ -130,9 +107,15 @@ pub struct Rhi {
 pub static RHI: Rhi = Rhi {
     settings: Settings::DEFAULT,
 };
-const START: f32 = 0.96;
-/// Largest `exact_max`.
-const EXACT_LIMIT: usize = 4096;
+/// Highest threshold, times a colour's saturation level: just below it, so
+/// a colour that saturates under its reference is still repaired.
+const HEADROOM: f32 = 0.99;
+/// Clipped regions with at most this many unknowns are solved exactly (dense
+/// Cholesky, n^3/3) instead of by capped multigrid-PCG.
+const EXACT_MAX: usize = 256;
+/// Minimum neighbor conductance: keeps every region touching a donor
+/// positive definite while letting little color cross tone edges.
+const EDGE_FLOOR: f32 = 0.003;
 /// Dome: the ring and the two-pixel slope sample lie within three pixels of a core.
 const DOME_REACH: usize = 3;
 /// Dome Poisson/Laplace solves start from zero or the ring mean, far from
@@ -149,13 +132,39 @@ const MIN_BLEND_WIDTH: f32 = 1e-3;
 /// Floor of the dome's exit-time solve where the slope is divided by it.
 const MIN_EXIT_TIME: f32 = 1e-9;
 const GUIDE_SCALE: f32 = 0.1;
-const EDGE_SIGMA: f32 = 0.1;
 /// Lattice step: every neighbor of a repair vertex lies within two pixels.
 const REACH: usize = 2;
-const START_OPTIONS: &[&str] = &["component", "global"];
 static SETTINGS: [crate::backend::Setting; 6] = {
     use crate::backend::{Setting, SettingKind};
     [
+        Setting {
+            id: "extrapolate",
+            label: "Extrapolate",
+            help: "Continues the highlight gradient around fully clipped areas upward instead of leaving a flat clip, rising at most this many stops above it. Invents tone: suits rounded light sources. 0 is off.",
+            kind: SettingKind::Float {
+                min: 0.,
+                max: 8.,
+                min_exclusive: false,
+                log: false,
+            },
+            default: 0.,
+            unit: "stops",
+            slider: Some((0., 8.)),
+        },
+        Setting {
+            id: "threshold",
+            label: "Threshold",
+            help: "Samples above this fraction of their channel clip are repaired, blending in up to the clip; samples at or below it are donors. Never above 99% of where each channel actually saturates. Lower it when colors already converge toward white below the clip.",
+            kind: SettingKind::Float {
+                min: 0.5,
+                max: 1.,
+                min_exclusive: false,
+                log: false,
+            },
+            default: 0.95,
+            unit: "",
+            slider: Some((0.5, 1.)),
+        },
         Setting {
             id: "iterations",
             label: "Iterations",
@@ -183,53 +192,32 @@ static SETTINGS: [crate::backend::Setting; 6] = {
             slider: Some((1e-7, 1e-1)),
         },
         Setting {
-            id: "edge-floor",
-            label: "Edge conductance floor",
-            help: "Minimum neighbor conductance in (0, 1]. Higher values smooth across edges inside clipped regions.",
+            id: "color-spread",
+            label: "Color spread",
+            help: "How far restored color spreads across changes in highlight level inside a clipped region: changes smaller than about this many stops are crossed freely, larger ones act as edges. Raise it if color stops short at soft gradients; lower it if color leaks across hard edges.",
             kind: SettingKind::Float {
                 min: 0.,
-                max: 1.,
+                max: f32::MAX as f64,
                 min_exclusive: true,
                 log: true,
             },
-            default: 0.01,
-            unit: "",
-            slider: Some((1e-4, 1.)),
+            default: 0.1,
+            unit: "stops",
+            slider: Some((0.01, 1.)),
         },
         Setting {
-            id: "start",
-            label: "Initialization",
-            help: "component starts each clipped region at its own donor mean; global uses one mean per color field (the original model).",
-            kind: SettingKind::Choice(START_OPTIONS),
-            default: 0.,
-            unit: "",
-            slider: None,
-        },
-        Setting {
-            id: "exact-max",
-            label: "Exact region maximum",
-            help: "Clipped regions with at most this many unknown photosites are solved exactly. 0 disables.",
-            kind: SettingKind::Integer {
-                min: 0,
-                max: EXACT_LIMIT as u64,
-            },
-            default: Settings::DEFAULT.exact_max as f64,
-            unit: "photosites",
-            slider: Some((0., EXACT_LIMIT as f64)),
-        },
-        Setting {
-            id: "dome",
-            label: "Tone dome",
-            help: "Synthesizes tone where every channel clipped: continues the brightness slope inward as a dome, capped this many stops above the clip. 0 is off; the default is 1 stop.",
+            id: "donor-minimum",
+            label: "Boundary MIN minimum",
+            help: "Reject boundary donors whose MIN is at or below this fraction of the lowest channel clip. 0 accepts every donor.",
             kind: SettingKind::Float {
                 min: 0.,
-                max: 8.,
+                max: 0.95,
                 min_exclusive: false,
                 log: false,
             },
-            default: 1.,
-            unit: "stops",
-            slider: Some((0., 8.)),
+            default: 0.,
+            unit: "",
+            slider: Some((0., 0.95)),
         },
     ]
 };
@@ -249,30 +237,23 @@ impl HighlightReconstruction for Rhi {
     fn setting_values(&self) -> Vec<f64> {
         let s = self.settings;
         vec![
+            crate::backend::widen(s.dome_peak),
+            crate::backend::widen(s.threshold),
             s.max_iterations as f64,
             s.tolerance,
-            crate::backend::widen(s.edge_floor),
-            match s.start {
-                Start::Component => 0.,
-                Start::Global => 1.,
-            },
-            s.exact_max as f64,
-            crate::backend::widen(s.dome_peak),
+            crate::backend::widen(s.guide_sigma),
+            crate::backend::widen(s.donor_minimum),
         ]
     }
     fn configure(&self, values: &[f64]) -> Result<super::Method> {
         crate::backend::check_settings(&SETTINGS, values)?;
         let settings = Settings {
-            max_iterations: values[0] as usize,
-            tolerance: values[1],
-            edge_floor: values[2] as f32,
-            start: if values[3] == 1. {
-                Start::Global
-            } else {
-                Start::Component
-            },
-            exact_max: values[4] as usize,
-            dome_peak: values[5] as f32,
+            dome_peak: values[0] as f32,
+            threshold: values[1] as f32,
+            max_iterations: values[2] as usize,
+            tolerance: values[3],
+            guide_sigma: values[4] as f32,
+            donor_minimum: values[5] as f32,
         };
         settings.validate()?;
         Ok(std::sync::Arc::new(Rhi { settings }))
@@ -318,24 +299,21 @@ impl HighlightReconstruction for Rhi {
     fn metadata(&self) -> Vec<(String, String)> {
         vec![
             (
-                "highlight-edge-floor".into(),
-                self.settings.edge_floor.to_string(),
-            ),
-            (
-                "highlight-iterations".into(),
+                "rhi-iterations".into(),
                 self.settings.max_iterations.to_string(),
             ),
+            ("rhi-tolerance".into(), self.settings.tolerance.to_string()),
             (
-                "highlight-tolerance".into(),
-                self.settings.tolerance.to_string(),
+                "rhi-color-spread".into(),
+                self.settings.guide_sigma.to_string(),
             ),
-            ("highlight-start".into(), self.settings.start.name().into()),
+            ("rhi-threshold".into(), self.settings.threshold.to_string()),
             (
-                "highlight-exact-max".into(),
-                self.settings.exact_max.to_string(),
+                "rhi-donor-minimum".into(),
+                self.settings.donor_minimum.to_string(),
             ),
             (
-                "highlight-dome-peak".into(),
+                "rhi-extrapolate".into(),
                 self.settings.dome_peak.to_string(),
             ),
         ]
@@ -838,6 +816,26 @@ struct Field {
     exact: Vec<(usize, f32)>,
 }
 
+/// Per colour: the samples above its threshold, the threshold and where the
+/// blend ends (Bayer, the reference; X-Trans, the measured saturation
+/// plateau). The threshold stays at most [`HEADROOM`] times that level.
+fn levels(view: &View<'_>, clips: [f32; 3], threshold: f32) -> ([Clipped; 3], [f32; 3], [f32; 3]) {
+    if view.xtrans.is_none() {
+        let thresholds = clips.map(|v| threshold.min(HEADROOM) * v);
+        return (summarize(view, thresholds), thresholds, clips);
+    }
+    let requested = clips.map(|v| threshold * v);
+    let saturation = xtrans::summarize(view, requested, clips);
+    let highs = saturation.levels(clips);
+    let thresholds: [f32; 3] = std::array::from_fn(|c| requested[c].min(HEADROOM * highs[c]));
+    let clipped = if thresholds == requested {
+        saturation.clipped
+    } else {
+        summarize(view, thresholds)
+    };
+    (clipped, thresholds, highs)
+}
+
 /// Repair `image` in place. Returns where each colour's blend ends: the
 /// references, or on X-Trans the measured saturation plateaus.
 fn restore(
@@ -858,16 +856,10 @@ fn restore(
     );
     area.validate(image.size())?;
     let clips = clipping;
-    let thresholds = clips.map(|v| START * v);
     let view = View::new(image, area);
     let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
-    // X-Trans: end the blend at each colour's measured saturation plateau.
-    let (clipped, highs) = if tables.is_some() {
-        let saturation = xtrans::summarize(&view, thresholds, clips);
-        (saturation.clipped, saturation.levels(clips))
-    } else {
-        (summarize(&view, thresholds), clips)
-    };
+    let (clipped, thresholds, highs) = levels(&view, clips, settings.threshold);
+    let donor_floor = settings.donor_minimum * clips.into_iter().fold(f32::INFINITY, f32::min);
     // Cheap no-op: do not allocate guide/maps for ordinary unclipped frames.
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
         return Ok(highs);
@@ -904,11 +896,22 @@ fn restore(
                 thresholds,
                 color,
                 settings,
+                donor_floor,
+                EXACT_MAX,
                 window,
                 Some(t),
             ),
             None => assemble::<4>(
-                view, &minimum, &tiles, thresholds, color, settings, window, None,
+                view,
+                &minimum,
+                &tiles,
+                thresholds,
+                color,
+                settings,
+                donor_floor,
+                EXACT_MAX,
+                window,
+                None,
             ),
         })
     };
@@ -996,7 +999,10 @@ fn repair(
 }
 
 /// One color field's graph and solve. `N` neighbor slots: 4 for Bayer's
-/// structured lattices, [`SLOTS`] for X-Trans (`tables`).
+/// structured lattices, [`SLOTS`] for X-Trans (`tables`). Donors need MIN
+/// above `donor_floor`. Regions of at most
+/// `exact_max` unknowns are solved exactly: [`EXACT_MAX`], or 0 in tests
+/// that inspect the capped solve's hierarchy.
 #[allow(clippy::too_many_arguments)]
 fn assemble<const N: usize>(
     v: &View<'_>,
@@ -1005,6 +1011,8 @@ fn assemble<const N: usize>(
     thresholds: [f32; 3],
     color: usize,
     settings: Settings,
+    donor_floor: f32,
+    exact_max: usize,
     window: Rect,
     tables: Option<&xtrans::Tables>,
 ) -> Result<Option<Field>> {
@@ -1012,7 +1020,6 @@ fn assemble<const N: usize>(
         N == if tables.is_some() { SLOTS } else { 4 },
         "rhi field slot count does not match its sensor"
     );
-    let edge_floor = settings.edge_floor;
     let lattice = Lattice::new(v, color, window, tables);
     // Fixed donors -2, absent -3; candidates hold their scan-order rank, then
     // their vertex number. Rows classify independently, only in hot tiles: a
@@ -1035,7 +1042,9 @@ fn assemble<const N: usize>(
                     continue;
                 }
                 if s <= thresholds[color] {
-                    slots[lattice.column(x, y)] = -2;
+                    if minimum.at(x, y) > donor_floor {
+                        slots[lattice.column(x, y)] = -2;
+                    }
                 } else {
                     found.push((x, y));
                 }
@@ -1198,8 +1207,8 @@ fn assemble<const N: usize>(
                 } else {
                     guides[j as usize]
                 };
-                let d = (guides[i] - g) / EDGE_SIGMA;
-                let weight = edge_floor + (1. - edge_floor) * (-0.5 * d * d).exp();
+                let d = (guides[i] - g) / settings.guide_sigma;
+                let weight = EDGE_FLOOR + (1. - EDGE_FLOOR) * (-0.5 * d * d).exp();
                 a.row.diagonal += weight;
                 if j == -2 {
                     let ratio = v.raw(xx, yy) / minimum.at(xx, yy);
@@ -1215,7 +1224,7 @@ fn assemble<const N: usize>(
         })
         .collect();
     // Contact statistics in vertex order: deterministic for any worker count.
-    // The global mean initializes every unknown; a float32 running sum over
+    // The global mean starts regions without contacts; a float32 running sum over
     // millions of contacts would lose low-order bits, so accumulate in f64.
     // Components are contiguous in vertex order, so per-component sums visit
     // contacts in the same order.
@@ -1246,8 +1255,7 @@ fn assemble<const N: usize>(
         }
     };
     // Small regions: exact, independent dense solves.
-    let small =
-        |r: &std::ops::Range<usize>| settings.exact_max > 0 && r.len() <= settings.exact_max;
+    let small = |r: &std::ops::Range<usize>| r.len() <= exact_max;
     let exact: Vec<(usize, f32)> = components
         .par_iter()
         .filter(|r| small(r))
@@ -1301,17 +1309,13 @@ fn assemble<const N: usize>(
                 kept.iter().map(|&i| rhs[i]).collect(),
             )
         };
-        let mut system = Hierarchy::from_rows(rows, coords, rhs, initial, scale)?;
-        if settings.start == Start::Component {
-            let mut start = Vec::with_capacity(kept.len());
-            for (c, range) in components.iter().enumerate() {
-                if exact.is_empty() || !small(range) {
-                    start.extend(std::iter::repeat_n(component_start(c), range.len()));
-                }
+        let mut start = Vec::with_capacity(kept.len());
+        for (c, range) in components.iter().enumerate() {
+            if !small(range) {
+                start.extend(std::iter::repeat_n(component_start(c), range.len()));
             }
-            system = system.with_start(start)?;
         }
-        Some(system)
+        Some(Hierarchy::from_rows(rows, coords, rhs, initial, scale)?.with_start(start)?)
     };
     let pixels = kept
         .iter()
@@ -1556,7 +1560,7 @@ fn dome(
 }
 
 /// Admission bound for the decoded CFA, before allocating MIN or any graph.
-/// Only samples above the repair threshold can become unknowns. Missing MIN or
+/// Only samples above the threshold can become unknowns. Missing MIN or
 /// missing donors can remove vertices, so counting them all is conservative.
 /// Each aggregate level has at most U vertices and at most the number of cells
 /// in its bounding box. This handles sparse, disconnected highlights without
@@ -1573,10 +1577,10 @@ fn dome(
 /// fields. This is host reservation accounting; the Vulkan backend also
 /// enforces its GPU cap.
 ///
-/// Options add: a per-row start (4 bytes per unknown); concurrent dense
-/// exact solves (one `exact_max`^2 f64 matrix per worker); and the dome, which
-/// runs before the fields and keeps a second windowed MIN for the prediction.
-/// Its core photosites are all clipped, so their count is bounded by the
+/// Also: a per-row start (4 bytes per unknown); concurrent dense exact
+/// solves (one [`EXACT_MAX`]^2 f64 matrix per worker); and, when enabled, the
+/// dome, which runs before the fields and keeps a second windowed MIN for the
+/// prediction. Its core photosites are all clipped, so their count is bounded by the
 /// clipped samples, and its hierarchy by the same per-level rule on the
 /// full-resolution window.
 pub(crate) fn scratch_bytes(
@@ -1597,15 +1601,12 @@ pub(crate) fn scratch_bytes(
     let view = View::new(image, area);
     let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
     let (w, h) = (view.w, view.h);
-    let clipped = summarize(&view, clipping.map(|v| START * v));
+    let (clipped, _, _) = levels(&view, clipping, settings.threshold);
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
         return Ok(0);
     };
-    let start = if settings.start == Start::Component {
-        4
-    } else {
-        0
-    };
+    // The per-row start.
+    let start = 4;
     let mut fields = [0usize; 3];
     for (c, clipped) in clipped.iter().enumerate() {
         let Some(extent) = clipped.extent else {
@@ -1711,7 +1712,7 @@ pub(crate) fn scratch_bytes(
         solve = solve.max(notch);
     }
     let exact = rayon::current_num_threads()
-        .checked_mul(settings.exact_max * settings.exact_max * 8)
+        .checked_mul(EXACT_MAX * EXACT_MAX * 8)
         .context("rhi scratch overflow")?;
     // MIN is 4 bytes per windowed pixel. Small terminal matrices fit in 1 MiB.
     area.checked_mul(4)
@@ -1756,18 +1757,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                scratch_bytes(&clean, image::Rect::full(size), [1.; 3], Settings::ORIGINAL)
-                    .unwrap(),
+                scratch_bytes(&clean, image::Rect::full(size), [1.; 3], NO_DOME).unwrap(),
                 0
             );
             let sparse = sparse(size, pattern);
-            let bound = scratch_bytes(
-                &sparse,
-                image::Rect::full(size),
-                [1.; 3],
-                Settings::ORIGINAL,
-            )
-            .unwrap();
+            let bound = scratch_bytes(&sparse, image::Rect::full(size), [1.; 3], NO_DOME).unwrap();
             assert!(bound < size.pixels() * 192);
             // Both resident hierarchies and MIN must fit the admission bound
             // even when sparse levels shrink slowly.
@@ -1784,8 +1778,7 @@ mod tests {
                 pattern,
             )
             .unwrap();
-            let bound = scratch_bytes(&block, image::Rect::full(size), [1.; 3], Settings::ORIGINAL)
-                .unwrap();
+            let bound = scratch_bytes(&block, image::Rect::full(size), [1.; 3], NO_DOME).unwrap();
             let resident = resident(&block);
             assert!(
                 resident < bound && bound < 3 * resident,
@@ -1813,7 +1806,7 @@ mod tests {
         };
         let mut fields: Vec<usize> = (0..3)
             .map(|color| {
-                let settings = Settings::ORIGINAL;
+                let settings = NO_DOME;
                 let field = match &tables {
                     Some(t) => assemble::<SLOTS>(
                         &view,
@@ -1822,6 +1815,8 @@ mod tests {
                         [0.96; 3],
                         color,
                         settings,
+                        0.,
+                        0,
                         full,
                         Some(t),
                     ),
@@ -1832,6 +1827,8 @@ mod tests {
                         [0.96; 3],
                         color,
                         settings,
+                        0.,
+                        0,
                         full,
                         None,
                     ),
@@ -1857,13 +1854,7 @@ mod tests {
         let size = Size::new(513, 389).unwrap();
         for layout in xtrans_layouts().into_iter().step_by(7) {
             let sparse = sparse(size, layout);
-            let bound = scratch_bytes(
-                &sparse,
-                image::Rect::full(size),
-                [1.; 3],
-                Settings::ORIGINAL,
-            )
-            .unwrap();
+            let bound = scratch_bytes(&sparse, image::Rect::full(size), [1.; 3], NO_DOME).unwrap();
             assert!(resident(&sparse) < bound);
             let block = CfaImage::<Linear>::new(
                 Plane::from_fn(size, |x, y| {
@@ -1876,8 +1867,7 @@ mod tests {
                 layout,
             )
             .unwrap();
-            let bound = scratch_bytes(&block, image::Rect::full(size), [1.; 3], Settings::ORIGINAL)
-                .unwrap();
+            let bound = scratch_bytes(&block, image::Rect::full(size), [1.; 3], NO_DOME).unwrap();
             let resident = resident(&block);
             assert!(
                 resident < bound && bound < 3 * resident,
@@ -1927,73 +1917,133 @@ mod tests {
             .map(|(a, b)| (a - b).abs() / b.abs().max(1e-3))
             .fold(0f32, f32::max)
     }
-    const CONVERGED: Settings = Settings {
-        max_iterations: 500,
-        tolerance: 1e-7,
-        ..Settings::ORIGINAL
+    const NO_DOME: Settings = Settings {
+        dome_peak: 0.,
+        ..Settings::DEFAULT
     };
     #[test]
-    fn exact_regions_and_component_starts_converge_to_the_same_answer() {
+    fn dense_solves_match_a_converged_iterative_solve() {
+        // A guided chain with donors at both ends and one edge at the floor.
+        let n = 40;
+        let weight = |i: usize| if i == 20 { EDGE_FLOOR } else { 1. };
+        let mut rhs = vec![0f32; n];
+        let rows: Vec<Row<4>> = (0..n)
+            .map(|i| {
+                let mut row = Row::<4>::default();
+                if i > 0 {
+                    row.column[0] = i as i32 - 1;
+                    row.weight[0] = weight(i);
+                    row.diagonal += weight(i);
+                }
+                if i + 1 < n {
+                    row.column[1] = i as i32 + 1;
+                    row.weight[1] = weight(i + 1);
+                    row.diagonal += weight(i + 1);
+                }
+                if i == 0 || i + 1 == n {
+                    row.diagonal += 1.;
+                    rhs[i] = if i == 0 { 2. } else { 0.5 };
+                }
+                row
+            })
+            .collect();
+        let dense = solve_dense(&rows, &rhs, 0..n).unwrap();
+        let xy = (0..n as i32).map(|i| [i, 0]).collect();
+        let iterative = Hierarchy::from_rows(rows, xy, rhs, 1., 2.)
+            .unwrap()
+            .solve_cpu(laplacian::Budget {
+                max_iterations: 500,
+                tolerance: 1e-7,
+                guard: false,
+            })
+            .unwrap();
+        assert!(
+            relative(&dense, &iterative) < 1e-4,
+            "{dense:?} {iterative:?}"
+        );
+    }
+    #[test]
+    fn capped_solves_approach_the_converged_answer() {
         let size = Size::new(211, 157).unwrap();
         for pattern in BayerPattern::ALL {
             let image = lights(size, pattern);
-            let converged = develop(&image, CONVERGED);
-            // Every region solved exactly (the large one has under 4096 unknowns).
-            let exact = develop(
+            let converged = develop(
                 &image,
                 Settings {
-                    exact_max: 4096,
-                    ..Settings::ORIGINAL
+                    max_iterations: 500,
+                    tolerance: 1e-7,
+                    ..NO_DOME
                 },
             );
-            assert!(relative(&exact, &converged) < 1e-4, "{pattern:?}");
-            // The start does not change a converged answer.
-            let component = develop(
-                &image,
-                Settings {
-                    start: Start::Component,
-                    ..CONVERGED
-                },
-            );
-            assert!(relative(&component, &converged) < 1e-4, "{pattern:?}");
-            // Under the cap, the defaults are at least as close to it as the
-            // original global start without exact regions (the dome, tested on
-            // its own below, is off and the tolerance shared, so only the
-            // solver differs).
-            let error = |s: Settings| {
-                let out = develop(&image, s);
+            let error = |max_iterations: usize| {
+                let out = develop(
+                    &image,
+                    Settings {
+                        max_iterations,
+                        ..NO_DOME
+                    },
+                );
                 out.iter()
                     .zip(&converged)
                     .map(|(a, b)| f64::from((a - b).abs()))
                     .sum::<f64>()
             };
-            for max_iterations in [1, 8] {
-                let new = error(Settings {
-                    max_iterations,
-                    dome_peak: 0.,
-                    tolerance: Settings::ORIGINAL.tolerance,
-                    ..Settings::DEFAULT
-                });
-                let old = error(Settings {
-                    max_iterations,
-                    ..Settings::ORIGINAL
-                });
-                assert!(
-                    new <= old,
-                    "{pattern:?} cap {max_iterations}: {new} > {old}"
-                );
-            }
+            let (one, default) = (error(1), error(Settings::DEFAULT.max_iterations));
+            assert!(default < one, "{pattern:?}: {default} >= {one}");
             // Measured samples below the threshold are never touched.
             for (a, b) in image
                 .samples()
                 .iter()
                 .zip(develop(&image, Settings::DEFAULT))
             {
-                if *a <= 0.96 {
+                if *a <= Settings::DEFAULT.threshold {
                     assert_eq!(a.to_bits(), b.to_bits());
                 }
             }
         }
+    }
+    #[test]
+    fn the_threshold_stays_below_each_colours_saturation() {
+        let full = Settings {
+            threshold: 1.,
+            ..NO_DOME
+        };
+        let image = |size: Size, pattern: CfaPattern, inside: [f32; 3]| {
+            let (cx, cy) = (size.width / 2, size.height / 2);
+            CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| {
+                    let c = pattern.channel(x, y);
+                    if x.abs_diff(cx) < 20 && y.abs_diff(cy) < 20 {
+                        inside[c]
+                    } else {
+                        [0.3, 0.4, 0.6][c]
+                    }
+                }),
+                pattern,
+            )
+            .unwrap()
+        };
+        // Bayer: samples exactly at the clip are repaired at threshold 1.
+        let bayer = image(
+            Size::new(64, 64).unwrap(),
+            BayerPattern::Rggb.into(),
+            [1.; 3],
+        );
+        assert!(develop(&bayer, full).iter().any(|&v| v > 1.5));
+        // X-Trans: blue saturates at 0.985, under its reference, and is
+        // still repaired.
+        let pattern: CfaPattern = xtrans_layouts().remove(0).into();
+        let size = Size::new(97, 89).unwrap();
+        let xtrans = image(size, pattern, [1., 1., 0.985]);
+        let out = develop(&xtrans, full);
+        let raised = xtrans
+            .samples()
+            .iter()
+            .zip(&out)
+            .enumerate()
+            .filter(|&(i, (a, b))| pattern.channel(i % size.width, i / size.width) == 2 && b > a)
+            .count();
+        assert!(raised > 100, "{raised}");
     }
     #[test]
     fn tone_dome_continues_the_slope_of_a_clipped_disc_and_scales_to_its_peak() {
@@ -2005,13 +2055,18 @@ mod tests {
             let r2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
             (1. - r2 / 400.).exp2()
         };
+        // The scaling checks assume the narrow 0.96 blend band.
+        let base = Settings {
+            threshold: 0.96,
+            ..Settings::DEFAULT
+        };
         for pattern in BayerPattern::ALL {
             let image =
                 CfaImage::<Linear>::new(Plane::from_fn(size, |x, y| truth(x, y).min(1.)), pattern)
                     .unwrap();
             let off = Settings {
                 dome_peak: 0.,
-                ..Settings::DEFAULT
+                ..base
             };
             let plain = develop(&image, off);
             // A 2-stop peak leaves this disc's natural dome (about 1 stop) unscaled.
@@ -2019,7 +2074,7 @@ mod tests {
                 &image,
                 Settings {
                     dome_peak: 2.,
-                    ..Settings::DEFAULT
+                    ..base
                 },
             );
             let centre = |v: &[f32]| v[40 * 96 + 48];
@@ -2043,7 +2098,7 @@ mod tests {
                 &image,
                 Settings {
                     dome_peak: 0.25,
-                    ..Settings::DEFAULT
+                    ..base
                 },
             );
             let lift = |v: &[f32]| -> Vec<f32> {
@@ -2056,20 +2111,9 @@ mod tests {
             for (f, s) in full.iter().zip(&small) {
                 assert!((s - f * fraction).abs() < 0.01, "{pattern:?} {f} {s}");
             }
-            // The dome is on by default, at a 1-stop peak.
-            assert_eq!(Settings::DEFAULT.dome_peak, 1.);
-            let default = develop(&image, Settings::DEFAULT);
-            assert_ne!(default, plain);
-            assert_eq!(
-                default,
-                develop(
-                    &image,
-                    Settings {
-                        dome_peak: 1.,
-                        ..off
-                    }
-                )
-            );
+            // The dome is off by default.
+            assert_eq!(Settings::DEFAULT.dome_peak, 0.);
+            assert_eq!(develop(&image, base), plain);
         }
     }
     #[test]
@@ -2122,20 +2166,15 @@ mod tests {
                         &every_tile(&view),
                         thresholds,
                         color,
-                        Settings::ORIGINAL,
+                        NO_DOME,
+                        0.,
+                        0,
                         full,
                         None,
                     )
                     .unwrap();
                     let b = assemble::<4>(
-                        &view,
-                        &windowed,
-                        &tiles,
-                        thresholds,
-                        color,
-                        Settings::ORIGINAL,
-                        window,
-                        None,
+                        &view, &windowed, &tiles, thresholds, color, NO_DOME, 0., 0, window, None,
                     )
                     .unwrap();
                     let (Some(a), Some(b)) = (a, b) else {
@@ -2159,27 +2198,44 @@ mod tests {
             // Odd and even sizes; lights touch every border.
             let size = Size::new(150 + i % 2, 101 + (i / 6) % 2).unwrap();
             let image = lights(size, layout);
-            let out = develop(&image, Settings::DEFAULT);
+            // With the dome, which also runs on X-Trans.
+            let out = develop(
+                &image,
+                Settings {
+                    dome_peak: 1.,
+                    ..Settings::DEFAULT
+                },
+            );
             let mut raised = 0;
             for (a, b) in image.samples().iter().zip(&out) {
                 assert!(b.is_finite() && b >= a, "{i}: {a} {b}");
-                if *a <= 0.96 {
+                if *a <= Settings::DEFAULT.threshold {
                     assert_eq!(a.to_bits(), b.to_bits(), "{i}");
                 }
                 raised += usize::from(*b > 1.01);
             }
             assert!(raised > 1000, "{i}: {raised}");
-            // Exact regions and a converged solve agree.
+            // The capped solve moves toward the converged answer.
             if i % 6 == 0 {
-                let converged = develop(&image, CONVERGED);
-                let exact = develop(
+                let converged = develop(
                     &image,
                     Settings {
-                        exact_max: 4096,
-                        ..Settings::ORIGINAL
+                        max_iterations: 500,
+                        tolerance: 1e-7,
+                        ..Settings::DEFAULT
                     },
                 );
-                assert!(relative(&exact, &converged) < 1e-4, "{i}");
+                let error = |max_iterations| {
+                    let out = develop(
+                        &image,
+                        Settings {
+                            max_iterations,
+                            ..Settings::DEFAULT
+                        },
+                    );
+                    relative(&out, &converged)
+                };
+                assert!(error(Settings::DEFAULT.max_iterations) <= error(1), "{i}");
             }
         }
     }
@@ -2239,7 +2295,9 @@ mod tests {
                         tiles,
                         thresholds,
                         color,
-                        Settings::ORIGINAL,
+                        NO_DOME,
+                        0.,
+                        0,
                         window,
                         Some(&tables),
                     )

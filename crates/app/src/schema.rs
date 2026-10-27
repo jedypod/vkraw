@@ -1012,7 +1012,8 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
     for method in registries.highlights {
         for setting in method.settings() {
             list.push(Descriptor {
-                advanced: setting.id != "dome",
+                // Look controls stay visible; solver budgets and guidance are advanced.
+                advanced: !matches!(setting.id, "extrapolate" | "threshold"),
                 ..owned(
                     format!("highlight.{}.{}", method.name(), setting.id),
                     fallback(method.name(), method.label()),
@@ -1210,16 +1211,16 @@ mod tests {
             "algorithm.dmod.diag",
             "highlight.rhi.iterations",
             "highlight.rhi.tolerance",
-            "highlight.rhi.edge-floor",
-            "highlight.rhi.start",
-            "highlight.rhi.exact-max",
-            "highlight.rhi.dome",
+            "highlight.rhi.color-spread",
+            "highlight.rhi.threshold",
+            "highlight.rhi.donor-minimum",
+            "highlight.rhi.extrapolate",
             "highlight.gainmatch.luminance-threshold",
             "highlight.gainmatch.chrominance-threshold",
         ] {
             assert!(ids.contains(id), "{id}");
         }
-        assert!(list.iter().any(|d| d.matches("tone dome")));
+        assert!(list.iter().any(|d| d.matches("extrapolate")));
     }
     #[test]
     fn resolve_describes_results_by_descriptor_ids() {
