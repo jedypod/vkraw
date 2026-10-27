@@ -111,9 +111,10 @@ pub(super) fn coordinate(green: bool, x: usize, y: usize) -> [i32; 2] {
     }
 }
 
-/// X-Trans MIN at a lower-left site: the normalized 3x3 tent average of each
-/// colour, then `max(0, min)`. Borders drop outside taps and renormalize.
-pub(super) fn minimum(v: &View<'_>, x: usize, y: usize) -> f32 {
+/// The colours X-Trans MIN takes `max(0, min)` of at a lower-left site: the
+/// normalized 3x3 tent average of each. Borders drop outside taps and
+/// renormalize; a colour with no tap left is infinite.
+pub(super) fn rgb(v: &View<'_>, x: usize, y: usize) -> [f32; 3] {
     let mut sum = [0f32; 3];
     let mut weight = [0f32; 3];
     let interior = x > 0 && y > 0 && x + 1 < v.w && y + 1 < v.h;
@@ -133,11 +134,13 @@ pub(super) fn minimum(v: &View<'_>, x: usize, y: usize) -> f32 {
             weight[c] += w;
         }
     }
-    (0..3)
-        .filter(|&c| weight[c] > 0.)
-        .map(|c| sum[c] / weight[c])
-        .fold(f32::INFINITY, f32::min)
-        .max(0.)
+    std::array::from_fn(|c| {
+        if weight[c] > 0. {
+            sum[c] / weight[c]
+        } else {
+            f32::INFINITY
+        }
+    })
 }
 
 /// Notch correction limit, stops. Sensor phase response is a few thousandths
@@ -263,7 +266,7 @@ fn notch_region(view: &View<'_>, minimum: &mut Minimum, core: Rect) {
                 let v = if window.contains(x, y) {
                     minimum.at(x, y)
                 } else {
-                    self::minimum(view, x, y)
+                    view.minimum(x, y)
                 };
                 if v > MINIMUM {
                     *out = v.log2();

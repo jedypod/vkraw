@@ -41,6 +41,23 @@ needed; no sparse RGB conversion, WB pass, dilated mask or padded processing can
    Without this bound, a prediction below the clip (MIN and ratio donors taken
    across a sharp color edge) darkened clip edges into a Bayer-aliased dashed
    line; slightly softer clip edges are the accepted trade-off.
+6. Neutralize (`--rhi-neutralize`, default 0, off; advanced). A clip records
+   raw white, which white balance turns into the gains' colour (magenta on
+   most cameras); donors beside a clip often carry it too (clipped taps in
+   their aligned colours, purple fringing), so the repair inherits it. After
+   every colour field is repaired, each repaired photosite takes its aligned
+   colours (step 1's tent, now repaired), white-balances them and compares
+   their log2 chromaticity (mean removed) with the clip colour's
+   (`sensor_clipping` times the gains). Within max-norm distance `d` of the
+   setting, weight `s=1-smoothstep(d/setting)` moves the sample toward
+   neutral at the balanced RMS, `sqrt((r^2+g^2+b^2)/3)`, scaled by its step-5
+   blend weight, so unrepaired photosites never change. One local colour
+   decides all three colours at a site; red and blue may come down. Two
+   donor-side variants were rejected: raising donor ratios toward their
+   brightest balanced colour brightened cores by about 0.6 stops and left
+   hard-edged patches, and lowering toward the RMS turned clouds green,
+   because each colour field has its own donors and the fields were
+   neutralized by different amounts.
 
 Step 4's start and exact regions change only where the iteration cap stops:
 both converge to the same answer as the original model's single field-wide start. With one field-wide start, a frame
@@ -142,11 +159,10 @@ Library callers set `DevelopOptions.highlight` to
 `Arc::new(Rhi { settings })` (`rhi::Settings`); `highlight::lookup`
 returns registered methods with default settings. Methods record their own
 settings in EXR metadata under the same names as their `--rhi-*` options
-(`rhi-extrapolate`, `rhi-threshold`, `rhi-iterations`, `rhi-tolerance`,
-`rhi-color-spread`). Extrapolate,
-threshold, iteration cap, tolerance and colour spread are exposed
-RHI controls, in that order; extrapolate and threshold are shown by default, the
-rest are advanced.
+(`rhi-extrapolate`, `rhi-threshold`, `rhi-neutralize`, `rhi-iterations`,
+`rhi-tolerance`, `rhi-color-spread`). Extrapolate, threshold, neutralize,
+iteration cap, tolerance and colour spread are exposed RHI controls, in that
+order; extrapolate and threshold are shown by default, the rest are advanced.
 The edge floor (0.003), per-region start and exact region size (256) are fixed. Median, dilation, donor rejection, interior attraction,
 independent-green and edge-aware MIN paths are intentionally absent (edge-gated
 MIN interpolation was prototyped and rejected after photographic testing).

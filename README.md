@@ -291,6 +291,12 @@ tolerance is stricter. These budgets apply only to RHI.
 `--rhi-color-spread` (default 0.1 stops) sets how far restored colour
 spreads across changes in highlight level: smaller changes are crossed freely, larger
 ones act as edges.
+`--rhi-neutralize` (default 0, off) removes the white-balance tint of clipped
+highlights: a clip records raw white, which white balance turns into a tint
+(usually magenta) that reconstruction can carry into the repair. After
+reconstruction, repaired colours within that chrominance distance of the tint
+move toward neutral; 0.5 to 1 removes it on typical frames. It also
+neutralizes genuinely magenta clipped light.
 Each clipped region's solve starts at its own donor mean and regions of at most
 256 unknowns are solved exactly. `--rhi-extrapolate STOPS`
 optionally continues the highlight gradient upward into areas where every

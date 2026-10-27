@@ -40,6 +40,10 @@ pub struct Settings {
     /// blending in up to the clip; samples at or below it are donors. Capped
     /// at [`HEADROOM`] times each colour's saturation level.
     pub threshold: f32,
+    /// Neutralize: repaired colors within this chrominance distance of the
+    /// clip color (clip times white-balance gains, magenta on most cameras)
+    /// are moved toward neutral after the solve; 0 is off. See [`Tint`].
+    pub neutralize: f32,
     /// Extrapolation (tone dome) peak in stops above the clip; 0 disables. In cores where
     /// MIN itself is clipped, MIN's outward slope continues inward instead of
     /// a flat plateau; each core keeps that natural shape, scaled down as a
@@ -52,6 +56,7 @@ impl Settings {
         tolerance: 0.001,
         guide_sigma: 0.1,
         threshold: 0.95,
+        neutralize: 0.,
         dome_peak: 0.,
     };
     pub fn validate(self) -> Result<()> {
@@ -70,6 +75,10 @@ impl Settings {
         ensure!(
             self.threshold.is_finite() && (0.5..=1.).contains(&self.threshold),
             "rhi threshold must be in [.5, 1]"
+        );
+        ensure!(
+            self.neutralize.is_finite() && (0. ..=2.).contains(&self.neutralize),
+            "rhi neutralize must be finite and in [0, 2]"
         );
         ensure!(
             self.dome_peak.is_finite() && (0. ..=8.).contains(&self.dome_peak),
@@ -127,7 +136,7 @@ const MIN_EXIT_TIME: f32 = 1e-9;
 const GUIDE_SCALE: f32 = 0.1;
 /// Lattice step: every neighbor of a repair vertex lies within two pixels.
 const REACH: usize = 2;
-static SETTINGS: [crate::backend::Setting; 5] = {
+static SETTINGS: [crate::backend::Setting; 6] = {
     use crate::backend::{Setting, SettingKind};
     [
         Setting {
@@ -157,6 +166,20 @@ static SETTINGS: [crate::backend::Setting; 5] = {
             default: 0.95,
             unit: "",
             slider: Some((0.5, 1.)),
+        },
+        Setting {
+            id: "neutralize",
+            label: "Neutralize",
+            help: "Removes the white-balance tint of clipped highlights. A clipped photosite records raw white, which white balance turns into a tint (magenta on most cameras), and reconstruction can carry it into the repaired area. After reconstruction, repaired colors within this chrominance distance of that tint are moved toward neutral: fully at the tint itself, fading out toward the edge of the range. Colors further away and unrepaired photosites are unchanged. Also neutralizes genuinely magenta clipped light. 0 is off; 0.5 to 1 removes the tint on typical frames.",
+            kind: SettingKind::Float {
+                min: 0.,
+                max: 2.,
+                min_exclusive: false,
+                log: false,
+            },
+            default: 0.,
+            unit: "",
+            slider: Some((0., 1.)),
         },
         Setting {
             id: "iterations",
@@ -218,6 +241,7 @@ impl HighlightReconstruction for Rhi {
         vec![
             crate::backend::widen(s.dome_peak),
             crate::backend::widen(s.threshold),
+            crate::backend::widen(s.neutralize),
             s.max_iterations as f64,
             s.tolerance,
             crate::backend::widen(s.guide_sigma),
@@ -228,9 +252,10 @@ impl HighlightReconstruction for Rhi {
         let settings = Settings {
             dome_peak: values[0] as f32,
             threshold: values[1] as f32,
-            max_iterations: values[2] as usize,
-            tolerance: values[3],
-            guide_sigma: values[4] as f32,
+            neutralize: values[2] as f32,
+            max_iterations: values[3] as usize,
+            tolerance: values[4],
+            guide_sigma: values[5] as f32,
         };
         settings.validate()?;
         Ok(std::sync::Arc::new(Rhi { settings }))
@@ -250,11 +275,11 @@ impl HighlightReconstruction for Rhi {
         image: &mut CfaImage<Linear>,
         area: image::Rect,
         clipping: [f32; 3],
-        _: [f32; 3],
+        gains: [f32; 3],
         backend: &dyn ComputeBackend,
     ) -> Result<Option<Vec<(String, String)>>> {
         let xtrans = image.pattern.kind() == CfaKind::XTrans;
-        let levels = restore(image, area, clipping, backend, self.settings)?;
+        let levels = restore(image, area, clipping, gains, backend, self.settings)?;
         // Where each X-Trans colour's blend ends; Bayer ends at the references.
         Ok(Some(if xtrans {
             vec![("highlight-saturation".into(), format!("{levels:?}"))]
@@ -285,6 +310,10 @@ impl HighlightReconstruction for Rhi {
                 self.settings.guide_sigma.to_string(),
             ),
             ("rhi-threshold".into(), self.settings.threshold.to_string()),
+            (
+                "rhi-neutralize".into(),
+                self.settings.neutralize.to_string(),
+            ),
             (
                 "rhi-extrapolate".into(),
                 self.settings.dome_peak.to_string(),
@@ -364,8 +393,16 @@ impl View<'_> {
         (xx < self.w && yy < self.h).then_some((xx, yy))
     }
     fn minimum(&self, x: usize, y: usize) -> f32 {
+        self.rgb(x, y)
+            .into_iter()
+            .fold(f32::INFINITY, f32::min)
+            .max(0.)
+    }
+    /// The aligned per-colour samples MIN is the minimum of; X-Trans colours
+    /// absent from a border neighbourhood are infinite.
+    fn rgb(&self, x: usize, y: usize) -> [f32; 3] {
         if self.xtrans.is_some() {
-            return xtrans::minimum(self, x, y);
+            return xtrans::rgb(self, x, y);
         }
         // Same-phase interpolation: at integer photosites weights are only
         // 0, 1/2 or 1/4. Averaging the two aligned greens is intentional.
@@ -407,14 +444,14 @@ impl View<'_> {
         }
         // Bayer has two green phases. Halving is exact, as is division by 2.
         rgb[1] *= 0.5;
-        rgb.into_iter().fold(f32::INFINITY, f32::min).max(0.)
+        rgb
     }
     /// MIN for one lower-left row, `x` in `x0..x0 + out.len()`. Interior sites
     /// need no lattice clamps; their sums keep `minimum`'s operand order.
     fn minimum_row(&self, y: usize, x0: usize, out: &mut [f32]) {
         if self.xtrans.is_some() {
             for (i, out) in out.iter_mut().enumerate() {
-                *out = xtrans::minimum(self, x0 + i, y);
+                *out = self.minimum(x0 + i, y);
             }
             return;
         }
@@ -809,12 +846,69 @@ fn levels(view: &View<'_>, clips: [f32; 3], threshold: f32) -> ([Clipped; 3], [f
     (clipped, thresholds, highs)
 }
 
+/// Clip tint removal after the solve. A clip records raw white, which white
+/// balance turns into the gains' color (magenta on most cameras); donors
+/// beside a clip often carry it too, through clipped taps in their aligned
+/// colors or purple fringing, so the repair inherits it. After every color
+/// is repaired, a repaired photosite whose aligned colors' white-balanced
+/// log2 chromaticity lies within `tolerance` (max norm) of the clip's moves
+/// toward neutral at their RMS, `sqrt((r^2 + g^2 + b^2) / 3)`, by its repair
+/// blend weight: fully at the clip color, with a smoothstep falloff to the
+/// edge. One local color decides all three colors at a site, and red and
+/// blue may come down. Neutralizing donors instead was rejected: each color
+/// field has its own donors, so colors were neutralized by different
+/// amounts and disagreed.
+struct Tint {
+    gains: [f32; 3],
+    /// The clip color's mean-free log2 chromaticity.
+    clip: [f32; 3],
+    tolerance: f32,
+}
+impl Tint {
+    fn new(clips: [f32; 3], gains: [f32; 3], tolerance: f32) -> Result<Option<Self>> {
+        if tolerance <= 0. {
+            return Ok(None);
+        }
+        ensure!(
+            gains.iter().all(|g| g.is_finite() && *g > 0.),
+            "rhi neutralize needs finite positive white-balance gains"
+        );
+        Ok(Some(Self {
+            gains,
+            clip: Self::chroma(std::array::from_fn(|c| clips[c] * gains[c])),
+            tolerance,
+        }))
+    }
+    fn chroma(balanced: [f32; 3]) -> [f32; 3] {
+        let l = balanced.map(f32::log2);
+        let mean = (l[0] + l[1] + l[2]) / 3.;
+        l.map(|v| v - mean)
+    }
+    /// Factor on a sample of `color`, given the aligned colors at it.
+    fn factor(&self, rgb: [f32; 3], color: usize) -> f32 {
+        let balanced: [f32; 3] = std::array::from_fn(|c| rgb[c] * self.gains[c]);
+        if !balanced.iter().all(|v| v.is_finite() && *v > MINIMUM) {
+            return 1.;
+        }
+        let chroma = Self::chroma(balanced);
+        let d = (0..3).fold(0f32, |d, c| d.max((chroma[c] - self.clip[c]).abs()));
+        if d >= self.tolerance {
+            return 1.;
+        }
+        let t = d / self.tolerance;
+        let s = 1. - t * t * (3. - 2. * t);
+        let level = (balanced.iter().map(|v| v * v).sum::<f32>() / 3.).sqrt();
+        1. + s * (level / balanced[color] - 1.)
+    }
+}
+
 /// Repair `image` in place. Returns where each colour's blend ends: the
 /// references, or on X-Trans the measured saturation plateaus.
 fn restore(
     image: &mut CfaImage<Linear>,
     area: image::Rect,
     clipping: [f32; 3],
+    gains: [f32; 3],
     backend: &dyn ComputeBackend,
     settings: Settings,
 ) -> Result<[f32; 3]> {
@@ -832,6 +926,7 @@ fn restore(
     let view = View::new(image, area);
     let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
     let (clipped, thresholds, highs) = levels(&view, clips, settings.threshold);
+    let tint = Tint::new(clips, gains, settings.neutralize)?;
     // Cheap no-op: do not allocate guide/maps for ordinary unclipped frames.
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
         return Ok(highs);
@@ -881,6 +976,8 @@ fn restore(
     // photosites, and MIN is frozen. Overlap one field's solve with the next
     // field's assembly; admission reserves the two largest fields.
     let order = [0, 2, 1];
+    // Repaired sites and their blend weights, for neutralizing after the solve.
+    let mut blended: Vec<(usize, f32)> = Vec::new();
     let mut pending = field(&view, order[0])?;
     for next in order[1..].iter().copied().map(Some).chain([None]) {
         let view = View::new(image, area);
@@ -907,16 +1004,39 @@ fn restore(
                 highs,
             )?;
             let raw = image.plane.data_mut();
-            for (p, v) in repaired {
+            for &(p, v, blend) in &repaired {
                 raw[p] = v;
+                if tint.is_some() {
+                    blended.push((p, blend));
+                }
             }
         }
         pending = assembled?;
     }
+    if let Some(tint) = &tint {
+        // Every color is repaired: each site's aligned colors are final.
+        let view = View::new(image, area);
+        let settled: Vec<(usize, f32)> = blended
+            .par_iter()
+            .map(|&(p, blend)| {
+                let (x, y) = view.position(p);
+                let factor = tint.factor(view.rgb(x, y), view.color(x, y));
+                (p, view.raw[p] * (1. + blend * (factor - 1.)))
+            })
+            .collect();
+        ensure!(
+            settled.par_iter().all(|(_, v)| v.is_finite()),
+            "nonfinite rhi neutralized sample"
+        );
+        let raw = image.plane.data_mut();
+        for (p, v) in settled {
+            raw[p] = v;
+        }
+    }
     Ok(highs)
 }
 
-/// Each solved photosite's storage index and repaired value.
+/// Each solved photosite's storage index, repaired value and blend weight.
 fn repair(
     view: &View<'_>,
     minimum: &Minimum,
@@ -925,7 +1045,7 @@ fn repair(
     ratios: &[f32],
     thresholds: [f32; 3],
     ceilings: [f32; 3],
-) -> Result<Vec<(usize, f32)>> {
+) -> Result<Vec<(usize, f32, f32)>> {
     ensure!(
         ratios.len() == field.pixels.len(),
         "invalid rhi solve length"
@@ -934,7 +1054,7 @@ fn repair(
     // Where the blend ends: Bayer, the reference; X-Trans, the measured
     // plateau, kept above the threshold.
     let high = ceilings[field.color].max(low + MIN_BLEND_WIDTH * low);
-    let results: Vec<(usize, f32)> = field
+    let results: Vec<(usize, f32, f32)> = field
         .pixels
         .par_iter()
         .copied()
@@ -946,15 +1066,13 @@ fn repair(
             let m = predict.map_or_else(|| minimum.at(x, y), |d| d[minimum.index(x, y)]);
             let prediction = q.max(0.) * m;
             let t = ((measured - low) / (high - low)).clamp(0., 1.);
+            let blend = t * t * (3. - 2. * t);
             // Lower bound: raise a sample, never lower it.
-            (
-                p,
-                measured + t * t * (3. - 2. * t) * (prediction - measured).max(0.),
-            )
+            (p, measured + blend * (prediction - measured).max(0.), blend)
         })
         .collect();
     ensure!(
-        results.par_iter().all(|(_, v)| v.is_finite()),
+        results.par_iter().all(|(_, v, _)| v.is_finite()),
         "nonfinite rhi reconstructed sample"
     );
     Ok(results)
@@ -1861,6 +1979,7 @@ mod tests {
             &mut out,
             area,
             [1.; 3],
+            [1.; 3],
             &crate::backend::CpuBackend,
             settings,
         )
@@ -1957,6 +2076,38 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn neutralize_moves_clip_colored_samples_to_neutral_and_leaves_others() {
+        let gains = [2., 1., 1.6];
+        assert!(Tint::new([1.; 3], gains, 0.).unwrap().is_none());
+        assert!(Tint::new([1.; 3], [2., 0., 1.6], 0.5).is_err());
+        let tint = Tint::new([1.; 3], gains, 0.5).unwrap().unwrap();
+        let balanced = |rgb: [f32; 3]| -> [f32; 3] {
+            std::array::from_fn(|c| rgb[c] * tint.factor(rgb, c) * gains[c])
+        };
+        // Raw white at any level, the clip color itself, becomes neutral at
+        // its balanced RMS: red and blue come down, green rises.
+        let rms = ((4. + 1. + 1.6f32 * 1.6) / 3.).sqrt();
+        for level in [0.2, 0.9] {
+            let out = balanced([level; 3]);
+            for v in out {
+                assert!((v - rms * level).abs() < 1e-5 * level, "{out:?}");
+            }
+        }
+        // Neutral and saturated green samples are far from the clip color.
+        for rgb in [[0.5, 1., 0.625], [0.1, 1., 0.1]] {
+            for c in 0..3 {
+                assert_eq!(tint.factor(rgb, c), 1.);
+            }
+        }
+        // Partway: green rises, but stays short of neutral.
+        let near = [1., 1.1, 1.];
+        let g = near[1] * tint.factor(near, 1);
+        assert!(g > near[1] && g < rms, "{g}");
+        // Missing X-Trans colors or zero samples are left alone.
+        assert_eq!(tint.factor([f32::INFINITY, 1., 1.], 1), 1.);
+        assert_eq!(tint.factor([0., 1., 1.], 1), 1.);
     }
     #[test]
     fn the_threshold_stays_below_each_colours_saturation() {

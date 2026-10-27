@@ -109,6 +109,9 @@ struct Cli {
     #[arg(long, conflicts_with = "cfa", help_heading = "Color",
         help = help_with_default("highlight.rhi.threshold"))]
     rhi_threshold: Option<f64>,
+    #[arg(long, conflicts_with = "cfa", help_heading = "Color",
+        help = help_with_default("highlight.rhi.neutralize"))]
+    rhi_neutralize: Option<f64>,
     #[arg(long, value_name = "STOPS", conflicts_with = "cfa", help_heading = "Color",
         help = help_with_default("highlight.rhi.extrapolate"))]
     rhi_extrapolate: Option<f64>,
@@ -392,6 +395,10 @@ fn settings(c: &Cli) -> Result<Settings> {
             c.rhi_color_spread.map(Value::Float),
         ),
         ("highlight.rhi.threshold", c.rhi_threshold.map(Value::Float)),
+        (
+            "highlight.rhi.neutralize",
+            c.rhi_neutralize.map(Value::Float),
+        ),
         (
             "highlight.rhi.extrapolate",
             c.rhi_extrapolate.map(Value::Float),
@@ -931,6 +938,7 @@ mod tests {
                 "rhi_tolerance" => "highlight.rhi.tolerance",
                 "rhi_color_spread" => "highlight.rhi.color-spread",
                 "rhi_threshold" => "highlight.rhi.threshold",
+                "rhi_neutralize" => "highlight.rhi.neutralize",
                 "rhi_extrapolate" => "highlight.rhi.extrapolate",
                 other => &other.replace('_', "-"),
             };
@@ -1212,10 +1220,11 @@ mod tests {
     #[test]
     fn rhi_defaults_budgets_and_method_specific_validation() {
         let rhi = |args: &[&str]| resolve(args).map(|e| e.develop.highlight.setting_values());
-        // extrapolate, threshold, iterations, tolerance, color spread
+        // extrapolate, threshold, neutralize, iterations, tolerance, color
+        // spread
         assert_eq!(
             rhi(&["vkraw", "test.dng"]).unwrap(),
-            [0., 0.95, 10., 0.001, 0.1]
+            [0., 0.95, 0., 10., 0.001, 0.1]
         );
         assert_eq!(
             rhi(&[
@@ -1228,10 +1237,12 @@ mod tests {
                 "0.25",
                 "--rhi-threshold",
                 "0.75",
+                "--rhi-neutralize",
+                "0.4",
                 "test.dng",
             ])
             .unwrap(),
-            [0., 0.75, 24., 0.001, 0.25]
+            [0., 0.75, 0.4, 24., 0.001, 0.25]
         );
         assert_eq!(
             rhi(&["vkraw", "-h", "off", "--rhi-iterations", "8", "test.dng"]).unwrap_err(),
