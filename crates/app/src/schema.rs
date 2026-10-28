@@ -603,12 +603,35 @@ static FIELDS: &[Field] = &[
         label: "Gamut",
         group: Group::Gamut,
         help: "Output RGB primaries. XYZ is stored in the RGB channels. The viewer shows these numbers without further conversion.",
-        kind: |_| Kind::Choice(GamutMode::ALL.map(gamut_choice).to_vec()),
+        kind: |r| {
+            let mut choices = vec![gamut_choice(GamutMode::Native)];
+            choices.extend(r.gamuts.iter().map(|g| choice(g, Gamut::builtin_label(g), "")));
+            choices.push(gamut_choice(GamutMode::Primaries));
+            choices.push(gamut_choice(GamutMode::Matrix));
+            Kind::Choice(choices)
+        },
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Choice(s.gamut.mode.id().into()),
-        set: |s, v| find(&GamutMode::ALL, GamutMode::id, &v.choice()?).map(|m| s.gamut.mode = m),
+        get: |s| {
+            Value::Choice(match s.gamut.mode {
+                GamutMode::Builtin => s.gamut.builtin.clone(),
+                other => other.id().into(),
+            })
+        },
+        set: |s, v| {
+            let c = v.choice()?;
+            match c.as_str() {
+                "native" => s.gamut.mode = GamutMode::Native,
+                "primaries" => s.gamut.mode = GamutMode::Primaries,
+                "matrix" => s.gamut.mode = GamutMode::Matrix,
+                _ => {
+                    s.gamut.mode = GamutMode::Builtin;
+                    s.gamut.builtin = c;
+                }
+            }
+            Some(())
+        },
         inactive: gamut_off,
     },
     Field {
@@ -626,7 +649,7 @@ static FIELDS: &[Field] = &[
         },
         unit: "",
         advanced: false,
-        hidden: false,
+        hidden: true,
         get: |s| Value::Choice(s.gamut.builtin.clone()),
         set: |s, v| v.choice().map(|c| s.gamut.builtin = c),
         inactive: |s| gamut_mode(s, GamutMode::Builtin, "Applies to built-in gamuts"),
