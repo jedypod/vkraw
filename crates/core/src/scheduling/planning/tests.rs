@@ -693,11 +693,34 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
     assert!(target.total_bytes < estimate(size, 100, &options, &settings, &CpuBackend).unwrap());
 }
 
+/// An RGB source whose left `clipped` columns sit at 0.9 in every channel.
+fn rgb_frame(size: Size, clipped: usize) -> crate::raw::RgbFrame {
+    use crate::image::{Orientation, Plane, Rect, RgbImage};
+    crate::raw::RgbFrame {
+        rgb: RgbImage::from_planes(std::array::from_fn(|_| {
+            Plane::from_fn(size, |x, y| {
+                if x < clipped {
+                    0.9
+                } else {
+                    0.2 + 0.1 * ((x + y) % 7) as f32 / 7.
+                }
+            })
+        }))
+        .unwrap(),
+        crop: Rect::full(size),
+        active_area: Rect::full(size),
+        source_orientation: Orientation(1),
+        applied_orientation: Orientation(1),
+        white_level: 65535.,
+        metadata: Default::default(),
+    }
+}
+
 #[test]
 fn rgb_sources_reserve_decoded_planes_without_demosaic_workspace() {
     let size = Size::new(1024, 768).unwrap();
     let file = 1024 * 1024;
-    // RHI configured: RGB sources run no highlight stage and reserve no scratch.
+    // RHI configured: an unclipped RGB source measures no graph scratch.
     let options = DevelopOptions::default();
     let settings = ExrSettings {
         parallel_blocks: Some(1),
@@ -727,24 +750,77 @@ fn rgb_sources_reserve_decoded_planes_without_demosaic_workspace() {
         size,
         layout: Layout::Rgb,
     };
+    let frame = rgb_frame(size, 0);
     let plan = prepare(rgb);
     let admitted = plan.decode_requirement();
     assert_eq!(admitted.total_bytes, expected);
     assert_eq!(admitted.shared_workspace_bytes, 0);
-    let resources = plan
-        .after_decode_rgb(size, admitted.total_bytes, &CpuBackend)
+    let target = plan
+        .after_decode_rgb(&frame, [None; 3], admitted.total_bytes, &CpuBackend)
+        .unwrap()
+        .reservation_target
         .unwrap();
-    assert!(resources.reservation_target.is_none());
+    assert_eq!(target.total_bytes, expected);
     // A probe that only knew the size admitted a mosaic: grow to the RGB plan.
     let plan = prepare(Probed::mosaic(size));
     let admitted = plan.decode_requirement().total_bytes;
     let target = plan
-        .after_decode_rgb(size, admitted, &CpuBackend)
+        .after_decode_rgb(&frame, [None; 3], admitted, &CpuBackend)
         .unwrap()
         .reservation_target
         .unwrap();
     assert_eq!(target.total_bytes, expected);
     assert_eq!(target.shared_workspace_bytes, 0);
+}
+
+#[test]
+fn clipped_rgb_sources_grow_to_their_measured_graph() {
+    let size = Size::new(1024, 768).unwrap();
+    let file = 1024 * 1024;
+    let options = DevelopOptions::default();
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 4 * 1024 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let rgb = Probed {
+        size,
+        layout: Layout::Rgb,
+    };
+    let plan = FrameResourcePlan::prepare(
+        Some(rgb),
+        file,
+        &options,
+        &settings,
+        &schedule,
+        1,
+        &CpuBackend,
+    )
+    .unwrap();
+    let admitted = plan.decode_requirement().total_bytes;
+    // A third of the frame clipped in every channel.
+    let frame = rgb_frame(size, 340);
+    let clipping = [Some(0.9); 3];
+    let scratch = options
+        .highlight
+        .scratch_bytes_rgb(&frame.rgb, frame.active_area, clipping)
+        .unwrap();
+    assert!(scratch > size.pixels() * 12, "{scratch}");
+    let target = plan
+        .after_decode_rgb(&frame, clipping, admitted, &CpuBackend)
+        .unwrap()
+        .reservation_target
+        .unwrap();
+    // The highlight phase holds the planes and the graph, and now leads.
+    assert_eq!(
+        target.total_bytes,
+        size.pixels() * 12 + scratch + FIXED_BYTES
+    );
+    assert!(target.total_bytes > admitted);
 }
 
 #[test]

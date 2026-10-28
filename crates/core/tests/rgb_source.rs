@@ -24,22 +24,20 @@ fn frame() -> RgbFrame {
 }
 
 #[test]
-fn demosaiced_sources_bypass_demosaic_and_highlights_but_keep_color_and_orientation() {
+fn demosaiced_sources_bypass_demosaic_but_keep_highlights_color_and_orientation() {
     let options = DevelopOptions {
         white_balance: WhiteBalance::Gains([2., 1., 0.5]),
         ..Default::default()
     };
     let developed = develop::develop_rgb(frame(), &options, &CpuBackend).unwrap();
-    // Every frame names the configured demosaic it skipped, whatever the
-    // highlight method.
+    // Every frame names the configured demosaic it skipped; RHI runs on the
+    // RGB samples (this frame has no plateau, so it changes nothing).
     assert_eq!(
         developed.warnings,
-        [
-            "source is stored demosaiced; DMOD demosaic is not applied",
-            "source is stored demosaiced; highlight reconstruction (rhi) is disabled",
-        ]
+        ["source is stored demosaiced; DMOD demosaic is not applied"]
     );
-    assert_eq!(developed.metadata["highlight"], "bypass");
+    assert_eq!(developed.metadata["highlight"], "rhi");
+    assert_eq!(developed.metadata["highlight-stage"], "linear-rgb");
     assert_eq!(developed.applied_orientation.0, 6);
     let DevelopedPixels::Rgb(rgb) = developed.pixels else {
         panic!("expected RGB");

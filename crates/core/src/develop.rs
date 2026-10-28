@@ -731,9 +731,50 @@ fn develop_cfa(
 /// orientation apply as usual. A CFA mode has no mosaic to export, so its
 /// colour stages are applied to the RGB samples instead.
 pub fn develop_rgb(
+    frame: RgbFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Result<DevelopedFrame> {
+    let prepared = prepare_rgb(&frame, options)?;
+    develop_rgb_prepared(frame, options, backend, prepared)
+}
+
+/// An RGB source's clips, measured once before scheduler scratch measurement
+/// and reused for processing.
+pub(crate) struct PreparedRgb {
+    pub clipping: [Option<f32>; 3],
+    time: Duration,
+}
+impl PreparedRgb {
+    pub(crate) fn time(&self) -> Duration {
+        self.time
+    }
+}
+
+pub(crate) fn prepare_rgb(frame: &RgbFrame, options: &DevelopOptions) -> Result<PreparedRgb> {
+    let start = Instant::now();
+    // CFA modes write the samples as recorded.
+    let clipping = if options.cfa.is_none() && options.highlight.uses_clipping() {
+        highlight::clipping::rgb::estimate(
+            &frame.rgb,
+            frame.active_area,
+            frame.white_level.recip(),
+        )?
+        .map(|p| p.map(|p| p.level))
+    } else {
+        [None; 3]
+    };
+    Ok(PreparedRgb {
+        clipping,
+        time: start.elapsed(),
+    })
+}
+
+pub(crate) fn develop_rgb_prepared(
     mut frame: RgbFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
+    prepared: PreparedRgb,
 ) -> Result<DevelopedFrame> {
     let crop = output_crop(
         options.crop,
@@ -807,9 +848,16 @@ pub fn develop_rgb(
     let start = Instant::now();
     let (highlight, highlight_metadata) = match options.cfa {
         Some(_) => ("bypass".into(), Vec::new()),
-        None => rgb_highlights(&mut frame, options, gains, backend, &mut warnings)?,
+        None => rgb_highlights(
+            &mut frame,
+            options,
+            prepared.clipping,
+            gains,
+            backend,
+            &mut warnings,
+        )?,
     };
-    let highlight_time = start.elapsed();
+    let highlight_time = start.elapsed() + prepared.time;
     let start = Instant::now();
     crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;
     let color_time = start.elapsed();
@@ -882,6 +930,7 @@ pub fn develop_rgb(
 fn rgb_highlights(
     frame: &mut RgbFrame,
     options: &DevelopOptions,
+    clipping: [Option<f32>; 3],
     gains: [f32; 3],
     backend: &dyn ComputeBackend,
     warnings: &mut Vec<String>,
@@ -890,12 +939,6 @@ fn rgb_highlights(
     if !method.uses_clipping() {
         return Ok((method.name().into(), Vec::new()));
     }
-    let clipping = highlight::clipping::rgb::estimate(
-        &frame.rgb,
-        frame.active_area,
-        frame.white_level.recip(),
-    )?
-    .map(|p| p.map(|p| p.level));
     let Some(mut entries) =
         method.apply_rgb(&mut frame.rgb, frame.active_area, clipping, gains, backend)?
     else {

@@ -180,22 +180,32 @@ impl<'a> FrameResourcePlan<'a> {
         )
     }
 
-    /// A source stored as RGB. When admission planned a mosaic (the probe
-    /// could not tell, or the size was unknown), the reservation grows to
-    /// the RGB plan.
+    /// A source stored as RGB, with its measured clips. When admission
+    /// planned a mosaic (the probe could not tell, or the size was unknown),
+    /// the reservation grows to the RGB plan, as it does to a measured graph.
     pub(super) fn after_decode_rgb(
         self,
-        size: Size,
+        frame: &crate::raw::RgbFrame,
+        clipping: [Option<f32>; 3],
         admitted_total: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
-        let frame = Probed {
-            size,
+        let options = self.options;
+        let scratch = if options.cfa.is_none() && options.highlight.measures_scratch() {
+            Some(
+                options
+                    .highlight
+                    .scratch_bytes_rgb(&frame.rgb, frame.active_area, clipping)?,
+            )
+        } else {
+            None
+        };
+        let stored = Probed {
+            size: frame.rgb.size(),
             layout: Layout::Rgb,
         };
         let replanned = self.layout != Layout::Rgb;
-        let options = self.options;
-        self.after_decode_with_scratch(options, replanned, frame, admitted_total, backend, None)
+        self.after_decode_with_scratch(options, replanned, stored, admitted_total, backend, scratch)
     }
 
     /// `replanned` marks options or a layout that differ from those
@@ -445,7 +455,7 @@ fn host_bytes(
         .compression
         .allowance(size, settings.block_limit(size, threads)?)?;
     if frame.layout == Layout::Rgb {
-        return rgb_host_bytes(size, file_bytes, codec);
+        return rgb_host_bytes(size, file_bytes, codec, scratch);
     }
     let (highlight, clipping) = if options.cfa.is_some() {
         let clipping = if options.cfa_clip_normalize {
@@ -507,15 +517,22 @@ fn host_bytes(
         .context("resource estimate overflows")
 }
 /// A source stored as RGB: decoding holds the source file, the decoder's
-/// samples and three f32 planes; colour runs in place on the planes, and
-/// encoding holds them with its codec buffers. Nothing is demosaiced.
-fn rgb_host_bytes(size: Size, file_bytes: usize, codec: usize) -> Result<usize> {
+/// samples and three f32 planes; highlights hold the planes and their
+/// measured scratch; colour runs in place on the planes, and encoding holds
+/// them with its codec buffers. Nothing is demosaiced.
+fn rgb_host_bytes(
+    size: Size,
+    file_bytes: usize,
+    codec: usize,
+    scratch: Option<usize>,
+) -> Result<usize> {
     let pixels = |bytes: usize| size.pixels().checked_mul(bytes);
     let phases = || -> Option<usize> {
         let decode =
             pixels(RGB_DECODER_BYTES_PER_PIXEL + 12)?.checked_add(file_bytes.checked_mul(2)?)?;
+        let highlights = pixels(12)?.checked_add(scratch.unwrap_or(0))?;
         let encode = pixels(12)?.checked_add(codec)?;
-        decode.max(encode).checked_add(FIXED_BYTES)
+        decode.max(highlights).max(encode).checked_add(FIXED_BYTES)
     };
     phases().context("resource estimate overflows")
 }

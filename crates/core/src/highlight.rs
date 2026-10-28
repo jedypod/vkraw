@@ -95,6 +95,16 @@ pub trait HighlightReconstruction: Send + Sync {
     ) -> Result<usize> {
         Ok(0)
     }
+    /// Host scratch of [`Self::apply_rgb`] for this decoded RGB source
+    /// (`measures_scratch`).
+    fn scratch_bytes_rgb(
+        &self,
+        _image: &RgbImage<Linear>,
+        _area: Rect,
+        _clipping: [Option<f32>; 3],
+    ) -> Result<usize> {
+        Ok(0)
+    }
     /// Method settings recorded in output metadata.
     fn metadata(&self) -> Vec<(String, String)> {
         Vec::new()

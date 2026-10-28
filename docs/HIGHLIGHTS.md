@@ -6,6 +6,8 @@ demosaic transfer, demosaicing and white balance. The steps below are the Bayer
 model; [X-Trans](#x-trans) replaces only MIN, the graph and its lattice, and
 adds a tile notch and a measured blend ceiling. Only the measured scalar CFA is
 needed; no sparse RGB conversion, WB pass, dilated mask or padded processing canvas.
+Sources stored demosaiced run the same model on the pixel grid; see
+[Demosaiced sources](#demosaiced-sources).
 
 1. Align the four Bayer phase lattices at each photosite. Integer positions need
    only direct samples, two-sample averages and four-sample averages. Average
@@ -449,8 +451,24 @@ clips around a full one (red and green clipped, blue not) are thin rings
 spread over a few codes and are usually not found, so that channel clips at
 the full clip's level; clipped features a few pixels wide are averaged below
 the clip by sRAW's downscaling and cannot be found. Measurements:
-`ai/benchmarks/rgb-clip-b0`. RHI does not yet run on these sources; they keep
-their samples as recorded, with a warning.
+`ai/benchmarks/rgb-clip-b0`.
+
+**RHI** runs the CFA model on the pixel grid, in camera space before white
+balance (`highlight-stage=linear-rgb`): MIN is `min(R,G,B)` of the pixel
+itself, every pixel is a site of every colour, and each colour's graph links a
+pixel to its four axial neighbours. Thresholds, the blend to each clip, exact
+small regions, the capped multigrid solve, the dome, neutralize and prevent
+descent are unchanged; a channel without a measured clip is not repaired, and
+neutralizing needs all three clips (the clip colour). Admission measures the
+graphs after decode, as for a mosaic. Bayer and X-Trans output is unchanged.
+
+On the 60D sRAW sunset, RHI at its defaults turns the sun's core pink, where
+GainMatch renders it neutral. The partial-clip ring around the core is not
+detected (above), so its green, clipped at 1.18 of white below green's
+threshold of 0.95 x 1.43, is taken as a donor and carries the clip's cast into
+the core. Lowering `--rhi-threshold` to 0.8 flags the ring and fills the core
+from the warm sky instead. Phone DNGs clip in every channel at once, where RHI
+has no donor colour to restore and leaves them as recorded.
 
 ## Batch completion report
 

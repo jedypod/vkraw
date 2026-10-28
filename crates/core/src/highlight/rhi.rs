@@ -22,7 +22,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::ComputeBackend,
-    image::{self, CfaImage, CfaKind, Linear},
+    image::{self, CfaImage, CfaKind, Linear, RgbImage},
     laplacian::{self, Hierarchy, Row, SLOTS},
 };
 use anyhow::{Context, Result, ensure};
@@ -247,7 +247,7 @@ impl HighlightReconstruction for Rhi {
         "RHI"
     }
     fn description(&self) -> &'static str {
-        "Ratio harmonic infill: restores clipped Bayer and X-Trans samples from unclipped neighbors before demosaicing."
+        "Ratio harmonic infill: restores clipped Bayer and X-Trans samples from unclipped neighbors before demosaicing, and clipped channels of sources stored demosaiced."
     }
     fn settings(&self) -> &'static [crate::backend::Setting] {
         &SETTINGS
@@ -305,8 +305,27 @@ impl HighlightReconstruction for Rhi {
             Vec::new()
         }))
     }
+    fn apply_rgb(
+        &self,
+        image: &mut RgbImage<Linear>,
+        area: image::Rect,
+        clipping: [Option<f32>; 3],
+        gains: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        restore_rgb(image, area, clipping, gains, backend, self.settings)?;
+        Ok(Some(Vec::new()))
+    }
     fn measures_scratch(&self) -> bool {
         true
+    }
+    fn scratch_bytes_rgb(
+        &self,
+        image: &RgbImage<Linear>,
+        area: image::Rect,
+        clipping: [Option<f32>; 3],
+    ) -> Result<usize> {
+        scratch_bytes_rgb(image, area, clipping, self.settings)
     }
     fn scratch_bytes(
         &self,
@@ -365,6 +384,9 @@ struct View<'a> {
     phase: [[usize; 2]; 2],
     /// X-Trans: color of each lower-left tile phase, `[y % 6][x % 6]`.
     xtrans: Option<[[u8; 6]; 6]>,
+    /// A source stored as RGB: its three planes. `raw` is one colour's plane,
+    /// every pixel is a site of that colour, and MIN reads the pixel itself.
+    planes: Option<[&'a [f32]; 3]>,
 }
 impl<'a> View<'a> {
     fn new(image: &'a CfaImage<Linear>, area: image::Rect) -> Self {
@@ -386,6 +408,22 @@ impl<'a> View<'a> {
                     std::array::from_fn(|x| image.pattern.channel(left + x, top + h + 5 - y) as u8)
                 })
             }),
+            planes: None,
+        }
+    }
+    /// Colour `color` of an RGB image.
+    fn rgb_field(image: &'a RgbImage<Linear>, area: image::Rect, color: usize) -> Self {
+        let planes = image.planes().each_ref().map(|p| p.data());
+        Self {
+            raw: planes[color],
+            stride: image.size().width,
+            left: area.x,
+            top: area.y,
+            w: area.width,
+            h: area.height,
+            phase: [[color; 2]; 2],
+            xtrans: None,
+            planes: Some(planes),
         }
     }
 }
@@ -409,6 +447,16 @@ impl View<'_> {
             None => self.phase[y & 1][x & 1],
         }
     }
+    /// Whether the site is above its colour's threshold; on RGB, every colour.
+    fn clipped(&self, x: usize, y: usize, thresholds: [f32; 3]) -> bool {
+        match self.planes {
+            Some(_) => {
+                let rgb = self.rgb(x, y);
+                (0..3).all(|c| rgb[c] > thresholds[c])
+            }
+            None => self.raw(x, y) > thresholds[self.color(x, y)],
+        }
+    }
     fn neighbor(&self, x: usize, y: usize, dx: isize, dy: isize) -> Option<(usize, usize)> {
         let xx = x.checked_add_signed(dx)?;
         let yy = y.checked_add_signed(dy)?;
@@ -423,6 +471,10 @@ impl View<'_> {
     /// The aligned per-colour samples MIN is the minimum of; X-Trans colours
     /// absent from a border neighbourhood are infinite.
     fn rgb(&self, x: usize, y: usize) -> [f32; 3] {
+        if let Some(planes) = self.planes {
+            let i = self.pixel(x, y);
+            return planes.map(|p| p[i]);
+        }
         if self.xtrans.is_some() {
             return xtrans::rgb(self, x, y);
         }
@@ -471,7 +523,7 @@ impl View<'_> {
     /// MIN for one lower-left row, `x` in `x0..x0 + out.len()`. Interior sites
     /// need no lattice clamps; their sums keep `minimum`'s operand order.
     fn minimum_row(&self, y: usize, x0: usize, out: &mut [f32]) {
-        if self.xtrans.is_some() {
+        if self.xtrans.is_some() || self.planes.is_some() {
             for (i, out) in out.iter_mut().enumerate() {
                 *out = self.minimum(x0 + i, y);
             }
@@ -718,6 +770,8 @@ enum Kind {
     /// Bayer red or blue: every other row and column from `origin`.
     BayerChroma,
     XTrans(XTransLattice),
+    /// RGB: every pixel of the window, indexed by window row and column.
+    Rgb,
 }
 /// X-Trans: compact index rows are window rows; within a row, each tile
 /// holds `per_row` slots, one per site of the colour in that tile row.
@@ -730,6 +784,16 @@ struct XTransLattice {
 }
 impl Lattice {
     fn new(v: &View<'_>, color: usize, window: Rect, tables: Option<&xtrans::Tables>) -> Self {
+        if v.planes.is_some() {
+            return Self {
+                kind: Kind::Rgb,
+                color,
+                window,
+                origin: [window.x[0], window.y[0]],
+                pitch: window.width(),
+                rows: window.height(),
+            };
+        }
         let green = color == 1;
         if let Some(t) = tables {
             let base = window.x[0] - window.x[0] % 6;
@@ -782,7 +846,7 @@ impl Lattice {
         }
         let row = match self.kind {
             Kind::BayerChroma => (y - self.origin[1]) / 2,
-            Kind::BayerGreen | Kind::XTrans(_) => y - self.window.y[0],
+            Kind::BayerGreen | Kind::XTrans(_) | Kind::Rgb => y - self.window.y[0],
         };
         Some(row * self.pitch + self.column(x, y))
     }
@@ -793,13 +857,14 @@ impl Lattice {
             }
             Kind::BayerGreen => (x - self.window.x[0]) / 2,
             Kind::BayerChroma => (x - self.origin[0]) / 2,
+            Kind::Rgb => x - self.window.x[0],
         }
     }
     /// The lower-left `y` of lattice row `row`; rows ascend in `y`.
     fn y(&self, row: usize) -> usize {
         match self.kind {
             Kind::BayerChroma => self.origin[1] + 2 * row,
-            Kind::BayerGreen | Kind::XTrans(_) => self.window.y[0] + row,
+            Kind::BayerGreen | Kind::XTrans(_) | Kind::Rgb => self.window.y[0] + row,
         }
     }
     /// This field's sites on lower-left row `y` within `lo..=hi`, ascending.
@@ -811,7 +876,7 @@ impl Lattice {
         hi: usize,
     ) -> impl Iterator<Item = usize> + 'a {
         let (start, step) = match self.kind {
-            Kind::XTrans(_) => (lo, 1),
+            Kind::XTrans(_) | Kind::Rgb => (lo, 1),
             Kind::BayerGreen => {
                 let phase = usize::from(v.color(0, y) != 1);
                 (lo + ((lo & 1) ^ phase), 2)
@@ -833,6 +898,7 @@ impl Lattice {
             }
             Kind::BayerGreen => bayer([(-1, -1), (1, -1), (-1, 1), (1, 1)]),
             Kind::BayerChroma => bayer([(-2, 0), (2, 0), (0, -2), (0, 2)]),
+            Kind::Rgb => bayer([(-1, 0), (1, 0), (0, -1), (0, 1)]),
         }
     }
 }
@@ -1059,6 +1125,132 @@ fn restore(
     Ok(highs)
 }
 
+/// Per colour of an RGB source: the threshold and where the blend ends, at
+/// most [`HEADROOM`] times the measured clip; infinite where unclipped.
+fn rgb_levels(clipping: [Option<f32>; 3], threshold: f32) -> ([f32; 3], [f32; 3]) {
+    let thresholds = clipping.map(|c| c.map_or(f32::INFINITY, |v| threshold.min(HEADROOM) * v));
+    (thresholds, clipping.map(|c| c.unwrap_or(f32::INFINITY)))
+}
+
+/// Each colour's samples above its threshold, and their tiles.
+fn rgb_clipped(image: &RgbImage<Linear>, area: image::Rect, thresholds: [f32; 3]) -> [Clipped; 3] {
+    std::array::from_fn(|c| summarize(&View::rgb_field(image, area, c), thresholds)[c])
+}
+
+/// Repair a source stored as RGB in place: the CFA model on the pixel grid
+/// ([`View::rgb_field`]), every pixel a site of every colour. `clipping` is
+/// each channel's measured clip; a channel without one is not repaired, and
+/// neutralizing needs all three (the clip colour).
+fn restore_rgb(
+    image: &mut RgbImage<Linear>,
+    area: image::Rect,
+    clipping: [Option<f32>; 3],
+    gains: [f32; 3],
+    backend: &dyn ComputeBackend,
+    settings: Settings,
+) -> Result<()> {
+    settings.validate()?;
+    ensure!(
+        clipping.iter().flatten().all(|v| v.is_finite() && *v > 0.),
+        "invalid rhi clipping levels"
+    );
+    area.validate(image.size())?;
+    let (thresholds, highs) = rgb_levels(clipping, settings.threshold);
+    let clipped = rgb_clipped(image, area, thresholds);
+    let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
+        return Ok(());
+    };
+    let tint = match clipping {
+        [Some(r), Some(g), Some(b)] => Tint::new([r, g, b], gains, settings.neutralize)?,
+        _ => None,
+    };
+    let (w, h) = (area.width, area.height);
+    let windows = clipped.map(|c| c.extent.map(|r| r.grow(REACH, w, h)));
+    let reach = if settings.dome_peak > 0. {
+        DOME_REACH
+    } else {
+        REACH
+    };
+    // Tiles hot in any colour; each colour's view marks its own.
+    let mut tiles = Tiles::new(&View::rgb_field(image, area, 0), thresholds, union);
+    for c in 1..3 {
+        let more = Tiles::new(&View::rgb_field(image, area, c), thresholds, union);
+        for (hot, more) in tiles.hot.iter_mut().zip(more.hot) {
+            *hot = std::array::from_fn(|k| hot[k] || more[k]);
+        }
+    }
+    let view = View::rgb_field(image, area, 0);
+    let minimum = Minimum::sparse(&view, union.grow(reach, w, h), &tiles);
+    let predict = dome(&view, &minimum, thresholds, settings, backend)?;
+    let budget = settings.budget();
+    let field = |image: &RgbImage<Linear>, color: usize| -> Result<Option<Field>> {
+        windows[color].map_or(Ok(None), |window| {
+            let view = View::rgb_field(image, area, color);
+            assemble::<4>(
+                &view, &minimum, &tiles, thresholds, color, settings, EXACT_MAX, window, None,
+            )
+        })
+    };
+    // As on a CFA: one colour's solve overlaps the next one's assembly.
+    let order = [0, 2, 1];
+    let mut blended: Vec<(usize, usize, f32)> = Vec::new();
+    let mut pending = field(image, order[0])?;
+    for next in order[1..].iter().copied().map(Some).chain([None]) {
+        let (solved, assembled) = rayon::join(
+            || {
+                pending
+                    .take()
+                    .map(|f| match &f.system {
+                        Some(system) => backend.solve_laplacian(system, budget).map(|q| (f, q)),
+                        None => Ok((f, Vec::new())),
+                    })
+                    .transpose()
+            },
+            || next.map_or(Ok(None), |color| field(image, color)),
+        );
+        if let Some((f, ratios)) = solved? {
+            let repaired = repair(
+                &View::rgb_field(image, area, f.color),
+                &minimum,
+                predict.as_deref(),
+                &f,
+                &ratios,
+                thresholds,
+                highs,
+                settings.prevent_descent,
+            )?;
+            let plane = image.planes[f.color].data_mut();
+            for &(p, v, blend) in &repaired {
+                plane[p] = v;
+                if tint.is_some() {
+                    blended.push((f.color, p, blend));
+                }
+            }
+        }
+        pending = assembled?;
+    }
+    if let Some(tint) = &tint {
+        // Every colour is repaired: each pixel's colours are final.
+        let view = View::rgb_field(image, area, 0);
+        let settled: Vec<(usize, usize, f32)> = blended
+            .par_iter()
+            .map(|&(c, p, blend)| {
+                let (x, y) = view.position(p);
+                let rgb = view.rgb(x, y);
+                (c, p, rgb[c] * (1. + blend * (tint.factor(rgb, c) - 1.)))
+            })
+            .collect();
+        ensure!(
+            settled.par_iter().all(|(_, _, v)| v.is_finite()),
+            "nonfinite rhi neutralized sample"
+        );
+        for (c, p, v) in settled {
+            image.planes[c].data_mut()[p] = v;
+        }
+    }
+    Ok(())
+}
+
 /// Each solved photosite's storage index, repaired value and blend weight.
 #[allow(clippy::too_many_arguments)]
 fn repair(
@@ -1271,6 +1463,7 @@ fn assemble<const N: usize>(
             Kind::XTrans(_) => xtrans::coordinate(color == 1, x, y),
             Kind::BayerGreen => [(x + y) as i32 / 2, (x as i32 - y as i32 + v.h as i32) / 2],
             Kind::BayerChroma => [(x / 2) as i32, (y / 2) as i32],
+            Kind::Rgb => [x as i32, y as i32],
         })
         .collect();
     let left = coords.iter().map(|p| p[0]).min().unwrap();
@@ -1513,8 +1706,7 @@ fn dome(
     // A core photosite has MIN at the lowest clip threshold and is itself
     // clipped, so every core lies inside the clipped extent, at least
     // DOME_REACH inside the window (or at the sensor border).
-    let is_core =
-        |x: usize, y: usize| minimum.at(x, y) >= level && v.raw(x, y) > thresholds[v.color(x, y)];
+    let is_core = |x: usize, y: usize| minimum.at(x, y) >= level && v.clipped(x, y, thresholds);
     let steps: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
     // -1: not core; -2: core, unvisited; >= 0: row of a kept core.
     let mut index = vec![-1i32; minimum.data.len()];
@@ -1707,8 +1899,33 @@ pub(crate) fn scratch_bytes(
     area.validate(image.size())?;
     let view = View::new(image, area);
     let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
-    let (w, h) = (view.w, view.h);
     let (clipped, _, _) = levels(&view, clipping, settings.threshold);
+    graph_scratch(&view, tables.as_ref(), &clipped, settings)
+}
+
+/// [`scratch_bytes`] for a source stored as RGB: each colour's graph is the
+/// pixel grid of its window.
+pub(crate) fn scratch_bytes_rgb(
+    image: &RgbImage<Linear>,
+    area: image::Rect,
+    clipping: [Option<f32>; 3],
+    settings: Settings,
+) -> Result<usize> {
+    area.validate(image.size())?;
+    let (thresholds, _) = rgb_levels(clipping, settings.threshold);
+    let clipped = rgb_clipped(image, area, thresholds);
+    graph_scratch(&View::rgb_field(image, area, 0), None, &clipped, settings)
+}
+
+/// The bound of [`scratch_bytes`] from each colour's samples above its
+/// threshold.
+fn graph_scratch(
+    view: &View<'_>,
+    tables: Option<&xtrans::Tables>,
+    clipped: &[Clipped; 3],
+    settings: Settings,
+) -> Result<usize> {
+    let (w, h) = (view.w, view.h);
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
         return Ok(0);
     };
@@ -1723,8 +1940,10 @@ pub(crate) fn scratch_bytes(
         let window = extent.grow(REACH, w, h);
         // Lattice bounding box: red/blue halve both axes; green's rotated
         // coordinates span half the window's width plus height on each axis.
-        // X-Trans: red/blue (x/2, y/2), green (x, y).
-        let (mut lw, mut lh) = if tables.is_some() {
+        // X-Trans: red/blue (x/2, y/2), green (x, y). RGB: the window.
+        let (mut lw, mut lh) = if view.planes.is_some() {
+            (window.width(), window.height())
+        } else if tables.is_some() {
             if c == 1 {
                 (window.width(), window.height())
             } else {
@@ -1750,7 +1969,7 @@ pub(crate) fn scratch_bytes(
                 .context("rhi hierarchy bound overflow")?;
         }
         // The phase index covers this field's lattice at four bytes per site.
-        let rows = if c == 1 {
+        let rows = if c == 1 || view.planes.is_some() {
             window.height()
         } else {
             window.height().div_ceil(2)
@@ -1758,7 +1977,8 @@ pub(crate) fn scratch_bytes(
         // X-Trans: window rows of `per_row` slots per tile. Its rows carry 8
         // slots: hierarchy rows store 32 more bytes, and assembly's rows,
         // contact ratios and their copies 80 more per unknown.
-        let (index, per_level, per_unknown) = match &tables {
+        let (index, per_level, per_unknown) = match tables {
+            _ if view.planes.is_some() => (window.width() * rows * 4, 80, 192),
             Some(t) => {
                 let base = window.x[0] - window.x[0] % 6;
                 let pitch = ((window.x[1] - base) / 6 + 1) * t.per_row[c];
@@ -1832,7 +2052,70 @@ pub(crate) fn scratch_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::CpuBackend;
     use crate::image::{BayerPattern, CfaPattern, Plane, Size, XTransPattern};
+
+    /// A smooth blue bump under green at 1.5x and red at 1.1x, green
+    /// recorded clipped at 1 where it would exceed it (a disc of `radius`).
+    fn rgb_bump(size: Size, radius: f32) -> (RgbImage<Linear>, Vec<f32>) {
+        let (cx, cy) = (size.width as f32 / 2., size.height as f32 / 2.);
+        // Green reaches exactly 1 at `radius`.
+        let blue = |x: usize, y: usize| {
+            let d2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+            0.8 * (-(d2 - radius * radius) / (8. * radius * radius)).exp() / 1.2
+        };
+        let truth: Vec<f32> = (0..size.pixels())
+            .map(|i| 1.5 * blue(i % size.width, i / size.width))
+            .collect();
+        let planes = [1.1, 1.5, 1.].map(|k| Plane::from_fn(size, |x, y| (k * blue(x, y)).min(1.)));
+        (RgbImage::from_planes(planes).unwrap(), truth)
+    }
+
+    #[test]
+    fn rgb_clipped_channel_is_rebuilt_from_neighbouring_ratios() {
+        let size = Size::new(48, 40).unwrap();
+        let (mut image, truth) = rgb_bump(size, 5.);
+        let before = image.planes().clone();
+        let clipped = before[1].data().iter().filter(|&&v| v >= 1.).count();
+        assert!((20..=EXACT_MAX).contains(&clipped), "{clipped}");
+        let area = image::Rect::full(size);
+        RHI.apply_rgb(&mut image, area, [Some(1.); 3], [1.; 3], &CpuBackend)
+            .unwrap();
+        let after = image.planes();
+        // Red and blue stay below their thresholds: untouched.
+        assert_eq!(after[0].data(), before[0].data());
+        assert_eq!(after[2].data(), before[2].data());
+        // Green's ratio to MIN (blue) is 1.5 at every donor: the clipped disc
+        // is rebuilt to the unclipped bump.
+        for (i, (&g, &t)) in after[1].data().iter().zip(&truth).enumerate() {
+            assert!(g.is_finite());
+            assert!((g - t).abs() <= 1e-4 * t, "{i}: {g} vs {t}");
+        }
+        assert!(after[1].data().iter().any(|&g| g > 1.05));
+    }
+
+    #[test]
+    fn rgb_channels_without_a_clip_are_not_repaired() {
+        let size = Size::new(48, 40).unwrap();
+        let (mut image, _) = rgb_bump(size, 5.);
+        let before = image.planes().clone();
+        let area = image::Rect::full(size);
+        RHI.apply_rgb(
+            &mut image,
+            area,
+            [Some(1.), None, Some(1.)],
+            [1.; 3],
+            &CpuBackend,
+        )
+        .unwrap();
+        for (after, before) in image.planes().iter().zip(&before) {
+            assert_eq!(after.data(), before.data());
+        }
+        // Nothing clipped: no scratch.
+        let none = scratch_bytes_rgb(&image, area, [None; 3], Settings::DEFAULT).unwrap();
+        assert_eq!(none, 0);
+        assert!(scratch_bytes_rgb(&image, area, [Some(1.); 3], Settings::DEFAULT).unwrap() > 0);
+    }
     const FUJI: &str = "GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG";
     /// The Fujifilm layout seen from each of its 36 tile phases.
     /// Tiles that visit the whole frame, as before tiling.

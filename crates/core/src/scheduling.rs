@@ -808,7 +808,13 @@ struct DecodedFrame {
     lease: Lease,
     decode_time: Duration,
     resources: planning::ProcessingResources,
-    highlights: Option<develop::PreparedHighlights>,
+    highlights: Prepared,
+}
+/// Highlight preparation measured at decode, for admission, and reused by
+/// development.
+enum Prepared {
+    Cfa(develop::PreparedHighlights),
+    Rgb(develop::PreparedRgb),
 }
 /// Plan, admit and decode one frame, then grow its reservation to the
 /// measured requirement before development.
@@ -873,16 +879,21 @@ fn decode_frame(
             let highlights = pool.install(|| develop::prepare_highlights(frame, options))?;
             let resources =
                 plan.after_decode_raw(frame, highlights.clipping, lease.share.total(), backend)?;
-            (Some(highlights), resources)
+            (Prepared::Cfa(highlights), resources)
         }
         raw::Decoded::Rgb(frame) => {
+            let highlights = pool.install(|| develop::prepare_rgb(frame, options))?;
             let resources =
-                plan.after_decode_rgb(frame.rgb.size(), lease.share.total(), backend)?;
-            (None, resources)
+                plan.after_decode_rgb(frame, highlights.clipping, lease.share.total(), backend)?;
+            (Prepared::Rgb(highlights), resources)
         }
     };
     // Reservation waits are queueing, not RAW decode work.
-    let decode_time = start.elapsed() - highlights.as_ref().map_or(Duration::ZERO, |h| h.time());
+    let decode_time = start.elapsed()
+        - match &highlights {
+            Prepared::Cfa(h) => h.time(),
+            Prepared::Rgb(h) => h.time(),
+        };
     if let Some(target) = &resources.reservation_target {
         lease.resize_decoded(target.total_bytes, target.shared_workspace_bytes, || {
             backend.release_workspace()
@@ -919,7 +930,7 @@ fn enter_develop<'a>(
 fn develop_frame(
     (_turn, lanes): (DevelopTurn<'_>, usize),
     frame: raw::Decoded,
-    highlights: Option<develop::PreparedHighlights>,
+    highlights: Prepared,
     resources: &planning::ProcessingResources,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
@@ -952,15 +963,17 @@ fn develop_frame(
         transfer: options.cfa.is_none().then_some(transfer),
     };
     let developed = shared.pool().install(|| match (frame, highlights) {
-        (raw::Decoded::Cfa(frame), Some(highlights)) => develop::develop_prepared(
+        (raw::Decoded::Cfa(frame), Prepared::Cfa(highlights)) => develop::develop_prepared(
             frame,
             options,
             &limited,
             resources.settings.sample_type,
             highlights,
         ),
-        (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options, &limited),
-        (raw::Decoded::Cfa(_), None) => unreachable!("Bayer highlights"),
+        (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
+            develop::develop_rgb_prepared(frame, options, &limited, highlights)
+        }
+        _ => unreachable!("highlights prepared for the decoded layout"),
     });
     budget.retain_cache(backend.cached_workspace_bytes(), || {
         backend.release_workspace()
