@@ -4,8 +4,10 @@
 //! saturation: v1 only raises the supplied reference after finding a spatially
 //! flat, populated upper cluster with a shoulder and very little higher data.
 //! All decisions use linear camera-space CFA, before transfer or white balance.
+//! Sources stored demosaiced have their own estimator ([`rgb`]).
 use crate::image::{CfaImage, CfaKind, Linear, Rect};
 use anyhow::{Result, ensure};
+pub mod rgb;
 
 /// Plateau bins from `LOWER` to `UPPER`, after `SHOULDER` bins below `LOWER`:
 /// a plateau just above `LOWER` still has its full shoulder.
