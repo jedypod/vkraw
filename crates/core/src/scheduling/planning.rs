@@ -178,6 +178,8 @@ impl<'a> FrameResourcePlan<'a> {
     /// A source stored as RGB holds three f32 planes where a mosaic holds
     /// one, and its decoder three samples per pixel. Plan it as a mosaic
     /// three times as wide: every phase then covers the RGB working set.
+    /// Admission planned a mosaic of the probed size, so the reservation
+    /// grows to this replan. RGB sources skip highlight reconstruction.
     pub(super) fn after_decode_rgb(
         self,
         size: Size,
@@ -188,8 +190,11 @@ impl<'a> FrameResourcePlan<'a> {
             size.width.checked_mul(3).context("frame size overflows")?,
             size.height,
         )?;
-        let options = self.options;
-        self.after_decode_with_scratch(options, false, equivalent, admitted_total, backend, None)
+        let options = DevelopOptions {
+            highlight: std::sync::Arc::new(crate::highlight::OFF),
+            ..self.options.clone()
+        };
+        self.after_decode_with_scratch(&options, true, equivalent, admitted_total, backend, None)
     }
 
     /// `replanned` marks options that differ from those admitted: like a

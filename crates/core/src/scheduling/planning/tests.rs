@@ -656,6 +656,49 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
 }
 
 #[test]
+fn rgb_source_grows_its_mosaic_admission_without_highlight_scratch() {
+    // A linear DNG probes as its pixel size: admission plans a mosaic.
+    let size = Size::new(1024, 768).unwrap();
+    let options = DevelopOptions::default();
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 1024 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let plan = FrameResourcePlan::prepare(
+        Some(size),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        1,
+        &CpuBackend,
+    )
+    .unwrap();
+    let initial = plan.decode_requirement();
+    let resources = plan
+        .after_decode_rgb(size, initial.total_bytes, &CpuBackend)
+        .unwrap();
+    let target = resources.reservation_target.unwrap();
+    assert!(target.total_bytes > initial.total_bytes);
+    // RGB sources skip highlight reconstruction: no RHI scratch is charged.
+    let off = DevelopOptions {
+        highlight: std::sync::Arc::new(highlight::OFF),
+        ..Default::default()
+    };
+    let equivalent = Size::new(3 * size.width, size.height).unwrap();
+    assert_eq!(
+        target.total_bytes,
+        host_bytes(equivalent, 100, &off, &settings, None, Output::F32).unwrap()
+            + target.shared_workspace_bytes
+    );
+}
+
+#[test]
 fn infeasible_frames_report_a_sufficient_tiled_floor() {
     let size = Size::new(6000, 4000).unwrap();
     let file_bytes = 30_000_000;
