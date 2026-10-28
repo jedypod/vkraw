@@ -730,7 +730,11 @@ fn develop_cfa(
 /// highlight reconstruction are bypassed; white balance, gamut, crop and
 /// orientation apply as usual. A CFA mode has no mosaic to export, so its
 /// colour stages are applied to the RGB samples instead.
-pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<DevelopedFrame> {
+pub fn develop_rgb(
+    mut frame: RgbFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Result<DevelopedFrame> {
     let crop = output_crop(
         options.crop,
         frame.rgb.size(),
@@ -780,13 +784,6 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
                 "source is stored demosaiced; {} demosaic is not applied",
                 options.algorithm.label()
             ));
-            if options.highlight.name() != highlight::HighlightReconstruction::name(&highlight::OFF)
-            {
-                warnings.push(format!(
-                    "source is stored demosaiced; highlight reconstruction ({}) is disabled",
-                    options.highlight.name()
-                ));
-            }
             let color = camera::compile_with_camera(
                 &frame.metadata,
                 &options.white_balance,
@@ -806,6 +803,13 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
             )
         }
     };
+    // CFA modes write the samples as recorded.
+    let start = Instant::now();
+    let (highlight, highlight_metadata) = match options.cfa {
+        Some(_) => ("bypass".into(), Vec::new()),
+        None => rgb_highlights(&mut frame, options, gains, backend, &mut warnings)?,
+    };
+    let highlight_time = start.elapsed();
     let start = Instant::now();
     crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;
     let color_time = start.elapsed();
@@ -813,13 +817,14 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
     if let Some(native) = &native {
         camera_metadata(&mut metadata, native);
     }
+    metadata.extend(highlight_metadata);
     Common {
         make: frame.metadata.make,
         model: frame.metadata.model,
         backend: "cpu",
         white_balance,
         gains,
-        highlight: "bypass".into(),
+        highlight,
         gamut_name,
         matrix,
         channels: if output_gamut.as_ref().is_some_and(|g| g.xyz) {
@@ -867,9 +872,49 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
         output_gamut,
         demosaic_time: Duration::ZERO,
         color_time,
-        highlight_time: None,
+        highlight_time: Some(highlight_time),
         warnings,
     })
+}
+
+/// The configured highlight method on an RGB source, in camera space at its
+/// measured clips: the metadata `highlight` value and the stage's entries.
+fn rgb_highlights(
+    frame: &mut RgbFrame,
+    options: &DevelopOptions,
+    gains: [f32; 3],
+    backend: &dyn ComputeBackend,
+    warnings: &mut Vec<String>,
+) -> Result<(String, Vec<(String, String)>)> {
+    let method = &options.highlight;
+    if !method.uses_clipping() {
+        return Ok((method.name().into(), Vec::new()));
+    }
+    let clipping = highlight::clipping::rgb::estimate(
+        &frame.rgb,
+        frame.active_area,
+        frame.white_level.recip(),
+    )?
+    .map(|p| p.map(|p| p.level));
+    let Some(mut entries) =
+        method.apply_rgb(&mut frame.rgb, frame.active_area, clipping, gains, backend)?
+    else {
+        warnings.push(format!(
+            "source is stored demosaiced; highlight reconstruction ({}) is disabled",
+            method.name()
+        ));
+        return Ok(("bypass".into(), Vec::new()));
+    };
+    entries.extend(method.metadata());
+    entries.extend([
+        ("highlight-stage".into(), "linear-rgb".into()),
+        ("highlight-clipping".into(), format!("{clipping:?}")),
+        (
+            "highlight-clipping-estimator".into(),
+            "rgb-plateau-v1".into(),
+        ),
+    ]);
+    Ok((method.name().into(), entries))
 }
 
 /// `crop` in the pixels of an output downsampled by `scale`: every output

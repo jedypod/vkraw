@@ -422,6 +422,36 @@ GainMatch cannot recover the original colour of a fully saturated region: it
 renders it as the white point at the lead channel's level. CPU only, parallel
 by row, four bytes of scratch per sensor pixel (one output mosaic).
 
+**Sources stored demosaiced.** Canon sRAW/mRAW and linear DNGs carry RGB at
+every pixel, so GainMatch repairs each pixel's three channels in place with no
+window means and no scratch, in camera space before white balance
+(`highlight-stage=linear-rgb`). It needs a clip in every channel; a frame with
+an unclipped channel is left as recorded. See *Demosaiced sources* below.
+
+# Demosaiced sources
+
+Sources stored demosaiced do not clip at their declared white level. Canon
+sRAW is demosaiced in camera, stored as subsampled YCbCr and converted back
+with per-frame coefficients, so each combination of clipped sensor channels
+lands on its own colour (a 60D: all three clipped at (0.79, 1.43, 0.81) of
+white). Phone DNGs can clip at a fraction of white (a Galaxy S21 at 1/16: 12-bit
+data under a 16-bit white level). Each frame's clips are measured instead
+(`highlight-clipping-estimator=rgb-plateau-v1`): a channel clips at its lowest
+plateau, a band holding most of the spatially flat pixels within 3% of its
+level, in the top 40% of the channel. Samples vote only where the 0.3% flatness
+tolerance spans four codes, or at the channel maximum, where 8- and 10-bit
+sources clip. A channel without a plateau is unclipped and is not repaired.
+`highlight-clipping` records the levels, `None` for unclipped channels.
+
+Over 532 frames of a 60D sRAW sunset the levels stay within 0.02% wherever the
+sun clips, and no plateau is found on unclipped frames. Limits: sRAW partial
+clips around a full one (red and green clipped, blue not) are thin rings
+spread over a few codes and are usually not found, so that channel clips at
+the full clip's level; clipped features a few pixels wide are averaged below
+the clip by sRAW's downscaling and cannot be found. Measurements:
+`ai/benchmarks/rgb-clip-b0`. RHI does not yet run on these sources; they keep
+their samples as recorded, with a warning.
+
 ## Batch completion report
 
 The CLI prints encoded, failed and skipped counts; elapsed wall time and wall

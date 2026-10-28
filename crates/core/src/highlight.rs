@@ -1,7 +1,8 @@
-//! Extensible highlight reconstruction on the linear mosaic, before demosaic.
+//! Extensible highlight reconstruction on the linear mosaic, before demosaic,
+//! or on sources stored demosaiced, before white balance.
 use crate::{
     backend::{ComputeBackend, Setting},
-    image::{CfaImage, CfaKind, Linear, Rect},
+    image::{CfaImage, CfaKind, Linear, Rect, RgbImage},
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -60,6 +61,20 @@ pub trait HighlightReconstruction: Send + Sync {
         _image: &mut CfaImage<Linear>,
         _area: Rect,
         _clipping: [f32; 3],
+        _gains: [f32; 3],
+        _backend: &dyn ComputeBackend,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        Ok(None)
+    }
+    /// The stage on sources stored demosaiced, in camera space. `clipping`
+    /// holds each channel's measured clip ([`clipping::rgb`]), None where the
+    /// channel is unclipped. Returns measured metadata, or None when the
+    /// method has no RGB stage.
+    fn apply_rgb(
+        &self,
+        _image: &mut RgbImage<Linear>,
+        _area: Rect,
+        _clipping: [Option<f32>; 3],
         _gains: [f32; 3],
         _backend: &dyn ComputeBackend,
     ) -> Result<Option<Vec<(String, String)>>> {

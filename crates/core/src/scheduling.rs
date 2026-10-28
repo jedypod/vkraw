@@ -959,7 +959,7 @@ fn develop_frame(
             resources.settings.sample_type,
             highlights,
         ),
-        (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options),
+        (raw::Decoded::Rgb(frame), _) => develop::develop_rgb(frame, options, &limited),
         (raw::Decoded::Cfa(_), None) => unreachable!("Bayer highlights"),
     });
     budget.retain_cache(backend.cached_workspace_bytes(), || {

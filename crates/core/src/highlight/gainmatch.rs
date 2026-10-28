@@ -15,7 +15,7 @@
 use super::HighlightReconstruction;
 use crate::{
     backend::ComputeBackend,
-    image::{CfaImage, CfaKind, Linear, Plane, Rect},
+    image::{CfaImage, CfaKind, Linear, Plane, Rect, RgbImage},
 };
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -98,7 +98,7 @@ impl HighlightReconstruction for GainMatch {
         "GainMatch"
     }
     fn description(&self) -> &'static str {
-        "Removes the white-balance color cast of clipped near-neutral photosites before demosaicing."
+        "Removes the white-balance color cast of clipped near-neutral photosites, before demosaicing or on sources stored demosaiced."
     }
     fn settings(&self) -> &'static [crate::backend::Setting] {
         &SETTINGS
@@ -149,6 +149,21 @@ impl HighlightReconstruction for GainMatch {
         self.repair(image, clipping, gains)?;
         Ok(Some(Vec::new()))
     }
+    /// Works per pixel, in place. The cast is the clip color's, so a frame
+    /// with an unclipped channel is left as recorded.
+    fn apply_rgb(
+        &self,
+        image: &mut RgbImage<Linear>,
+        _: Rect,
+        clipping: [Option<f32>; 3],
+        gains: [f32; 3],
+        _: &dyn ComputeBackend,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        if let [Some(r), Some(g), Some(b)] = clipping {
+            self.repair_rgb(image, [r, g, b], gains)?;
+        }
+        Ok(Some(Vec::new()))
+    }
 }
 impl GainMatch {
     fn repair(
@@ -183,6 +198,33 @@ impl GainMatch {
             })?;
         image.plane = Plane::new(size, output)?;
         Ok(())
+    }
+    fn repair_rgb(
+        &self,
+        image: &mut RgbImage<Linear>,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+    ) -> Result<()> {
+        self.settings.validate()?;
+        let model = Model::new(clipping, gains, self.settings)?;
+        let [r, g, b] = &mut image.planes;
+        r.data_mut()
+            .par_chunks_mut(4096)
+            .zip(g.data_mut().par_chunks_mut(4096))
+            .zip(b.data_mut().par_chunks_mut(4096))
+            .try_for_each(|((r, g), b)| -> Result<()> {
+                for i in 0..r.len() {
+                    let raw = [r[i], g[i], b[i]];
+                    if let Some(out) = model.finish(std::array::from_fn(|c| raw[c] / clipping[c])) {
+                        ensure!(
+                            out.iter().all(|v| v.is_finite()),
+                            "gainmatch produced a nonfinite sample"
+                        );
+                        [r[i], g[i], b[i]] = out;
+                    }
+                }
+                Ok(())
+            })
     }
 }
 
@@ -257,7 +299,8 @@ impl Model {
             raw[1] = 0.25 * (left + right + up + down);
             raw[2 - own] = 0.25 * (d[i - w - 1] + d[i - w + 1] + d[i + w - 1] + d[i + w + 1]);
         }
-        self.finish(std::array::from_fn(|c| raw[c] / self.clipping[c]), own)
+        self.finish(std::array::from_fn(|c| raw[c] / self.clipping[c]))
+            .map(|out| out[own])
     }
     /// Border or X-Trans photosite: means over the in-bounds part of the 3x3
     /// window.
@@ -282,18 +325,20 @@ impl Model {
         let mut raw: [f32; 3] =
             std::array::from_fn(|c| sums[c] / counts[c] as f32 / self.clipping[c]);
         raw[own] = image.plane.get(x, y) / self.clipping[own];
-        self.finish(raw, own)
+        self.finish(raw).map(|out| out[own])
     }
-    /// Repaired camera-space sample from normalized RGB, or None to keep the
+    /// Repaired camera-space RGB from normalized RGB, or None to keep the
     /// original exactly.
-    fn finish(&self, raw: [f32; 3], own: usize) -> Option<f32> {
+    fn finish(&self, raw: [f32; 3]) -> Option<[f32; 3]> {
         let weight = self.mask(raw);
         if weight <= 0. {
             return None;
         }
-        let balanced = raw[own] * self.gain[own];
-        let repaired = self.repair(raw)[own];
-        Some((balanced + (repaired - balanced) * weight) / self.wb[own])
+        let repaired = self.repair(raw);
+        Some(std::array::from_fn(|c| {
+            let balanced = raw[c] * self.gain[c];
+            (balanced + (repaired[c] - balanced) * weight) / self.wb[c]
+        }))
     }
     /// White-balanced RGB with the gain cast removed, before masking.
     fn repair(&self, raw: [f32; 3]) -> [f32; 3] {
