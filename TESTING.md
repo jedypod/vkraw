@@ -2,7 +2,7 @@
 
 Automated tests, reference fixtures and Python helpers are committed. They need
 no camera footage or upstream checkout. Dependencies are pinned by `Cargo.lock`.
-Run from the repository root with Rust 1.95 or newer.
+Run from the repository root with Rust 1.89 or newer.
 
 ## Local checks
 

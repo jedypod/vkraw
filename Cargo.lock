@@ -3083,9 +3083,9 @@ dependencies = [
 
 [[package]]
 name = "oxideav-core"
-version = "0.1.42"
+version = "0.1.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16003ef2cd554e10f0c451d7a74b4c56b32473d50c174aefb3bdbe4139b9c14d"
+checksum = "3be7e0bb531e2acacae221b386a6a2892a5dce4ef1ce6b58e48888c568e9139f"
 dependencies = [
  "bytemuck",
  "serde_json",
@@ -3095,7 +3095,7 @@ dependencies = [
 [[package]]
 name = "oxideav-prores"
 version = "0.1.1"
-source = "git+https://github.com/jedypod/oxideav-prores?rev=486a54eeeac70ea5df2d96c553bb6f295da6a11c#486a54eeeac70ea5df2d96c553bb6f295da6a11c"
+source = "git+https://github.com/jedypod/oxideav-prores?rev=5430567d377d2fe3625f89ae2162d5524c024632#5430567d377d2fe3625f89ae2162d5524c024632"
 dependencies = [
  "oxideav-core",
 ]

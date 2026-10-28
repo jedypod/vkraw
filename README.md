@@ -1,7 +1,7 @@
 # vkraw
 
 Scene-linear camera RAW development for Linux, Windows and macOS, with Rust CPU
-and Vulkan GPU implementations. Requires Rust 1.95 or newer.
+and Vulkan GPU implementations. Requires Rust 1.89 or newer.
 
 Optional [hot/cold pixel repair](docs/HOT_PIXELS.md) may help older sensors with
 hot pixels. Enable it with `--hot-pixels`; adjust sensitivity with
