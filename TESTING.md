@@ -2,7 +2,7 @@
 
 Automated tests, reference fixtures and Python helpers are committed. They need
 no camera footage or upstream checkout. Dependencies are pinned by `Cargo.lock`.
-Run from the repository root with Rust 1.89 or newer.
+Run from the repository root with Rust 1.95 or newer.
 
 ## Local checks
 
@@ -80,6 +80,7 @@ No remote Actions run is required for local development.
 | Core `log_curves`, `data/log-curves.csv`, `reference/generate_log_curves.py`, `color::curve` and `color::colorspace` unit tests | Every output log curve against mucolor within 1e-12 relative, vendor mid-grey codes, continuity at segment breaks (N-Log's specified 1.27e-4 gap allowed), monotonicity, the 65537-entry f32 curve table within 3e-5 (2e-4 across N-Log's gap) and its NaN/infinity handling, colorspace registry resolution and new gamut primaries against mucolor |
 | Core `color::cube` unit tests | `.cube` parsing (comments, TITLE, DOMAIN_MIN/MAX), affine LUTs exact, tetrahedral interpolation against the axis walk in every tetrahedron, domain clamping, rejected 1D tables, unknown keywords and malformed entries with line context, GPU-upload accessors |
 | Core `prores::mov` unit tests | Streaming QuickTime writer: atom layout, frames written out of order listed in frame order (stts/stsz/co64 point at each frame's bytes), timescale and duration, colr nclc tags, duplicate/out-of-range/missing frames, no file published on error, no-clobber versus overwrite; `ffprobe` (skipped when not installed) reads fourcc, size, rational rate, frame count, colour tags and per-frame pts/size |
+| Core `prores::encode` unit tests | Developed RGB to ProRes through the curve table, optional cube and BT.709 video-range YCbCr, decoded back with oxideav-prores: grey codes for 4:2:2 HQ and 4:4:4 XQ, a cropped odd-width ramp from f32 and half input, 4:2:2 chroma width, cube on log codes, black frames for every profile, profile names/fourccs, invalid crops |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes, orientation applied at normalize for every EXIF value and `--ignore-orientation` |

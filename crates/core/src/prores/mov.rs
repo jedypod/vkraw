@@ -240,7 +240,10 @@ fn sample_table(out: &mut Vec<u8>, format: &VideoFormat, samples: &[Sample]) {
                 atom(d, b"colr", |c| {
                     c.extend(b"nclc");
                     let tags = format.color;
-                    u16s(c, &[tags.primaries, tags.transfer, tags.matrix]);
+                    u16s(
+                        c,
+                        &[tags.primaries, tags.transfer, tags.matrix].map(u16::from),
+                    );
                 });
                 // Progressive.
                 atom(d, b"fiel", |f| f.extend([1, 0]));

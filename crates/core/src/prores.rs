@@ -1,4 +1,5 @@
 //! ProRes QuickTime movies of image sequences.
+pub mod encode;
 pub mod mov;
 use anyhow::{Result, ensure};
 
@@ -30,7 +31,7 @@ impl FrameRate {
 /// QuickTime `nclc` colour tags (ITU-T H.273 code points).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorTags {
-    pub primaries: u16,
-    pub transfer: u16,
-    pub matrix: u16,
+    pub primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
 }
