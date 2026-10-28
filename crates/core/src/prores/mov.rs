@@ -96,6 +96,13 @@ impl MovWriter {
         self.position += u64::from(size);
         Ok(())
     }
+    /// Frame width and height.
+    pub fn size(&self) -> (usize, usize) {
+        (
+            usize::from(self.format.width),
+            usize::from(self.format.height),
+        )
+    }
     /// Frames not yet written, in order.
     pub fn missing(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.samples.len()).filter(|&i| self.samples[i].is_none())

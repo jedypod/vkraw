@@ -1,6 +1,7 @@
 //! ProRes QuickTime movies of image sequences.
 pub mod encode;
 pub mod mov;
+pub mod movie;
 use anyhow::{Result, ensure};
 
 /// Frames per second as an exact rational, such as 24000/1001.

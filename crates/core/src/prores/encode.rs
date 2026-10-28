@@ -77,6 +77,12 @@ impl Profile {
     fn is444(self) -> bool {
         matches!(self, Self::P4444 | Self::P4444Xq)
     }
+    /// Host bytes per pixel an encode holds besides the developed frame: 16-bit Y, Cb
+    /// and Cr planes (chroma halved for 4:2:2) and an allowance for the coded packet,
+    /// which stays under two bytes per pixel even for 4444 XQ.
+    pub fn codec_bytes_per_pixel(self) -> usize {
+        if self.is444() { 6 + 2 } else { 4 + 2 }
+    }
     /// 4:2:2 is coded from 10-bit YCbCr, 4:4:4 from 12-bit.
     fn bits(self) -> u8 {
         if self.is444() { 12 } else { 10 }

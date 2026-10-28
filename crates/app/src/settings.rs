@@ -747,6 +747,7 @@ impl Settings {
                 dwa_level: self.dwa_level,
                 overwrite: self.existing == Existing::Replace,
                 parallel_blocks: self.encoder_blocks,
+                codec_bytes_per_pixel: 0,
             },
             memory_policy,
             max_inflight: self.parallel,

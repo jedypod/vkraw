@@ -1169,6 +1169,34 @@ pub fn run_with_events(
     shared: Option<&SharedResources>,
     on_event: impl FnMut(Event<'_>),
 ) -> Result<BatchReport> {
+    run_with_encoder(
+        jobs,
+        options,
+        settings,
+        schedule,
+        backend,
+        shared,
+        on_event,
+        encode_frame,
+        |_, pending: encoding::PendingFile| pending.finish(),
+    )
+}
+/// [`run_with_events`] with another output: `encode` turns each developed frame into an
+/// `O` on an encoder lane, given the lane count, and `finalize` receives each frame's
+/// index and `O` on one thread, in completion order, which may differ from input order.
+/// A frame whose `finalize` fails is reported as failed.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_encoder<O: Send>(
+    jobs: &[Job],
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    shared: Option<&SharedResources>,
+    on_event: impl FnMut(Event<'_>),
+    encode: impl Fn(&Job, &mut develop::DevelopedFrame, &ExrSettings, usize) -> Result<O> + Sync,
+    finalize: impl FnMut(usize, O) -> Result<()> + Send,
+) -> Result<BatchReport> {
     run_with_events_and_probe(
         jobs,
         options,
@@ -1178,7 +1206,8 @@ pub fn run_with_events(
         shared,
         on_event,
         raw::probe,
-        encode_frame,
+        encode,
+        finalize,
     )
 }
 #[cfg(test)]
@@ -1205,10 +1234,11 @@ fn run_with_progress_and_probe(
         },
         probe,
         encode_frame,
+        |_, pending: encoding::PendingFile| pending.finish(),
     )
 }
 #[allow(clippy::too_many_arguments)]
-fn run_with_events_and_probe(
+fn run_with_events_and_probe<O: Send>(
     jobs: &[Job],
     options: &DevelopOptions,
     settings: &ExrSettings,
@@ -1217,13 +1247,8 @@ fn run_with_events_and_probe(
     shared: Option<&SharedResources>,
     mut on_event: impl FnMut(Event<'_>),
     probe: impl Fn(&Path) -> Result<Option<raw::Probed>> + Send + Sync,
-    encode: impl Fn(
-        &Job,
-        &mut develop::DevelopedFrame,
-        &ExrSettings,
-        usize,
-    ) -> Result<encoding::PendingFile>
-    + Sync,
+    encode: impl Fn(&Job, &mut develop::DevelopedFrame, &ExrSettings, usize) -> Result<O> + Sync,
+    mut finalize: impl FnMut(usize, O) -> Result<()> + Send,
 ) -> Result<BatchReport> {
     if let Some(settings) = options.hot_pixels {
         settings.validate()?;
@@ -1368,15 +1393,14 @@ fn run_with_events_and_probe(
         drop(processed_tx);
         // Storage sync and atomic publication run here, overlapping the next
         // frame's compression. Pixels and their lease are already released.
-        let (written_tx, written_rx) =
-            mpsc::sync_channel::<(usize, Job, encoding::PendingFile, Timings)>(2);
+        let (written_tx, written_rx) = mpsc::sync_channel::<(usize, Job, O, Timings)>(2);
         let tx = report_tx.clone();
         let failure = &record_failure;
         scope.spawn(move || {
             for (index, job, pending, mut timings) in written_rx {
                 let _ = tx.send(Message::Stage(index, Stage::Finalizing));
                 let start = Instant::now();
-                match guarded(|| pending.finish()) {
+                match guarded(|| finalize(index, pending)) {
                     Ok(()) => {
                         timings.encode += start.elapsed();
                         let _ = tx.send(Message::Done(FrameReport {
@@ -1973,6 +1997,7 @@ mod tests {
                 |_| {},
                 |_| Ok((!unknown).then_some(raw::Probed::mosaic(size))),
                 encode_frame,
+                |_, pending: encoding::PendingFile| pending.finish(),
             )
             .unwrap();
             if let Err(e) = &report.frames[0].result {
@@ -2679,6 +2704,7 @@ mod tests {
                     active.fetch_sub(1, Ordering::SeqCst);
                     pending
                 },
+                |_, pending: encoding::PendingFile| pending.finish(),
             )
             .unwrap();
             assert!(

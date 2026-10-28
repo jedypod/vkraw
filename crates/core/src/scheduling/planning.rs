@@ -453,7 +453,13 @@ fn host_bytes(
         .unwrap_or_else(rayon::current_num_threads);
     let codec = settings
         .compression
-        .allowance(size, settings.block_limit(size, threads)?)?;
+        .allowance(size, settings.block_limit(size, threads)?)?
+        .checked_add(
+            size.pixels()
+                .checked_mul(settings.codec_bytes_per_pixel)
+                .context("codec allowance overflows")?,
+        )
+        .context("codec allowance overflows")?;
     if frame.layout == Layout::Rgb {
         return rgb_host_bytes(size, file_bytes, codec, scratch);
     }
