@@ -8,13 +8,18 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, Crop, Existing, GamutMode, GpuMemory, Inactive, KELVIN, Mode, SampleType,
-        Settings, WhiteBalanceMode, parse_cfa_layout,
+        BackendChoice, Crop, Existing, Format, GamutMode, GpuMemory, Inactive, KELVIN, LutOutput,
+        Mode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
+use std::path::PathBuf;
 use vkraw_core::{
-    backend::SettingKind, color::gamut::Gamut, develop::CfaMode, encoding::ExrCompression,
+    backend::SettingKind,
+    color::{colorspace::COLORSPACES, gamut::Gamut},
+    develop::CfaMode,
+    encoding::ExrCompression,
     image::BayerPattern,
+    prores::encode::Profile,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -27,11 +32,12 @@ pub enum Group {
     Geometry,
     Cfa,
     Exr,
+    ProRes,
     Output,
     Performance,
 }
 impl Group {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Sensor,
         Self::Demosaic,
         Self::Highlights,
@@ -40,6 +46,7 @@ impl Group {
         Self::Geometry,
         Self::Cfa,
         Self::Exr,
+        Self::ProRes,
         Self::Output,
         Self::Performance,
     ];
@@ -53,6 +60,7 @@ impl Group {
             Self::Geometry => "Geometry",
             Self::Cfa => "CFA export",
             Self::Exr => "EXR",
+            Self::ProRes => "ProRes",
             Self::Output => "Output",
             Self::Performance => "Performance",
         }
@@ -102,6 +110,8 @@ pub enum Kind {
     /// A fixed number of reals typed as one list, as on the command line:
     /// separated by spaces or commas.
     List(usize),
+    /// An optional file with one of these extensions.
+    Path(&'static [&'static str]),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -112,6 +122,7 @@ pub enum Value {
     Size(Option<u64>),
     Gpu(GpuMemory),
     Floats(Vec<f64>),
+    Path(Option<PathBuf>),
 }
 #[derive(Clone, Debug)]
 pub struct Descriptor {
@@ -242,6 +253,12 @@ impl Value {
             _ => None,
         }
     }
+    fn path(self) -> Option<Option<PathBuf>> {
+        match self {
+            Self::Path(p) => Some(p),
+            _ => None,
+        }
+    }
     fn floats<const N: usize>(self) -> Option<[f64; N]> {
         match self {
             Self::Floats(v) => v.try_into().ok(),
@@ -298,7 +315,16 @@ fn white_balance_mode(s: &Settings, mode: WhiteBalanceMode, reason: &'static str
     white_balance_off(s).or_else(|| (s.white_balance.mode != mode).then_some(reason))
 }
 fn gamut_off(s: &Settings) -> Inactive {
+    if s.movie() {
+        return Some("ProRes movies use their colorspace's gamut");
+    }
     (!s.gamut_applies()).then_some("Gamut conversion applies to developed output and CFA level 4")
+}
+fn exr_only(s: &Settings) -> Inactive {
+    s.movie().then_some("Applies to EXR output")
+}
+fn prores_only(s: &Settings) -> Inactive {
+    (!s.movie()).then_some("Applies to ProRes output")
 }
 fn gamut_mode(s: &Settings, mode: GamutMode, reason: &'static str) -> Inactive {
     gamut_off(s).or_else(|| (s.gamut.mode != mode).then_some(reason))
@@ -743,6 +769,28 @@ static FIELDS: &[Field] = &[
         },
     },
     Field {
+        id: "format",
+        label: "File format",
+        group: Group::Exr,
+        help: "EXR writes one scene-linear file per frame. ProRes writes one QuickTime movie per image sequence and skips frames outside a sequence.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(Format::Exr.id(), "EXR", "One scene-linear EXR per frame."),
+                choice(
+                    Format::ProRes.id(),
+                    "ProRes QuickTime",
+                    "One movie per image sequence.",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.format.id().into()),
+        set: |s, v| find(&Format::ALL, Format::id, &v.choice()?).map(|f| s.format = f),
+        inactive: |s| (s.mode != Mode::Developed).then_some("CFA export writes EXR"),
+    },
+    Field {
         id: "sample-type",
         label: "Precision",
         group: Group::Exr,
@@ -753,7 +801,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Choice(s.sample_type.id().into()),
         set: |s, v| find(&SampleType::ALL, SampleType::id, &v.choice()?).map(|t| s.sample_type = t),
-        inactive: applies,
+        inactive: exr_only,
     },
     Field {
         id: "compression",
@@ -779,7 +827,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Choice(s.compression.clone()),
         set: |s, v| v.choice().map(|c| s.compression = c),
-        inactive: applies,
+        inactive: exr_only,
     },
     Field {
         id: "dwa-level",
@@ -798,8 +846,105 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Float(vkraw_core::backend::widen(s.dwa_level)),
         set: |s, v| v.float().map(|v| s.dwa_level = v as f32),
         inactive: |s| {
-            (!ExrCompression::parse(&s.compression).is_ok_and(|c| c.uses_level()))
-                .then_some("Applies to DWAA compression")
+            exr_only(s).or_else(|| {
+                (!ExrCompression::parse(&s.compression).is_ok_and(|c| c.uses_level()))
+                    .then_some("Applies to DWAA compression")
+            })
+        },
+    },
+    Field {
+        id: "prores-profile",
+        label: "Profile",
+        group: Group::ProRes,
+        help: "ProRes 422 profiles are coded from 10-bit 4:2:2 YCbCr, 4444 and 4444 XQ from 12-bit 4:4:4.",
+        kind: |_| {
+            Kind::Choice(
+                Profile::ALL
+                    .iter()
+                    .map(|p| choice(p.name(), p.label(), ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.prores.profile.clone()),
+        set: |s, v| v.choice().map(|c| s.prores.profile = c),
+        inactive: prores_only,
+    },
+    Field {
+        id: "fps",
+        label: "Frame rate",
+        group: Group::ProRes,
+        help: "Frames per second. NTSC rates such as 23.976 and 29.97 are stored exactly as N×1000/1001.",
+        kind: |_| Kind::Float {
+            min: 1.,
+            max: 1000.,
+            log: false,
+            slider: Some((12., 60.)),
+        },
+        unit: "fps",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.prores.fps),
+        set: |s, v| v.float().map(|v| s.prores.fps = v),
+        inactive: prores_only,
+    },
+    Field {
+        id: "colorspace",
+        label: "Colorspace",
+        group: Group::ProRes,
+        help: "The movie's camera log encoding: its gamut replaces the output gamut, and its log curve encodes scene-linear values. A LUT's input.",
+        kind: |_| {
+            Kind::Choice(
+                COLORSPACES
+                    .iter()
+                    .map(|c| choice(c.id, c.label, ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.prores.colorspace.clone()),
+        set: |s, v| v.choice().map(|c| s.prores.colorspace = c),
+        inactive: prores_only,
+    },
+    Field {
+        id: "lut",
+        label: "LUT",
+        group: Group::ProRes,
+        help: "A 3D .cube LUT from the colorspace's log codes to display code values. It makes the movie display-referred, and the viewer previews through it. Drop a .cube file on the window to load it.",
+        kind: |_| Kind::Path(&["cube"]),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Path(s.prores.lut.clone()),
+        set: |s, v| v.path().map(|p| s.prores.lut = p),
+        inactive: prores_only,
+    },
+    Field {
+        id: "lut-output",
+        label: "LUT output",
+        group: Group::ProRes,
+        help: "The display the LUT encodes for. Sets only the movie's colour tags; without a LUT movies are tagged unspecified.",
+        kind: |_| {
+            Kind::Choice(
+                LutOutput::ALL
+                    .iter()
+                    .map(|o| choice(o.id(), o.label(), ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.prores.lut_output.id().into()),
+        set: |s, v| {
+            find(&LutOutput::ALL, LutOutput::id, &v.choice()?).map(|o| s.prores.lut_output = o)
+        },
+        inactive: |s| {
+            prores_only(s).or_else(|| s.prores.lut.is_none().then_some("Applies with a LUT"))
         },
     },
     Field {

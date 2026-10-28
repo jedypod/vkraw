@@ -201,16 +201,13 @@ impl SettingsView {
                     control(app, ui, d);
                 }
                 plan(app, ui);
-                // More output formats will join EXR here.
-                section(
-                    app,
-                    ui,
-                    Group::Exr,
-                    "Format",
-                    members(Group::Exr),
-                    "",
-                    &descriptors,
-                );
+                // The file format, then the chosen format's own settings.
+                let mut format = members(Group::Exr);
+                if app.settings.movie() {
+                    format.retain(|d| d.id == "format");
+                    format.extend(members(Group::ProRes));
+                }
+                section(app, ui, Group::Exr, "Format", format, "", &descriptors);
                 let performance = members(Group::Performance);
                 section(
                     app,
@@ -225,7 +222,7 @@ impl SettingsView {
     }
 }
 /// Groups shown with the output settings rather than the process settings.
-const OUTPUT_GROUPS: [Group; 3] = [Group::Output, Group::Exr, Group::Performance];
+const OUTPUT_GROUPS: [Group; 4] = [Group::Output, Group::Exr, Group::ProRes, Group::Performance];
 /// A collapsible group of settings, with its advanced settings behind a
 /// toggle (shown while searching) and a reset.
 fn section(
@@ -581,6 +578,28 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                 (Kind::List(n), Value::Floats(values)) => {
                     ui.end_row();
                     list(app, ui, &d.id, *n, &values, &d.help, label);
+                }
+                (Kind::Path(_), Value::Path(path)) => {
+                    let name = path.as_deref().map_or("None".into(), |p| {
+                        p.file_name()
+                            .map_or(p.display().to_string(), |n| n.to_string_lossy().into())
+                    });
+                    let shown = ui.label(RichText::new(name).monospace());
+                    if let Some(p) = &path {
+                        shown.on_hover_text(p.display().to_string());
+                    }
+                    if ui.button("Load…").clicked() {
+                        let directory = path.as_deref().and_then(|p| p.parent()).map(Into::into);
+                        app.dialogs.open(
+                            ui.ctx(),
+                            crate::dialogs::Request::LoadLut,
+                            directory,
+                            None,
+                        );
+                    }
+                    if path.is_some() && ui.button("Clear").clicked() {
+                        app.set_lut(None);
+                    }
                 }
                 _ => {}
             }

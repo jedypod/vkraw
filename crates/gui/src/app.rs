@@ -730,6 +730,9 @@ impl VKrawApp {
                     },
                     text,
                 );
+                for note in &summary.notes {
+                    self.info(Level::Warning, note.clone());
+                }
             }
         }
     }
@@ -765,9 +768,10 @@ impl VKrawApp {
             .as_ref()
             .map(|e| e.exr.overwrite)
             .unwrap_or(false);
+        let movie = self.effective.as_ref().is_ok_and(|e| e.movie.is_some());
         let key = (
             self.queue.revision(),
-            u64::from(overwrite),
+            u64::from(overwrite) | u64::from(movie) << 1,
             self.output_directory.clone(),
         );
         if self.plan.requested.as_ref() == Some(&key) {
@@ -799,6 +803,7 @@ impl VKrawApp {
             frames,
             directory,
             overwrite,
+            movie,
         });
     }
 
@@ -1076,6 +1081,10 @@ impl VKrawApp {
             }
         }));
     }
+    /// Load or clear the movie LUT.
+    pub(crate) fn set_lut(&mut self, lut: Option<PathBuf>) {
+        crate::settings_ui::set(self, "lut", vkraw_app::schema::Value::Path(lut));
+    }
     fn on_dialog(&mut self, ctx: &egui::Context, request: Request, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -1117,6 +1126,7 @@ impl VKrawApp {
                 Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
                 Err(e) => self.info(Level::Error, format!("Session not saved: {e:#}")),
             },
+            Request::LoadLut => self.set_lut(Some(paths[0].clone())),
             Request::OpenSession => {
                 if self.coordinator.export_active().is_some() {
                     self.info(Level::Warning, "Open the session after the batch finishes");

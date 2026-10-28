@@ -15,6 +15,7 @@ pub enum Request {
     LoadPreset,
     SaveSession,
     OpenSession,
+    LoadLut,
 }
 pub struct Reply {
     pub request: Request,
@@ -92,6 +93,12 @@ impl Dialogs {
                     .set_title("Save session")
                     .add_filter("vkraw session", &["toml"])
                     .save_file()
+                    .into_iter()
+                    .collect(),
+                Request::LoadLut => dialog
+                    .set_title("Load a 3D LUT")
+                    .add_filter("3D LUT", &["cube", "CUBE"])
+                    .pick_file()
                     .into_iter()
                     .collect(),
                 Request::OpenSession => dialog

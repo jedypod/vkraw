@@ -150,6 +150,23 @@ struct Cli {
     #[arg(long, default_value = "half", value_parser = choices("sample-type"),
         help_heading = "EXR", help = help("sample-type"))]
     sample_type: String,
+    #[arg(long, default_value = "exr", value_parser = choices("format"),
+        help_heading = "Format", help = help("format"))]
+    format: String,
+    #[arg(long, value_parser = choices("prores-profile"),
+        help_heading = "ProRes", help = help_with_default("prores-profile"))]
+    prores_profile: Option<String>,
+    #[arg(long, value_name = "RATE", value_parser = fps,
+        help_heading = "ProRes", help = format!("{} A number such as 24 or 23.976, or a ratio such as 24000/1001 [default: 24]", help("fps")))]
+    fps: Option<f64>,
+    #[arg(long, value_parser = choices("colorspace"),
+        help_heading = "ProRes", help = help_with_default("colorspace"))]
+    colorspace: Option<String>,
+    #[arg(long, value_name = "FILE", help_heading = "ProRes", help = help("lut"))]
+    lut: Option<PathBuf>,
+    #[arg(long, value_parser = choices("lut-output"),
+        help_heading = "ProRes", help = help_with_default("lut-output"))]
+    lut_output: Option<String>,
     #[arg(long, default_value = "auto", value_parser = choices("backend"),
         help_heading = "Performance", help = help("backend"))]
     backend: String,
@@ -323,6 +340,20 @@ fn parse_algorithm_spec(spec: &str) -> std::result::Result<AlgorithmSpec, String
         values,
     })
 }
+/// `--fps`: frames per second as a number or a ratio such as 24000/1001.
+fn fps(text: &str) -> std::result::Result<f64, String> {
+    let number = |t: &str| {
+        t.trim()
+            .parse::<f64>()
+            .map_err(|_| format!("'{text}' is not a frame rate"))
+    };
+    let value = match text.split_once('/') {
+        Some((n, d)) => number(n)? / number(d)?,
+        None => number(text)?,
+    };
+    vkraw_core::prores::FrameRate::from_fps(value).map_err(|e| format!("{e:#}"))?;
+    Ok(value)
+}
 fn algorithm_spec(spec: &str) -> std::result::Result<String, String> {
     parse_algorithm_spec(spec).map(|_| spec.to_string())
 }
@@ -354,6 +385,7 @@ fn settings(c: &Cli) -> Result<Settings> {
         ("compression", choice(&c.compression)),
         ("dwa-level", Value::Float(widen(c.dwa_level))),
         ("existing", Value::Bool(c.overwrite)),
+        ("format", choice(&c.format)),
         ("backend", choice(&c.backend)),
         ("parallel", Value::Integer(Some(c.parallel as u64))),
         ("threads", Value::Integer(c.threads.map(|n| n as u64))),
@@ -390,6 +422,19 @@ fn settings(c: &Cli) -> Result<Settings> {
         ]),
     }
     values.extend(gamut_values(&c.gamut)?);
+    let movie = [
+        ("prores-profile", c.prores_profile.as_deref().map(choice)),
+        ("fps", c.fps.map(Value::Float)),
+        ("colorspace", c.colorspace.as_deref().map(choice)),
+        ("lut", c.lut.clone().map(|p| Value::Path(Some(p)))),
+        ("lut-output", c.lut_output.as_deref().map(choice)),
+    ];
+    let movie_given: Vec<_> = movie
+        .iter()
+        .filter(|(_, v)| v.is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    values.extend(movie.into_iter().filter_map(|(id, v)| Some((id, v?))));
     let rhi = [
         (
             "highlight.rhi.iterations",
@@ -425,6 +470,10 @@ fn settings(c: &Cli) -> Result<Settings> {
     for (id, value) in spec.values {
         settings.set_algorithm_value(&spec.name, id, value);
     }
+    ensure!(
+        c.gamut == "native" || !settings.movie(),
+        "--gamut does not apply to ProRes movies; choose --colorspace"
+    );
     reject_inactive(
         &settings,
         [
@@ -451,6 +500,13 @@ fn settings(c: &Cli) -> Result<Settings> {
             ),
         ],
     )?;
+    for id in movie_given {
+        ensure!(
+            settings.inactive(id).is_none(),
+            "--{id} requires --format prores{}",
+            if id == "lut-output" { " and --lut" } else { "" }
+        );
+    }
     Ok(settings)
 }
 /// The command line rejects these options, when given, where they do not
@@ -508,6 +564,13 @@ fn convert(c: Cli) -> Result<()> {
         )
     })?;
     let paths = discovery::discover(&c.paths)?;
+    if let Some(movie) = &effective.movie {
+        ensure!(
+            !c.no_sequences,
+            "--format prores makes one movie per image sequence; it cannot be used with --no-sequences"
+        );
+        return convert_movies(&c, &effective, movie, &paths, requested.existing);
+    }
     if !c.no_sequences {
         let sequences = sequence::detect(
             paths
@@ -572,6 +635,136 @@ fn convert(c: Cli) -> Result<()> {
             "Peak process RAM: {} (RSS; excludes GPU)",
             units::describe(peak)
         );
+    }
+    ensure!(
+        failures == 0 && !schedule.cancellation.load(Ordering::Relaxed),
+        "batch failed ({failures} frame errors)"
+    );
+    Ok(())
+}
+/// `--format prores`: one movie per detected sequence, one after another.
+fn convert_movies(
+    c: &Cli,
+    effective: &app::Effective,
+    options: &app::MovieOptions,
+    paths: &[discovery::DiscoveredInput],
+    existing: app::Existing,
+) -> Result<()> {
+    let directory = match &c.output {
+        Some(output) => {
+            ensure!(
+                !output.is_file() && output.extension().is_none_or(|e| e != "mov"),
+                "with --format prores, -o is a directory for one movie per sequence"
+            );
+            output.clone()
+        }
+        None => std::env::current_dir()?,
+    };
+    let plan = vkraw_app::movie::plan(paths, &directory, existing)?;
+    ensure!(
+        !plan.movies.is_empty(),
+        "--format prores makes movies of image sequences, and none of the {} input(s) belongs to one",
+        paths.len()
+    );
+    if !plan.standalone.is_empty() {
+        eprintln!(
+            "Skipping {} input(s) outside any image sequence: {}",
+            plan.standalone.len(),
+            plan.standalone
+                .iter()
+                .map(|&i| paths[i].path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    plan.create_directories()?;
+    let transform = options.transform()?;
+    let schedule = effective.schedule(Default::default());
+    let cancellation = schedule.cancellation.clone();
+    ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
+    let backend = vkraw_app::backend::build(effective.backend)?;
+    if let Some(reason) = &backend.fallback {
+        eprintln!("{reason}; using CPU");
+    }
+    if let Some(adapter) = &backend.adapter {
+        eprintln!("Vulkan adapter: {adapter}");
+    }
+    let backend = backend.compute;
+    let settings = &options.settings;
+    let mut failures = 0;
+    for movie in &plan.movies {
+        if movie.action == output::Action::Skip {
+            eprintln!("Skipping existing {}", movie.output.display());
+            continue;
+        }
+        if schedule.cancellation.load(Ordering::Relaxed) {
+            break;
+        }
+        eprintln!(
+            "{}: {} frames ({} in sequence), {} at {}/{} fps, {}{}",
+            movie.output.display(),
+            movie.frames,
+            movie.members.len(),
+            settings.profile.label(),
+            settings.rate.numerator(),
+            settings.rate.denominator(),
+            options.colorspace.label,
+            options
+                .lut
+                .as_ref()
+                .map_or(String::new(), |l| format!(" through {}", l.display()))
+        );
+        let jobs: Vec<_> = movie
+            .members
+            .iter()
+            .map(|&i| scheduling::Job {
+                input: paths[i].path.clone(),
+                output: movie.output.clone(),
+            })
+            .collect();
+        let mut reported = std::collections::HashSet::new();
+        let report = vkraw_core::prores::movie::run(
+            &vkraw_core::prores::movie::Movie {
+                jobs: &jobs,
+                slots: &movie.slots,
+                frames: movie.frames,
+                output: &movie.output,
+                overwrite: existing == app::Existing::Replace,
+            },
+            &effective.develop,
+            settings,
+            &transform,
+            &schedule,
+            backend.as_ref(),
+            None,
+            |event| {
+                if let scheduling::Event::Frame(frame) = event {
+                    print_frame(frame, &mut reported)
+                }
+            },
+        );
+        match report {
+            Ok(report) => {
+                failures += report
+                    .batch
+                    .frames
+                    .iter()
+                    .filter(|f| f.result.is_err())
+                    .count();
+                eprintln!("{}", batch_summary(&report.batch, 0, schedule.memory_limit));
+                if !report.black.is_empty() {
+                    eprintln!(
+                        "{} of {} frame(s) are black (numbering gaps or failed frames)",
+                        report.black.len(),
+                        movie.frames
+                    );
+                }
+            }
+            Err(e) => {
+                failures += movie.members.len();
+                eprintln!("{}: {e:#}", movie.output.display());
+            }
+        }
     }
     ensure!(
         failures == 0 && !schedule.cancellation.load(Ordering::Relaxed),

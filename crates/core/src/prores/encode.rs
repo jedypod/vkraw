@@ -113,20 +113,27 @@ impl Transform {
     }
 }
 
-// ITU-R BT.709 non-constant-luminance matrix, applied to normalised RGB codes.
-const KR: f64 = 0.2126;
-const KB: f64 = 0.0722;
-const KG: f64 = 1. - KR - KB;
-
 /// `code = r·m[0] + g·m[1] + b·m[2] + m[3]` for one output component.
 type Row = [f32; 4];
 
-/// The BT.709 matrix and video-range scaling as one affine row per component.
-fn matrix(bits: u8) -> [Row; 3] {
+/// Luma weights (KR, KB) of a tagged non-constant-luminance matrix: BT.2020 (9) or
+/// BT.709 (1, used for every other tag).
+fn luma_weights(matrix: u8) -> (f64, f64) {
+    match matrix {
+        9 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    }
+}
+
+/// The tagged YCbCr matrix and video-range scaling as one affine row per component.
+fn matrix(bits: u8, tag: u8) -> [Row; 3] {
     let s = f64::from(1u32 << (bits - 8));
-    let y = [KR, KG, KB];
-    let cb = [-KR / 1.8556, -KG / 1.8556, (1. - KB) / 1.8556];
-    let cr = [(1. - KR) / 1.5748, -KG / 1.5748, -KB / 1.5748];
+    let (kr, kb) = luma_weights(tag);
+    let kg = 1. - kr - kb;
+    let (cb_scale, cr_scale) = (2. * (1. - kb), 2. * (1. - kr));
+    let y = [kr, kg, kb];
+    let cb = [-kr / cb_scale, -kg / cb_scale, (1. - kb) / cb_scale];
+    let cr = [(1. - kr) / cr_scale, -kg / cr_scale, -kb / cr_scale];
     let row = |k: [f64; 3], offset: f64, span: f64| -> Row {
         [
             (k[0] * span) as f32,
@@ -216,8 +223,9 @@ fn convert(
     pixels: &DevelopedPixels,
     crop: Rect,
     transform: &Transform,
-    profile: Profile,
+    settings: &Settings,
 ) -> Result<Vec<VideoPlane>> {
+    let profile = settings.profile;
     let (stride, planes) = match pixels {
         DevelopedPixels::Rgb(image) => {
             crop.validate(image.size())?;
@@ -240,7 +248,7 @@ fn convert(
     let cw = if is444 { w } else { w.div_ceil(2) };
     let s = f32::from(1u16 << (bits - 8));
     let limits = [16. * s, 235. * s, 16. * s, 240. * s];
-    let m = matrix(bits);
+    let m = matrix(bits, settings.tags.matrix);
     let mut y = vec![0u8; w * h * 2];
     let mut cb = vec![0u8; cw * h * 2];
     let mut cr = vec![0u8; cw * h * 2];
@@ -325,7 +333,7 @@ pub fn encode(
     settings: &Settings,
     threads: usize,
 ) -> Result<Vec<u8>> {
-    let planes = convert(pixels, crop, transform, settings.profile)?;
+    let planes = convert(pixels, crop, transform, settings)?;
     compress(planes, crop.width, crop.height, settings, threads)
 }
 
@@ -462,6 +470,39 @@ mod tests {
         let packet = encode(&full, crop, &transform, &settings(Profile::Hq), 1).unwrap();
         let frame = decode(&packet, Profile::Hq);
         assert_eq!(samples(&frame, 1).len(), w.div_ceil(2) * h);
+    }
+    #[test]
+    fn the_tagged_matrix_codes_colour() {
+        // Pure red's luma is KR of the tagged matrix: BT.709 or BT.2020.
+        let transform = Transform {
+            curve: CurveTable::new(Curve::LogC3),
+            cube: None,
+        };
+        let red = transform.apply([1e9, 0., 0.]);
+        assert_eq!(red[0], 1.);
+        for (matrix, kr) in [(1, 0.2126), (9, 0.2627)] {
+            let mut s = settings(Profile::P4444Xq);
+            s.tags.matrix = matrix;
+            let pixels = image(32, 16, |_, _| [1e9, 0., 0.]);
+            let packet = encode(
+                &pixels,
+                Rect::full(Size::new(32, 16).unwrap()),
+                &transform,
+                &s,
+                1,
+            )
+            .unwrap();
+            let frame = decode(&packet, Profile::P4444Xq);
+            // Green and blue carry the curve's code at zero.
+            let (r, rest) = (f64::from(red[0]), f64::from(red[1]));
+            let expected = 256. + 3504. * (rest + kr * (r - rest));
+            for v in samples(&frame, 0) {
+                assert!(
+                    (f64::from(v) - expected).abs() < 4.,
+                    "matrix {matrix}: {v} vs {expected}"
+                );
+            }
+        }
     }
     #[test]
     fn a_cube_is_applied_to_the_log_codes() {
