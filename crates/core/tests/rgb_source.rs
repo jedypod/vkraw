@@ -28,7 +28,15 @@ fn demosaiced_sources_bypass_demosaic_and_highlights_but_keep_color_and_orientat
         ..Default::default()
     };
     let developed = develop::develop_rgb(frame(), &options).unwrap();
-    assert!(developed.warnings[0].contains("highlight reconstruction"));
+    // Every frame names the configured demosaic it skipped, whatever the
+    // highlight method.
+    assert_eq!(
+        developed.warnings,
+        [
+            "source is stored demosaiced; DMOD demosaic is not applied",
+            "source is stored demosaiced; highlight reconstruction (rhi) is disabled",
+        ]
+    );
     assert_eq!(developed.metadata["highlight"], "bypass");
     assert_eq!(developed.applied_orientation.0, 6);
     let DevelopedPixels::Rgb(rgb) = developed.pixels else {

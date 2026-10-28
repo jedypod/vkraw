@@ -776,14 +776,16 @@ pub fn develop_rgb(mut frame: RgbFrame, options: &DevelopOptions) -> Result<Deve
             )
         }
         None => {
+            warnings.push(format!(
+                "source is stored demosaiced; {} demosaic is not applied",
+                options.algorithm.label()
+            ));
             if options.highlight.name() != highlight::HighlightReconstruction::name(&highlight::OFF)
             {
                 warnings.push(format!(
                     "source is stored demosaiced; highlight reconstruction ({}) is disabled",
                     options.highlight.name()
                 ));
-            } else {
-                warnings.push("source is stored demosaiced; demosaic bypassed".into());
             }
             let color = camera::compile_with_camera(
                 &frame.metadata,
