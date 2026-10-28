@@ -62,6 +62,8 @@ struct Cli {
     crop: String,
     #[arg(long, help_heading = "Output", help = help("ignore-orientation"))]
     ignore_orientation: bool,
+    #[arg(long, help_heading = "Output", help = help("flatten-sequence"))]
+    flatten_sequence: bool,
     #[arg(short = 'a', long, default_value = "dmod", value_name = "SPEC", value_parser = algorithm_spec,
         help_heading = "Demosaic", help = algorithm_help())]
     algorithm: String,
@@ -408,6 +410,9 @@ fn settings(c: &Cli) -> Result<Settings> {
     if let Some(mode) = c.cfa {
         values.push(("cfa-level", choice(&mode.number().to_string())));
     }
+    if c.flatten_sequence {
+        values.push(("flatten-sequence", Value::Bool(true)));
+    }
     match white_balance::with_tint(c.white_balance.clone().unwrap_or_default(), c.tint)? {
         WhiteBalance::AsShot => {}
         WhiteBalance::None => values.push(("white-balance", choice("none"))),
@@ -563,7 +568,10 @@ fn convert(c: Cli) -> Result<()> {
                 .join("; ")
         )
     })?;
-    let paths = discovery::discover(&c.paths)?;
+    let mut paths = discovery::discover(&c.paths)?;
+    if requested.flatten_sequence {
+        discovery::flatten_sequence_dirs(&mut paths);
+    }
     if let Some(movie) = &effective.movie {
         ensure!(
             !c.no_sequences,

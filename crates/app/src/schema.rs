@@ -787,7 +787,12 @@ static FIELDS: &[Field] = &[
         advanced: false,
         hidden: false,
         get: |s| Value::Choice(s.format.id().into()),
-        set: |s, v| find(&Format::ALL, Format::id, &v.choice()?).map(|f| s.format = f),
+        set: |s, v| {
+            find(&Format::ALL, Format::id, &v.choice()?).map(|f| {
+                s.format = f;
+                s.flatten_sequence = f == Format::ProRes;
+            })
+        },
         inactive: |s| (s.mode != Mode::Developed).then_some("CFA export writes EXR"),
     },
     Field {
@@ -966,6 +971,19 @@ static FIELDS: &[Field] = &[
                 }
             })
         },
+        inactive: applies,
+    },
+    Field {
+        id: "flatten-sequence",
+        label: "Flatten sequence folders",
+        group: Group::Output,
+        help: "Remove each detected image sequence's parent folder from the output path. On by default for ProRes movies, off for EXR.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.flatten_sequence),
+        set: |s, v| v.bool().map(|b| s.flatten_sequence = b),
         inactive: applies,
     },
     Field {

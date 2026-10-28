@@ -58,6 +58,39 @@ pub(crate) fn relative_output(namespace: Option<&OsStr>, inside: &Path) -> PathB
     relative.set_extension("exr");
     relative
 }
+/// Strip the immediate parent directory from the `relative_output` of every
+/// input that belongs to a detected image sequence.
+pub fn flatten_sequence_dirs(inputs: &mut [DiscoveredInput]) {
+    use crate::sequence;
+    let sequences = sequence::detect(
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (i, d.located.as_path())),
+    );
+    let mut in_sequence = vec![false; inputs.len()];
+    for seq in &sequences {
+        for member in &seq.members {
+            in_sequence[member.id] = true;
+        }
+    }
+    for (i, input) in inputs.iter_mut().enumerate() {
+        if !in_sequence[i] {
+            continue;
+        }
+        let rel = &input.relative_output;
+        let Some(name) = rel.file_name() else {
+            continue;
+        };
+        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            continue;
+        };
+        input.relative_output = parent
+            .parent()
+            .filter(|gp| !gp.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from(name), |gp| gp.join(name));
+    }
+}
 /// What a directory entry is, following file symlinks. Directory symlinks
 /// are reported rather than followed, so walks cannot cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

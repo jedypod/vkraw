@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(s.queue.frame(ids[0]).unwrap().status, Status::Interrupted);
         assert!(s.queue.frame(ids[1]).unwrap().missing);
         assert_eq!(
-            s.queue.input(ids[0]).unwrap().relative_output,
+            s.queue.input(ids[0], false).unwrap().relative_output,
             Path::new("shoot/a/1.exr")
         );
         assert_eq!(s.expanded, expanded);

@@ -896,9 +896,9 @@ fn prores_makes_one_movie_per_sequence_through_a_lut() {
         log.contains("Skipping 1 input(s) outside any image sequence"),
         "{log}"
     );
-    let movie = out.join("raw/A001.mov");
+    let movie = out.join("A001.mov");
     assert!(movie.is_file(), "{log}");
-    assert_eq!(fs::read_dir(out.join("raw")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
     if let Ok(probe) = Command::new("ffprobe")
         .args(["-v", "error", "-show_entries"])
         .arg("stream=codec_tag_string,r_frame_rate,nb_frames,color_primaries,color_transfer")

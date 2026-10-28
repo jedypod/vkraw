@@ -383,6 +383,8 @@ pub struct Settings {
     pub dwa_level: f32,
     pub format: Format,
     pub prores: ProResSettings,
+    /// Strip each detected sequence's parent directory from output paths.
+    pub flatten_sequence: bool,
     pub existing: Existing,
     pub backend: BackendChoice,
     /// Most frames in flight.
@@ -429,6 +431,7 @@ impl Default for Settings {
             dwa_level: ExrSettings::default().dwa_level,
             format: Format::Exr,
             prores: ProResSettings::default(),
+            flatten_sequence: false,
             existing: Existing::Skip,
             backend: BackendChoice::Auto,
             parallel: schedule.max_inflight,

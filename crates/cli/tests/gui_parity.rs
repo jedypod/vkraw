@@ -53,7 +53,7 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
         .submit(RunSpec {
             id: 1,
             kind: RunKind::Selection,
-            frames: vec![(id, queue.input(id).unwrap())],
+            frames: vec![(id, queue.input(id, false).unwrap())],
             directory: output.to_owned(),
             effective: settings.resolve(&Registries::BUILTIN).unwrap(),
         })

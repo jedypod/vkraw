@@ -503,7 +503,7 @@ impl VKrawApp {
             kind: kind.clone(),
             frames: frames
                 .iter()
-                .filter_map(|f| Some((*f, self.queue.input(*f)?)))
+                .filter_map(|f| Some((*f, self.queue.input(*f, self.settings.flatten_sequence)?)))
                 .collect(),
             directory,
             effective: effective.clone(),
@@ -776,7 +776,9 @@ impl VKrawApp {
         let movie = self.effective.as_ref().is_ok_and(|e| e.movie.is_some());
         let key = (
             self.queue.revision(),
-            u64::from(overwrite) | u64::from(movie) << 1,
+            u64::from(overwrite)
+                | u64::from(movie) << 1
+                | u64::from(self.settings.flatten_sequence) << 2,
             self.output_directory.clone(),
         );
         if self.plan.requested.as_ref() == Some(&key) {
@@ -801,7 +803,7 @@ impl VKrawApp {
             .queue
             .ordered()
             .into_iter()
-            .filter_map(|f| Some((f, self.queue.input(f)?)))
+            .filter_map(|f| Some((f, self.queue.input(f, self.settings.flatten_sequence)?)))
             .collect();
         self.coordinator.request_plan(PlanRequest {
             revision: self.plan.revision,
