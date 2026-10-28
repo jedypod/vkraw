@@ -138,6 +138,8 @@ pub enum ImportSource {
     /// Dropped on the viewer, which reports the result.
     ViewerDrop,
 }
+/// A shown LUT's colorspace id and file.
+type LutKey = (&'static str, PathBuf);
 pub struct VKrawApp {
     started: Instant,
     pub registries: Registries,
@@ -186,6 +188,8 @@ pub struct VKrawApp {
     pub(crate) pending_view: Option<PathBuf>,
     /// The viewer frame the queue selection was last matched to.
     synced_target: Option<FrameId>,
+    /// The movie LUT the viewer shows: its colorspace and file, and the loaded LUT.
+    viewer_lut: Option<(LutKey, Option<Arc<crate::render::ViewerLut>>)>,
     /// The docked viewer's area in the last frame; its keys take precedence there.
     pub(crate) docked_viewer: Option<egui::Rect>,
     /// The frame last viewed in each sequence, to return to it.
@@ -266,6 +270,7 @@ impl VKrawApp {
             last_directory: None,
             pending_view: None,
             synced_target: None,
+            viewer_lut: None,
             docked_viewer: None,
             clip_frames: HashMap::new(),
             settings_width: SETTINGS_WIDTH,
@@ -913,6 +918,7 @@ impl VKrawApp {
     /// Request a preview when the target or effective processing changed:
     /// at once for a new frame or a finished edit, else after ~150 ms.
     fn update_preview(&mut self, ctx: &egui::Context, viewer: &mut ViewerShared) {
+        self.sync_viewer_lut(viewer);
         let effective = self.valid_effective().cloned();
         let problem = self.settings_problem();
         let batch = self.coordinator.export_active().is_some();
@@ -1080,6 +1086,50 @@ impl VKrawApp {
                 eprintln!("session autosave failed: {e:#}");
             }
         }));
+    }
+    /// Show the movie LUT in the viewer while ProRes output has one, loading it when
+    /// its file or colorspace changes. Gamma is set to 1 when a LUT appears and
+    /// restored when it goes.
+    fn sync_viewer_lut(&mut self, viewer: &mut ViewerShared) {
+        let p = &self.settings.prores;
+        let wanted = match (&p.lut, self.settings.movie()) {
+            (Some(path), true) => vkraw_core::color::colorspace::Colorspace::by_id(&p.colorspace)
+                .ok()
+                .map(|c| (c, path.clone())),
+            _ => None,
+        };
+        let key = wanted.as_ref().map(|(c, path)| (c.id, path.clone()));
+        if self.viewer_lut.as_ref().map(|(k, _)| k) != key.as_ref() {
+            self.viewer_lut = wanted.map(|(colorspace, path)| {
+                let loaded = vkraw_core::color::cube::Cube::read(&path).map(|cube| {
+                    Arc::new(crate::render::ViewerLut::new(
+                        vkraw_core::prores::encode::Transform {
+                            curve: vkraw_core::color::curve::CurveTable::new(colorspace.curve),
+                            cube: Some(cube),
+                        },
+                    ))
+                });
+                let loaded = match loaded {
+                    Ok(lut) => Some(lut),
+                    Err(e) => {
+                        self.info(Level::Error, format!("LUT not shown: {e:#}"));
+                        None
+                    }
+                };
+                ((colorspace.id, path), loaded)
+            });
+        }
+        let lut = self.viewer_lut.as_ref().and_then(|(_, lut)| lut.clone());
+        let shown = viewer.lut.is_some();
+        viewer.lut = lut;
+        if shown != viewer.lut.is_some() {
+            if shown {
+                viewer.state.display.clear_lut();
+            } else {
+                viewer.state.display.load_lut();
+            }
+            viewer.sync_display_text();
+        }
     }
     /// Load or clear the movie LUT.
     pub(crate) fn set_lut(&mut self, lut: Option<PathBuf>) {

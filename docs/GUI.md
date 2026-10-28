@@ -250,8 +250,16 @@ T = 0.6724 / (-0.64 - X) + 1    otherwise
 D = min(1, max(0, T))^(1/G)
 ```
 
+With ProRes output and a `.cube` LUT loaded (an export setting the viewer
+mirrors), the tonescale is replaced: each channel of `X` is encoded by the
+movie colorspace's log curve (the same 65537-entry table the export uses) and
+the triple is looked up in the LUT with the export's tetrahedral
+interpolation, `T = LUT(curve(X))`, before the same clamp and gamma. Loading a
+LUT sets the gamma to 1, so the LUT's output is shown as it is; the gamma stays
+adjustable, and clearing the LUT restores the previous value.
+
 `D` is the value written to the window's framebuffer. There is no piecewise
-sRGB curve, display-gamut conversion, chromatic adaptation, LUT or automatic
+sRGB curve, display-gamut conversion, chromatic adaptation or automatic
 exposure. The selected processing gamut
 is part of development; nothing further is converted for display, so
 camera-native, wide-gamut and XYZ data appear as numbers, not as a
@@ -266,8 +274,8 @@ count is in the status line).
   +2, +6). Type an exact value; Ctrl+click or double-click the slider, or
   press *0*, to reset. Hold **E** and drag over the image: left darkens,
   right brightens.
-- **tonescale**: on by default. Compresses highlights to help with preview
-  and evaluation, after exposure and before gamma. Values below 0.18 pass
+- **tonescale**: on by default; unavailable while a LUT is shown. Compresses
+  highlights to help with preview and evaluation, after exposure and before gamma. Values below 0.18 pass
   through unchanged; the hyperbolic branch uses precomputed coefficients.
 - **Gamma**: a linear slider from 0.2 to 4.0, default 2.2; type an exact value,
   Ctrl+click or press *2.2* to reset. Hold **Y** and drag horizontally over
@@ -276,10 +284,12 @@ count is in the status line).
 - **Channels**: RGB, or R, G or B replicated to grey before exposure, tonescale
   and gamma.
   Press **R**, **G** or **B** to show that channel and again to return to RGB.
-- **Reset display** (**Shift+R**) restores 0 EV, tonescale on, gamma 2.2 and RGB.
+- **Reset display** (**Shift+R**) restores 0 EV, tonescale on, gamma 2.2 (1
+  while a LUT is shown) and RGB.
 
 Exposure, tonescale, gamma and channels are display preferences only: they
-never change processing, exports or metadata, and changing them only redraws
+never change processing, exports or metadata (the LUT is part of the export
+settings), and changing them only redraws
 the resident float image. They are kept across frames and sessions.
 
 Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,

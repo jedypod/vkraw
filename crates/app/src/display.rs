@@ -4,7 +4,13 @@
 //! compress highlights with the piecewise hyperbolic tonescale, clamp to
 //! [0, 1], then apply display gamma G in [0.2, 4] as X^(1/G).
 //! The result is the encoded SDR value at the final presentation boundary.
+//!
+//! With a movie LUT loaded (an export setting the viewer mirrors), the scaled
+//! sample is encoded by the movie colorspace's curve table and looked up in the
+//! LUT instead of being tonescaled; the LUT output is clamped to [0, 1] and the
+//! gamma still applies, which loading the LUT sets to 1.
 //! Display controls never change processing or exports.
+use vkraw_core::prores::encode::Transform;
 
 const TONESCALE_T0: f32 = 0.18;
 const TONESCALE_A: f32 = (TONESCALE_T0 - 1.) * (TONESCALE_T0 - 1.);
@@ -114,6 +120,9 @@ pub struct Display {
     pub gamma: f32,
     pub tonescale: bool,
     pub channels: Channels,
+    /// The gamma before a LUT was loaded, restored when it is cleared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gamma_before_lut: Option<f32>,
 }
 impl Default for Display {
     fn default() -> Self {
@@ -122,6 +131,7 @@ impl Default for Display {
             gamma: GAMMA_DEFAULT,
             tonescale: true,
             channels: Channels::Rgb,
+            gamma_before_lut: None,
         }
     }
 }
@@ -137,6 +147,29 @@ impl Display {
             let x = if self.tonescale { tonescale(x) } else { x };
             encode(x, 1., self.gamma)
         })
+    }
+}
+impl Display {
+    /// D for one pixel through a LUT; None for a nonfinite sample.
+    pub fn encode_lut(&self, rgb: [f32; 3], transform: &Transform) -> Option<[f32; 3]> {
+        rgb.iter().all(|v| v.is_finite()).then(|| {
+            let scale = self.scale();
+            let x = self.channels.select(rgb).map(|v| v * scale);
+            transform.apply(x).map(|d| encode(d, 1., self.gamma))
+        })
+    }
+    /// A LUT was loaded: show its output as it is, keeping the gamma to restore.
+    pub fn load_lut(&mut self) {
+        if self.gamma_before_lut.is_none() {
+            self.gamma_before_lut = Some(self.gamma);
+            self.gamma = 1.;
+        }
+    }
+    /// The LUT was cleared: restore the gamma from before it was loaded.
+    pub fn clear_lut(&mut self) {
+        if let Some(gamma) = self.gamma_before_lut.take() {
+            self.gamma = gamma;
+        }
     }
 }
 /// clamp(L·scale)^(1/G).
@@ -213,6 +246,51 @@ mod tests {
             let text = toml::to_string(&display).unwrap();
             assert_eq!(toml::from_str::<Display>(&text).unwrap(), display);
         }
+    }
+    #[test]
+    fn a_lut_replaces_the_tonescale_and_keeps_an_adjustable_gamma() {
+        use vkraw_core::color::{
+            cube::Cube,
+            curve::{Curve, CurveTable},
+        };
+        // A LUT that swaps red and blue.
+        let mut text = "LUT_3D_SIZE 2\n".to_string();
+        for i in 0..8 {
+            text += &format!("{} {} {}\n", i >> 2 & 1, i >> 1 & 1, i & 1);
+        }
+        let transform = Transform {
+            curve: CurveTable::new(Curve::LogC3),
+            cube: Some(Cube::parse(&text).unwrap()),
+        };
+        let mut display = Display {
+            exposure: 1.,
+            gamma: 2.4,
+            ..Default::default()
+        };
+        display.load_lut();
+        assert_eq!((display.gamma, display.gamma_before_lut), (1., Some(2.4)));
+        let rgb = [0.05, 0.09, 0.4];
+        let codes = [0.8, 0.18, 0.1].map(|v| transform.curve.apply(v));
+        let shown = display.encode_lut(rgb, &transform).unwrap();
+        for (a, b) in shown.into_iter().zip(codes) {
+            assert!((a - b).abs() < 1e-6, "{shown:?} vs {codes:?}");
+        }
+        display.gamma = 2.;
+        let shown = display.encode_lut(rgb, &transform).unwrap();
+        assert!((shown[0] - codes[0].sqrt()).abs() < 1e-6);
+        display.channels = Channels::Green;
+        let grey = display.encode_lut(rgb, &transform).unwrap();
+        assert_eq!(grey, [transform.curve.apply(0.18).sqrt(); 3]);
+        assert!(display.encode_lut([f32::NAN, 0., 0.], &transform).is_none());
+        // Loading twice keeps the first gamma; clearing restores it once.
+        display.load_lut();
+        display.clear_lut();
+        assert_eq!((display.gamma, display.gamma_before_lut), (2.4, None));
+        display.clear_lut();
+        assert_eq!(display.gamma, 2.4);
+        // Sessions written before LUTs load without one.
+        let old: Display = toml::from_str("exposure = 0.0\ngamma = 2.2\n").unwrap();
+        assert_eq!(old.gamma_before_lut, None);
     }
     #[test]
     fn exposure_mapping_ticks_inverse_symmetry_and_fine_centre() {

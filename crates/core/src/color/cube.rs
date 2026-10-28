@@ -71,6 +71,10 @@ impl Cube {
         let max = std::array::from_fn(|c| self.min[c] + (self.n - 1) as f32 / self.scale[c]);
         (self.min, max)
     }
+    /// Table steps per input unit, (size − 1) / (max − min), as the lookup uses it.
+    pub fn scale(&self) -> [f32; 3] {
+        self.scale
+    }
     /// `size()`³ RGB entries, red varying fastest.
     pub fn table(&self) -> &[[f32; 3]] {
         &self.table

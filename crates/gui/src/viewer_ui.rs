@@ -89,6 +89,8 @@ pub struct ViewerShared {
     pub full_frame: bool,
     pub sequence: Option<Arc<Sequence<FrameId>>>,
     pub requested_frame: Option<FrameId>,
+    /// The movie LUT shown in place of the tonescale.
+    pub lut: Option<Arc<crate::render::ViewerLut>>,
     /// The viewer is its own native window (keys apply whenever it has focus).
     native: bool,
     /// Screen point a modifier zoom keeps fixed while it lasts.
@@ -111,6 +113,7 @@ struct Shown {
     batch_active: bool,
     sequence: Option<vkraw_app::sequence::Key>,
     display: display::Display,
+    lut: Option<u64>,
     view: (Framing, f32, [f32; 2]),
 }
 /// Inner window sizes (points) before and as requested by a window fit.
@@ -148,6 +151,7 @@ impl ViewerShared {
             full_frame: false,
             sequence: None,
             requested_frame: None,
+            lut: None,
             native: false,
             zoom_anchor: None,
             resize_window: false,
@@ -199,6 +203,14 @@ impl ViewerShared {
         }
         self.sequence = sequence;
     }
+    /// Default display controls; with a LUT shown, gamma 1 as loading it sets.
+    fn reset_display(&mut self) {
+        self.state.display = display::Display::default();
+        if self.lut.is_some() {
+            self.state.display.load_lut();
+        }
+        self.sync_display_text();
+    }
     pub fn sync_display_text(&mut self) {
         self.exposure_text = format!("{:+.2}", self.state.display.exposure);
         self.gamma_text = format!("{:.2}", self.state.display.gamma);
@@ -248,6 +260,7 @@ pub fn changed(s: &mut ViewerShared) -> bool {
         batch_active: s.batch_active,
         sequence: s.sequence.as_ref().map(|q| q.key.clone()),
         display: s.state.display,
+        lut: s.lut.as_ref().map(|l| l.id),
         view: (s.framing, s.zoom, s.center),
     };
     if s.shown.as_ref() == Some(&shown) {
@@ -539,8 +552,19 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.exposure_error = None;
         }
         ui.separator();
-        ui.checkbox(&mut s.state.display.tonescale, "tonescale")
-            .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.");
+        match &s.lut {
+            Some(_) => {
+                ui.add_enabled(
+                    false,
+                    egui::Checkbox::new(&mut s.state.display.tonescale, "tonescale"),
+                )
+                .on_disabled_hover_text("The ProRes LUT replaces the tonescale. Clear the LUT in the ProRes settings to use it.");
+            }
+            None => {
+                ui.checkbox(&mut s.state.display.tonescale, "tonescale")
+                    .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.");
+            }
+        }
         ui.separator();
         ui.label("Gamma").on_hover_text(
             "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
@@ -586,11 +610,10 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         ui.separator();
         if ui
             .button("Reset display")
-            .on_hover_text("Exposure 0 EV, tonescale on, gamma 2.2, RGB (Shift+R)")
+            .on_hover_text("Exposure 0 EV, tonescale on, gamma 2.2 (1 with a LUT), RGB (Shift+R)")
             .clicked()
         {
-            s.state.display = display::Display::default();
-            s.sync_display_text();
+            s.reset_display();
         }
         ui.separator();
         snapshot_button(ui, s);
@@ -812,8 +835,7 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
     };
     ui.input(|i| {
         if i.modifiers.matches_exact(egui::Modifiers::SHIFT) && i.key_pressed(egui::Key::R) {
-            s.state.display = display::Display::default();
-            s.sync_display_text();
+            s.reset_display();
         }
         if i.modifiers
             .matches_exact(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT)
@@ -1150,6 +1172,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             }),
             quads,
             display: s.state.display,
+            lut: s.lut.clone(),
         },
     ));
     if let Some(render) = &s.render_state
