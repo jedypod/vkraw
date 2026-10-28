@@ -29,6 +29,10 @@ disable publishing.
 - RI equations are ported from Jed Smith's demosaic-rs `ri.rs`, `residual.rs`
   and `guided_filter.rs` at revision `00cf31927529735d9f27b23fac46b3bfc892580b`.
   RI follows Kiku et al. (ICIP 2013), DOI 10.1109/ICIP.2013.6738475.
+- Output log curves and the camera gamut primaries added with them are ported
+  from Jed Smith's mucolor (MIT), with its constants and conventions; the vendor
+  documents are cited in `crates/core/src/color/curve.rs` and `gamut.rs`. The
+  notice is in [licenses/mucolor-MIT.txt](licenses/mucolor-MIT.txt).
 - Robertson isotemperature data comes from Robertson (1968), as tabulated by
   Wyszecki & Stiles (2000), table 1(3.11).
 - rawler 0.8.0 (dnglab `main` at revision

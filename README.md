@@ -321,8 +321,10 @@ CPU/Vulkan behavior and limits.
 ## Gamuts and metadata
 
 `-g` / `--gamut native` (default) exports camera native RGB. Built-in output gamuts are
-`egamut2`, `acescg`, `rec2020`, `awg3`, `awg4`, `dwg` (DaVinci Wide Gamut) and
-`xyz-d65`. XYZ output stores
+`egamut2`, `acescg`, `rec2020`, `awg3`, `awg4`, `dwg` (DaVinci Wide Gamut),
+`xyz-d65`, `ap0`, `egamut`, `sgamut3`, `sgamut3cine`, `rwg` (REDWideGamutRGB),
+`cgamut` (Canon Cinema Gamut), `vgamut`, `dgamut` and `bmdwg5` (Blackmagic Wide
+Gamut Gen 5). XYZ output stores
 X/Y/Z in R/G/B. Non-native output requires a supported camera calibration.
 DNG dual-illuminant interpolation, analog balance, calibration/forward matrices
 and Bradford adaptation are applied; rendering LUTs and profile looks are excluded.

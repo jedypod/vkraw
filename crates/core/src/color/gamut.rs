@@ -20,7 +20,22 @@ struct Custom {
 }
 impl Gamut {
     pub const BUILTIN_NAMES: &'static [&'static str] = &[
-        "egamut2", "acescg", "rec2020", "awg3", "awg4", "dwg", "xyz-d65",
+        "egamut2",
+        "acescg",
+        "rec2020",
+        "awg3",
+        "awg4",
+        "dwg",
+        "xyz-d65",
+        "ap0",
+        "egamut",
+        "sgamut3",
+        "sgamut3cine",
+        "rwg",
+        "cgamut",
+        "vgamut",
+        "dgamut",
+        "bmdwg5",
     ];
     /// Presentation name of a built-in gamut, or its identifier.
     pub fn builtin_label(name: &str) -> &str {
@@ -32,6 +47,15 @@ impl Gamut {
             "awg4" => "ARRI Wide Gamut 4",
             "dwg" => "DaVinci Wide Gamut",
             "xyz-d65" => "CIE XYZ (D65), stored in RGB",
+            "ap0" => "ACES 2065-1 (AP0)",
+            "egamut" => "E-Gamut",
+            "sgamut3" => "S-Gamut3",
+            "sgamut3cine" => "S-Gamut3.Cine",
+            "rwg" => "REDWideGamutRGB",
+            "cgamut" => "Canon Cinema Gamut",
+            "vgamut" => "V-Gamut",
+            "dgamut" => "DJI D-Gamut",
+            "bmdwg5" => "Blackmagic Wide Gamut (Gen 5)",
             other => other,
         }
     }
@@ -135,6 +159,35 @@ impl Gamut {
             "awg4" => (D65, [[0.7347, 0.2653], [0.1424, 0.8576], [0.0991, -0.0308]]),
             // Blackmagic Design, DaVinci Wide Gamut / Intermediate specification.
             "dwg" => (D65, [[0.8000, 0.3130], [0.1682, 0.9877], [0.0790, -0.1155]]),
+            // Primaries below follow mucolor and the vendor documents it cites.
+            "ap0" => (
+                [0.32168, 0.33767],
+                [[0.7347, 0.2653], [0.0, 1.0], [0.0001, -0.077]],
+            ),
+            "egamut" => (D65, [[0.8, 0.3177], [0.18, 0.9], [0.065, -0.0805]]),
+            "sgamut3" => (D65, [[0.73, 0.28], [0.14, 0.855], [0.1, -0.05]]),
+            "sgamut3cine" => (D65, [[0.766, 0.275], [0.225, 0.8], [0.089, -0.087]]),
+            "rwg" => (
+                D65,
+                [
+                    [0.780308, 0.304253],
+                    [0.121595, 1.493994],
+                    [0.095612, -0.084589],
+                ],
+            ),
+            // Canon's D55 daylight IDT gamut.
+            "cgamut" => (D65, [[0.74, 0.27], [0.17, 1.14], [0.08, -0.1]]),
+            "vgamut" => (D65, [[0.73, 0.28], [0.165, 0.84], [0.1, -0.03]]),
+            "dgamut" => (D65, [[0.71, 0.31], [0.21, 0.88], [0.09, -0.08]]),
+            // Blackmagic Generation 5 Color Science: its white is not exactly D65.
+            "bmdwg5" => (
+                [0.3127170, 0.3290312],
+                [
+                    [0.7177215, 0.3171181],
+                    [0.228041, 0.861569],
+                    [0.1005841, -0.0820452],
+                ],
+            ),
             "xyz-d65" => {
                 return Ok(Self {
                     name: name.into(),
