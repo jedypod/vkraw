@@ -45,6 +45,8 @@ disable publishing.
 - option-ext 0.2.0, used unmodified by rawler through `dirs`, is MPL-2.0; its
   license text is in [licenses/option-ext-MPL-2.0.txt](licenses/option-ext-MPL-2.0.txt).
   Its source is under `vendor/` in each release's source archive.
+- The `.cube` LUT reader and its tetrahedral interpolation are ported from Jed
+  Smith's proresenc `cube.rs`.
 - exr 1.74.2 is BSD-3-Clause. Every other dependency uses a permissive license
   (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0 or CC0-1.0, often as a choice).
   See the locked upstream packages for their license notices and full
