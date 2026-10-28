@@ -441,7 +441,8 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         .text("Sequence frame")
         .custom_formatter(|v, _| sequence.members[v.round() as usize].number.to_string());
     // The slider visits only existing frames, including across gaps.
-    let response = crate::numeric::slider(ui, slider, &crate::numeric::TICKS).on_hover_text(
+    let response = crate::numeric::slider(ui, slider
+).on_hover_text(
         "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. No realtime playback.",
     );
     let jump = if response.has_focus() {
@@ -571,9 +572,8 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         let mut g = s.state.display.gamma;
         let r = crate::numeric::slider(
             ui,
-            egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX).show_value(false),
-            &crate::numeric::TICKS,
-        )
+            egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX).show_value(false)
+)
         .on_hover_text("Ctrl-click resets to 2.2. Hold Y and drag over the image to adjust.");
         if crate::settings_ui::reset_click(ui, &r) {
             s.state.display.gamma = display::GAMMA_DEFAULT;
@@ -719,19 +719,17 @@ fn snapshot_button(ui: &mut Ui, s: &mut ViewerShared) {
     ui.ctx().request_repaint_of(ViewportId::ROOT);
 }
 /// The exposure slider: u in [-1, 1] maps to stops with finer control near
-/// zero; ticks mark −6, −2, 0, +2 and +6 EV. Double-click resets.
+/// zero; −6, −2, 0, +2 and +6 EV fall at quarters of the track. Double-click resets.
 fn exposure_slider(ui: &mut Ui, exposure: &mut f32) -> bool {
     let mut u = display::slider_from_exposure(*exposure);
-    let ticks = display::EXPOSURE_TICKS.map(|tick| (display::slider_from_exposure(tick) + 1.) / 2.);
     let response = crate::numeric::slider(
         ui,
         egui::Slider::new(&mut u, -1.0..=1.0)
             .show_value(false)
             .custom_formatter(|u, _| format!("{:+.2} EV", display::exposure_from_slider(u as f32))),
-        &ticks,
     );
     let response = response.on_hover_text(
-        "Ticks: −6, −2, 0, +2, +6 EV. Ctrl-click or double-click resets to 0. Hold E and drag over the image to adjust.",
+        "Ctrl-click or double-click resets to 0. Hold E and drag over the image to adjust.",
     );
     if response.double_clicked() || crate::settings_ui::reset_click(ui, &response) {
         *exposure = 0.;

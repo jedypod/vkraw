@@ -91,6 +91,67 @@ pub fn probe(path: &Path) -> Result<Option<Size>> {
     let decoder = rawler::get_decoder(&source)?;
     decoder_size(&source, decoder.as_ref())
 }
+/// What a raw file records about the shot, read from its headers without
+/// decoding pixels.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShotInfo {
+    pub make: String,
+    pub model: String,
+    pub lens: Option<String>,
+    /// Seconds.
+    pub exposure_time: Option<f64>,
+    pub f_number: Option<f64>,
+    pub iso: Option<u32>,
+    /// Millimetres.
+    pub focal_length: Option<f64>,
+    /// Stops.
+    pub exposure_bias: Option<f64>,
+    /// As recorded, e.g. `2024:05:01 12:00:00`.
+    pub captured: Option<String>,
+    /// Sensor dimensions, when the headers state them.
+    pub size: Option<Size>,
+}
+/// Read [`ShotInfo`] from `path`.
+pub fn shot_info(path: &Path) -> Result<ShotInfo> {
+    let source = RawSource::new(path)?;
+    let decoder = rawler::get_decoder(&source)?;
+    let metadata = decoder.raw_metadata(&source, &RawDecodeParams::default())?;
+    let exif = &metadata.exif;
+    let ratio = |n: f64, d: f64| (d != 0.).then(|| n / d);
+    let lens = metadata
+        .lens
+        .map(|l| {
+            format!("{} {}", l.lens_make, l.lens_model)
+                .trim()
+                .to_owned()
+        })
+        .filter(|l| !l.is_empty())
+        .or_else(|| exif.lens_model.clone());
+    Ok(ShotInfo {
+        lens,
+        exposure_time: exif
+            .exposure_time
+            .and_then(|r| ratio(r.n as f64, r.d as f64)),
+        f_number: exif.fnumber.and_then(|r| ratio(r.n as f64, r.d as f64)),
+        iso: exif
+            .iso_speed
+            .or(exif.iso_speed_ratings.map(u32::from))
+            .or(exif.recommended_exposure_index),
+        focal_length: exif
+            .focal_length
+            .and_then(|r| ratio(r.n as f64, r.d as f64)),
+        exposure_bias: exif
+            .exposure_bias
+            .and_then(|r| ratio(r.n as f64, r.d as f64)),
+        captured: exif
+            .date_time_original
+            .clone()
+            .or_else(|| exif.create_date.clone()),
+        size: decoder_size(&source, decoder.as_ref())?,
+        make: metadata.make,
+        model: metadata.model,
+    })
+}
 fn is_dng(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))

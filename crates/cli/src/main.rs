@@ -1220,11 +1220,11 @@ mod tests {
     #[test]
     fn rhi_defaults_budgets_and_method_specific_validation() {
         let rhi = |args: &[&str]| resolve(args).map(|e| e.develop.highlight.setting_values());
-        // extrapolate, threshold, neutralize, iterations, tolerance, color
-        // spread
+        // extrapolate, threshold, color spread, neutralize, iterations,
+        // tolerance
         assert_eq!(
             rhi(&["vkraw", "test.dng"]).unwrap(),
-            [0., 0.95, 0., 10., 0.001, 0.1]
+            [0., 0.95, 0.1, 0., 10., 0.001]
         );
         assert_eq!(
             rhi(&[
@@ -1242,7 +1242,7 @@ mod tests {
                 "test.dng",
             ])
             .unwrap(),
-            [0., 0.75, 0.4, 24., 0.001, 0.25]
+            [0., 0.75, 0.25, 0.4, 24., 0.001]
         );
         assert_eq!(
             rhi(&["vkraw", "-h", "off", "--rhi-iterations", "8", "test.dng"]).unwrap_err(),

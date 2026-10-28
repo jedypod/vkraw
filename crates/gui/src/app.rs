@@ -3,7 +3,7 @@ use crate::{
     dialogs::{Dialogs, Request},
     queue_ui::QueueView,
     render::ImageRenderer,
-    settings_ui::SettingsView,
+    settings_ui::{self, SettingsView},
     viewer_ui::{self, ViewerShared},
 };
 use eframe::egui;
@@ -27,6 +27,7 @@ use vkraw_app::{
     units,
     viewer::ViewTarget,
 };
+use vkraw_core::raw;
 
 /// Outputs are replanned this long after the last queue or settings change.
 const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -42,6 +43,8 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 /// The log keeps at most this many entries, dropping the oldest in blocks.
 const LOG_LIMIT: usize = 5000;
 const LOG_DROP: usize = 1000;
+/// Default width of the process and output settings columns.
+const SETTINGS_WIDTH: f32 = 430.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -163,6 +166,8 @@ pub struct VKrawApp {
     pub(crate) viewer: Arc<Mutex<ViewerShared>>,
     pub dialogs: Dialogs,
     pub details: Option<FrameId>,
+    /// The headers of the frame whose details are shown, read once.
+    shot_info: Option<(FrameId, Result<raw::ShotInfo, String>)>,
     about: bool,
     glob_entry: Option<String>,
     session_path: Option<PathBuf>,
@@ -185,6 +190,9 @@ pub struct VKrawApp {
     pub(crate) docked_viewer: Option<egui::Rect>,
     /// The frame last viewed in each sequence, to return to it.
     clip_frames: HashMap<vkraw_app::sequence::Key, FrameId>,
+    /// The process settings column's width, which the output settings
+    /// column below it follows.
+    settings_width: f32,
 }
 
 impl VKrawApp {
@@ -239,6 +247,7 @@ impl VKrawApp {
             viewer: Arc::new(Mutex::new(ViewerShared::new())),
             dialogs: Dialogs::new(),
             details: None,
+            shot_info: None,
             about: false,
             glob_entry: None,
             session_path: if startup.ephemeral {
@@ -259,6 +268,7 @@ impl VKrawApp {
             synced_target: None,
             docked_viewer: None,
             clip_frames: HashMap::new(),
+            settings_width: SETTINGS_WIDTH,
         };
         app.restore_session();
         app.saved = Some(app.session_version());
@@ -1122,6 +1132,46 @@ impl VKrawApp {
     }
 }
 
+/// Grid rows for what a frame's headers record about the shot.
+fn shot_rows(ui: &mut egui::Ui, info: &raw::ShotInfo) {
+    let mut row = |label: &str, value: String| {
+        if !value.is_empty() {
+            ui.label(label);
+            ui.label(value);
+            ui.end_row();
+        }
+    };
+    row(
+        "Camera",
+        format!("{} {}", info.make, info.model).trim().to_owned(),
+    );
+    row("Lens", info.lens.clone().unwrap_or_default());
+    let exposure: Vec<String> = [
+        info.exposure_time.map(|t| {
+            if t < 1. {
+                format!("1/{:.0} s", 1. / t)
+            } else {
+                format!("{t} s")
+            }
+        }),
+        info.f_number.map(|f| format!("f/{f}")),
+        info.iso.map(|iso| format!("ISO {iso}")),
+        info.focal_length.map(|f| format!("{f} mm")),
+        info.exposure_bias
+            .filter(|b| *b != 0.)
+            .map(|b| format!("{b:+.1} EV")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    row("Exposure", exposure.join(" · "));
+    row("Captured", info.captured.clone().unwrap_or_default());
+    row(
+        "Sensor",
+        info.size
+            .map_or(String::new(), |s| format!("{}×{}", s.width, s.height)),
+    );
+}
 fn retryable(status: &Status) -> bool {
     matches!(
         status,
@@ -1563,10 +1613,11 @@ impl VKrawApp {
                         });
                     }
                 });
-                egui::ScrollArea::vertical()
+                settings_ui::scroll_area(egui::ScrollArea::vertical())
                     .stick_to_bottom(true)
                     .auto_shrink(false)
                     .show_rows(ui, 18., self.log.len(), |ui, rows| {
+                        settings_ui::alt_drag(ui);
                         for entry in &self.log[rows] {
                             let (icon, color) = match entry.level {
                                 Level::Info => ("ℹ", ui.visuals().text_color()),
@@ -1593,9 +1644,8 @@ impl VKrawApp {
     fn workspace(&mut self, ui: &mut egui::Ui) {
         let style = ui.style().clone();
         egui::SidePanel::right("output")
-            .resizable(true)
-            .default_width(430.)
-            .min_width(300.)
+            .resizable(false)
+            .exact_width(self.settings_width)
             .frame(egui::Frame::side_top_panel(&style).fill(style.visuals.faint_bg_color))
             .show_inside(ui, |ui| SettingsView::output_settings(self, ui));
         egui::CentralPanel::default().show_inside(ui, |ui| {
@@ -1606,11 +1656,19 @@ impl VKrawApp {
     /// The viewer with the settings to its right; returns the viewer's area.
     fn viewer_area(&mut self, ui: &mut egui::Ui, native: bool) -> egui::Rect {
         if !self.viewer.lock().unwrap().full_frame {
-            egui::SidePanel::right("settings")
+            let width = egui::SidePanel::right("settings")
                 .resizable(true)
-                .default_width(430.)
+                .default_width(SETTINGS_WIDTH)
                 .min_width(340.)
-                .show_inside(ui, |ui| SettingsView::show(self, ui));
+                .show_inside(ui, |ui| SettingsView::show(self, ui))
+                .response
+                .rect
+                .width();
+            if width != self.settings_width {
+                self.settings_width = width;
+                // The output column, drawn earlier this frame, follows.
+                ui.ctx().request_repaint();
+            }
         }
         let viewer = self.viewer.clone();
         egui::CentralPanel::default()
@@ -1714,15 +1772,36 @@ impl VKrawApp {
             }
         }
     }
-    fn frame_details(&self, ui: &mut egui::Ui, id: FrameId) {
+    fn frame_details(&mut self, ui: &mut egui::Ui, id: FrameId) {
         let Some(frame) = self.queue.frame(id) else {
             ui.label("Removed from the queue.");
+            return;
+        };
+        if self.shot_info.as_ref().is_none_or(|(f, _)| *f != id) {
+            // Headers only: quick enough to read when the window opens.
+            let info = raw::shot_info(&frame.path).map_err(|e| format!("{e:#}"));
+            self.shot_info = Some((id, info));
+        }
+        let Some((_, info)) = &self.shot_info else {
             return;
         };
         egui::Grid::new("details").num_columns(2).show(ui, |ui| {
             ui.label("Source");
             ui.label(frame.path.display().to_string());
             ui.end_row();
+            if let Ok(bytes) = std::fs::metadata(&frame.path).map(|m| m.len()) {
+                ui.label("File size");
+                ui.label(units::describe(bytes as usize));
+                ui.end_row();
+            }
+            match info {
+                Ok(info) => shot_rows(ui, info),
+                Err(e) => {
+                    ui.label("Headers");
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    ui.end_row();
+                }
+            }
             ui.label("Status");
             ui.label(if frame.missing {
                 "Missing"

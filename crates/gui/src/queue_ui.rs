@@ -1,6 +1,9 @@
 //! The queue tree: folders and frames with status, selection and curation.
 //! Rows are painted directly and virtualized, so large queues stay fast.
-use crate::app::{Level, VKrawApp, duration};
+use crate::{
+    app::{Level, VKrawApp, duration},
+    settings_ui,
+};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Ui, pos2, vec2};
 use std::{
     collections::{HashMap, HashSet},
@@ -315,12 +318,13 @@ impl QueueView {
         {
             app.queue_view.scroll_to = Some(index);
         }
-        let mut scroll = egui::ScrollArea::vertical().auto_shrink(false);
+        let mut scroll = settings_ui::scroll_area(egui::ScrollArea::vertical().auto_shrink(false));
         if let Some(index) = app.queue_view.scroll_to.take() {
             scroll = scroll.vertical_scroll_offset((index as f32 * ROW - 3. * ROW).max(0.));
         }
         let mut actions = Vec::new();
         scroll.show_rows(ui, ROW, rows.len(), |ui, range| {
+            settings_ui::alt_drag(ui);
             // Fully shown rows only (the first and last may be cut off).
             app.queue_view.visible = range.start + 1..range.end.saturating_sub(1);
             for i in range {
@@ -513,11 +517,16 @@ fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &No
             i.key_pressed(Key::Enter),
             i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
             i.modifiers.command && i.key_pressed(Key::Z),
+            i.modifiers.command && i.key_pressed(Key::A),
             i.modifiers,
         )
     });
-    let (up, down, left, right, enter, delete, undo, modifiers) = input;
+    let (up, down, left, right, enter, delete, undo, select_all, modifiers) = input;
     let view = &mut app.queue_view;
+    if select_all {
+        // Every listed row; a collapsed folder brings its frames.
+        view.selected = keys.iter().cloned().collect();
+    }
     let position = view
         .cursor
         .as_ref()

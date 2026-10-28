@@ -31,16 +31,19 @@ pub struct SettingsView {
     /// Text being typed into numeric fields, by descriptor id (and index).
     text: HashMap<String, String>,
     advanced: HashSet<Group>,
-    /// Vertical scroll offset and its largest value, for Alt+drag scrolling.
-    offset: f32,
-    max_offset: f32,
+    /// The highlight method to restore when reconstruction is turned back on.
+    highlight_method: String,
 }
+/// The highlight method that leaves clipped photosites as they are.
+const HIGHLIGHT_OFF: &str = "off";
+/// Width of a number field: "0.001" fits comfortably; longer text scrolls.
+const NUMBER_WIDTH: f32 = 52.;
+/// A value as shown in its field: at most four decimals, never in
+/// scientific notation. Editing shows the full value.
 fn format_float(v: f64) -> String {
-    if v != 0. && (v.abs() < 1e-3 || v.abs() >= 1e6) {
-        format!("{v:e}")
-    } else {
-        format!("{v}")
-    }
+    let text = format!("{v:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" { "0" } else { text }.to_owned()
 }
 fn parse_float(text: &str) -> Result<f64, String> {
     let v: f64 = text
@@ -68,8 +71,7 @@ impl SettingsView {
             search: String::new(),
             text: HashMap::new(),
             advanced: HashSet::new(),
-            offset: 0.,
-            max_offset: 0.,
+            highlight_method: Settings::default().highlight,
         }
     }
     /// Forget typed text after settings change elsewhere.
@@ -148,32 +150,8 @@ impl SettingsView {
             );
         });
         ui.separator();
-        // Alt+left-drag scrolls the panel; a plain drag never does (the wheel
-        // still scrolls). A drag that a control owns, such as an Alt+drag on
-        // a numeric field, is left to that control.
-        let rect = ui.available_rect_before_wrap();
-        let drag = ui.input(|i| {
-            (i.modifiers.alt
-                && i.pointer.primary_down()
-                && i.pointer.press_origin().is_some_and(|p| rect.contains(p)))
-            .then(|| i.pointer.delta().y)
-        });
-        let mut area = egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .scroll_source(egui::scroll_area::ScrollSource {
-                drag: false,
-                ..egui::scroll_area::ScrollSource::ALL
-            });
-        if let Some(dy) = drag
-            && ui.ctx().dragged_id().is_none()
-        {
-            // Clamped to the content, so the panel stops at either end
-            // rather than overshooting and springing back.
-            app.settings_view.offset =
-                (app.settings_view.offset - dy).clamp(0., app.settings_view.max_offset);
-            area = area.vertical_scroll_offset(app.settings_view.offset);
-        }
-        let scrolled = area.show(ui, |ui| {
+        scroll_area(egui::ScrollArea::vertical().auto_shrink(false)).show(ui, |ui| {
+            alt_drag(ui);
             let search = app.settings_view.search.trim().to_owned();
             let descriptors = app.settings_view.descriptors.clone();
             for group in Group::ALL {
@@ -199,9 +177,6 @@ impl SettingsView {
                 ui.weak("Live preview shows float data before half rounding and EXR compression.");
             }
         });
-        app.settings_view.offset = scrolled.state.offset.y;
-        app.settings_view.max_offset =
-            (scrolled.content_size.y - scrolled.inner_rect.height()).max(0.);
     }
     /// The output settings: destination, existing-file policy and the
     /// output plan's summary, then the file format and performance.
@@ -216,10 +191,11 @@ impl SettingsView {
                 .filter(|d| d.group == group && !d.hidden)
                 .collect()
         };
-        egui::ScrollArea::vertical()
+        scroll_area(egui::ScrollArea::vertical())
             .id_salt("output-settings")
             .auto_shrink(false)
             .show(ui, |ui| {
+                alt_drag(ui);
                 destination(app, ui);
                 for d in members(Group::Output) {
                     control(app, ui, d);
@@ -310,6 +286,35 @@ fn section(
         }
     });
 }
+/// `area` without plain drag scrolling; [`alt_drag`] in its contents scrolls
+/// with Alt+drag instead. The wheel and scroll bar still scroll.
+pub fn scroll_area(area: egui::ScrollArea) -> egui::ScrollArea {
+    area.scroll_source(egui::scroll_area::ScrollSource {
+        drag: false,
+        ..egui::scroll_area::ScrollSource::ALL
+    })
+    // Animated deltas would replace one another rather than add up.
+    .animated(false)
+}
+/// Scroll the enclosing scroll area with an Alt+left-drag that started in
+/// it, unless a control owns the drag (such as an Alt+drag on a numeric
+/// field). Call first in the area's contents.
+pub fn alt_drag(ui: &mut Ui) {
+    let rect = ui.clip_rect();
+    let delta = ui.input(|i| {
+        // The press's own frame carries the pointer's jump to it.
+        (i.modifiers.alt
+            && i.pointer.primary_down()
+            && !i.pointer.any_pressed()
+            && i.pointer.press_origin().is_some_and(|p| rect.contains(p)))
+        .then(|| i.pointer.delta().y)
+    });
+    if let Some(dy) = delta
+        && ui.ctx().dragged_id().is_none()
+    {
+        ui.scroll_with_delta(egui::vec2(0., dy));
+    }
+}
 /// Whether a Ctrl-click (Cmd-click on macOS) on a slider, numeric field or
 /// viewer display control asks to reset it to its default.
 pub fn reset_click(ui: &Ui, response: &egui::Response) -> bool {
@@ -341,7 +346,32 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
     let Some(value) = app.settings.get(&app.registries, &d.id) else {
         return;
     };
-    ui.add_enabled_ui(inactive.is_none(), |ui| {
+    // Reconstruction is a checkbox; Off is not offered as a method.
+    let highlight = d.id == "highlight";
+    let highlight_on = value != Value::Choice(HIGHLIGHT_OFF.into());
+    if highlight {
+        let mut on = highlight_on;
+        let toggled = ui
+            .add_enabled(
+                inactive.is_none(),
+                egui::Checkbox::new(&mut on, "Highlight reconstruction"),
+            )
+            .on_hover_text("Rebuild clipped photosites from their unclipped neighbours. Off leaves them clipped.")
+            .changed();
+        if toggled {
+            let method = if on {
+                app.settings_view.highlight_method.clone()
+            } else {
+                if let Value::Choice(current) = &value {
+                    app.settings_view.highlight_method = current.clone();
+                }
+                HIGHLIGHT_OFF.to_owned()
+            };
+            set(app, &d.id, Value::Choice(method));
+            return;
+        }
+    }
+    ui.add_enabled_ui(inactive.is_none() && (!highlight || highlight_on), |ui| {
         ui.horizontal_wrapped(|ui| {
             // A checkbox carries its own label.
             let label = if d.kind == Kind::Bool {
@@ -351,6 +381,15 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
             };
             match (&d.kind, value) {
                 (Kind::Choice(choices), Value::Choice(current)) => {
+                    let current = if highlight && !highlight_on {
+                        app.settings_view.highlight_method.clone()
+                    } else {
+                        current
+                    };
+                    let choices: Vec<_> = choices
+                        .iter()
+                        .filter(|c| !highlight || c.id != HIGHLIGHT_OFF)
+                        .collect();
                     let label = choices
                         .iter()
                         .find(|c| c.id == current)
@@ -359,7 +398,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     egui::ComboBox::from_id_salt(&d.id)
                         .selected_text(label)
                         .show_ui(ui, |ui| {
-                            for c in choices {
+                            for c in &choices {
                                 let r = ui.selectable_label(c.id == current, &c.label);
                                 let r = if c.help.is_empty() {
                                     r
@@ -408,9 +447,6 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     number(app, ui, &d.id, current, &d.help, label, |v| {
                         Ok(Value::Float(v))
                     });
-                    if !d.unit.is_empty() {
-                        ui.label(d.unit);
-                    }
                     if let Some((lo, hi)) = slider {
                         let mut v = current;
                         let r = numeric::slider(
@@ -419,7 +455,6 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                                 .logarithmic(*log)
                                 .clamping(egui::SliderClamping::Never)
                                 .show_value(false),
-                            &numeric::TICKS,
                         )
                         .labelled_by(label);
                         if reset_click(ui, &r) {
@@ -467,7 +502,6 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                                     .integer()
                                     .clamping(egui::SliderClamping::Never)
                                     .show_value(false),
-                                &numeric::TICKS,
                             )
                             .labelled_by(label);
                             if reset_click(ui, &r) {
@@ -589,14 +623,18 @@ fn number(
     label: egui::Id,
     mut convert: impl FnMut(f64) -> Result<Value, String>,
 ) {
-    let mut text = app
-        .settings_view
-        .text
-        .get(id)
-        .cloned()
-        .unwrap_or_else(|| format_float(current));
+    let edit_id = egui::Id::new(("vkraw-setting", id));
+    let editing = ui.memory(|m| m.has_focus(edit_id));
+    let mut text = app.settings_view.text.get(id).cloned().unwrap_or_else(|| {
+        if editing {
+            // Rust never formats a float in scientific notation.
+            current.to_string()
+        } else {
+            format_float(current)
+        }
+    });
     let field = id.split('#').next().unwrap_or(id).to_owned();
-    let edit = numeric::edit(ui, &mut text, egui::Id::new(("vkraw-setting", id)), 80.);
+    let edit = numeric::edit(ui, &mut text, edit_id, NUMBER_WIDTH);
     let response = edit.response.labelled_by(label).on_hover_text(help);
     if edit.reset {
         reset_field(app, &field);

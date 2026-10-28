@@ -274,3 +274,19 @@ fn active_and_none_ignore_an_invalid_default_rectangle() {
         assert_eq!(frame.is_err(), matches!(crop, CropMode::Default));
     }
 }
+
+#[test]
+fn shot_info_reads_the_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("frame.DNG");
+    std::fs::write(&source, dng::fixture_with_size(40, 30)).unwrap();
+    let info = raw::shot_info(&source).unwrap();
+    assert_eq!(
+        (info.make.as_str(), info.model.as_str()),
+        ("Synthetic", "Bayer")
+    );
+    assert_eq!(info.exposure_time, Some(1. / 200.));
+    assert_eq!(info.f_number, Some(2.8));
+    assert_eq!(info.iso, Some(400));
+    assert_eq!(info.size.map(|s| (s.width, s.height)), Some((40, 30)));
+}

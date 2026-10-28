@@ -168,6 +168,20 @@ static SETTINGS: [crate::backend::Setting; 6] = {
             slider: Some((0.5, 1.)),
         },
         Setting {
+            id: "color-spread",
+            label: "Color spread",
+            help: "How far restored color spreads across changes in highlight level inside a clipped region: changes smaller than about this many stops are crossed freely, larger ones act as edges. Raise it if color stops short at soft gradients; lower it if color leaks across hard edges.",
+            kind: SettingKind::Float {
+                min: 0.,
+                max: f32::MAX as f64,
+                min_exclusive: true,
+                log: true,
+            },
+            default: 0.1,
+            unit: "stops",
+            slider: Some((0.01, 1.)),
+        },
+        Setting {
             id: "neutralize",
             label: "Neutralize",
             help: "Removes the white-balance tint of clipped highlights. A clipped photosite records raw white, which white balance turns into a tint (magenta on most cameras), and reconstruction can carry it into the repaired area. After reconstruction, repaired colors within this chrominance distance of that tint are moved toward neutral: fully at the tint itself, fading out toward the edge of the range. Colors further away and unrepaired photosites are unchanged. Also neutralizes genuinely magenta clipped light. 0 is off; 0.5 to 1 removes the tint on typical frames.",
@@ -207,20 +221,6 @@ static SETTINGS: [crate::backend::Setting; 6] = {
             unit: "",
             slider: Some((1e-7, 1e-1)),
         },
-        Setting {
-            id: "color-spread",
-            label: "Color spread",
-            help: "How far restored color spreads across changes in highlight level inside a clipped region: changes smaller than about this many stops are crossed freely, larger ones act as edges. Raise it if color stops short at soft gradients; lower it if color leaks across hard edges.",
-            kind: SettingKind::Float {
-                min: 0.,
-                max: f32::MAX as f64,
-                min_exclusive: true,
-                log: true,
-            },
-            default: 0.1,
-            unit: "stops",
-            slider: Some((0.01, 1.)),
-        },
     ]
 };
 impl HighlightReconstruction for Rhi {
@@ -241,10 +241,10 @@ impl HighlightReconstruction for Rhi {
         vec![
             crate::backend::widen(s.dome_peak),
             crate::backend::widen(s.threshold),
+            crate::backend::widen(s.guide_sigma),
             crate::backend::widen(s.neutralize),
             s.max_iterations as f64,
             s.tolerance,
-            crate::backend::widen(s.guide_sigma),
         ]
     }
     fn configure(&self, values: &[f64]) -> Result<super::Method> {
@@ -252,10 +252,10 @@ impl HighlightReconstruction for Rhi {
         let settings = Settings {
             dome_peak: values[0] as f32,
             threshold: values[1] as f32,
-            neutralize: values[2] as f32,
-            max_iterations: values[3] as usize,
-            tolerance: values[4],
-            guide_sigma: values[5] as f32,
+            guide_sigma: values[2] as f32,
+            neutralize: values[3] as f32,
+            max_iterations: values[4] as usize,
+            tolerance: values[5],
         };
         settings.validate()?;
         Ok(std::sync::Arc::new(Rhi { settings }))

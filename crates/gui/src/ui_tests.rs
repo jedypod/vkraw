@@ -1852,3 +1852,190 @@ fn the_log_opens_on_submission() {
     h.step();
     assert!(h.query_by_label("Log").is_some());
 }
+
+/// Plain drags never scroll the queue; Alt+drag does.
+#[test]
+fn the_queue_scrolls_with_alt_drag_only() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("many");
+    std::fs::create_dir(&root).unwrap();
+    for i in 0..40 {
+        std::fs::write(
+            root.join(format!("f{i:02}.dng")),
+            dng::fixture_with_size(32, 24),
+        )
+        .unwrap();
+    }
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root]);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 40);
+    h.get_by_label("⊞ Expand all").click();
+    h.step();
+    h.step();
+    let row = |h: &Harness<'static, VKrawApp>| h.get_by_label("f05.dng").rect().center();
+    let start = row(&h);
+    let drag = |h: &mut Harness<'static, VKrawApp>, modifiers: egui::Modifiers| {
+        let at = row(h);
+        h.input_mut().modifiers = modifiers;
+        h.input_mut().events.extend([
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            },
+        ]);
+        h.step();
+        for dy in [20., 40., 60.] {
+            h.input_mut()
+                .events
+                .push(egui::Event::PointerMoved(at - egui::vec2(0., dy)));
+            h.step();
+        }
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at - egui::vec2(0., 60.),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        });
+        h.step();
+        h.input_mut().modifiers = egui::Modifiers::NONE;
+        h.step();
+    };
+    drag(&mut h, egui::Modifiers::NONE);
+    assert_eq!(row(&h), start, "plain drag");
+    drag(&mut h, egui::Modifiers::ALT);
+    assert!(row(&h).y < start.y - 30., "Alt+drag scrolls");
+}
+
+/// Ctrl+A selects every queued item and Delete removes the selection.
+#[test]
+fn select_all_and_delete_in_the_queue() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 4);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root]);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 4);
+    // Keys reach the queue while the pointer is over it.
+    let over = h.get_by_label("⊞ Expand all").rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(over));
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    let all = h.state().queue_view.selected_frames(&h.state().queue);
+    assert_eq!(all.len(), 4);
+    h.key_press(egui::Key::Delete);
+    h.step();
+    h.step();
+    assert!(h.state().queue.is_empty());
+}
+
+/// The details of a queued frame describe the shot from its headers.
+#[test]
+fn frame_details_describe_the_shot() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root]);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 1);
+    h.get_by_label("f0.dng").click_secondary();
+    h.step();
+    h.get_by_label("Details").click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("Synthetic Bayer");
+    h.get_by_label("1/200 s · f/2.8 · ISO 400");
+    h.get_by_label("32×24");
+}
+
+/// Highlight reconstruction is a checkbox; Off is not a method to choose,
+/// and turning it back on restores the method.
+#[test]
+fn highlight_reconstruction_is_a_checkbox() {
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().settings.highlight = "gainmatch".into();
+    h.state_mut().settings_changed();
+    h.step();
+    let toggle = |h: &mut Harness<'static, VKrawApp>| {
+        h.get_by_role_and_label(Role::CheckBox, "Highlight reconstruction")
+            .click();
+        h.step();
+        h.step();
+        h.state().settings.highlight.clone()
+    };
+    assert_eq!(toggle(&mut h), "off");
+    assert_eq!(toggle(&mut h), "gainmatch");
+    h.query_all_by_role(Role::ComboBox)
+        .find(|n| n.value().as_deref() == Some("GainMatch"))
+        .unwrap()
+        .click();
+    h.step();
+    assert!(h.query_by_label("RHI").is_some());
+    assert!(h.query_by_label("Off").is_none(), "Off is not a method");
+}
+
+/// Number fields show at most four decimals and no units; editing shows the
+/// whole value. RHI's advanced settings start with color spread.
+#[test]
+fn number_fields_round_for_display_and_omit_units() {
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.set_size(egui::vec2(1500., 2400.));
+    let threshold = "highlight.rhi.threshold";
+    let value = vkraw_app::schema::Value::Float(0.123456);
+    let registries = h.state().registries;
+    h.state_mut()
+        .settings
+        .set(&registries, threshold, value)
+        .unwrap();
+    h.state_mut().settings_changed();
+    h.step();
+    h.step();
+    let field = |h: &Harness<'static, VKrawApp>| {
+        h.get_by_role_and_label(Role::TextInput, "RHI threshold")
+            .value()
+            .unwrap()
+    };
+    assert_eq!(field(&h), "0.1235");
+    h.get_by_role_and_label(Role::TextInput, "RHI threshold")
+        .focus();
+    h.step();
+    h.step();
+    assert_eq!(field(&h), "0.123456");
+    assert!(h.query_by_label("stops").is_none(), "no unit labels");
+    // Output settings line up with the process settings above them.
+    let process = h.get_by_label("Process Settings").rect();
+    let output = h.get_by_label("Output Settings").rect();
+    assert!(
+        (process.left() - output.left()).abs() < 1.,
+        "{process:?} {output:?}"
+    );
+    h.get_by_label("⏵ Advanced…").click();
+    h.step();
+    h.step();
+    let y = |h: &Harness<'static, VKrawApp>, label: &str| {
+        h.get_by_role_and_label(Role::TextInput, label).rect().top()
+    };
+    let order = [
+        "RHI color spread",
+        "RHI neutralize",
+        "RHI iterations",
+        "RHI residual tolerance",
+    ]
+    .map(|label| y(&h, label));
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+}
