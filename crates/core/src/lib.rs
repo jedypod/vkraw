@@ -11,6 +11,7 @@ pub mod image;
 pub mod laplacian;
 pub mod memory;
 pub mod postfilter;
+pub mod prores;
 pub mod raw;
 pub mod scheduling;
 pub mod tiling;

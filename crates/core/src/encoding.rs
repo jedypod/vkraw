@@ -169,6 +169,13 @@ pub struct PendingFile {
     overwrite: bool,
 }
 impl PendingFile {
+    pub(crate) fn new(temporary: tempfile::NamedTempFile, path: &Path, overwrite: bool) -> Self {
+        Self {
+            temporary,
+            path: path.to_path_buf(),
+            overwrite,
+        }
+    }
     pub fn finish(self) -> Result<()> {
         self.temporary.as_file().sync_all()?;
         if self.overwrite {
@@ -180,6 +187,21 @@ impl PendingFile {
     }
 }
 
+/// An empty temporary file in `path`'s directory, so publication is a rename.
+pub(crate) fn temporary_beside(path: &Path) -> Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".vkraw-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    Ok(builder.tempfile_in(parent)?)
+}
 /// Write `crop` of `image`, which is already in output orientation: the
 /// recorded orientation is applied when the frame is decoded.
 pub fn write(
@@ -419,18 +441,7 @@ fn write_image<'a, C: WritableChannels<'a>>(
         settings.dwa_level.is_finite() && settings.dwa_level >= 0.,
         "DWAA level must be finite and nonnegative"
     );
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".vkraw-").suffix(".tmp");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o666));
-    }
-    let mut temporary = builder.tempfile_in(parent)?;
+    let mut temporary = temporary_beside(path)?;
     {
         let mut buffered = BufWriter::with_capacity(1024 * 1024, temporary.as_file_mut());
         let headers = output.write().infer_meta_data();
