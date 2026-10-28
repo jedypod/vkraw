@@ -26,6 +26,8 @@ impl Cube {
         for (number, line) in text.lines().enumerate() {
             let triple = |words: &[&str]| -> Result<[f32; 3]> {
                 let v: Vec<f32> = words.iter().map(|w| w.parse()).collect::<Result<_, _>>()?;
+                // f32 parsing accepts inf and NaN, and values past f32::MAX become inf.
+                ensure!(v.iter().all(|x| x.is_finite()), "values must be finite");
                 v.try_into()
                     .map_err(|_| anyhow::anyhow!("expected 3 values"))
             };
@@ -212,6 +214,16 @@ mod tests {
                 .unwrap()
         );
         assert!(error.contains("line 11"), "{error}");
+        for bad in ["inf", "-inf", "NaN", "1e39"] {
+            let entry = Cube::parse(&cube(2, |v| v).replace("1 1 1", &format!("1 {bad} 1")));
+            let error = format!("{:#}", entry.err().unwrap());
+            assert!(
+                error.contains("line 11") && error.contains("finite"),
+                "{error}"
+            );
+            let domain = format!("DOMAIN_MAX 1 {bad} 1\n{}", cube(2, |v| v));
+            assert!(Cube::parse(&domain).is_err(), "{bad}");
+        }
     }
     #[test]
     fn accessors_describe_the_table() {
