@@ -17,7 +17,9 @@ fn decode(path: &Path) -> anyhow::Result<raw::Decoded> {
 #[test]
 fn camera_dataset_probes_match_decoded_sensor_dimensions() {
     let Some(root) = std::env::var_os("VKRAW_RAW_DATASET") else {
-        eprintln!("Set VKRAW_RAW_DATASET to audit CR3/CR2/NEF/ARW/DNG/RAF sensor probes");
+        eprintln!(
+            "Set VKRAW_RAW_DATASET to audit CR3/CR2/NEF/ARW/DNG/RAF sensor probes and layouts"
+        );
         return;
     };
     let (mut checked, mut rejected) = (0, 0);
@@ -56,7 +58,11 @@ fn camera_dataset_probes_match_decoded_sensor_dimensions() {
                 continue;
             }
         };
-        assert_eq!(probed, Some(decoded.size()), "{}", path.display());
+        let stored = raw::Probed {
+            size: decoded.size(),
+            layout: decoded.layout(),
+        };
+        assert_eq!(probed, Some(stored), "{}", path.display());
         checked += 1;
     }
     assert!(checked > 0, "dataset contains no camera files to audit");

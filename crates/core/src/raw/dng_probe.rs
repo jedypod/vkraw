@@ -1,4 +1,5 @@
 //! Seek-based DNG metadata probing, without prefetching the pixel payload.
+use super::{Layout, Probed};
 use crate::image::Size;
 use anyhow::{Result, ensure};
 use rawler::{
@@ -92,15 +93,28 @@ pub(super) fn raw_ifd(reader: &mut (impl Read + Seek)) -> Result<Option<Rc<IFD>>
     Ok(decoder.ifd(WellKnownIFD::Raw)?)
 }
 
-pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Size>> {
+pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Probed>> {
     match raw_ifd(reader)? {
-        Some(ifd) => ifd_size(&ifd),
+        Some(ifd) => ifd_probe(&ifd),
         None => Ok(None),
     }
 }
 
+/// A raw IFD's dimensions and layout: three samples per pixel with
+/// LinearRaw photometry decode as RGB, as [`super::decode`] does.
+pub(super) fn ifd_probe(ifd: &IFD) -> Result<Option<Probed>> {
+    let tag = |id: u16| ifd.get_entry(id).filter(|e| e.count() > 0);
+    let rgb = tag(277).is_some_and(|e| e.force_usize(0) == 3)
+        && tag(262).is_some_and(|e| e.force_usize(0) == LINEAR_RAW);
+    Ok(ifd_size(ifd)?.map(|size| Probed {
+        size,
+        layout: if rgb { Layout::Rgb } else { Layout::Mosaic },
+    }))
+}
+const LINEAR_RAW: usize = 34892;
+
 /// The ImageWidth and ImageLength of a raw IFD, when it has both.
-pub(super) fn ifd_size(ifd: &IFD) -> Result<Option<Size>> {
+fn ifd_size(ifd: &IFD) -> Result<Option<Size>> {
     match (ifd.get_entry(256u16), ifd.get_entry(257u16)) {
         (Some(w), Some(h)) if w.count() > 0 && h.count() > 0 => {
             Ok(Some(Size::new(w.force_usize(0), h.force_usize(0))?))
@@ -121,6 +135,12 @@ mod tests {
     }
     /// `cfa`: the raw IFD's CFARepeatPatternDim (rows, columns), two SHORTs.
     fn fixture_with_cfa(cfa: Option<(u16, u16)>) -> Vec<u8> {
+        let dim =
+            cfa.map(|(rows, columns)| (33421, 3, 2, u32::from(rows) | u32::from(columns) << 16));
+        fixture_with(dim.as_slice())
+    }
+    /// `extra`: further raw IFD entries (tag, type, count, value field).
+    fn fixture_with(extra: &[(u16, u16, u32, u32)]) -> Vec<u8> {
         let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
         // (tag, type, count, value field)
         let mut ifds = [
@@ -139,9 +159,8 @@ mod tests {
                 (273, 4, 1, 1_000_000),
             ],
         ];
-        if let Some((rows, columns)) = cfa {
-            ifds[1].push((33421, 3, 2, u32::from(rows) | u32::from(columns) << 16));
-        }
+        ifds[1].extend_from_slice(extra);
+        ifds[1].sort_by_key(|entry| entry.0);
         for (index, entries) in ifds.iter().enumerate() {
             bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
             for (tag, kind, count, value) in entries {
@@ -180,6 +199,20 @@ mod tests {
         }
     }
     #[test]
+    fn three_linear_raw_samples_per_pixel_probe_as_rgb() {
+        let probe = |extra: &[(u16, u16, u32, u32)]| {
+            probe(&mut Cursor::new(fixture_with(extra)))
+                .unwrap()
+                .unwrap()
+                .layout
+        };
+        let (samples, linear, cfa) = ((277, 3, 1, 3), (262, 3, 1, 34892), (262, 3, 1, 32803));
+        assert_eq!(probe(&[samples, linear]), Layout::Rgb);
+        assert_eq!(probe(&[samples, cfa]), Layout::Mosaic);
+        assert_eq!(probe(&[(277, 3, 1, 1), linear]), Layout::Mosaic);
+        assert_eq!(probe(&[]), Layout::Mosaic);
+    }
+    #[test]
     fn dng_metadata_probe_skips_payload_and_uses_rawler_raw_ifd() {
         let bytes = fixture();
         let legacy = rawler::get_decoder(&RawSource::new_from_slice(&bytes))
@@ -193,7 +226,7 @@ mod tests {
         };
         assert_eq!(
             probe(&mut reader).unwrap(),
-            Some(Size::new(4096, 2160).unwrap())
+            Some(Probed::mosaic(Size::new(4096, 2160).unwrap()))
         );
         assert_eq!(legacy.get_entry(256u16).unwrap().force_usize(0), 4096);
         assert!(reader.read < 4096);

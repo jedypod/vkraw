@@ -26,7 +26,7 @@ fn known_frame_keeps_coherent_reservation_and_processing_allowance() {
         ..Default::default()
     };
     let plan = FrameResourcePlan::prepare(
-        Some(size),
+        Some(Probed::mosaic(size)),
         100,
         &options,
         &settings,
@@ -106,7 +106,7 @@ fn known_auto_choice_stays_capped_after_decode_and_keeps_the_admission_allowance
         ..Default::default()
     };
     let known = FrameResourcePlan::prepare(
-        Some(probed),
+        Some(Probed::mosaic(probed)),
         100,
         &options,
         &settings,
@@ -158,13 +158,21 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
     // full-frame scratch, but enough for smaller halo tiles. One block leaves
     // room for the full frame.
     let schedule = ScheduleOptions {
-        memory_limit: host_bytes(size, 100, &options, &settings, None, Output::F32).unwrap()
+        memory_limit: host_bytes(
+            Probed::mosaic(size),
+            100,
+            &options,
+            &settings,
+            None,
+            Output::F32,
+        )
+        .unwrap()
             + 24_576,
         threads: 2,
         ..Default::default()
     };
     let known = FrameResourcePlan::prepare(
-        Some(size),
+        Some(Probed::mosaic(size)),
         100,
         &options,
         &settings,
@@ -225,7 +233,7 @@ fn every_cfa_level_bypasses_demosaic_transfer_and_highlight_storage() {
             cfa: Some(mode),
             ..Default::default()
         };
-        for probed in [Some(size), None] {
+        for probed in [Some(Probed::mosaic(size)), None] {
             let plan = FrameResourcePlan::prepare(
                 probed,
                 100,
@@ -313,9 +321,16 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
         threads: 2,
         ..Default::default()
     };
-    let plan =
-        FrameResourcePlan::prepare(Some(size), 100, &options, &settings, &schedule, 4, &backend)
-            .unwrap();
+    let plan = FrameResourcePlan::prepare(
+        Some(Probed::mosaic(size)),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &backend,
+    )
+    .unwrap();
     let requirement = plan.decode_requirement();
     assert_eq!(requirement.total_bytes, 10_685_952);
     assert_eq!(requirement.shared_workspace_bytes, 2048);
@@ -326,9 +341,16 @@ fn each_phase_queries_the_live_backend_and_rejects_growth_beyond_admission() {
     assert!(resolved.reservation_target.is_none());
     assert_eq!(resolved.processing_allowance, 4096);
 
-    let plan =
-        FrameResourcePlan::prepare(Some(size), 100, &options, &settings, &schedule, 4, &backend)
-            .unwrap();
+    let plan = FrameResourcePlan::prepare(
+        Some(Probed::mosaic(size)),
+        100,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &backend,
+    )
+    .unwrap();
     let admitted = plan.decode_requirement().total_bytes;
     backend.0.store(16, Ordering::Relaxed);
     let error = plan
@@ -357,7 +379,7 @@ fn overflow_and_larger_decoded_dimensions_keep_existing_errors() {
         ..Default::default()
     };
     let error = FrameResourcePlan::prepare(
-        Some(size),
+        Some(Probed::mosaic(size)),
         usize::MAX,
         &options,
         &settings,
@@ -388,7 +410,7 @@ fn overflow_and_larger_decoded_dimensions_keep_existing_errors() {
         "resource estimate overflows"
     );
     let plan = FrameResourcePlan::prepare(
-        Some(size),
+        Some(Probed::mosaic(size)),
         100,
         &options,
         &settings,
@@ -444,7 +466,7 @@ fn resolve_plan(
     backend: &dyn ComputeBackend,
 ) -> Result<(ExrSettings, usize)> {
     let plan = FrameResourcePlan::prepare(
-        Some(size),
+        Some(Probed::mosaic(size)),
         file_bytes,
         options,
         settings,
@@ -506,7 +528,15 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
             parallel_blocks: Some(blocks),
             ..settings.clone()
         };
-        host_bytes(size, file, &options, &settings, None, Output::F32).unwrap()
+        host_bytes(
+            Probed::mosaic(size),
+            file,
+            &options,
+            &settings,
+            None,
+            Output::F32,
+        )
+        .unwrap()
     };
     // Encoding is the largest phase from two blocks on, so each block adds
     // its codec allowance.
@@ -539,7 +569,7 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
     // Without any workspace beyond the frame's own phases, nothing fits: not
     // even half tiles, whose phases hold binary16 RGB.
     schedule.memory_limit = host_bytes(
-        size,
+        Probed::mosaic(size),
         file,
         &options,
         &ExrSettings {
@@ -568,7 +598,7 @@ fn explicit_blocks_keep_their_cap_and_small_images_bound_work() {
         ..Default::default()
     };
     let plan = FrameResourcePlan::prepare(
-        Some(size),
+        Some(Probed::mosaic(size)),
         0,
         &options,
         &settings,
@@ -615,7 +645,7 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
         ..Default::default()
     };
     let plan = FrameResourcePlan::prepare(
-        Some(size),
+        Some(Probed::mosaic(size)),
         100,
         &options,
         &settings,
@@ -631,7 +661,7 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
         .after_decode_with_scratch(
             &options,
             false,
-            size,
+            Probed::mosaic(size),
             initial.total_bytes,
             &CpuBackend,
             Some(scratch),
@@ -642,7 +672,15 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
     // it is not added to the demosaic or encode storage released before it.
     assert_eq!(
         target.total_bytes,
-        host_bytes(size, 100, &options, &settings, Some(scratch), Output::F32).unwrap()
+        host_bytes(
+            Probed::mosaic(size),
+            100,
+            &options,
+            &settings,
+            Some(scratch),
+            Output::F32
+        )
+        .unwrap()
             + initial.shared_workspace_bytes
     );
     assert!(target.total_bytes > initial.total_bytes);
@@ -656,9 +694,10 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
 }
 
 #[test]
-fn rgb_source_grows_its_mosaic_admission_without_highlight_scratch() {
-    // A linear DNG probes as its pixel size: admission plans a mosaic.
+fn rgb_sources_reserve_decoded_planes_without_demosaic_workspace() {
     let size = Size::new(1024, 768).unwrap();
+    let file = 1024 * 1024;
+    // RHI configured: RGB sources run no highlight stage and reserve no scratch.
     let options = DevelopOptions::default();
     let settings = ExrSettings {
         parallel_blocks: Some(1),
@@ -669,33 +708,43 @@ fn rgb_source_grows_its_mosaic_admission_without_highlight_scratch() {
         threads: 2,
         ..Default::default()
     };
-    let plan = FrameResourcePlan::prepare(
-        Some(size),
-        100,
-        &options,
-        &settings,
-        &schedule,
-        1,
-        &CpuBackend,
-    )
-    .unwrap();
-    let initial = plan.decode_requirement();
-    let resources = plan
-        .after_decode_rgb(size, initial.total_bytes, &CpuBackend)
-        .unwrap();
-    let target = resources.reservation_target.unwrap();
-    assert!(target.total_bytes > initial.total_bytes);
-    // RGB sources skip highlight reconstruction: no RHI scratch is charged.
-    let off = DevelopOptions {
-        highlight: std::sync::Arc::new(highlight::OFF),
-        ..Default::default()
+    let prepare = |probed| {
+        FrameResourcePlan::prepare(
+            Some(probed),
+            file,
+            &options,
+            &settings,
+            &schedule,
+            1,
+            &CpuBackend,
+        )
+        .unwrap()
     };
-    let equivalent = Size::new(3 * size.width, size.height).unwrap();
-    assert_eq!(
-        target.total_bytes,
-        host_bytes(equivalent, 100, &off, &settings, None, Output::F32).unwrap()
-            + target.shared_workspace_bytes
-    );
+    // Decoding holds the file twice, the decoder's samples and three f32
+    // planes; that outweighs encoding a frame this size.
+    let expected = size.pixels() * 24 + 2 * file + FIXED_BYTES;
+    let rgb = Probed {
+        size,
+        layout: Layout::Rgb,
+    };
+    let plan = prepare(rgb);
+    let admitted = plan.decode_requirement();
+    assert_eq!(admitted.total_bytes, expected);
+    assert_eq!(admitted.shared_workspace_bytes, 0);
+    let resources = plan
+        .after_decode_rgb(size, admitted.total_bytes, &CpuBackend)
+        .unwrap();
+    assert!(resources.reservation_target.is_none());
+    // A probe that only knew the size admitted a mosaic: grow to the RGB plan.
+    let plan = prepare(Probed::mosaic(size));
+    let admitted = plan.decode_requirement().total_bytes;
+    let target = plan
+        .after_decode_rgb(size, admitted, &CpuBackend)
+        .unwrap()
+        .reservation_target
+        .unwrap();
+    assert_eq!(target.total_bytes, expected);
+    assert_eq!(target.shared_workspace_bytes, 0);
 }
 
 #[test]
@@ -716,7 +765,7 @@ fn infeasible_frames_report_a_sufficient_tiled_floor() {
             ..Default::default()
         };
         FrameResourcePlan::prepare(
-            Some(size),
+            Some(Probed::mosaic(size)),
             file_bytes,
             &options,
             &settings,
@@ -767,8 +816,17 @@ fn sequential_phases_reserve_their_largest_not_their_sum() {
         parallel_blocks: Some(1),
         ..Default::default()
     };
-    let host =
-        |scratch| host_bytes(size, file, &options, &settings, Some(scratch), Output::F32).unwrap();
+    let host = |scratch| {
+        host_bytes(
+            Probed::mosaic(size),
+            file,
+            &options,
+            &settings,
+            Some(scratch),
+            Output::F32,
+        )
+        .unwrap()
+    };
     let buffers = Output::F32.frame_buffers(size).unwrap();
     // The demosaic phase (mosaic and RGB) is the largest.
     assert_eq!(host(0), buffers + FIXED_BYTES);
@@ -792,7 +850,17 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
         parallel_blocks: Some(1),
         ..Default::default()
     };
-    let host = |output| host_bytes(size, file, &options, &settings, None, output).unwrap();
+    let host = |output| {
+        host_bytes(
+            Probed::mosaic(size),
+            file,
+            &options,
+            &settings,
+            None,
+            output,
+        )
+        .unwrap()
+    };
     // Decoding (sensor samples, mosaic and source) now outgrows demosaic's
     // mosaic and half RGB; both are below f32 RGB's demosaic phase.
     let pixels = size.pixels();
@@ -800,15 +868,27 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
     assert_eq!(host(Output::F32), pixels * 16 + FIXED_BYTES);
     // A budget the f32 frame cannot meet tiles in binary16 instead.
     let total = host(Output::HalfTiles) + 64 * 1024 * 1024;
-    let limited =
-        limited_backend(&CpuBackend, total, size, file, &options, &settings, None).unwrap();
+    let limited = limited_backend(
+        &CpuBackend,
+        total,
+        Probed::mosaic(size),
+        file,
+        &options,
+        &settings,
+        None,
+    )
+    .unwrap();
     assert!(
         limited
             .writes_half_tiles(size, options.algorithm.as_ref())
             .unwrap()
     );
-    assert_eq!(output(size, &options, &limited).unwrap(), Output::HalfTiles);
-    let workspace = shared_workspace(size, &options, &limited, Output::HalfTiles).unwrap();
+    assert_eq!(
+        output(Probed::mosaic(size), &options, &limited).unwrap(),
+        Output::HalfTiles
+    );
+    let workspace =
+        shared_workspace(Probed::mosaic(size), &options, &limited, Output::HalfTiles).unwrap();
     assert!(workspace > 0 && host(Output::HalfTiles) + workspace <= total);
     // Float samples, and RGB highlight stages that are not pointwise, keep f32.
     let float = ExrSettings {

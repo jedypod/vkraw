@@ -821,21 +821,21 @@ fn decode_frame(
     frame_count: usize,
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
-    probe: &dyn Fn(&Path) -> Result<Option<Size>>,
+    probe: &dyn Fn(&Path) -> Result<Option<raw::Probed>>,
     cancel: &Arc<AtomicBool>,
     priority: Priority,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<DecodedFrame> {
     ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
     let file_bytes = usize::try_from(std::fs::metadata(input)?.len())?;
-    let size = probe(input)?;
+    let probed = probe(input)?;
     // Plan against the limit admission enforces, not the caller's reading.
     let schedule = &ScheduleOptions {
         memory_limit: shared.memory_limit(),
         ..schedule.clone()
     };
     let plan = planning::FrameResourcePlan::prepare(
-        size,
+        probed,
         file_bytes,
         options,
         settings,
@@ -1176,7 +1176,7 @@ fn run_with_progress_and_probe(
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
     mut on_frame: impl FnMut(&FrameReport),
-    probe: impl Fn(&Path) -> Result<Option<Size>> + Send + Sync,
+    probe: impl Fn(&Path) -> Result<Option<raw::Probed>> + Send + Sync,
 ) -> Result<BatchReport> {
     run_with_events_and_probe(
         jobs,
@@ -1203,7 +1203,7 @@ fn run_with_events_and_probe(
     backend: &dyn ComputeBackend,
     shared: Option<&SharedResources>,
     mut on_event: impl FnMut(Event<'_>),
-    probe: impl Fn(&Path) -> Result<Option<Size>> + Send + Sync,
+    probe: impl Fn(&Path) -> Result<Option<raw::Probed>> + Send + Sync,
     encode: impl Fn(
         &Job,
         &mut develop::DevelopedFrame,
@@ -1958,7 +1958,7 @@ mod tests {
                 &CpuBackend,
                 Some(&shared),
                 |_| {},
-                |_| Ok((!unknown).then_some(size)),
+                |_| Ok((!unknown).then_some(raw::Probed::mosaic(size))),
                 encode_frame,
             )
             .unwrap();
@@ -2365,7 +2365,7 @@ mod tests {
                     },
                     &backend,
                     |_| {},
-                    |_| Ok((!unknown).then_some(size)),
+                    |_| Ok((!unknown).then_some(raw::Probed::mosaic(size))),
                 )
                 .unwrap();
                 assert_eq!(report.frames[0].result.is_ok(), outcome == Outcome::Success);

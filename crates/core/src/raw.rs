@@ -76,14 +76,42 @@ impl Decoded {
             Self::Rgb(frame) => frame.rgb.size(),
         }
     }
+    pub fn layout(&self) -> Layout {
+        match self {
+            Self::Cfa(_) => Layout::Mosaic,
+            Self::Rgb(_) => Layout::Rgb,
+        }
+    }
 }
-/// Probe sensor dimensions using metadata only. Unhandled layouts remain unknown
-/// and require exclusive decode admission; rawler's dummy path is not used.
-pub fn probe(path: &Path) -> Result<Option<Size>> {
+/// How a source stores its samples: one per photosite, or demosaiced
+/// linear RGB ([`Decoded::Rgb`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Mosaic,
+    Rgb,
+}
+/// Stored dimensions and layout, from metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed {
+    pub size: Size,
+    pub layout: Layout,
+}
+impl Probed {
+    pub(crate) fn mosaic(size: Size) -> Self {
+        Self {
+            size,
+            layout: Layout::Mosaic,
+        }
+    }
+}
+/// Probe stored dimensions and layout using metadata only. Unhandled layouts
+/// remain unknown and require exclusive decode admission; rawler's dummy path
+/// is not used.
+pub fn probe(path: &Path) -> Result<Option<Probed>> {
     if is_dng(path) {
         let mut file = dng_probe::open(path)?;
-        if let Ok(Some(size)) = dng_probe::probe(&mut file) {
-            return Ok(Some(size));
+        if let Ok(Some(probed)) = dng_probe::probe(&mut file) {
+            return Ok(Some(probed));
         }
         // Keep decoder sniffing and diagnostics for unusual or malformed files.
     }
@@ -147,7 +175,7 @@ pub fn shot_info(path: &Path) -> Result<ShotInfo> {
             .date_time_original
             .clone()
             .or_else(|| exif.create_date.clone()),
-        size: decoder_size(&source, decoder.as_ref())?,
+        size: decoder_size(&source, decoder.as_ref())?.map(|p| p.size),
         make: metadata.make,
         model: metadata.model,
     })
@@ -156,11 +184,11 @@ fn is_dng(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
 }
-fn decoder_size(source: &RawSource, decoder: &dyn Decoder) -> Result<Option<Size>> {
+fn decoder_size(source: &RawSource, decoder: &dyn Decoder) -> Result<Option<Probed>> {
     if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)?
-        && let Some(size) = dng_probe::ifd_size(&ifd)?
+        && let Some(probed) = dng_probe::ifd_probe(&ifd)?
     {
-        return Ok(Some(size));
+        return Ok(Some(probed));
     }
     dimensions::probe(source, decoder.format_hint())
 }

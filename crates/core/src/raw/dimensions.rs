@@ -2,6 +2,7 @@
 //! Raw selection and sensor dimension corrections follow its corresponding
 //! decoders. Preview sizes and dummy decode (which allocates sample storage)
 //! must not be used for memory admission.
+use super::{Layout, Probed};
 use crate::image::Size;
 use anyhow::{Context, Result};
 use rawler::{
@@ -18,7 +19,15 @@ use rawler::{
     tags::{TiffCommonTag as Tag, TiffTag},
 };
 
-pub(super) fn probe(source: &RawSource, format: FormatHint) -> Result<Option<Size>> {
+pub(super) fn probe(source: &RawSource, format: FormatHint) -> Result<Option<Probed>> {
+    if format == FormatHint::CR2 {
+        let tiff = GenericTiffReader::new(&mut source.reader(), 0, 0, None, &[])?;
+        return cr2_probe(source, &tiff);
+    }
+    Ok(mosaic_size(source, format)?.map(Probed::mosaic))
+}
+
+fn mosaic_size(source: &RawSource, format: FormatHint) -> Result<Option<Size>> {
     match format {
         FormatHint::CR3 => {
             let bmff = Bmff::new(source.reader())?;
@@ -34,10 +43,9 @@ pub(super) fn probe(source: &RawSource, format: FormatHint) -> Result<Option<Siz
                 .map_or(&[][..], |desc| desc.cctp.ccdts.as_slice());
             cr3_size(&moov.traks, cr3_index(records, explicit))
         }
-        FormatHint::CR2 | FormatHint::NEF | FormatHint::ARW | FormatHint::RW2 | FormatHint::ORF => {
+        FormatHint::NEF | FormatHint::ARW | FormatHint::RW2 | FormatHint::ORF => {
             let tiff = GenericTiffReader::new(&mut source.reader(), 0, 0, None, &[])?;
             match format {
-                FormatHint::CR2 => cr2_size(source, &tiff),
                 FormatHint::NEF => nef_size(&tiff),
                 FormatHint::ARW => arw_size(&tiff),
                 FormatHint::RW2 => rw2_size(&tiff),
@@ -229,7 +237,7 @@ fn raf_size(source: &RawSource) -> Result<Option<Size>> {
     }
 }
 
-fn cr2_size(source: &RawSource, tiff: &GenericTiffReader) -> Result<Option<Size>> {
+fn cr2_probe(source: &RawSource, tiff: &GenericTiffReader) -> Result<Option<Probed>> {
     let Some(raw) = tiff
         .find_first_ifd_with_tag(Tag::Cr2Id)
         .or_else(|| tiff.find_first_ifd_with_tag(Tag::CFAPattern))
@@ -243,8 +251,25 @@ fn cr2_size(source: &RawSource, tiff: &GenericTiffReader) -> Result<Option<Size>
     let jpeg = LjpegDecompressor::new(source.subview_until_eof(offset as u64)?)
         .map_err(anyhow::Error::msg)?;
     if jpeg.super_h() == 2 {
-        // Reduced sRAW contains multiple components, rejected by our loader.
-        return Ok(None);
+        // sRAW/mRAW: subsampled YCbCr that rawler converts to RGB, sized by
+        // the raw IFD's ImageWidth and ImageLength when it records them, or
+        // else by the JPEG rows of three samples per pixel, taken as
+        // landscape.
+        let size = match ifd_size(raw)? {
+            Some(size) => size,
+            None => {
+                let (width, height) = (jpeg.width() / 3, jpeg.height());
+                if width < height {
+                    Size::new(height, width)?
+                } else {
+                    Size::new(width, height)?
+                }
+            }
+        };
+        return Ok(Some(Probed {
+            size,
+            layout: Layout::Rgb,
+        }));
     }
     let Some(camera) = camera(tiff.root_ifd(), "") else {
         return Ok(None);
@@ -254,7 +279,7 @@ fn cr2_size(source: &RawSource, tiff: &GenericTiffReader) -> Result<Option<Size>
         width /= 2;
         height = height.checked_mul(2).context("CR2 height overflow")?;
     }
-    Ok(Some(Size::new(width, height)?))
+    Ok(Some(Probed::mosaic(Size::new(width, height)?)))
 }
 
 #[cfg(test)]
@@ -274,6 +299,12 @@ mod tests {
     }
     // Independent little-endian TIFF with separate preview and sensor IFDs.
     // No sample payload is needed for a metadata probe.
+    /// Every fixture here is a mosaic: its probed size.
+    fn probe(source: &RawSource, format: FormatHint) -> Result<Option<Size>> {
+        let probed = super::probe(source, format)?;
+        assert!(probed.is_none_or(|p| p.layout == Layout::Mosaic));
+        Ok(probed.map(|p| p.size))
+    }
     fn source(ifds: &[Vec<Entry>]) -> RawSource {
         let mut offsets = Vec::new();
         let mut end = 8;

@@ -421,6 +421,10 @@ How the estimate is built:
   vkraw reads the sensor dimensions from the file header before decoding, so
   several frames can queue together safely. Unrecognised layouts take the whole budget
   while decoding, then shrink their reservation once the size is known.
+- **Sources stored demosaiced are sized as RGB.** Canon sRAW/mRAW and linear
+  DNGs hold the file, the decoder's samples and three f32 planes, and need no
+  demosaic workspace. Their headers say so; a frame that turns out to be RGB
+  after decode grows its reservation to the RGB plan.
 - **Highlight memory is measured after decoding.** The `rhi` graph only covers
   clipped photosites. vkraw counts them after decoding and sizes the
   reservation to fit; an unclipped frame needs nothing extra.

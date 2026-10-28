@@ -28,7 +28,10 @@ fn dimension_probe_uses_dng_contents_without_decoding_samples() {
     std::fs::write(&path, bytes).unwrap();
     assert_eq!(
         raw::probe(&path).unwrap(),
-        Some(vkraw_core::image::Size::new(5, 5).unwrap())
+        Some(raw::Probed {
+            size: vkraw_core::image::Size::new(5, 5).unwrap(),
+            layout: raw::Layout::Mosaic,
+        })
     );
     assert!(raw::load(&path).is_err());
 }
@@ -37,7 +40,7 @@ fn decode_dng_preserves_linear_samples_and_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("synthetic.DNG");
     std::fs::write(&path, fixture()).unwrap();
-    let size = raw::probe(&path).unwrap().unwrap();
+    let size = raw::probe(&path).unwrap().unwrap().size;
     assert_eq!((size.width, size.height), (5, 5));
     // Sensor layout: the recorded orientation is ignored.
     let frame = sensor_layout(&path);
