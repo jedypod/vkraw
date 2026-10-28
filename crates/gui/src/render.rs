@@ -167,7 +167,9 @@ fn lut_texture(size: u32) -> wgpu::TextureDescriptor<'static> {
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D3,
-        format: wgpu::TextureFormat::Rgba32Float,
+        // Half floats: within a quarter of a 10-bit code below 1, and half the
+        // memory of f32 (128 MiB instead of 256 MiB for a 256³ LUT).
+        format: wgpu::TextureFormat::Rgba16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     }
@@ -183,10 +185,13 @@ fn lut_resources(device: &wgpu::Device, queue: &wgpu::Queue, lut: &ViewerLut) ->
         .cube
         .as_ref()
         .expect("a viewer LUT has a cube");
-    let texels: Vec<[f32; 4]> = cube
+    // Saturated to the finite half range: an infinite corner times a zero weight
+    // would make the interpolation NaN.
+    let half = |v: f32| half::f16::from_f32(v.clamp(-65504., 65504.)).to_bits();
+    let texels: Vec<[u16; 4]> = cube
         .table()
         .iter()
-        .map(|&[r, g, b]| [r, g, b, 1.])
+        .map(|&[r, g, b]| [half(r), half(g), half(b), half(1.)])
         .collect();
     let texture = device.create_texture_with_data(
         queue,
