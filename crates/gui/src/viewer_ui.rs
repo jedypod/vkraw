@@ -338,9 +338,11 @@ pub fn window_input(ctx: &egui::Context, s: &mut ViewerShared) {
         s.geometry = geometry;
     }
     if !drops.is_empty() {
-        // Imported into the queue; the displayed frame does not change.
+        // Imported into the queue (the displayed frame does not change), or a LUT.
+        if !drops.iter().all(|p| vkraw_app::settings::is_cube(p)) {
+            s.import_note = Some("Adding dropped items to the queue…".into());
+        }
         s.drops.extend(drops);
-        s.import_note = Some("Adding dropped items to the queue…".into());
     }
 }
 /// While files are dragged over the native floating window.
@@ -355,7 +357,7 @@ pub fn drop_overlay(ctx: &egui::Context) {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Drop to add to the queue (the viewer keeps its frame)",
+            "Drop to add to the queue (the viewer keeps its frame), or a .cube LUT",
             egui::FontId::proportional(20.),
             Color32::WHITE,
         );

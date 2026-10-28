@@ -974,7 +974,7 @@ impl VKrawApp {
             }
         }
         if !drops.is_empty() {
-            self.import(ctx, drops, ImportSource::ViewerDrop);
+            self.drop_paths(ctx, drops, ImportSource::ViewerDrop);
         }
     }
 
@@ -1131,6 +1131,53 @@ impl VKrawApp {
             viewer.sync_display_text();
         }
     }
+    /// Files dropped on a window: one `.cube` loads the movie LUT, the rest are imported.
+    pub(crate) fn drop_paths(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        source: ImportSource,
+    ) {
+        let (luts, rest): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|p| vkraw_app::settings::is_cube(p));
+        match luts.as_slice() {
+            [] => {}
+            [lut] => self.load_dropped_lut(lut.clone()),
+            _ => self.info(
+                Level::Error,
+                format!(
+                    "Drop one LUT at a time; {} .cube files were dropped",
+                    luts.len()
+                ),
+            ),
+        }
+        if !rest.is_empty() {
+            self.import(ctx, rest, source);
+        }
+    }
+    fn load_dropped_lut(&mut self, lut: PathBuf) {
+        if self.settings.cfa().is_some() {
+            self.info(
+                Level::Error,
+                "LUTs apply to ProRes movies of developed frames; turn off CFA export first",
+            );
+            return;
+        }
+        if !self.settings.movie() {
+            crate::settings_ui::set(
+                self,
+                "format",
+                vkraw_app::schema::Value::Choice(vkraw_app::settings::Format::ProRes.id().into()),
+            );
+            self.info(
+                Level::Info,
+                "Export format switched to ProRes: LUTs apply to ProRes movies",
+            );
+        }
+        self.info(Level::Info, format!("LUT {}", lut.display()));
+        self.set_lut(Some(lut));
+    }
     /// Load or clear the movie LUT.
     pub(crate) fn set_lut(&mut self, lut: Option<PathBuf>) {
         crate::settings_ui::set(self, "lut", vkraw_app::schema::Value::Path(lut));
@@ -1274,7 +1321,7 @@ impl eframe::App for VKrawApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.import(ctx, dropped, ImportSource::Paths);
+            self.drop_paths(ctx, dropped, ImportSource::Paths);
         }
 
         self.status_strip(ctx);
@@ -1928,7 +1975,7 @@ impl VKrawApp {
         painter.text(
             screen.center(),
             egui::Align2::CENTER_CENTER,
-            "Drop RAW files or folders to add them to the queue",
+            "Drop RAW files or folders to add them to the queue, or a .cube LUT",
             egui::FontId::proportional(22.),
             egui::Color32::WHITE,
         );
