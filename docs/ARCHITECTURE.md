@@ -605,6 +605,21 @@ flowchart TB
   `encoder-blocks` and `encoder-lanes`) and decoded camera EXIF (`exif/…`) are
   stored in the file, so you can tell later exactly how a frame was made.
 
+## Writing a ProRes movie
+
+- **One scheduler, another encoder.** The scheduler takes any encoder output and
+  a finalize step on its publishing thread. EXR output encodes a pending file
+  and finalizes by publishing it; a movie run encodes each developed frame to
+  a ProRes packet on the encoder lanes (curve table, optional `.cube` LUT,
+  video-range YCbCr) and finalizes by appending it to the movie.
+- **Streaming QuickTime.** Packets are appended to a 64-bit `mdat` in the order
+  frames finish; each frame is its own chunk, so the sample table written at
+  the end lists them in frame order wherever they landed. Only offsets and
+  sizes stay in memory. Gaps and failed frames get black packets before the
+  table is written, and the movie is published atomically like an EXR.
+- **Memory.** Planning reserves the YCbCr planes and packet per pixel
+  (`codec_bytes_per_pixel`) on top of the developed frame.
+
 ---
 
 ## The GUI viewer

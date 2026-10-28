@@ -364,6 +364,39 @@ When camera calibration is unavailable, native export still works and those
 unavailable attributes are omitted. RGB output with known primaries also carries
 standard EXR chromaticities.
 
+## ProRes movies of image sequences
+
+`--format prores` (or **Format → ProRes QuickTime** in the GUI) writes one
+QuickTime movie per detected image sequence instead of one EXR per frame. Frames
+outside every sequence are skipped with a note. A movie is named after the
+sequence prefix without trailing separators (`A002_998_000001.dng`… →
+`A002_998.mov`, or the folder name for frames named by number alone) and goes
+where the sequence's EXRs would. Existing movies are kept unless `-O` is given.
+
+- `--colorspace` chooses the camera log encoding: its gamut replaces the output
+  gamut and its curve encodes scene-linear values. `acescct`, `acescc`,
+  `egamut-tlog`, `egamut2-tlog` (default), `egamut2-tloge`, `dwg-di`,
+  `awg3-logc3`, `awg4-logc4`, `sgamut3-slog3`, `sgamut3cine-slog3`,
+  `rwg-log3g10`, `cgamut-clog2`, `cgamut-clog3`, `vgamut-vlog`, `fgamut-flog`,
+  `fgamut-flog2`, `rec2020-nlog`, `dgamut-dlog`, `bmdwg5-film5`. Curves and
+  primaries follow mucolor and the vendor documents it cites.
+- `--prores-profile` `proxy`, `lt`, `standard`, `hq` (default; 10-bit 4:2:2)
+  or `4444`, `4444xq` (12-bit 4:4:4). Video-range YCbCr, BT.709 matrix.
+- `--fps` 24 by default; `23.976`, `29.97` and other NTSC rates, or ratios such
+  as `24000/1001`, are stored exactly.
+- `--lut look.cube` applies a 3D `.cube` LUT (DOMAIN_MIN/MAX supported, 1D LUTs
+  rejected) to the log codes with tetrahedral interpolation, making the movie
+  display-referred. `--lut-output` tags it `rec709` (default), `srgb`,
+  `display-p3`, `rec2100-pq`, `rec2100-hlg` (both coded with the BT.2020
+  matrix) or `unspecified`. Without a LUT, movies are tagged unspecified
+  primaries and transfer. In the GUI, drop a `.cube` file on the window to
+  load it; the viewer then shows the LUT instead of the tonescale.
+
+Frames develop in parallel as for EXR and are appended to the movie as they
+finish; nothing but the movie's sample table is held in memory. Numbering gaps
+and frames that fail are written black so the movie keeps the sequence's
+timing; failures are still reported and make the run fail.
+
 ## Bayer export and EXR settings
 
 `--cfa N` exports the CFA as an RGB EXR instead of demosaicing: each sensor site
