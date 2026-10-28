@@ -2038,4 +2038,10 @@ fn number_fields_round_for_display_and_omit_units() {
     ]
     .map(|label| y(&h, label));
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    // Prevent descent, a checkbox, comes first.
+    let descent = h
+        .get_by_role_and_label(Role::CheckBox, "RHI prevent descent")
+        .rect()
+        .top();
+    assert!(descent < order[0], "{descent} {order:?}");
 }

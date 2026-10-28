@@ -35,12 +35,18 @@ needed; no sparse RGB conversion, WB pass, dilated mask or padded processing can
    residuals and return the best finite iterate when capped; reaching the budget
    is not an error.
 5. Predict `m*max(q,0)` and blend with the measured photosite via
-   `raw + smoothstep(threshold*clip,clip,raw)*max(prediction-raw,0)`. Samples
-   at/below the threshold remain bit-identical, and a repaired sample is never
-   lower than its measurement: a clipped sample only underestimates the scene.
-   Without this bound, a prediction below the clip (MIN and ratio donors taken
-   across a sharp color edge) darkened clip edges into a Bayer-aliased dashed
-   line; slightly softer clip edges are the accepted trade-off.
+   `raw + smoothstep(threshold*clip,clip,raw)*(prediction-raw)`. Samples
+   at/below the threshold remain bit-identical. Prevent descent
+   (`--rhi-prevent-descent`, default off; advanced) blends
+   `max(prediction-raw,0)` instead, so a repaired sample is never lower than
+   its measurement: a clipped sample only underestimates the scene. Without
+   that bound, a prediction below the clip (MIN and ratio donors taken across
+   a sharp color edge) can darken clip edges into a Bayer-aliased dashed line.
+   With it, a prediction just below the clip in a smooth gradient holds a flat
+   shelf at the clip, seen as a ring with a kink at each end: a harmonic ratio
+   cannot follow a colour that keeps changing toward a light, and distant
+   donors pull it lower (the sky around a setting sun). The shelf is the more
+   common problem, so the bound is off by default.
 6. Neutralize (`--rhi-neutralize`, default 0, off; advanced). A clip records
    raw white, which white balance turns into the gains' colour (magenta on
    most cameras); donors beside a clip often carry it too (clipped taps in
@@ -159,10 +165,10 @@ Library callers set `DevelopOptions.highlight` to
 `Arc::new(Rhi { settings })` (`rhi::Settings`); `highlight::lookup`
 returns registered methods with default settings. Methods record their own
 settings in EXR metadata under the same names as their `--rhi-*` options
-(`rhi-extrapolate`, `rhi-threshold`, `rhi-neutralize`, `rhi-iterations`,
-`rhi-tolerance`, `rhi-color-spread`). Extrapolate, threshold, neutralize,
-iteration cap, tolerance and colour spread are exposed RHI controls, in that
-order; extrapolate and threshold are shown by default, the rest are advanced.
+(`rhi-extrapolate`, `rhi-threshold`, `rhi-prevent-descent`,
+`rhi-color-spread`, `rhi-neutralize`, `rhi-iterations`, `rhi-tolerance`).
+Extrapolate, threshold, prevent descent, colour spread, neutralize, iteration
+cap and tolerance are exposed RHI controls, in that order; extrapolate and threshold are shown by default, the rest are advanced.
 The edge floor (0.003), per-region start and exact region size (256) are fixed. Median, dilation, donor rejection, interior attraction,
 independent-green and edge-aware MIN paths are intentionally absent (edge-gated
 MIN interpolation was prototyped and rejected after photographic testing).
@@ -264,7 +270,7 @@ The 6x6 Fujifilm tile (8 red, 20 green, 8 blue) has no aligned phase lattices,
 and its same-colour neighbourhoods are irregular and not point-symmetric. The
 model is otherwise Bayer's: frozen MIN, fixed-donor ratio solve, guide
 conductance, exact small regions and capped multigrid-PCG, tone dome and the
-never-lower blend, with the same settings and defaults.
+blend (with optional prevent descent), with the same settings and defaults.
 
 - **MIN.** Per colour, the normalized 3x3 tent average of that colour's
   samples (weights 1 at the site, 1/2 axial, 1/4 diagonal), then

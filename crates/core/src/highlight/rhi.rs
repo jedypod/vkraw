@@ -9,10 +9,12 @@
 //! own donor contacts, so it is not pulled toward other highlights' colors;
 //! regions of at most [`EXACT_MAX`] unknowns are solved exactly instead. No
 //! donor bias, mask dilation or MIN median is present: those experiments
-//! altered useful color or suppressed detail. A repaired photosite
-//! never goes below its measurement: a clipped sample only underestimates the
-//! scene, and predictions below it (from MIN or ratio donors across a sharp
-//! color edge) darkened clip edges into a Bayer-aliased line.
+//! altered useful color or suppressed detail. Prevent descent (off by
+//! default) keeps a repaired photosite at or above its measurement: a clipped
+//! sample only underestimates the scene, and predictions below it (from MIN
+//! or ratio donors across a sharp color edge) can darken clip edges into a
+//! Bayer-aliased line. But where a smooth gradient's prediction dips just
+//! below the clip, that bound holds a flat shelf at the clip instead.
 //!
 //! X-Trans sensors use the same model with their own MIN, graph and lattice
 //! coordinates, a tile notch on MIN and a measured saturation plateau for the
@@ -44,6 +46,10 @@ pub struct Settings {
     /// clip color (clip times white-balance gains, magenta on most cameras)
     /// are moved toward neutral after the solve; 0 is off. See [`Tint`].
     pub neutralize: f32,
+    /// Prevent descent: a repaired sample never goes below its measurement.
+    /// Off follows a prediction below a clipped sample, avoiding a flat
+    /// shelf at the clip in smooth gradients; on protects sharp color edges.
+    pub prevent_descent: bool,
     /// Extrapolation (tone dome) peak in stops above the clip; 0 disables. In cores where
     /// MIN itself is clipped, MIN's outward slope continues inward instead of
     /// a flat plateau; each core keeps that natural shape, scaled down as a
@@ -57,6 +63,7 @@ impl Settings {
         guide_sigma: 0.1,
         threshold: 0.95,
         neutralize: 0.,
+        prevent_descent: false,
         dome_peak: 0.,
     };
     pub fn validate(self) -> Result<()> {
@@ -136,7 +143,7 @@ const MIN_EXIT_TIME: f32 = 1e-9;
 const GUIDE_SCALE: f32 = 0.1;
 /// Lattice step: every neighbor of a repair vertex lies within two pixels.
 const REACH: usize = 2;
-static SETTINGS: [crate::backend::Setting; 6] = {
+static SETTINGS: [crate::backend::Setting; 7] = {
     use crate::backend::{Setting, SettingKind};
     [
         Setting {
@@ -166,6 +173,15 @@ static SETTINGS: [crate::backend::Setting; 6] = {
             default: 0.95,
             unit: "",
             slider: Some((0.5, 1.)),
+        },
+        Setting {
+            id: "prevent-descent",
+            label: "Prevent descent",
+            help: "Repaired values never go below what the photosite recorded. A clipped photosite only underestimates the scene, so this keeps reconstruction from darkening clip edges where colors change sharply. In smooth gradients, such as sky around the sun, it can instead hold a flat ring at the clip where reconstruction dips below the recorded value. Off follows the reconstruction there.",
+            kind: SettingKind::Bool,
+            default: 0.,
+            unit: "",
+            slider: None,
         },
         Setting {
             id: "color-spread",
@@ -241,6 +257,7 @@ impl HighlightReconstruction for Rhi {
         vec![
             crate::backend::widen(s.dome_peak),
             crate::backend::widen(s.threshold),
+            f64::from(u8::from(s.prevent_descent)),
             crate::backend::widen(s.guide_sigma),
             crate::backend::widen(s.neutralize),
             s.max_iterations as f64,
@@ -252,10 +269,11 @@ impl HighlightReconstruction for Rhi {
         let settings = Settings {
             dome_peak: values[0] as f32,
             threshold: values[1] as f32,
-            guide_sigma: values[2] as f32,
-            neutralize: values[3] as f32,
-            max_iterations: values[4] as usize,
-            tolerance: values[5],
+            prevent_descent: values[2] != 0.,
+            guide_sigma: values[3] as f32,
+            neutralize: values[4] as f32,
+            max_iterations: values[5] as usize,
+            tolerance: values[6],
         };
         settings.validate()?;
         Ok(std::sync::Arc::new(Rhi { settings }))
@@ -313,6 +331,10 @@ impl HighlightReconstruction for Rhi {
             (
                 "rhi-neutralize".into(),
                 self.settings.neutralize.to_string(),
+            ),
+            (
+                "rhi-prevent-descent".into(),
+                self.settings.prevent_descent.to_string(),
             ),
             (
                 "rhi-extrapolate".into(),
@@ -1002,6 +1024,7 @@ fn restore(
                 &ratios,
                 thresholds,
                 highs,
+                settings.prevent_descent,
             )?;
             let raw = image.plane.data_mut();
             for &(p, v, blend) in &repaired {
@@ -1037,6 +1060,7 @@ fn restore(
 }
 
 /// Each solved photosite's storage index, repaired value and blend weight.
+#[allow(clippy::too_many_arguments)]
 fn repair(
     view: &View<'_>,
     minimum: &Minimum,
@@ -1045,6 +1069,7 @@ fn repair(
     ratios: &[f32],
     thresholds: [f32; 3],
     ceilings: [f32; 3],
+    prevent_descent: bool,
 ) -> Result<Vec<(usize, f32, f32)>> {
     ensure!(
         ratios.len() == field.pixels.len(),
@@ -1067,8 +1092,14 @@ fn repair(
             let prediction = q.max(0.) * m;
             let t = ((measured - low) / (high - low)).clamp(0., 1.);
             let blend = t * t * (3. - 2. * t);
-            // Lower bound: raise a sample, never lower it.
-            (p, measured + blend * (prediction - measured).max(0.), blend)
+            // Prevent descent: raise a sample, never lower it.
+            let change = prediction - measured;
+            let change = if prevent_descent {
+                change.max(0.)
+            } else {
+                change
+            };
+            (p, measured + blend * change, blend)
         })
         .collect();
     ensure!(
@@ -2304,11 +2335,13 @@ mod tests {
             // Odd and even sizes; lights touch every border.
             let size = Size::new(150 + i % 2, 101 + (i / 6) % 2).unwrap();
             let image = lights(size, layout);
-            // With the dome, which also runs on X-Trans.
+            // With the dome, which also runs on X-Trans; prevent descent
+            // makes every repaired sample at least its measurement.
             let out = develop(
                 &image,
                 Settings {
                     dome_peak: 1.,
+                    prevent_descent: true,
                     ..Settings::DEFAULT
                 },
             );
@@ -2351,9 +2384,16 @@ mod tests {
         for layout in xtrans_layouts().into_iter().step_by(5) {
             for (w, h) in [(6, 6), (7, 9), (13, 11), (19, 23), (40, 7)] {
                 let image = lights(Size::new(w, h).unwrap(), layout);
-                let out = develop(&image, Settings::DEFAULT);
-                for (a, b) in image.samples().iter().zip(&out) {
-                    assert!(b.is_finite() && b >= a, "{w}x{h}");
+                for prevent_descent in [false, true] {
+                    let settings = Settings {
+                        prevent_descent,
+                        ..Settings::DEFAULT
+                    };
+                    let out = develop(&image, settings);
+                    for (a, b) in image.samples().iter().zip(&out) {
+                        assert!(b.is_finite(), "{w}x{h}");
+                        assert!(!prevent_descent || b >= a, "{w}x{h}");
+                    }
                 }
             }
         }

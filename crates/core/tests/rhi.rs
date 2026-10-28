@@ -176,6 +176,7 @@ fn a_lower_threshold_repairs_ratios_that_converge_below_the_clip() {
             settings: Settings {
                 threshold,
                 dome_peak: 0.,
+                prevent_descent: true,
                 ..Settings::DEFAULT
             },
         }

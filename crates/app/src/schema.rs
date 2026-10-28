@@ -1214,6 +1214,7 @@ mod tests {
             "highlight.rhi.color-spread",
             "highlight.rhi.threshold",
             "highlight.rhi.neutralize",
+            "highlight.rhi.prevent-descent",
             "highlight.rhi.extrapolate",
             "highlight.gainmatch.luminance-threshold",
             "highlight.gainmatch.chrominance-threshold",

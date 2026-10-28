@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(e.exr.compression, ExrCompression::Zips);
         assert!(!e.exr.overwrite);
         assert_eq!(e.memory_policy, MemoryPolicy::Auto);
-        assert_eq!(e.develop.highlight.setting_values()[4..6], [10., 0.001]);
+        assert_eq!(e.develop.highlight.setting_values()[5..7], [10., 0.001]);
         assert_eq!(e.develop.algorithm.setting_values(), [1.]);
         assert_eq!(
             e.develop.algorithm.post_filter(),

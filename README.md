@@ -297,6 +297,12 @@ highlights: a clip records raw white, which white balance turns into a tint
 reconstruction, repaired colours within that chrominance distance of the tint
 move toward neutral; 0.5 to 1 removes it on typical frames. It also
 neutralizes genuinely magenta clipped light.
+`--rhi-prevent-descent` (default off) keeps every repaired value at or above
+what the photosite recorded: a clipped photosite only underestimates the
+scene, so this protects clip edges where colours change sharply. In smooth
+gradients, such as sky around the sun, it can hold a flat ring at the clip
+where reconstruction dips below the recorded value, so by default the
+reconstruction is followed there.
 Each clipped region's solve starts at its own donor mean and regions of at most
 256 unknowns are solved exactly. `--rhi-extrapolate STOPS`
 optionally continues the highlight gradient upward into areas where every

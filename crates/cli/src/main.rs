@@ -112,6 +112,11 @@ struct Cli {
     #[arg(long, conflicts_with = "cfa", help_heading = "Color",
         help = help_with_default("highlight.rhi.neutralize"))]
     rhi_neutralize: Option<f64>,
+    #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        conflicts_with = "cfa", help_heading = "Color",
+        help = help_with_default("highlight.rhi.prevent-descent"))]
+    rhi_prevent_descent: Option<bool>,
     #[arg(long, value_name = "STOPS", conflicts_with = "cfa", help_heading = "Color",
         help = help_with_default("highlight.rhi.extrapolate"))]
     rhi_extrapolate: Option<f64>,
@@ -180,6 +185,7 @@ fn help_with_default(id: &str) -> String {
         Value::Integer(Some(n)) => n.to_string(),
         Value::Float(v) => v.to_string(),
         Value::Choice(c) => c.clone(),
+        Value::Bool(b) => b.to_string(),
         other => format!("{other:?}"),
     };
     format!("{} [default: {default}]", d.help)
@@ -398,6 +404,10 @@ fn settings(c: &Cli) -> Result<Settings> {
         (
             "highlight.rhi.neutralize",
             c.rhi_neutralize.map(Value::Float),
+        ),
+        (
+            "highlight.rhi.prevent-descent",
+            c.rhi_prevent_descent.map(Value::Bool),
         ),
         (
             "highlight.rhi.extrapolate",
@@ -939,6 +949,7 @@ mod tests {
                 "rhi_color_spread" => "highlight.rhi.color-spread",
                 "rhi_threshold" => "highlight.rhi.threshold",
                 "rhi_neutralize" => "highlight.rhi.neutralize",
+                "rhi_prevent_descent" => "highlight.rhi.prevent-descent",
                 "rhi_extrapolate" => "highlight.rhi.extrapolate",
                 other => &other.replace('_', "-"),
             };
@@ -1220,11 +1231,11 @@ mod tests {
     #[test]
     fn rhi_defaults_budgets_and_method_specific_validation() {
         let rhi = |args: &[&str]| resolve(args).map(|e| e.develop.highlight.setting_values());
-        // extrapolate, threshold, color spread, neutralize, iterations,
-        // tolerance
+        // extrapolate, threshold, prevent descent, color spread, neutralize,
+        // iterations, tolerance
         assert_eq!(
             rhi(&["vkraw", "test.dng"]).unwrap(),
-            [0., 0.95, 0.1, 0., 10., 0.001]
+            [0., 0.95, 0., 0.1, 0., 10., 0.001]
         );
         assert_eq!(
             rhi(&[
@@ -1239,10 +1250,12 @@ mod tests {
                 "0.75",
                 "--rhi-neutralize",
                 "0.4",
+                "--rhi-prevent-descent",
+                "true",
                 "test.dng",
             ])
             .unwrap(),
-            [0., 0.75, 0.25, 0.4, 24., 0.001]
+            [0., 0.75, 1., 0.25, 0.4, 24., 0.001]
         );
         assert_eq!(
             rhi(&["vkraw", "-h", "off", "--rhi-iterations", "8", "test.dng"]).unwrap_err(),
