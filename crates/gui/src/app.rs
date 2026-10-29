@@ -542,6 +542,31 @@ impl VKrawApp {
     }
     /// Export the selected frames, with every frame below a selected folder,
     /// in queue order.
+    /// The output pane's main action: export every queued frame.
+    pub fn render_queue_button(&mut self, ui: &mut egui::Ui) {
+        let blocker = self.submit_blocker();
+        let no_output = self.output_directory.is_none();
+        let tip = match (&blocker, no_output) {
+            (Some(b), _) => format!("Unavailable: {b}"),
+            (_, true) => "Choose an output folder first".into(),
+            _ => format!(
+                "Export all {} queued frames, including rows hidden by filters or collapsed folders. Right-click selected rows to render only those.",
+                self.queue.len()
+            ),
+        };
+        let button = egui::Button::new(egui::RichText::new("▶ Render queue").strong());
+        if ui
+            .add_enabled_ui(blocker.is_none() && !no_output, |ui| {
+                ui.add_sized([ui.available_width(), 28.], button)
+            })
+            .inner
+            .on_hover_text(&tip)
+            .on_disabled_hover_text(&tip)
+            .clicked()
+        {
+            self.process_queue();
+        }
+    }
     pub fn render_selection(&mut self) {
         let frames = self.queue_view.selected_frames(&self.queue);
         self.submit(RunKind::Selection, frames);
@@ -873,12 +898,12 @@ impl VKrawApp {
             .unwrap_or(first);
         self.queue_view.navigate(&self.queue, frame);
     }
-    /// Whether queued sequences are shown where their outputs go, outside
-    /// their source folder: movies take their folder's place, and frames do
-    /// when the name template leaves the folder.
+    /// Whether queued file sequences are shown outside their source folder,
+    /// where their outputs go: a movie takes the folder's place, and so do
+    /// frames named without a folder of their own.
     pub fn lift_sequences(&self) -> bool {
         self.settings.movie()
-            || Template::parse(&self.settings.sequence_name).is_ok_and(|t| !t.keeps_folder())
+            || Template::parse(&self.settings.sequence_name).is_ok_and(|t| !t.has_folder())
     }
     fn view_target(&self, frame: FrameId) -> Option<ViewTarget> {
         let f = self.queue.frame(frame)?;
@@ -1505,44 +1530,6 @@ impl VKrawApp {
                 ui.separator();
                 let blocker = self.submit_blocker();
                 let no_output = self.output_directory.is_none();
-                let selected = self.queue_view.selected_count(&self.queue);
-                let render_tip = match (&blocker, selected, no_output) {
-                    (Some(b), _, _) => format!("Unavailable: {b}"),
-                    (_, 0, _) => "Select frames or folders in the queue".into(),
-                    (_, _, true) => "Choose an output folder first (Output settings)".into(),
-                    (_, 1, _) => "Export the selected frame".into(),
-                    (_, n, _) => format!("Export the {n} selected frames, including every frame in selected folders"),
-                };
-                if ui
-                    .add_enabled(
-                        blocker.is_none() && selected > 0 && !no_output,
-                        egui::Button::new("▶ Render selection"),
-                    )
-                    .on_hover_text(&render_tip)
-                    .on_disabled_hover_text(render_tip)
-                    .clicked()
-                {
-                    self.render_selection();
-                }
-                let process_tip = match (&blocker, no_output) {
-                    (Some(b), _) => format!("Unavailable: {b}"),
-                    (_, true) => "Choose an output folder first (Output settings)".into(),
-                    _ => format!(
-                        "Export all {} queued frames, including rows hidden by filters or collapsed folders",
-                        self.queue.len()
-                    ),
-                };
-                if ui
-                    .add_enabled(
-                        blocker.is_none() && !no_output,
-                        egui::Button::new("⏩ Process queue"),
-                    )
-                    .on_hover_text(&process_tip)
-                    .on_disabled_hover_text(&process_tip)
-                    .clicked()
-                {
-                    self.process_queue();
-                }
                 let retry = self.queue.frames().filter(|f| retryable(&f.status)).count();
                 if ui
                     .add_enabled(

@@ -206,13 +206,15 @@ fn sequence_detection_renames_frames_and_bypass_keeps_names_with_identical_pixel
             enabled,
             "{stderr}"
         );
+        // A detected sequence takes its folder's place, named after it.
+        let folder = if enabled { "clip" } else { "take" };
         for name in if enabled { renamed } else { names } {
-            assert!(output.join("take").join(format!("{name}.exr")).is_file());
+            assert!(output.join(folder).join(format!("{name}.exr")).is_file());
         }
     }
     for (name, renamed) in names.iter().zip(renamed) {
         assert_eq!(
-            read(&d.path().join(format!("enabled/take/{renamed}.exr"))),
+            read(&d.path().join(format!("enabled/clip/{renamed}.exr"))),
             read(&d.path().join(format!("disabled/take/{name}.exr")))
         );
     }

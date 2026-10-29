@@ -194,9 +194,9 @@ fn a_clip_expands_to_numbered_frames_and_its_chunks_are_not_inputs() {
     assert_eq!(
         outputs,
         [
-            "shoot/A001.01001.exr",
-            "shoot/A001.01002.exr",
-            "shoot/A001.01003.exr",
+            "shoot/A001/A001.01001.exr",
+            "shoot/A001/A001.01002.exr",
+            "shoot/A001/A001.01003.exr",
             "shoot/still.exr"
         ]
         .map(PathBuf::from)

@@ -600,10 +600,10 @@ fn failed_frames_warn_and_a_serial_batch_continues_to_later_valid_frames() {
         log.contains("warning:") && log.contains("frame1.DNG") && log.contains("1 frame errors"),
         "{log}"
     );
-    // The frames form a sequence, named by the default template.
-    assert!(!output.join("raw/frame.00001.exr").exists());
+    // The frames form a sequence, which takes raw/'s place as frame/.
+    assert!(!output.join("frame/frame.00001.exr").exists());
     for frame in ["frame.00002.exr", "frame.00003.exr"] {
-        exr::prelude::read_first_flat_layer_from_file(output.join("raw").join(frame)).unwrap();
+        exr::prelude::read_first_flat_layer_from_file(output.join("frame").join(frame)).unwrap();
     }
 }
 
@@ -994,7 +994,7 @@ fn a_clip_converts_every_frame_to_numbered_exrs() {
     let result = run_ok(&[arg(&shoot), "-o", arg(&out), "--backend", "cpu"]);
     for n in 1001..=1003 {
         assert!(
-            out.join(format!("shoot/A001.{n:05}.exr")).is_file(),
+            out.join(format!("shoot/A001/A001.{n:05}.exr")).is_file(),
             "{}",
             stderr(&result)
         );
@@ -1012,7 +1012,7 @@ fn sequence_names_and_clip_movies_follow_their_settings() {
         "-o",
         arg(&out),
         "--sequence-name",
-        "{dir}/{width}x{height}/{name}_####.exr",
+        "{width}x{height}/{name}_####.exr",
         "--start-frame",
         "1",
         "--backend",

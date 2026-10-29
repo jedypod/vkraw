@@ -75,6 +75,8 @@ impl Group {
                 | Self::WhiteBalance
                 | Self::Gamut
                 | Self::Cfa
+                // The output format, with the output gamut or colorspace.
+                | Self::Exr
         )
     }
 }

@@ -432,11 +432,14 @@ impl Queue {
     }
 
     /// The presentation tree, keeping ancestors of matching frames. With
-    /// `lift_sequences`, set when the output name template leaves the source
-    /// folder, sequence frames sit where their outputs go: in their folder's
-    /// parent, or with the loose files at the top level.
+    /// `lift_sequences`, set when file sequences' outputs replace their
+    /// folder, their frames sit where their outputs go: in their folder's
+    /// parent, or with the loose files at the top level. A clip's outputs stay
+    /// in its folder.
     pub fn tree(&self, filter: &Filter, lift_sequences: bool) -> Vec<Node> {
-        let flattened = |frame: &Frame| lift_sequences && self.sequence_for(frame.id).is_some();
+        let flattened = |frame: &Frame| {
+            lift_sequences && frame.source.index.is_none() && self.sequence_for(frame.id).is_some()
+        };
         let mut by_root: BTreeMap<Option<RootId>, Vec<&Frame>> = BTreeMap::new();
         for frame in self.frames.values() {
             let root = frame.root.and_then(|r| self.root(r));

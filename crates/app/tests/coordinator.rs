@@ -239,9 +239,9 @@ fn a_submission_keeps_its_captured_settings_while_the_preview_uses_edits() {
             .processing
             .contains(&("white-balance".into(), "kelvin".into()))
     );
-    // f0..f3 form a sequence, named by the default template.
+    // f0..f3 form a sequence that takes shoot/'s place as f/.
     for i in 0..names.len() {
-        let (_, _, attributes) = read_exr(&out.join(format!("shoot/f.{i:05}.exr")));
+        let (_, _, attributes) = read_exr(&out.join(format!("f/f.{i:05}.exr")));
         assert_eq!(attribute(&attributes, "vkraw/white-balance"), "None");
     }
 }
@@ -307,8 +307,8 @@ fn skipped_and_cancelled_frames_reach_honest_terminal_counts() {
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let (queue, ids) = shoot(d.path(), &names);
     let out = d.path().join("out");
-    std::fs::create_dir_all(out.join("shoot")).unwrap();
-    std::fs::write(out.join("shoot/f.00000.exr"), b"existing").unwrap();
+    std::fs::create_dir_all(out.join("f")).unwrap();
+    std::fs::write(out.join("f/f.00000.exr"), b"existing").unwrap();
     let h = Harness::new();
     let mut s = settings();
     s.parallel = 1;
@@ -348,7 +348,7 @@ fn skipped_and_cancelled_frames_reach_honest_terminal_counts() {
         .count();
     assert_eq!(files(&out).len(), written + 1);
     assert_eq!(
-        std::fs::read(out.join("shoot/f.00000.exr")).unwrap(),
+        std::fs::read(out.join("f/f.00000.exr")).unwrap(),
         b"existing"
     );
     assert!(

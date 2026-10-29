@@ -191,6 +191,9 @@ impl SettingsView {
                 .filter(|d| d.group == group && !d.hidden)
                 .collect()
         };
+        egui::TopBottomPanel::bottom("render-queue")
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
+            .show_inside(ui, |ui| app.render_queue_button(ui));
         scroll_area(egui::ScrollArea::vertical())
             .id_salt("output-settings")
             .auto_shrink(false)
@@ -201,11 +204,14 @@ impl SettingsView {
                     control(app, ui, d);
                 }
                 plan(app, ui);
-                // The file format, then the chosen format's own settings.
+                // The file format, then the chosen format's own settings:
+                // EXR's output gamut, or ProRes's colorspace in its place.
                 let mut format = members(Group::Exr);
                 if app.settings.movie() {
                     format.retain(|d| d.id == "format");
                     format.extend(members(Group::ProRes));
+                } else {
+                    format.extend(members(Group::Gamut));
                 }
                 section(app, ui, Group::Exr, "Format", format, "", &descriptors);
                 let performance = members(Group::Performance);
@@ -222,7 +228,13 @@ impl SettingsView {
     }
 }
 /// Groups shown with the output settings rather than the process settings.
-const OUTPUT_GROUPS: [Group; 4] = [Group::Output, Group::Exr, Group::ProRes, Group::Performance];
+const OUTPUT_GROUPS: [Group; 5] = [
+    Group::Output,
+    Group::Exr,
+    Group::Gamut,
+    Group::ProRes,
+    Group::Performance,
+];
 /// A collapsible group of settings, with its advanced settings behind a
 /// toggle (shown while searching) and a reset.
 fn section(
@@ -351,7 +363,8 @@ fn sequence_name_example(ui: &mut Ui, template: &str, start: Option<u64>) {
         frame: start.unwrap_or(CLIP_START),
     });
     ui.label(
-        RichText::new(format!("shoot/A001.MLV writes {}", name.display()))
+        // A clip's outputs are placed beside it, in its folder.
+        RichText::new(format!("shoot/A001.MLV writes shoot/{}", name.display()))
             .small()
             .weak(),
     );

@@ -86,6 +86,13 @@ fn until(h: &mut Harness<'static, VKrawApp>, what: &str, done: impl Fn(&VKrawApp
     }
     h.step();
 }
+/// Render the selection from the context menu of the selected row `row`.
+fn render_selected(h: &mut Harness<'static, VKrawApp>, row: &str) {
+    h.get_by_label(row).click_secondary();
+    h.step();
+    h.get_by_label_contains("selected frames").click_accesskit();
+    h.step();
+}
 fn shoot(dir: &Path, n: usize) -> PathBuf {
     let root = dir.join("shoot");
     std::fs::create_dir_all(root.join("b")).unwrap();
@@ -185,7 +192,7 @@ fn queue_curation_processing_and_the_single_viewer() {
     // Process queue exports every frame, including collapsed rows.
     h.get_by_label("⊟ Collapse all").click_accesskit();
     h.step();
-    h.get_by_label("⏩ Process queue").click_accesskit();
+    h.get_by_label("▶ Render queue").click_accesskit();
     until(&mut h, "batch", |a| {
         a.coordinator.export_active().is_none()
             && a.run.as_ref().is_some_and(|r| r.finished.is_some())
@@ -201,7 +208,7 @@ fn queue_curation_processing_and_the_single_viewer() {
     );
 
     // A second run skips existing outputs.
-    h.get_by_label("⏩ Process queue").click_accesskit();
+    h.get_by_label("▶ Render queue").click_accesskit();
     until(&mut h, "second batch", |a| {
         a.run
             .as_ref()
@@ -334,14 +341,14 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     h.get_by_label("Detect image sequences").click_accesskit();
     h.step();
     assert!(viewer(h.state()).sequence.is_some());
-    h.get_by_label("▶ Render selection").click_accesskit();
+    render_selected(&mut h, &group.label());
     until(&mut h, "sequence export", |a| {
         a.run.as_ref().is_some_and(|r| r.finished.is_some())
     });
     let run = h.state().run.as_ref().unwrap();
     assert_eq!((run.submitted, run.succeeded, run.failed), (4, 4, 0));
     for stem in ["take.00001", "take.00003", "take.00004", "take.00005"] {
-        assert!(out.join("sequence").join(format!("{stem}.exr")).is_file());
+        assert!(out.join("take").join(format!("{stem}.exr")).is_file());
     }
 }
 
@@ -1442,21 +1449,24 @@ fn render_selection_includes_frames_inside_selected_folders() {
     until(&mut h, "import", |a| a.queue.len() == 6);
     h.get_by_label("⊞ Expand all").click_accesskit();
     h.step();
-    // Nothing selected: the button is disabled.
+    // A single frame's menu offers no selection render.
     h.state_mut().queue_view.selected.clear();
     h.step();
-    h.get_by_label("▶ Render selection").click();
+    h.get_by_label("f0.dng").click_secondary();
     h.step();
+    assert!(h.query_by_label_contains("selected frames").is_none());
+    h.key_press(egui::Key::Escape);
+    h.state_mut().queue_view.selected.clear();
     h.step();
     assert!(h.state().run.is_none());
     // Folder b (f1, f3, f5) and the loose frame f0.
     h.get_by_label("b").click();
     h.step();
-    h.get_by_label("f0.dng")
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "f0.dng")
         .click_modifiers(egui::Modifiers::COMMAND);
     h.step();
     h.step();
-    h.get_by_label("▶ Render selection").click_accesskit();
+    render_selected(&mut h, "b");
     until(&mut h, "selection", |a| {
         a.coordinator.export_active().is_none()
             && a.run.as_ref().is_some_and(|r| r.finished.is_some())
@@ -1503,6 +1513,9 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
 
     h.state_mut().settings.gamut.mode = vkraw_app::settings::GamutMode::Primaries;
     h.state_mut().settings_changed();
+    // The gamut is an EXR output setting, in the output pane under the queue;
+    // a floating viewer gives that pane the window's height.
+    viewer(h.state()).floating = true;
     h.set_size(egui::vec2(1500., 2400.));
     h.step();
     h.step();
@@ -1553,6 +1566,7 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
     h.step();
 
     // Panel scrolling: a plain drag does nothing, Alt+drag scrolls.
+    viewer(h.state()).floating = false;
     h.set_size(egui::vec2(1500., 700.));
     h.step();
     h.step();
@@ -1890,7 +1904,7 @@ fn the_log_opens_on_submission() {
     add(&mut h, vec![root]);
     until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 1);
     assert!(h.query_by_label("Log").is_none());
-    h.get_by_label("⏩ Process queue").click();
+    h.get_by_label("▶ Render queue").click();
     h.step();
     h.step();
     assert!(h.query_by_label("Log").is_some());

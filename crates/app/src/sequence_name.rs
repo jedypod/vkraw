@@ -1,10 +1,11 @@
 //! Output names of image-sequence frames from a template such as
-//! `{dir}/{name}.%05d.exr`. A frame's output path below the destination is
-//! the source tree down to its folder's parent, then the rendered template:
-//! the template replaces the last two parts, `<folder>/<file>`, so the default
-//! keeps the source folder and `{name}.%05d.exr` writes beside it. Inputs
-//! named directly have no mirrored folder: `{dir}` is empty for them and
-//! empty folders are dropped.
+//! `{name}/{name}.%05d.exr`. The rendered template takes the sequence's place
+//! in the mirrored source tree, as its movie does: a clip's place is the clip
+//! file, so the default writes a folder beside it; a file sequence's place is
+//! its folder, so the default writes into a folder of the same name and
+//! `{name}.%05d.exr` writes beside the folder. `{dir}` is the folder holding
+//! the frames or clip; inputs named directly have none, and the empty
+//! folders that leaves are dropped.
 use crate::{discovery::DiscoveredInput, sequence};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -13,7 +14,7 @@ use std::{
 };
 use vkraw_core::source;
 
-pub const DEFAULT: &str = "{dir}/{name}.%05d.exr";
+pub const DEFAULT: &str = "{name}/{name}.%05d.exr";
 /// The output number of a clip's first frame unless a start frame is set.
 pub const CLIP_START: u64 = 1001;
 
@@ -135,10 +136,11 @@ impl Template {
         );
         Ok(template)
     }
-    /// Whether frames stay in their source folder: the template starts with
-    /// `{dir}/`.
-    pub fn keeps_folder(&self) -> bool {
-        matches!(&self.parts[..], [Part::Dir, Part::Text(t), ..] if t.starts_with('/'))
+    /// Whether the template makes a folder for the frames.
+    pub fn has_folder(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, Part::Text(t) if t.contains('/')))
     }
     fn uses_size(&self) -> bool {
         self.parts
@@ -249,7 +251,12 @@ pub fn apply(inputs: &mut [DiscoveredInput], naming: &Naming, groups: &[Group]) 
             let mirrored = &input.relative_output;
             let folder = mirrored.parent().filter(|p| !p.as_os_str().is_empty());
             let dir = folder.and_then(Path::file_name).unwrap_or_default();
-            let base = folder.and_then(Path::parent).unwrap_or(Path::new(""));
+            // The sequence's place: a clip's folder, a file sequence's parent.
+            let base = match group.key.clip {
+                true => folder,
+                false => folder.and_then(Path::parent),
+            }
+            .unwrap_or(Path::new(""));
             let rendered = naming.template.render(&Values {
                 name: &name,
                 dir,
@@ -286,7 +293,7 @@ mod tests {
     }
     #[test]
     fn templates_render_tokens_and_padded_numbers() {
-        assert_eq!(render(DEFAULT, 1001), "shoot/A001.01001.exr");
+        assert_eq!(render(DEFAULT, 1001), "A001/A001.01001.exr");
         assert_eq!(render("{name}.####.exr", 7), "A001.0007.exr");
         assert_eq!(render("{name}_%d.EXR", 7), "A001_7.EXR");
         assert_eq!(render("{name}.#.exr", 12345), "A001.12345.exr");
@@ -294,12 +301,12 @@ mod tests {
             render("{dir}/{width}x{height}/{name}.%05d.exr", 1),
             "shoot/1920x1080/A001.00001.exr"
         );
-        assert!(Template::parse(DEFAULT).unwrap().keeps_folder());
-        assert!(!Template::parse("{name}.%05d.exr").unwrap().keeps_folder());
+        assert!(Template::parse(DEFAULT).unwrap().has_folder());
+        assert!(!Template::parse("{name}.%05d.exr").unwrap().has_folder());
         assert!(
             !Template::parse("{dir}_{name}.%05d.exr")
                 .unwrap()
-                .keeps_folder()
+                .has_folder()
         );
     }
     #[test]
@@ -366,14 +373,14 @@ mod tests {
         assert_eq!(
             outputs(&named),
             [
-                "shoot/A001.01001.exr",
-                "shoot/A001.01002.exr",
+                "shoot/A001/A001.01001.exr",
+                "shoot/A001/A001.01002.exr",
                 "shoot/B/B.00010.exr",
                 "shoot/B/B.00011.exr",
                 "shoot/still.exr"
             ]
         );
-        // The flattened layout, renumbered from 1.
+        // Beside the clip and in place of the sequence folder, from 1.
         let naming = Naming {
             template: Template::parse("{name}.####.exr").unwrap(),
             start: Some(1),
@@ -383,8 +390,8 @@ mod tests {
         assert_eq!(
             outputs(&flat),
             [
-                "A001.0001.exr",
-                "A001.0002.exr",
+                "shoot/A001.0001.exr",
+                "shoot/A001.0002.exr",
                 "shoot/B.0001.exr",
                 "shoot/B.0002.exr",
                 "shoot/still.exr"
@@ -401,7 +408,7 @@ mod tests {
     fn loose_inputs_have_no_folder() {
         let mut inputs = vec![input("/r/shoot/A001.MLV", Some(4), "A001.exr")];
         apply_detected(&mut inputs, &Naming::default(), true).unwrap();
-        assert_eq!(outputs(&inputs), ["A001.01005.exr"]);
+        assert_eq!(outputs(&inputs), ["A001/A001.01005.exr"]);
     }
 }
 
@@ -439,6 +446,7 @@ mod selection_tests {
             template: Template::parse("{name}.%04d.exr").unwrap(),
             start: Some(1),
         };
+        // The file sequence's folder shoot/ is replaced.
         let sequences = [sequence];
         let groups = groups(&sequences, |id| (id == 12).then_some(0));
         apply(&mut inputs, &naming, &groups).unwrap();

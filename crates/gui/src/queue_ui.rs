@@ -816,14 +816,18 @@ fn row(
                 ui.close();
             }
         }
-        if ui
-            .add_enabled(
-                app.output_directory.is_some() && app.submit_blocker().is_none(),
-                egui::Button::new("Render selection"),
-            )
-            .on_hover_text("Export the selected frames, including every frame in selected folders")
-            .on_disabled_hover_text("Needs an output folder and valid settings")
-            .clicked()
+        let selected = app.queue_view.selected_count(&app.queue);
+        if selected > 1
+            && ui
+                .add_enabled(
+                    app.output_directory.is_some() && app.submit_blocker().is_none(),
+                    egui::Button::new(format!("Render {selected} selected frames")),
+                )
+                .on_hover_text(
+                    "Export the selected frames, including every frame in selected folders",
+                )
+                .on_disabled_hover_text("Needs an output folder and valid settings")
+                .clicked()
         {
             action = Some(RowAction::Render);
             ui.close();
