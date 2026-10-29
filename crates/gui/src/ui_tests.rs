@@ -2095,13 +2095,9 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
     let Some(mut h) = harness(&d.path().join("out")) else {
         return;
     };
-    let shot = shoot(d.path(), 1);
-    let raw = std::fs::read_dir(&shot)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    // Name the file: directory order is unspecified, and shoot/ also holds
+    // the empty folder b/.
+    let raw = shoot(d.path(), 1).join("f0.dng");
     let lut = d.path().join("Show Look.CUBE");
     let mut text = "LUT_3D_SIZE 2\n".to_string();
     for i in 0..8 {
