@@ -535,10 +535,7 @@ fn gamut_values(spec: &str) -> Result<Vec<(&'static str, Value)>> {
     }
     let mode = |id: &str| ("gamut", Value::Choice(id.into()));
     if Gamut::BUILTIN_NAMES.contains(&spec) {
-        return Ok(vec![
-            mode("builtin"),
-            ("gamut-builtin", Value::Choice(spec.into())),
-        ]);
+        return Ok(vec![mode(spec)]);
     }
     let values = schema::parse_list(spec, 8)
         .or_else(|_| schema::parse_list(spec, 9))
