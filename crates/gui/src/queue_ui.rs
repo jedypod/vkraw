@@ -29,7 +29,7 @@ pub struct QueueView {
     pub filter: Filter,
     /// Shared so rows can borrow it while they mutate the rest of the app.
     tree: Rc<[Node]>,
-    built: Option<(u64, Filter, u64)>,
+    built: Option<(u64, Filter, u64, bool)>,
     status_revision: u64,
     /// Each folder row's status summary, for the tree and statuses of
     /// `summarized`.
@@ -67,7 +67,7 @@ fn status_color(ui: &Ui, kind: StatusKind) -> Color32 {
     }
 }
 impl QueueView {
-    fn rebuild(&mut self, queue: &Queue) {
+    fn rebuild(&mut self, queue: &Queue, flatten_sequence: bool) {
         let key = (
             queue.revision(),
             self.filter.clone(),
@@ -76,12 +76,13 @@ impl QueueView {
             } else {
                 0
             },
+            flatten_sequence,
         );
         if self.built.as_ref() == Some(&key) {
             self.summarize(queue);
             return;
         }
-        self.tree = queue.tree(&self.filter).into();
+        self.tree = queue.tree(&self.filter, flatten_sequence).into();
         self.summarized = None;
         self.summarize(queue);
         // Removed rows leave the selection; expansion is kept by key.
@@ -282,7 +283,8 @@ impl QueueView {
     }
 
     pub fn show(app: &mut VKrawApp, ui: &mut Ui) {
-        app.queue_view.rebuild(&app.queue);
+        app.queue_view
+            .rebuild(&app.queue, app.settings.flatten_sequence);
         if app.queue.is_empty() {
             empty(app, ui);
             return;

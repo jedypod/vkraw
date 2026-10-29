@@ -1487,6 +1487,14 @@ impl VKrawApp {
                 {
                     self.set_detect_sequences(detect);
                 }
+                let mut flatten = self.settings.flatten_sequence;
+                if ui
+                    .add_enabled(detect, egui::Checkbox::new(&mut flatten, "Flatten sequence folders"))
+                    .on_hover_text("Remove each detected image sequence's parent folder from the output path. Switching to ProRes turns it on; switching to EXR turns it off.")
+                    .changed()
+                {
+                    settings_ui::set(self, "flatten-sequence", vkraw_app::schema::Value::Bool(flatten));
+                }
                 ui.separator();
                 let blocker = self.submit_blocker();
                 let no_output = self.output_directory.is_none();

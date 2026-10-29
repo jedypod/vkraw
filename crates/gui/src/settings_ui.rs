@@ -197,7 +197,11 @@ impl SettingsView {
             .show(ui, |ui| {
                 alt_drag(ui);
                 destination(app, ui);
-                for d in members(Group::Output) {
+                // Sequence flattening sits beside sequence detection instead.
+                for d in members(Group::Output)
+                    .into_iter()
+                    .filter(|d| d.id != "flatten-sequence")
+                {
                     control(app, ui, d);
                 }
                 plan(app, ui);

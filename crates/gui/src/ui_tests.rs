@@ -346,6 +346,55 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
 }
 
 #[test]
+fn flattening_sequence_folders_lifts_sequences_in_the_queue() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    let take = root.join("A001");
+    std::fs::create_dir_all(&take).unwrap();
+    for name in ["A001_0001.DNG", "A001_0002.DNG"] {
+        std::fs::write(take.join(name), dng::fixture_with_size(32, 24)).unwrap();
+    }
+    std::fs::write(root.join("still.DNG"), dng::fixture_with_size(32, 24)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    add(&mut h, vec![root]);
+    until(&mut h, "sequence import", |a| {
+        !a.scanning() && a.queue.len() == 3
+    });
+    let sequence = h.state().queue.sequences()[0].label();
+    assert!(h.query_by_label("Flatten sequence folders").is_some());
+    assert!(h.query_by_label("A001").is_some(), "sequence folder row");
+    assert!(
+        h.query_by_label(&sequence).is_none(),
+        "inside the collapsed folder"
+    );
+
+    h.get_by_label("Flatten sequence folders").click_accesskit();
+    h.step();
+    h.step();
+    assert!(h.state().settings.flatten_sequence);
+    assert!(h.query_by_label("A001").is_none(), "folder removed");
+    h.get_by_label(&sequence);
+    let flattened = h.state().queue.input(h.state().queue.ordered()[0], true);
+    assert_eq!(
+        flattened.unwrap().relative_output,
+        Path::new("shoot/A001_0001.exr")
+    );
+    // The settings panel no longer repeats the checkbox.
+    assert_eq!(h.query_all_by_label("Flatten sequence folders").count(), 1);
+
+    h.state_mut().set_detect_sequences(false);
+    h.step();
+    h.step();
+    assert!(
+        h.query_by_label("A001").is_some(),
+        "no sequences to flatten"
+    );
+}
+
+#[test]
 fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("sequence");

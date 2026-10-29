@@ -68,27 +68,18 @@ pub fn flatten_sequence_dirs(inputs: &mut [DiscoveredInput]) {
             .enumerate()
             .map(|(i, d)| (i, d.located.as_path())),
     );
-    let mut in_sequence = vec![false; inputs.len()];
-    for seq in &sequences {
-        for member in &seq.members {
-            in_sequence[member.id] = true;
-        }
+    for member in sequences.iter().flat_map(|s| &s.members) {
+        let input = &mut inputs[member.id];
+        input.relative_output = without_parent(&input.relative_output);
     }
-    for (i, input) in inputs.iter_mut().enumerate() {
-        if !in_sequence[i] {
-            continue;
+}
+/// `path` without its immediate parent directory, if it has one.
+pub(crate) fn without_parent(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            parent.parent().unwrap_or(Path::new("")).join(name)
         }
-        let rel = &input.relative_output;
-        let Some(name) = rel.file_name() else {
-            continue;
-        };
-        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            continue;
-        };
-        input.relative_output = parent
-            .parent()
-            .filter(|gp| !gp.as_os_str().is_empty())
-            .map_or_else(|| PathBuf::from(name), |gp| gp.join(name));
+        _ => path.to_owned(),
     }
 }
 /// What a directory entry is, following file symlinks. Directory symlinks

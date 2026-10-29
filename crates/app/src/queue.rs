@@ -8,7 +8,7 @@
 //! Removing a frame only removes it from the queue; source files are never
 //! modified by this module.
 use crate::{
-    discovery::{DiscoveredInput, relative_output},
+    discovery::{DiscoveredInput, relative_output, without_parent},
     naming::{NaturalKey, natural_path},
     sequence::{self, Sequence},
 };
@@ -402,8 +402,8 @@ impl Queue {
         frames.into_iter().map(|f| f.id).collect()
     }
     /// The output mapping input for planning. When `flatten_sequence` is true,
-    /// frames that belong to a detected sequence have their sequence directory
-    /// stripped from the output path.
+    /// frames that belong to a detected sequence lose their sequence folder
+    /// from the output path, as the command line's do.
     pub fn input(&self, id: FrameId, flatten_sequence: bool) -> Option<DiscoveredInput> {
         let frame = self.frames.get(&id)?;
         let root = frame.root.and_then(|r| self.root(r));
@@ -411,36 +411,31 @@ impl Queue {
         let inside = root.map_or(name, |r| {
             frame.located.strip_prefix(&r.path).unwrap_or(name)
         });
-        let flattened;
-        let inside = if flatten_sequence
-            && self.sequence_for(id).is_some()
-            && inside.parent().is_some_and(|p| !p.as_os_str().is_empty())
-        {
-            let file = inside.file_name().unwrap();
-            flattened = inside
-                .parent()
-                .unwrap()
-                .parent()
-                .filter(|gp| !gp.as_os_str().is_empty())
-                .map_or_else(|| PathBuf::from(file), |gp| gp.join(file));
-            flattened.as_path()
-        } else {
-            inside
-        };
+        let mut relative = relative_output(root.map(|r| r.namespace.as_os_str()), inside);
+        if flatten_sequence && self.sequence_for(id).is_some() {
+            relative = without_parent(&relative);
+        }
         Some(DiscoveredInput {
             located: frame.located.clone(),
             path: frame.path.clone(),
-            relative_output: relative_output(root.map(|r| r.namespace.as_os_str()), inside),
+            relative_output: relative,
             root: root.map(|r| r.path.clone()),
             namespace: root.map(|r| r.namespace.clone()),
         })
     }
 
-    /// The presentation tree, keeping ancestors of matching frames.
-    pub fn tree(&self, filter: &Filter) -> Vec<Node> {
+    /// The presentation tree, keeping ancestors of matching frames. With
+    /// `flatten_sequence`, sequence frames sit where their outputs go: in
+    /// their folder's parent, or with the loose files at the top level.
+    pub fn tree(&self, filter: &Filter, flatten_sequence: bool) -> Vec<Node> {
+        let flattened = |frame: &Frame| flatten_sequence && self.sequence_for(frame.id).is_some();
         let mut by_root: BTreeMap<Option<RootId>, Vec<&Frame>> = BTreeMap::new();
         for frame in self.frames.values() {
-            by_root.entry(frame.root).or_default().push(frame);
+            let root = frame.root.and_then(|r| self.root(r));
+            let lifted = flattened(frame)
+                && root.is_some_and(|r| frame.located.parent() == Some(r.path.as_path()));
+            let root = root.filter(|_| !lifted).map(|r| r.id);
+            by_root.entry(root).or_default().push(frame);
         }
         // Disambiguate roots sharing a basename with their parent paths.
         let mut names: HashMap<String, usize> = HashMap::new();
@@ -484,7 +479,10 @@ impl Queue {
                     .unwrap_or(&frame.located);
                 let mut parent = PathBuf::new();
                 let mut cursor = &mut node;
-                let components: Vec<_> = relative.components().collect();
+                let mut components: Vec<_> = relative.components().collect();
+                if flattened(frame) {
+                    components.remove(components.len() - 2);
+                }
                 for component in &components[..components.len().saturating_sub(1)] {
                     parent.push(component);
                     let key = NodeKey::Folder(root.id, parent.clone());
@@ -714,7 +712,7 @@ mod tests {
             q.add(candidate("/shoot/day1/a.dng")),
             Added::Duplicate(loose)
         );
-        let tree = q.tree(&Filter::default());
+        let tree = q.tree(&Filter::default(), false);
         assert_eq!(names(&tree), ["shoot"]);
         assert_eq!(names(&tree[0].children), ["day1", "day2"]);
         assert_eq!(tree[0].frames.len(), 2);
@@ -731,7 +729,9 @@ mod tests {
             .to_vec();
         q.frame_mut(ids[1]).unwrap().status = Status::Skipped;
         q.lock([ids[0]]);
-        let folder = q.tree(&Filter::default())[0].children[0].frames.clone();
+        let folder = q.tree(&Filter::default(), false)[0].children[0]
+            .frames
+            .clone();
         assert_eq!(folder.len(), 2, "sub folder selects its descendants");
         assert_eq!(
             q.remove(&[ids[0], ids[1], ids[2]]),
@@ -742,7 +742,7 @@ mod tests {
         );
         assert_eq!(q.len(), 1);
         // Repainting the tree never brings removed frames back.
-        assert_eq!(q.tree(&Filter::default())[0].frames, [ids[0]]);
+        assert_eq!(q.tree(&Filter::default(), false)[0].frames, [ids[0]]);
         assert_eq!(q.undo(), 2);
         assert_eq!(q.frame(ids[1]).unwrap().status, Status::Skipped);
         assert_eq!(q.ordered(), ids);
@@ -756,13 +756,16 @@ mod tests {
         for p in ["/r/a/f10.dng", "/r/a/f2.dng", "/r/b/x.dng", "/loose/f3.dng"] {
             q.add(candidate(p));
         }
-        let all = q.tree(&Filter::default());
+        let all = q.tree(&Filter::default(), false);
         assert_eq!(names(&all), ["r", "Loose files"]);
         assert_eq!(names(&all[0].children[0].children), ["f2.dng", "f10.dng"]);
-        let filtered = q.tree(&Filter {
-            text: "F1".into(),
-            statuses: None,
-        });
+        let filtered = q.tree(
+            &Filter {
+                text: "F1".into(),
+                statuses: None,
+            },
+            false,
+        );
         assert_eq!(names(&filtered), ["r"]);
         assert_eq!(names(&filtered[0].children), ["a"]);
         assert_eq!(names(&filtered[0].children[0].children), ["f10.dng"]);
@@ -781,7 +784,7 @@ mod tests {
         q.add(candidate("/one/shoot/a.dng"));
         q.add(candidate("/two/shoot/a.dng"));
         assert_eq!(
-            names(&q.tree(&Filter::default())),
+            names(&q.tree(&Filter::default(), false)),
             ["shoot — /one", "shoot — /two"]
         );
     }
@@ -802,15 +805,18 @@ mod tests {
         })
         .into();
         let key = q.sequences()[0].key.clone();
-        let tree = q.tree(&Filter::default());
+        let tree = q.tree(&Filter::default(), false);
         let group = &tree[0].children[0];
         assert_eq!(group.key, NodeKey::Sequence(key.clone()));
         assert_eq!(group.frames, ids);
         assert_eq!(group.children.len(), 3);
-        let filtered = q.tree(&Filter {
-            text: "003".into(),
-            statuses: None,
-        });
+        let filtered = q.tree(
+            &Filter {
+                text: "003".into(),
+                statuses: None,
+            },
+            false,
+        );
         let group = &filtered[0].children[0];
         assert_eq!(group.key, NodeKey::Sequence(key.clone()));
         assert_eq!(group.frames, ids, "filtered group selects every member");
@@ -838,7 +844,7 @@ mod tests {
         assert!(q.sequences().is_empty());
         assert!(q.sequence_for(ids[0]).is_none());
         assert!(
-            q.tree(&Filter::default())[0]
+            q.tree(&Filter::default(), false)[0]
                 .children
                 .iter()
                 .all(Node::is_frame)
@@ -851,5 +857,48 @@ mod tests {
         );
         q.set_detect_sequences(true);
         assert_eq!(q.sequences()[0].key, key);
+    }
+    #[test]
+    fn flattening_lifts_sequences_out_of_their_folders() {
+        let mut q = Queue::new();
+        let shoot = q.add_root("/shoot".into(), "shoot".into());
+        let add = |q: &mut Queue, p: &str| match q.add(candidate(p)) {
+            Added::New(id) => id,
+            _ => panic!(),
+        };
+        let nested = add(&mut q, "/shoot/day1/A001/A001_0001.dng");
+        add(&mut q, "/shoot/day1/A001/A001_0002.dng");
+        let still = add(&mut q, "/shoot/day1/still.dng");
+        let top = q.add_root("/B002".into(), "B002".into());
+        let level = add(&mut q, "/B002/B002_0001.dng");
+        add(&mut q, "/B002/B002_0002.dng");
+        let output = |q: &Queue, id, flatten| q.input(id, flatten).unwrap().relative_output;
+        assert_eq!(
+            output(&q, nested, false),
+            Path::new("shoot/day1/A001/A001_0001.exr")
+        );
+        assert_eq!(
+            output(&q, nested, true),
+            Path::new("shoot/day1/A001_0001.exr")
+        );
+        assert_eq!(output(&q, still, true), Path::new("shoot/day1/still.exr"));
+        assert_eq!(output(&q, level, true), Path::new("B002_0001.exr"));
+
+        let tree = q.tree(&Filter::default(), true);
+        assert_eq!(names(&tree), ["shoot", "Loose files"]);
+        let day1 = &tree[0].children[0];
+        assert_eq!(day1.key, NodeKey::Folder(shoot, "day1".into()));
+        assert!(matches!(day1.children[0].key, NodeKey::Sequence(_)));
+        assert_eq!(day1.children[1].key, NodeKey::Frame(still));
+        assert_eq!(day1.frames.len(), 3);
+        assert!(matches!(tree[1].children[0].key, NodeKey::Sequence(_)));
+        assert_eq!(tree[1].frames.len(), 2);
+
+        let tree = q.tree(&Filter::default(), false);
+        assert_eq!(names(&tree), ["B002", "shoot"]);
+        assert_eq!(tree[0].key, NodeKey::Root(top));
+        q.set_detect_sequences(false);
+        assert_eq!(output(&q, nested, true), output(&q, nested, false));
+        assert_eq!(names(&q.tree(&Filter::default(), true)), ["B002", "shoot"]);
     }
 }

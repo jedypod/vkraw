@@ -816,8 +816,10 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Choice(s.format.id().into()),
         set: |s, v| {
             find(&Format::ALL, Format::id, &v.choice()?).map(|f| {
-                s.format = f;
-                s.flatten_sequence = f == Format::ProRes;
+                if s.format != f {
+                    s.format = f;
+                    s.flatten_sequence = f == Format::ProRes;
+                }
             })
         },
         inactive: |s| (s.mode != Mode::Developed).then_some("CFA export writes EXR"),
@@ -1004,7 +1006,7 @@ static FIELDS: &[Field] = &[
         id: "flatten-sequence",
         label: "Flatten sequence folders",
         group: Group::Output,
-        help: "Remove each detected image sequence's parent folder from the output path. On by default for ProRes movies, off for EXR.",
+        help: "Remove each detected image sequence's parent folder from the output path. Switching to ProRes turns it on; switching to EXR turns it off.",
         kind: |_| Kind::Bool,
         unit: "",
         advanced: false,
@@ -1347,6 +1349,25 @@ mod tests {
         );
         assert!(parse_list("1,,2,3,4,5,6,7,8", 9).is_err());
         assert!(parse_list("inf 0 0 0 0 0 0 0", 8).is_err());
+    }
+    #[test]
+    fn changing_format_resets_flatten_sequence_but_reselecting_keeps_it() {
+        let r = Registries::BUILTIN;
+        let mut s = Settings::default();
+        let format = |id: &str| Value::Choice(id.into());
+        s.set(&r, "format", format("prores")).unwrap();
+        assert!(s.flatten_sequence, "EXR to ProRes enables flattening");
+        s.set(&r, "flatten-sequence", Value::Bool(false)).unwrap();
+        s.set(&r, "format", format("prores")).unwrap();
+        assert!(!s.flatten_sequence, "reselecting ProRes keeps the choice");
+        s.set(&r, "format", format("exr")).unwrap();
+        s.set(&r, "format", format("prores")).unwrap();
+        assert!(s.flatten_sequence);
+        s.set(&r, "format", format("exr")).unwrap();
+        assert!(!s.flatten_sequence, "ProRes to EXR disables flattening");
+        s.set(&r, "flatten-sequence", Value::Bool(true)).unwrap();
+        s.set(&r, "format", format("exr")).unwrap();
+        assert!(s.flatten_sequence, "reselecting EXR keeps the choice");
     }
     #[test]
     fn every_descriptor_round_trips_its_default_and_resolves() {
