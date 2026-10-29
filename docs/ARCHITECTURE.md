@@ -488,6 +488,7 @@ Each algorithm declares how far its influence reaches:
 | `mlri` | 27 px | Guided filters stacked over several passes |
 | `ri` | 28 px | Guided filters stacked over several passes |
 | `half` | — | Half-size output; never tiled |
+| `halfcd` | — | Half-size output, colours centred via colour differences; never tiled |
 | `dmod (X-Trans)` | 11 px | One-sided runs, chroma fill and smoothing (X-Trans frames) |
 
 How vkraw picks tile sizes:

@@ -9,8 +9,8 @@ Later white balance and color processing can change those values.
 
 The methods below are for Bayer sensors. A Fujifilm X-Trans sensor repeats a
 6×6 tile instead; its frames run DMOD's X-Trans form (below) with the
-configured post-filter, whatever `-a` selects, except that `half` runs its own
-X-Trans form. Neither has settings, so DMOD's `diag` does not apply to X-Trans
+configured post-filter, whatever `-a` selects, except that `half` and `halfcd`
+run half's own X-Trans form. Neither has settings, so DMOD's `diag` does not apply to X-Trans
 frames.
 
 An edge is a sudden brightness or color change. Averaging across it can blur
@@ -159,6 +159,43 @@ Source: [vkdt half-size demosaic](https://github.com/hanatos/vkdt/blob/master/sr
 (Bayer branch); X-Trans after dcraw's `half_size` and `pre_interpolate`
 (also in LibRaw), reimplemented from their description.
 
+## halfcd — Half-size blocks, colour difference
+
+The same half-size output as `half` (labelled HalfCD), with every colour centred
+on its output pixel. In a 2×2 Bayer block the two greens sit on a diagonal, so
+their mean lies at the block centre, but the red and blue photosites sit half a
+photosite from it in x and y, on opposite corners. `half` takes them as they
+are, so its red and blue describe points one sensor pixel apart along both
+axes: edges get a red fringe on one side and a blue one on the other, and red
+and blue detail above the output's Nyquist frequency aliases unattenuated.
+
+Moving red and blue to the centre by plain interpolation would register them
+but leave them soft: one sample per output pixel keeps only about half its
+response near the output Nyquist frequency, where green keeps most of it.
+`halfcd` interpolates them as colour differences instead, the idea behind
+MHC-style demosaics. At each red site it takes red less half the mean of the
+four adjacent greens, interpolates that to the block centre from the four
+nearest red sites (bilinear: 9/16, 3/16, 3/16, 1/16), and adds half the block's
+green back. Blue is the same. Colour differences vary much more slowly than the
+colours, so red and blue take green's detail and stay registered. The fraction
+is fixed at one half because the adjacent-green estimate is itself soft: the
+full difference would make red and blue sharper than green.
+
+Unlike `half` it runs in the interpolation transfer (signed log by default),
+where a colour difference is a ratio. A linear difference overshoots at edges
+between dark and bright surfaces and can go negative there;
+`--demosaic-transfer linear` is not recommended with it. The lowpass/sharpen
+post-filter then also runs in log. It costs the transfer's encode and decode,
+which the full-resolution methods pay too; the interpolation itself is one pass
+over a 5×5 neighbourhood per output pixel, on the CPU, never tiled. Saturated
+colour edges, where colour differences change abruptly, gain little. Size,
+odd-edge handling, crops and `output-scale` are as for `half`. It is Bayer
+only: X-Trans frames run half's X-Trans form.
+
+Compare the two on a high-contrast edge or fine text at 100% with
+`--lowpass off`: `half` shows opposite red and blue fringes, `halfcd` keeps the
+edge neutral.
+
 ## DMOD on X-Trans sensors
 
 Approach: an X-Trans row or column repeats every six pixels in one of two kinds
@@ -207,7 +244,7 @@ it is on; `--lowpass off` gives the unfiltered reconstruction and `--sharpen K`
 sets the strength (there is no sharpening without the low-pass). The filter adds
 4 pixels to the algorithm's tiling halo and one plane to its working set. On
 `half` output it runs at the output's resolution, in linear values since half
-bypasses the transfer: there is no Bayer-grid frequency to remove there, so the
+bypasses the transfer (`halfcd` runs in the transfer, so its filter does too): there is no Bayer-grid frequency to remove there, so the
 low-pass softens the top octave of real detail (half-size pixels) and the
 sharpen term works over four photosites. Designed with DMOD and
 available to every algorithm here, in demosaic-py and in dcraw_dmod.

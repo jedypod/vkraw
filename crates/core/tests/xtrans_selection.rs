@@ -122,6 +122,25 @@ fn xtrans_frames_run_dmod_with_the_configured_post_filter_and_without_diag() {
 }
 
 #[test]
+fn colour_difference_half_size_keeps_half_size_on_xtrans_and_runs_in_the_transfer() {
+    // halfcd is Bayer only; its X-Trans frames run half's X-Trans form rather
+    // than full-size DMOD, so a batch keeps one output scale. Its colour
+    // differences are taken in the interpolation transfer (log by default),
+    // whereas half always sees scene-linear samples.
+    let with = |algorithm: &'static dyn DemosaicAlgorithm| DevelopOptions {
+        algorithm: algorithms::configure(algorithm, &[]).unwrap(),
+        ..Default::default()
+    };
+    let options = with(&algorithms::HALFCD);
+    assert_eq!(options.transfer().name(), "log");
+    assert_eq!(with(&algorithms::HALF).transfer().name(), "linear");
+    let xtrans = options.for_cfa(CfaKind::XTrans).unwrap();
+    let d = xtrans.algorithm.descriptor();
+    assert_eq!((d.cfa, d.downsample), (CfaKind::XTrans, 2));
+    assert_eq!(xtrans.algorithm.name(), "half");
+}
+
+#[test]
 fn xtrans_frames_run_half_size_when_half_is_configured() {
     let dir = tempfile::tempdir().unwrap();
     let path = xtrans_dng(dir.path());

@@ -59,7 +59,7 @@ the viewer are added to the queue without changing the viewer's frame.
   Submissions wait until scans finish. *Cancel scan* keeps what was already
   added.
 - X-Trans frames always develop with DMOD's X-Trans form (half size's when
-  Half size is selected) and the configured lowpass, whatever the demosaic
+  Half or HalfCD is selected) and the configured lowpass, whatever the demosaic
   algorithm. Settings look the same whatever sensors are queued; the viewer
   shows a warning when a previewed X-Trans frame uses a different algorithm
   than the one selected.
