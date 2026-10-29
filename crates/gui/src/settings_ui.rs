@@ -197,11 +197,7 @@ impl SettingsView {
             .show(ui, |ui| {
                 alt_drag(ui);
                 destination(app, ui);
-                // Sequence flattening sits beside sequence detection instead.
-                for d in members(Group::Output)
-                    .into_iter()
-                    .filter(|d| d.id != "flatten-sequence")
-                {
+                for d in members(Group::Output) {
                     control(app, ui, d);
                 }
                 plan(app, ui);
@@ -341,6 +337,24 @@ pub(crate) fn set(app: &mut VKrawApp, id: &str, value: Value) {
     }
     app.field_errors.remove(id);
     app.settings_changed();
+}
+/// The name a sample clip's first frame would get, below the template.
+fn sequence_name_example(ui: &mut Ui, template: &str, start: Option<u64>) {
+    use vkraw_app::sequence_name::{CLIP_START, Template, Values};
+    let Ok(template) = Template::parse(template) else {
+        return;
+    };
+    let name = template.render(&Values {
+        name: std::ffi::OsStr::new("A001"),
+        dir: std::ffi::OsStr::new("shoot"),
+        size: Some((1920, 1080)),
+        frame: start.unwrap_or(CLIP_START),
+    });
+    ui.label(
+        RichText::new(format!("shoot/A001.MLV writes {}", name.display()))
+            .small()
+            .weak(),
+    );
 }
 fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
     let inactive = app.settings.inactive(&d.id);
@@ -603,6 +617,21 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     }
                     if path.is_some() && ui.button("Clear").clicked() {
                         app.set_lut(None);
+                    }
+                }
+                (Kind::Text, Value::Text(text)) => {
+                    let mut edited = text.clone();
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut edited)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(240.),
+                    );
+                    let edit = edit.labelled_by(label).on_hover_text(&d.help);
+                    if edit.changed() {
+                        set(app, &d.id, Value::Text(edited));
+                    }
+                    if d.id == "sequence-name" {
+                        sequence_name_example(ui, &text, app.settings.start_frame);
                     }
                 }
                 _ => {}

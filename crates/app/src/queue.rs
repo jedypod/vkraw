@@ -8,7 +8,7 @@
 //! Removing a frame only removes it from the queue; source files are never
 //! modified by this module.
 use crate::{
-    discovery::{DiscoveredInput, relative_output, without_parent},
+    discovery::{DiscoveredInput, relative_output},
     naming::{NaturalKey, natural_path},
     sequence::{self, Sequence},
 };
@@ -210,9 +210,11 @@ impl Queue {
     }
     fn sequence_index(&self) -> &SequenceIndex {
         self.sequences.get_or_init(|| {
+            // Clips are sequences whether or not stills are grouped.
             let groups: Vec<_> = sequence::detect(
                 self.frames
                     .values()
+                    .filter(|f| self.detect_sequences() || f.source.index.is_some())
                     .map(|f| (f.id, f.located.as_path(), f.source.index)),
             )
             .into_iter()
@@ -227,16 +229,9 @@ impl Queue {
         })
     }
     pub fn sequences(&self) -> &[Arc<Sequence<FrameId>>] {
-        if self.detect_sequences() {
-            &self.sequence_index().groups
-        } else {
-            &[]
-        }
+        &self.sequence_index().groups
     }
     pub fn sequence_for(&self, frame: FrameId) -> Option<&Arc<Sequence<FrameId>>> {
-        if !self.detect_sequences() {
-            return None;
-        }
         let index = self.sequence_index();
         index.by_frame.get(&frame).map(|i| &index.groups[*i])
     }
@@ -417,24 +412,16 @@ impl Queue {
         });
         frames.into_iter().map(|f| f.id).collect()
     }
-    /// The output mapping input for planning. When `flatten_sequence` is true,
-    /// frames that belong to a detected sequence lose their sequence folder
-    /// from the output path, as the command line's do.
-    pub fn input(&self, id: FrameId, flatten_sequence: bool) -> Option<DiscoveredInput> {
+    /// The output mapping input for planning, before sequence frames are
+    /// renamed by [`crate::sequence_name::apply`].
+    pub fn input(&self, id: FrameId) -> Option<DiscoveredInput> {
         let frame = self.frames.get(&id)?;
         let root = frame.root.and_then(|r| self.root(r));
         let name = Path::new(frame.located.file_name()?);
         let inside = root.map_or(name, |r| {
             frame.located.strip_prefix(&r.path).unwrap_or(name)
         });
-        let mut relative = relative_output(
-            root.map(|r| r.namespace.as_os_str()),
-            inside,
-            frame.source.index,
-        );
-        if flatten_sequence && self.sequence_for(id).is_some() {
-            relative = without_parent(&relative);
-        }
+        let relative = relative_output(root.map(|r| r.namespace.as_os_str()), inside);
         Some(DiscoveredInput {
             located: frame.located.clone(),
             source: frame.source.clone(),
@@ -445,10 +432,11 @@ impl Queue {
     }
 
     /// The presentation tree, keeping ancestors of matching frames. With
-    /// `flatten_sequence`, sequence frames sit where their outputs go: in
-    /// their folder's parent, or with the loose files at the top level.
-    pub fn tree(&self, filter: &Filter, flatten_sequence: bool) -> Vec<Node> {
-        let flattened = |frame: &Frame| flatten_sequence && self.sequence_for(frame.id).is_some();
+    /// `lift_sequences`, set when the output name template leaves the source
+    /// folder, sequence frames sit where their outputs go: in their folder's
+    /// parent, or with the loose files at the top level.
+    pub fn tree(&self, filter: &Filter, lift_sequences: bool) -> Vec<Node> {
+        let flattened = |frame: &Frame| lift_sequences && self.sequence_for(frame.id).is_some();
         let mut by_root: BTreeMap<Option<RootId>, Vec<&Frame>> = BTreeMap::new();
         for frame in self.frames.values() {
             let root = frame.root.and_then(|r| self.root(r));
@@ -712,12 +700,9 @@ mod tests {
         let Added::New(nested) = q.add(candidate("/shoot/day2/b.dng")) else {
             panic!()
         };
+        assert_eq!(q.input(loose).unwrap().relative_output, Path::new("a.exr"));
         assert_eq!(
-            q.input(loose, false).unwrap().relative_output,
-            Path::new("a.exr")
-        );
-        assert_eq!(
-            q.input(nested, false).unwrap().relative_output,
+            q.input(nested).unwrap().relative_output,
             Path::new("day2/b.exr")
         );
         let before = q.revision();
@@ -725,7 +710,7 @@ mod tests {
         assert!(q.revision() > before);
         for (id, out) in [(loose, "shoot/day1/a.exr"), (nested, "shoot/day2/b.exr")] {
             assert_eq!(q.frame(id).unwrap().root, Some(shoot));
-            assert_eq!(q.input(id, false).unwrap().relative_output, Path::new(out));
+            assert_eq!(q.input(id).unwrap().relative_output, Path::new(out));
         }
         // Importing the parent again adds nothing.
         assert_eq!(
@@ -858,7 +843,7 @@ mod tests {
         assert_eq!(q.sequence_for(ids[0]).unwrap().members.len(), 3);
         let outputs: Vec<_> = ids
             .iter()
-            .map(|id| q.input(*id, false).unwrap().relative_output)
+            .map(|id| q.input(*id).unwrap().relative_output)
             .collect();
         q.set_detect_sequences(false);
         assert!(q.sequences().is_empty());
@@ -871,7 +856,7 @@ mod tests {
         );
         assert_eq!(
             ids.iter()
-                .map(|id| q.input(*id, false).unwrap().relative_output)
+                .map(|id| q.input(*id).unwrap().relative_output)
                 .collect::<Vec<_>>(),
             outputs
         );
@@ -879,7 +864,8 @@ mod tests {
         assert_eq!(q.sequences()[0].key, key);
     }
     #[test]
-    fn flattening_lifts_sequences_out_of_their_folders() {
+    fn templates_leaving_the_folder_lift_sequences_out_of_it() {
+        use crate::sequence_name::{Naming, Template, apply_detected};
         let mut q = Queue::new();
         let shoot = q.add_root("/shoot".into(), "shoot".into());
         let add = |q: &mut Queue, p: &str| match q.add(candidate(p)) {
@@ -892,17 +878,28 @@ mod tests {
         let top = q.add_root("/B002".into(), "B002".into());
         let level = add(&mut q, "/B002/B002_0001.dng");
         add(&mut q, "/B002/B002_0002.dng");
-        let output = |q: &Queue, id, flatten| q.input(id, flatten).unwrap().relative_output;
+        let output = |q: &Queue, id, template: &str| {
+            let ids = q.ordered();
+            let mut inputs: Vec<_> = ids.iter().map(|&f| q.input(f).unwrap()).collect();
+            let naming = Naming {
+                template: Template::parse(template).unwrap(),
+                start: None,
+            };
+            apply_detected(&mut inputs, &naming, q.detect_sequences()).unwrap();
+            let i = ids.iter().position(|&f| f == id).unwrap();
+            inputs.swap_remove(i).relative_output
+        };
+        let flat = "{name}_####.exr";
         assert_eq!(
-            output(&q, nested, false),
+            output(&q, nested, "{dir}/{name}_####.exr"),
             Path::new("shoot/day1/A001/A001_0001.exr")
         );
         assert_eq!(
-            output(&q, nested, true),
+            output(&q, nested, flat),
             Path::new("shoot/day1/A001_0001.exr")
         );
-        assert_eq!(output(&q, still, true), Path::new("shoot/day1/still.exr"));
-        assert_eq!(output(&q, level, true), Path::new("B002_0001.exr"));
+        assert_eq!(output(&q, still, flat), Path::new("shoot/day1/still.exr"));
+        assert_eq!(output(&q, level, flat), Path::new("B002_0001.exr"));
 
         let tree = q.tree(&Filter::default(), true);
         assert_eq!(names(&tree), ["shoot", "Loose files"]);
@@ -918,7 +915,10 @@ mod tests {
         assert_eq!(names(&tree), ["B002", "shoot"]);
         assert_eq!(tree[0].key, NodeKey::Root(top));
         q.set_detect_sequences(false);
-        assert_eq!(output(&q, nested, true), output(&q, nested, false));
+        assert_eq!(
+            output(&q, nested, flat),
+            Path::new("shoot/day1/A001/A001_0001.exr")
+        );
         assert_eq!(names(&q.tree(&Filter::default(), true)), ["B002", "shoot"]);
     }
 }

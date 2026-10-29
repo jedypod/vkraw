@@ -112,6 +112,8 @@ pub enum Kind {
     List(usize),
     /// An optional file with one of these extensions.
     Path(&'static [&'static str]),
+    /// Free text, validated when settings resolve.
+    Text,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -123,6 +125,7 @@ pub enum Value {
     Gpu(GpuMemory),
     Floats(Vec<f64>),
     Path(Option<PathBuf>),
+    Text(String),
 }
 #[derive(Clone, Debug)]
 pub struct Descriptor {
@@ -250,6 +253,12 @@ impl Value {
     fn float(self) -> Option<f64> {
         match self {
             Self::Float(v) => Some(v),
+            _ => None,
+        }
+    }
+    fn text(self) -> Option<String> {
+        match self {
+            Self::Text(t) => Some(t),
             _ => None,
         }
     }
@@ -816,10 +825,7 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Choice(s.format.id().into()),
         set: |s, v| {
             find(&Format::ALL, Format::id, &v.choice()?).map(|f| {
-                if s.format != f {
-                    s.format = f;
-                    s.flatten_sequence = f == Format::ProRes;
-                }
+                s.format = f;
             })
         },
         inactive: |s| (s.mode != Mode::Developed).then_some("CFA export writes EXR"),
@@ -910,7 +916,7 @@ static FIELDS: &[Field] = &[
         id: "fps",
         label: "Frame rate",
         group: Group::ProRes,
-        help: "Frames per second. NTSC rates such as 23.976 and 29.97 are stored exactly as N×1000/1001.",
+        help: "Frames per second of movies made from image files; a clip's movie keeps the clip's own rate. NTSC rates such as 23.976 and 29.97 are stored exactly as N×1000/1001.",
         kind: |_| Kind::Float {
             min: 1.,
             max: 1000.,
@@ -1003,17 +1009,35 @@ static FIELDS: &[Field] = &[
         inactive: applies,
     },
     Field {
-        id: "flatten-sequence",
-        label: "Flatten sequence folders",
+        id: "sequence-name",
+        label: "Sequence name",
         group: Group::Output,
-        help: "Remove each detected image sequence's parent folder from the output path. Switching to ProRes turns it on; switching to EXR turns it off.",
-        kind: |_| Kind::Bool,
+        help: "Output name of each image-sequence frame, replacing its source folder and file name: {name} is the clip or sequence name, {dir} the source folder, {width} and {height} the recorded resolution, and %05d or ##### the zero-padded frame number. Use '/' for folders; {name}.%05d.exr writes beside the source folder.",
+        kind: |_| Kind::Text,
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Bool(s.flatten_sequence),
-        set: |s, v| v.bool().map(|b| s.flatten_sequence = b),
-        inactive: applies,
+        get: |s| Value::Text(s.sequence_name.clone()),
+        set: |s, v| v.text().map(|t| s.sequence_name = t),
+        inactive: exr_only,
+    },
+    Field {
+        id: "start-frame",
+        label: "Start frame",
+        group: Group::Output,
+        help: "Number of each sequence's first frame. Auto keeps file sequences' own numbers and starts clips at 1001.",
+        kind: |_| Kind::Integer {
+            min: 0,
+            max: u32::MAX as u64,
+            auto: Some("Auto"),
+            slider: None,
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Integer(s.start_frame),
+        set: |s, v| v.integer().map(|n| s.start_frame = n),
+        inactive: exr_only,
     },
     Field {
         id: "backend",
@@ -1349,25 +1373,6 @@ mod tests {
         );
         assert!(parse_list("1,,2,3,4,5,6,7,8", 9).is_err());
         assert!(parse_list("inf 0 0 0 0 0 0 0", 8).is_err());
-    }
-    #[test]
-    fn changing_format_resets_flatten_sequence_but_reselecting_keeps_it() {
-        let r = Registries::BUILTIN;
-        let mut s = Settings::default();
-        let format = |id: &str| Value::Choice(id.into());
-        s.set(&r, "format", format("prores")).unwrap();
-        assert!(s.flatten_sequence, "EXR to ProRes enables flattening");
-        s.set(&r, "flatten-sequence", Value::Bool(false)).unwrap();
-        s.set(&r, "format", format("prores")).unwrap();
-        assert!(!s.flatten_sequence, "reselecting ProRes keeps the choice");
-        s.set(&r, "format", format("exr")).unwrap();
-        s.set(&r, "format", format("prores")).unwrap();
-        assert!(s.flatten_sequence);
-        s.set(&r, "format", format("exr")).unwrap();
-        assert!(!s.flatten_sequence, "ProRes to EXR disables flattening");
-        s.set(&r, "flatten-sequence", Value::Bool(true)).unwrap();
-        s.set(&r, "format", format("exr")).unwrap();
-        assert!(s.flatten_sequence, "reselecting EXR keeps the choice");
     }
     #[test]
     fn every_descriptor_round_trips_its_default_and_resolves() {

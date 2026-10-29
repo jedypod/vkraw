@@ -340,13 +340,13 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     });
     let run = h.state().run.as_ref().unwrap();
     assert_eq!((run.submitted, run.succeeded, run.failed), (4, 4, 0));
-    for stem in ["take_000001", "take_3", "take_000004", "take_5"] {
+    for stem in ["take.00001", "take.00003", "take.00004", "take.00005"] {
         assert!(out.join("sequence").join(format!("{stem}.exr")).is_file());
     }
 }
 
 #[test]
-fn flattening_sequence_folders_lifts_sequences_in_the_queue() {
+fn a_sequence_name_outside_the_folder_lifts_sequences_in_the_queue() {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("shoot");
     let take = root.join("A001");
@@ -364,34 +364,28 @@ fn flattening_sequence_folders_lifts_sequences_in_the_queue() {
         !a.scanning() && a.queue.len() == 3
     });
     let sequence = h.state().queue.sequences()[0].label();
-    assert!(h.query_by_label("Flatten sequence folders").is_some());
+    assert!(h.query_by_label("Flatten sequence folders").is_none());
     assert!(h.query_by_label("A001").is_some(), "sequence folder row");
     assert!(
         h.query_by_label(&sequence).is_none(),
         "inside the collapsed folder"
     );
 
-    h.get_by_label("Flatten sequence folders").click_accesskit();
+    crate::settings_ui::set(
+        h.state_mut(),
+        "sequence-name",
+        vkraw_app::schema::Value::Text("{name}.%05d.exr".into()),
+    );
     h.step();
     h.step();
-    assert!(h.state().settings.flatten_sequence);
+    assert_eq!(h.state().settings.sequence_name, "{name}.%05d.exr");
     assert!(h.query_by_label("A001").is_none(), "folder removed");
     h.get_by_label(&sequence);
-    let flattened = h.state().queue.input(h.state().queue.ordered()[0], true);
-    assert_eq!(
-        flattened.unwrap().relative_output,
-        Path::new("shoot/A001_0001.exr")
-    );
-    // The settings panel no longer repeats the checkbox.
-    assert_eq!(h.query_all_by_label("Flatten sequence folders").count(), 1);
 
     h.state_mut().set_detect_sequences(false);
     h.step();
     h.step();
-    assert!(
-        h.query_by_label("A001").is_some(),
-        "no sequences to flatten"
-    );
+    assert!(h.query_by_label("A001").is_some(), "no sequences to lift");
 }
 
 #[test]

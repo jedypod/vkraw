@@ -1,12 +1,16 @@
 //! One ProRes movie per image sequence among the submitted frames. Planning only
-//! reads the filesystem.
-use crate::{discovery::DiscoveredInput, output::Action, sequence, settings::Existing};
+//! reads the filesystem, and opens clips for their frame rate.
+use crate::{
+    discovery::DiscoveredInput, output::Action, sequence, sequence_name::sequence_name,
+    settings::Existing,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
+use vkraw_core::prores::FrameRate;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoviePlan {
@@ -17,6 +21,8 @@ pub struct MoviePlan {
     pub slots: Vec<usize>,
     /// Movie length, gaps included.
     pub frames: usize,
+    /// A clip's own frame rate; file sequences use the configured rate.
+    pub rate: Option<FrameRate>,
     pub action: Action,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,23 +45,10 @@ impl Plan {
     }
 }
 
-/// A movie's file name: the sequence prefix without trailing separators, or the
-/// source folder's name when the frames are named by number alone.
-fn movie_name(key: &sequence::Key) -> String {
-    let prefix = key.prefix.to_string_lossy();
-    let name = prefix.trim_end_matches(['_', '-', '.', ' ']);
-    let name = if name.is_empty() {
-        key.directory
-            .file_name()
-            .map_or("sequence".into(), |n| n.to_string_lossy())
-    } else {
-        name.into()
-    };
-    format!("{name}.mov")
-}
-
-/// Map each sequence of `inputs` to a movie beside where its first frame's EXR would
-/// go below `directory`, rejecting two sequences that would share a movie.
+/// Map each sequence of `inputs` to a movie named after it below `directory`,
+/// rejecting two sequences that would share a movie. A clip's movie takes the
+/// clip's place in the mirrored source tree; a file sequence's takes its
+/// folder's place. Inputs carry their mirrored, unrenamed output paths.
 pub fn plan(inputs: &[DiscoveredInput], directory: &Path, existing: Existing) -> Result<Plan> {
     let sequences = sequence::detect(
         inputs
@@ -68,10 +61,25 @@ pub fn plan(inputs: &[DiscoveredInput], directory: &Path, existing: Existing) ->
     let mut movies = Vec::new();
     for sequence in &sequences {
         let first = &sequence.members[0];
-        let relative = &inputs[first.id].relative_output;
-        let output = directory
-            .join(relative.parent().unwrap_or(Path::new("")))
-            .join(movie_name(&sequence.key));
+        let mirrored = &inputs[first.id].relative_output;
+        let folder = match sequence.key.clip {
+            true => mirrored.parent(),
+            false => mirrored.parent().and_then(Path::parent),
+        };
+        let mut name = sequence_name(&sequence.key);
+        name.push(".mov");
+        let output = directory.join(folder.unwrap_or(Path::new(""))).join(name);
+        let rate = match sequence.key.clip {
+            true => {
+                let path = &inputs[first.id].source.path;
+                let (numerator, denominator) = vkraw_core::source::open_clip(path)?.summary().fps;
+                Some(
+                    FrameRate::new(numerator, denominator)
+                        .with_context(|| format!("frame rate of {}", path.display()))?,
+                )
+            }
+            false => None,
+        };
         ensure!(
             outputs.insert(output.clone()),
             "two sequences would both write {}",
@@ -105,6 +113,7 @@ pub fn plan(inputs: &[DiscoveredInput], directory: &Path, existing: Existing) ->
             members: sequence.members.iter().map(|m| m.id).collect(),
             frames: slots[slots.len() - 1] + 1,
             slots,
+            rate,
             action,
         });
     }
@@ -147,13 +156,15 @@ mod tests {
         let plan = plan(&inputs, dir.path(), Existing::Skip).unwrap();
         assert_eq!(plan.standalone, [4]);
         let a = &plan.movies[1];
-        assert_eq!(a.output, dir.path().join("shoot/A002_998.mov"));
+        // Frames mirrored into shoot/: the movie replaces that folder.
+        assert_eq!(a.output, dir.path().join("A002_998.mov"));
+        assert_eq!(a.rate, None);
         assert_eq!(a.members, [1, 0, 3, 2]);
         assert_eq!(a.slots, [0, 2, 3, 4]);
         assert_eq!(a.frames, 5);
         assert_eq!(a.action, Action::Write);
         // Frames named by number alone take their folder's name.
-        assert_eq!(plan.movies[0].output, dir.path().join("shoot/raw.mov"));
+        assert_eq!(plan.movies[0].output, dir.path().join("raw.mov"));
     }
     #[test]
     fn existing_movies_are_kept_or_replaced_and_shared_names_rejected() {
@@ -162,8 +173,7 @@ mod tests {
             .into_iter()
             .map(input)
             .collect();
-        fs::create_dir(dir.path().join("shoot")).unwrap();
-        fs::write(dir.path().join("shoot/clip.mov"), b"old").unwrap();
+        fs::write(dir.path().join("clip.mov"), b"old").unwrap();
         assert_eq!(
             plan(&inputs, dir.path(), Existing::Skip).unwrap().movies[0].action,
             Action::Skip
@@ -176,5 +186,28 @@ mod tests {
         both.extend(["/a/clip-1.cr2", "/a/clip-2.cr2"].map(input));
         let error = plan(&both, dir.path(), Existing::Replace).unwrap_err();
         assert!(format!("{error:#}").contains("clip.mov"), "{error:#}");
+    }
+    #[test]
+    fn a_clip_becomes_a_movie_in_its_place_at_its_own_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("A001.MLV");
+        crate::test_mlv::write_clip(&clip, 3);
+        let inputs: Vec<_> = (0..3)
+            .map(|i| DiscoveredInput {
+                located: clip.clone(),
+                source: vkraw_core::source::FrameSource::clip_frame(&clip, i),
+                relative_output: "shoot/A001.exr".into(),
+                root: None,
+                namespace: None,
+            })
+            .collect();
+        let out = dir.path().join("out");
+        let plan = plan(&inputs, &out, Existing::Skip).unwrap();
+        let movie = &plan.movies[0];
+        assert_eq!(movie.output, out.join("shoot/A001.mov"));
+        assert_eq!(
+            (movie.frames, movie.rate),
+            (3, Some(FrameRate::new(25, 1).unwrap()))
+        );
     }
 }

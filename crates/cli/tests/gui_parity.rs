@@ -53,7 +53,8 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
         .submit(RunSpec {
             id: 1,
             kind: RunKind::Selection,
-            frames: vec![(id, queue.input(id, false).unwrap())],
+            frames: vec![(id, queue.input(id).unwrap())],
+            sequences: queue.sequences().to_vec(),
             directory: output.to_owned(),
             effective: settings.resolve(&Registries::BUILTIN).unwrap(),
         })
@@ -166,11 +167,13 @@ fn command_line_and_gui_exports_decode_identically() {
 }
 
 #[test]
-fn sequence_detection_and_bypass_export_identical_frames_with_original_names() {
+fn sequence_detection_renames_frames_and_bypass_keeps_names_with_identical_pixels() {
     let d = tempfile::tempdir().unwrap();
     let source = d.path().join("take");
     std::fs::create_dir(&source).unwrap();
     let names = ["clip_000001", "clip_2", "clip_000003"];
+    // The default sequence name with sequences detected.
+    let renamed = ["clip.00001", "clip.00002", "clip.00003"];
     for name in names {
         std::fs::write(
             source.join(format!("{name}.DNG")),
@@ -203,15 +206,14 @@ fn sequence_detection_and_bypass_export_identical_frames_with_original_names() {
             enabled,
             "{stderr}"
         );
-        for name in names {
+        for name in if enabled { renamed } else { names } {
             assert!(output.join("take").join(format!("{name}.exr")).is_file());
         }
     }
-    for name in names {
-        let relative = format!("take/{name}.exr");
+    for (name, renamed) in names.iter().zip(renamed) {
         assert_eq!(
-            read(&d.path().join("enabled").join(&relative)),
-            read(&d.path().join("disabled").join(&relative))
+            read(&d.path().join(format!("enabled/take/{renamed}.exr"))),
+            read(&d.path().join(format!("disabled/take/{name}.exr")))
         );
     }
 }

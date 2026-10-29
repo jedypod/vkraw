@@ -600,8 +600,9 @@ fn failed_frames_warn_and_a_serial_batch_continues_to_later_valid_frames() {
         log.contains("warning:") && log.contains("frame1.DNG") && log.contains("1 frame errors"),
         "{log}"
     );
-    assert!(!output.join("raw/frame1.exr").exists());
-    for frame in ["frame2.exr", "frame3.exr"] {
+    // The frames form a sequence, named by the default template.
+    assert!(!output.join("raw/frame.00001.exr").exists());
+    for frame in ["frame.00002.exr", "frame.00003.exr"] {
         exr::prelude::read_first_flat_layer_from_file(output.join("raw").join(frame)).unwrap();
     }
 }
@@ -998,4 +999,49 @@ fn a_clip_converts_every_frame_to_numbered_exrs() {
             stderr(&result)
         );
     }
+}
+#[test]
+fn sequence_names_and_clip_movies_follow_their_settings() {
+    let d = tempfile::tempdir().unwrap();
+    let shoot = d.path().join("shoot");
+    fs::create_dir(&shoot).unwrap();
+    mlv::write_clip(&shoot.join("A001.MLV"), 2);
+    let out = d.path().join("renders");
+    let result = run_ok(&[
+        arg(&shoot),
+        "-o",
+        arg(&out),
+        "--sequence-name",
+        "{dir}/{width}x{height}/{name}_####.exr",
+        "--start-frame",
+        "1",
+        "--backend",
+        "cpu",
+    ]);
+    for n in 1..=2 {
+        let frame = out.join(format!("shoot/16x12/A001_{n:04}.exr"));
+        assert!(frame.is_file(), "{}", stderr(&result));
+    }
+    let invalid = run(&[arg(&shoot), "--sequence-name", "{name}.exr"]);
+    assert!(!invalid.status.success());
+    assert!(
+        stderr(&invalid).contains("frame number"),
+        "{}",
+        stderr(&invalid)
+    );
+    // A clip's movie takes the clip's place at the clip's own rate.
+    let movies = d.path().join("movies");
+    let log = stderr(&run_ok(&[
+        arg(&shoot),
+        "-o",
+        arg(&movies),
+        "--format",
+        "prores",
+        "--fps",
+        "24",
+        "--backend",
+        "cpu",
+    ]));
+    assert!(movies.join("shoot/A001.mov").is_file(), "{log}");
+    assert!(log.contains("at 25/1 fps"), "{log}");
 }

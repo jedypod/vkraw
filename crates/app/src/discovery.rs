@@ -41,8 +41,7 @@ pub fn frames(path: &Path) -> Result<Vec<FrameSource>> {
         .map(|i| FrameSource::clip_frame(path, i))
         .collect())
 }
-/// The first output frame number of a clip.
-pub const CLIP_START: u32 = 1001;
+
 /// `path` with its folder resolved (directory aliases removed) but its own
 /// filename kept, so a file symlink retains its name.
 pub(crate) fn located(path: &Path) -> io::Result<PathBuf> {
@@ -57,54 +56,14 @@ pub(crate) fn located(path: &Path) -> io::Result<PathBuf> {
 }
 /// The output path relative to the destination: `inside` (the input's path
 /// below its source root, or its filename) under the root's `namespace`,
-/// with `.exr`. Clip frame `index` is numbered from [`CLIP_START`]:
-/// `A001.MLV` frame 0 writes `A001.01001.exr`.
-pub(crate) fn relative_output(
-    namespace: Option<&OsStr>,
-    inside: &Path,
-    index: Option<u32>,
-) -> PathBuf {
+/// with `.exr`. Sequence frames are renamed from this by
+/// [`crate::sequence_name::apply`]; a clip's frames all share it until then.
+pub(crate) fn relative_output(namespace: Option<&OsStr>, inside: &Path) -> PathBuf {
     let mut relative = namespace
         .map_or_else(PathBuf::new, PathBuf::from)
         .join(inside);
-    match index {
-        Some(index) => {
-            let mut name = relative.file_stem().unwrap_or_default().to_owned();
-            name.push(format!(
-                ".{:05}.exr",
-                u64::from(CLIP_START) + u64::from(index)
-            ));
-            relative.set_file_name(name);
-        }
-        None => {
-            relative.set_extension("exr");
-        }
-    }
+    relative.set_extension("exr");
     relative
-}
-/// Strip the immediate parent directory from the `relative_output` of every
-/// input that belongs to a detected image sequence.
-pub fn flatten_sequence_dirs(inputs: &mut [DiscoveredInput]) {
-    use crate::sequence;
-    let sequences = sequence::detect(
-        inputs
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (i, d.located.as_path(), d.source.index)),
-    );
-    for member in sequences.iter().flat_map(|s| &s.members) {
-        let input = &mut inputs[member.id];
-        input.relative_output = without_parent(&input.relative_output);
-    }
-}
-/// `path` without its immediate parent directory, if it has one.
-pub(crate) fn without_parent(path: &Path) -> PathBuf {
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
-            parent.parent().unwrap_or(Path::new("")).join(name)
-        }
-        _ => path.to_owned(),
-    }
 }
 /// What a directory entry is, following file symlinks. Directory symlinks
 /// are reported rather than followed, so walks cannot cycle.
@@ -144,7 +103,7 @@ fn add(path: &Path, root: Option<&Root>, inputs: &mut Vec<DiscoveredInput>) -> R
     let namespace = root.and_then(|r| r.namespace.as_deref());
     for source in frames(&canonical)? {
         inputs.push(DiscoveredInput {
-            relative_output: relative_output(namespace, inside, source.index),
+            relative_output: relative_output(namespace, inside),
             located: located.clone(),
             source,
             root: root.map(|r| r.path.clone()),

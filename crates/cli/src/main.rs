@@ -9,7 +9,7 @@ use vkraw_app::{
     discovery, output,
     registry::Registries,
     schema::{self, Descriptor, Kind, Value},
-    sequence,
+    sequence, sequence_name,
     settings::{self as app, Settings},
     units, white_balance,
 };
@@ -62,8 +62,10 @@ struct Cli {
     crop: String,
     #[arg(long, help_heading = "Output", help = help("ignore-orientation"))]
     ignore_orientation: bool,
-    #[arg(long, help_heading = "Output", help = help("flatten-sequence"))]
-    flatten_sequence: bool,
+    #[arg(long, value_name = "TEMPLATE", help_heading = "Output", help = help("sequence-name"))]
+    sequence_name: Option<String>,
+    #[arg(long, value_name = "N", help_heading = "Output", help = help("start-frame"))]
+    start_frame: Option<u64>,
     #[arg(short = 'a', long, default_value = "dmod", value_name = "SPEC", value_parser = algorithm_spec,
         help_heading = "Demosaic", help = algorithm_help())]
     algorithm: String,
@@ -410,8 +412,11 @@ fn settings(c: &Cli) -> Result<Settings> {
     if let Some(mode) = c.cfa {
         values.push(("cfa-level", choice(&mode.number().to_string())));
     }
-    if c.flatten_sequence {
-        values.push(("flatten-sequence", Value::Bool(true)));
+    if let Some(template) = &c.sequence_name {
+        values.push(("sequence-name", Value::Text(template.clone())));
+    }
+    if let Some(start) = c.start_frame {
+        values.push(("start-frame", Value::Integer(Some(start))));
     }
     match white_balance::with_tint(c.white_balance.clone().unwrap_or_default(), c.tint)? {
         WhiteBalance::AsShot => {}
@@ -566,9 +571,6 @@ fn convert(c: Cli) -> Result<()> {
         )
     })?;
     let mut paths = discovery::discover(&c.paths)?;
-    if requested.flatten_sequence {
-        discovery::flatten_sequence_dirs(&mut paths);
-    }
     if let Some(movie) = &effective.movie {
         ensure!(
             !c.no_sequences,
@@ -576,21 +578,27 @@ fn convert(c: Cli) -> Result<()> {
         );
         return convert_movies(&c, &effective, movie, &paths, requested.existing);
     }
-    if !c.no_sequences {
-        let sequences = sequence::detect(
-            paths
-                .iter()
-                .enumerate()
-                .map(|(id, input)| (id, input.located.as_path(), input.source.index)),
+    // Clips are sequences even with --no-sequences.
+    let sequences = sequence::detect(
+        paths
+            .iter()
+            .enumerate()
+            .filter(|(_, input)| !c.no_sequences || input.source.index.is_some())
+            .map(|(id, input)| (id, input.located.as_path(), input.source.index)),
+    );
+    if !sequences.is_empty() {
+        let members: usize = sequences.iter().map(|s| s.members.len()).sum();
+        eprintln!(
+            "Detected {} image sequence(s), {members} frames, named {}",
+            sequences.len(),
+            requested.sequence_name
         );
-        if !sequences.is_empty() {
-            let members: usize = sequences.iter().map(|s| s.members.len()).sum();
-            eprintln!(
-                "Detected {} image sequence(s), {members} frames (original output filenames retained)",
-                sequences.len()
-            );
-        }
     }
+    sequence_name::apply(
+        &mut paths,
+        &effective.naming,
+        &sequence_name::groups(&sequences, Some),
+    )?;
     let (jobs, skipped) = output::jobs(&paths, c.output.as_deref(), requested.existing)?;
     let options = effective.develop.clone();
     let settings = effective.exr.clone();
@@ -695,9 +703,12 @@ fn convert_movies(
         eprintln!("Vulkan adapter: {adapter}");
     }
     let backend = backend.compute;
-    let settings = &options.settings;
     let mut failures = 0;
     for movie in &plan.movies {
+        let settings = &vkraw_core::prores::encode::Settings {
+            rate: movie.rate.unwrap_or(options.settings.rate),
+            ..options.settings
+        };
         if movie.action == output::Action::Skip {
             eprintln!("Skipping existing {}", movie.output.display());
             continue;

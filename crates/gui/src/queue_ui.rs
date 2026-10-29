@@ -67,7 +67,7 @@ fn status_color(ui: &Ui, kind: StatusKind) -> Color32 {
     }
 }
 impl QueueView {
-    fn rebuild(&mut self, queue: &Queue, flatten_sequence: bool) {
+    fn rebuild(&mut self, queue: &Queue, lift_sequences: bool) {
         let key = (
             queue.revision(),
             self.filter.clone(),
@@ -76,13 +76,13 @@ impl QueueView {
             } else {
                 0
             },
-            flatten_sequence,
+            lift_sequences,
         );
         if self.built.as_ref() == Some(&key) {
             self.summarize(queue);
             return;
         }
-        self.tree = queue.tree(&self.filter, flatten_sequence).into();
+        self.tree = queue.tree(&self.filter, lift_sequences).into();
         self.summarized = None;
         self.summarize(queue);
         // Removed rows leave the selection; expansion is kept by key.
@@ -283,8 +283,8 @@ impl QueueView {
     }
 
     pub fn show(app: &mut VKrawApp, ui: &mut Ui) {
-        app.queue_view
-            .rebuild(&app.queue, app.settings.flatten_sequence);
+        let lift = app.lift_sequences();
+        app.queue_view.rebuild(&app.queue, lift);
         if app.queue.is_empty() {
             empty(app, ui);
             return;

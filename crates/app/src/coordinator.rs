@@ -13,6 +13,8 @@ use crate::{
     movie,
     output::{self, Action, Collisions, Destination},
     queue::FrameId,
+    sequence::Sequence,
+    sequence_name::{self, Naming},
     settings::{Effective, Existing},
     view::ViewImage,
 };
@@ -47,6 +49,9 @@ pub struct RunSpec {
     pub id: u64,
     pub kind: RunKind,
     pub frames: Vec<(FrameId, DiscoveredInput)>,
+    /// The queue's sequences, so submitted frames are named as members of
+    /// their whole sequence.
+    pub sequences: Vec<Arc<Sequence<FrameId>>>,
     /// The output folder; frames keep their source tree beneath it.
     pub directory: PathBuf,
     pub effective: Effective,
@@ -185,6 +190,9 @@ pub enum PreviewEvent {
 pub struct PlanRequest {
     pub revision: u64,
     pub frames: Vec<(FrameId, DiscoveredInput)>,
+    /// See [`RunSpec::sequences`].
+    pub sequences: Vec<Arc<Sequence<FrameId>>>,
+    pub naming: Naming,
     pub directory: PathBuf,
     pub overwrite: bool,
     /// Plan one movie per sequence instead of one EXR per frame.
@@ -508,6 +516,23 @@ fn movie_outputs(
         .map(|((id, _), (output, action))| (*id, output, action))
         .collect()
 }
+/// The submitted inputs, with sequence frames renamed as members of the
+/// queue's whole sequences.
+fn named(
+    frames: &[(FrameId, DiscoveredInput)],
+    sequences: &[Arc<Sequence<FrameId>>],
+    naming: &Naming,
+) -> Result<Vec<DiscoveredInput>> {
+    let index: std::collections::HashMap<_, _> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, (f, _))| (*f, i))
+        .collect();
+    let mut inputs: Vec<_> = frames.iter().map(|(_, i)| i.clone()).collect();
+    let groups = sequence_name::groups(sequences, |f| index.get(&f).copied());
+    sequence_name::apply(&mut inputs, naming, &groups)?;
+    Ok(inputs)
+}
 fn run_plan(request: PlanRequest) -> PlanOutcome {
     let inputs: Vec<_> = request.frames.iter().map(|(_, i)| i.clone()).collect();
     let result = if inputs.is_empty() {
@@ -517,21 +542,24 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
             .map(|plan| movie_outputs(&request.frames, &plan))
             .map_err(|e| format!("{e:#}"))
     } else {
-        output::plan(
-            &inputs,
-            Destination::Directory(&request.directory),
-            existing(request.overwrite),
-            Collisions::Reject,
-        )
-        .map(|plan| {
-            request
-                .frames
-                .iter()
-                .zip(plan.entries)
-                .map(|((id, _), e)| (*id, e.output, e.action))
-                .collect()
-        })
-        .map_err(|e| format!("{e:#}"))
+        named(&request.frames, &request.sequences, &request.naming)
+            .and_then(|inputs| {
+                output::plan(
+                    &inputs,
+                    Destination::Directory(&request.directory),
+                    existing(request.overwrite),
+                    Collisions::Reject,
+                )
+            })
+            .map(|plan| {
+                request
+                    .frames
+                    .iter()
+                    .zip(plan.entries)
+                    .map(|((id, _), e)| (*id, e.output, e.action))
+                    .collect()
+            })
+            .map_err(|e| format!("{e:#}"))
     };
     PlanOutcome {
         revision: request.revision,
@@ -644,15 +672,18 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
     if let Some(options) = &spec.effective.movie {
         return run_movies(inner, &spec, &inputs, options, cancel, running, start);
     }
-    let plan = match output::plan(
-        &inputs,
-        Destination::Directory(&spec.directory),
-        existing(spec.effective.exr.overwrite),
-        Collisions::Reject,
-    ) {
-        Ok(plan) => plan,
-        Err(e) => return reject(format!("{e:#}")),
-    };
+    let plan =
+        match named(&spec.frames, &spec.sequences, &spec.effective.naming).and_then(|inputs| {
+            output::plan(
+                &inputs,
+                Destination::Directory(&spec.directory),
+                existing(spec.effective.exr.overwrite),
+                Collisions::Reject,
+            )
+        }) {
+            Ok(plan) => plan,
+            Err(e) => return reject(format!("{e:#}")),
+        };
     // Strict collisions keep one entry per input, in input order.
     let mut writes = Vec::new();
     let mut skipped = Vec::new();
@@ -862,7 +893,10 @@ fn run_movies(
                     overwrite: spec.effective.exr.overwrite,
                 },
                 &spec.effective.develop,
-                &options.settings,
+                &vkraw_core::prores::encode::Settings {
+                    rate: m.rate.unwrap_or(options.settings.rate),
+                    ..options.settings
+                },
                 &transform,
                 &schedule,
                 backend.compute.as_ref(),

@@ -5,7 +5,11 @@
 //! selected, white balance during a level-2 CFA export, ...) are retained so
 //! switching back restores them, but they are omitted from [`Effective`] and
 //! never cause validation errors.
-use crate::{registry::Registries, schema::format_list};
+use crate::{
+    registry::Registries,
+    schema::format_list,
+    sequence_name::{Naming, Template},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -383,8 +387,12 @@ pub struct Settings {
     pub dwa_level: f32,
     pub format: Format,
     pub prores: ProResSettings,
-    /// Strip each detected sequence's parent directory from output paths.
-    pub flatten_sequence: bool,
+    /// Output name template for image-sequence frames; see
+    /// [`crate::sequence_name`].
+    pub sequence_name: String,
+    /// First output frame number; None keeps file sequences' numbers and
+    /// starts clips at 1001.
+    pub start_frame: Option<u64>,
     pub existing: Existing,
     pub backend: BackendChoice,
     /// Most frames in flight.
@@ -431,7 +439,8 @@ impl Default for Settings {
             dwa_level: ExrSettings::default().dwa_level,
             format: Format::Exr,
             prores: ProResSettings::default(),
-            flatten_sequence: false,
+            sequence_name: crate::sequence_name::DEFAULT.into(),
+            start_frame: None,
             existing: Existing::Skip,
             backend: BackendChoice::Auto,
             parallel: schedule.max_inflight,
@@ -471,6 +480,8 @@ pub struct Effective {
     pub exr: ExrSettings,
     /// Set for ProRes output: each sequence becomes one movie.
     pub movie: Option<MovieOptions>,
+    /// How EXR sequence frames are named.
+    pub naming: Naming,
     pub memory_policy: MemoryPolicy,
     pub max_inflight: usize,
     pub threads: usize,
@@ -925,10 +936,24 @@ impl Settings {
                 }
             },
         };
+        let template = Template::parse(&self.sequence_name);
+        if let Err(e) = &template {
+            issue("sequence-name", format!("{e:#}"));
+        }
+        if !movie {
+            export.push(("sequence-name".into(), self.sequence_name.clone()));
+            if let Some(start) = self.start_frame {
+                export.push(("start-frame".into(), start.to_string()));
+            }
+        }
         if !issues.is_empty() {
             return Err(issues);
         }
         Ok(Effective {
+            naming: Naming {
+                template: template.expect("issues are reported above"),
+                start: self.start_frame,
+            },
             develop: DevelopOptions {
                 hot_pixels,
                 cfa,

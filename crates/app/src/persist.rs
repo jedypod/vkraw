@@ -161,9 +161,21 @@ fn unknown_keys(found: &toml::Table, known: &toml::Table, prefix: &str, notes: &
         }
     }
 }
-fn settings_from(raw: toml::Value, registries: &Registries) -> Result<(Settings, Vec<String>)> {
-    let settings: Settings = raw.clone().try_into().context("invalid settings values")?;
+fn settings_from(mut raw: toml::Value, registries: &Registries) -> Result<(Settings, Vec<String>)> {
     let mut notes = Vec::new();
+    // Before sequence names, flatten-sequence removed each sequence's folder.
+    if let toml::Value::Table(table) = &mut raw
+        && let Some(flatten) = table.remove("flatten-sequence")
+        && flatten.as_bool() == Some(true)
+        && !table.contains_key("sequence-name")
+    {
+        let name = "{name}.%05d.exr";
+        table.insert("sequence-name".into(), name.into());
+        notes.push(format!(
+            "flatten-sequence is replaced by sequence-name = \"{name}\""
+        ));
+    }
+    let settings: Settings = raw.clone().try_into().context("invalid settings values")?;
     if let (toml::Value::Table(found), toml::Value::Table(known)) =
         (&raw, toml::Value::try_from(&settings)?)
     {
@@ -607,6 +619,24 @@ mod tests {
         assert!(parse_preset(&invalid, &Registries::BUILTIN).is_err());
     }
     #[test]
+    fn flatten_sequence_presets_become_a_sequence_name() {
+        let preset = |flatten: bool| {
+            parse_preset(
+                &format!(
+                    "format = \"{PRESET_FORMAT}\"\nversion = 1\n[settings]\nflatten-sequence = {flatten}\n"
+                ),
+                &Registries::BUILTIN,
+            )
+            .unwrap()
+        };
+        let flat = preset(true);
+        assert_eq!(flat.value.1.sequence_name, "{name}.%05d.exr");
+        assert_eq!(flat.notes.len(), 1, "{:?}", flat.notes);
+        let kept = preset(false);
+        assert_eq!(kept.value.1.sequence_name, crate::sequence_name::DEFAULT);
+        assert!(kept.notes.is_empty(), "{:?}", kept.notes);
+    }
+    #[test]
     fn sessions_restore_queue_ids_missing_sources_and_interrupt_active_work() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap().join("shoot");
@@ -697,14 +727,15 @@ mod tests {
             FrameSource::clip_frame(&clip, 1)
         );
         assert_eq!(
-            s.queue.input(ids[3], false).unwrap().relative_output,
-            Path::new("shoot/A001.01002.exr")
+            s.queue.input(ids[3]).unwrap().relative_output,
+            Path::new("shoot/A001.exr"),
+            "renamed per frame only when planned"
         );
         assert_eq!(text.matches("index = ").count(), 2, "stills store no index");
         assert_eq!(s.queue.frame(ids[0]).unwrap().status, Status::Interrupted);
         assert!(s.queue.frame(ids[1]).unwrap().missing);
         assert_eq!(
-            s.queue.input(ids[0], false).unwrap().relative_output,
+            s.queue.input(ids[0]).unwrap().relative_output,
             Path::new("shoot/a/1.exr")
         );
         assert_eq!(s.expanded, expanded);

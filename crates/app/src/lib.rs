@@ -15,6 +15,7 @@ pub mod queue;
 pub mod registry;
 pub mod schema;
 pub mod sequence;
+pub mod sequence_name;
 pub mod settings;
 pub mod units;
 pub mod view;
@@ -24,7 +25,7 @@ pub mod white_balance;
 #[cfg(test)]
 mod discovery_tests;
 #[cfg(test)]
+mod output_tests;
+#[cfg(test)]
 #[path = "../../../tests/support/mlv.rs"]
 mod test_mlv;
-#[cfg(test)]
-mod output_tests;

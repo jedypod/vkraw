@@ -23,6 +23,7 @@ use vkraw_app::{
     persist,
     queue::{Added, FrameId, NodeKey, Queue, Status},
     registry::Registries,
+    sequence_name::{Naming, Template},
     settings::{Effective, Issue, Settings},
     units,
     viewer::ViewTarget,
@@ -123,7 +124,7 @@ pub struct ScanStatus {
 #[derive(Default)]
 pub struct PlanView {
     pub revision: u64,
-    pub requested: Option<(u64, u64, Option<PathBuf>)>,
+    pub requested: Option<(u64, u64, Naming, Option<PathBuf>)>,
     pub outcome: Option<PlanOutcome>,
     pub outputs: HashMap<FrameId, (PathBuf, Action)>,
     pub changed_at: Option<Instant>,
@@ -503,8 +504,9 @@ impl VKrawApp {
             kind: kind.clone(),
             frames: frames
                 .iter()
-                .filter_map(|f| Some((*f, self.queue.input(*f, self.settings.flatten_sequence)?)))
+                .filter_map(|f| Some((*f, self.queue.input(*f)?)))
                 .collect(),
+            sequences: self.queue.sequences().to_vec(),
             directory,
             effective: effective.clone(),
         };
@@ -774,11 +776,15 @@ impl VKrawApp {
             .map(|e| e.exr.overwrite)
             .unwrap_or(false);
         let movie = self.effective.as_ref().is_ok_and(|e| e.movie.is_some());
+        // Unresolvable settings keep the last valid naming's default.
+        let naming = self
+            .effective
+            .as_ref()
+            .map_or_else(|_| Naming::default(), |e| e.naming.clone());
         let key = (
             self.queue.revision(),
-            u64::from(overwrite)
-                | u64::from(movie) << 1
-                | u64::from(self.settings.flatten_sequence) << 2,
+            u64::from(overwrite) | u64::from(movie) << 1,
+            naming.clone(),
             self.output_directory.clone(),
         );
         if self.plan.requested.as_ref() == Some(&key) {
@@ -803,11 +809,13 @@ impl VKrawApp {
             .queue
             .ordered()
             .into_iter()
-            .filter_map(|f| Some((f, self.queue.input(f, self.settings.flatten_sequence)?)))
+            .filter_map(|f| Some((f, self.queue.input(f)?)))
             .collect();
         self.coordinator.request_plan(PlanRequest {
             revision: self.plan.revision,
             frames,
+            sequences: self.queue.sequences().to_vec(),
+            naming,
             directory,
             overwrite,
             movie,
@@ -864,6 +872,13 @@ impl VKrawApp {
             .filter(|f| clip(*f).is_some() && clip(*f) == clip(first))
             .unwrap_or(first);
         self.queue_view.navigate(&self.queue, frame);
+    }
+    /// Whether queued sequences are shown where their outputs go, outside
+    /// their source folder: movies take their folder's place, and frames do
+    /// when the name template leaves the folder.
+    pub fn lift_sequences(&self) -> bool {
+        self.settings.movie()
+            || Template::parse(&self.settings.sequence_name).is_ok_and(|t| !t.keeps_folder())
     }
     fn view_target(&self, frame: FrameId) -> Option<ViewTarget> {
         let f = self.queue.frame(frame)?;
@@ -1486,14 +1501,6 @@ impl VKrawApp {
                     .changed()
                 {
                     self.set_detect_sequences(detect);
-                }
-                let mut flatten = self.settings.flatten_sequence;
-                if ui
-                    .add_enabled(detect, egui::Checkbox::new(&mut flatten, "Flatten sequence folders"))
-                    .on_hover_text("Remove each detected image sequence's parent folder from the output path. Switching to ProRes turns it on; switching to EXR turns it off.")
-                    .changed()
-                {
-                    settings_ui::set(self, "flatten-sequence", vkraw_app::schema::Value::Bool(flatten));
                 }
                 ui.separator();
                 let blocker = self.submit_blocker();

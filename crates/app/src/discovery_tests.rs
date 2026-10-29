@@ -188,7 +188,8 @@ fn a_clip_expands_to_numbered_frames_and_its_chunks_are_not_inputs() {
     // A chunk without its clip is not an input.
     let chunks = d.path().join("chunks");
     let chunk = file(&chunks, "B002.M00");
-    let inputs = discover(std::slice::from_ref(&shoot)).unwrap();
+    let mut inputs = discover(std::slice::from_ref(&shoot)).unwrap();
+    crate::sequence_name::apply_detected(&mut inputs, &Default::default(), true).unwrap();
     let outputs: Vec<_> = inputs.iter().map(|i| i.relative_output.clone()).collect();
     assert_eq!(
         outputs,
