@@ -1392,14 +1392,14 @@ dependencies = [
 [[package]]
 name = "exr"
 version = "1.74.2"
-source = "git+https://github.com/jedypod/exrs?branch=dwa-perf#d1df115fe629119c145b9232240145952ad92682"
+source = "git+https://github.com/jedypod/exrs?branch=dwa-perf#d63f0f2707978159c2f713ca4b2e0ff4ae786c09"
 dependencies = [
  "bit_field",
  "half",
  "lebe",
- "miniz_oxide 0.8.9",
  "multiversion",
  "smallvec",
+ "zlib-rs",
  "zune-inflate",
 ]
 
