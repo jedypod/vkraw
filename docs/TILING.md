@@ -53,7 +53,7 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 
 | Algorithm | Halo on each side | CPU scratch B/px | GPU B/px | Bound |
 | --- | ---: | ---: | ---: | --- |
-| DMOD | 9 | 8 | 36 | Demodulation reach 3 + one-sided runs 5, chroma 1 |
+| DMOD | 9 | 12 | 36 | Demodulation reach 3 + one-sided runs 5, chroma 1 |
 | DWI | 6 | 8 | 36 | Directional interpolation chain |
 | GDWI | 7 | 8 | 36 | Green, chroma and median chain |
 | MLRI | 27 | 224 | 140 | Guided filters, residuals and GBTF/chroma reconstruction |

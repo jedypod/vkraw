@@ -36,9 +36,15 @@ difference (towards N, S, W and E over five pixels) are green candidates,
 weighted by the inverse square of their roughness, the sum of absolute first
 differences over the run: a side that crosses an edge of any kind is rough and
 loses its vote. Four diagonal candidates (the `diag` setting, on by default)
-follow thin lines near 45° that both the row and column estimates straddle; a
-texture prior, the relative pixel-scale contrast in a 9×9 window, holds them
-back where dense texture would alias through them. Red and blue are green plus
+follow lines near 45° that both the row and column estimates straddle. Each is
+green alone at the half-pixel point on its side, interpolated along the
+diagonal of greens with a six-tap half-sample filter, so red and blue
+misregistration (lateral chromatic aberration) does not bead lines. A texture
+prior, the relative pixel-scale contrast in a 9×9 window, holds them back where
+dense texture would alias through them; the contrast is scaled by the squared
+fine ratio (pixel-pitch energy over two-pixel-step energy), which relaxes the
+prior on edges and lines a few pixels wide and tightens it on pitch-scale
+texture. Red and blue are green plus
 the colour difference interpolated linearly on its own lattice, so all of their
 high frequencies are green's.
 
@@ -51,10 +57,10 @@ fast as DWI on both CPU and GPU with a small working set.
 Limitations: the diagonals can bead very dense periodic texture near the Bayer
 pitch when the texture prior does not catch it (`-a dmod:diag=0` disables them);
 chroma edges sharper than the five-pixel runs are blurred slightly. Fixed
-constants: SPAN 4, 7 taps, roughness power 2, diagonal span 1, texture prior
-0.02 under the log transfer.
+constants: SPAN 4, 7 taps, roughness power 2, diagonal span 1 (roughness), texture
+prior 0.02 under the log transfer, fine exponent 2.
 
-Source: this project's method (demosaic-dev/SCD_v1, 2026-10-23), ported from its
+Source: this project's method (demosaic-dev/DMOD_v1), ported from its
 Python reference; `crates/core/tests/data/dmod-linear.csv` freezes that reference.
 
 ## dwi — Directional weighted interpolation
