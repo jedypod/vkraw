@@ -34,6 +34,8 @@ pub struct CameraMetadata {
     pub profile_signature: String,
     /// Decoded source EXIF, including rational values and GPS fields.
     pub exif: crate::encoding::Metadata,
+    /// Conditions the decoder found, reported with the developed frame.
+    pub warnings: Vec<String>,
 }
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.
@@ -606,6 +608,13 @@ pub(crate) struct BlackPattern {
     pub levels: Vec<f32>,
 }
 impl BlackPattern {
+    pub fn uniform(level: f32) -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            levels: vec![level],
+        }
+    }
     fn rawler(black: &rawler::rawimage::BlackLevel) -> Self {
         Self {
             width: black.width,

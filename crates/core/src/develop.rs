@@ -424,7 +424,7 @@ pub(crate) fn develop_prepared(
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     };
     let mut metadata = frame.metadata.exif;
-    let mut warnings = Vec::new();
+    let mut warnings = frame.metadata.warnings;
     let highlight_name = if configured.highlight_unsupported(kind) {
         let reason = format!(
             "{} does not support {} sensors",
@@ -723,7 +723,7 @@ fn develop_cfa(
         demosaic_time: Duration::ZERO,
         color_time: Duration::ZERO,
         highlight_time: clip_scale.is_some().then_some(highlights.time),
-        warnings: Vec::new(),
+        warnings: frame.metadata.warnings,
     })
 }
 /// Develop a source the camera stored already demosaiced. Demosaic and
@@ -784,7 +784,7 @@ pub(crate) fn develop_rgb_prepared(
     )?;
     let (applied, size) = (frame.applied_orientation, frame.rgb.size());
     let sensor = move |r: Rect| applied.inverse().rect(r, size);
-    let mut warnings = Vec::new();
+    let mut warnings = std::mem::take(&mut frame.metadata.warnings);
     let (gains, matrix, native, output_gamut, white_balance, gamut_name) = match options.cfa {
         Some(mode) => {
             warnings.push(format!(

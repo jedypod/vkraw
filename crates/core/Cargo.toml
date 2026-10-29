@@ -17,6 +17,7 @@ tempfile.workspace = true
 sysinfo.workspace = true
 oxideav-core.workspace = true
 oxideav-prores.workspace = true
+mlvio.workspace = true
 
 [dev-dependencies]
 peak_alloc.workspace = true

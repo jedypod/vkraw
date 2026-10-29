@@ -2484,6 +2484,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlvio"
+version = "0.1.0"
+source = "git+https://github.com/jedypod/mlvio?rev=fa40de1a1325336b189f937ec0978adff3ee559c#fa40de1a1325336b189f937ec0978adff3ee559c"
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4203,6 +4208,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "exr",
+ "mlvio",
  "oxideav-core",
  "oxideav-prores",
  "peak_alloc",
