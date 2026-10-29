@@ -63,7 +63,7 @@ produces the same pixels in either.
 
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
-| 1 | **Decode** | Reads the RAW file with the `rawler` decoder and unpacks sensor values | CPU |
+| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV, through `mlvio`), and unpacks sensor values | CPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
@@ -112,6 +112,29 @@ itself, so you can inspect or demosaic it elsewhere.
 
 ---
 
+## Stills and clips
+
+A **frame source** is a file path plus, for a clip, a frame index. Everything
+after discovery (the queue, sessions, the viewer, the scheduler) handles frame
+sources, so a frame of a clip travels exactly like a still.
+
+A clip container is read through one small interface: its frame count, frame
+rate and size, a frame's decode, its shot information and its stored size.
+Each container format (MLV today) is one module and one entry in a table of
+formats with its file extensions and companion files (MLV's `.M00` chunks).
+Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
+the same normalize-and-orient code the stills use; a decoder that can only
+produce RGB (such as a vendor SDK) returns linear RGB like Canon sRAW does.
+
+Opening a clip indexes the whole container (MLV: one pass over the block
+headers). A process-wide cache keeps the 16 most recently used clips open,
+reopening one only when its file's size or modification time changes, so
+import, the viewer and every batch frame share one index. Frames are read with
+positional reads, so several threads decode from one open clip without locks.
+
+A clip is always a sequence. Its frames are named by the sequence name
+template and its movie keeps the clip's frame rate (see the README).
+
 ## Processing many frames at once
 
 A single frame passes through the stages in order. A batch of frames is
@@ -121,7 +144,7 @@ by small bounded queues, all sharing a single pool of CPU workers:
 
 ```mermaid
 flowchart LR
-    Q[(Input list)] --> D["Decoder thread<br/>admit · decode · analyse"]
+    Q[(Input list)] --> D["Decoder threads (up to 3)<br/>admit · decode · analyse"]
     D -- "queue<br/>(≤ --parallel)" --> P["Developer thread<br/>highlights · demosaic · colour"]
     D -- "queue<br/>(≤ --parallel)" --> P2["Second developer thread<br/>(GPU overlap)"]
     P -- "queue<br/>(≤ --parallel)" --> E["Encoder threads, one per frame in flight<br/>(--parallel) · compress EXR blocks"]
@@ -162,6 +185,11 @@ gantt
 
 Why it is built this way:
 
+- **Several frames decode at once.** Up to three decoder threads (never more
+  than `--parallel`) claim frames in order. A frame's decode and highlight
+  preparation run on one decoder, and many decoders use a single core (MLV's
+  lossless JPEG frames, several RAW formats), so one decoder would serialize
+  the batch. Admission still bounds their memory.
 - **Overlap hides waiting.** Disk reads, decoding and compression keep the
   machine busy while the demosaicer works. One measured eight-frame batch
   finished 22.5% faster with overlap, and a lossless float batch finished 38.8%
@@ -173,7 +201,7 @@ Why it is built this way:
   a second frame may enter, upload and start computing (see
   [The GPU path](#the-gpu-path)). It enters only when the memory budget can
   charge it a second workspace; otherwise frames stay one at a time. Two
-  developer threads take frames in decode order.
+  developer threads take frames in the order they finish decoding.
 - **Bounded queues provide back-pressure.** `--parallel` (default 4) caps how
   many frames are in flight. If encoding is slow, the queues fill and decoding
   pauses, so memory cannot grow without limit.
@@ -528,6 +556,7 @@ of state between frames:
 ```mermaid
 flowchart TB
     subgraph Life["Kept for the whole run"]
+        CLIPS["Open clips and their frame indexes<br/>(16 most recent, process-wide)"]
         DEV["GPU device & queue"]
         PIPE["Compiled shader pipelines<br/>(compiled once, on first use)"]
         POOL["CPU worker pool"]

@@ -50,6 +50,11 @@ disable publishing.
   from its `convert.rs` and `main.rs`.
 - ProRes frames are coded by oxideav-prores (Jed Smith's `encoder-perf` fork of
   OxideAV's crate, pinned by revision) and oxideav-core, both MIT.
+- MLV clips are read by mlvio (Jed Smith, MIT OR Apache-2.0,
+  [github.com/jedypod/mlvio](https://github.com/jedypod/mlvio), pinned by
+  revision). Its lossless JPEG decoder derives from liblj92 (Andrew Baldwin,
+  MIT) through Ilia Sibiryakov's Rust translation; see mlvio's `NOTICE`. Magic
+  Lantern and MLV-App were used as format references only.
 - exr 1.74.2 is BSD-3-Clause. Every other dependency uses a permissive license
   (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0 or CC0-1.0, often as a choice).
   See the locked upstream packages for their license notices and full

@@ -27,17 +27,19 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 ## Main window
 
 - **Toolbar**: Add files, Add folder, Add glob (a pattern as `vkraw` accepts
-  it), Render selection, Process queue, Retry failed, Cancel batch, and the
-  queue count. The menu saves and loads presets and sessions and shows diagnostics.
+  it), Detect image sequences, Retry failed, Cancel batch, and the queue
+  count. The menu saves and loads presets and sessions and shows diagnostics.
 - **Queue** (left): imported folders are roots with nested folders; files
   added on their own appear under *Loose files*. Rows show status as an icon
   and text, the elapsed time, the destination and a details button.
 - **Settings** (right): grouped processing and performance settings and a
   search field (Ctrl/Cmd+F over the panel). Scroll with the wheel or
   Alt+left-drag, which stops at either end; a plain drag never scrolls.
-- **Output** (below the queue): the output folder, *Replace existing files*
-  and a summary of the outputs to write; each row of the queue shows its own
-  destination.
+- **Output** (below the queue): the output folder, *Replace existing files*,
+  the sequence name and start frame, a summary of the outputs to write, then
+  the file format with its output gamut (EXR) or colorspace (ProRes), and
+  performance. **Render queue** is pinned at the bottom. Each row of the queue
+  shows its own destination.
 - **Status strip** (bottom): scanning, batch progress, elapsed time, the
   actual backend and processing memory. **Log** opens errors, warnings,
   per-frame timings and run summaries.
@@ -67,7 +69,7 @@ the viewer are added to the queue without changing the viewer's frame.
   folder removes every frame below it. *Undo* restores the most recent
   removals (64 groups) with their status. Frames in a running batch are
   locked (🔒) and stay until it finishes.
-- Filters change only what is shown. **Process queue always submits every
+- Filters change only what is shown. **Render queue always submits every
   queued frame**, including rows hidden by filters or collapsed folders, in
   natural path order.
 - Selection: click, Shift-click for a range, Ctrl/Cmd-click to toggle.
@@ -76,6 +78,11 @@ the viewer are added to the queue without changing the viewer's frame.
   a frame in the viewer or toggles a folder.
 
 ### Image sequences
+
+Drop or add a Magic Lantern `.MLV` clip like any RAW file: it is one sequence
+whose frames appear as its rows, labelled `A001.mlv [0-813]`; its split chunks
+(`.M00`…) are picked up with it and never listed. A clip is a sequence whether
+or not detection is on.
 
 **Detect image sequences** is enabled by default in the main toolbar and saved
 with the session. Files in the same directory form a sequence when their
@@ -96,11 +103,18 @@ so its files stay individual images. Numeric suffixes beyond the unsigned
 
 A sequence row shows its frame range and aggregate status. Click its triangle
 to expand individual frames; double-click or press Enter to open the sequence
-in the viewer. Selecting a sequence includes all of its frames for **Render
-selection** and **Remove from queue**, including children hidden by a filter.
-Individual children can still be selected separately. Each frame keeps its own
-status, source identity and output filename. **Process queue** includes every
-queued frame with grouping either on or off.
+in the viewer. Selecting a sequence includes all of its frames for rendering
+the selection and **Remove from queue**, including children hidden by a
+filter. Individual children can still be selected separately. Each frame keeps
+its own status, source identity and output filename. **Render queue** includes
+every queued frame with grouping either on or off.
+
+**Sequence name** (Output) names every sequence frame from a template, default
+`{name}/{name}.%05d.exr`, with a sample name under the field; **Start frame**
+renumbers sequences (Auto starts clips at 1001 and keeps file sequences'
+numbers). See [the README](../README.md#inputs-and-output) for the tokens and
+placement. When the template writes no folder, or in ProRes mode, file
+sequences are shown where their outputs go: outside their source folder.
 
 The viewer shows a bottom **Sequence frame** slider for the current sequence,
 along with the source frame number, position/count and range. Scrubbing visits
@@ -152,12 +166,15 @@ default.
 ### Exports
 
 An output folder must be chosen before the first export; vkraw-gui never writes
-into the launch folder implicitly. **Render selection** (also in a row's
-context menu) exports the selected frames and every frame inside a selected
-folder, including rows hidden by filters; **Process queue** exports
-everything. Every export goes to the output folder. The prospective outputs are computed in
+into the launch folder implicitly. **Render queue**, at the bottom of the
+output settings, exports everything. To export part of the queue, select more
+than one frame (or a folder or sequence) and choose **Render N selected
+frames** from a selected row's context menu: it exports the selected frames
+and every frame inside a selected folder, including rows hidden by filters.
+Every export goes to the output folder. The prospective outputs are computed in
 the background without creating anything and keep the command line's tree:
-each imported folder's name, then its relative path, with `.exr`. Distinct
+each imported folder's name, then its relative path, with `.exr`, and sequence
+frames named by the sequence name. Distinct
 frames that would map to the same output (including case-equivalent names and
 two imported folders with the same name) are a blocking error; one frame is
 never silently dropped.

@@ -69,6 +69,14 @@ cover DWAA/PIZ/ZIP/ZIPS decoding and Bayer half/float channel storage. GPU tests
 must run with actual device access; sandbox visibility may differ from the host.
 No remote Actions run is required for local development.
 
+MLV clips: synthetic clips are written by `tests/support/mlv.rs` (no camera
+data needed). To also decode the first and last frame of every clip in a folder
+of real clips:
+
+```sh
+VKRAW_MLV_DATASET=/path/to/mlv/clips cargo test -p vkraw-core --release --locked --test mlv_source
+```
+
 ## Regression inventory
 
 | Tests | Coverage |
@@ -84,6 +92,8 @@ No remote Actions run is required for local development.
 | Core `prores_movie` | One sequence to one movie through the shared scheduler with frames completing out of order: a numbering gap and an undecodable member become black frames (reported failures, batch still published), nothing left beside the movie, no movie when no frame develops; `ffprobe`/`ffmpeg` (skipped when not installed) check codec, fourcc, rate, frame count and black versus image luma |
 | App `settings` ProRes/persist tests, `movie` planning, coordinator `prores_exports_one_movie_per_sequence_and_skips_other_frames`, CLI `prores_makes_one_movie_per_sequence_through_a_lut` and `movie_options_are_rejected_where_they_do_not_apply` | ProRes settings resolve (colorspace gamut replaces the output gamut, only the colorspace changes the processing key, LUT and tags change the export key, issues per field, CFA export stays EXR), presets round-trip and old presets export EXR, one movie per sequence named by its prefix (or folder), standalone frames skipped with a note, existing movies kept or replaced, shared movie names rejected, black-frame notes, CLI rate ratios, LUT colour tags via `ffprobe`, inactive movie options rejected |
 | App `display::a_lut_replaces_the_tonescale_and_keeps_an_adjustable_gamma`, GUI `presented_lut_values_follow_the_lut_formula` (required-device Vulkan) | The viewer LUT contract (channel select, exposure, curve table, tetrahedral LUT, clamp, adjustable gamma; gamma set to 1 on load and restored on clear; old sessions) and the shader against it within one 8-bit code on Unorm and sRGB targets, over a domain wider than [0, 1], HDR and negative samples, with the NaN marker |
+| Core `mlv_source`, `scheduling::frames_decode_concurrently` | MLV through the source front door: frame geometry from the VIDF crop position (active area, crop and CFA phase), normalized and raw-code levels, camera/WBAL/matrix metadata and `mlv/*` keys, shot info, stored bytes, out-of-range frames, clips named as stills, chunk companions, the clip cache reopening a changed file, a full batch; real clips with `VKRAW_MLV_DATASET`; several frames decoding at once |
+| App `sequence`, `sequence_name`, discovery/import clip tests, `persist` sessions, `movie` clip plan, CLI `a_clip_converts_every_frame_to_numbered_exrs` and `sequence_names_and_clip_movies_follow_their_settings` | Clips as one sequence numbered by index, chunk files skipped or rejected, session frame indices and older sessions, template parsing/validation/rendering, placement (a clip's file, a file sequence's folder), start frames and selections named as their whole sequence, flatten-sequence presets migrated, clip movies at the clip's place and rate |
 | Core `metadata` | Source EXIF in RGB/Bayer EXRs, camera/output chromaticities and actual conversion matrix, distinct post-demosaic crop rectangles |
 | Gamut unit test and CLI `davinci_wide_gamut_matches_custom_primaries_and_records_metadata` | Blackmagic's published DWG forward/inverse matrices, D65 neutral mapping, built-in/custom pixel equality and saved EXR chromaticities |
 | Core `raw_dng`, `raw_dimensions`, raw unit tests | Linearization, black subtraction/deltas, normalization, CFA geometry, RAW dimension probes, orientation applied at normalize for every EXIF value and `--ignore-orientation` |

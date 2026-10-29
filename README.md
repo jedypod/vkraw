@@ -11,6 +11,7 @@ hot pixels. Enable it with `--hot-pixels`; adjust sensitivity with
 cargo build --release --locked
 vkraw frame.DNG -o frame.exr
 vkraw 'sequence/*.DNG' -o renders --backend gpu --parallel 4
+vkraw A001.MLV -o renders          # every frame: renders/A001/A001.01001.exr ...
 vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
 vkraw frame.DNG -o comparison.exr --crop none --highlight off \
   --compression piz --sample-type float
@@ -174,19 +175,47 @@ See [RELEASING.md](RELEASING.md) for supported systems and how to publish a rele
 
 Inputs are positional files, recursive directories or quoted shell globs.
 Files are canonicalized, deduplicated and naturally sorted. Directory symlinks
-are not followed. Supported extensions come from rawler; camera/sensor support
+are not followed. Still extensions come from rawler; camera/sensor support
 still depends on the decoder. Directory inputs and quoted globs retain their
 source folder name and relative tree in the destination. Shell-expanded files
-use their basenames. Default output names replace the source extension with `.exr`.
+use their basenames. Output names of single frames replace the source extension
+with `.exr`.
 
-Image sequence detection is on by default: files in the same folder with an
-identical basename prefix and trailing frame numbers form a sequence. Padding
-may vary, and gaps are allowed. `--no-sequences` disables detection. The CLI
-reports detected groups and exports every supplied frame with its original
-basename; detection does not change pixels, output paths or the input set.
-Supplying one numbered file does not pull in its siblings. The GUI groups
-sequences into expandable queue rows and provides a viewer frame slider; see
+**Clips.** Magic Lantern MLV clips (`.MLV`, uncompressed or LJ92, 10/12/14-bit)
+are read with [mlvio](https://github.com/jedypod/mlvio). A clip is one input
+holding many frames; its split chunks (`NAME.M00`…) are found automatically,
+skipped in folders and globs, and rejected when named alone. Each clip is
+indexed once per run. Black and white levels, CFA, active area, the colour
+matrix and the as-shot white balance (`WBAL` gains) come from the clip; camera,
+lens, ISO, shutter and recording time are kept as `mlv/*` EXR metadata. Dual ISO
+clips flagged by their `DISO` block develop as ordinary mosaics with a warning.
+
+**Sequences.** A clip's frames always form a sequence. Image sequence detection
+also groups still files in the same folder with an identical basename prefix
+and trailing frame numbers; padding may vary and gaps are allowed.
+`--no-sequences` disables that grouping for stills. Supplying one numbered file
+does not pull in its siblings. The GUI groups sequences into expandable queue
+rows and provides a viewer frame slider; see
 [image sequences](docs/GUI.md#image-sequences).
+
+Sequence frames are named by `--sequence-name` (default
+`{name}/{name}.%05d.exr`). The rendered name takes the sequence's place in the
+mirrored source tree: a clip's place is the clip file, a file sequence's place
+is its folder. Tokens: `{name}` (the clip's stem, or the files' prefix without
+trailing separators), `{dir}` (the folder holding the frames or clip),
+`{width}` and `{height}` (recorded resolution), and the frame number as `%05d`,
+`%d` or `#####` (one `#` per digit). Folders are separated by `/`.
+`--start-frame N` renumbers each sequence from N; by default clips start at
+1001 and file sequences keep their own numbers.
+
+| Source | `{name}/{name}.%05d.exr` (default) | `{name}.%05d.exr` |
+| --- | --- | --- |
+| `shoot/A001.MLV`, frame 0 | `shoot/A001/A001.01001.exr` | `shoot/A001.01001.exr` |
+| `shoot/A001/A001_0001.dng` | `shoot/A001/A001.00001.exr` | `shoot/A001.00001.exr` |
+
+`{width}x{height}/{name}.%05d.exr` sorts outputs into resolution folders.
+Presets and sessions saved with the former flatten-sequence option load as
+`{name}.%05d.exr`.
 
 `-o`/`--output` accepts a file or directory; omitted output uses the current
 directory. Existing directories, trailing separators and new extensionless
@@ -367,11 +396,12 @@ standard EXR chromaticities.
 ## ProRes movies of image sequences
 
 `--format prores` (or **Format → ProRes QuickTime** in the GUI) writes one
-QuickTime movie per detected image sequence instead of one EXR per frame. Frames
-outside every sequence are skipped with a note. A movie is named after the
-sequence prefix without trailing separators (`A002_998_000001.dng`… →
-`A002_998.mov`, or the folder name for frames named by number alone) and goes
-where the sequence's EXRs would. Existing movies are kept unless `-O` is given.
+QuickTime movie per clip and per detected image sequence instead of one EXR per
+frame. Frames outside every sequence are skipped with a note. A movie is named
+after the clip, or the sequence prefix without trailing separators
+(`A002_998_000001.dng`… → `A002_998.mov`, or the folder name for frames named by
+number alone), and takes the sequence's place: beside the clip, or in place of
+the sequence's folder. Existing movies are kept unless `-O` is given.
 
 - `--colorspace` chooses the camera log encoding: its gamut replaces the output
   gamut and its curve encodes scene-linear values. `acescct`, `acescc`,
@@ -382,8 +412,9 @@ where the sequence's EXRs would. Existing movies are kept unless `-O` is given.
   primaries follow mucolor and the vendor documents it cites.
 - `--prores-profile` `proxy`, `lt`, `standard`, `hq` (default; 10-bit 4:2:2)
   or `4444`, `4444xq` (12-bit 4:4:4). Video-range YCbCr, BT.709 matrix.
-- `--fps` 24 by default; `23.976`, `29.97` and other NTSC rates, or ratios such
-  as `24000/1001`, are stored exactly.
+- `--fps` 24 by default for still sequences; `23.976`, `29.97` and other NTSC
+  rates, or ratios such as `24000/1001`, are stored exactly. A clip's movie keeps
+  the clip's recorded rate.
 - `--lut look.cube` applies a 3D `.cube` LUT (DOMAIN_MIN/MAX supported, 1D LUTs
   rejected) to the log codes with tetrahedral interpolation, making the movie
   display-referred. `--lut-output` tags it `rec709` (default), `srgb`,
