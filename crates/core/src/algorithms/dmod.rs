@@ -13,9 +13,10 @@
 //! columns. At each red/blue photosite, four one-sided triangular means of Δ
 //! over five pixels (N, S, W, E) are green candidates C − Δ, weighted by the
 //! inverse square of their roughness (the sum of |first differences| over the
-//! run). Four diagonal candidates follow thin lines near 45°, held back on
-//! dense texture by a prior from the relative pixel-scale contrast around the
-//! pixel. Red and blue are green plus the colour difference interpolated
+//! run). Four diagonal candidates, green alone interpolated along the diagonal
+//! of greens beside the site, follow lines near 45°, held back on dense
+//! texture by a prior from the relative pixel-scale contrast around the pixel,
+//! relaxed on edges and lines by the fine ratio. Red and blue are green plus the colour difference interpolated
 //! linearly on its own lattice, so all of their high frequencies are green's.
 //!
 //! Three passes, identical on CPU and GPU: texture row sums (diag only), green
@@ -68,8 +69,16 @@ const DEMOD: [f32; 7] = [
 ];
 /// One-sided triangular mean over SPAN + 1 = 5 pixels, from the pixel outwards.
 pub(super) const TRI: [f32; 5] = [5. / 15., 4. / 15., 3. / 15., 2. / 15., 1. / 15.];
-/// The diagonal run (DSPAN = 1): two own-colour sites, two pixels apart.
-const DTRI: [f32; 2] = [2. / 3., 1. / 3.];
+/// Half-sample interpolator along a line of greens (6-tap Lagrange): the
+/// diagonal candidates.
+const HALF6: [f32; 6] = [
+    3. / 256.,
+    -25. / 256.,
+    150. / 256.,
+    150. / 256.,
+    -25. / 256.,
+    3. / 256.,
+];
 /// Guards the weights' division where every roughness is exactly zero.
 const EPS: f32 = 1e-6;
 /// Texture prior: the diagonals' weight halves at this relative pixel-scale
@@ -77,6 +86,11 @@ const EPS: f32 = 1e-6;
 const DTEX: f32 = 0.02;
 /// Half-width of the texture-density window.
 const DTEXR: usize = 4;
+/// Texture prior: the density times fine_ratio^FINE, so edges and lines a few
+/// pixels wide relax it.
+const FINE: i32 = 2;
+/// Guards the fine ratio's division.
+const FINE_EPS: f32 = 1e-12;
 /// Green photosites in any 9x9 window centred on a chroma site, times the
 /// reference's level floor 1e-4 per site (reflection keeps the Bayer phase, so
 /// the count is exact at every border).
@@ -110,15 +124,16 @@ impl DemosaicAlgorithm for Dmod {
     }
     fn descriptor(&self) -> Descriptor {
         // Green at a chroma site reads the mosaic within 8 (demodulation 3,
-        // one-sided reach 5; the diagonals and texture window reach 4 and 5);
+        // one-sided reach 5; the diagonals and texture window reach 4 and 6);
         // red and blue read green at ±1: 9.
         Descriptor {
             halo: Some(9),
-            // Texture row sums: two planes.
-            scratch_bytes_per_pixel: 8,
+            // Texture row sums: three planes.
+            scratch_bytes_per_pixel: 12,
             cfa: CfaKind::Bayer,
             device: Some(DeviceLayout {
-                // Mosaic, two texture planes, RGB and the readback.
+                // Mosaic, two texture planes (the third reuses the red
+                // plane, unwritten until the chroma pass), RGB and the readback.
                 kernel: DeviceKernel::Dmod,
                 bytes_per_pixel: 36,
                 fixed_bytes: 32,
@@ -187,60 +202,75 @@ fn bands(height: usize) -> impl IndexedParallelIterator<Item = (usize, usize)> {
 }
 
 /// Pass 1 (diag only): at every pixel the 9-wide row sums of the texture
-/// Laplacian |G − mean of the four diagonal greens| and of |G|, both zero at
-/// chroma sites, so a flat colour has no texture and the CFA's own chroma
+/// Laplacian |G − mean of the four diagonal greens|, of |G| and of the
+/// two-pixel green steps (|G(2,0) − G(−2,0)| + |G(0,2) − G(0,−2)|)/4, all zero
+/// at chroma sites, so a flat colour has no texture and the CFA's own chroma
 /// modulation does not count. The green pass finishes the 9x9 box down columns.
-fn texture_rows(mosaic: &Plane, phase: Phase) -> [Plane; 2] {
+fn texture_rows(mosaic: &Plane, phase: Phase) -> [Plane; 3] {
     let size = mosaic.size();
     let w = size.width;
-    let r = DTEXR + 1;
+    let r = DTEXR + 2;
     let mut lap_sum = vec![0f32; size.pixels()];
     let mut lvl_sum = vec![0f32; size.pixels()];
+    let mut mid_sum = vec![0f32; size.pixels()];
     lap_sum
         .par_chunks_mut(w * BAND)
         .zip(lvl_sum.par_chunks_mut(w * BAND))
+        .zip(mid_sum.par_chunks_mut(w * BAND))
         .zip(bands(size.height))
-        .for_each(|((lap_out, lvl_out), (y0, y1))| {
-            let (m, stride) = band(mosaic, y0, y1, 1, r);
+        .for_each(|(((lap_out, lvl_out), mid_out), (y0, y1))| {
+            let (m, stride) = band(mosaic, y0, y1, 2, r);
             let span = w + 2 * DTEXR;
             let mut lap = vec![0f32; span];
             let mut lvl = vec![0f32; span];
-            for (i, (lap_row, lvl_row)) in lap_out
+            let mut mid = vec![0f32; span];
+            for (i, ((lap_row, lvl_row), mid_row)) in lap_out
                 .chunks_exact_mut(w)
                 .zip(lvl_out.chunks_exact_mut(w))
+                .zip(mid_out.chunks_exact_mut(w))
                 .enumerate()
             {
                 let y = y0 + i;
-                let row = &m[(i + 1) * stride..(i + 2) * stride];
-                let (above, below) = (&m[i * stride..], &m[(i + 2) * stride..]);
-                for (j, (l, v)) in lap.iter_mut().zip(lvl.iter_mut()).enumerate() {
-                    // Padded column j is image column j - DTEXR; in `row` it is j + 1.
+                let row = &m[(i + 2) * stride..(i + 3) * stride];
+                let (above, below) = (&m[(i + 1) * stride..], &m[(i + 3) * stride..]);
+                let (above2, below2) = (&m[i * stride..], &m[(i + 4) * stride..]);
+                for (j, ((l, v), n)) in lap
+                    .iter_mut()
+                    .zip(lvl.iter_mut())
+                    .zip(mid.iter_mut())
+                    .enumerate()
+                {
+                    // Padded column j is image column j - DTEXR; in `row` it is j + 2.
                     let x = j as isize - DTEXR as isize;
-                    let p = j + 1;
+                    let p = j + 2;
                     if phase.is_green(x, y as isize) {
                         let g = row[p];
                         let d = (above[p - 1] + above[p + 1] + below[p - 1] + below[p + 1]) / 4.;
                         *l = (g - d).abs();
                         *v = g.abs();
+                        *n = ((row[p + 2] - row[p - 2]).abs() + (below2[p] - above2[p]).abs()) / 4.;
                     } else {
                         *l = 0.;
                         *v = 0.;
+                        *n = 0.;
                     }
                 }
                 for x in 0..w {
                     lap_row[x] = lap[x..x + 2 * DTEXR + 1].iter().sum();
                     lvl_row[x] = lvl[x..x + 2 * DTEXR + 1].iter().sum();
+                    mid_row[x] = mid[x..x + 2 * DTEXR + 1].iter().sum();
                 }
             }
         });
     [
         Plane::new(size, lap_sum).expect("texture plane"),
         Plane::new(size, lvl_sum).expect("texture plane"),
+        Plane::new(size, mid_sum).expect("texture plane"),
     ]
 }
 
 /// Pass 2: green everywhere; measured at green sites, blended at chroma sites.
-fn green_plane(mosaic: &Plane, phase: Phase, texture: Option<&[Plane; 2]>) -> Plane {
+fn green_plane(mosaic: &Plane, phase: Phase, texture: Option<&[Plane; 3]>) -> Plane {
     let size = mosaic.size();
     let (w, h) = (size.width, size.height);
     let mut green = vec![0f32; size.pixels()];
@@ -261,15 +291,18 @@ fn green_plane(mosaic: &Plane, phase: Phase, texture: Option<&[Plane; 2]>) -> Pl
                         stride,
                         origin: (i + REACH) * stride + x + REACH,
                     };
-                    let prior = texture.map(|[lap, lvl]| {
+                    let prior = texture.map(|[lap, lvl, mid]| {
                         let mut lap_sum = 0.;
                         let mut lvl_sum = 0.;
+                        let mut mid_sum = 0.;
                         for dy in -(DTEXR as isize)..=DTEXR as isize {
                             let sy = reflect(y as isize + dy, h);
                             lap_sum += lap.get(x, sy);
                             lvl_sum += lvl.get(x, sy);
+                            mid_sum += mid.get(x, sy);
                         }
-                        let density = lap_sum / (lvl_sum + LEVEL_FLOOR);
+                        let fine = lap_sum / (mid_sum + FINE_EPS);
+                        let density = lap_sum / (lvl_sum + LEVEL_FLOOR) * fine.powi(FINE);
                         1. / (1. + (density / DTEX) * (density / DTEX))
                     });
                     // The 3x3 roughness mean reads the roughness of real
@@ -340,10 +373,11 @@ fn green_at(win: Window<'_>, prior: Option<f32>, nx: [isize; 3], ny: [isize; 3])
     if let Some(prior) = prior {
         // Diagonals NW, NE, SW, SE: along the diagonal through a chroma site
         // there is no green; the green diagonal beside it crosses at the
-        // half-pixel point, where the mean of the two nearest greens (one in
-        // the row, one in the column) stands in. Two own-colour sites, two
-        // pixels apart; the roughness is the single difference between their
-        // Δ, averaged over the 3x3 neighbourhood.
+        // half-pixel point, where HALF6 along that line of greens (the two
+        // nearest are one in the row, one in the column) gives green alone.
+        // The roughness is in the sides' colour-difference terms: two
+        // own-colour sites, two pixels apart, and the single difference
+        // between their Δ, averaged over the 3x3 neighbourhood.
         for (d, (sx, sy)) in [(-1, -1), (1, -1), (-1, 1), (1, 1)].into_iter().enumerate() {
             let deltas = |ox: isize, oy: isize| {
                 let d0 = win.at(ox, oy) - (win.at(ox + sx, oy) + win.at(ox, oy + sy)) / 2.;
@@ -351,8 +385,15 @@ fn green_at(win: Window<'_>, prior: Option<f32>, nx: [isize; 3], ny: [isize; 3])
                 let d1 = win.at(px, py) - (win.at(px + sx, py) + win.at(px, py + sy)) / 2.;
                 (d0, d1)
             };
-            let (d0, d1) = deltas(0, 0);
-            est[4 + d] = c - (DTRI[0] * d0 + DTRI[1] * d1);
+            // t = 0 is (sx, 0), t = 1 is (0, sy): the line runs (sx, 0) + t·(−sx, sy).
+            est[4 + d] = HALF6
+                .iter()
+                .enumerate()
+                .map(|(k, h)| {
+                    let t = k as isize - 2;
+                    h * win.at(sx - t * sx, t * sy)
+                })
+                .sum();
             let mut z = 0.;
             for dx in nx {
                 let mut column = 0.;

@@ -1,7 +1,7 @@
 """Regenerate crates/core/tests/data/dmod-linear.csv from the Python DMOD reference.
 
 Run with the demosaic-py virtual environment that has the demosaic_dmod plugin
-installed (demosaic-dev/SCD_v1):
+installed (demosaic-dev/DMOD_v1):
 
     ../demosaic-py/.venv/bin/python crates/core/tests/reference/generate_dmod.py > crates/core/tests/data/dmod-linear.csv
 

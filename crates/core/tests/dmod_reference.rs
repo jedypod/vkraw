@@ -97,7 +97,7 @@ fn dmod_settings_configure_the_diagonals() {
     assert!(DMOD.configure(&[]).is_err());
     let filtered = Filtered::wrap(off, PostFilter::DEFAULT);
     assert_eq!(filtered.descriptor().halo, Some(13));
-    assert_eq!(filtered.descriptor().scratch_bytes_per_pixel, 12);
+    assert_eq!(filtered.descriptor().scratch_bytes_per_pixel, 16);
     assert_eq!(filtered.post_filter(), Some(PostFilter::DEFAULT));
     assert_eq!(
         filtered.configure(&[1.]).unwrap().post_filter(),

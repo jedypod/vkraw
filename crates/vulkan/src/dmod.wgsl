@@ -7,17 +7,19 @@ struct Params { width:u32, height:u32, red_x:u32, red_y:u32, diag:u32, pad0:u32,
 @group(0) @binding(1) var<storage,read_write> green:array<f32>;
 @group(0) @binding(2) var<storage,read_write> lap_rows:array<f32>;
 @group(0) @binding(3) var<storage,read_write> lvl_rows:array<f32>;
+// The two-pixel-step row sums live in the red plane, unwritten until chroma_pass.
 @group(0) @binding(4) var<storage,read_write> red:array<f32>;
 @group(0) @binding(5) var<storage,read_write> blue:array<f32>;
 @group(0) @binding(6) var<uniform> params:Params;
 // Demodulation low-pass [1 6 15 20 15 6 1]/32 with the carrier folded in.
 const DEMOD = array<f32,7>(-1./32., 6./32., -15./32., 20./32., -15./32., 6./32., -1./32.);
 const TRI = array<f32,5>(5./15., 4./15., 3./15., 2./15., 1./15.);
-const DTRI0:f32 = 2./3.;
-const DTRI1:f32 = 1./3.;
+// Half-sample interpolator along a line of greens (6-tap Lagrange).
+const HALF6 = array<f32,6>(3./256., -25./256., 150./256., 150./256., -25./256., 3./256.);
 const EPS:f32 = 1e-6;
 const DTEX:f32 = 0.02;
 const DTEXR:i32 = 4;
+const FINE_EPS:f32 = 1e-12;
 const LEVEL_FLOOR:f32 = 1e-4*40.;
 const DIAGS = array<vec2<i32>,4>(vec2(-1,-1),vec2(1,-1),vec2(-1,1),vec2(1,1));
 // BAYER_COMMON
@@ -57,6 +59,11 @@ fn lvl_at(q:vec2<i32>)->f32 {
     if !is_green(q) {return 0.;}
     return abs(m(q));
 }
+// Two-pixel green steps /4: the fine ratio's denominator.
+fn mid_at(q:vec2<i32>)->f32 {
+    if !is_green(q) {return 0.;}
+    return (abs(m(q+vec2(2,0))-m(q+vec2(-2,0)))+abs(m(q+vec2(0,2))-m(q+vec2(0,-2))))/4.;
+}
 // Δ of the diagonal run (two own-colour sites) seen from `o`, direction `s`.
 fn diag_delta(l:vec2<i32>,o:vec2<i32>,s:vec2<i32>)->vec2<f32> {
     let d0=t(l,o)-(t(l,o+vec2(s.x,0))+t(l,o+vec2(0,s.y)))/2.;
@@ -68,13 +75,14 @@ fn diag_delta(l:vec2<i32>,o:vec2<i32>,s:vec2<i32>)->vec2<f32> {
 fn texture_pass(@builtin(global_invocation_id) id:vec3<u32>) {
     if id.x>=params.width || id.y>=params.height {return;}
     let p=vec2<i32>(id.xy);
-    var ls=0.; var vs=0.;
+    var ls=0.; var vs=0.; var ns=0.;
     for(var dx=-DTEXR;dx<=DTEXR;dx++) {
         ls+=lap_at(p+vec2(dx,0));
         vs+=lvl_at(p+vec2(dx,0));
+        ns+=mid_at(p+vec2(dx,0));
     }
     let idx=index(p);
-    lap_rows[idx]=ls; lvl_rows[idx]=vs;
+    lap_rows[idx]=ls; lvl_rows[idx]=vs; red[idx]=ns;
 }
 @compute @workgroup_size(16,16)
 fn green_pass(@builtin(global_invocation_id) id:vec3<u32>,
@@ -111,12 +119,13 @@ fn green_pass(@builtin(global_invocation_id) id:vec3<u32>,
     var count=4;
     var prior=1.;
     if params.diag!=0u {
-        var ls=0.; var vs=0.;
+        var ls=0.; var vs=0.; var ns=0.;
         for(var dy=-DTEXR;dy<=DTEXR;dy++) {
             let i=index(vec2(p.x,p.y+dy));
-            ls+=lap_rows[i]; vs+=lvl_rows[i];
+            ls+=lap_rows[i]; vs+=lvl_rows[i]; ns+=red[i];
         }
-        let density=ls/(vs+LEVEL_FLOOR);
+        let fine=ls/(ns+FINE_EPS);
+        let density=ls/(vs+LEVEL_FLOOR)*fine*fine;
         prior=1./(1.+(density/DTEX)*(density/DTEX));
         // The 3x3 roughness mean reads real neighbours (the reference mirrors
         // that plane), so the neighbours' coordinates reflect.
@@ -128,7 +137,10 @@ fn green_pass(@builtin(global_invocation_id) id:vec3<u32>,
         for(var d=0;d<4;d++) {
             let s=DIAGS[d];
             let dd=diag_delta(l,vec2(0,0),s);
-            est[4+d]=c-(DTRI0*dd.x+DTRI1*dd.y);
+            // t = 0 is (s.x, 0), t = 1 is (0, s.y): the line runs (s.x, 0) + t*(-s.x, s.y).
+            var e=0.;
+            for(var k=0;k<6;k++) {e+=HALF6[k]*t(l,vec2(s.x-(k-2)*s.x,(k-2)*s.y));}
+            est[4+d]=e;
             var z=0.;
             for(var a=0;a<3;a++) {
                 var column=0.;
