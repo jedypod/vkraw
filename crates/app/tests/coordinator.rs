@@ -266,7 +266,10 @@ fn collisions_are_rejected_before_any_directory_is_created() {
     // The prospective plan reports the same collision without writing.
     h.coordinator.request_plan(PlanRequest {
         revision: 3,
-        frames: ids.iter().map(|&f| (f, queue.input(f, false).unwrap())).collect(),
+        frames: ids
+            .iter()
+            .map(|&f| (f, queue.input(f, false).unwrap()))
+            .collect(),
         directory: out.clone(),
         overwrite: true,
         movie: false,
@@ -517,7 +520,10 @@ fn prores_exports_one_movie_per_sequence_and_skips_other_frames() {
     let h = Harness::new();
     h.coordinator.request_plan(PlanRequest {
         revision: 1,
-        frames: ids.iter().map(|&f| (f, queue.input(f, false).unwrap())).collect(),
+        frames: ids
+            .iter()
+            .map(|&f| (f, queue.input(f, false).unwrap()))
+            .collect(),
         directory: out.clone(),
         overwrite: false,
         movie: true,

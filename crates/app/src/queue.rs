@@ -694,7 +694,10 @@ mod tests {
         let Added::New(nested) = q.add(candidate("/shoot/day2/b.dng")) else {
             panic!()
         };
-        assert_eq!(q.input(loose, false).unwrap().relative_output, Path::new("a.exr"));
+        assert_eq!(
+            q.input(loose, false).unwrap().relative_output,
+            Path::new("a.exr")
+        );
         assert_eq!(
             q.input(nested, false).unwrap().relative_output,
             Path::new("day2/b.exr")
