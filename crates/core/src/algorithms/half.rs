@@ -40,10 +40,10 @@ impl DemosaicAlgorithm for Half {
         "half"
     }
     fn label(&self) -> &'static str {
-        "Half size"
+        "Half"
     }
     fn description(&self) -> &'static str {
-        "Half-resolution output: each 2×2 block of photosites becomes one pixel; the fastest method."
+        "Fastest half-resolution output: each 2×2 block of photosites becomes one pixel, with red and blue taken as they are from photosites half a pixel off-centre on opposite corners, so they are misregistered and edges show colour fringes. Scene-linear; nothing is interpolated."
     }
     fn descriptor(&self) -> Descriptor {
         Descriptor {

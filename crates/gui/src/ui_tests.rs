@@ -835,7 +835,7 @@ fn typing_an_output_folder_sets_it_and_clearing_unsets_it() {
 }
 
 /// Half-size output takes the post-filter: the Lowpass checkbox stays
-/// enabled with Half size selected and the resolved settings carry it.
+/// enabled with Half selected and the resolved settings carry it.
 #[test]
 fn lowpass_stays_enabled_for_half_size() {
     use egui::accesskit::Role;
