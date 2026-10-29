@@ -992,6 +992,12 @@ pub struct Preview<T> {
     /// Charge for the retained result; drop it with the value.
     pub retention: Retention,
 }
+/// Most frames decoded at once.
+const DECODE_LANES: usize = 3;
+/// Decoders for a batch of `frames`: no more than may be in flight.
+fn decode_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
+    schedule.max_inflight.min(frames).clamp(1, DECODE_LANES)
+}
 /// One encoder thread per frame that may be in flight.
 fn encoder_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
     schedule.max_inflight.min(frames).max(1)
@@ -1288,41 +1294,57 @@ fn run_with_events_and_probe<O: Send>(
             result: Err(error),
         }));
     };
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let mut frames = std::thread::scope(|scope| {
-        let tx = report_tx.clone();
-        let failure = &record_failure;
+        // Several decoders claim frames in order. Each frame's decode and
+        // highlight preparation still runs on one decoder, so overlapping
+        // frames keeps single-threaded decoders (LJ92 clips, many RAW
+        // formats) from serializing the batch. Admission bounds their memory.
+        let next = &next;
         let probe = &probe;
-        scope.spawn(move || {
-            for (index, job) in jobs.iter().cloned().enumerate() {
-                let mut on_stage = |stage| {
-                    let _ = tx.send(Message::Stage(index, stage));
-                };
-                let decoded = guarded(|| {
-                    decode_frame(
-                        &job.input,
-                        options,
-                        settings,
-                        schedule,
-                        jobs.len(),
-                        backend,
-                        shared,
-                        probe,
-                        cancel,
-                        Priority::Batch,
-                        &mut on_stage,
-                    )
-                });
-                match decoded {
-                    Ok(decoded) => {
-                        let _ = tx.send(Message::Stage(index, Stage::Waiting));
-                        if decoded_tx.send((index, job, decoded)).is_err() {
-                            break;
+        for _ in 0..decode_lanes(schedule, jobs.len()) {
+            let tx = report_tx.clone();
+            let failure = &record_failure;
+            let decoded_tx = decoded_tx.clone();
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(index).cloned() else {
+                        break;
+                    };
+                    let mut on_stage = |stage| {
+                        let _ = tx.send(Message::Stage(index, stage));
+                    };
+                    let decoded = guarded(|| {
+                        decode_frame(
+                            &job.input,
+                            options,
+                            settings,
+                            schedule,
+                            jobs.len(),
+                            backend,
+                            shared,
+                            probe,
+                            cancel,
+                            Priority::Batch,
+                            &mut on_stage,
+                        )
+                    });
+                    match decoded {
+                        Ok(decoded) => {
+                            let _ = tx.send(Message::Stage(index, Stage::Waiting));
+                            if decoded_tx.send((index, job, decoded)).is_err() {
+                                break;
+                            }
                         }
+                        Err(e) => failure(index, job, e, &tx),
                     }
-                    Err(e) => failure(index, job, e, &tx),
                 }
-            }
-        });
+            });
+        }
+        // The decoders hold the remaining senders: developers stop when
+        // every decoder has finished.
+        drop(decoded_tx);
         // Two developers, so a backend with two develop lanes develops the
         // next frame while this one's download is copied out. Each takes its
         // turn before it releases the queue: frames enter in decode order.
@@ -2192,6 +2214,56 @@ mod tests {
         assert_eq!(b.state.lock().unwrap().bytes, 100);
         b.set_cache(0);
         assert_eq!(b.state.lock().unwrap().bytes, 0);
+    }
+    #[test]
+    fn frames_decode_concurrently() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs: Vec<_> = (0..2)
+            .map(|index| {
+                let input = dir.path().join(format!("{index}.DNG"));
+                std::fs::write(&input, test_dng::fixture()).unwrap();
+                Job {
+                    input: input.into(),
+                    output: dir.path().join(format!("{index}.exr")),
+                }
+            })
+            .collect();
+        let started = (Mutex::new(false), Condvar::new());
+        let batch = run_with_progress_and_probe(
+            &jobs,
+            &DevelopOptions::default(),
+            &ExrSettings::default(),
+            &ScheduleOptions {
+                max_inflight: 2,
+                threads: 2,
+                ..Default::default()
+            },
+            &CpuBackend,
+            |_| {},
+            |source| {
+                if *source == jobs[1].input {
+                    *started.0.lock().unwrap() = true;
+                    started.1.notify_all();
+                }
+                if *source == jobs[0].input {
+                    // Frame 1 starts while frame 0 is still decoding.
+                    let (started, _) = started
+                        .1
+                        .wait_timeout_while(
+                            started.0.lock().unwrap(),
+                            Duration::from_secs(10),
+                            |started| !*started,
+                        )
+                        .unwrap();
+                    ensure!(*started, "frame 1 waited for frame 0's decode");
+                }
+                source::probe(source)
+            },
+        )
+        .unwrap();
+        for frame in &batch.frames {
+            assert!(frame.result.is_ok(), "{:?}", frame.result);
+        }
     }
     #[test]
     fn unknown_decode_resolves_before_later_known_frames_are_processed() {
