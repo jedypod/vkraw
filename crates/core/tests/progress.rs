@@ -62,7 +62,7 @@ fn first_completion_is_delivered_before_later_processing_finishes() {
             let input = d.path().join(format!("frame{index}.DNG"));
             std::fs::write(&input, dng::fixture()).unwrap();
             Job {
-                input,
+                input: input.into(),
                 output: d.path().join(format!("frame{index}.exr")),
             }
         })
@@ -107,7 +107,7 @@ fn failed_frames_are_reported_once_and_returned_in_input_order() {
     std::fs::write(&input, b"corrupt").unwrap();
     let jobs: Vec<_> = (0..3)
         .map(|index| Job {
-            input: input.clone(),
+            input: input.clone().into(),
             output: d.path().join(format!("{index}.exr")),
         })
         .collect();
@@ -144,11 +144,11 @@ fn completion_order_can_differ_from_returned_input_order() {
     std::fs::write(&bad, b"corrupt").unwrap();
     let jobs = [
         Job {
-            input: good,
+            input: good.into(),
             output: d.path().join("good.exr"),
         },
         Job {
-            input: bad,
+            input: bad.into(),
             output: d.path().join("bad.exr"),
         },
     ];

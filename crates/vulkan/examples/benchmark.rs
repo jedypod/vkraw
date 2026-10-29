@@ -46,7 +46,7 @@ fn preview_latency(
         for _ in 0..=repeats {
             let start = Instant::now();
             scheduling::develop_preview(
-                source,
+                &source.into(),
                 &options,
                 &ExrSettings::default(),
                 &schedule,

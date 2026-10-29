@@ -257,9 +257,7 @@ pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Resul
     let (size, active, crop) = areas(&raw)?;
     let mut metadata = camera_metadata(decoder.as_ref(), &raw)?;
     let source_orientation = orientation(decoder.as_ref(), &source, &raw, &mut metadata)?;
-    let applied = orient.resolve(source_orientation);
-    let white_level = validate_levels(&raw, size, 1)?;
-    let black = &raw.blacklevel;
+    validate_levels(&raw, size, 1)?;
     let levels = &raw.whitelevel.0;
     let white = match (levels.len(), pattern) {
         (1, _) => White::Channel([levels[0] as f32; 3]),
@@ -268,50 +266,91 @@ pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Resul
         (4, CfaPattern::XTrans(_)) => bail!("per-site white levels need a Bayer sensor"),
         _ => bail!("unsupported white-level count"),
     };
-    let delta = |tag, length| -> Result<Option<&Vec<f64>>> {
+    let delta = |tag, length| -> Result<Option<Vec<f64>>> {
         if let Some(v) = metadata.tags.get(&tag) {
             ensure!(v.len() == length, "invalid black-level delta dimensions");
             ensure!(v.iter().all(|x| x.is_finite()), "invalid black-level delta");
-            Ok(Some(v))
+            Ok(Some(v.clone()))
         } else {
             Ok(None)
         }
     };
     let dh = delta(50715, active.width)?;
     let dv = delta(50716, active.height)?;
-    let normalization = Normalization {
-        active,
-        pattern,
-        black,
-        white,
-        dh: dh.map(Vec::as_slice),
-        dv: dv.map(Vec::as_slice),
+    let sensor = Sensor {
+        size,
+        crop,
+        normalization: Normalization {
+            active,
+            pattern,
+            black: BlackPattern::rawler(&raw.blacklevel),
+            white,
+            dh: dh.as_deref(),
+            dv: dv.as_deref(),
+        },
     };
-    // Compute black extrema and clipping margins together, before allocating
-    // the mosaic. Repeating levels need only one joint black/CFA period when
-    // there are no per-row/per-column deltas.
-    let statistics = normalization.statistics()?;
-    let scale = checked_scale(white_level, statistics.max_black)?;
-    // Everything after normalize works in output orientation: the samples are
-    // gathered in it, and the sensor-space geometry is transformed with them.
-    let plane = match (&raw.data, normalize) {
-        (RawImageData::Integer(v), Normalize::Yes) => normalization.apply(size, v, scale, applied),
-        (RawImageData::Float(v), Normalize::Yes) => normalization.apply(size, v, scale, applied),
-        (data, Normalize::RawCodes) => Plane::from_fn_oriented(size, applied, |x, y| {
-            sample(data, y * size.width + x) / white_level
-        }),
-    };
-    let clipping = statistics.margins.map(|v| v / scale);
-    Ok(Decoded::Cfa(RawFrame {
-        mosaic: CfaImage::new(plane, pattern.oriented(applied, size))?,
-        crop: applied.rect(crop, size),
-        active_area: applied.rect(active, size),
-        source_orientation,
-        applied_orientation: applied,
-        clipping,
-        white_level,
-        metadata,
-    }))
+    let applied = orient.resolve(source_orientation);
+    match &raw.data {
+        RawImageData::Integer(v) => {
+            sensor.frame(v, normalize, source_orientation, applied, metadata)
+        }
+        RawImageData::Float(v) => sensor.frame(v, normalize, source_orientation, applied, metadata),
+    }
+    .map(Decoded::Cfa)
+}
+/// A CFA sensor's geometry and levels, independent of the decoder that read
+/// it. Black levels are anchored at the active-area origin; white levels and
+/// channel identities at the sensor's CFA origin.
+pub(crate) struct Sensor<'a> {
+    pub size: Size,
+    /// Camera default crop.
+    pub crop: Rect,
+    pub normalization: Normalization<'a>,
+}
+impl Sensor<'_> {
+    /// Normalize `samples` (sensor layout, row-major) into a frame in
+    /// `applied` orientation.
+    pub fn frame<T: Copy + Into<f32> + Sync>(
+        &self,
+        samples: &[T],
+        normalize: Normalize,
+        source_orientation: Orientation,
+        applied: Orientation,
+        metadata: CameraMetadata,
+    ) -> Result<RawFrame> {
+        let size = self.size;
+        let n = &self.normalization;
+        n.active.validate(size)?;
+        ensure!(
+            samples.len() == size.pixels(),
+            "decoded sample count mismatch"
+        );
+        let white_level = n.white.max();
+        // Compute black extrema and clipping margins together, before allocating
+        // the mosaic. Repeating levels need only one joint black/CFA period when
+        // there are no per-row/per-column deltas.
+        let statistics = n.statistics()?;
+        let scale = checked_scale(white_level, statistics.max_black)?;
+        // Everything after normalize works in output orientation: the samples are
+        // gathered in it, and the sensor-space geometry is transformed with them.
+        let plane = match normalize {
+            Normalize::Yes => n.apply(size, samples, scale, applied),
+            Normalize::RawCodes => Plane::from_fn_oriented(size, applied, |x, y| {
+                samples[y * size.width + x].into() / white_level
+            }),
+        };
+        let clipping = statistics.margins.map(|v| v / scale);
+        Ok(RawFrame {
+            mosaic: CfaImage::new(plane, n.pattern.oriented(applied, size))?,
+            crop: applied.rect(self.crop, size),
+            active_area: applied.rect(n.active, size),
+            source_orientation,
+            applied_orientation: applied,
+            clipping,
+            white_level,
+            metadata,
+        })
+    }
 }
 /// The pattern of a rawler CFA (`color_at(row, col)`): 2x2 RGB Bayer or 6x6
 /// X-Trans, anchored at the sensor origin.
@@ -547,21 +586,46 @@ fn flatten_exif(prefix: &str, value: toml::Value, output: &mut crate::encoding::
 }
 /// White levels per CFA channel, or per 2x2 Bayer site.
 #[derive(Clone, Copy)]
-enum White {
+pub(crate) enum White {
     Channel([f32; 3]),
     Site([f32; 4]),
+}
+impl White {
+    fn max(self) -> f32 {
+        match self {
+            Self::Channel(levels) => levels.into_iter().fold(f32::NEG_INFINITY, f32::max),
+            Self::Site(levels) => levels.into_iter().fold(f32::NEG_INFINITY, f32::max),
+        }
+    }
+}
+/// Black levels in sensor code values, repeating from the active-area origin.
+pub(crate) struct BlackPattern {
+    pub width: usize,
+    pub height: usize,
+    /// Row-major, `width * height` levels.
+    pub levels: Vec<f32>,
+}
+impl BlackPattern {
+    fn rawler(black: &rawler::rawimage::BlackLevel) -> Self {
+        Self {
+            width: black.width,
+            height: black.height,
+            levels: black.levels.iter().map(|v| v.as_f32()).collect(),
+        }
+    }
 }
 /// Black statistics over fewer sites than this are gathered on one thread.
 const SERIAL_SITES: usize = 4096;
 /// Black levels are anchored at the active-area origin, while white levels
 /// and channel identities are anchored at the sensor's CFA origin.
-struct Normalization<'a> {
-    active: Rect,
-    pattern: CfaPattern,
-    black: &'a rawler::rawimage::BlackLevel,
-    white: White,
-    dh: Option<&'a [f64]>,
-    dv: Option<&'a [f64]>,
+pub(crate) struct Normalization<'a> {
+    pub active: Rect,
+    pub pattern: CfaPattern,
+    pub black: BlackPattern,
+    pub white: White,
+    /// Per-column and per-row black deltas over the active area.
+    pub dh: Option<&'a [f64]>,
+    pub dv: Option<&'a [f64]>,
 }
 #[derive(Clone, Copy)]
 struct BlackStatistics {
@@ -600,7 +664,7 @@ impl Normalization<'_> {
     fn black_at(&self, x: usize, y: usize) -> f32 {
         let bx = (x + self.black.width - self.active.x % self.black.width) % self.black.width;
         let by = (y + self.black.height - self.active.y % self.black.height) % self.black.height;
-        let mut b = self.black.levels[by * self.black.width + bx].as_f32();
+        let mut b = self.black.levels[by * self.black.width + bx];
         if x >= self.active.x && x < self.active.x + self.active.width {
             b += self.dh.map_or(0., |v| v[x - self.active.x] as f32);
         }
@@ -708,7 +772,7 @@ mod tests {
                         let n = Normalization {
                             active,
                             pattern: pattern.into(),
-                            black: &black,
+                            black: BlackPattern::rawler(&black),
                             white: White::Site([100., 110., 120., 130.]),
                             dh: deltas.then_some(dh.as_slice()),
                             dv: deltas.then_some(dv.as_slice()),
@@ -784,7 +848,7 @@ mod tests {
         let n = Normalization {
             active,
             pattern: BayerPattern::Rggb.into(),
-            black: &black,
+            black: BlackPattern::rawler(&black),
             white: White::Site([100.; 4]),
             dh: Some(&dh),
             dv: Some(&dv),
@@ -846,7 +910,7 @@ mod tests {
                 let n = Normalization {
                     active,
                     pattern,
-                    black: &black,
+                    black: BlackPattern::rawler(&black),
                     white: White::Channel(whites),
                     dh: None,
                     dv: None,

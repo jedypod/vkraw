@@ -312,11 +312,11 @@ fn the_scheduler_plans_and_develops_xtrans_frames_with_their_algorithm() {
     let dir = tempfile::tempdir().unwrap();
     let jobs = [
         Job {
-            input: xtrans_dng(dir.path()),
+            input: xtrans_dng(dir.path()).into(),
             output: dir.path().join("xtrans.exr"),
         },
         Job {
-            input: bayer_dng(dir.path()),
+            input: bayer_dng(dir.path()).into(),
             output: dir.path().join("bayer.exr"),
         },
     ];
@@ -378,7 +378,7 @@ fn only_previews_warn_when_xtrans_frames_fall_back() {
     let shared = scheduling::SharedResources::new(&schedule).unwrap();
     let preview = |input: &std::path::Path, options: &DevelopOptions| {
         scheduling::develop_preview(
-            input,
+            &input.into(),
             options,
             &ExrSettings::default(),
             &schedule,
@@ -401,7 +401,7 @@ fn only_previews_warn_when_xtrans_frames_fall_back() {
     assert!(preview(&xtrans, &mono()).is_empty());
     assert!(preview(&bayer, &dwi).is_empty());
     let job = Job {
-        input: xtrans,
+        input: xtrans.into(),
         output: dir.path().join("xtrans.exr"),
     };
     let report = scheduling::run(

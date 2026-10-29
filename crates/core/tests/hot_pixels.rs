@@ -313,7 +313,7 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
     };
     let report = scheduling::run(
         &[scheduling::Job {
-            input: path,
+            input: path.into(),
             output: dir.path().join("test.exr"),
         }],
         &options,

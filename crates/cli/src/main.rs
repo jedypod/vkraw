@@ -723,7 +723,7 @@ fn convert_movies(
             .members
             .iter()
             .map(|&i| scheduling::Job {
-                input: paths[i].path.clone(),
+                input: paths[i].path.clone().into(),
                 output: movie.output.clone(),
             })
             .collect();
@@ -842,7 +842,7 @@ fn batch_summary(report: &scheduling::BatchReport, skipped: usize, budget: usize
         text.push_str("\nFailed inputs:");
         for frame in &report.frames {
             if let Err(error) = &frame.result {
-                let _ = write!(text, "\n  {}\n    {error:#}", frame.job.input.display());
+                let _ = write!(text, "\n  {}\n    {error:#}", frame.job.input);
             }
         }
     }
@@ -870,14 +870,14 @@ fn print_frame(frame: &scheduling::FrameReport, reported: &mut std::collections:
     if let Ok(t) = &frame.result {
         for warning in &t.warnings {
             if reported.insert(warning.clone()) {
-                eprintln!("warning: {}: {warning}", frame.job.input.display());
+                eprintln!("warning: {}: {warning}", frame.job.input);
             }
         }
     }
     match &frame.result {
         Ok(t) => eprintln!(
             "{} -> {}\n\tdecode: {} | demosaic: {} | highlights: {} | color: {} | encode: {} | total: {}",
-            frame.job.input.display(),
+            frame.job.input,
             frame.job.output.display(),
             format_duration(t.decode),
             format_duration(t.demosaic),
@@ -890,7 +890,7 @@ fn print_frame(frame: &scheduling::FrameReport, reported: &mut std::collections:
                 t.decode + t.demosaic + t.highlight.unwrap_or_default() + t.color + t.encode
             )
         ),
-        Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input.display()),
+        Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input),
     }
 }
 // Accept unquoted numeric lists without consuming a following positional input
@@ -1012,7 +1012,7 @@ mod tests {
     #[test]
     fn summary_reports_success_averages_failures_and_zero_success() {
         let job = scheduling::Job {
-            input: "/fixtures/bad.raw".into(),
+            input: vkraw_core::source::FrameSource::still("/fixtures/bad.raw"),
             output: "/outputs/bad.exr".into(),
         };
         let report = scheduling::BatchReport {

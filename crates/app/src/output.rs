@@ -50,7 +50,7 @@ impl OutputPlan {
             .iter()
             .filter(|e| e.action == Action::Write)
             .map(|e| Job {
-                input: e.input.clone(),
+                input: e.input.clone().into(),
                 output: e.output.clone(),
             })
             .collect()

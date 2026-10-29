@@ -9,12 +9,13 @@ use crate::{
     image::Size,
     memory::{MemoryPolicy, format_bytes},
     raw,
+    source::{self, FrameSource},
     tiling::MemoryLimitedBackend,
 };
 use anyhow::{Result, ensure};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -29,7 +30,7 @@ mod test_dng;
 
 #[derive(Debug, Clone)]
 pub struct Job {
-    pub input: PathBuf,
+    pub input: FrameSource,
     pub output: PathBuf,
 }
 #[derive(Clone)]
@@ -820,20 +821,20 @@ enum Prepared {
 /// measured requirement before development.
 #[allow(clippy::too_many_arguments)]
 fn decode_frame(
-    input: &Path,
+    input: &FrameSource,
     options: &DevelopOptions,
     settings: &ExrSettings,
     schedule: &ScheduleOptions,
     frame_count: usize,
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
-    probe: &dyn Fn(&Path) -> Result<Option<raw::Probed>>,
+    probe: &dyn Fn(&FrameSource) -> Result<Option<raw::Probed>>,
     cancel: &Arc<AtomicBool>,
     priority: Priority,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<DecodedFrame> {
     ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
-    let file_bytes = usize::try_from(std::fs::metadata(input)?.len())?;
+    let file_bytes = source::stored_bytes(input)?;
     let probed = probe(input)?;
     // Plan against the limit admission enforces, not the caller's reading.
     let schedule = &ScheduleOptions {
@@ -863,7 +864,7 @@ fn decode_frame(
     let start = Instant::now();
     let pool = shared.pool();
     let mut frame = pool.install(|| {
-        raw::decode(
+        source::decode(
             input,
             if options.cfa == Some(develop::CfaMode::Raw) {
                 raw::Normalize::RawCodes
@@ -1004,7 +1005,7 @@ fn encode_frame(
     lanes: usize,
 ) -> Result<encoding::PendingFile> {
     for (key, value) in [
-        ("source", job.input.to_string_lossy().into_owned()),
+        ("source", job.input.to_string()),
         ("compression", settings.compression.name().into()),
         ("dwaa-level", settings.dwa_level.to_string()),
         ("sample-type", settings.sample_type.name().into()),
@@ -1056,7 +1057,7 @@ fn encode_frame(
 /// [`Retention`] is dropped.
 #[allow(clippy::too_many_arguments)]
 pub fn develop_preview<T>(
-    input: &Path,
+    input: &FrameSource,
     options: &DevelopOptions,
     settings: &ExrSettings,
     schedule: &ScheduleOptions,
@@ -1082,7 +1083,7 @@ pub fn develop_preview<T>(
             1,
             backend,
             shared,
-            &raw::probe,
+            &source::probe,
             cancel,
             Priority::Preview,
             &mut on_stage,
@@ -1205,7 +1206,7 @@ pub fn run_with_encoder<O: Send>(
         backend,
         shared,
         on_event,
-        raw::probe,
+        source::probe,
         encode,
         finalize,
     )
@@ -1218,7 +1219,7 @@ fn run_with_progress_and_probe(
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
     mut on_frame: impl FnMut(&FrameReport),
-    probe: impl Fn(&Path) -> Result<Option<raw::Probed>> + Send + Sync,
+    probe: impl Fn(&FrameSource) -> Result<Option<raw::Probed>> + Send + Sync,
 ) -> Result<BatchReport> {
     run_with_events_and_probe(
         jobs,
@@ -1246,7 +1247,7 @@ fn run_with_events_and_probe<O: Send>(
     backend: &dyn ComputeBackend,
     shared: Option<&SharedResources>,
     mut on_event: impl FnMut(Event<'_>),
-    probe: impl Fn(&Path) -> Result<Option<raw::Probed>> + Send + Sync,
+    probe: impl Fn(&FrameSource) -> Result<Option<raw::Probed>> + Send + Sync,
     encode: impl Fn(&Job, &mut develop::DevelopedFrame, &ExrSettings, usize) -> Result<O> + Sync,
     mut finalize: impl FnMut(usize, O) -> Result<()> + Send,
 ) -> Result<BatchReport> {
@@ -1986,7 +1987,7 @@ mod tests {
         for unknown in [false, true] {
             let report = run_with_events_and_probe(
                 &[Job {
-                    input: input.clone(),
+                    input: input.clone().into(),
                     output: dir.path().join("frame.exr"),
                 }],
                 &options,
@@ -2243,7 +2244,7 @@ mod tests {
                 let input = dir.path().join(format!("{index}.DNG"));
                 std::fs::write(&input, test_dng::fixture()).unwrap();
                 Job {
-                    input,
+                    input: input.into(),
                     output: dir.path().join(format!("{index}.exr")),
                 }
             })
@@ -2267,15 +2268,15 @@ mod tests {
             },
             &backend,
             |_| {},
-            |path| {
-                if path == jobs[0].input {
+            |source| {
+                if *source == jobs[0].input {
                     return Ok(None);
                 }
-                if path == jobs[2].input {
+                if *source == jobs[2].input {
                     *backend.reached.lock().unwrap() = true;
                     backend.changed.notify_all();
                 }
-                raw::probe(path)
+                source::probe(source)
             },
         )
         .unwrap();
@@ -2390,7 +2391,7 @@ mod tests {
                 let limit = 64 * 1024 * 1024;
                 let report = run_with_progress_and_probe(
                     &[Job {
-                        input: input.clone(),
+                        input: input.clone().into(),
                         output: output.clone(),
                     }],
                     &options,
@@ -2495,11 +2496,11 @@ mod tests {
         std::fs::write(&bad, b"bad raw").unwrap();
         let jobs = vec![
             Job {
-                input: bad.clone(),
+                input: bad.clone().into(),
                 output: dir.path().join("out.exr"),
             },
             Job {
-                input: bad,
+                input: bad.into(),
                 output: dir.path().join("out2.exr"),
             },
         ];
@@ -2594,7 +2595,7 @@ mod tests {
                 let input = dir.path().join(format!("{index}.DNG"));
                 std::fs::write(&input, test_dng::fixture()).unwrap();
                 Job {
-                    input,
+                    input: input.into(),
                     output: dir.path().join(format!("{index}.exr")),
                 }
             })
@@ -2650,7 +2651,7 @@ mod tests {
                 let input = dir.path().join(format!("{index}.DNG"));
                 std::fs::write(&input, test_dng::fixture()).unwrap();
                 Job {
-                    input,
+                    input: input.into(),
                     output: dir.path().join(format!("{index}.exr")),
                 }
             })
@@ -2691,7 +2692,7 @@ mod tests {
                     Event::Stage { index, .. } => encoding.retain(|&i| i != index),
                     Event::Frame(frame) => encoding.retain(|&i| i != frame.index),
                 },
-                raw::probe,
+                source::probe,
                 |job, frame, settings, lanes| {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);

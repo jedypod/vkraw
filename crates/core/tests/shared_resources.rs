@@ -39,7 +39,7 @@ fn preview_develops_float_rgb_in_memory_and_retains_a_charge() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut stages = Vec::new();
     let preview = scheduling::develop_preview(
-        &input,
+        &input.clone().into(),
         &DevelopOptions::default(),
         &ExrSettings::default(),
         &schedule,
@@ -100,7 +100,7 @@ fn preview_reserves_one_encoder_block() {
     let shared = SharedResources::new(&schedule).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let preview = scheduling::develop_preview(
-        &input,
+        &input.clone().into(),
         &options,
         &ExrSettings::default(),
         &schedule,
@@ -132,7 +132,7 @@ fn cancelled_preview_is_rejected_before_admission() {
     let shared = SharedResources::new(&schedule).unwrap();
     let cancel = Arc::new(AtomicBool::new(true));
     let error = scheduling::develop_preview(
-        &input,
+        &input.clone().into(),
         &DevelopOptions::default(),
         &ExrSettings::default(),
         &schedule,
@@ -156,7 +156,7 @@ fn shared_batch_reports_observed_stages_in_order_and_releases_everything() {
             let input = d.path().join(format!("{i}.dng"));
             std::fs::write(&input, dng::fixture_with_size(16, 12)).unwrap();
             Job {
-                input,
+                input: input.into(),
                 output: d.path().join(format!("{i}.exr")),
             }
         })
@@ -302,7 +302,7 @@ fn previews_and_batch_frames_take_turns_under_simultaneous_demand() {
             let input = dir.path().join(format!("batch{i}.DNG"));
             std::fs::write(&input, dng::fixture_with_size(41, 31)).unwrap();
             Job {
-                input,
+                input: input.into(),
                 output: dir.path().join(format!("batch{i}.exr")),
             }
         })
@@ -335,7 +335,7 @@ fn previews_and_batch_frames_take_turns_under_simultaneous_demand() {
                 scope.spawn(|| {
                     let cancel = Arc::new(AtomicBool::new(false));
                     scheduling::develop_preview(
-                        &preview_input,
+                        &preview_input.clone().into(),
                         &DevelopOptions::default(),
                         &ExrSettings::default(),
                         &schedule,

@@ -49,7 +49,7 @@ fn gaps_and_failures_become_black_frames() {
             };
             std::fs::write(&input, data).unwrap();
             Job {
-                input,
+                input: input.into(),
                 output: dir.path().join("unused.exr"),
             }
         })
@@ -158,7 +158,7 @@ fn a_sequence_with_no_developed_frame_writes_nothing() {
     std::fs::write(&input, b"no").unwrap();
     let output = dir.path().join("bad.mov");
     let jobs = [Job {
-        input,
+        input: input.into(),
         output: dir.path().join("unused.exr"),
     }];
     let result = movie::run(

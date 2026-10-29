@@ -562,7 +562,7 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
     let batch_active = || inner.batch_backend().is_some();
     let pool = shared.pool();
     let result = scheduling::develop_preview(
-        &path,
+        &path.clone().into(),
         &effective.develop,
         &effective.exr,
         &schedule,
@@ -706,7 +706,7 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
                         }
                         Err(e) => FrameOutcome::Failed(format!(
                             "{}: {e:#} (backend {})",
-                            report.job.input.display(),
+                            report.job.input,
                             backend.describe()
                         )),
                     };
@@ -829,7 +829,7 @@ fn run_movies(
                 .members
                 .iter()
                 .map(|&i| scheduling::Job {
-                    input: inputs[i].path.clone(),
+                    input: inputs[i].path.clone().into(),
                     output: m.output.clone(),
                 })
                 .collect();
@@ -876,7 +876,7 @@ fn run_movies(
                             }
                             Err(e) => FrameOutcome::Failed(format!(
                                 "{}: {e:#} (backend {}); the movie shows black",
-                                report.job.input.display(),
+                                report.job.input,
                                 backend.describe()
                             )),
                         };

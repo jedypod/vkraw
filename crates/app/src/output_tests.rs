@@ -126,7 +126,7 @@ fn overwrite_coalesces_colliding_individual_files_deterministically() {
     let (mapped, skipped) = jobs(&inputs, Some(&out), Replace).unwrap();
     assert_eq!(skipped, 0);
     assert_eq!(mapped.len(), 1);
-    assert_eq!(mapped[0].input, b.canonicalize().unwrap());
+    assert_eq!(mapped[0].input, b.canonicalize().unwrap().into());
     assert_eq!(mapped[0].output, out.join("same.exr"));
     fs::write(&mapped[0].output, "existing").unwrap();
     assert_eq!(jobs(&inputs, Some(&out), Skip).unwrap().1, 2);
