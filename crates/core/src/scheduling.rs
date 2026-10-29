@@ -992,14 +992,8 @@ pub struct Preview<T> {
     /// Charge for the retained result; drop it with the value.
     pub retention: Retention,
 }
-/// Most frames decoded at once.
-const DECODE_LANES: usize = 3;
-/// Decoders for a batch of `frames`: no more than may be in flight.
-fn decode_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
-    schedule.max_inflight.min(frames).clamp(1, DECODE_LANES)
-}
-/// One encoder thread per frame that may be in flight.
-fn encoder_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
+/// One decoder and one encoder thread per frame that may be in flight.
+fn frame_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
     schedule.max_inflight.min(frames).max(1)
 }
 /// Record the output settings in `frame`'s metadata and write it to an
@@ -1302,7 +1296,7 @@ fn run_with_events_and_probe<O: Send>(
         // formats) from serializing the batch. Admission bounds their memory.
         let next = &next;
         let probe = &probe;
-        for _ in 0..decode_lanes(schedule, jobs.len()) {
+        for _ in 0..frame_lanes(schedule, jobs.len()) {
             let tx = report_tx.clone();
             let failure = &record_failure;
             let decoded_tx = decoded_tx.clone();
@@ -1440,7 +1434,7 @@ fn run_with_events_and_probe<O: Send>(
         // the shared pool, so frames compress side by side on it. Completion
         // order may differ from decode order.
         let processed_rx = &processed_rx;
-        let lanes = encoder_lanes(schedule, jobs.len());
+        let lanes = frame_lanes(schedule, jobs.len());
         let encode = &encode;
         for _ in 0..lanes {
             let tx = report_tx.clone();

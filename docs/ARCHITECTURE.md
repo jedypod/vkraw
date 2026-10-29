@@ -185,8 +185,8 @@ gantt
 
 Why it is built this way:
 
-- **Several frames decode at once.** Up to three decoder threads (never more
-  than `--parallel`) claim frames in order. A frame's decode and highlight
+- **Several frames decode at once.** One decoder thread per frame in flight
+  (`--parallel`) claims frames in order. A frame's decode and highlight
   preparation run on one decoder, and many decoders use a single core (MLV's
   lossless JPEG frames, several RAW formats), so one decoder would serialize
   the batch. Admission still bounds their memory.
