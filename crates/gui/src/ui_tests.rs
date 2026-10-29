@@ -879,7 +879,7 @@ fn ten_thousand_frame_queue_frame_time() {
         for i in 0..10_000 {
             let path = PathBuf::from(format!("/bench/shoot/day{}/f{i:05}.dng", i / 500));
             app.queue.add(vkraw_app::queue::Candidate {
-                path: path.clone(),
+                source: path.clone().into(),
                 located: path,
             });
         }

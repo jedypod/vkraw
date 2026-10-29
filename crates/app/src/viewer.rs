@@ -12,14 +12,14 @@ use crate::{
     queue::FrameId,
     settings::Effective,
 };
-use std::{path::PathBuf, sync::Arc};
-use vkraw_core::scheduling::Stage;
+use std::sync::Arc;
+use vkraw_core::{scheduling::Stage, source::FrameSource};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewTarget {
     pub frame: FrameId,
     pub name: String,
-    pub path: PathBuf,
+    pub source: FrameSource,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Requested {
@@ -112,7 +112,7 @@ impl ViewerState {
         self.error = None;
         Some(PreviewRequest {
             frame: target.frame,
-            path: target.path,
+            source: target.source,
             revision,
             effective: effective.clone(),
         })

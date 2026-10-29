@@ -43,7 +43,7 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
     let mut queue = Queue::new();
     let path = input.canonicalize().unwrap();
     let Added::New(id) = queue.add(Candidate {
-        path: path.clone(),
+        source: path.clone().into(),
         located: path,
     }) else {
         panic!()

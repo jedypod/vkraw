@@ -1,6 +1,8 @@
 //! Execute the actual binary: no external camera dataset is needed.
 #[path = "../../../tests/support/dng.rs"]
 mod dng;
+#[path = "../../../tests/support/mlv.rs"]
+mod mlv;
 use std::{
     ffi::OsStr,
     fs,
@@ -979,5 +981,21 @@ fn movie_options_are_rejected_where_they_do_not_apply() {
         "awg3-logc3",
     ] {
         assert!(help.contains(option), "help lacks {option}");
+    }
+}
+#[test]
+fn a_clip_converts_every_frame_to_numbered_exrs() {
+    let d = tempfile::tempdir().unwrap();
+    let shoot = d.path().join("shoot");
+    fs::create_dir(&shoot).unwrap();
+    mlv::write_clip(&shoot.join("A001.MLV"), 3);
+    let out = d.path().join("renders");
+    let result = run_ok(&[arg(&shoot), "-o", arg(&out), "--backend", "cpu"]);
+    for n in 1001..=1003 {
+        assert!(
+            out.join(format!("shoot/A001.{n:05}.exr")).is_file(),
+            "{}",
+            stderr(&result)
+        );
     }
 }

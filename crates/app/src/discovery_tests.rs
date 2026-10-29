@@ -25,7 +25,7 @@ fn sequence_detection_groups_only_supplied_inputs() {
         inputs
             .iter()
             .enumerate()
-            .map(|(i, f)| (i, f.located.as_path())),
+            .map(|(i, f)| (i, f.located.as_path(), f.source.index)),
     );
     assert_eq!(groups.len(), 1);
     assert_eq!(
@@ -53,14 +53,14 @@ fn sequences_use_imported_symlink_names_instead_of_target_names() {
         inputs
             .iter()
             .enumerate()
-            .map(|(i, f)| (i, f.located.as_path())),
+            .map(|(i, f)| (i, f.located.as_path(), f.source.index)),
     );
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].key.prefix, "clip_");
     assert!(
         inputs
             .iter()
-            .all(|i| i.path.parent().unwrap().ends_with("source"))
+            .all(|i| i.source.path.parent().unwrap().ends_with("source"))
     );
 }
 #[test]
@@ -118,7 +118,7 @@ fn globs_keep_static_roots_and_deduplicate_overlaps() {
     let selected = discover(&[root.clone(), root.join("sept"), a]).unwrap();
     let frame = selected
         .iter()
-        .find(|i| i.path.ends_with("frame1.DNG"))
+        .find(|i| i.source.path.ends_with("frame1.DNG"))
         .unwrap();
     assert_eq!(frame.relative_output, Path::new("sept/frame1.exr"));
     let reversed = discover(&[root.join("sept"), root]).unwrap();
@@ -134,7 +134,7 @@ fn globs_keep_static_roots_and_deduplicate_overlaps() {
     );
     let names: Vec<_> = selected
         .iter()
-        .filter_map(|i| i.path.file_name().unwrap().to_str())
+        .filter_map(|i| i.source.path.file_name().unwrap().to_str())
         .filter(|name| name.starts_with("frame"))
         .collect();
     assert_eq!(&names[..3], &["frame1.DNG", "frame2.DNG", "frame10.DNG"]);
@@ -176,4 +176,47 @@ fn unreadable_directory_errors_are_not_silently_skipped() {
         assert!(discover(&[d.path().join("**/*.DNG")]).is_err());
     }
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+}
+use crate::test_mlv as mlv;
+#[test]
+fn a_clip_expands_to_numbered_frames_and_its_chunks_are_not_inputs() {
+    let d = tempfile::tempdir().unwrap();
+    let shoot = d.path().join("shoot");
+    fs::create_dir(&shoot).unwrap();
+    mlv::write_clip(&shoot.join("A001.MLV"), 3);
+    file(&shoot, "still.DNG");
+    // A chunk without its clip is not an input.
+    let chunks = d.path().join("chunks");
+    let chunk = file(&chunks, "B002.M00");
+    let inputs = discover(std::slice::from_ref(&shoot)).unwrap();
+    let outputs: Vec<_> = inputs.iter().map(|i| i.relative_output.clone()).collect();
+    assert_eq!(
+        outputs,
+        [
+            "shoot/A001.01001.exr",
+            "shoot/A001.01002.exr",
+            "shoot/A001.01003.exr",
+            "shoot/still.exr"
+        ]
+        .map(PathBuf::from)
+    );
+    assert_eq!(
+        inputs.iter().map(|i| i.source.index).collect::<Vec<_>>(),
+        [Some(0), Some(1), Some(2), None]
+    );
+    let groups = crate::sequence::detect(
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.located.as_path(), f.source.index)),
+    );
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].label(), "A001.mlv [0-2]");
+    // A clip named twice is still one clip.
+    let twice = discover(&[shoot.join("A001.MLV"), shoot.join("A001.MLV")]).unwrap();
+    assert_eq!(twice.len(), 3);
+    let error = discover(&[chunk]).unwrap_err();
+    assert!(format!("{error:#}").contains("part of a clip"), "{error:#}");
+    let error = discover(&[chunks]).unwrap_err();
+    assert!(format!("{error:#}").contains("no supported"), "{error:#}");
 }

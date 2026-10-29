@@ -6,9 +6,9 @@
 //! command line, while an explicitly chosen symlink is followed. Visited
 //! folders are tracked by canonical identity, so aliases and mount loops
 //! cannot recurse forever. A failure in one folder does not discard others.
-//! Files are admitted by extension without being opened: the decoder first
+//! Stills are admitted by extension without being opened: the decoder first
 //! reads a frame when it is previewed or exported, and reports files it
-//! rejects then.
+//! rejects then. A clip is opened and indexed once, to list its frames.
 use crate::{
     discovery::{self, EntryKind, entry_kind, located},
     queue::Candidate,
@@ -85,7 +85,13 @@ impl Scan<'_> {
         let mut frames = Vec::with_capacity(files.len());
         for path in files {
             match (path.canonicalize(), located(&path)) {
-                (Ok(path), Ok(located)) => frames.push(Candidate { path, located }),
+                (Ok(canonical), Ok(located)) => match discovery::frames(&canonical) {
+                    Ok(sources) => frames.extend(sources.into_iter().map(|source| Candidate {
+                        source,
+                        located: located.clone(),
+                    })),
+                    Err(e) => self.error(&path, format!("{e:#}")),
+                },
                 (Err(e), _) | (_, Err(e)) => self.error(&path, format!("read input: {e}")),
             }
         }
@@ -234,15 +240,15 @@ pub(crate) fn scan_glob(
                 .into_iter()
                 .take_while(|_| !cancel.load(Ordering::Relaxed))
             {
-                match located(&input.path) {
+                match located(&input.source.path) {
                     Ok(located) => frames.push(Candidate {
-                        path: input.path,
+                        source: input.source,
                         located,
                     }),
                     Err(e) => {
                         summary.errors += 1;
                         emit(ImportEvent::Error {
-                            path: input.path,
+                            path: input.source.path,
                             message: format!("read input: {e}"),
                         });
                     }
@@ -460,5 +466,32 @@ mod tests {
         });
         assert!(summary.cancelled);
         assert_eq!((batches, summary.found), (1, 1));
+    }
+}
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+    use crate::test_mlv as mlv;
+    #[test]
+    fn an_imported_folder_lists_each_clip_frame_and_skips_chunks() {
+        let d = tempfile::tempdir().unwrap();
+        mlv::write_clip(&d.path().join("A001.MLV"), 2);
+        fs::create_dir(d.path().join("chunks")).unwrap();
+        fs::write(d.path().join("chunks/B002.M00"), []).unwrap();
+        let mut frames = Vec::new();
+        let summary = scan(
+            &[d.path().to_owned()],
+            &AtomicBool::new(false),
+            &mut |event| {
+                if let ImportEvent::Frames(batch) = event {
+                    frames.extend(batch);
+                }
+            },
+        );
+        assert_eq!((summary.found, summary.errors), (2, 0));
+        // The folder holding only a chunk contributes nothing.
+        let indices: Vec<_> = frames.iter().map(|c| c.source.index).collect();
+        assert_eq!(indices, [Some(0), Some(1)]);
+        assert!(frames.iter().all(|c| c.located.ends_with("A001.MLV")));
     }
 }

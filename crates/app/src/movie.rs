@@ -61,7 +61,7 @@ pub fn plan(inputs: &[DiscoveredInput], directory: &Path, existing: Existing) ->
         inputs
             .iter()
             .enumerate()
-            .map(|(i, input)| (i, input.located.as_path())),
+            .map(|(i, input)| (i, input.located.as_path(), input.source.index)),
     );
     let mut in_sequence = vec![false; inputs.len()];
     let mut outputs = HashSet::new();
@@ -123,7 +123,7 @@ mod tests {
         relative.set_extension("exr");
         DiscoveredInput {
             located: path.clone(),
-            path,
+            source: path.into(),
             relative_output: relative,
             root: None,
             namespace: None,

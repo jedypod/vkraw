@@ -18,6 +18,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use vkraw_core::source::FrameSource;
 
 pub const PRESET_FORMAT: &str = "vkraw-preset";
 pub const SESSION_FORMAT: &str = "vkraw-session";
@@ -249,6 +250,9 @@ struct StoredRoot {
 struct StoredFrame {
     id: FrameId,
     path: StoredPath,
+    /// The frame's index when `path` is a clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<u32>,
     located: StoredPath,
     status: StoredStatus,
 }
@@ -262,6 +266,8 @@ enum StoredKey {
         directory: StoredPath,
         prefix: StoredPath,
         extension: StoredPath,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clip: bool,
     },
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -356,6 +362,7 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
                     directory: StoredPath::new(&k.directory),
                     prefix: StoredPath::from_os(&k.prefix),
                     extension: StoredPath::from_os(&k.extension),
+                    clip: k.clip,
                 }),
                 NodeKey::Frame(_) => None,
             })
@@ -375,7 +382,8 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
             .frames()
             .map(|f| StoredFrame {
                 id: f.id,
-                path: StoredPath::new(&f.path),
+                path: StoredPath::new(&f.source.path),
+                index: f.source.index,
                 located: StoredPath::new(&f.located),
                 status: status(&f.status),
             })
@@ -430,7 +438,10 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
         missing += usize::from(!exists);
         queue.restore(Frame {
             id: frame.id,
-            path: p,
+            source: FrameSource {
+                path: p,
+                index: frame.index,
+            },
             located,
             root: None,
             status: match &frame.status {
@@ -461,7 +472,9 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
                 directory,
                 prefix,
                 extension,
+                clip,
             } => Some(NodeKey::Sequence(crate::sequence::Key {
+                clip: *clip,
                 directory: directory.path().ok()?,
                 prefix: prefix.os().ok()?,
                 extension: extension.os().ok()?,
@@ -605,8 +618,19 @@ mod tests {
             let path = root.join(name);
             std::fs::write(&path, []).unwrap();
             let Added::New(id) = queue.add(Candidate {
-                path: path.clone(),
+                source: path.clone().into(),
                 located: path,
+            }) else {
+                panic!()
+            };
+            ids.push(id);
+        }
+        let clip = root.join("A001.MLV");
+        std::fs::write(&clip, []).unwrap();
+        for index in 0..2 {
+            let Added::New(id) = queue.add(Candidate {
+                source: FrameSource::clip_frame(&clip, index),
+                located: clip.clone(),
             }) else {
                 panic!()
             };
@@ -624,6 +648,13 @@ mod tests {
                 directory: root.clone(),
                 prefix: "clip_".into(),
                 extension: "dng".into(),
+                clip: false,
+            }),
+            NodeKey::Sequence(crate::sequence::Key {
+                directory: root.clone(),
+                prefix: "A001".into(),
+                extension: "mlv".into(),
+                clip: true,
             }),
         ];
         let display = Display {
@@ -660,7 +691,16 @@ mod tests {
                 .queue
                 .detect_sequences()
         );
-        assert_eq!(s.queue.ordered().len(), 2);
+        assert_eq!(s.queue.ordered().len(), 4);
+        assert_eq!(
+            s.queue.frame(ids[3]).unwrap().source,
+            FrameSource::clip_frame(&clip, 1)
+        );
+        assert_eq!(
+            s.queue.input(ids[3], false).unwrap().relative_output,
+            Path::new("shoot/A001.01002.exr")
+        );
+        assert_eq!(text.matches("index = ").count(), 2, "stills store no index");
         assert_eq!(s.queue.frame(ids[0]).unwrap().status, Status::Interrupted);
         assert!(s.queue.frame(ids[1]).unwrap().missing);
         assert_eq!(

@@ -7,7 +7,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
-use vkraw_core::scheduling::Job;
+use vkraw_core::{scheduling::Job, source::FrameSource};
 
 /// What happens when distinct inputs map to the same output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub enum Action {
 }
 #[derive(Debug, Clone)]
 pub struct Planned {
-    pub input: PathBuf,
+    pub input: FrameSource,
     pub output: PathBuf,
     pub action: Action,
 }
@@ -50,7 +50,7 @@ impl OutputPlan {
             .iter()
             .filter(|e| e.action == Action::Write)
             .map(|e| Job {
-                input: e.input.clone().into(),
+                input: e.input.clone(),
                 output: e.output.clone(),
             })
             .collect()
@@ -172,7 +172,7 @@ pub fn plan(
             }
         }
     }
-    let sources: HashSet<_> = inputs.iter().map(|i| key(&i.path)).collect();
+    let sources: HashSet<_> = inputs.iter().map(|i| key(&i.source.path)).collect();
     let mut names = HashSet::new();
     let mut entries: Vec<Planned> = Vec::new();
     let mut planned = HashMap::<PathBuf, usize>::new();
@@ -198,8 +198,8 @@ pub fn plan(
             Collisions::Reject => ensure!(
                 !repeated,
                 "output collision: {} and {} both map to {}",
-                entries[planned[&absolute]].input.display(),
-                input.path.display(),
+                entries[planned[&absolute]].input,
+                input.source,
                 output.display()
             ),
         }
@@ -230,7 +230,7 @@ pub fn plan(
             }
         };
         let entry = Planned {
-            input: input.path.clone(),
+            input: input.source.clone(),
             output,
             action,
         };

@@ -8,14 +8,14 @@ use std::{
     fs, io,
     path::{Component, Path, PathBuf},
 };
-use vkraw_core::raw;
+use vkraw_core::source::{self, FrameSource};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredInput {
     /// Imported location, preserving a file symlink's own name.
     pub located: PathBuf,
-    /// Canonical source path, the frame's identity.
-    pub path: PathBuf,
+    /// Canonical source path and clip frame: the frame's identity.
+    pub source: FrameSource,
     /// Output path relative to the destination directory, with `.exr`.
     pub relative_output: PathBuf,
     /// Canonical source folder the input was found under, if any.
@@ -28,14 +28,21 @@ struct Root {
     namespace: Option<OsString>,
 }
 pub fn supported(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|extension| {
-            raw::supported_extensions()
-                .iter()
-                .any(|e| e.eq_ignore_ascii_case(extension))
-        })
+    source::supported(path)
 }
+/// The frames of the file at canonical `path`: each frame of a clip, which
+/// is opened and indexed, or the still itself.
+pub fn frames(path: &Path) -> Result<Vec<FrameSource>> {
+    if !source::is_clip(path) {
+        return Ok(vec![FrameSource::still(path)]);
+    }
+    let clip = source::open_clip(path)?;
+    Ok((0..clip.summary().frames)
+        .map(|i| FrameSource::clip_frame(path, i))
+        .collect())
+}
+/// The first output frame number of a clip.
+pub const CLIP_START: u32 = 1001;
 /// `path` with its folder resolved (directory aliases removed) but its own
 /// filename kept, so a file symlink retains its name.
 pub(crate) fn located(path: &Path) -> io::Result<PathBuf> {
@@ -50,12 +57,29 @@ pub(crate) fn located(path: &Path) -> io::Result<PathBuf> {
 }
 /// The output path relative to the destination: `inside` (the input's path
 /// below its source root, or its filename) under the root's `namespace`,
-/// with `.exr`.
-pub(crate) fn relative_output(namespace: Option<&OsStr>, inside: &Path) -> PathBuf {
+/// with `.exr`. Clip frame `index` is numbered from [`CLIP_START`]:
+/// `A001.MLV` frame 0 writes `A001.01001.exr`.
+pub(crate) fn relative_output(
+    namespace: Option<&OsStr>,
+    inside: &Path,
+    index: Option<u32>,
+) -> PathBuf {
     let mut relative = namespace
         .map_or_else(PathBuf::new, PathBuf::from)
         .join(inside);
-    relative.set_extension("exr");
+    match index {
+        Some(index) => {
+            let mut name = relative.file_stem().unwrap_or_default().to_owned();
+            name.push(format!(
+                ".{:05}.exr",
+                u64::from(CLIP_START) + u64::from(index)
+            ));
+            relative.set_file_name(name);
+        }
+        None => {
+            relative.set_extension("exr");
+        }
+    }
     relative
 }
 /// Strip the immediate parent directory from the `relative_output` of every
@@ -66,7 +90,7 @@ pub fn flatten_sequence_dirs(inputs: &mut [DiscoveredInput]) {
         inputs
             .iter()
             .enumerate()
-            .map(|(i, d)| (i, d.located.as_path())),
+            .map(|(i, d)| (i, d.located.as_path(), d.source.index)),
     );
     for member in sequences.iter().flat_map(|s| &s.members) {
         let input = &mut inputs[member.id];
@@ -117,14 +141,16 @@ fn add(path: &Path, root: Option<&Root>, inputs: &mut Vec<DiscoveredInput>) -> R
             .context("glob matched outside its source root")?,
         None => Path::new(path.file_name().context("input has no filename")?),
     };
-    let relative = relative_output(root.and_then(|r| r.namespace.as_deref()), inside);
-    inputs.push(DiscoveredInput {
-        located,
-        path: canonical,
-        relative_output: relative,
-        root: root.map(|r| r.path.clone()),
-        namespace: root.and_then(|r| r.namespace.clone()),
-    });
+    let namespace = root.and_then(|r| r.namespace.as_deref());
+    for source in frames(&canonical)? {
+        inputs.push(DiscoveredInput {
+            relative_output: relative_output(namespace, inside, source.index),
+            located: located.clone(),
+            source,
+            root: root.map(|r| r.path.clone()),
+            namespace: namespace.map(OsString::from),
+        });
+    }
     Ok(())
 }
 /// A directory's entries in natural order, without directory links
@@ -203,7 +229,14 @@ fn source(spec: &Path, base: &Path, inputs: &mut Vec<DiscoveredInput>) -> Result
     });
 
     match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => return add(&path, None, inputs),
+        Ok(metadata) if metadata.is_file() => {
+            ensure!(
+                !source::is_companion(&path),
+                "{} is part of a clip; supply the clip's first file",
+                path.display()
+            );
+            return add(&path, None, inputs);
+        }
         Ok(metadata) if metadata.is_dir() => {
             let canonical = path.canonicalize()?;
             let root = Root {
@@ -326,9 +359,9 @@ pub fn discover(paths: &[PathBuf]) -> Result<Vec<DiscoveredInput>> {
     for spec in paths {
         source(spec, &cwd, &mut candidates)?;
     }
-    let mut unique: HashMap<PathBuf, DiscoveredInput> = HashMap::new();
+    let mut unique: HashMap<FrameSource, DiscoveredInput> = HashMap::new();
     for candidate in candidates {
-        match unique.entry(candidate.path.clone()) {
+        match unique.entry(candidate.source.clone()) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 entry.insert(candidate);
             }
@@ -340,7 +373,13 @@ pub fn discover(paths: &[PathBuf]) -> Result<Vec<DiscoveredInput>> {
         }
     }
     let mut inputs: Vec<_> = unique.into_values().collect();
-    inputs.sort_by(|a, b| natural(&a.path.to_string_lossy(), &b.path.to_string_lossy()));
+    inputs.sort_by(|a, b| {
+        natural(
+            &a.source.path.to_string_lossy(),
+            &b.source.path.to_string_lossy(),
+        )
+        .then(a.source.index.cmp(&b.source.index))
+    });
     ensure!(
         !inputs.is_empty(),
         "no inputs; supply files, directories or globs"

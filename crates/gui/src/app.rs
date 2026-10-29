@@ -27,7 +27,7 @@ use vkraw_app::{
     units,
     viewer::ViewTarget,
 };
-use vkraw_core::raw;
+use vkraw_core::{raw, source};
 
 /// Outputs are replanned this long after the last queue or settings change.
 const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -870,7 +870,7 @@ impl VKrawApp {
         Some(ViewTarget {
             frame,
             name: f.name(),
-            path: f.path.clone(),
+            source: f.source.clone(),
         })
     }
     /// Keep the open viewer on the active RAW frame and the selection on the
@@ -890,7 +890,7 @@ impl VKrawApp {
             let target = ViewTarget {
                 frame: active,
                 name: f.name(),
-                path: f.path.clone(),
+                source: f.source.clone(),
             };
             viewer.set_target(Some(target), self.queue.sequence_for(active).cloned());
         }
@@ -1896,7 +1896,7 @@ impl VKrawApp {
         };
         if self.shot_info.as_ref().is_none_or(|(f, _)| *f != id) {
             // Headers only: quick enough to read when the window opens.
-            let info = raw::shot_info(&frame.path).map_err(|e| format!("{e:#}"));
+            let info = source::shot_info(&frame.source).map_err(|e| format!("{e:#}"));
             self.shot_info = Some((id, info));
         }
         let Some((_, info)) = &self.shot_info else {
@@ -1904,9 +1904,9 @@ impl VKrawApp {
         };
         egui::Grid::new("details").num_columns(2).show(ui, |ui| {
             ui.label("Source");
-            ui.label(frame.path.display().to_string());
+            ui.label(frame.source.to_string());
             ui.end_row();
-            if let Ok(bytes) = std::fs::metadata(&frame.path).map(|m| m.len()) {
+            if let Ok(bytes) = std::fs::metadata(&frame.source.path).map(|m| m.len()) {
                 ui.label("File size");
                 ui.label(units::describe(bytes as usize));
                 ui.end_row();

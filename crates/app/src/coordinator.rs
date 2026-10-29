@@ -27,7 +27,10 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use vkraw_core::scheduling::{self, Event as CoreEvent, Retention, SharedResources, Stage};
+use vkraw_core::{
+    scheduling::{self, Event as CoreEvent, Retention, SharedResources, Stage},
+    source::FrameSource,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunKind {
@@ -133,7 +136,7 @@ pub enum ExportEvent {
 #[derive(Clone)]
 pub struct PreviewRequest {
     pub frame: FrameId,
-    pub path: PathBuf,
+    pub source: FrameSource,
     /// Monotonic, assigned by the front end.
     pub revision: u64,
     pub effective: Effective,
@@ -539,7 +542,7 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
 fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>) {
     let PreviewRequest {
         frame,
-        path,
+        source,
         revision,
         effective,
     } = request;
@@ -562,7 +565,7 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
     let batch_active = || inner.batch_backend().is_some();
     let pool = shared.pool();
     let result = scheduling::develop_preview(
-        &path.clone().into(),
+        &source,
         &effective.develop,
         &effective.exr,
         &schedule,
@@ -620,11 +623,15 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
     if spec.frames.is_empty() {
         return reject("no frames to export".into());
     }
+    // A clip's frames share one file: report it once.
     let missing: Vec<_> = spec
         .frames
         .iter()
-        .filter(|(_, i)| !i.path.is_file())
-        .map(|(_, i)| i.path.display().to_string())
+        .map(|(_, i)| &i.source.path)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|p| !p.is_file())
+        .map(|p| p.display().to_string())
         .collect();
     if !missing.is_empty() {
         return reject(format!(
@@ -829,7 +836,7 @@ fn run_movies(
                 .members
                 .iter()
                 .map(|&i| scheduling::Job {
-                    input: inputs[i].path.clone().into(),
+                    input: inputs[i].source.clone(),
                     output: m.output.clone(),
                 })
                 .collect();

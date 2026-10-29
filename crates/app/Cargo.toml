@@ -23,6 +23,7 @@ vulkan = ["dep:vkraw-vulkan"]
 
 [dev-dependencies]
 exr.workspace = true
+mlvio.workspace = true
 
 [lints]
 workspace = true

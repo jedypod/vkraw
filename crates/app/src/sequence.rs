@@ -1,4 +1,5 @@
-//! Filename-based groups of supplied frames; detection never discovers siblings.
+//! Groups of supplied frames: every clip's frames, and stills by filename.
+//! Detection never discovers siblings.
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -9,8 +10,11 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Key {
     pub directory: PathBuf,
+    /// A still's name before its number, or a clip's file stem.
     pub prefix: OsString,
     pub extension: OsString,
+    /// The frames of one clip file, numbered by their index in it.
+    pub clip: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member<T> {
@@ -27,6 +31,15 @@ impl<T> Sequence<T> {
     pub fn label(&self) -> String {
         let first = &self.members[0];
         let last = &self.members[self.members.len() - 1];
+        if self.key.clip {
+            return format!(
+                "{}.{} [{}-{}]",
+                self.key.prefix.to_string_lossy(),
+                self.key.extension.to_string_lossy(),
+                first.number,
+                last.number
+            );
+        }
         format!(
             "{}[{:0width$}-{:0end_width$}].{}",
             self.key.prefix.to_string_lossy(),
@@ -50,6 +63,7 @@ pub fn parse(path: &Path) -> Option<(Key, u64, usize)> {
             directory: path.parent()?.to_owned(),
             prefix,
             extension: path.extension()?.to_ascii_lowercase(),
+            clip: false,
         },
         number,
         digits.len(),
@@ -83,14 +97,30 @@ fn split_stem(stem: &OsStr) -> Option<(OsString, String)> {
     let digits = String::from_utf16(&units[start..]).ok()?;
     Some((OsString::from_wide(&units[..start]), digits))
 }
-/// Require two members, unique numbers and at least [`MIN_FILL`] of the
-/// numbered range present; ambiguous aliases and sparsely numbered stills stay
-/// ordinary files. Sort numbers numerically, ignoring padding differences and
-/// retaining gaps.
-pub fn detect<'a, T: Copy>(inputs: impl IntoIterator<Item = (T, &'a Path)>) -> Vec<Sequence<T>> {
+/// The sequence key of a clip file's frames.
+fn clip_key(path: &Path) -> Option<Key> {
+    Some(Key {
+        directory: path.parent()?.to_owned(),
+        prefix: path.file_stem()?.to_owned(),
+        extension: path.extension()?.to_ascii_lowercase(),
+        clip: true,
+    })
+}
+/// Group `(id, path, clip index)` inputs. A clip's frames always form a
+/// sequence numbered by index. Stills need two members, unique numbers and at
+/// least [`MIN_FILL`] of the numbered range present; ambiguous aliases and
+/// sparsely numbered stills stay ordinary files. Sort numbers numerically,
+/// ignoring padding differences and retaining gaps.
+pub fn detect<'a, T: Copy>(
+    inputs: impl IntoIterator<Item = (T, &'a Path, Option<u32>)>,
+) -> Vec<Sequence<T>> {
     let mut groups: BTreeMap<Key, Vec<Member<T>>> = BTreeMap::new();
-    for (id, path) in inputs {
-        if let Some((key, number, padding)) = parse(path) {
+    for (id, path, index) in inputs {
+        let parsed = match index {
+            Some(index) => clip_key(path).map(|key| (key, u64::from(index), 0)),
+            None => parse(path),
+        };
+        if let Some((key, number, padding)) = parsed {
             groups.entry(key).or_default().push(Member {
                 number,
                 padding,
@@ -101,10 +131,13 @@ pub fn detect<'a, T: Copy>(inputs: impl IntoIterator<Item = (T, &'a Path)>) -> V
     groups
         .into_iter()
         .filter_map(|(key, mut members)| {
+            members.sort_by_key(|m| m.number);
+            if key.clip {
+                return Some(Sequence { key, members });
+            }
             if members.len() < 2 {
                 return None;
             }
-            members.sort_by_key(|m| m.number);
             if members.windows(2).any(|w| w[0].number == w[1].number) {
                 return None;
             }
@@ -128,7 +161,7 @@ mod tests {
             let (key, n, width) = parse(Path::new(&a)).unwrap();
             assert_eq!((n, width), (75, 6));
             assert_eq!(key, parse(Path::new(&b)).unwrap().0);
-            let seqs = detect([(0, Path::new(&b)), (1, Path::new(&a))]);
+            let seqs = detect([(0, Path::new(&b), None), (1, Path::new(&a), None)]);
             assert_eq!(seqs.len(), 1);
             assert_eq!(
                 seqs[0].members.iter().map(|m| m.number).collect::<Vec<_>>(),
@@ -157,7 +190,12 @@ mod tests {
             "/a/f2.nef",
             "/a/plain.dng",
         ];
-        let seqs = detect(paths.iter().enumerate().map(|(id, p)| (id, Path::new(p))));
+        let seqs = detect(
+            paths
+                .iter()
+                .enumerate()
+                .map(|(id, p)| (id, Path::new(p), None)),
+        );
         assert_eq!(seqs.len(), 1);
         assert_eq!(
             seqs[0]
@@ -176,7 +214,12 @@ mod tests {
                 .iter()
                 .map(|n| PathBuf::from(format!("/a/IMG_{n:04}.CR2")))
                 .collect();
-            detect(paths.iter().enumerate().map(|(i, p)| (i, p.as_path())))
+            detect(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, p.as_path(), None)),
+            )
         };
         // 4 of 5 frames: exactly the minimum fill.
         assert_eq!(detect_numbers(&[1, 2, 3, 5]).len(), 1);
@@ -187,7 +230,15 @@ mod tests {
     #[test]
     fn duplicate_frame_numbers_leave_the_entire_group_ungrouped() {
         let paths = ["f1.dng", "f01.DNG", "f2.dng"];
-        assert!(detect(paths.iter().enumerate().map(|(i, p)| (i, Path::new(p)))).is_empty());
+        assert!(
+            detect(
+                paths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, Path::new(p), None))
+            )
+            .is_empty()
+        );
     }
     #[cfg(unix)]
     #[test]
@@ -196,8 +247,27 @@ mod tests {
         let a = Path::new(std::ffi::OsStr::from_bytes(b"/a/clip\xff001.dng"));
         let b = Path::new(std::ffi::OsStr::from_bytes(b"/a/clip\xff002.dng"));
         let c = Path::new(std::ffi::OsStr::from_bytes(b"/a/clip\xfe003.dng"));
-        let groups = detect([(0, a), (1, b), (2, c)]);
+        let groups = detect([(0, a, None), (1, b, None), (2, c, None)]);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].key.prefix.as_bytes(), b"clip\xff");
+    }
+    #[test]
+    fn a_clip_is_always_one_sequence_numbered_by_index() {
+        let clip = Path::new("/shoot/A001.MLV");
+        let still = Path::new("/shoot/A001_0001.dng");
+        let groups = detect([
+            (0, clip, Some(2)),
+            (1, clip, Some(0)),
+            (2, still, None),
+            (3, Path::new("/shoot/B002.MLV"), Some(0)),
+        ]);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.key.clip));
+        assert_eq!(groups[0].label(), "A001.mlv [0-2]");
+        assert_eq!(
+            groups[0].members.iter().map(|m| m.id).collect::<Vec<_>>(),
+            [1, 0]
+        );
+        assert_eq!(groups[1].members.len(), 1);
     }
 }

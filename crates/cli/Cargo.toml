@@ -23,4 +23,5 @@ vulkan = ["vkraw-app/vulkan"]
 
 [dev-dependencies]
 exr.workspace = true
+mlvio.workspace = true
 tempfile.workspace = true

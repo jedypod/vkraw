@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use vkraw_core::scheduling::Stage;
+use vkraw_core::{scheduling::Stage, source::FrameSource};
 
 pub type FrameId = u64;
 pub type RootId = u32;
@@ -123,8 +123,9 @@ impl StatusKind {
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub id: FrameId,
-    /// Canonical source path: the identity used for deduplication.
-    pub path: PathBuf,
+    /// Canonical source path and clip frame: the identity used for
+    /// deduplication.
+    pub source: FrameSource,
     /// Canonical parent joined with the frame's own name (a file symlink
     /// keeps its name); output paths are relative to this.
     pub located: PathBuf,
@@ -135,10 +136,14 @@ pub struct Frame {
 }
 impl Frame {
     pub fn name(&self) -> String {
-        self.located.file_name().map_or_else(
+        let name = self.located.file_name().map_or_else(
             || self.located.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
-        )
+        );
+        match self.source.index {
+            Some(index) => format!("{name} [{index}]"),
+            None => name,
+        }
     }
     pub fn status_kind(&self) -> StatusKind {
         if self.missing {
@@ -151,7 +156,7 @@ impl Frame {
 /// A frame found by discovery, ready to add.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
-    pub path: PathBuf,
+    pub source: FrameSource,
     pub located: PathBuf,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,7 +183,7 @@ pub struct Queue {
     sequences: OnceCell<SequenceIndex>,
     roots: Vec<Root>,
     frames: BTreeMap<FrameId, Frame>,
-    by_path: HashMap<PathBuf, FrameId>,
+    by_source: HashMap<FrameSource, FrameId>,
     next: FrameId,
     undo: VecDeque<Vec<Frame>>,
     locked: HashSet<FrameId>,
@@ -205,11 +210,14 @@ impl Queue {
     }
     fn sequence_index(&self) -> &SequenceIndex {
         self.sequences.get_or_init(|| {
-            let groups: Vec<_> =
-                sequence::detect(self.frames.values().map(|f| (f.id, f.located.as_path())))
-                    .into_iter()
-                    .map(Arc::new)
-                    .collect();
+            let groups: Vec<_> = sequence::detect(
+                self.frames
+                    .values()
+                    .map(|f| (f.id, f.located.as_path(), f.source.index)),
+            )
+            .into_iter()
+            .map(Arc::new)
+            .collect();
             let by_frame = groups
                 .iter()
                 .enumerate()
@@ -256,8 +264,11 @@ impl Queue {
     pub fn frames(&self) -> impl Iterator<Item = &Frame> {
         self.frames.values()
     }
+    /// The still at `path`, or the first frame of the clip at `path`.
     pub fn find(&self, path: &Path) -> Option<FrameId> {
-        self.by_path.get(path).copied()
+        [FrameSource::still(path), FrameSource::clip_frame(path, 0)]
+            .iter()
+            .find_map(|source| self.by_source.get(source).copied())
     }
     /// Register an imported folder (canonical path). Existing frames inside
     /// it move to the outermost containing root, keeping their ids.
@@ -297,18 +308,18 @@ impl Queue {
         self.changed();
     }
     pub fn add(&mut self, candidate: Candidate) -> Added {
-        if let Some(&id) = self.by_path.get(&candidate.path) {
+        if let Some(&id) = self.by_source.get(&candidate.source) {
             return Added::Duplicate(id);
         }
         let id = self.next;
         self.next += 1;
         let root = self.placement(&candidate.located);
-        self.by_path.insert(candidate.path.clone(), id);
+        self.by_source.insert(candidate.source.clone(), id);
         self.frames.insert(
             id,
             Frame {
                 id,
-                path: candidate.path,
+                source: candidate.source,
                 located: candidate.located,
                 root,
                 status: Status::Ready,
@@ -320,13 +331,13 @@ impl Queue {
     }
     /// Restore a frame with a known id (session restore).
     pub fn restore(&mut self, frame: Frame) {
-        if self.by_path.contains_key(&frame.path) || self.frames.contains_key(&frame.id) {
+        if self.by_source.contains_key(&frame.source) || self.frames.contains_key(&frame.id) {
             return;
         }
         self.next = self.next.max(frame.id + 1);
         let mut frame = frame;
         frame.root = self.placement(&frame.located);
-        self.by_path.insert(frame.path.clone(), frame.id);
+        self.by_source.insert(frame.source.clone(), frame.id);
         self.frames.insert(frame.id, frame);
         self.changed();
     }
@@ -361,7 +372,7 @@ impl Queue {
                 continue;
             }
             if let Some(frame) = self.frames.remove(id) {
-                self.by_path.remove(&frame.path);
+                self.by_source.remove(&frame.source);
                 group.push(frame);
             }
         }
@@ -386,7 +397,7 @@ impl Queue {
         };
         let mut restored = 0;
         for frame in group {
-            if !self.by_path.contains_key(&frame.path) {
+            if !self.by_source.contains_key(&frame.source) {
                 self.restore(frame);
                 restored += 1;
             }
@@ -398,7 +409,12 @@ impl Queue {
     pub fn ordered(&self) -> Vec<FrameId> {
         let mut frames: Vec<_> = self.frames.values().collect();
         // One lossy name per frame rather than two per comparison.
-        frames.sort_by_cached_key(|f| NaturalKey(f.path.to_string_lossy().into_owned()));
+        frames.sort_by_cached_key(|f| {
+            (
+                NaturalKey(f.source.path.to_string_lossy().into_owned()),
+                f.source.index,
+            )
+        });
         frames.into_iter().map(|f| f.id).collect()
     }
     /// The output mapping input for planning. When `flatten_sequence` is true,
@@ -411,13 +427,17 @@ impl Queue {
         let inside = root.map_or(name, |r| {
             frame.located.strip_prefix(&r.path).unwrap_or(name)
         });
-        let mut relative = relative_output(root.map(|r| r.namespace.as_os_str()), inside);
+        let mut relative = relative_output(
+            root.map(|r| r.namespace.as_os_str()),
+            inside,
+            frame.source.index,
+        );
         if flatten_sequence && self.sequence_for(id).is_some() {
             relative = without_parent(&relative);
         }
         Some(DiscoveredInput {
             located: frame.located.clone(),
-            path: frame.path.clone(),
+            source: frame.source.clone(),
             relative_output: relative,
             root: root.map(|r| r.path.clone()),
             namespace: root.map(|r| r.namespace.clone()),
@@ -664,7 +684,7 @@ mod tests {
     use super::*;
     fn candidate(path: &str) -> Candidate {
         Candidate {
-            path: PathBuf::from(path),
+            source: PathBuf::from(path).into(),
             located: PathBuf::from(path),
         }
     }

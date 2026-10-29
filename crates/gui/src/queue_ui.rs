@@ -416,11 +416,13 @@ fn remove(app: &mut VKrawApp) {
     if frames.is_empty() {
         return;
     }
-    let paths: Vec<_> = frames
+    let mut paths: Vec<_> = frames
         .iter()
         .filter(|f| !app.queue.is_locked(**f))
-        .filter_map(|f| app.queue.frame(*f).map(|f| f.path.clone()))
+        .filter_map(|f| app.queue.frame(*f).map(|f| f.source.path.clone()))
         .collect();
+    // A clip's frames share its path.
+    paths.dedup();
     let outcome = app.queue.remove(&frames);
     app.removed.extend(paths);
     let mut text = format!(
@@ -752,7 +754,7 @@ fn row(
             font,
             visuals.weak_text_color(),
         );
-        tooltip = format!("{}\n{label}", frame.path.display());
+        tooltip = format!("{}\n{label}", frame.source);
         if let Status::Failed(message) = &frame.status {
             tooltip.push_str(&format!(": {message}"));
         }

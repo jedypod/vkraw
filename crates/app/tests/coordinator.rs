@@ -82,7 +82,7 @@ fn shoot(dir: &Path, names: &[&str]) -> (Queue, Vec<FrameId>) {
             let path = canonical.join(name);
             std::fs::write(&path, dng::fixture_with_size(24, 16)).unwrap();
             match queue.add(Candidate {
-                path: path.clone(),
+                source: path.clone().into(),
                 located: path,
             }) {
                 vkraw_app::queue::Added::New(id) => id,
@@ -150,7 +150,7 @@ fn preview_writes_nothing_and_render_frame_writes_exactly_one_exr() {
     viewer.set_target(Some(ViewTarget {
         frame: ids[0],
         name: frame.name(),
-        path: frame.path.clone(),
+        source: frame.source.clone(),
     }));
     let effective = s.resolve(&Registries::BUILTIN).unwrap();
     assert!(viewer.needs_request(effective.processing_key()));
@@ -218,7 +218,7 @@ fn a_submission_keeps_its_captured_settings_while_the_preview_uses_edits() {
     viewer.set_target(Some(ViewTarget {
         frame: ids[0],
         name: "f0.dng".into(),
-        path: queue.frame(ids[0]).unwrap().path.clone(),
+        source: queue.frame(ids[0]).unwrap().source.clone(),
     }));
     h.coordinator
         .request_preview(viewer.request(&effective).unwrap());
@@ -255,7 +255,7 @@ fn collisions_are_rejected_before_any_directory_is_created() {
         std::fs::write(&path, dng::fixture()).unwrap();
         let path = path.canonicalize().unwrap();
         if let vkraw_app::queue::Added::New(id) = queue.add(Candidate {
-            path: path.clone(),
+            source: path.clone().into(),
             located: path,
         }) {
             ids.push(id);
@@ -371,7 +371,7 @@ fn rapid_frame_changes_never_show_an_older_frame_under_a_newer_target() {
         assert!(viewer.set_target(Some(ViewTarget {
             frame: id,
             name: frame.name(),
-            path: frame.path.clone(),
+            source: frame.source.clone(),
         })));
         assert!(matches!(
             viewer.presentation(Some(effective.processing_key())),
@@ -423,7 +423,7 @@ fn navigating_keeps_previous_pixels_until_the_latest_target_is_ready() {
         Some(ViewTarget {
             frame: id,
             name: frame.name(),
-            path: frame.path.clone(),
+            source: frame.source.clone(),
         })
     };
     viewer.set_target(target(ids[0]));

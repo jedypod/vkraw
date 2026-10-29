@@ -57,9 +57,8 @@ impl Dialogs {
             if let Some(name) = file_name {
                 dialog = dialog.set_file_name(name);
             }
-            let raw: Vec<String> = vkraw_core::raw::supported_extensions()
-                .iter()
-                .flat_map(|e| [e.to_string(), e.to_lowercase()])
+            let raw: Vec<String> = vkraw_core::source::supported_extensions()
+                .flat_map(|e| [e.to_uppercase(), e.to_lowercase()])
                 .collect();
             let paths = match request {
                 Request::AddFiles => dialog

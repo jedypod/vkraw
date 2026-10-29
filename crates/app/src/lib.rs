@@ -24,4 +24,7 @@ pub mod white_balance;
 #[cfg(test)]
 mod discovery_tests;
 #[cfg(test)]
+#[path = "../../../tests/support/mlv.rs"]
+mod test_mlv;
+#[cfg(test)]
 mod output_tests;

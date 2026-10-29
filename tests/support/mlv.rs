@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Synthetic single-chunk MLV clips for tests, trimmed from mlvio's test
 //! writer: MLVI, RAWI, IDNT, EXPO, WBAL and uncompressed VIDF blocks.
+// Each test crate uses a different part of it.
+#![allow(dead_code)]
 use mlvio::decode::unpack::pack;
 
 pub struct MlvWriter {
@@ -147,4 +149,22 @@ fn fixed<const N: usize>(s: &str) -> [u8; N] {
     let mut out = [0; N];
     out[..s.len().min(N - 1)].copy_from_slice(&s.as_bytes()[..s.len().min(N - 1)]);
     out
+}
+/// Write a 16x12 uncompressed 14-bit clip of `frames` frames to `path`.
+pub fn write_clip(path: &std::path::Path, frames: u16) {
+    let geometry = Geometry {
+        crop_pos: (0, 0),
+        active_area: [0, 0, 12, 16],
+    };
+    let mut w = MlvWriter::new(25, 1);
+    w.rawi((16, 12), (16, 12), 14, (2048, 15000), geometry)
+        .idnt("Canon EOS 5D Mark III", "1")
+        .wbal(1, [458, 1024, 600]);
+    for f in 0..frames {
+        let pixels: Vec<u16> = (0..16 * 12)
+            .map(|i| 2048 + (i * 41 + f * 7) % 9000)
+            .collect();
+        w.vidf(10 + u64::from(f), u32::from(f), geometry, &pixels, 14);
+    }
+    std::fs::write(path, w.finish()).unwrap();
 }

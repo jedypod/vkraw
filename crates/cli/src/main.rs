@@ -581,7 +581,7 @@ fn convert(c: Cli) -> Result<()> {
             paths
                 .iter()
                 .enumerate()
-                .map(|(id, input)| (id, input.located.as_path())),
+                .map(|(id, input)| (id, input.located.as_path(), input.source.index)),
         );
         if !sequences.is_empty() {
             let members: usize = sequences.iter().map(|s| s.members.len()).sum();
@@ -677,7 +677,7 @@ fn convert_movies(
             plan.standalone.len(),
             plan.standalone
                 .iter()
-                .map(|&i| paths[i].path.display().to_string())
+                .map(|&i| paths[i].source.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
         );
@@ -723,7 +723,7 @@ fn convert_movies(
             .members
             .iter()
             .map(|&i| scheduling::Job {
-                input: paths[i].path.clone().into(),
+                input: paths[i].source.clone(),
                 output: movie.output.clone(),
             })
             .collect();
