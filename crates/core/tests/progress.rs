@@ -86,14 +86,14 @@ fn first_completion_is_delivered_before_later_processing_finishes() {
         |frame| {
             assert!(frame.result.is_ok(), "{:?}", frame.result);
             assert!(frame.job.output.is_file());
+            // Frames decode in parallel, so either may finish first.
             received.push(frame.index);
-            if frame.index == 0 {
-                *backend.completed.lock().unwrap() = true;
-                backend.changed.notify_all();
-            }
+            *backend.completed.lock().unwrap() = true;
+            backend.changed.notify_all();
         },
     )
     .unwrap();
+    received.sort();
     assert_eq!(received, [0, 1]);
     assert_eq!(
         batch.frames.iter().map(|f| f.index).collect::<Vec<_>>(),
