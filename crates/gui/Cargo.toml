@@ -25,6 +25,8 @@ egui-wgpu = { version = "=0.33.3", default-features = false }
 wgpu = "=27.0.1"
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 rfd = "=0.15.4"
+# Half-float LUT texels; already in the tree through exr.
+half = "=2.7.1"
 serde.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

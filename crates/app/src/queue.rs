@@ -401,14 +401,32 @@ impl Queue {
         frames.sort_by_cached_key(|f| NaturalKey(f.path.to_string_lossy().into_owned()));
         frames.into_iter().map(|f| f.id).collect()
     }
-    /// The output mapping input for planning.
-    pub fn input(&self, id: FrameId) -> Option<DiscoveredInput> {
+    /// The output mapping input for planning. When `flatten_sequence` is true,
+    /// frames that belong to a detected sequence have their sequence directory
+    /// stripped from the output path.
+    pub fn input(&self, id: FrameId, flatten_sequence: bool) -> Option<DiscoveredInput> {
         let frame = self.frames.get(&id)?;
         let root = frame.root.and_then(|r| self.root(r));
         let name = Path::new(frame.located.file_name()?);
         let inside = root.map_or(name, |r| {
             frame.located.strip_prefix(&r.path).unwrap_or(name)
         });
+        let flattened;
+        let inside = if flatten_sequence
+            && self.sequence_for(id).is_some()
+            && inside.parent().is_some_and(|p| !p.as_os_str().is_empty())
+        {
+            let file = inside.file_name().unwrap();
+            flattened = inside
+                .parent()
+                .unwrap()
+                .parent()
+                .filter(|gp| !gp.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from(file), |gp| gp.join(file));
+            flattened.as_path()
+        } else {
+            inside
+        };
         Some(DiscoveredInput {
             located: frame.located.clone(),
             path: frame.path.clone(),
@@ -676,9 +694,9 @@ mod tests {
         let Added::New(nested) = q.add(candidate("/shoot/day2/b.dng")) else {
             panic!()
         };
-        assert_eq!(q.input(loose).unwrap().relative_output, Path::new("a.exr"));
+        assert_eq!(q.input(loose, false).unwrap().relative_output, Path::new("a.exr"));
         assert_eq!(
-            q.input(nested).unwrap().relative_output,
+            q.input(nested, false).unwrap().relative_output,
             Path::new("day2/b.exr")
         );
         let before = q.revision();
@@ -686,7 +704,7 @@ mod tests {
         assert!(q.revision() > before);
         for (id, out) in [(loose, "shoot/day1/a.exr"), (nested, "shoot/day2/b.exr")] {
             assert_eq!(q.frame(id).unwrap().root, Some(shoot));
-            assert_eq!(q.input(id).unwrap().relative_output, Path::new(out));
+            assert_eq!(q.input(id, false).unwrap().relative_output, Path::new(out));
         }
         // Importing the parent again adds nothing.
         assert_eq!(
@@ -811,7 +829,7 @@ mod tests {
         assert_eq!(q.sequence_for(ids[0]).unwrap().members.len(), 3);
         let outputs: Vec<_> = ids
             .iter()
-            .map(|id| q.input(*id).unwrap().relative_output)
+            .map(|id| q.input(*id, false).unwrap().relative_output)
             .collect();
         q.set_detect_sequences(false);
         assert!(q.sequences().is_empty());
@@ -824,7 +842,7 @@ mod tests {
         );
         assert_eq!(
             ids.iter()
-                .map(|id| q.input(*id).unwrap().relative_output)
+                .map(|id| q.input(*id, false).unwrap().relative_output)
                 .collect::<Vec<_>>(),
             outputs
         );

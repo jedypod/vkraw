@@ -27,6 +27,8 @@ sysinfo = { version = "=0.37.2", default-features = false, features = ["system"]
 nvml-wrapper = "=0.12.0"
 mimalloc = { version = "=0.1.52", default-features = false }
 peak_alloc = "=0.3.0"
+oxideav-core = "=0.1.41"
+oxideav-prores = { git = "https://github.com/jedypod/oxideav-prores", rev = "5430567d377d2fe3625f89ae2162d5524c024632" }
 
 [profile.dev.package."*"]
 opt-level = 3

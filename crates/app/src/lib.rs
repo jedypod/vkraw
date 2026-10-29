@@ -7,6 +7,7 @@ pub mod coordinator;
 pub mod discovery;
 pub mod display;
 pub mod import;
+pub mod movie;
 pub mod naming;
 pub mod output;
 pub mod persist;

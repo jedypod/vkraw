@@ -537,6 +537,32 @@ mod tests {
         assert_eq!(loaded.value.1, s);
     }
     #[test]
+    fn prores_settings_round_trip_and_old_presets_export_exr() {
+        let mut s = Settings {
+            format: crate::settings::Format::ProRes,
+            ..Default::default()
+        };
+        s.prores.profile = "4444xq".into();
+        s.prores.fps = 24000. / 1001.;
+        s.prores.colorspace = "awg3-logc3".into();
+        s.prores.lut = Some("/looks/show.cube".into());
+        s.prores.lut_output = crate::settings::LutOutput::Rec2100Pq;
+        let text = preset_text("movie", &s).unwrap();
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        assert_eq!(loaded.value.1, s);
+        // A preset saved before movies existed has neither key.
+        let old = format!(
+            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+        );
+        let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap();
+        assert_eq!(loaded.value.1.format, crate::settings::Format::Exr);
+        assert_eq!(
+            loaded.value.1.prores,
+            crate::settings::ProResSettings::default()
+        );
+    }
+    #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
         let text = format!(
             "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
@@ -638,7 +664,7 @@ mod tests {
         assert_eq!(s.queue.frame(ids[0]).unwrap().status, Status::Interrupted);
         assert!(s.queue.frame(ids[1]).unwrap().missing);
         assert_eq!(
-            s.queue.input(ids[0]).unwrap().relative_output,
+            s.queue.input(ids[0], false).unwrap().relative_output,
             Path::new("shoot/a/1.exr")
         );
         assert_eq!(s.expanded, expanded);

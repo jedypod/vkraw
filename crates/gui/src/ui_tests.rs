@@ -2045,3 +2045,53 @@ fn number_fields_round_for_display_and_omit_units() {
         .top();
     assert!(descent < order[0], "{descent} {order:?}");
 }
+
+#[test]
+fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let shot = shoot(d.path(), 1);
+    let raw = std::fs::read_dir(&shot)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let lut = d.path().join("Show Look.CUBE");
+    let mut text = "LUT_3D_SIZE 2\n".to_string();
+    for i in 0..8 {
+        text += &format!("{} {} {}\n", i & 1, i >> 1 & 1, i >> 2 & 1);
+    }
+    std::fs::write(&lut, text).unwrap();
+    viewer(h.state()).state.display.gamma = 2.4;
+    h.input_mut()
+        .dropped_files
+        .extend([lut.clone(), raw].map(|path| egui::DroppedFile {
+            path: Some(path),
+            ..Default::default()
+        }));
+    until(&mut h, "LUT and import", |app| {
+        app.queue.ordered().len() == 1 && viewer(app).lut.is_some()
+    });
+    let app = h.state();
+    assert_eq!(app.settings.format, vkraw_app::settings::Format::ProRes);
+    assert_eq!(app.settings.prores.lut.as_deref(), Some(lut.as_path()));
+    assert_eq!(viewer(app).state.display.gamma, 1.);
+    // Gamma stays adjustable under the LUT; clearing restores the earlier value.
+    viewer(h.state()).state.display.gamma = 1.8;
+    h.state_mut().set_lut(None);
+    until(&mut h, "LUT cleared", |app| viewer(app).lut.is_none());
+    assert_eq!(viewer(h.state()).state.display.gamma, 2.4);
+    // Two LUTs in one drop load neither.
+    h.input_mut()
+        .dropped_files
+        .extend([lut.clone(), lut].map(|path| egui::DroppedFile {
+            path: Some(path),
+            ..Default::default()
+        }));
+    h.step();
+    h.step();
+    assert!(h.state().settings.prores.lut.is_none());
+}

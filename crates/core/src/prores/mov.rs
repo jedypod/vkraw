@@ -96,6 +96,13 @@ impl MovWriter {
         self.position += u64::from(size);
         Ok(())
     }
+    /// Frame width and height.
+    pub fn size(&self) -> (usize, usize) {
+        (
+            usize::from(self.format.width),
+            usize::from(self.format.height),
+        )
+    }
     /// Frames not yet written, in order.
     pub fn missing(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.samples.len()).filter(|&i| self.samples[i].is_none())
@@ -240,7 +247,10 @@ fn sample_table(out: &mut Vec<u8>, format: &VideoFormat, samples: &[Sample]) {
                 atom(d, b"colr", |c| {
                     c.extend(b"nclc");
                     let tags = format.color;
-                    u16s(c, &[tags.primaries, tags.transfer, tags.matrix]);
+                    u16s(
+                        c,
+                        &[tags.primaries, tags.transfer, tags.matrix].map(u16::from),
+                    );
                 });
                 // Progressive.
                 atom(d, b"fiel", |f| f.extend([1, 0]));

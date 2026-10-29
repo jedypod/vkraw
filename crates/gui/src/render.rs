@@ -11,6 +11,7 @@
 use eframe::egui;
 use std::collections::HashMap;
 use vkraw_app::{display::Display, view::ViewImage};
+use vkraw_core::prores::encode::Transform;
 use wgpu::util::DeviceExt;
 
 /// Level pixels per tile edge, excluding the one-texel apron.
@@ -27,6 +28,26 @@ struct Uniforms {
     inv_gamma: f32,
     channels: u32,
     flags: u32,
+    lut_min: [f32; 4],
+    lut_scale: [f32; 4],
+    lut_size: u32,
+    _padding: [u32; 3],
+}
+/// A movie LUT as the viewer shows it: the colorspace's curve table and the LUT.
+/// `id` differs whenever either does.
+pub struct ViewerLut {
+    pub id: u64,
+    pub transform: Transform,
+}
+impl ViewerLut {
+    pub fn new(transform: Transform) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        assert!(transform.cube.is_some(), "a viewer LUT has a cube");
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            transform,
+        }
+    }
 }
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -123,6 +144,85 @@ fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> (u32, u3
     (w as u32, h as u32, texels)
 }
 
+/// The curve table buffer and the LUT texture.
+type LutResources = (wgpu::Buffer, wgpu::Texture);
+/// One-entry placeholders, bound while no LUT is shown.
+fn lut_placeholder(device: &wgpu::Device) -> LutResources {
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("vkraw display curve placeholder"),
+        contents: bytemuck::cast_slice(&[0f32; 2]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let texture = device.create_texture(&lut_texture(1));
+    (buffer, texture)
+}
+fn lut_texture(size: u32) -> wgpu::TextureDescriptor<'static> {
+    wgpu::TextureDescriptor {
+        label: Some("vkraw display LUT"),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        // Half floats: within a quarter of a 10-bit code below 1, and half the
+        // memory of f32 (128 MiB instead of 256 MiB for a 256³ LUT).
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    }
+}
+fn lut_resources(device: &wgpu::Device, queue: &wgpu::Queue, lut: &ViewerLut) -> LutResources {
+    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("vkraw display curve"),
+        contents: bytemuck::cast_slice(lut.transform.curve.as_slice()),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let cube = lut
+        .transform
+        .cube
+        .as_ref()
+        .expect("a viewer LUT has a cube");
+    // Saturated to the finite half range: an infinite corner times a zero weight
+    // would make the interpolation NaN.
+    let half = |v: f32| half::f16::from_f32(v.clamp(-65504., 65504.)).to_bits();
+    let texels: Vec<[u16; 4]> = cube
+        .table()
+        .iter()
+        .map(|&[r, g, b]| [half(r), half(g), half(b), half(1.)])
+        .collect();
+    let texture = device.create_texture_with_data(
+        queue,
+        &lut_texture(cube.size() as u32),
+        wgpu::util::TextureDataOrder::LayerMajor,
+        bytemuck::cast_slice(&texels),
+    );
+    (buffer, texture)
+}
+fn lut_group(
+    device: &wgpu::Device,
+    (buffer, texture): LutResources,
+    layout: &wgpu::BindGroupLayout,
+) -> wgpu::BindGroup {
+    let view = texture.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vkraw display LUT"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+        ],
+    })
+}
+
 struct Tile {
     bind_group: wgpu::BindGroup,
     bytes: usize,
@@ -139,15 +239,20 @@ pub struct Frame<'a> {
     pub comparison_image: Option<u64>,
     pub quads: &'a [Quad],
     pub display: Display,
+    pub lut: Option<&'a ViewerLut>,
 }
 /// Pipeline, uniforms and the tile cache; lives in egui's callback resources.
 pub struct ImageRenderer {
     pipeline: wgpu::RenderPipeline,
     tile_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
-    /// The display settings `uniforms` holds.
-    uniforms_for: Option<Display>,
+    /// The display settings and LUT `uniforms` holds.
+    uniforms_for: Option<(Display, Option<u64>)>,
     uniform_group: wgpu::BindGroup,
+    lut_layout: wgpu::BindGroupLayout,
+    /// The curve table and LUT, or placeholders without a LUT.
+    lut_group: wgpu::BindGroup,
+    lut_for: Option<u64>,
     vertices: Option<wgpu::Buffer>,
     srgb_target: bool,
     image: Option<u64>,
@@ -190,9 +295,34 @@ impl ImageRenderer {
                 count: None,
             }],
         });
+        let lut_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vkraw display LUT"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("vkraw image"),
-            bind_group_layouts: &[&uniform_layout, &tile_layout],
+            bind_group_layouts: &[&uniform_layout, &tile_layout, &lut_layout],
             push_constant_ranges: &[],
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -231,6 +361,10 @@ impl ImageRenderer {
                 inv_gamma: 1.,
                 channels: 0,
                 flags: 0,
+                lut_min: [0.; 4],
+                lut_scale: [1.; 4],
+                lut_size: 2,
+                _padding: [0; 3],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -242,12 +376,16 @@ impl ImageRenderer {
                 resource: uniforms.as_entire_binding(),
             }],
         });
+        let lut_group = lut_group(device, lut_placeholder(device), &lut_layout);
         Self {
             pipeline,
             tile_layout,
             uniforms,
             uniforms_for: None,
             uniform_group,
+            lut_layout,
+            lut_group,
+            lut_for: None,
             vertices: None,
             srgb_target: target.is_srgb(),
             image: None,
@@ -333,6 +471,7 @@ impl ImageRenderer {
             comparison_image,
             quads,
             display,
+            lut,
         } = frame;
         self.frame += 1;
         let switched = self.image != Some(image_id);
@@ -346,7 +485,25 @@ impl ImageRenderer {
         } else {
             UPLOADS_PER_FRAME
         };
-        if self.uniforms_for != Some(display) {
+        let lut_id = lut.map(|l| l.id);
+        if self.lut_for != lut_id {
+            let resources = match lut {
+                Some(lut) => lut_resources(device, queue, lut),
+                None => lut_placeholder(device),
+            };
+            self.lut_group = lut_group(device, resources, &self.lut_layout);
+            self.lut_for = lut_id;
+        }
+        if self.uniforms_for != Some((display, lut_id)) {
+            let cube = lut.and_then(|l| l.transform.cube.as_ref());
+            let (lut_min, lut_scale, lut_size) = cube.map_or(([0.; 3], [1.; 3], 2), |c| {
+                (c.domain().0, c.scale(), c.size() as u32)
+            });
+            let flags = if cube.is_some() {
+                4
+            } else {
+                u32::from(display.tonescale) << 1
+            };
             queue.write_buffer(
                 &self.uniforms,
                 0,
@@ -354,10 +511,14 @@ impl ImageRenderer {
                     scale: display.scale(),
                     inv_gamma: 1. / display.gamma,
                     channels: display.channels.index(),
-                    flags: u32::from(self.srgb_target) | (u32::from(display.tonescale) << 1),
+                    flags: u32::from(self.srgb_target) | flags,
+                    lut_min: [lut_min[0], lut_min[1], lut_min[2], 0.],
+                    lut_scale: [lut_scale[0], lut_scale[1], lut_scale[2], 0.],
+                    lut_size,
+                    _padding: [0; 3],
                 }),
             );
-            self.uniforms_for = Some(display);
+            self.uniforms_for = Some((display, lut_id));
         }
         // The coarsest level is a single tile; keep it resident as fallback.
         let top = (image_id, view.levels.len() - 1, 0, 0);
@@ -466,6 +627,7 @@ impl ImageRenderer {
         pass.set_viewport(0., 0., screen[0] as f32, screen[1] as f32, 0., 1.);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.uniform_group, &[]);
+        pass.set_bind_group(2, &self.lut_group, &[]);
         pass.set_vertex_buffer(0, vertices.slice(..));
         let mut first = 0;
         for (key, count) in &self.draws {
@@ -484,6 +646,7 @@ pub struct ImageCallback {
     pub comparison_image: Option<u64>,
     pub quads: Vec<Quad>,
     pub display: Display,
+    pub lut: Option<std::sync::Arc<ViewerLut>>,
 }
 impl egui_wgpu::CallbackTrait for ImageCallback {
     fn prepare(
@@ -505,6 +668,7 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
                     comparison_image: self.comparison_image,
                     quads: &self.quads,
                     display: self.display,
+                    lut: self.lut.as_deref(),
                 },
             );
         }
@@ -604,6 +768,20 @@ mod tests {
         placement: Placement,
         size: [u32; 2],
     ) -> Vec<[u8; 4]> {
+        readback_lut(device, queue, format, view, display, None, placement, size)
+    }
+    /// [`readback`] through a LUT.
+    #[allow(clippy::too_many_arguments)]
+    fn readback_lut(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        view: &ViewImage,
+        display: Display,
+        lut: Option<&ViewerLut>,
+        placement: Placement,
+        size: [u32; 2],
+    ) -> Vec<[u8; 4]> {
         let mut renderer = ImageRenderer::new(device, format);
         assert_eq!(renderer.srgb_target(), format.is_srgb());
         let quads = layout(view, placement, [0., 0., size[0] as f32, size[1] as f32]);
@@ -617,6 +795,7 @@ mod tests {
                 comparison_image: None,
                 quads: &quads,
                 display,
+                lut,
             },
         );
         read_prepared(device, queue, format, &renderer, size)
@@ -739,6 +918,7 @@ mod tests {
                     comparison_image: Some(if image_id == 1 { 2 } else { 1 }),
                     quads: &quads,
                     display,
+                    lut: None,
                 },
             );
         };
@@ -803,6 +983,7 @@ mod tests {
                 comparison_image: None,
                 quads: &quads,
                 display,
+                lut: None,
             },
         );
         assert!(renderer.pending);
@@ -833,6 +1014,7 @@ mod tests {
                             gamma,
                             channels: vkraw_app::display::Channels::Rgb,
                             tonescale,
+                            gamma_before_lut: None,
                         };
                         let pixels = readback(
                             &device,
@@ -875,6 +1057,104 @@ mod tests {
         );
         let srgb = (vkraw_app::display::linear_to_srgb(0.001) * 255.).round() as i32;
         assert!((pixels[2][0] as i32 - srgb).abs() > 5);
+    }
+    #[test]
+    fn presented_lut_values_follow_the_lut_formula() {
+        use vkraw_core::color::{
+            cube::Cube,
+            curve::{Curve, CurveTable},
+        };
+        let Some((device, queue, adapter)) = device() else {
+            return;
+        };
+        eprintln!("LUT readback on {adapter}");
+        // A smooth, channel-mixing 9-point LUT over a domain wider than [0, 1].
+        let n = 9;
+        let mut text =
+            format!("DOMAIN_MIN -0.1 -0.1 -0.1\nDOMAIN_MAX 1.1 1.1 1.1\nLUT_3D_SIZE {n}\n");
+        for i in 0..n * n * n {
+            let [r, g, b] =
+                [i % n, i / n % n, i / (n * n)].map(|v| -0.1 + 1.2 * v as f32 / (n - 1) as f32);
+            let out = [
+                (0.8 * r + 0.2 * g * g).clamp(0., 1.),
+                (g * g * 0.9 + 0.1 * b).clamp(0., 1.),
+                (b.max(0.).sqrt() * 0.7 + 0.3 * r * g).clamp(0., 1.),
+            ];
+            text += &format!("{} {} {}\n", out[0], out[1], out[2]);
+        }
+        let lut = ViewerLut::new(Transform {
+            curve: CurveTable::new(Curve::LogC3),
+            cube: Some(Cube::parse(&text).unwrap()),
+        });
+        // Colourful samples spanning shadows to HDR, and a NaN.
+        let samples: Vec<[f32; 3]> = vec![
+            [0., 0., 0.],
+            [0.001, 0.02, 0.4],
+            [0.18, 0.18, 0.18],
+            [0.9, 0.05, 0.3],
+            [3., 8., 0.6],
+            [-0.2, 0.5, 40.],
+            [f32::NAN, 0., 0.],
+        ];
+        let size = Size::new(samples.len(), 1).unwrap();
+        let planes = [0, 1, 2].map(|c| Plane::from_fn(size, |x, _| samples[x][c]));
+        let view = ViewImage::from_developed(DevelopedFrame {
+            pixels: DevelopedPixels::Rgb(RgbImage::from_planes(planes).unwrap()),
+            crop: Rect::full(size),
+            applied_orientation: Orientation(1),
+            metadata: Metadata::new(),
+            output_gamut: None,
+            demosaic_time: Default::default(),
+            color_time: Default::default(),
+            highlight_time: None,
+            warnings: Vec::new(),
+        })
+        .unwrap();
+        let at_100 = Placement {
+            origin: [0., 0.],
+            zoom: 1.,
+        };
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            for (exposure, gamma, tonescale) in
+                [(0., 1., true), (1.5, 2.2, false), (-2., 1., false)]
+            {
+                let mut display = Display {
+                    exposure,
+                    gamma,
+                    tonescale,
+                    ..Default::default()
+                };
+                display.gamma_before_lut = Some(2.2);
+                let pixels = readback_lut(
+                    &device,
+                    &queue,
+                    format,
+                    &view,
+                    display,
+                    Some(&lut),
+                    at_100,
+                    [samples.len() as u32, 1],
+                );
+                for (x, &rgb) in samples.iter().enumerate() {
+                    let p = pixels[x];
+                    let Some(d) = display.encode_lut(rgb, &lut.transform) else {
+                        assert!(p[0] == p[2] && p[1] == 0, "marker for NaN at {x}: {p:?}");
+                        continue;
+                    };
+                    for c in 0..3 {
+                        let expected = (d[c] * 255.).round() as i32;
+                        assert!(
+                            (p[c] as i32 - expected).abs() <= 1,
+                            "{format:?} E={exposure} G={gamma} sample {x} channel {c}: got {} want {expected}",
+                            p[c]
+                        );
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn presented_channels_and_downsampling_use_linear_data() {

@@ -138,6 +138,8 @@ pub enum ImportSource {
     /// Dropped on the viewer, which reports the result.
     ViewerDrop,
 }
+/// A shown LUT's colorspace id and file.
+type LutKey = (&'static str, PathBuf);
 pub struct VKrawApp {
     started: Instant,
     pub registries: Registries,
@@ -186,6 +188,8 @@ pub struct VKrawApp {
     pub(crate) pending_view: Option<PathBuf>,
     /// The viewer frame the queue selection was last matched to.
     synced_target: Option<FrameId>,
+    /// The movie LUT the viewer shows: its colorspace and file, and the loaded LUT.
+    viewer_lut: Option<(LutKey, Option<Arc<crate::render::ViewerLut>>)>,
     /// The docked viewer's area in the last frame; its keys take precedence there.
     pub(crate) docked_viewer: Option<egui::Rect>,
     /// The frame last viewed in each sequence, to return to it.
@@ -266,6 +270,7 @@ impl VKrawApp {
             last_directory: None,
             pending_view: None,
             synced_target: None,
+            viewer_lut: None,
             docked_viewer: None,
             clip_frames: HashMap::new(),
             settings_width: SETTINGS_WIDTH,
@@ -498,7 +503,7 @@ impl VKrawApp {
             kind: kind.clone(),
             frames: frames
                 .iter()
-                .filter_map(|f| Some((*f, self.queue.input(*f)?)))
+                .filter_map(|f| Some((*f, self.queue.input(*f, self.settings.flatten_sequence)?)))
                 .collect(),
             directory,
             effective: effective.clone(),
@@ -730,6 +735,9 @@ impl VKrawApp {
                     },
                     text,
                 );
+                for note in &summary.notes {
+                    self.info(Level::Warning, note.clone());
+                }
             }
         }
     }
@@ -765,9 +773,12 @@ impl VKrawApp {
             .as_ref()
             .map(|e| e.exr.overwrite)
             .unwrap_or(false);
+        let movie = self.effective.as_ref().is_ok_and(|e| e.movie.is_some());
         let key = (
             self.queue.revision(),
-            u64::from(overwrite),
+            u64::from(overwrite)
+                | u64::from(movie) << 1
+                | u64::from(self.settings.flatten_sequence) << 2,
             self.output_directory.clone(),
         );
         if self.plan.requested.as_ref() == Some(&key) {
@@ -792,13 +803,14 @@ impl VKrawApp {
             .queue
             .ordered()
             .into_iter()
-            .filter_map(|f| Some((f, self.queue.input(f)?)))
+            .filter_map(|f| Some((f, self.queue.input(f, self.settings.flatten_sequence)?)))
             .collect();
         self.coordinator.request_plan(PlanRequest {
             revision: self.plan.revision,
             frames,
             directory,
             overwrite,
+            movie,
         });
     }
 
@@ -908,6 +920,7 @@ impl VKrawApp {
     /// Request a preview when the target or effective processing changed:
     /// at once for a new frame or a finished edit, else after ~150 ms.
     fn update_preview(&mut self, ctx: &egui::Context, viewer: &mut ViewerShared) {
+        self.sync_viewer_lut(viewer);
         let effective = self.valid_effective().cloned();
         let problem = self.settings_problem();
         let batch = self.coordinator.export_active().is_some();
@@ -963,7 +976,7 @@ impl VKrawApp {
             }
         }
         if !drops.is_empty() {
-            self.import(ctx, drops, ImportSource::ViewerDrop);
+            self.drop_paths(ctx, drops, ImportSource::ViewerDrop);
         }
     }
 
@@ -1076,6 +1089,101 @@ impl VKrawApp {
             }
         }));
     }
+    /// Show the movie LUT in the viewer while ProRes output has one, loading it when
+    /// its file or colorspace changes. Gamma is set to 1 when a LUT appears and
+    /// restored when it goes.
+    fn sync_viewer_lut(&mut self, viewer: &mut ViewerShared) {
+        let p = &self.settings.prores;
+        let wanted = match (&p.lut, self.settings.movie()) {
+            (Some(path), true) => vkraw_core::color::colorspace::Colorspace::by_id(&p.colorspace)
+                .ok()
+                .map(|c| (c, path.clone())),
+            _ => None,
+        };
+        let key = wanted.as_ref().map(|(c, path)| (c.id, path.clone()));
+        if self.viewer_lut.as_ref().map(|(k, _)| k) != key.as_ref() {
+            self.viewer_lut = wanted.map(|(colorspace, path)| {
+                let loaded = vkraw_core::color::cube::Cube::read(&path).map(|cube| {
+                    Arc::new(crate::render::ViewerLut::new(
+                        vkraw_core::prores::encode::Transform {
+                            curve: vkraw_core::color::curve::CurveTable::new(colorspace.curve),
+                            cube: Some(cube),
+                        },
+                    ))
+                });
+                let loaded = match loaded {
+                    Ok(lut) => Some(lut),
+                    Err(e) => {
+                        self.info(Level::Error, format!("LUT not shown: {e:#}"));
+                        None
+                    }
+                };
+                ((colorspace.id, path), loaded)
+            });
+        }
+        let lut = self.viewer_lut.as_ref().and_then(|(_, lut)| lut.clone());
+        let shown = viewer.lut.is_some();
+        viewer.lut = lut;
+        if shown != viewer.lut.is_some() {
+            if shown {
+                viewer.state.display.clear_lut();
+            } else {
+                viewer.state.display.load_lut();
+            }
+            viewer.sync_display_text();
+        }
+    }
+    /// Files dropped on a window: one `.cube` loads the movie LUT, the rest are imported.
+    pub(crate) fn drop_paths(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        source: ImportSource,
+    ) {
+        let (luts, rest): (Vec<_>, Vec<_>) = paths
+            .into_iter()
+            .partition(|p| vkraw_app::settings::is_cube(p));
+        match luts.as_slice() {
+            [] => {}
+            [lut] => self.load_dropped_lut(lut.clone()),
+            _ => self.info(
+                Level::Error,
+                format!(
+                    "Drop one LUT at a time; {} .cube files were dropped",
+                    luts.len()
+                ),
+            ),
+        }
+        if !rest.is_empty() {
+            self.import(ctx, rest, source);
+        }
+    }
+    fn load_dropped_lut(&mut self, lut: PathBuf) {
+        if self.settings.cfa().is_some() {
+            self.info(
+                Level::Error,
+                "LUTs apply to ProRes movies of developed frames; turn off CFA export first",
+            );
+            return;
+        }
+        if !self.settings.movie() {
+            crate::settings_ui::set(
+                self,
+                "format",
+                vkraw_app::schema::Value::Choice(vkraw_app::settings::Format::ProRes.id().into()),
+            );
+            self.info(
+                Level::Info,
+                "Export format switched to ProRes: LUTs apply to ProRes movies",
+            );
+        }
+        self.info(Level::Info, format!("LUT {}", lut.display()));
+        self.set_lut(Some(lut));
+    }
+    /// Load or clear the movie LUT.
+    pub(crate) fn set_lut(&mut self, lut: Option<PathBuf>) {
+        crate::settings_ui::set(self, "lut", vkraw_app::schema::Value::Path(lut));
+    }
     fn on_dialog(&mut self, ctx: &egui::Context, request: Request, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -1117,6 +1225,7 @@ impl VKrawApp {
                 Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
                 Err(e) => self.info(Level::Error, format!("Session not saved: {e:#}")),
             },
+            Request::LoadLut => self.set_lut(Some(paths[0].clone())),
             Request::OpenSession => {
                 if self.coordinator.export_active().is_some() {
                     self.info(Level::Warning, "Open the session after the batch finishes");
@@ -1214,7 +1323,7 @@ impl eframe::App for VKrawApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.import(ctx, dropped, ImportSource::Paths);
+            self.drop_paths(ctx, dropped, ImportSource::Paths);
         }
 
         self.status_strip(ctx);
@@ -1868,7 +1977,7 @@ impl VKrawApp {
         painter.text(
             screen.center(),
             egui::Align2::CENTER_CENTER,
-            "Drop RAW files or folders to add them to the queue",
+            "Drop RAW files or folders to add them to the queue, or a .cube LUT",
             egui::FontId::proportional(22.),
             egui::Color32::WHITE,
         );

@@ -1,4 +1,6 @@
-// Float image presentation: exposure, optional tonescale, clamp, gamma per channel.
+// Float image presentation: exposure, optional tonescale, clamp, gamma per channel;
+// or, with a movie LUT, exposure, the colorspace curve table and the 3D LUT before
+// the clamp and gamma (vkraw_app::display::Display::encode_lut).
 // Tiles hold scene-linear RGB with a one-texel apron; alpha 0 marks a
 // nonfinite source sample. Samples are read with textureLoad: nearest at
 // 100% and above, manual bilinear on the box pyramid below 100%.
@@ -10,7 +12,12 @@ struct Display {
     channels: u32,
     // Bit 0: the target sRGB-encodes on write, so emit the sRGB EOTF of D.
     // Bit 1: enable the preview tonescale.
+    // Bit 2: encode through the curve table and the LUT instead.
     flags: u32,
+    lut_min: vec4<f32>,
+    lut_scale: vec4<f32>,
+    // Entries per LUT axis.
+    lut_size: u32,
 };
 const TONESCALE_T0: f32 = 0.18;
 const TONESCALE_A: f32 = (TONESCALE_T0 - 1.0) * (TONESCALE_T0 - 1.0);
@@ -18,6 +25,10 @@ const TONESCALE_B: f32 = 2.0 * TONESCALE_T0 - 1.0;
 
 @group(0) @binding(0) var<uniform> display: Display;
 @group(1) @binding(0) var tile: texture_2d<f32>;
+// 65537 entries: entry i is the curve at the f32 with bits i << 16.
+@group(2) @binding(0) var<storage, read> curve_table: array<f32>;
+// The LUT, red along x; read exactly, without filtering.
+@group(2) @binding(1) var lut: texture_3d<f32>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -55,6 +66,41 @@ fn power(x: f32) -> f32 {
     return select(pow(x, display.inv_gamma), 0.0, x <= 0.0);
 }
 
+// vkraw_core::color::curve::CurveTable::apply.
+fn curve(x: f32) -> f32 {
+    let bits = bitcast<u32>(x);
+    let i = bits >> 16u;
+    let t = f32(bits & 0xffffu) * (1.0 / 65536.0);
+    let a = curve_table[i];
+    let b = curve_table[i + 1u];
+    return clamp(a + (b - a) * t, 0.0, 1.0);
+}
+
+fn lut_at(p: vec3<u32>) -> vec3<f32> {
+    return textureLoad(lut, vec3<i32>(p), 0).rgb;
+}
+
+// vkraw_core::color::cube::Cube::apply: branch-free tetrahedral interpolation,
+// each corner of the cell weighted by a min/max of the fractions.
+fn apply_lut(rgb: vec3<f32>) -> vec3<f32> {
+    let top = f32(display.lut_size - 1u);
+    let x = min(max((rgb - display.lut_min.xyz) * display.lut_scale.xyz, vec3<f32>(0.0)), vec3<f32>(top));
+    let i = min(vec3<u32>(x), vec3<u32>(display.lut_size - 2u));
+    let f = x - vec3<f32>(i);
+    let r = f.x;
+    let g = f.y;
+    let b = f.z;
+    var out = lut_at(i) * (1.0 - max(max(r, g), b));
+    out += lut_at(i + vec3<u32>(1u, 0u, 0u)) * max(r - max(g, b), 0.0);
+    out += lut_at(i + vec3<u32>(0u, 1u, 0u)) * max(g - max(r, b), 0.0);
+    out += lut_at(i + vec3<u32>(0u, 0u, 1u)) * max(b - max(r, g), 0.0);
+    out += lut_at(i + vec3<u32>(0u, 1u, 1u)) * max(min(g, b) - r, 0.0);
+    out += lut_at(i + vec3<u32>(1u, 0u, 1u)) * max(min(r, b) - g, 0.0);
+    out += lut_at(i + vec3<u32>(1u, 1u, 0u)) * max(min(r, g) - b, 0.0);
+    out += lut_at(i + vec3<u32>(1u, 1u, 1u)) * min(min(r, g), b);
+    return out;
+}
+
 fn srgb_eotf(d: f32) -> f32 {
     return select(pow((d + 0.055) / 1.055, 2.4), d / 12.92, d <= 0.04045);
 }
@@ -88,7 +134,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = vec3<f32>(rgb.b);
     }
     var x = rgb * display.scale;
-    if ((display.flags & 2u) != 0u) {
+    if ((display.flags & 4u) != 0u) {
+        x = apply_lut(vec3<f32>(curve(x.r), curve(x.g), curve(x.b)));
+    } else if ((display.flags & 2u) != 0u) {
         x = vec3<f32>(tonescale(x.r), tonescale(x.g), tonescale(x.b));
     }
     x = clamp(x, vec3<f32>(0.0), vec3<f32>(1.0));

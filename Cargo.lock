@@ -1061,7 +1061,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1829,7 +1829,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.58.0",
+ "windows-core 0.61.2",
 ]
 
 [[package]]
@@ -3082,6 +3082,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-core"
+version = "0.1.41"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3be7e0bb531e2acacae221b386a6a2892a5dce4ef1ce6b58e48888c568e9139f"
+dependencies = [
+ "bytemuck",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxideav-prores"
+version = "0.1.1"
+source = "git+https://github.com/jedypod/oxideav-prores?rev=5430567d377d2fe3625f89ae2162d5524c024632#5430567d377d2fe3625f89ae2162d5524c024632"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3874,7 +3893,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
  "windows-sys 0.61.2",
@@ -4184,6 +4203,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "exr",
+ "oxideav-core",
+ "oxideav-prores",
  "peak_alloc",
  "rawler",
  "rayon",
@@ -4202,6 +4223,7 @@ dependencies = [
  "eframe",
  "egui-wgpu",
  "egui_kittest",
+ "half",
  "mimalloc",
  "pollster",
  "rfd",

@@ -10,6 +10,7 @@
 use crate::{
     backend::{self, Backend},
     discovery::DiscoveredInput,
+    movie,
     output::{self, Action, Collisions, Destination},
     queue::FrameId,
     settings::{Effective, Existing},
@@ -92,6 +93,9 @@ pub struct RunSummary {
     pub peak_reserved_bytes: usize,
     pub peak_inflight: usize,
     pub cancel_requested: bool,
+    /// Things the user should know that are not one frame's outcome: frames outside
+    /// any sequence in a movie export, black frames in a movie.
+    pub notes: Vec<String>,
 }
 #[derive(Clone, Debug)]
 pub enum ExportEvent {
@@ -180,6 +184,8 @@ pub struct PlanRequest {
     pub frames: Vec<(FrameId, DiscoveredInput)>,
     pub directory: PathBuf,
     pub overwrite: bool,
+    /// Plan one movie per sequence instead of one EXR per frame.
+    pub movie: bool,
 }
 #[derive(Clone, Debug)]
 pub struct PlanOutcome {
@@ -482,10 +488,31 @@ fn existing(overwrite: bool) -> Existing {
         Existing::Skip
     }
 }
+/// Every frame's movie and action; frames outside a sequence are skipped with no output.
+fn movie_outputs(
+    frames: &[(FrameId, DiscoveredInput)],
+    plan: &movie::Plan,
+) -> Vec<(FrameId, PathBuf, Action)> {
+    let mut outputs = vec![(PathBuf::new(), Action::Skip); frames.len()];
+    for m in &plan.movies {
+        for &i in &m.members {
+            outputs[i] = (m.output.clone(), m.action.clone());
+        }
+    }
+    frames
+        .iter()
+        .zip(outputs)
+        .map(|((id, _), (output, action))| (*id, output, action))
+        .collect()
+}
 fn run_plan(request: PlanRequest) -> PlanOutcome {
     let inputs: Vec<_> = request.frames.iter().map(|(_, i)| i.clone()).collect();
     let result = if inputs.is_empty() {
         Ok(Vec::new())
+    } else if request.movie {
+        movie::plan(&inputs, &request.directory, existing(request.overwrite))
+            .map(|plan| movie_outputs(&request.frames, &plan))
+            .map_err(|e| format!("{e:#}"))
     } else {
         output::plan(
             &inputs,
@@ -607,6 +634,9 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
         ));
     }
     let inputs: Vec<_> = spec.frames.iter().map(|(_, i)| i.clone()).collect();
+    if let Some(options) = &spec.effective.movie {
+        return run_movies(inner, &spec, &inputs, options, cancel, running, start);
+    }
     let plan = match output::plan(
         &inputs,
         Destination::Directory(&spec.directory),
@@ -709,6 +739,197 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
                         output: output.clone(),
                         outcome: FrameOutcome::Failed(format!("{e:#}")),
                     }));
+                }
+            }
+        }
+    }
+    summary.elapsed = start.elapsed();
+    summary.cancel_requested = cancel.load(Ordering::Relaxed);
+    running.store(false, Ordering::Release);
+    inner.emit(Event::Export(ExportEvent::Finished { run, summary }));
+}
+
+/// [`run_export`] for ProRes: one movie per sequence, run one after another on the
+/// shared resources. Frames outside every sequence are skipped with a note.
+fn run_movies(
+    inner: &Inner,
+    spec: &RunSpec,
+    inputs: &[DiscoveredInput],
+    options: &crate::settings::MovieOptions,
+    cancel: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    start: Instant,
+) {
+    let run = spec.id;
+    let reject = |message: String| {
+        running.store(false, Ordering::Release);
+        inner.emit(Event::Export(ExportEvent::Rejected { run, message }));
+    };
+    let plan = match movie::plan(
+        inputs,
+        &spec.directory,
+        existing(spec.effective.exr.overwrite),
+    ) {
+        Ok(plan) => plan,
+        Err(e) => return reject(format!("{e:#}")),
+    };
+    if plan.movies.is_empty() {
+        return reject(format!(
+            "ProRes export makes movies of image sequences, and none of the {} frame(s) belongs to one",
+            inputs.len()
+        ));
+    }
+    let outputs = movie_outputs(&spec.frames, &plan);
+    let (writes, skipped): (Vec<_>, Vec<_>) = outputs
+        .into_iter()
+        .partition(|(_, _, action)| *action == Action::Write);
+    let writes: Vec<_> = writes.into_iter().map(|(id, o, _)| (id, o)).collect();
+    let skipped: Vec<_> = skipped.into_iter().map(|(id, o, _)| (id, o)).collect();
+    let resources = if writes.is_empty() {
+        None
+    } else {
+        let transform = match options.transform() {
+            Ok(transform) => transform,
+            Err(e) => return reject(format!("{e:#}")),
+        };
+        match inner.resources(&spec.effective) {
+            Ok((shared, backend)) => Some((shared, backend, transform)),
+            Err(e) => return reject(format!("{e:#}")),
+        }
+    };
+    if let Err(e) = plan.create_directories() {
+        return reject(format!("{e:#}"));
+    }
+    let backend = resources.as_ref().map(|(_, b, _)| b.clone());
+    if let Some(active) = inner.export.lock().unwrap().as_mut() {
+        active.backend = backend.clone();
+    }
+    inner.emit(Event::Export(ExportEvent::Started {
+        run,
+        writes: writes.clone(),
+        skipped: skipped.clone(),
+        backend: backend.as_ref().map_or("none".into(), |b| b.describe()),
+    }));
+    let mut summary = RunSummary {
+        submitted: spec.frames.len(),
+        skipped: skipped.len(),
+        ..Default::default()
+    };
+    if !plan.standalone.is_empty() {
+        summary.notes.push(format!(
+            "{} frame(s) outside any image sequence were skipped: ProRes export makes one movie per sequence",
+            plan.standalone.len()
+        ));
+    }
+    if let Some((shared, backend, transform)) = resources {
+        let schedule = spec.effective.schedule(cancel.clone());
+        for m in plan.movies.iter().filter(|m| m.action == Action::Write) {
+            let frame = |index: usize| spec.frames[m.members[index]].0;
+            let jobs: Vec<_> = m
+                .members
+                .iter()
+                .map(|&i| scheduling::Job {
+                    input: inputs[i].path.clone(),
+                    output: m.output.clone(),
+                })
+                .collect();
+            if cancel.load(Ordering::Relaxed) {
+                for index in 0..jobs.len() {
+                    summary.cancelled += 1;
+                    inner.emit(Event::Export(ExportEvent::Frame {
+                        run,
+                        frame: frame(index),
+                        output: m.output.clone(),
+                        outcome: FrameOutcome::Cancelled,
+                    }));
+                }
+                continue;
+            }
+            let mut outcomes = vec![None; jobs.len()];
+            let result = vkraw_core::prores::movie::run(
+                &vkraw_core::prores::movie::Movie {
+                    jobs: &jobs,
+                    slots: &m.slots,
+                    frames: m.frames,
+                    output: &m.output,
+                    overwrite: spec.effective.exr.overwrite,
+                },
+                &spec.effective.develop,
+                &options.settings,
+                &transform,
+                &schedule,
+                backend.compute.as_ref(),
+                Some(&shared),
+                |event| match event {
+                    CoreEvent::Stage { index, stage } => {
+                        inner.emit(Event::Export(ExportEvent::Stage {
+                            run,
+                            frame: frame(index),
+                            stage,
+                        }))
+                    }
+                    CoreEvent::Frame(report) => {
+                        let outcome = match &report.result {
+                            Ok(t) => FrameOutcome::Succeeded(t.into()),
+                            Err(e) if cancel.load(Ordering::Relaxed) && is_cancelled(e) => {
+                                FrameOutcome::Cancelled
+                            }
+                            Err(e) => FrameOutcome::Failed(format!(
+                                "{}: {e:#} (backend {}); the movie shows black",
+                                report.job.input.display(),
+                                backend.describe()
+                            )),
+                        };
+                        outcomes[report.index] = Some(outcome.clone());
+                        inner.emit(Event::Export(ExportEvent::Frame {
+                            run,
+                            frame: frame(report.index),
+                            output: m.output.clone(),
+                            outcome,
+                        }));
+                    }
+                },
+            );
+            match result {
+                Ok(report) => {
+                    summary.peak_reserved_bytes = summary
+                        .peak_reserved_bytes
+                        .max(report.batch.peak_reserved_bytes);
+                    summary.peak_inflight = summary.peak_inflight.max(report.batch.peak_inflight);
+                    for outcome in outcomes.iter().flatten() {
+                        match outcome {
+                            FrameOutcome::Succeeded(_) => summary.succeeded += 1,
+                            FrameOutcome::Failed(_) => summary.failed += 1,
+                            FrameOutcome::Cancelled => summary.cancelled += 1,
+                        }
+                    }
+                    if !report.black.is_empty() {
+                        summary.notes.push(format!(
+                            "{}: {} of {} frame(s) are black (numbering gaps or failed frames)",
+                            m.output.display(),
+                            report.black.len(),
+                            m.frames
+                        ));
+                    }
+                }
+                Err(e) => {
+                    // No movie was published: every frame of it failed or was cancelled.
+                    let cancelled = cancel.load(Ordering::Relaxed);
+                    for index in 0..jobs.len() {
+                        let outcome = if cancelled {
+                            summary.cancelled += 1;
+                            FrameOutcome::Cancelled
+                        } else {
+                            summary.failed += 1;
+                            FrameOutcome::Failed(format!("{}: {e:#}", m.output.display()))
+                        };
+                        inner.emit(Event::Export(ExportEvent::Frame {
+                            run,
+                            frame: frame(index),
+                            output: m.output.clone(),
+                            outcome,
+                        }));
+                    }
                 }
             }
         }

@@ -15,6 +15,8 @@ exr.workspace = true
 rawler.workspace = true
 tempfile.workspace = true
 sysinfo.workspace = true
+oxideav-core.workspace = true
+oxideav-prores.workspace = true
 
 [dev-dependencies]
 peak_alloc.workspace = true

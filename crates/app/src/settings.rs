@@ -10,11 +10,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     hash::{Hash, Hasher},
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
 use vkraw_core::{
     color::{
         camera::{WhiteBalance, normalize_gains},
+        colorspace::Colorspace,
+        cube::Cube,
+        curve::CurveTable,
         gamut::Gamut,
         temperature,
     },
@@ -22,6 +26,10 @@ use vkraw_core::{
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
     image::BayerPattern,
     memory::MemoryPolicy,
+    prores::{
+        ColorTags, FrameRate,
+        encode::{Profile, Transform},
+    },
     scheduling::ScheduleOptions,
 };
 
@@ -179,6 +187,129 @@ impl SampleType {
         self.core().name()
     }
 }
+/// The export file format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Format {
+    /// One scene-linear EXR per frame.
+    #[default]
+    Exr,
+    /// One ProRes QuickTime movie per image sequence.
+    #[serde(rename = "prores")]
+    ProRes,
+}
+impl Format {
+    pub const ALL: [Self; 2] = [Self::Exr, Self::ProRes];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Exr => "exr",
+            Self::ProRes => "prores",
+        }
+    }
+}
+/// The display a LUT's output is encoded for: only the movie's colour tags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LutOutput {
+    #[default]
+    Rec709,
+    Srgb,
+    DisplayP3,
+    Rec2100Pq,
+    Rec2100Hlg,
+    Unspecified,
+}
+impl LutOutput {
+    pub const ALL: [Self; 6] = [
+        Self::Rec709,
+        Self::Srgb,
+        Self::DisplayP3,
+        Self::Rec2100Pq,
+        Self::Rec2100Hlg,
+        Self::Unspecified,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Rec709 => "rec709",
+            Self::Srgb => "srgb",
+            Self::DisplayP3 => "display-p3",
+            Self::Rec2100Pq => "rec2100-pq",
+            Self::Rec2100Hlg => "rec2100-hlg",
+            Self::Unspecified => "unspecified",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rec709 => "Rec.709 (BT.1886)",
+            Self::Srgb => "sRGB",
+            Self::DisplayP3 => "Display P3",
+            Self::Rec2100Pq => "Rec.2100 PQ",
+            Self::Rec2100Hlg => "Rec.2100 HLG",
+            Self::Unspecified => "Unspecified",
+        }
+    }
+    /// ITU-T H.273 primaries, transfer and matrix. Rec.2100 uses the BT.2020 matrix,
+    /// so the movie is coded with it too.
+    pub fn tags(self) -> ColorTags {
+        let (primaries, transfer, matrix) = match self {
+            Self::Rec709 => (1, 1, 1),
+            Self::Srgb => (1, 13, 1),
+            Self::DisplayP3 => (12, 13, 1),
+            Self::Rec2100Pq => (9, 16, 9),
+            Self::Rec2100Hlg => (9, 18, 9),
+            Self::Unspecified => return ColorTags::UNSPECIFIED,
+        };
+        ColorTags {
+            primaries,
+            transfer,
+            matrix,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ProResSettings {
+    pub profile: String,
+    /// Frames per second; NTSC rates such as 23.976 are stored as N·1000/1001.
+    pub fps: f64,
+    /// A [`Colorspace`] id: the movie's gamut and log curve.
+    pub colorspace: String,
+    /// A 3D `.cube` LUT applied to the log codes, making the movie display-referred.
+    pub lut: Option<PathBuf>,
+    pub lut_output: LutOutput,
+}
+impl Default for ProResSettings {
+    fn default() -> Self {
+        Self {
+            profile: Profile::default().name().into(),
+            fps: 24.,
+            colorspace: "egamut2-tlog".into(),
+            lut: None,
+            lut_output: LutOutput::default(),
+        }
+    }
+}
+/// A resolved movie export.
+#[derive(Clone, Debug)]
+pub struct MovieOptions {
+    pub settings: vkraw_core::prores::encode::Settings,
+    pub colorspace: &'static Colorspace,
+    pub lut: Option<PathBuf>,
+}
+impl MovieOptions {
+    /// The per-pixel transform; reads the LUT file.
+    pub fn transform(&self) -> anyhow::Result<Transform> {
+        Ok(Transform {
+            curve: CurveTable::new(self.colorspace.curve),
+            cube: self.lut.as_deref().map(Cube::read).transpose()?,
+        })
+    }
+}
+/// Whether `path` names a `.cube` file, ignoring case.
+pub fn is_cube(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cube"))
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Existing {
@@ -250,6 +381,10 @@ pub struct Settings {
     pub sample_type: SampleType,
     pub compression: String,
     pub dwa_level: f32,
+    pub format: Format,
+    pub prores: ProResSettings,
+    /// Strip each detected sequence's parent directory from output paths.
+    pub flatten_sequence: bool,
     pub existing: Existing,
     pub backend: BackendChoice,
     /// Most frames in flight.
@@ -294,6 +429,9 @@ impl Default for Settings {
             // The command line's default; the low-level core default is DWAA.
             compression: ExrCompression::Zips.name().into(),
             dwa_level: ExrSettings::default().dwa_level,
+            format: Format::Exr,
+            prores: ProResSettings::default(),
+            flatten_sequence: false,
             existing: Existing::Skip,
             backend: BackendChoice::Auto,
             parallel: schedule.max_inflight,
@@ -331,6 +469,8 @@ pub struct BackendRequest {
 pub struct Effective {
     pub develop: DevelopOptions,
     pub exr: ExrSettings,
+    /// Set for ProRes output: each sequence becomes one movie.
+    pub movie: Option<MovieOptions>,
     pub memory_policy: MemoryPolicy,
     pub max_inflight: usize,
     pub threads: usize,
@@ -379,6 +519,10 @@ impl Settings {
     /// Whether white balance contributes to the result.
     pub fn white_balance_applies(&self) -> bool {
         self.developed() || self.cfa().is_some_and(|m| m >= CfaMode::WhiteBalanced)
+    }
+    /// ProRes movies are made from developed output; CFA export writes EXR.
+    pub fn movie(&self) -> bool {
+        self.format == Format::ProRes && self.developed()
     }
     pub fn gamut_applies(&self) -> bool {
         self.developed() || self.cfa() == Some(CfaMode::Gamut)
@@ -566,7 +710,20 @@ impl Settings {
         } else {
             WhiteBalance::AsShot
         };
-        let gamut = if self.gamut_applies() {
+        let movie = self.movie();
+        let colorspace = if movie {
+            let space = Colorspace::by_id(&self.prores.colorspace);
+            if let Err(e) = &space {
+                issue("colorspace", format!("{e:#}"));
+            }
+            record("colorspace", self.prores.colorspace.clone());
+            space.ok()
+        } else {
+            None
+        };
+        let gamut = if movie {
+            colorspace.map(|c| c.gamut())
+        } else if self.gamut_applies() {
             let g = &self.gamut;
             let parsed = match g.mode {
                 GamutMode::Native => {
@@ -667,29 +824,73 @@ impl Settings {
             record("backend", backend.choice.id().into());
         }
 
-        let mut export = Vec::new();
-        let compression = match ExrCompression::parse(&self.compression) {
-            Ok(c) if registries.compressions.contains(&c) => c,
-            _ => {
-                issue(
-                    "compression",
-                    format!("unknown EXR compression: {}", self.compression),
-                );
-                ExrCompression::Zips
-            }
-        };
-        export.push(("compression".into(), compression.name().into()));
-        if compression.uses_level() {
-            if !(self.dwa_level.is_finite() && self.dwa_level >= 0.) {
-                issue(
-                    "dwa-level",
-                    "DWAA level must be finite and nonnegative".into(),
-                );
-            }
-            export.push(("dwa-level".into(), self.dwa_level.to_string()));
-        }
+        let format = if movie { Format::ProRes } else { Format::Exr };
+        let mut export = vec![("format".to_string(), format.id().to_string())];
+        let mut compression = ExrCompression::Zips;
         let sample_type = self.sample_type.core();
-        export.push(("sample-type".into(), sample_type.name().into()));
+        let mut movie_options = None;
+        if movie {
+            let p = &self.prores;
+            let profile = Profile::parse(&p.profile);
+            if let Err(e) = &profile {
+                issue("prores-profile", format!("{e:#}"));
+            }
+            let rate = FrameRate::from_fps(p.fps);
+            if let Err(e) = &rate {
+                issue("fps", format!("{e:#}"));
+            }
+            if let Some(lut) = &p.lut {
+                if !is_cube(lut) {
+                    issue("lut", format!("not a .cube LUT: {}", lut.display()));
+                } else if !lut.is_file() {
+                    issue("lut", format!("LUT file not found: {}", lut.display()));
+                }
+            }
+            let tags = match p.lut {
+                Some(_) => p.lut_output.tags(),
+                None => ColorTags::UNSPECIFIED,
+            };
+            export.push(("prores-profile".into(), p.profile.clone()));
+            export.push(("fps".into(), p.fps.to_string()));
+            export.push(("colorspace".into(), p.colorspace.clone()));
+            if let Some(lut) = &p.lut {
+                export.push(("lut".into(), lut.display().to_string()));
+                export.push(("lut-output".into(), p.lut_output.id().into()));
+            }
+            if let (Ok(profile), Ok(rate), Some(colorspace)) = (profile, rate, colorspace) {
+                movie_options = Some(MovieOptions {
+                    settings: vkraw_core::prores::encode::Settings {
+                        profile,
+                        rate,
+                        tags,
+                    },
+                    colorspace,
+                    lut: p.lut.clone(),
+                });
+            }
+        } else {
+            compression = match ExrCompression::parse(&self.compression) {
+                Ok(c) if registries.compressions.contains(&c) => c,
+                _ => {
+                    issue(
+                        "compression",
+                        format!("unknown EXR compression: {}", self.compression),
+                    );
+                    ExrCompression::Zips
+                }
+            };
+            export.push(("compression".into(), compression.name().into()));
+            if compression.uses_level() {
+                if !(self.dwa_level.is_finite() && self.dwa_level >= 0.) {
+                    issue(
+                        "dwa-level",
+                        "DWAA level must be finite and nonnegative".into(),
+                    );
+                }
+                export.push(("dwa-level".into(), self.dwa_level.to_string()));
+            }
+            export.push(("sample-type".into(), sample_type.name().into()));
+        }
         export.push((
             "existing".into(),
             match self.existing {
@@ -747,7 +948,9 @@ impl Settings {
                 dwa_level: self.dwa_level,
                 overwrite: self.existing == Existing::Replace,
                 parallel_blocks: self.encoder_blocks,
+                codec_bytes_per_pixel: 0,
             },
+            movie: movie_options,
             memory_policy,
             max_inflight: self.parallel,
             threads: self
@@ -870,6 +1073,62 @@ mod tests {
             e.develop.algorithm.post_filter().map(|f| f.sharpen),
             Some(0.15)
         );
+    }
+    #[test]
+    fn prores_uses_its_colorspace_gamut_and_only_the_colorspace_redevelops() {
+        let dir = tempfile::tempdir().unwrap();
+        let lut = dir.path().join("Look.CUBE");
+        std::fs::write(
+            &lut,
+            "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+        )
+        .unwrap();
+        let mut s = Settings {
+            format: Format::ProRes,
+            ..Default::default()
+        };
+        s.gamut.mode = GamutMode::Primaries;
+        s.gamut.primaries = [f64::NAN; 8];
+        s.compression = "unknown".into();
+        let e = resolved(&s);
+        let movie = e.movie.clone().unwrap();
+        assert_eq!(movie.colorspace.id, "egamut2-tlog");
+        assert_eq!(e.develop.gamut.as_ref().unwrap().name, "egamut2");
+        assert_eq!(movie.settings.tags, ColorTags::UNSPECIFIED);
+        assert_eq!(movie.settings.rate, FrameRate::new(24, 1).unwrap());
+        let (processing, export) = (e.processing_key(), e.export_key());
+        s.prores.lut = Some(lut.clone());
+        s.prores.lut_output = LutOutput::Rec2100Hlg;
+        let e = resolved(&s);
+        assert_eq!(e.processing_key(), processing);
+        assert_ne!(e.export_key(), export);
+        assert_eq!(
+            e.movie.as_ref().unwrap().settings.tags,
+            LutOutput::Rec2100Hlg.tags()
+        );
+        assert!(e.movie.unwrap().transform().unwrap().cube.is_some());
+        s.prores.colorspace = "awg4-logc4".into();
+        let e = resolved(&s);
+        assert_ne!(e.processing_key(), processing);
+        assert_eq!(e.develop.gamut.unwrap().name, "awg4");
+        // Invalid movie settings are reported against their own fields.
+        s.prores.lut = Some(dir.path().join("missing.cube"));
+        s.prores.fps = 0.;
+        s.prores.profile = "huge".into();
+        let fields: Vec<_> = s
+            .resolve(&Registries::BUILTIN)
+            .err()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.field)
+            .collect();
+        assert_eq!(fields, ["prores-profile", "fps", "lut"]);
+        // CFA export writes EXR and ignores the movie settings.
+        s.mode = Mode::Cfa;
+        s.compression = "zips".into();
+        let e = resolved(&s);
+        assert!(e.movie.is_none());
+        assert!(e.export.contains(&("format".into(), "exr".into())));
     }
     #[test]
     fn inactive_values_are_retained_but_never_validated_or_applied() {

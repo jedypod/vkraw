@@ -853,3 +853,131 @@ fn explicit_gpu_reports_device_failures_while_auto_falls_back() {
     let (ok, written, log) = develop("auto");
     assert!(ok && written, "{log}");
 }
+
+#[test]
+fn prores_makes_one_movie_per_sequence_through_a_lut() {
+    let d = tempfile::tempdir().unwrap();
+    let raw = d.path().join("raw");
+    fs::create_dir(&raw).unwrap();
+    for name in [
+        "A001_0001.DNG",
+        "A001_0002.DNG",
+        "A001_0003.DNG",
+        "still.DNG",
+    ] {
+        fs::write(raw.join(name), dng::fixture_with_size(32, 24)).unwrap();
+    }
+    let lut = d.path().join("look.cube");
+    let mut text = "LUT_3D_SIZE 2\n".to_string();
+    for i in 0..8 {
+        text += &format!("{} {} {}\n", i & 1, i >> 1 & 1, i >> 2 & 1);
+    }
+    fs::write(&lut, text).unwrap();
+    let out = d.path().join("out");
+    let result = run_ok(&[
+        arg(&raw),
+        "-o",
+        arg(&out),
+        "--format",
+        "prores",
+        "--fps",
+        "24000/1001",
+        "--colorspace",
+        "awg3-logc3",
+        "--lut",
+        arg(&lut),
+        "--lut-output",
+        "srgb",
+        "--backend",
+        "cpu",
+    ]);
+    let log = stderr(&result);
+    assert!(
+        log.contains("Skipping 1 input(s) outside any image sequence"),
+        "{log}"
+    );
+    let movie = out.join("A001.mov");
+    assert!(movie.is_file(), "{log}");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    if let Ok(probe) = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries"])
+        .arg("stream=codec_tag_string,r_frame_rate,nb_frames,color_primaries,color_transfer")
+        .args(["-of", "compact"])
+        .arg(&movie)
+        .output()
+    {
+        let text = String::from_utf8_lossy(&probe.stdout);
+        for expected in [
+            "codec_tag_string=apch",
+            "r_frame_rate=24000/1001",
+            "nb_frames=3",
+            "color_primaries=bt709",
+            "color_transfer=iec61966-2-1",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+    }
+    // A second run keeps the existing movie.
+    let again = stderr(&run_ok(&[
+        arg(&raw),
+        "-o",
+        arg(&out),
+        "--format",
+        "prores",
+        "--backend",
+        "cpu",
+    ]));
+    assert!(again.contains("Skipping existing"), "{again}");
+}
+
+#[test]
+fn movie_options_are_rejected_where_they_do_not_apply() {
+    let d = tempfile::tempdir().unwrap();
+    let input = d.path().join("frame.DNG");
+    fs::write(&input, dng::fixture()).unwrap();
+    for (args, message) in [
+        (vec!["--fps", "25"], "--fps requires --format prores"),
+        (
+            vec!["--format", "prores", "--lut-output", "srgb"],
+            "--lut-output requires --format prores and --lut",
+        ),
+        (
+            vec!["--format", "prores", "-g", "awg4"],
+            "--gamut does not apply to ProRes",
+        ),
+        (
+            vec!["--format", "prores", "--no-sequences"],
+            "cannot be used with --no-sequences",
+        ),
+        (
+            vec!["--format", "prores"],
+            "none of the 1 input(s) belongs to one",
+        ),
+        (
+            vec!["--format", "prores", "--fps", "0"],
+            "frame rate must be",
+        ),
+    ] {
+        let mut full = vec![arg(&input), "-o", arg(d.path())];
+        full.extend(args);
+        let result = run(&full);
+        assert!(!result.status.success());
+        assert!(
+            stderr(&result).contains(message),
+            "{full:?}: {}",
+            stderr(&result)
+        );
+    }
+    let help = String::from_utf8_lossy(&run(&["--help"]).stdout).into_owned();
+    for option in [
+        "--format",
+        "--colorspace",
+        "--lut",
+        "--lut-output",
+        "--fps",
+        "--prores-profile",
+        "awg3-logc3",
+    ] {
+        assert!(help.contains(option), "help lacks {option}");
+    }
+}

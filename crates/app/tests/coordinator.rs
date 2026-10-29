@@ -13,7 +13,7 @@ use vkraw_app::{
     },
     queue::{Candidate, FrameId, Queue},
     registry::Registries,
-    settings::{BackendChoice, Existing, SampleType, Settings, WhiteBalanceMode},
+    settings::{BackendChoice, Existing, Format, SampleType, Settings, WhiteBalanceMode},
     viewer::{Presentation, ViewTarget, ViewerState},
 };
 
@@ -98,7 +98,7 @@ fn spec(id: u64, queue: &Queue, frames: &[FrameId], directory: PathBuf, s: &Sett
         kind: RunKind::Queue,
         frames: frames
             .iter()
-            .map(|&f| (f, queue.input(f).unwrap()))
+            .map(|&f| (f, queue.input(f, false).unwrap()))
             .collect(),
         directory,
         effective: s.resolve(&Registries::BUILTIN).unwrap(),
@@ -266,9 +266,10 @@ fn collisions_are_rejected_before_any_directory_is_created() {
     // The prospective plan reports the same collision without writing.
     h.coordinator.request_plan(PlanRequest {
         revision: 3,
-        frames: ids.iter().map(|&f| (f, queue.input(f).unwrap())).collect(),
+        frames: ids.iter().map(|&f| (f, queue.input(f, false).unwrap())).collect(),
         directory: out.clone(),
         overwrite: true,
+        movie: false,
     });
     let plan = h.until(|e| matches!(e, Event::Plan(_)));
     let Some(Event::Plan(plan)) = plan.last() else {
@@ -495,4 +496,81 @@ fn navigating_keeps_previous_pixels_until_the_latest_target_is_ready() {
     ));
     viewer.set_target(None);
     assert!(viewer.image().is_none());
+}
+
+#[test]
+fn prores_exports_one_movie_per_sequence_and_skips_other_frames() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(
+        d.path(),
+        &[
+            "clip_0001.dng",
+            "clip_0002.dng",
+            "clip_0004.dng",
+            "clip_0005.dng",
+            "still.dng",
+        ],
+    );
+    let out = d.path().join("out");
+    let mut s = settings();
+    s.format = Format::ProRes;
+    let h = Harness::new();
+    h.coordinator.request_plan(PlanRequest {
+        revision: 1,
+        frames: ids.iter().map(|&f| (f, queue.input(f, false).unwrap())).collect(),
+        directory: out.clone(),
+        overwrite: false,
+        movie: true,
+    });
+    let events = h.until(|e| matches!(e, Event::Plan(_)));
+    let Some(Event::Plan(plan)) = events.last() else {
+        panic!()
+    };
+    let movie = out.join("shoot/clip.mov");
+    let outputs: Vec<_> = plan
+        .result
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(_, o, _)| o.clone())
+        .collect();
+    assert_eq!(
+        outputs[..4],
+        [movie.clone(), movie.clone(), movie.clone(), movie.clone()]
+    );
+    assert_eq!(outputs[4], PathBuf::new());
+    h.coordinator
+        .submit(spec(1, &queue, &ids, out.clone(), &s))
+        .ok()
+        .unwrap();
+    let (_, summary) = h.finish(1);
+    assert_eq!(
+        (summary.succeeded, summary.skipped, summary.failed),
+        (4, 1, 0)
+    );
+    assert!(
+        summary
+            .notes
+            .iter()
+            .any(|n| n.contains("outside any image sequence"))
+    );
+    assert!(
+        summary
+            .notes
+            .iter()
+            .any(|n| n.contains("1 of 5 frame(s) are black"))
+    );
+    assert_eq!(files(&out), [movie]);
+    // Nothing to make a movie of is rejected before anything is written.
+    let lone = d.path().join("lone");
+    h.coordinator
+        .submit(spec(2, &queue, &ids[4..], lone.clone(), &s))
+        .ok()
+        .unwrap();
+    let (events, _) = h.finish(2);
+    assert!(matches!(
+        events.last(),
+        Some(Event::Export(ExportEvent::Rejected { message, .. })) if message.contains("image sequences")
+    ));
+    assert!(!lone.exists());
 }

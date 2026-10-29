@@ -123,6 +123,10 @@ pub struct ExrSettings {
     pub overwrite: bool,
     /// Maximum concurrent blocks; None lets the scheduler choose from workers and budget.
     pub parallel_blocks: Option<usize>,
+    /// Host bytes per output pixel that a movie encoder holds while it codes a frame
+    /// (its YCbCr planes and packet), reserved on top of the EXR codec allowance.
+    /// Zero for EXR output.
+    pub codec_bytes_per_pixel: usize,
 }
 impl ExrSettings {
     /// Concurrent encoder slots, each with a 32-scanline codec allowance.
@@ -153,6 +157,7 @@ impl Default for ExrSettings {
             dwa_level: 45.,
             overwrite: false,
             parallel_blocks: None,
+            codec_bytes_per_pixel: 0,
         }
     }
 }
