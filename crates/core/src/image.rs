@@ -1,5 +1,5 @@
 //! Validated buffers and explicit linear/interpolation sample domains.
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -244,10 +244,13 @@ impl CfaPattern {
     }
 }
 
+/// One channel of samples. Clones share their storage until one is written,
+/// so a cached frame costs no copy unless a later stage changes it; a plane
+/// nothing else holds is written in place.
 #[derive(Debug, Clone)]
 pub struct Plane {
     size: Size,
-    data: Vec<f32>,
+    data: Arc<Vec<f32>>,
 }
 impl Plane {
     pub fn new(size: Size, data: Vec<f32>) -> Result<Self> {
@@ -255,7 +258,10 @@ impl Plane {
             data.len() == size.pixels(),
             "pixel count does not match dimensions"
         );
-        Ok(Self { size, data })
+        Ok(Self {
+            size,
+            data: Arc::new(data),
+        })
     }
     pub fn from_fn(size: Size, f: impl Fn(usize, usize) -> f32 + Sync) -> Self {
         let mut data = vec![0.; size.pixels()];
@@ -266,7 +272,10 @@ impl Plane {
                     *v = f(x, y);
                 }
             });
-        Self { size, data }
+        Self {
+            size,
+            data: Arc::new(data),
+        }
     }
     /// [`Self::from_fn`] in output orientation: `f` receives source
     /// coordinates in a source of `source` size. Quarter turns visit the
@@ -300,7 +309,10 @@ impl Plane {
                     }
                 }
             });
-        Self { size, data }
+        Self {
+            size,
+            data: Arc::new(data),
+        }
     }
     pub fn size(&self) -> Size {
         self.size
@@ -309,10 +321,10 @@ impl Plane {
         &self.data
     }
     pub fn data_mut(&mut self) -> &mut [f32] {
-        &mut self.data
+        Arc::make_mut(&mut self.data).as_mut_slice()
     }
     pub fn into_data(self) -> Vec<f32> {
-        self.data
+        Arc::unwrap_or_clone(self.data)
     }
     pub fn get(&self, x: usize, y: usize) -> f32 {
         self.data[y * self.size.width + x]
@@ -690,6 +702,23 @@ impl Orientation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloned_planes_share_storage_until_written() {
+        let size = Size::new(4, 2).unwrap();
+        let mut original = Plane::from_fn(size, |x, y| (y * 4 + x) as f32);
+        let before = original.data().as_ptr();
+        original.data_mut()[0] = 9.;
+        assert_eq!(original.data().as_ptr(), before, "unshared planes stay put");
+        let mut copy = original.clone();
+        assert_eq!(copy.data().as_ptr(), before);
+        copy.data_mut()[1] = 7.;
+        assert_ne!(copy.data().as_ptr(), before);
+        assert_eq!(original.data()[..2], [9., 1.]);
+        assert_eq!(copy.data()[..2], [9., 7.]);
+        let copy = original.clone();
+        assert_eq!(copy.into_data()[..2], [9., 1.]);
+        assert_eq!(original.into_data()[..2], [9., 1.]);
+    }
     #[test]
     fn reflected_borders_preserve_bayer_parity() {
         for n in 2..12 {
