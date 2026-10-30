@@ -296,7 +296,7 @@ fn individual_file_mode_skips_by_default_and_overwrites_with_short_option() {
     assert!(
         log.contains(".exr\n\tdecode: ")
             && log.contains(" | demosaic: ")
-            && log.contains(" | color: ")
+            && !log.contains("color: ")
             && log.contains(" | encode: ")
             && log.contains(" | total: ")
     );

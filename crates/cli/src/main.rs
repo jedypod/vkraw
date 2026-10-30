@@ -887,7 +887,7 @@ fn print_frame(frame: &scheduling::FrameReport, reported: &mut std::collections:
     }
     match &frame.result {
         Ok(t) => eprintln!(
-            "{} -> {}\n\tdecode: {} | demosaic: {} | highlights: {} | color: {} | encode: {} | total: {}",
+            "{} -> {}\n\tdecode: {} | demosaic: {} | highlights: {} | encode: {} | total: {}",
             frame.job.input,
             frame.job.output.display(),
             format_duration(t.decode),
@@ -895,7 +895,6 @@ fn print_frame(frame: &scheduling::FrameReport, reported: &mut std::collections:
             t.highlight
                 .map(format_duration)
                 .unwrap_or_else(|| "fused/bypass".into()),
-            format_duration(t.color),
             format_duration(t.encode),
             format_duration(
                 t.decode + t.demosaic + t.highlight.unwrap_or_default() + t.color + t.encode

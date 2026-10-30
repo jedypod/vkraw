@@ -697,7 +697,7 @@ See [GUI.md](GUI.md).
 | To share the GPU with other apps | `--gpu-memory-limit 2G` | vkraw tiles to stay inside it |
 | To run in a container | Leave `--memory-limit auto` (it reads cgroup limits) and allow ~0.5 GB extra | The budget covers pixel storage, not process overhead |
 | To compare algorithms fairly | `--sample-type float`, lossless compression, same WB/highlights/gamut | Removes rounding and compression from the comparison |
-| A stage timing that looks odd | Read the per-frame line: `decode / demosaic / highlights / color / encode` | `color: 0` means it was fused into the GPU readback or each tile; stages overlap across frames, so they do not sum to wall time |
+| A stage timing that looks odd | Read the per-frame line: `decode / demosaic / highlights / encode` | Colour counts only in `total`: it is fused into the GPU readback or each tile, or runs after the demosaic on the CPU path; stages overlap across frames, so they do not sum to wall time |
 
 ---
 

@@ -229,8 +229,8 @@ colliding new outputs are an error. Distinct source folders with the same root
 name require separate runs or distinct names.
 
 Each completion prints source and destination on one line, then `|`-separated
-processing times (`decode: … | demosaic: … | highlights: … | color: … | encode: … | total: …`)
-on the next. Failed frames print warnings and other frames
+processing times (`decode: … | demosaic: … | highlights: … | encode: … | total: …`)
+on the next; the total includes colour, which has no column of its own. Failed frames print warnings and other frames
 continue; the batch exits with failure if any frame fails. Ctrl-C cancels
 between stages.
 
