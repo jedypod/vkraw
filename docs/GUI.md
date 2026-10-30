@@ -362,8 +362,14 @@ charged to the processing budget while displayed. So do the preview cache's
 frames (4 bytes per photosite each): the viewed image's decoded mosaic and its
 frame at the input of the stage last edited, and the decoded mosaics of the
 previous and next queued images, prefetched once the viewer is idle and never
-during an export. They are evicted, neighbours first, whenever a preview or an
-export needs the room, and dropped when they stop being neighbours. Display textures are tiled,
+during an export. After a step to another image the neighbours are also
+developed in the background, next first, and the image left behind stays
+finished, so stepping shows them at once and the status line reads *cached*;
+each finished image costs about 16 bytes per pixel. After a settings edit
+neighbours are only decoded, and the finished ones are dropped. Prefetching
+uses free memory only. Everything cached is evicted, finished images first,
+whenever a preview or an export needs the room, and dropped when it stops being
+a neighbour. Display textures are tiled,
 uploaded on demand and limited to 384 MiB of the rendering device, separately
 from processing memory (About shows the resident amount); the rendering GPU
 may differ from the processing GPU. Using the GPU to draw the window is not

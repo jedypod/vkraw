@@ -675,10 +675,14 @@ processed numbers with only exposure and a simple gamma applied.
   earlier frame or the file; the result is bit-identical either way. White
   balance feeds highlight reconstruction, so a white balance edit still runs
   reconstruction and demosaic. After a preview the worker, once idle, decodes
-  the previous and next images in the queue, so stepping to them skips the
-  file read and decode; this never runs during an export. Cached frames are
-  charged to the shared memory budget and evicted, neighbours first, whenever
-  a preview or export needs their room.
+  the previous and next images in the queue; after a step to another image it
+  also develops them, and the image left behind stays finished, so stepping
+  shows a finished image. Editing settings keeps this to the decode, because a
+  develop cannot be stopped during highlight reconstruction and the next edit
+  would wait behind it. Prefetching uses free memory only and never runs
+  during an export. Cached frames are charged to the shared memory budget and
+  evicted, finished images first, whenever a preview or export needs their
+  room.
 - **Display is separate.** Exposure, gamma and channel view only redraw the
   float image already held; they never re-run development. Display textures are
   tiled, uploaded on demand and capped at 384 MiB of the display GPU.
