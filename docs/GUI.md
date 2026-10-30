@@ -214,7 +214,9 @@ it at 100%, since zooming out averages neighbouring photosites.
 
 Changing a processing setting re-renders the frame: after about 150 ms of
 continuous editing, or as soon as the edit ends. Until the new result arrives
-the previous image stays, marked *Updating — previous settings*. When changing
+the previous image stays, marked *Updating — previous settings*. White balance
+and gamut edits instead show their colour on it at once, marked *Live colour —
+updating*, until the develop replaces it. When changing
 frames, the last completed image stays visible while the new target decodes and
 develops. The title and timeline name the requested frame; an overlay identifies
 the displayed previous frame, and the status and pixel inspector describe those

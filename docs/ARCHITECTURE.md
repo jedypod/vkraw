@@ -666,23 +666,30 @@ processed numbers with only exposure and a simple gamma applied.
   lock, so there is no lock order that could deadlock.
 - **Superseded previews are dropped.** If you change a setting while a preview
   is pending, the older request is replaced instead of queuing behind it.
-- **Edits restart from cached frames.** The viewed image keeps its decoded
-  mosaic and one more frame at the input of the stage you last edited: after
-  hot pixel repair when you edit white balance or highlights, after highlight
-  reconstruction when you edit the demosaic or gamut. Each cached frame is
-  keyed on the file (path, length, modification time) and on every setting of
-  the stages before it, so an edit to an earlier stage falls back to an
-  earlier frame or the file; the result is bit-identical either way. White
-  balance feeds highlight reconstruction, so a white balance edit still runs
-  reconstruction and demosaic. After a preview the worker, once idle, decodes
-  the previous and next images in the queue; after a step to another image it
-  also develops them, and the image left behind stays finished, so stepping
-  shows a finished image. Editing settings keeps this to the decode, because a
-  develop cannot be stopped during highlight reconstruction and the next edit
-  would wait behind it. Prefetching uses free memory only and never runs
-  during an export. Cached frames are charged to the shared memory budget and
-  evicted, finished images first, whenever a preview or export needs their
-  room.
+- **Edits restart from cached frames.** The viewed image keeps a frame at
+  each stage it passes: decoded, after hot pixel repair, after highlight
+  reconstruction, and, on the CPU backend, after interpolation and before the
+  lowpass/sharpen filter. RHI also keeps its solve apart from neutralize, so
+  neutralize runs alone. A frame is reused only while the file and every
+  setting of the stages before it are unchanged; the result is bit-identical
+  either way. White balance counts as a colour edit, unless the highlight
+  method reads it (RHI with neutralize on, or gainmatch), when it reruns that
+  method's use of it. Frames share storage until a stage writes one. The image
+  shown before the current one stays finished, so toggling a setting back is
+  immediate. After a preview the worker, once idle, decodes the previous and
+  next images in the queue; after a step to another image it also develops
+  them, and the image left behind stays finished, so stepping shows a finished
+  image. Editing settings keeps this to the decode, because a develop cannot be
+  stopped during highlight reconstruction and the next edit would wait behind
+  it. Prefetching uses free memory only and never runs during an export. Cached
+  frames are charged to the shared memory budget and evicted, finished images
+  first, whenever a preview or export needs their room.
+- **Colour edits show at once.** White balance and gamut are one matrix, the
+  last linear step of a develop, and the viewer's pyramid is filtered in linear
+  light. So while such an edit develops, the viewer's shader applies the matrix
+  from the shown colour to the new one, and the develop replaces it when it
+  finishes. Without a highlight method that reads white balance, the two match
+  up to rounding. This is display only: exports never see it.
 - **Display is separate.** Exposure, gamma and channel view only redraw the
   float image already held; they never re-run development. Display textures are
   tiled, uploaded on demand and capped at 384 MiB of the display GPU.

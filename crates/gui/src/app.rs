@@ -986,6 +986,7 @@ impl VKrawApp {
         viewer.settings_error = problem;
         viewer.batch_active = batch;
         viewer.processing_key = effective.as_ref().map(|e| e.processing_key());
+        viewer.correction = effective.as_ref().and_then(|e| viewer.state.correction(e));
         viewer.mode_label = match self.settings.cfa() {
             Some(mode) => format!("CFA mosaic, level {}", mode.number()),
             None => "Developed".into(),

@@ -1,4 +1,6 @@
-// Float image presentation: exposure, optional tonescale, clamp, gamma per channel;
+// Float image presentation: a colour correction while a white balance or gamut
+// edit develops (vkraw_app::live_color), exposure, optional tonescale, clamp,
+// gamma per channel;
 // or, with a movie LUT, exposure, the colorspace curve table and the 3D LUT before
 // the clamp and gamma (vkraw_app::display::Display::encode_lut).
 // Tiles hold scene-linear RGB with a one-texel apron; alpha 0 marks a
@@ -13,9 +15,14 @@ struct Display {
     // Bit 0: the target sRGB-encodes on write, so emit the sRGB EOTF of D.
     // Bit 1: enable the preview tonescale.
     // Bit 2: encode through the curve table and the LUT instead.
+    // Bit 3: apply the correction.
     flags: u32,
     lut_min: vec4<f32>,
     lut_scale: vec4<f32>,
+    // The correction's rows.
+    correction_r: vec4<f32>,
+    correction_g: vec4<f32>,
+    correction_b: vec4<f32>,
     // Entries per LUT axis.
     lut_size: u32,
 };
@@ -125,6 +132,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let cell = (u32(in.position.x / 4.0) + u32(in.position.y / 4.0)) % 2u;
         rgb = select(vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 0.0, 1.0), cell == 0u);
         return vec4<f32>(rgb, 1.0);
+    }
+    if ((display.flags & 8u) != 0u) {
+        rgb = vec3<f32>(
+            dot(display.correction_r.xyz, rgb),
+            dot(display.correction_g.xyz, rgb),
+            dot(display.correction_b.xyz, rgb),
+        );
     }
     if (display.channels == 1u) {
         rgb = vec3<f32>(rgb.r);

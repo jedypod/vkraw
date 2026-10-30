@@ -10,7 +10,7 @@
 //! from the compute device.
 use eframe::egui;
 use std::collections::HashMap;
-use vkraw_app::{display::Display, view::ViewImage};
+use vkraw_app::{display::Display, live_color::Correction, view::ViewImage};
 use vkraw_core::prores::encode::Transform;
 use wgpu::util::DeviceExt;
 
@@ -30,6 +30,7 @@ struct Uniforms {
     flags: u32,
     lut_min: [f32; 4],
     lut_scale: [f32; 4],
+    correction: [[f32; 4]; 3],
     lut_size: u32,
     _padding: [u32; 3],
 }
@@ -240,6 +241,8 @@ pub struct Frame<'a> {
     pub quads: &'a [Quad],
     pub display: Display,
     pub lut: Option<&'a ViewerLut>,
+    /// Applied to `view`'s samples while a colour edit develops.
+    pub correction: Option<Correction>,
 }
 /// Pipeline, uniforms and the tile cache; lives in egui's callback resources.
 pub struct ImageRenderer {
@@ -247,7 +250,7 @@ pub struct ImageRenderer {
     tile_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     /// The display settings and LUT `uniforms` holds.
-    uniforms_for: Option<(Display, Option<u64>)>,
+    uniforms_for: Option<(Display, Option<u64>, Option<Correction>)>,
     uniform_group: wgpu::BindGroup,
     lut_layout: wgpu::BindGroupLayout,
     /// The curve table and LUT, or placeholders without a LUT.
@@ -363,6 +366,7 @@ impl ImageRenderer {
                 flags: 0,
                 lut_min: [0.; 4],
                 lut_scale: [1.; 4],
+                correction: [[0.; 4]; 3],
                 lut_size: 2,
                 _padding: [0; 3],
             }),
@@ -472,6 +476,7 @@ impl ImageRenderer {
             quads,
             display,
             lut,
+            correction,
         } = frame;
         self.frame += 1;
         let switched = self.image != Some(image_id);
@@ -494,7 +499,7 @@ impl ImageRenderer {
             self.lut_group = lut_group(device, resources, &self.lut_layout);
             self.lut_for = lut_id;
         }
-        if self.uniforms_for != Some((display, lut_id)) {
+        if self.uniforms_for != Some((display, lut_id, correction)) {
             let cube = lut.and_then(|l| l.transform.cube.as_ref());
             let (lut_min, lut_scale, lut_size) = cube.map_or(([0.; 3], [1.; 3], 2), |c| {
                 (c.domain().0, c.scale(), c.size() as u32)
@@ -511,14 +516,19 @@ impl ImageRenderer {
                     scale: display.scale(),
                     inv_gamma: 1. / display.gamma,
                     channels: display.channels.index(),
-                    flags: u32::from(self.srgb_target) | flags,
+                    flags: u32::from(self.srgb_target)
+                        | flags
+                        | u32::from(correction.is_some()) << 3,
                     lut_min: [lut_min[0], lut_min[1], lut_min[2], 0.],
                     lut_scale: [lut_scale[0], lut_scale[1], lut_scale[2], 0.],
+                    correction: correction
+                        .map_or([[0.; 3]; 3], |c| c.0)
+                        .map(|[r, g, b]| [r, g, b, 0.]),
                     lut_size,
                     _padding: [0; 3],
                 }),
             );
-            self.uniforms_for = Some((display, lut_id));
+            self.uniforms_for = Some((display, lut_id, correction));
         }
         // The coarsest level is a single tile; keep it resident as fallback.
         let top = (image_id, view.levels.len() - 1, 0, 0);
@@ -647,6 +657,7 @@ pub struct ImageCallback {
     pub quads: Vec<Quad>,
     pub display: Display,
     pub lut: Option<std::sync::Arc<ViewerLut>>,
+    pub correction: Option<Correction>,
 }
 impl egui_wgpu::CallbackTrait for ImageCallback {
     fn prepare(
@@ -669,6 +680,7 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
                     quads: &self.quads,
                     display: self.display,
                     lut: self.lut.as_deref(),
+                    correction: self.correction,
                 },
             );
         }
@@ -796,9 +808,69 @@ mod tests {
                 quads: &quads,
                 display,
                 lut,
+                correction: None,
             },
         );
         read_prepared(device, queue, format, &renderer, size)
+    }
+    /// The correction reaches the pixels before the channel view and exposure,
+    /// and is dropped once the develop arrives.
+    #[test]
+    fn a_colour_correction_applies_to_the_linear_samples() {
+        let Some((device, queue, _)) = device() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let view = view(2, 2, |_, _| 0.25);
+        let size = [2, 2];
+        let placement = Placement {
+            origin: [0., 0.],
+            zoom: 1.,
+        };
+        let display = Display {
+            exposure: 1.,
+            gamma: 1.,
+            tonescale: false,
+            ..Default::default()
+        };
+        let quads = layout(&view, placement, [0., 0., 2., 2.]);
+        let mut renderer = ImageRenderer::new(&device, format);
+        let mut draw = |correction| {
+            renderer.prepare(
+                &device,
+                &queue,
+                Frame {
+                    screen: size,
+                    view: &view,
+                    image_id: 1,
+                    comparison_image: None,
+                    quads: &quads,
+                    display,
+                    lut: None,
+                    correction,
+                },
+            );
+            read_prepared(&device, &queue, format, &renderer, size)[0]
+        };
+        let close = |pixel: [u8; 4], expected: [f32; 3]| {
+            for c in 0..3 {
+                let target = expected[c] * 255.;
+                assert!(
+                    (f32::from(pixel[c]) - target).abs() <= 1.,
+                    "{pixel:?} {expected:?}"
+                );
+            }
+        };
+        // 0.25 one stop up is 0.5.
+        let plain = draw(None);
+        close(plain, [0.5; 3]);
+        let corrected = draw(Some(Correction([
+            [1.5, 0., 0.],
+            [0., 0.5, 0.],
+            [0.25, 0., 0.25],
+        ])));
+        close(corrected, [0.75, 0.25, 0.25]);
+        assert_eq!(draw(None)[..3], plain[..3]);
     }
     /// Read the currently prepared renderer without creating a new tile cache.
     fn read_prepared(
@@ -919,6 +991,7 @@ mod tests {
                     quads: &quads,
                     display,
                     lut: None,
+                    correction: None,
                 },
             );
         };
@@ -984,6 +1057,7 @@ mod tests {
                 quads: &quads,
                 display,
                 lut: None,
+                correction: None,
             },
         );
         assert!(renderer.pending);

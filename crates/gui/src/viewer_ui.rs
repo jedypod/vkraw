@@ -6,6 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 use vkraw_app::{
     coordinator::{FrameTimings, PreviewImage},
     display::{self, Channels},
+    live_color::Correction,
     persist::Geometry,
     queue::FrameId,
     sequence::Sequence,
@@ -47,6 +48,8 @@ pub fn id() -> ViewportId {
 struct Snapshot {
     image: Arc<PreviewImage>,
     target: ViewTarget,
+    /// The live colour on screen when it was taken.
+    correction: Option<Correction>,
     showing: bool,
     /// Shown because T is held; released when T is no longer down.
     held: bool,
@@ -62,6 +65,9 @@ pub struct ViewerShared {
     /// Image coordinate at the centre of the view.
     pub center: [f32; 2],
     pub processing_key: Option<u64>,
+    /// Shows the image in the current colour settings until its develop
+    /// arrives ([`vkraw_app::live_color`]).
+    pub correction: Option<Correction>,
     pub settings_error: Option<String>,
     pub batch_active: bool,
     pub mode_label: String,
@@ -132,6 +138,7 @@ impl ViewerShared {
             zoom: 1.,
             center: [0., 0.],
             processing_key: None,
+            correction: None,
             settings_error: None,
             batch_active: false,
             mode_label: String::new(),
@@ -181,6 +188,7 @@ impl ViewerShared {
             self.snapshot = Some(Snapshot {
                 image: image.clone(),
                 target: target.clone(),
+                correction: self.correction,
                 showing: false,
                 held: false,
             });
@@ -934,7 +942,7 @@ fn timing_summary(t: &FrameTimings, start: Option<Boundary>) -> String {
     let highlight = t.highlight.map_or(String::new(), |h| {
         format!(
             " · highlight {}",
-            stage(h, start == Some(Boundary::Highlighted))
+            stage(h, start >= Some(Boundary::Highlighted))
         )
     });
     format!(
@@ -1038,6 +1046,10 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             }
             Presentation::Image { .. } => s.state.image().cloned().unwrap(),
         }
+    };
+    let correction = match s.showing_snapshot() {
+        Some(snapshot) => snapshot.correction,
+        None => s.correction,
     };
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
@@ -1188,6 +1200,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             quads,
             display: s.state.display,
             lut: s.lut.clone(),
+            correction,
         },
     ));
     if let Some(render) = &s.render_state
@@ -1220,6 +1233,9 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
                     stage_label(s.state.stage().map(|(stage, _)| stage), s.batch_active)
                 ))
             }
+            Presentation::Image { .. } if correction.is_some() => {
+                Some("Live colour — updating".to_owned())
+            }
             Presentation::Image { updating: true, .. } => {
                 Some("Updating — previous settings".to_owned())
             }
@@ -1248,12 +1264,13 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             && y >= 0.
             && let Some(i) = view.inspect(x as usize, y as usize)
         {
+            let rgb = correction.map_or(i.rgb, |c| c.apply(i.rgb));
             let site = i.site.map_or(String::new(), |c| {
                 format!(" · CFA site {}", ["R", "G", "B"][c])
             });
             let text = format!(
                 "x {} y {} (sensor {}, {}){site}\n{:>12.6} {:>12.6} {:>12.6}",
-                i.x, i.y, i.source_x, i.source_y, i.rgb[0], i.rgb[1], i.rgb[2],
+                i.x, i.y, i.source_x, i.source_y, rgb[0], rgb[1], rgb[2],
             );
             let galley = painter.layout_no_wrap(text, egui::FontId::monospace(12.), Color32::WHITE);
             let at = egui::pos2(rect.left() + 10., rect.bottom() - galley.size().y - 18.);
@@ -1301,6 +1318,14 @@ mod tests {
         );
         assert_eq!(
             timing_summary(&timings(Some(0)), Some(Boundary::Highlighted)),
+            "decode cached · demosaic 400 ms · highlight cached · total 750 ms"
+        );
+    }
+
+    #[test]
+    fn a_preview_past_the_highlight_stage_reports_it_cached() {
+        assert_eq!(
+            timing_summary(&timings(Some(0)), Some(Boundary::Demosaiced)),
             "decode cached · demosaic 400 ms · highlight cached · total 750 ms"
         );
     }
