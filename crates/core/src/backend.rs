@@ -210,6 +210,11 @@ pub trait DemosaicAlgorithm: Send + Sync {
     fn post_filter(&self) -> Option<crate::postfilter::PostFilter> {
         None
     }
+    /// This instance without the post-filter [`Self::post_filter`] names,
+    /// for a preview that keeps the interpolation apart from the filter.
+    fn unfiltered(&self) -> Option<&Algorithm> {
+        None
+    }
     /// The algorithm's single declaration of halo, scratch and device layout.
     fn descriptor(&self) -> Descriptor;
     fn run_cpu(&self, input: &CfaImage<Interpolation>) -> Result<RgbImage<Interpolation>>;

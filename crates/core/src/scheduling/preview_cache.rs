@@ -5,20 +5,23 @@
 //! clip index, file length and modification time) and on a cumulative hash of
 //! the settings of every stage up to that boundary ([`StageKeys`]), so a frame
 //! is served only to a request that would have produced the same data. The
-//! viewed image keeps a [`Boundary::Decoded`] anchor and one movable slot at a
-//! deeper boundary; neighbours keep an anchor only, and may also hold a
-//! finished preview ([`Boundary::Developed`]). Entries are charged against the
-//! shared admission budget as retained bytes and are evicted, finished previews
+//! viewed image keeps every boundary it passes and the finished preview shown
+//! before the current one, for going back to it; neighbours keep their
+//! [`Boundary::Decoded`] anchor and may hold a finished preview
+//! ([`Boundary::Developed`]). Entries share storage with the frame in progress
+//! until one is written, but each is charged in full against the shared
+//! admission budget as retained bytes. They are evicted, finished previews
 //! first, before an admission would wait or fail.
 use super::{Budget, Lease, Retention, Share, State};
 use crate::{
-    develop::Reconstructed,
+    develop::{Reconstructed, Solved},
+    image::{Interpolation, RgbImage},
     raw,
     source::{FrameSource, Identity},
 };
 use std::{
     any::Any,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, atomic::AtomicBool},
 };
 
@@ -28,10 +31,16 @@ pub enum Boundary {
     /// Read and decoded, with file-only preparation (normalization,
     /// orientation); before hot pixel repair.
     Decoded,
-    /// After sensor cleanup (hot pixels); before clipping analysis.
+    /// After sensor cleanup (hot pixels); before clipping analysis. Kept
+    /// only when cleanup ran: otherwise the anchor is the same frame.
     Sensor,
+    /// After the solve of a highlight method that splits it from its colour
+    /// stage ([`crate::highlight::HighlightReconstruction::solve_cfa`]).
+    Solved,
     /// After highlight reconstruction: the demosaic input.
     Highlighted,
+    /// Interpolated, before the post-filter. Host develops only.
+    Demosaiced,
     /// A finished preview: no stage runs.
     Developed,
 }
@@ -43,7 +52,9 @@ pub enum Boundary {
 pub struct StageKeys {
     pub decoded: u64,
     pub sensor: u64,
+    pub solved: u64,
     pub highlighted: u64,
+    pub demosaiced: u64,
     pub developed: u64,
 }
 impl StageKeys {
@@ -51,19 +62,21 @@ impl StageKeys {
         match boundary {
             Boundary::Decoded => self.decoded,
             Boundary::Sensor => self.sensor,
+            Boundary::Solved => self.solved,
             Boundary::Highlighted => self.highlighted,
+            Boundary::Demosaiced => self.demosaiced,
             Boundary::Developed => self.developed,
         }
     }
 }
 
-/// How a preview uses the cache: the keys of its settings, and the boundary
-/// whose frame it keeps for the next edit (the input of the stage last
-/// edited). [`Boundary::Decoded`] keeps the anchor alone.
+/// How a preview uses the cache: the keys of its settings, and whether it
+/// keeps the frames it passes for the next edit. Otherwise it keeps the anchor
+/// alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CacheUse {
     pub keys: StageKeys,
-    pub keep: Boundary,
+    pub retain: bool,
 }
 
 /// How an image is used, which orders eviction: neighbours go first.
@@ -73,20 +86,34 @@ enum Role {
     Viewed,
 }
 
+/// What a boundary holds besides the mosaic, to resume from it.
+#[derive(Clone)]
+pub(crate) enum Resume {
+    /// [`Boundary::Decoded`] and [`Boundary::Sensor`].
+    Frame,
+    Solved(Solved),
+    Highlighted(Reconstructed),
+    Demosaiced(Reconstructed, RgbImage<Interpolation>),
+}
+
 pub(crate) struct Entry {
     pub boundary: Boundary,
     pub key: u64,
     pub frame: raw::Decoded,
-    /// The highlight stage's measurements, for a [`Boundary::Highlighted`]
-    /// frame.
-    pub reconstructed: Option<Reconstructed>,
+    pub resume: Resume,
 }
 impl Entry {
     fn bytes(&self) -> usize {
-        match &self.frame {
+        let frame = match &self.frame {
             raw::Decoded::Cfa(f) => std::mem::size_of_val(f.mosaic.samples()),
             raw::Decoded::Rgb(f) => f.rgb.size().pixels() * 3 * std::mem::size_of::<f32>(),
-        }
+        };
+        frame
+            + match &self.resume {
+                Resume::Solved(solved) => solved.bytes(),
+                Resume::Demosaiced(_, rgb) => rgb.size().pixels() * 3 * std::mem::size_of::<f32>(),
+                Resume::Frame | Resume::Highlighted(_) => 0,
+            }
     }
 }
 
@@ -100,15 +127,15 @@ struct Developed {
 struct Image {
     identity: Identity,
     role: Role,
-    anchor: Option<Entry>,
-    slot: Option<Entry>,
+    /// Frames by boundary, every one valid for the last request's keys.
+    frames: BTreeMap<Boundary, Entry>,
     developed: Option<Developed>,
 }
 
 /// Entries taken out under the cache lock, released after it.
 #[derive(Default)]
 struct Dropped {
-    entries: Vec<Option<Entry>>,
+    entries: Vec<Entry>,
     developed: Vec<Option<Developed>>,
 }
 
@@ -121,7 +148,7 @@ pub(crate) struct Cache {
 pub(crate) struct Hit {
     pub boundary: Boundary,
     pub frame: raw::Decoded,
-    pub reconstructed: Option<Reconstructed>,
+    pub resume: Resume,
 }
 
 impl Budget {
@@ -142,14 +169,12 @@ impl Budget {
         }
         fits
     }
-    fn drop_entry(&self, entry: Option<Entry>) {
-        if let Some(entry) = entry {
-            let bytes = entry.bytes();
-            let mut s = self.state.lock().unwrap();
-            self.uncharge_cached(&mut s, bytes);
-            drop(s);
-            drop(entry);
-        }
+    fn drop_entry(&self, entry: Entry) {
+        let bytes = entry.bytes();
+        let mut s = self.state.lock().unwrap();
+        self.uncharge_cached(&mut s, bytes);
+        drop(s);
+        drop(entry);
     }
     fn drop_developed(&self, developed: Option<Developed>) {
         if let Some(developed) = developed {
@@ -167,8 +192,9 @@ impl Budget {
             self.drop_developed(developed);
         }
     }
-    /// Keep entries for `viewed` and `neighbours` only; neighbours keep their
-    /// anchor, and only a finished preview matching `developed` survives.
+    /// Keep entries for `viewed` and `neighbours` only. Neighbours keep their
+    /// anchor, and a finished preview only when it matches `developed`; the
+    /// viewed image keeps its finished preview, which is one to go back to.
     pub(crate) fn cache_focus(
         &self,
         viewed: &FrameSource,
@@ -178,7 +204,7 @@ impl Budget {
         let mut cache = self.cache.lock().unwrap();
         let mut dropped = Dropped::default();
         cache.images.retain(|source, image| {
-            if image.developed.as_ref().is_some_and(|d| d.key != developed) {
+            if source != viewed && image.developed.as_ref().is_some_and(|d| d.key != developed) {
                 dropped.developed.push(image.developed.take());
             }
             if source == viewed {
@@ -186,11 +212,16 @@ impl Budget {
                 true
             } else if neighbours.contains(source) {
                 image.role = Role::Neighbour;
-                dropped.entries.push(image.slot.take());
+                let anchor = image.frames.remove(&Boundary::Decoded);
+                dropped
+                    .entries
+                    .extend(std::mem::take(&mut image.frames).into_values());
+                image.frames.extend(anchor.map(|e| (e.boundary, e)));
                 true
             } else {
-                dropped.entries.push(image.anchor.take());
-                dropped.entries.push(image.slot.take());
+                dropped
+                    .entries
+                    .extend(std::mem::take(&mut image.frames).into_values());
                 dropped.developed.push(image.developed.take());
                 false
             }
@@ -210,20 +241,21 @@ impl Budget {
     ) -> Option<&'a mut Image> {
         let image = cache.images.get_mut(source)?;
         let moved = image.identity != identity;
-        for place in [&mut image.anchor, &mut image.slot] {
-            let stale = place
+        let stale: Vec<_> = image
+            .frames
+            .values()
+            .filter(|e| moved || keys.is_some_and(|k| e.key != k.at(e.boundary)))
+            .map(|e| e.boundary)
+            .collect();
+        for boundary in stale {
+            dropped.entries.extend(image.frames.remove(&boundary));
+        }
+        let stale = image.role == Role::Neighbour
+            && image
+                .developed
                 .as_ref()
                 .zip(keys)
-                .is_some_and(|(e, k)| e.key != k.at(e.boundary));
-            if moved || stale {
-                dropped.entries.push(place.take());
-            }
-        }
-        let stale = image
-            .developed
-            .as_ref()
-            .zip(keys)
-            .is_some_and(|(d, k)| d.key != k.developed);
+                .is_some_and(|(d, k)| d.key != k.developed);
         if moved || stale {
             dropped.developed.push(image.developed.take());
         }
@@ -247,8 +279,7 @@ impl Budget {
                 Image {
                     identity,
                     role: Role::Neighbour,
-                    anchor: None,
-                    slot: None,
+                    frames: BTreeMap::new(),
                     developed: None,
                 },
             );
@@ -264,9 +295,8 @@ impl Budget {
         drop(cache);
         self.release(dropped);
     }
-    /// The deepest frame valid for `keys`. A slot shallower than `keep` is
-    /// moved out, since the request replaces it on the way; other entries
-    /// stay and the request works on a copy.
+    /// The deepest frame valid for `keys`, sharing its storage with the
+    /// cache until the request writes it.
     pub(crate) fn cache_take(
         &self,
         source: &FrameSource,
@@ -282,33 +312,15 @@ impl Budget {
             Some(&cache_use.keys),
             &mut dropped,
         );
-        let mut moved = 0;
         let hit = image.and_then(|image| {
-            if image
-                .slot
-                .as_ref()
-                .is_some_and(|e| e.boundary < cache_use.keep)
-            {
-                let entry = image.slot.take()?;
-                moved = entry.bytes();
-                return Some(Hit {
-                    boundary: entry.boundary,
-                    frame: entry.frame,
-                    reconstructed: entry.reconstructed,
-                });
-            }
-            let entry = image.slot.as_ref().or(image.anchor.as_ref())?;
+            let entry = image.frames.values().next_back()?;
             Some(Hit {
                 boundary: entry.boundary,
                 frame: entry.frame.clone(),
-                reconstructed: entry.reconstructed.clone(),
+                resume: entry.resume.clone(),
             })
         });
         drop(cache);
-        if moved > 0 {
-            let mut s = self.state.lock().unwrap();
-            self.uncharge_cached(&mut s, moved);
-        }
         self.release(dropped);
         hit
     }
@@ -321,13 +333,16 @@ impl Budget {
     ) -> bool {
         let cache = self.cache.lock().unwrap();
         cache.images.get(source).is_some_and(|image| {
-            image.identity == identity && image.anchor.as_ref().is_some_and(|e| e.key == key)
+            image.identity == identity
+                && image
+                    .frames
+                    .get(&Boundary::Decoded)
+                    .is_some_and(|e| e.key == key)
         })
     }
-    /// Keep `entry` as the image's anchor (a [`Boundary::Decoded`] frame) or
-    /// its slot, replacing the one there, when its bytes fit under the
-    /// ceiling without waiting. A new image starts as a neighbour unless
-    /// `viewed`. Returns whether it was kept.
+    /// Keep `entry`, replacing the frame at its boundary, when its bytes fit
+    /// under the ceiling without waiting. A new image starts as a neighbour
+    /// unless `viewed`. Returns whether it was kept.
     pub(crate) fn cache_insert(
         &self,
         source: &FrameSource,
@@ -346,19 +361,14 @@ impl Budget {
         if entry.boundary != Boundary::Decoded && image.role == Role::Neighbour {
             return false;
         }
-        let place = if entry.boundary == Boundary::Decoded {
-            &mut image.anchor
-        } else {
-            &mut image.slot
-        };
-        let previous = place.take();
+        let previous = image.frames.remove(&entry.boundary);
         let mut s = self.state.lock().unwrap();
         if let Some(previous) = &previous {
             self.uncharge_cached(&mut s, previous.bytes());
         }
         let kept = self.charge_cached(&mut s, bytes);
         if kept {
-            *place = Some(entry);
+            image.frames.insert(entry.boundary, entry);
         }
         drop(s);
         drop(cache);
@@ -436,9 +446,16 @@ impl Budget {
         Some((value, Retention { lease }))
     }
     /// Drop one entry to make room: a finished preview, then a neighbour's
-    /// frame, then the viewed image's slot and anchor. Returns false when the
-    /// cache is empty.
+    /// frame, then the viewed image's frames, the largest and cheapest to
+    /// rebuild first. Returns false when the cache is empty.
     pub(crate) fn cache_evict(&self) -> bool {
+        const VIEWED_ORDER: [Boundary; 5] = [
+            Boundary::Demosaiced,
+            Boundary::Sensor,
+            Boundary::Solved,
+            Boundary::Highlighted,
+            Boundary::Decoded,
+        ];
         let mut cache = self.cache.lock().unwrap();
         let developed = cache.images.values_mut().find_map(|i| i.developed.take());
         if developed.is_some() {
@@ -447,25 +464,23 @@ impl Budget {
             return true;
         }
         let images = &mut cache.images;
-        let pick = |role: Role, slot: bool, images: &mut HashMap<FrameSource, Image>| {
-            images.values_mut().find_map(|image| {
-                let place = if slot {
-                    &mut image.slot
-                } else {
-                    &mut image.anchor
-                };
-                (image.role == role && place.is_some())
-                    .then(|| place.take())
-                    .flatten()
+        let neighbour = images
+            .values_mut()
+            .filter(|image| image.role == Role::Neighbour)
+            .find_map(|image| image.frames.pop_last().map(|(_, e)| e));
+        let entry = neighbour.or_else(|| {
+            VIEWED_ORDER.into_iter().find_map(|boundary| {
+                images
+                    .values_mut()
+                    .filter(|image| image.role == Role::Viewed)
+                    .find_map(|image| image.frames.remove(&boundary))
             })
-        };
-        let entry = pick(Role::Neighbour, false, images)
-            .or_else(|| pick(Role::Neighbour, true, images))
-            .or_else(|| pick(Role::Viewed, true, images))
-            .or_else(|| pick(Role::Viewed, false, images));
+        });
         drop(cache);
         let evicted = entry.is_some();
-        self.drop_entry(entry);
+        if let Some(entry) = entry {
+            self.drop_entry(entry);
+        }
         evicted
     }
     pub(crate) fn cached_bytes(&self) -> usize {

@@ -2,15 +2,16 @@
 //! Reservations live until output completion, covering queued frames as well.
 mod planning;
 mod preview_cache;
+use preview_cache::Resume;
 pub use preview_cache::{Boundary, CacheUse, StageKeys};
 
 use crate::{
     backend::{ComputeBackend, CpuBackend},
     develop::{self, DevelopOptions},
     encoding::{self, ExrSettings},
-    image::Size,
+    image::{Interpolation, RgbImage, Size},
     memory::{MemoryPolicy, format_bytes},
-    raw,
+    raw::{self, RawFrame},
     source::{self, FrameSource, Identity},
     tiling::MemoryLimitedBackend,
 };
@@ -939,24 +940,39 @@ struct DecodedFrame {
 /// development.
 enum Prepared {
     Cfa(develop::PreparedHighlights),
+    /// A cached frame after a highlight method's solve.
+    Solved(develop::Solved),
     /// A cached frame whose highlight stage has run.
     Reconstructed(develop::Reconstructed),
+    /// A cached frame's interpolation, before the post-filter.
+    Demosaiced(develop::Reconstructed, RgbImage<Interpolation>),
     Rgb(develop::PreparedRgb),
 }
 impl Prepared {
     fn time(&self) -> Duration {
         match self {
             Self::Cfa(h) => h.time(),
-            Self::Reconstructed(_) => Duration::ZERO,
+            Self::Solved(_) | Self::Reconstructed(_) | Self::Demosaiced(..) => Duration::ZERO,
             Self::Rgb(h) => h.time(),
         }
     }
 }
-/// A preview's frame to cache after highlight reconstruction.
+/// Where a preview keeps the frames it passes during development.
 struct Keep {
     source: FrameSource,
     identity: Identity,
-    key: u64,
+    keys: StageKeys,
+}
+impl Keep {
+    fn store(&self, budget: &Budget, boundary: Boundary, frame: &RawFrame, resume: Resume) {
+        let entry = preview_cache::Entry {
+            boundary,
+            key: self.keys.at(boundary),
+            frame: raw::Decoded::Cfa(frame.clone()),
+            resume,
+        };
+        budget.cache_insert(&self.source, self.identity, true, entry);
+    }
 }
 /// `keys` with the backend's identity in the boundaries it runs: highlight
 /// reconstruction solves on the backend, and so does everything after it.
@@ -968,7 +984,9 @@ pub fn backend_keys(keys: StageKeys, backend: &dyn ComputeBackend) -> StageKeys 
         hasher.finish()
     };
     StageKeys {
+        solved: mix(keys.solved),
         highlighted: mix(keys.highlighted),
+        demosaiced: mix(keys.demosaiced),
         developed: mix(keys.developed),
         ..keys
     }
@@ -1036,8 +1054,8 @@ fn decode_frame(
     let pool = shared.pool();
     let hit = cache.and_then(|(c, identity)| budget.cache_take(input, identity, &c));
     let start_at = hit.as_ref().map(|h| h.boundary);
-    let (mut frame, reconstructed) = match hit {
-        Some(hit) => (hit.frame, hit.reconstructed),
+    let (mut frame, resume) = match hit {
+        Some(hit) => (hit.frame, hit.resume),
         None => {
             let frame = pool.install(|| {
                 source::decode(
@@ -1050,20 +1068,20 @@ fn decode_frame(
                     options.orient,
                 )
             })?;
-            (frame, None)
+            (frame, Resume::Frame)
         }
     };
-    // Keep a copy of `frame` at `boundary` when this preview passes it.
+    // Keep `frame` at `boundary` when this preview passes it.
     let keep = |boundary: Boundary, frame: &raw::Decoded| {
         if let Some((c, identity)) = &cache
             && start_at < Some(boundary)
-            && (boundary == Boundary::Decoded || boundary == c.keep)
+            && (boundary == Boundary::Decoded || c.retain)
         {
             let entry = preview_cache::Entry {
                 boundary,
                 key: c.keys.at(boundary),
                 frame: frame.clone(),
-                reconstructed: None,
+                resume: Resume::Frame,
             };
             budget.cache_insert(input, *identity, true, entry);
         }
@@ -1073,19 +1091,29 @@ fn decode_frame(
         if start_at < Some(Boundary::Sensor) {
             develop::prepare_sensor(cfa, options, Some(&pool))?;
         }
-        keep(Boundary::Sensor, &frame);
+        if options.hot_pixels.is_some() && options.cfa != Some(develop::CfaMode::Raw) {
+            keep(Boundary::Sensor, &frame);
+        }
     }
     let (highlights, resources) = match &mut frame {
         raw::Decoded::Cfa(frame) => {
-            let (highlights, clipping) = match reconstructed {
-                Some(r) => {
-                    let clipping = r.clipping();
-                    (Prepared::Reconstructed(r.reused()), clipping)
-                }
-                None => {
+            let (highlights, clipping) = match resume {
+                Resume::Frame => {
                     let h = pool.install(|| develop::prepare_highlights(frame, options))?;
                     let clipping = h.clipping;
                     (Prepared::Cfa(h), clipping)
+                }
+                Resume::Solved(s) => {
+                    let clipping = s.clipping();
+                    (Prepared::Solved(s.reused()), clipping)
+                }
+                Resume::Highlighted(r) => {
+                    let clipping = r.clipping();
+                    (Prepared::Reconstructed(r.reused()), clipping)
+                }
+                Resume::Demosaiced(r, rgb) => {
+                    let clipping = r.clipping();
+                    (Prepared::Demosaiced(r.reused(), rgb), clipping)
                 }
             };
             let resources = plan.after_decode_raw(frame, clipping, lease.share.total(), backend)?;
@@ -1101,15 +1129,11 @@ fn decode_frame(
     // Reservation waits are queueing, not RAW decode work.
     let decode_time = start.elapsed() - highlights.time();
     let keep = cache
-        .filter(|(c, _)| {
-            c.keep == Boundary::Highlighted
-                && start_at < Some(Boundary::Highlighted)
-                && matches!(frame, raw::Decoded::Cfa(_))
-        })
+        .filter(|(c, _)| c.retain && matches!(frame, raw::Decoded::Cfa(_)))
         .map(|(c, identity)| Keep {
             source: input.clone(),
             identity,
-            key: c.keys.highlighted,
+            keys: c.keys,
         });
     if let Some(target) = &resources.reservation_target {
         lease.resize_decoded(target.total_bytes, target.shared_workspace_bytes, || {
@@ -1184,36 +1208,36 @@ fn develop_frame(
         transfer: options.cfa.is_none().then_some(transfer),
     };
     let developed = shared.pool().install(|| match (frame, highlights) {
-        (raw::Decoded::Cfa(mut frame), Prepared::Cfa(highlights)) => {
+        // Every export and any frame that keeps nothing.
+        (raw::Decoded::Cfa(mut frame), Prepared::Cfa(highlights)) if keep.is_none() => {
             let reconstructed =
                 develop::reconstruct_highlights(&mut frame, options, &limited, highlights)?;
             ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
-            if let Some(keep) = keep {
-                let entry = preview_cache::Entry {
-                    boundary: Boundary::Highlighted,
-                    key: keep.key,
-                    frame: raw::Decoded::Cfa(frame.clone()),
-                    reconstructed: Some(reconstructed.clone()),
-                };
-                budget.cache_insert(&keep.source, keep.identity, true, entry);
-            }
             develop::develop_reconstructed(
                 frame,
                 options,
                 &limited,
                 resources.settings.sample_type,
                 reconstructed,
+                None,
             )
         }
-        (raw::Decoded::Cfa(frame), Prepared::Reconstructed(reconstructed)) => {
-            develop::develop_reconstructed(
-                frame,
-                options,
-                &limited,
-                resources.settings.sample_type,
-                reconstructed,
-            )
-        }
+        (
+            raw::Decoded::Cfa(frame),
+            prepared @ (Prepared::Cfa(_)
+            | Prepared::Solved(_)
+            | Prepared::Reconstructed(_)
+            | Prepared::Demosaiced(..)),
+        ) => develop_resumed(
+            frame,
+            prepared,
+            keep.as_ref(),
+            options,
+            &limited,
+            budget,
+            resources.settings.sample_type,
+            cancel,
+        ),
         (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
             develop::develop_rgb_prepared(frame, options, &limited, highlights)
         }
@@ -1223,6 +1247,116 @@ fn develop_frame(
         backend.release_workspace()
     });
     developed
+}
+/// A preview's development from `prepared`, keeping the frames it passes.
+#[allow(clippy::too_many_arguments)]
+fn develop_resumed(
+    mut frame: RawFrame,
+    prepared: Prepared,
+    keep: Option<&Keep>,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    budget: &Budget,
+    sample_type: encoding::ExrSampleType,
+    cancel: &AtomicBool,
+) -> Result<develop::DevelopedFrame> {
+    let store = |boundary, frame: &RawFrame, resume| {
+        if let Some(keep) = keep {
+            keep.store(budget, boundary, frame, resume);
+        }
+    };
+    let solved = match prepared {
+        Prepared::Cfa(highlights) => {
+            match develop::solve_highlights(&mut frame, options, backend, &highlights)? {
+                Some(solved) => {
+                    store(Boundary::Solved, &frame, Resume::Solved(solved.clone()));
+                    Ok(solved)
+                }
+                None => Err(highlights),
+            }
+        }
+        Prepared::Solved(solved) => Ok(solved),
+        Prepared::Reconstructed(reconstructed) => {
+            return develop_host(
+                frame,
+                reconstructed,
+                None,
+                keep,
+                options,
+                backend,
+                budget,
+                sample_type,
+            );
+        }
+        Prepared::Demosaiced(reconstructed, rgb) => {
+            return develop_host(
+                frame,
+                reconstructed,
+                Some(rgb),
+                keep,
+                options,
+                backend,
+                budget,
+                sample_type,
+            );
+        }
+        Prepared::Rgb(_) => unreachable!("an RGB frame's highlights prepared for a mosaic"),
+    };
+    let reconstructed = match solved {
+        Ok(solved) => develop::finish_highlights(&mut frame, options, solved)?,
+        Err(highlights) => {
+            develop::reconstruct_highlights(&mut frame, options, backend, highlights)?
+        }
+    };
+    ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
+    store(
+        Boundary::Highlighted,
+        &frame,
+        Resume::Highlighted(reconstructed.clone()),
+    );
+    develop_host(
+        frame,
+        reconstructed,
+        None,
+        keep,
+        options,
+        backend,
+        budget,
+        sample_type,
+    )
+}
+/// [`develop::develop_reconstructed`] on a preview, resuming from or keeping
+/// the interpolation where the backend's route allows it.
+#[allow(clippy::too_many_arguments)]
+fn develop_host(
+    frame: RawFrame,
+    reconstructed: develop::Reconstructed,
+    resume: Option<RgbImage<Interpolation>>,
+    keep: Option<&Keep>,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    budget: &Budget,
+    sample_type: encoding::ExrSampleType,
+) -> Result<develop::DevelopedFrame> {
+    let (kept_frame, kept_stage) = (frame.clone(), reconstructed.clone());
+    let store = |rgb: &RgbImage<Interpolation>| {
+        if let Some(keep) = keep {
+            let resume = Resume::Demosaiced(kept_stage.clone(), rgb.clone());
+            keep.store(budget, Boundary::Demosaiced, &kept_frame, resume);
+        }
+    };
+    let host = match resume {
+        Some(rgb) => develop::HostDemosaic::Resume(rgb),
+        None => develop::HostDemosaic::Keep(&store),
+    };
+    develop::develop_reconstructed(
+        frame,
+        options,
+        backend,
+        sample_type,
+        reconstructed,
+        Some(host),
+    )
 }
 /// A frame developed in memory to float32 scene-linear samples, through the
 /// same admission, decode and development stages as a batch, then converted
@@ -1237,6 +1371,8 @@ pub struct Preview<T> {
     /// The cached boundary the preview started from; None when it read the
     /// file.
     pub start: Option<Boundary>,
+    /// The frame's camera metadata, to compile other colour settings for it.
+    pub camera: raw::CameraMetadata,
 }
 /// One decoder and one encoder thread per frame that may be in flight.
 fn frame_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
@@ -1354,7 +1490,7 @@ pub fn prefetch_develop<T>(
         cancel,
         Some(&CacheUse {
             keys,
-            keep: Boundary::Decoded,
+            retain: false,
         }),
         keep,
         |_| {},
@@ -1403,7 +1539,7 @@ fn develop_at<T>(
             resources,
             highlights,
             start,
-            keep: keep_highlighted,
+            keep: keep_frames,
         } = decoded;
         let mut warnings: Vec<_> = match &frame {
             raw::Decoded::Cfa(cfa) => options.algorithm_fallback(cfa.mosaic.pattern.kind()),
@@ -1411,12 +1547,16 @@ fn develop_at<T>(
         }
         .into_iter()
         .collect();
+        let camera = match &frame {
+            raw::Decoded::Cfa(frame) => frame.metadata.clone(),
+            raw::Decoded::Rgb(frame) => frame.metadata.clone(),
+        };
         let turn = enter_develop(&frame, options, backend, shared, cancel, priority)?;
         let frame = develop_frame(
             turn,
             frame,
             highlights,
-            keep_highlighted,
+            keep_frames,
             &resources,
             options,
             backend,
@@ -1441,6 +1581,7 @@ fn develop_at<T>(
             warnings,
             retention,
             start,
+            camera,
         })
     })
 }
@@ -1487,7 +1628,7 @@ pub fn prefetch_preview(
         boundary: Boundary::Decoded,
         key,
         frame,
-        reconstructed: None,
+        resume: Resume::Frame,
     };
     Ok(budget.cache_insert(input, identity, false, entry))
 }

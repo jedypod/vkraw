@@ -17,6 +17,7 @@ use vkraw_core::{
     highlight, hot_pixels,
     image::{OrientOptions, Size},
     memory::MemoryPolicy,
+    postfilter::{Filtered, PostFilter},
     scheduling::{self, Boundary, CacheUse, Job, ScheduleOptions, SharedResources, StageKeys},
     source::FrameSource,
 };
@@ -37,13 +38,24 @@ struct Edit {
     ignore_orientation: bool,
     hot_pixel_threshold: f32,
     highlight: &'static str,
+    neutralize: f64,
     gains: [f64; 3],
     algorithm: &'static str,
+    sharpen: Option<f32>,
     gamut: Option<&'static str>,
 }
 impl Edit {
+    fn method(&self) -> highlight::Method {
+        let method = highlight::lookup(self.highlight).unwrap();
+        let mut values = method.setting_values();
+        if let Some(i) = method.settings().iter().position(|s| s.id == "neutralize") {
+            values[i] = self.neutralize;
+        }
+        method.configure(&values).unwrap()
+    }
     fn options(&self) -> DevelopOptions {
         let algorithm = algorithms::lookup(self.algorithm).unwrap();
+        let configured = algorithms::configure(algorithm, &algorithm.setting_values()).unwrap();
         DevelopOptions {
             orient: OrientOptions {
                 ignore_metadata: self.ignore_orientation,
@@ -51,9 +63,12 @@ impl Edit {
             hot_pixels: Some(hot_pixels::Settings {
                 threshold: self.hot_pixel_threshold,
             }),
-            highlight: highlight::lookup(self.highlight).unwrap(),
+            highlight: self.method(),
             white_balance: WhiteBalance::Gains(self.gains),
-            algorithm: algorithms::configure(algorithm, &algorithm.setting_values()).unwrap(),
+            algorithm: match self.sharpen {
+                Some(sharpen) => Filtered::wrap(configured, PostFilter { sharpen }),
+                None => configured,
+            },
             gamut: self.gamut.map(|g| Gamut::builtin(g).unwrap()),
             ..Default::default()
         }
@@ -70,19 +85,32 @@ impl Edit {
             decode(h);
             self.hot_pixel_threshold.to_bits().hash(h);
         };
+        let reads_gains = self.method().uses_white_balance();
+        let solved = |h: &mut DefaultHasher| {
+            sensor(h);
+            self.highlight.hash(h);
+        };
+        let highlighted = |h: &mut DefaultHasher| {
+            solved(h);
+            self.neutralize.to_bits().hash(h);
+            if reads_gains {
+                self.gains.map(f64::to_bits).hash(h);
+            }
+        };
+        let demosaiced = |h: &mut DefaultHasher| {
+            highlighted(h);
+            self.algorithm.hash(h);
+        };
         StageKeys {
             decoded: hash(&decode),
             sensor: hash(&sensor),
-            highlighted: hash(&|h| {
-                sensor(h);
-                self.highlight.hash(h);
-                self.gains.map(f64::to_bits).hash(h);
-            }),
+            solved: hash(&solved),
+            highlighted: hash(&highlighted),
+            demosaiced: hash(&demosaiced),
             developed: hash(&|h| {
-                sensor(h);
-                self.highlight.hash(h);
+                demosaiced(h);
+                self.sharpen.map(f32::to_bits).hash(h);
                 self.gains.map(f64::to_bits).hash(h);
-                self.algorithm.hash(h);
                 self.gamut.hash(h);
             }),
         }
@@ -94,8 +122,10 @@ impl Default for Edit {
             ignore_orientation: false,
             hot_pixel_threshold: 0.02,
             highlight: "rhi",
+            neutralize: 0.,
             gains: [2., 1., 1.5],
             algorithm: "dmod",
+            sharpen: Some(0.15),
             gamut: None,
         }
     }
@@ -155,65 +185,73 @@ fn cached_previews_equal_uncached_ones_for_edits_at_every_stage() {
     let input = fixture(d.path(), "frame.dng", 64);
     let shared = SharedResources::new(&schedule(1 << 30)).unwrap();
     let base = Edit::default();
-    let steps: Vec<(&str, Edit, Boundary, Option<Boundary>)> = vec![
-        ("first view", base.clone(), Boundary::Highlighted, None),
+    let dwi = Edit {
+        algorithm: "dwi",
+        ..base.clone()
+    };
+    let unfiltered = Edit {
+        sharpen: None,
+        ..dwi.clone()
+    };
+    let sharper = Edit {
+        sharpen: Some(0.3),
+        ..dwi.clone()
+    };
+    let gamut = Edit {
+        gamut: Some("rec2020"),
+        ..sharper.clone()
+    };
+    let balanced = Edit {
+        gains: [1.5, 1., 2.],
+        ..gamut.clone()
+    };
+    let neutralized = Edit {
+        neutralize: 0.7,
+        ..balanced.clone()
+    };
+    let neutral_balance = Edit {
+        gains: [1.8, 1., 1.9],
+        ..neutralized.clone()
+    };
+    let gainmatch = Edit {
+        highlight: "gainmatch",
+        neutralize: 0.,
+        ..neutral_balance.clone()
+    };
+    let gainmatch_balance = Edit {
+        gains: [1.2, 1., 2.2],
+        ..gainmatch.clone()
+    };
+    let steps: Vec<(&str, Edit, Option<Boundary>)> = vec![
+        ("first view", base.clone(), None),
+        ("demosaic edit", dwi, Some(Boundary::Highlighted)),
+        ("lowpass off", unfiltered, Some(Boundary::Demosaiced)),
+        ("sharpen", sharper, Some(Boundary::Demosaiced)),
+        ("gamut edit", gamut, Some(Boundary::Demosaiced)),
+        ("white balance edit", balanced, Some(Boundary::Demosaiced)),
+        ("neutralize on", neutralized, Some(Boundary::Solved)),
         (
-            "demosaic edit",
-            Edit {
-                algorithm: "dwi",
-                ..base.clone()
-            },
-            Boundary::Highlighted,
-            Some(Boundary::Highlighted),
+            "white balance under neutralize",
+            neutral_balance,
+            Some(Boundary::Solved),
         ),
         (
-            "gamut edit",
-            Edit {
-                algorithm: "dwi",
-                gamut: Some("rec2020"),
-                ..base.clone()
-            },
-            Boundary::Highlighted,
-            Some(Boundary::Highlighted),
-        ),
-        (
-            "white balance edit falls back to the anchor",
-            Edit {
-                gains: [1.5, 1., 2.],
-                ..base.clone()
-            },
-            Boundary::Sensor,
-            Some(Boundary::Decoded),
-        ),
-        (
-            "repeated white balance edit",
-            Edit {
-                gains: [1.8, 1., 1.9],
-                ..base.clone()
-            },
-            Boundary::Sensor,
+            "highlight method",
+            gainmatch.clone(),
             Some(Boundary::Sensor),
         ),
         (
-            "highlight method edit",
-            Edit {
-                gains: [1.8, 1., 1.9],
-                highlight: "gainmatch",
-                ..base.clone()
-            },
-            Boundary::Sensor,
+            "white balance under gainmatch",
+            gainmatch_balance.clone(),
             Some(Boundary::Sensor),
         ),
         (
-            "demosaic edit moves the slot",
+            "demosaic under gainmatch",
             Edit {
-                gains: [1.8, 1., 1.9],
-                highlight: "gainmatch",
                 algorithm: "ri",
-                ..base.clone()
+                ..gainmatch_balance.clone()
             },
-            Boundary::Highlighted,
-            Some(Boundary::Sensor),
+            Some(Boundary::Highlighted),
         ),
         (
             "hot pixel edit",
@@ -221,7 +259,6 @@ fn cached_previews_equal_uncached_ones_for_edits_at_every_stage() {
                 hot_pixel_threshold: 0.001,
                 ..base.clone()
             },
-            Boundary::Decoded,
             Some(Boundary::Decoded),
         ),
         (
@@ -230,17 +267,7 @@ fn cached_previews_equal_uncached_ones_for_edits_at_every_stage() {
                 ignore_orientation: true,
                 ..base.clone()
             },
-            Boundary::Decoded,
             None,
-        ),
-        (
-            "back to the first settings",
-            Edit {
-                ignore_orientation: true,
-                ..base.clone()
-            },
-            Boundary::Highlighted,
-            Some(Boundary::Decoded),
         ),
         (
             "and its demosaic input",
@@ -249,15 +276,14 @@ fn cached_previews_equal_uncached_ones_for_edits_at_every_stage() {
                 algorithm: "dwi",
                 ..base.clone()
             },
-            Boundary::Highlighted,
             Some(Boundary::Highlighted),
         ),
     ];
     let mut previous: Option<Output> = None;
-    for (name, edit, keep, start) in steps {
+    for (name, edit, start) in steps {
         let cache = CacheUse {
             keys: edit.keys(),
-            keep,
+            retain: true,
         };
         let (cached, started) = preview(&input, &edit, &shared, Some(cache));
         let fresh = SharedResources::new(&schedule(1 << 30)).unwrap();
@@ -267,9 +293,7 @@ fn cached_previews_equal_uncached_ones_for_edits_at_every_stage() {
         assert!(cached.0 == uncached.0, "{name}: pixels differ");
         assert_eq!(cached.1, uncached.1, "{name}: metadata");
         // Every edit changes the pixels, so a stale frame would show.
-        if let Some(previous) = &previous
-            && !name.starts_with("back to")
-        {
+        if let Some(previous) = &previous {
             assert!(previous.0 != uncached.0, "{name}: the edit changes nothing");
         }
         previous = Some(uncached);
@@ -289,13 +313,13 @@ fn a_changed_file_is_decoded_again() {
     let cache = || {
         Some(CacheUse {
             keys: edit.keys(),
-            keep: Boundary::Highlighted,
+            retain: true,
         })
     };
     assert_eq!(preview(&input, &edit, &shared, cache()).1, None);
     assert_eq!(
         preview(&input, &edit, &shared, cache()).1,
-        Some(Boundary::Highlighted)
+        Some(Boundary::Demosaiced)
     );
     std::fs::write(&input, dng::fixture_with_size(80, 60)).unwrap();
     let (cached, start) = preview(&input, &edit, &shared, cache());
@@ -314,10 +338,7 @@ fn prefetched_neighbours_start_decoded_and_leave_with_the_focus() {
     let shared = SharedResources::new(&schedule(1 << 30)).unwrap();
     let edit = Edit::default();
     let keys = edit.keys();
-    let cache = Some(CacheUse {
-        keys,
-        keep: Boundary::Highlighted,
-    });
+    let cache = Some(CacheUse { keys, retain: true });
     let cancel = Arc::new(AtomicBool::new(false));
     preview(&a, &edit, &shared, cache);
     let (a_source, b_source) = (FrameSource::still(&a), FrameSource::still(&b));

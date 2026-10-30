@@ -10,7 +10,7 @@
 //! [`Settings::resolve`]: crate::settings::Settings::resolve
 use crate::settings::Effective;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use vkraw_core::scheduling::{Boundary, StageKeys};
+use vkraw_core::scheduling::StageKeys;
 
 /// Preview stages in pipeline order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,15 +20,35 @@ pub enum Stage {
     Decode,
     /// Sensor cleanup: hot pixel repair.
     Sensor,
-    /// Clipping analysis and highlight reconstruction on the mosaic.
-    Highlights,
-    /// Demosaic, colour and output geometry.
+    /// Clipping analysis and the camera-space part of highlight
+    /// reconstruction.
+    Solve,
+    /// The rest of highlight reconstruction, which may read the white balance.
+    Tint,
+    /// Interpolation.
+    Demosaic,
+    /// Post-filter, colour and output geometry.
     Develop,
+}
+
+/// The white balance settings a preview records.
+fn white_balance_id(id: &str) -> bool {
+    matches!(id, "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint")
+}
+
+/// Whether a recorded setting only changes the colour matrix a develop ends
+/// with ([`crate::live_color`]).
+pub fn colour_matrix_id(id: &str) -> bool {
+    white_balance_id(id) || id == "gamut"
 }
 
 /// The first stage a recorded processing setting feeds, or None for an id
 /// this table does not know.
 pub fn processing_stage(id: &str) -> Option<Stage> {
+    // RHI's neutralize runs after its solve.
+    if id == "highlight.rhi.neutralize" {
+        return Some(Stage::Tint);
+    }
     // Algorithm and method settings are recorded as `algorithm.<id>.<setting>`
     // and `highlight.<id>.<setting>`.
     let stem = id.split('.').next().unwrap_or(id);
@@ -37,14 +57,25 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         "mode" | "ignore-orientation" => Stage::Decode,
         // Repair is bounded by the crop's area.
         "hot-pixels" | "crop" => Stage::Sensor,
-        // Reconstruction weighs the mosaic by the selected white balance and
-        // solves on the backend; clip normalization reads the analysis.
-        "highlight" | "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" | "backend"
-        | "cfa-clip-normalize" => Stage::Highlights,
-        "algorithm" | "lowpass" | "sharpen" | "demosaic-transfer" | "gamut" | "colorspace"
-        | "cfa-layout" => Stage::Develop,
+        // Reconstruction solves on the backend; clip normalization reads the
+        // analysis.
+        "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
+        // Only a method that reads it ([`effective_stage`]).
+        "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
+        "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
+        "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,
     })
+}
+
+/// The first stage a setting feeds under `effective`. White balance reaches
+/// the mosaic only through a highlight method that reads it; otherwise it
+/// first matters in the develop stage's colour.
+fn effective_stage(id: &str, effective: &Effective) -> Stage {
+    if white_balance_id(id) && !effective.develop.highlight.uses_white_balance() {
+        return Stage::Develop;
+    }
+    processing_stage(id).unwrap_or(Stage::Decode)
 }
 
 /// The cumulative keys of `effective`'s processing settings at each cache
@@ -53,7 +84,7 @@ pub fn stage_keys(effective: &Effective) -> StageKeys {
     let upto = |last: Stage| {
         let mut hasher = DefaultHasher::new();
         for (id, value) in &effective.processing {
-            if processing_stage(id).unwrap_or(Stage::Decode) <= last {
+            if effective_stage(id, effective) <= last {
                 (id, value).hash(&mut hasher);
             }
         }
@@ -62,37 +93,10 @@ pub fn stage_keys(effective: &Effective) -> StageKeys {
     StageKeys {
         decoded: upto(Stage::Decode),
         sensor: upto(Stage::Sensor),
-        highlighted: upto(Stage::Highlights),
+        solved: upto(Stage::Solve),
+        highlighted: upto(Stage::Tint),
+        demosaiced: upto(Stage::Demosaic),
         developed: upto(Stage::Develop),
-    }
-}
-
-/// The settings of one preview request, to compare with the next.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Requested {
-    pub keys: StageKeys,
-    pub processing_key: u64,
-    pub keep: Boundary,
-}
-impl Requested {
-    /// The next request, keeping the input of the earliest stage it edits
-    /// (the previous choice when it edits none), so repeating that edit
-    /// starts there. The first keeps the demosaic input.
-    pub fn next(previous: Option<&Self>, effective: &Effective) -> Self {
-        let keys = stage_keys(effective);
-        let processing_key = effective.processing_key();
-        let keep = match previous {
-            None => Boundary::Highlighted,
-            Some(p) if p.keys.sensor != keys.sensor => Boundary::Decoded,
-            Some(p) if p.keys.highlighted != keys.highlighted => Boundary::Sensor,
-            Some(p) if p.processing_key != processing_key => Boundary::Highlighted,
-            Some(p) => p.keep,
-        };
-        Self {
-            keys,
-            processing_key,
-            keep,
-        }
     }
 }
 
@@ -204,6 +208,7 @@ mod tests {
         let (a, b) = (stage_keys(&base), stage_keys(&changed));
         assert_ne!(a.decoded, b.decoded);
         assert_ne!(a.sensor, b.sensor);
+        assert_ne!(a.solved, b.solved);
         assert_ne!(a.highlighted, b.highlighted);
     }
 
@@ -224,51 +229,49 @@ mod tests {
         assert_eq!(hot.decoded, before.decoded);
         assert_ne!(hot.sensor, before.sensor);
         assert_ne!(hot.highlighted, before.highlighted);
-        let wb = keys(&|s| s.white_balance.mode = WhiteBalanceMode::None);
-        assert_eq!(wb.sensor, before.sensor);
-        assert_ne!(wb.highlighted, before.highlighted);
-        assert_ne!(wb.developed, before.developed);
+        let solve = keys(&|s| s.highlight = "gainmatch".into());
+        assert_eq!(solve.sensor, before.sensor);
+        assert_ne!(solve.solved, before.solved);
+        let neutralize = keys(&|s| {
+            let rhi = s.highlight_settings.entry("rhi".into()).or_default();
+            rhi.insert("neutralize".into(), 0.5);
+        });
+        assert_eq!(neutralize.solved, before.solved);
+        assert_ne!(neutralize.highlighted, before.highlighted);
+        let algorithm = keys(&|s| s.algorithm = "dwi".into());
+        assert_eq!(algorithm.highlighted, before.highlighted);
+        assert_ne!(algorithm.demosaiced, before.demosaiced);
         let develop_only = |edited: StageKeys| {
-            assert_eq!(edited.highlighted, before.highlighted);
+            assert_eq!(edited.demosaiced, before.demosaiced);
             assert_ne!(edited.developed, before.developed);
         };
-        develop_only(keys(&|s| s.algorithm = "dwi".into()));
+        develop_only(keys(&|s| s.lowpass = !s.lowpass));
+        develop_only(keys(&|s| s.sharpen = 0.3));
         develop_only(keys(&|s| s.gamut.mode = GamutMode::Builtin));
+        // RHI reads no white balance until neutralize is on.
+        develop_only(keys(&|s| s.white_balance.mode = WhiteBalanceMode::None));
     }
 
+    /// A white balance edit reaches the demosaic input only through a
+    /// highlight method that reads the gains.
     #[test]
-    fn the_kept_boundary_follows_the_earliest_edited_stage() {
-        let base = Settings::default();
-        let effective = |f: &dyn Fn(&mut Settings)| {
-            let mut s = base.clone();
+    fn white_balance_reaches_the_mosaic_through_its_readers_only() {
+        let keys = |f: &dyn Fn(&mut Settings)| {
+            let mut s = Settings::default();
             f(&mut s);
-            resolved(&s)
+            let base = stage_keys(&resolved(&s));
+            s.white_balance.mode = WhiteBalanceMode::None;
+            let edited = stage_keys(&resolved(&s));
+            assert_eq!(edited.solved, base.solved);
+            assert_ne!(edited.developed, base.developed);
+            edited.highlighted != base.highlighted
         };
-        let first = Requested::next(None, &effective(&|_| {}));
-        assert_eq!(first.keep, Boundary::Highlighted);
-        let wb = Requested::next(
-            Some(&first),
-            &effective(&|s| s.white_balance.mode = WhiteBalanceMode::None),
-        );
-        assert_eq!(wb.keep, Boundary::Sensor);
-        // Unchanged settings (another image) keep the choice.
-        assert_eq!(
-            Requested::next(
-                Some(&wb),
-                &effective(&|s| { s.white_balance.mode = WhiteBalanceMode::None })
-            )
-            .keep,
-            Boundary::Sensor
-        );
-        let algorithm = Requested::next(
-            Some(&wb),
-            &effective(&|s| {
-                s.white_balance.mode = WhiteBalanceMode::None;
-                s.algorithm = "dwi".into();
-            }),
-        );
-        assert_eq!(algorithm.keep, Boundary::Highlighted);
-        let hot = Requested::next(Some(&algorithm), &effective(&|s| s.hot_pixels = true));
-        assert_eq!(hot.keep, Boundary::Decoded);
+        assert!(!keys(&|_| {}));
+        assert!(!keys(&|s| s.highlight = "off".into()));
+        assert!(keys(&|s| s.highlight = "gainmatch".into()));
+        assert!(keys(&|s| {
+            let rhi = s.highlight_settings.entry("rhi".into()).or_default();
+            rhi.insert("neutralize".into(), 0.5);
+        }));
     }
 }

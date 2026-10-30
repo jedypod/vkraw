@@ -16,6 +16,7 @@
 use crate::{
     backend::{self, Backend},
     discovery::DiscoveredInput,
+    live_color::{Correction, LiveColor},
     movie,
     output::{self, Action, Collisions, Destination},
     queue::FrameId,
@@ -172,7 +173,24 @@ pub struct PreviewImage {
     /// The cached boundary the preview started from; None when it read the
     /// file.
     pub start: Option<Boundary>,
+    live: Option<Arc<LiveColor>>,
     _retention: Retention,
+}
+impl PreviewImage {
+    /// The matrix showing this image in `effective`'s colour while its develop
+    /// runs, when colour is all that differs.
+    pub fn correction(&self, effective: &Effective) -> Option<Correction> {
+        let others = |processing: &'_ [(String, String)]| {
+            processing
+                .iter()
+                .filter(|(id, _)| !stages::colour_matrix_id(id))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        (others(&self.processing) == others(&effective.processing))
+            .then(|| self.live.as_ref()?.correction(&effective.develop))
+            .flatten()
+    }
 }
 impl std::fmt::Debug for PreviewImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -677,6 +695,7 @@ struct Finished {
     view: Arc<ViewImage>,
     warnings: Vec<String>,
     backend: String,
+    live: Option<Arc<LiveColor>>,
 }
 /// The image last published. Weak: it stays charged only while the viewer
 /// holds it, and it joins the cache as a neighbour when the viewer moves on.
@@ -689,9 +708,6 @@ struct Shown {
 /// What the preview worker remembers between requests.
 #[derive(Default)]
 struct PreviewState {
-    /// The last request's settings, which choose the frame it keeps for the
-    /// next ([`stages::Requested`]).
-    previous: Option<stages::Requested>,
     shown: Option<Shown>,
 }
 
@@ -729,43 +745,47 @@ fn run_preview(
             return None;
         }
     };
-    let requested = stages::Requested::next(state.previous.as_ref(), &effective);
-    state.previous = Some(requested);
-    let developed = scheduling::backend_keys(requested.keys, backend.compute.as_ref()).developed;
+    let keys = stages::stage_keys(&effective);
+    let developed = scheduling::backend_keys(keys, backend.compute.as_ref()).developed;
     let neighbours: Vec<_> = neighbours.into_iter().filter(|n| *n != source).collect();
     shared.preview_cache_focus(&source, &neighbours, developed);
     let navigated = state.shown.as_ref().is_none_or(|s| s.source != source);
-    // The image left behind stays one step away, unless it shows old settings.
+    let prefetch = |effective, shared, backend| Prefetch {
+        neighbours: neighbours.clone(),
+        develop: navigated,
+        effective,
+        keys,
+        shared,
+        backend,
+    };
+    // A file that cannot be read is reported by the develop below.
+    let identity = source::identity(&source).ok();
+    let cached = identity.and_then(|i| shared.take_developed::<Finished>(&source, i, developed));
+    // What was on screen stays one step away: the image left behind unless it
+    // shows old settings, or this image's previous settings to go back to.
     if let Some(shown) = &state.shown
-        && navigated
-        && shown.developed == developed
-        && neighbours.contains(&shown.source)
+        && if navigated {
+            shown.developed == developed && neighbours.contains(&shown.source)
+        } else {
+            shown.developed != developed
+        }
         && let Some(image) = shown.image.upgrade()
     {
         let finished = Finished {
             view: image.view.clone(),
             warnings: image.warnings.clone(),
             backend: image.backend.clone(),
+            live: image.live.clone(),
         };
         let bytes = finished.view.bytes();
         shared.keep_developed(
             &shown.source,
             shown.identity,
-            developed,
+            shown.developed,
             Arc::new(finished),
             bytes,
         );
     }
-    let prefetch = |effective, shared, backend| Prefetch {
-        neighbours: neighbours.clone(),
-        develop: navigated,
-        effective,
-        keys: requested.keys,
-        shared,
-        backend,
-    };
-    // A file that cannot be read is reported by the develop below.
-    let identity = source::identity(&source).ok();
     let mut publish = |image: PreviewImage| {
         let image = Arc::new(image);
         state.shown = identity.map(|identity| Shown {
@@ -776,9 +796,7 @@ fn run_preview(
         });
         inner.emit(Event::Preview(PreviewEvent::Ready(image)));
     };
-    if let Some((finished, retention)) =
-        identity.and_then(|i| shared.take_developed::<Finished>(&source, i, developed))
-    {
+    if let Some((finished, retention)) = cached {
         publish(PreviewImage {
             frame,
             revision,
@@ -789,6 +807,7 @@ fn run_preview(
             backend: finished.backend.clone(),
             processing: effective.processing.clone(),
             start: Some(Boundary::Developed),
+            live: finished.live.clone(),
             _retention: retention,
         });
         return Some(prefetch(effective, shared, backend));
@@ -804,10 +823,7 @@ fn run_preview(
         backend.compute.as_ref(),
         &shared,
         cancel,
-        Some(&CacheUse {
-            keys: requested.keys,
-            keep: requested.keep,
-        }),
+        Some(&CacheUse { keys, retain: true }),
         |developed| {
             let view = pool.install(|| ViewImage::from_developed(developed))?;
             let bytes = view.bytes();
@@ -834,6 +850,7 @@ fn run_preview(
                 backend: backend.describe(),
                 processing: effective.processing.clone(),
                 start: preview.start,
+                live: LiveColor::new(preview.camera, &effective.develop).map(Arc::new),
                 _retention: preview.retention,
             });
             Some(prefetch(effective, shared, backend))
@@ -915,6 +932,7 @@ fn develop_neighbour(
         view: Arc::new(value),
         warnings: preview.warnings,
         backend: backend.describe(),
+        live: LiveColor::new(preview.camera, &effective.develop).map(Arc::new),
     };
     shared.keep_developed(neighbour, identity, key, Arc::new(finished), bytes);
     Ok(())

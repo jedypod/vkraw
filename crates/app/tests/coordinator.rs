@@ -13,7 +13,9 @@ use vkraw_app::{
     },
     queue::{Candidate, FrameId, Queue},
     registry::Registries,
-    settings::{BackendChoice, Existing, Format, SampleType, Settings, WhiteBalanceMode},
+    settings::{
+        BackendChoice, Existing, Format, GamutMode, Mode, SampleType, Settings, WhiteBalanceMode,
+    },
     viewer::{Presentation, ViewTarget, ViewerState},
 };
 use vkraw_core::scheduling::Boundary;
@@ -642,10 +644,22 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
     drop((opened, first));
     s.white_balance.mode = WhiteBalanceMode::None;
     assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Decoded));
+    // Default RHI reads no white balance, so the interpolation stays valid.
     s.white_balance.mode = WhiteBalanceMode::Camera;
-    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Sensor));
+    assert_eq!(
+        preview(ids[1], &s, ids[0]).start,
+        Some(Boundary::Demosaiced)
+    );
+    // Gainmatch reads it, so its edits restart at the reconstruction.
+    s.highlight = "gainmatch".into();
+    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Decoded));
+    s.white_balance.mode = WhiteBalanceMode::None;
+    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Decoded));
     s.algorithm = "dwi".into();
-    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Sensor));
+    assert_eq!(
+        preview(ids[1], &s, ids[0]).start,
+        Some(Boundary::Highlighted)
+    );
     s.algorithm = "ri".into();
     assert_eq!(
         preview(ids[1], &s, ids[0]).start,
@@ -655,4 +669,126 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
     // change.
     std::thread::sleep(idle);
     assert_eq!(preview(ids[0], &s, ids[1]).start, Some(Boundary::Decoded));
+}
+
+/// Toggling a setting back serves the image shown before it, finished, while
+/// the viewer holds the one it replaces.
+#[test]
+fn toggling_a_setting_back_shows_the_previous_image() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng"]);
+    let h = Harness::new();
+    let mut revision = 0;
+    let mut preview = |s: &Settings| -> Arc<PreviewImage> {
+        revision += 1;
+        h.coordinator.request_preview(PreviewRequest {
+            frame: ids[0],
+            source: queue.frame(ids[0]).unwrap().source.clone(),
+            revision,
+            effective: s.resolve(&Registries::BUILTIN).unwrap(),
+            neighbours: Vec::new(),
+        });
+        let events = h.until(|e| {
+            matches!(
+                e,
+                Event::Preview(PreviewEvent::Ready(_) | PreviewEvent::Failed { .. })
+            )
+        });
+        match events.last() {
+            Some(Event::Preview(PreviewEvent::Ready(image))) => image.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut s = settings();
+    let on = preview(&s);
+    assert_eq!(on.start, None);
+    s.lowpass = false;
+    let off = preview(&s);
+    assert_eq!(off.start, Some(Boundary::Demosaiced));
+    assert_ne!(on.view.levels[0].rgb, off.view.levels[0].rgb);
+    drop(on);
+    s.lowpass = true;
+    let on = preview(&s);
+    assert_eq!(on.start, Some(Boundary::Developed));
+    drop(off);
+    s.lowpass = false;
+    let off = preview(&s);
+    assert_eq!(off.start, Some(Boundary::Developed));
+    assert_ne!(on.view.levels[0].rgb, off.view.levels[0].rgb);
+}
+
+/// While a white balance or gamut edit develops, the correction shows what the
+/// develop will, at every pyramid level. Anything else gets no correction.
+#[test]
+fn a_correction_matches_the_develop_of_a_colour_edit() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng"]);
+    let h = Harness::new();
+    let mut revision = 0;
+    let mut preview = |s: &Settings| -> Arc<PreviewImage> {
+        revision += 1;
+        h.coordinator.request_preview(PreviewRequest {
+            frame: ids[0],
+            source: queue.frame(ids[0]).unwrap().source.clone(),
+            revision,
+            effective: s.resolve(&Registries::BUILTIN).unwrap(),
+            neighbours: Vec::new(),
+        });
+        let events = h.until(|e| {
+            matches!(
+                e,
+                Event::Preview(PreviewEvent::Ready(_) | PreviewEvent::Failed { .. })
+            )
+        });
+        match events.last() {
+            Some(Event::Preview(PreviewEvent::Ready(image))) => image.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let base = settings();
+    let shown = preview(&base);
+    let mut edits = Vec::new();
+    let mut balanced = base.clone();
+    balanced.white_balance.mode = WhiteBalanceMode::Gains;
+    balanced.white_balance.gains = [1.3, 1., 2.1];
+    edits.push(balanced.clone());
+    let mut gamut = base.clone();
+    gamut.gamut.mode = GamutMode::Builtin;
+    gamut.gamut.builtin = "rec2020".into();
+    edits.push(gamut.clone());
+    gamut.white_balance = balanced.white_balance.clone();
+    edits.push(gamut);
+    for edit in edits {
+        let effective = edit.resolve(&Registries::BUILTIN).unwrap();
+        let correction = shown.correction(&effective).unwrap();
+        let developed = preview(&edit);
+        for (level, (from, to)) in shown
+            .view
+            .levels
+            .iter()
+            .zip(&developed.view.levels)
+            .enumerate()
+        {
+            for (from, to) in from.rgb.iter().zip(&to.rgb) {
+                let live = correction.apply(*from);
+                for c in 0..3 {
+                    let tolerance = 2e-5 * to[c].abs().max(0.01);
+                    assert!(
+                        (live[c] - to[c]).abs() <= tolerance,
+                        "level {level}: {live:?} != {to:?}"
+                    );
+                }
+            }
+        }
+    }
+    let mut filter = base.clone();
+    filter.lowpass = false;
+    let effective = filter.resolve(&Registries::BUILTIN).unwrap();
+    assert!(shown.correction(&effective).is_none());
+    let mut cfa = base.clone();
+    cfa.mode = Mode::Cfa;
+    let shown = preview(&cfa);
+    cfa.white_balance.mode = WhiteBalanceMode::None;
+    let effective = cfa.resolve(&Registries::BUILTIN).unwrap();
+    assert!(shown.correction(&effective).is_none());
 }

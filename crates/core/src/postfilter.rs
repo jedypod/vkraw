@@ -150,6 +150,9 @@ impl DemosaicAlgorithm for Filtered {
     fn post_filter(&self) -> Option<PostFilter> {
         Some(self.filter)
     }
+    fn unfiltered(&self) -> Option<&Algorithm> {
+        Some(&self.inner)
+    }
     fn descriptor(&self) -> Descriptor {
         let mut d = self.inner.descriptor();
         d.halo = d.halo.map(|h| h + PostFilter::RADIUS);

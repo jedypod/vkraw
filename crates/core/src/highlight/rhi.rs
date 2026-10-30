@@ -19,7 +19,7 @@
 //! X-Trans sensors use the same model with their own MIN, graph and lattice
 //! coordinates, a tile notch on MIN and a measured saturation plateau for the
 //! blend (see [`xtrans`]).
-use super::HighlightReconstruction;
+use super::{HighlightReconstruction, Repair};
 use crate::{
     backend::ComputeBackend,
     image::{self, CfaImage, CfaKind, Linear, RgbImage},
@@ -249,6 +249,10 @@ impl HighlightReconstruction for Rhi {
     fn description(&self) -> &'static str {
         "Ratio harmonic infill: restores clipped Bayer and X-Trans samples from unclipped neighbors before demosaicing, and clipped channels of sources stored demosaiced."
     }
+    /// Only neutralize reads the gains: the solve itself works in camera space.
+    fn uses_white_balance(&self) -> bool {
+        self.settings.neutralize > 0.
+    }
     fn settings(&self) -> &'static [crate::backend::Setting] {
         &SETTINGS
     }
@@ -296,14 +300,30 @@ impl HighlightReconstruction for Rhi {
         gains: [f32; 3],
         backend: &dyn ComputeBackend,
     ) -> Result<Option<Vec<(String, String)>>> {
-        let xtrans = image.pattern.kind() == CfaKind::XTrans;
         let levels = restore(image, area, clipping, gains, backend, self.settings)?;
-        // Where each X-Trans colour's blend ends; Bayer ends at the references.
-        Ok(Some(if xtrans {
-            vec![("highlight-saturation".into(), format!("{levels:?}"))]
-        } else {
-            Vec::new()
-        }))
+        Ok(Some(level_metadata(image, levels)))
+    }
+    /// Only the tint depends on what [`Self::finish_cfa`] receives.
+    fn solve_cfa(
+        &self,
+        image: &mut CfaImage<Linear>,
+        area: image::Rect,
+        clipping: [f32; 3],
+        backend: &dyn ComputeBackend,
+    ) -> Result<Option<Repair>> {
+        solve(image, area, clipping, backend, self.settings, true).map(Some)
+    }
+    fn finish_cfa(
+        &self,
+        image: &mut CfaImage<Linear>,
+        area: image::Rect,
+        clipping: [f32; 3],
+        gains: [f32; 3],
+        repair: &Repair,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        let tint = Tint::new(clipping, gains, self.settings.neutralize)?;
+        settle(image, area, tint.as_ref(), repair.sites())?;
+        Ok(Some(level_metadata(image, repair.levels())))
     }
     fn apply_rgb(
         &self,
@@ -934,6 +954,15 @@ fn levels(view: &View<'_>, clips: [f32; 3], threshold: f32) -> ([Clipped; 3], [f
     (clipped, thresholds, highs)
 }
 
+/// Where each X-Trans colour's blend ends; Bayer ends at the references.
+fn level_metadata(image: &CfaImage<Linear>, levels: [f32; 3]) -> Vec<(String, String)> {
+    if image.pattern.kind() == CfaKind::XTrans {
+        vec![("highlight-saturation".into(), format!("{levels:?}"))]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Clip tint removal after the solve. A clip records raw white, which white
 /// balance turns into the gains' color (magenta on most cameras); donors
 /// beside a clip often carry it too, through clipped taps in their aligned
@@ -1000,6 +1029,53 @@ fn restore(
     backend: &dyn ComputeBackend,
     settings: Settings,
 ) -> Result<[f32; 3]> {
+    let tint = Tint::new(clipping, gains, settings.neutralize)?;
+    let repair = solve(image, area, clipping, backend, settings, tint.is_some())?;
+    settle(image, area, tint.as_ref(), repair.sites())?;
+    Ok(repair.levels())
+}
+
+/// Move the repaired `sites` toward neutral. Every color is repaired: each
+/// site's aligned colors are final.
+fn settle(
+    image: &mut CfaImage<Linear>,
+    area: image::Rect,
+    tint: Option<&Tint>,
+    sites: &[(usize, f32)],
+) -> Result<()> {
+    let Some(tint) = tint else {
+        return Ok(());
+    };
+    let view = View::new(image, area);
+    let settled: Vec<(usize, f32)> = sites
+        .par_iter()
+        .map(|&(p, blend)| {
+            let (x, y) = view.position(p);
+            let factor = tint.factor(view.rgb(x, y), view.color(x, y));
+            (p, view.raw[p] * (1. + blend * (factor - 1.)))
+        })
+        .collect();
+    ensure!(
+        settled.par_iter().all(|(_, v)| v.is_finite()),
+        "nonfinite rhi neutralized sample"
+    );
+    let raw = image.plane.data_mut();
+    for (p, v) in settled {
+        raw[p] = v;
+    }
+    Ok(())
+}
+
+/// The solve of [`restore`], in camera space. `record` keeps the repaired
+/// sites and their blend weights for [`settle`].
+fn solve(
+    image: &mut CfaImage<Linear>,
+    area: image::Rect,
+    clipping: [f32; 3],
+    backend: &dyn ComputeBackend,
+    settings: Settings,
+    record: bool,
+) -> Result<Repair> {
     settings.validate()?;
     ensure!(
         matches!(image.pattern.kind(), CfaKind::Bayer | CfaKind::XTrans),
@@ -1014,10 +1090,9 @@ fn restore(
     let view = View::new(image, area);
     let tables = view.xtrans.as_ref().map(xtrans::Tables::new).transpose()?;
     let (clipped, thresholds, highs) = levels(&view, clips, settings.threshold);
-    let tint = Tint::new(clips, gains, settings.neutralize)?;
     // Cheap no-op: do not allocate guide/maps for ordinary unclipped frames.
     let Some(union) = clipped.iter().filter_map(|c| c.extent).reduce(Rect::union) else {
-        return Ok(highs);
+        return Ok(Repair::new(highs, Vec::new()));
     };
     let (w, h) = (view.w, view.h);
     let windows = clipped.map(|c| c.extent.map(|r| r.grow(REACH, w, h)));
@@ -1095,34 +1170,14 @@ fn restore(
             let raw = image.plane.data_mut();
             for &(p, v, blend) in &repaired {
                 raw[p] = v;
-                if tint.is_some() {
+                if record {
                     blended.push((p, blend));
                 }
             }
         }
         pending = assembled?;
     }
-    if let Some(tint) = &tint {
-        // Every color is repaired: each site's aligned colors are final.
-        let view = View::new(image, area);
-        let settled: Vec<(usize, f32)> = blended
-            .par_iter()
-            .map(|&(p, blend)| {
-                let (x, y) = view.position(p);
-                let factor = tint.factor(view.rgb(x, y), view.color(x, y));
-                (p, view.raw[p] * (1. + blend * (factor - 1.)))
-            })
-            .collect();
-        ensure!(
-            settled.par_iter().all(|(_, v)| v.is_finite()),
-            "nonfinite rhi neutralized sample"
-        );
-        let raw = image.plane.data_mut();
-        for (p, v) in settled {
-            raw[p] = v;
-        }
-    }
-    Ok(highs)
+    Ok(Repair::new(highs, blended))
 }
 
 /// Per colour of an RGB source: the threshold and where the blend ends, at

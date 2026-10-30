@@ -11,6 +11,32 @@ mod gainmatch;
 pub use gainmatch::{GAINMATCH, GainMatch};
 pub mod rhi;
 pub use rhi::{RHI, Rhi};
+/// What [`HighlightReconstruction::solve_cfa`] leaves for
+/// [`HighlightReconstruction::finish_cfa`].
+#[derive(Clone)]
+pub struct Repair {
+    /// Where each colour's blend ends.
+    levels: [f32; 3],
+    /// Repaired photosites and their blend weights.
+    sites: Arc<Vec<(usize, f32)>>,
+}
+impl Repair {
+    fn new(levels: [f32; 3], sites: Vec<(usize, f32)>) -> Self {
+        Self {
+            levels,
+            sites: Arc::new(sites),
+        }
+    }
+    fn levels(&self) -> [f32; 3] {
+        self.levels
+    }
+    fn sites(&self) -> &[(usize, f32)] {
+        &self.sites
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of_val(self.sites())
+    }
+}
 pub trait HighlightReconstruction: Send + Sync {
     /// Stable identifier.
     fn name(&self) -> &'static str;
@@ -40,6 +66,12 @@ pub trait HighlightReconstruction: Send + Sync {
     fn uses_clipping(&self) -> bool {
         true
     }
+    /// Whether the result depends on the `gains` [`Self::apply_cfa`] and
+    /// [`Self::apply_rgb`] receive. When it does not, a white balance edit
+    /// can reuse the repaired frame.
+    fn uses_white_balance(&self) -> bool {
+        true
+    }
     /// Host scratch per photosite that admission reserves for
     /// [`Self::apply_cfa`] before the frame is decoded.
     fn scratch_bytes_per_pixel(&self) -> usize {
@@ -65,6 +97,30 @@ pub trait HighlightReconstruction: Send + Sync {
         _backend: &dyn ComputeBackend,
     ) -> Result<Option<Vec<(String, String)>>> {
         Ok(None)
+    }
+    /// The part of [`Self::apply_cfa`] that does not read the gains, for a
+    /// method that can resume after it; None otherwise. Followed by
+    /// [`Self::finish_cfa`], the two equal one [`Self::apply_cfa`].
+    fn solve_cfa(
+        &self,
+        _image: &mut CfaImage<Linear>,
+        _area: Rect,
+        _clipping: [f32; 3],
+        _backend: &dyn ComputeBackend,
+    ) -> Result<Option<Repair>> {
+        Ok(None)
+    }
+    /// The rest of [`Self::apply_cfa`] after [`Self::solve_cfa`] returned
+    /// `repair`.
+    fn finish_cfa(
+        &self,
+        _image: &mut CfaImage<Linear>,
+        _area: Rect,
+        _clipping: [f32; 3],
+        _gains: [f32; 3],
+        _repair: &Repair,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        anyhow::bail!("highlight method {} has no solve stage", self.name())
     }
     /// The stage on sources stored demosaiced, in camera space. `clipping`
     /// holds each channel's measured clip ([`clipping::rgb`]), None where the
@@ -141,10 +197,17 @@ impl HighlightReconstruction for Off {
     fn uses_clipping(&self) -> bool {
         false
     }
+    fn uses_white_balance(&self) -> bool {
+        false
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        backend::CpuBackend,
+        image::{BayerPattern, CfaPattern, Plane, Size, XTransPattern},
+    };
     #[test]
     fn every_registered_method_looks_up_by_name() {
         for method in REGISTRY {
@@ -162,5 +225,120 @@ mod tests {
             assert_eq!(configured.setting_values(), defaults);
             assert!(method.configure(&[f64::NAN; 9]).is_err());
         }
+    }
+    /// The answer preview caching trusts: a method that ignores the white
+    /// balance repairs a clipped frame identically under any gains, and one
+    /// that reads it does not.
+    #[test]
+    fn uses_white_balance_says_whether_gains_change_the_repair() {
+        let size = Size::new(96, 96).unwrap();
+        let repaired = |method: &dyn HighlightReconstruction, gains| {
+            let mut image = CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| {
+                    let (dx, dy) = (x as f32 - 48., y as f32 - 48.);
+                    let shade = [0.5, 0.35, 0.25][(x & 1) + (y & 1)];
+                    (shade * (3. - (dx * dx + dy * dy).sqrt() / 12.)).min(1.)
+                }),
+                BayerPattern::Rggb,
+            )
+            .unwrap();
+            let area = Rect::full(size);
+            method
+                .apply_cfa(&mut image, area, [1.; 3], gains, &CpuBackend)
+                .unwrap();
+            image.samples().to_vec()
+        };
+        let neutralized = {
+            let index = RHI.settings().iter().position(|s| s.id == "neutralize");
+            let mut values = RHI.setting_values();
+            values[index.unwrap()] = 1.;
+            RHI.configure(&values).unwrap()
+        };
+        assert!(!RHI.uses_white_balance());
+        assert!(!OFF.uses_white_balance());
+        assert!(GAINMATCH.uses_white_balance());
+        assert!(neutralized.uses_white_balance());
+        let methods = [
+            &RHI as &dyn HighlightReconstruction,
+            &OFF,
+            &GAINMATCH,
+            &*neutralized,
+        ];
+        for method in methods {
+            let same = repaired(method, [2., 1., 1.6]) == repaired(method, [1.5, 1., 2.]);
+            assert_eq!(same, !method.uses_white_balance(), "{}", method.name());
+        }
+    }
+    /// The preview's two steps are the export's one, on both sensor kinds
+    /// and whether or not the tint runs, and the solve can be reused.
+    #[test]
+    fn solving_then_finishing_equals_applying() {
+        let size = Size::new(96, 96).unwrap();
+        let area = Rect::full(size);
+        let rhi = |neutralize: f64| {
+            let index = RHI.settings().iter().position(|s| s.id == "neutralize");
+            let mut values = RHI.setting_values();
+            values[index.unwrap()] = neutralize;
+            RHI.configure(&values).unwrap()
+        };
+        let bayer: CfaPattern = BayerPattern::Rggb.into();
+        for pattern in [
+            bayer,
+            XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG")
+                .unwrap()
+                .into(),
+        ] {
+            let mosaic = || {
+                CfaImage::<Linear>::new(
+                    Plane::from_fn(size, |x, y| {
+                        let (dx, dy) = (x as f32 - 48., y as f32 - 48.);
+                        let shade = [0.5, 0.35, 0.25][pattern.channel(x, y)];
+                        (shade * (3. - (dx * dx + dy * dy).sqrt() / 12.)).min(1.)
+                    }),
+                    pattern,
+                )
+                .unwrap()
+            };
+            let mut solved = mosaic();
+            let repair = rhi(0.)
+                .solve_cfa(&mut solved, area, [1.; 3], &CpuBackend)
+                .unwrap()
+                .unwrap();
+            for (neutralize, gains) in [
+                (0., [2., 1., 1.6]),
+                (1., [2., 1., 1.6]),
+                (1., [1.4, 1., 2.]),
+            ] {
+                let method = rhi(neutralize);
+                let mut applied = mosaic();
+                let metadata = method
+                    .apply_cfa(&mut applied, area, [1.; 3], gains, &CpuBackend)
+                    .unwrap();
+                let mut finished = solved.clone();
+                let finished_metadata = method
+                    .finish_cfa(&mut finished, area, [1.; 3], gains, &repair)
+                    .unwrap();
+                assert!(
+                    applied.samples() == finished.samples(),
+                    "{neutralize} {gains:?}"
+                );
+                assert_eq!(metadata, finished_metadata);
+            }
+        }
+        assert!(
+            GAINMATCH
+                .solve_cfa(
+                    &mut CfaImage::new(
+                        Plane::new(size, vec![0.5; 96 * 96]).unwrap(),
+                        BayerPattern::Rggb
+                    )
+                    .unwrap(),
+                    area,
+                    [1.; 3],
+                    &CpuBackend
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 }

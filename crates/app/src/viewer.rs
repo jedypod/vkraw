@@ -9,6 +9,7 @@
 use crate::{
     coordinator::{PreviewEvent, PreviewImage, PreviewRequest},
     display::Display,
+    live_color::Correction,
     queue::FrameId,
     settings::Effective,
 };
@@ -153,6 +154,16 @@ impl ViewerState {
             _ => {}
         }
         false
+    }
+    /// The matrix showing the displayed image in `effective`'s colour while
+    /// its develop runs. None once that develop arrives, or failed: the image
+    /// is then shown as it was developed.
+    pub fn correction(&self, effective: &Effective) -> Option<Correction> {
+        let image = self.image.as_ref()?;
+        let waiting = self.target.as_ref()?.frame == image.frame
+            && image.processing_key != effective.processing_key()
+            && self.error.is_none();
+        waiting.then(|| image.correction(effective)).flatten()
     }
     /// The developing stage, and whether a batch is running.
     pub fn stage(&self) -> Option<(Stage, bool)> {

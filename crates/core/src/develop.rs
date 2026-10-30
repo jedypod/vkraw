@@ -10,8 +10,8 @@ use crate::{
     encoding::{ExrSampleType, Metadata},
     highlight,
     image::{
-        BayerPattern, CfaKind, CfaPattern, HalfRgbImage, Linear, OrientOptions, Orientation, Plane,
-        Rect, RgbImage, Size,
+        BayerPattern, CfaKind, CfaPattern, HalfRgbImage, Interpolation, Linear, OrientOptions,
+        Orientation, Plane, Rect, RgbImage, Size,
     },
     raw::{RawFrame, RgbFrame},
     transfer::{self, DemosaicTransfer},
@@ -356,7 +356,7 @@ pub(crate) fn develop_prepared(
     highlights: PreparedHighlights,
 ) -> Result<DevelopedFrame> {
     let reconstructed = reconstruct_highlights(&mut frame, options, backend, highlights)?;
-    develop_reconstructed(frame, options, backend, sample_type, reconstructed)
+    develop_reconstructed(frame, options, backend, sample_type, reconstructed, None)
 }
 
 /// What highlight reconstruction leaves besides the mosaic it repaired in
@@ -367,6 +367,29 @@ pub(crate) struct Reconstructed {
     cfa_metadata: Option<Vec<(String, String)>>,
     /// Clipping analysis and the CFA stage.
     time: Duration,
+}
+/// A frame's highlight stage after the solve, before its colour stage and the
+/// mirroring ([`solve_highlights`]).
+#[derive(Clone)]
+pub(crate) struct Solved {
+    highlights: PreparedHighlights,
+    repair: highlight::Repair,
+    /// Clipping analysis and the solve.
+    time: Duration,
+}
+impl Solved {
+    pub(crate) fn clipping(&self) -> [f32; 3] {
+        self.highlights.clipping
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.repair.bytes()
+    }
+    /// The same result for a frame that did not run the solve again.
+    pub(crate) fn reused(mut self) -> Self {
+        self.highlights.time = Duration::ZERO;
+        self.time = Duration::ZERO;
+        self
+    }
 }
 impl Reconstructed {
     pub(crate) fn clipping(&self) -> [f32; 3] {
@@ -428,14 +451,87 @@ pub(crate) fn reconstruct_highlights(
     })
 }
 
+/// The first part of [`reconstruct_highlights`] on a preview, when the method
+/// can resume after it. [`finish_highlights`] completes the stage.
+pub(crate) fn solve_highlights(
+    frame: &mut RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    highlights: &PreparedHighlights,
+) -> Result<Option<Solved>> {
+    let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
+    if options.cfa.is_some() {
+        return Ok(None);
+    }
+    output_crop(
+        options.crop,
+        frame.mosaic.size(),
+        frame.active_area,
+        frame.crop,
+    )?;
+    let start = Instant::now();
+    let repair = options.highlight.solve_cfa(
+        &mut frame.mosaic,
+        frame.active_area,
+        highlights.clipping,
+        backend,
+    )?;
+    Ok(repair.map(|repair| Solved {
+        highlights: highlights.clone(),
+        repair,
+        time: start.elapsed() + highlights.time,
+    }))
+}
+
+/// The rest of [`reconstruct_highlights`] after [`solve_highlights`].
+pub(crate) fn finish_highlights(
+    frame: &mut RawFrame,
+    options: &DevelopOptions,
+    solved: Solved,
+) -> Result<Reconstructed> {
+    let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
+    let color = camera::compile_with_camera(
+        &frame.metadata,
+        &options.white_balance,
+        options.gamut.as_ref(),
+    )?;
+    let start = Instant::now();
+    let cfa_metadata = options.highlight.finish_cfa(
+        &mut frame.mosaic,
+        frame.active_area,
+        solved.highlights.clipping,
+        color.gains,
+        &solved.repair,
+    )?;
+    let time = start.elapsed() + solved.time;
+    if options.crop != CropMode::Full {
+        // The masked border is discarded; keep it out of the interpolation.
+        frame.mosaic.mirror_outside(frame.active_area);
+    }
+    Ok(Reconstructed {
+        highlights: solved.highlights,
+        cfa_metadata,
+        time,
+    })
+}
+
+/// A preview's use of the host route of [`develop_reconstructed`], which
+/// demosaics and filters apart: the interpolation to resume from, or where to
+/// keep the one it computes.
+pub(crate) enum HostDemosaic<'a> {
+    Resume(RgbImage<Interpolation>),
+    Keep(&'a dyn Fn(&RgbImage<Interpolation>)),
+}
+
 /// Demosaic and colour, or the CFA export, of a frame whose highlight stage
-/// has run ([`reconstruct_highlights`]).
+/// has run ([`reconstruct_highlights`]). Exports pass no `host`.
 pub(crate) fn develop_reconstructed(
     frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     sample_type: ExrSampleType,
     reconstructed: Reconstructed,
+    host: Option<HostDemosaic<'_>>,
 ) -> Result<DevelopedFrame> {
     let kind = frame.mosaic.pattern.kind();
     let configured = options;
@@ -467,10 +563,20 @@ pub(crate) fn develop_reconstructed(
     let bayer_highlights = cfa_highlights.is_some();
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
+    let filtered = |rgb: RgbImage<Interpolation>| match options.algorithm.post_filter() {
+        Some(filter) => filter.apply_rgb(rgb),
+        None => rgb,
+    };
     // Colour is a fixed epilogue of develop: the backend applies white
     // balance and gamut (and binary16 rounding for half output) in its
     // readback, or per tile.
-    let (pixels, demosaic_time, color_time) = if let Some(developed) = backend.try_develop(
+    let (pixels, demosaic_time, color_time) = if let Some(HostDemosaic::Resume(rgb)) = host {
+        let encoded_rgb = filtered(rgb);
+        let demosaic_time = start.elapsed();
+        let start = Instant::now();
+        let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
+        (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
+    } else if let Some(developed) = backend.try_develop(
         options.algorithm.as_ref(),
         &frame.mosaic,
         options.transfer(),
@@ -489,7 +595,15 @@ pub(crate) fn develop_reconstructed(
         )
     } else {
         let encoded = transfer::encode_bayer(frame.mosaic, options.transfer());
-        let encoded_rgb = backend.demosaic(options.algorithm.as_ref(), &encoded)?;
+        let encoded_rgb = match host {
+            Some(HostDemosaic::Keep(keep)) if backend.name() == "cpu" => {
+                let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
+                let rgb = backend.demosaic(unfiltered.as_ref(), &encoded)?;
+                keep(&rgb);
+                filtered(rgb)
+            }
+            _ => backend.demosaic(options.algorithm.as_ref(), &encoded)?,
+        };
         drop(encoded);
         let demosaic_time = start.elapsed();
         // On the host, colour starts from the transfer-encoded RGB: the
