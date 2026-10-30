@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use vkraw_core::{
     develop::{DevelopedFrame, DevelopedPixels},
-    image::{CfaPattern, Orientation, Rect, Size},
+    image::{CfaPattern, Orientation, Plane, Rect, Size},
 };
 
 /// One level of the pyramid: interleaved RGB rows.
@@ -24,22 +24,25 @@ impl Level {
     pub fn get(&self, x: usize, y: usize) -> [f32; 3] {
         self.rgb[y * self.width + x]
     }
+    /// The next level: each sample the mean of the up to four it covers.
     fn half(&self) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
         let mut rgb = vec![[0.; 3]; width * height];
+        let row_at = |y: usize| self.rgb.get(y * self.width..(y + 1) * self.width);
         rgb.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+            let (upper, lower) = (
+                row_at(2 * y).unwrap_or(&[]),
+                row_at(2 * y + 1).unwrap_or(&[]),
+            );
             for (x, out) in row.iter_mut().enumerate() {
                 let mut sum = [0f32; 3];
                 let mut n = 0.;
-                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                    let (sx, sy) = (2 * x + dx, 2 * y + dy);
-                    if sx < self.width && sy < self.height {
-                        let v = self.get(sx, sy);
-                        for c in 0..3 {
-                            sum[c] += v[c];
-                        }
-                        n += 1.;
-                    }
+                for v in [upper, lower]
+                    .into_iter()
+                    .flat_map(|r| r.get(2 * x..).unwrap_or(&[]).iter().take(2))
+                {
+                    sum = std::array::from_fn(|c| sum[c] + v[c]);
+                    n += 1.;
                 }
                 *out = sum.map(|v| v / n);
             }
@@ -98,9 +101,7 @@ impl ViewImage {
         let (frame_size, sensor_pattern, mosaic) = match &frame.pixels {
             DevelopedPixels::Rgb(image) => {
                 crop.validate(image.size())?;
-                fill(&mut rgb, out.width, |x, y| {
-                    image.get(crop.x + x, crop.y + y)
-                });
+                interleave(&mut rgb, out.width, crop, image.planes());
                 (image.size(), None, None)
             }
             DevelopedPixels::RgbHalf(image) => {
@@ -198,6 +199,17 @@ fn fill(rgb: &mut [[f32; 3]], width: usize, sample: impl Fn(usize, usize) -> [f3
     rgb.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
         for (x, out) in row.iter_mut().enumerate() {
             *out = sample(x, y);
+        }
+    });
+}
+/// The rows of `crop` of three planes, as interleaved RGB.
+fn interleave(rgb: &mut [[f32; 3]], width: usize, crop: Rect, planes: &[Plane; 3]) {
+    let stride = planes[0].size().width;
+    rgb.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+        let start = (crop.y + y) * stride + crop.x;
+        let [r, g, b] = planes.each_ref().map(|p| &p.data()[start..start + width]);
+        for (x, out) in row.iter_mut().enumerate() {
+            *out = [r[x], g[x], b[x]];
         }
     });
 }
