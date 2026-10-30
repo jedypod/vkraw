@@ -519,22 +519,25 @@ fn camera_metadata(decoder: &dyn Decoder, raw: &rawler::RawImage) -> Result<Came
             }
         }
     }
-    if !metadata.tags.contains_key(&50721) {
-        let mut matrices: Vec<_> = raw.color_matrix.iter().collect();
-        matrices.sort_by_key(|(i, _)| u16::from(**i));
-        for (index, (illuminant, matrix)) in matrices
+    if !metadata.tags.contains_key(&50721)
+        && let Some(profile) = raw.as_shot_camera_profile()
+    {
+        let mut slots = profile.unpack(None);
+        slots.sort_by_key(|slot| u16::from(slot.illuminant));
+        for (index, slot) in slots
             .into_iter()
-            .filter(|(_, m)| m.len() == 9)
+            .filter(|slot| slot.color_matrix.len() == 9)
             .take(2)
             .enumerate()
         {
             metadata.tags.insert(
                 50721 + index as u16,
-                matrix.iter().map(|&v| v as f64).collect(),
+                slot.color_matrix.iter().map(|&v| v as f64).collect(),
             );
-            metadata
-                .tags
-                .insert(50778 + index as u16, vec![u16::from(*illuminant) as f64]);
+            metadata.tags.insert(
+                50778 + index as u16,
+                vec![u16::from(slot.illuminant) as f64],
+            );
         }
     }
     Ok(metadata)
