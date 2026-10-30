@@ -483,7 +483,9 @@ impl Coordinator {
 impl Drop for Coordinator {
     fn drop(&mut self) {
         self.shutdown();
-        if let Some(active) = self.inner.export.lock().unwrap().take() {
+        // Release the lock before joining: the export thread takes it too.
+        let active = self.inner.export.lock().unwrap().take();
+        if let Some(active) = active {
             let _ = active.thread.join();
         }
         for worker in self.workers.drain(..) {
