@@ -39,6 +39,7 @@ pub struct CameraMetadata {
 }
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.
+#[derive(Clone)]
 pub struct RawFrame {
     pub mosaic: CfaImage<Linear>,
     /// Camera default crop, retained as source metadata.
@@ -57,6 +58,7 @@ pub struct RawFrame {
 /// A source the camera stored already demosaiced (Canon sRAW/mRAW and
 /// LinearRaw DNG): one linear camera-RGB triple per pixel.
 /// Like [`RawFrame`], already in output orientation.
+#[derive(Clone)]
 pub struct RgbFrame {
     pub rgb: RgbImage<Linear>,
     pub crop: Rect,
@@ -67,6 +69,7 @@ pub struct RgbFrame {
     pub white_level: f32,
     pub metadata: CameraMetadata,
 }
+#[derive(Clone)]
 pub enum Decoded {
     Cfa(RawFrame),
     Rgb(RgbFrame),

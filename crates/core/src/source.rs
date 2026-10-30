@@ -195,6 +195,13 @@ pub fn shot_info(source: &FrameSource) -> Result<ShotInfo> {
         Some(i) => clip_frame(source, i)?.shot_info(i),
     }
 }
+/// The length and modification time of `source`'s file, which identify its
+/// contents for the preview cache.
+pub(crate) fn identity(source: &FrameSource) -> Result<(u64, Option<SystemTime>)> {
+    let stat = std::fs::metadata(&source.path)
+        .with_context(|| format!("open {}", source.path.display()))?;
+    Ok((stat.len(), stat.modified().ok()))
+}
 /// Bytes read from storage to decode `source`, for memory planning.
 pub fn stored_bytes(source: &FrameSource) -> Result<usize> {
     match source.index {

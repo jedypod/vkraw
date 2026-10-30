@@ -406,7 +406,7 @@ impl Window<'_> {
 
 /// A colour filter array mosaic: one sample per photosite, its colour given
 /// by `pattern` anchored at the image origin.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CfaImage<D> {
     pub(crate) plane: Plane,
     pub pattern: CfaPattern,
@@ -524,7 +524,7 @@ impl HalfRgbImage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RgbImage<D> {
     pub(crate) planes: [Plane; 3],
     domain: PhantomData<D>,

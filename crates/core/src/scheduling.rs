@@ -1,6 +1,8 @@
 //! Bounded decode/develop/encode stages, with one shared compute pool.
 //! Reservations live until output completion, covering queued frames as well.
 mod planning;
+mod preview_cache;
+pub use preview_cache::{Boundary, CacheUse, StageKeys};
 
 use crate::{
     backend::{ComputeBackend, CpuBackend},
@@ -95,6 +97,8 @@ struct State {
     /// Host bytes charged to retained results. They are already allocated, so
     /// a live reading of available memory has subtracted them once already.
     retained: usize,
+    /// The part of `retained` held by the preview cache.
+    cached: usize,
     /// Requests blocked in admission.
     turns: Turns,
 }
@@ -197,6 +201,9 @@ struct Budget {
     /// Changed only while no processing lease is admitted.
     limits: Mutex<Limits>,
     available: fn() -> Option<usize>,
+    /// Frames kept between previews, charged as retained bytes. Lock order:
+    /// the cache, then the state.
+    cache: Mutex<preview_cache::Cache>,
 }
 struct Lease {
     budget: Arc<Budget>,
@@ -247,6 +254,13 @@ impl Lease {
                 return Ok(());
             }
             s.reshare(Some(resized), Some(self.share));
+            // Cached preview frames give way before anything waits.
+            if s.cached > 0 {
+                drop(s);
+                self.budget.cache_evict();
+                s = self.budget.state.lock().unwrap();
+                continue;
+            }
             // With this decoder as the sole lease, backend cache is idle.
             if s.count == 1 && s.cache_bytes > 0 {
                 drop(s);
@@ -474,6 +488,14 @@ impl Budget {
                 s = self.state.lock().unwrap();
                 continue;
             }
+            // Cached preview frames give way before a request waits or
+            // fails, and before an unknown-size decode sizes its placeholder.
+            if s.cached > 0 && (exclusive || additional > available_limit.saturating_sub(s.bytes)) {
+                drop(s);
+                self.cache_evict();
+                s = self.state.lock().unwrap();
+                continue;
+            }
             if exclusive && s.count == 0 && bytes == 0 {
                 break Err(if s.bytes > 0 {
                     anyhow::anyhow!(
@@ -539,6 +561,38 @@ impl Budget {
             budget: self.clone(),
             share,
             exclusive,
+            cancel: cancel.clone(),
+            counted: true,
+        })
+    }
+}
+impl Budget {
+    /// Admit `bytes` of host storage at once, or None while another request
+    /// waits for admission or the room is short. It never waits, evicts or
+    /// releases anything, so opportunistic work cannot displace other work.
+    fn try_acquire(self: &Arc<Self>, bytes: usize, cancel: &Arc<AtomicBool>) -> Option<Lease> {
+        let limits = self.limits();
+        let mut s = self.state.lock().unwrap();
+        let room = self.ceiling(limits, &s, 0).saturating_sub(s.bytes);
+        if s.turns.batch_waiting + s.turns.preview_waiting > 0
+            || s.exclusive
+            || s.count >= limits.inflight
+            || bytes > room
+        {
+            return None;
+        }
+        let share = Share {
+            host: bytes,
+            workspace: 0,
+        };
+        s.reshare(None, Some(share));
+        s.count += 1;
+        s.peak_bytes = s.peak_bytes.max(s.bytes);
+        s.peak_count = s.peak_count.max(s.count);
+        Some(Lease {
+            budget: self.clone(),
+            share,
+            exclusive: false,
             cancel: cancel.clone(),
             counted: true,
         })
@@ -726,6 +780,7 @@ impl SharedResources {
                     inflight: schedule.max_inflight,
                     policy: schedule.memory_policy,
                 }),
+                cache: Default::default(),
                 available: crate::memory::host_available,
             }),
             pool: Mutex::new((schedule.threads, Arc::new(pool))),
@@ -778,6 +833,15 @@ impl SharedResources {
     pub fn reserved_bytes(&self) -> usize {
         self.budget.state.lock().unwrap().bytes
     }
+    /// Keep cached preview frames for `viewed` and `neighbours` only;
+    /// neighbours keep their [`Boundary::Decoded`] frame alone.
+    pub fn preview_cache_focus(&self, viewed: &FrameSource, neighbours: &[FrameSource]) {
+        self.budget.cache_focus(viewed, neighbours);
+    }
+    /// Bytes charged to cached preview frames.
+    pub fn preview_cache_bytes(&self) -> usize {
+        self.budget.cached_bytes()
+    }
     /// Processing frames currently admitted (retained results excluded).
     pub fn active_frames(&self) -> usize {
         self.budget.state.lock().unwrap().count
@@ -810,12 +874,43 @@ struct DecodedFrame {
     decode_time: Duration,
     resources: planning::ProcessingResources,
     highlights: Prepared,
+    /// The cached boundary the frame started from; None for the file.
+    start: Option<Boundary>,
+    keep: Option<Keep>,
 }
 /// Highlight preparation measured at decode, for admission, and reused by
 /// development.
 enum Prepared {
     Cfa(develop::PreparedHighlights),
+    /// A cached frame whose highlight stage has run.
+    Reconstructed(develop::Reconstructed),
     Rgb(develop::PreparedRgb),
+}
+impl Prepared {
+    fn time(&self) -> Duration {
+        match self {
+            Self::Cfa(h) => h.time(),
+            Self::Reconstructed(_) => Duration::ZERO,
+            Self::Rgb(h) => h.time(),
+        }
+    }
+}
+/// A preview's frame to cache after highlight reconstruction.
+struct Keep {
+    source: FrameSource,
+    identity: preview_cache::Identity,
+    key: u64,
+}
+/// `keys` with the backend's identity in the boundaries it runs: highlight
+/// reconstruction solves on the backend.
+fn backend_keys(keys: StageKeys, backend: &dyn ComputeBackend) -> StageKeys {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (keys.highlighted, backend.name()).hash(&mut hasher);
+    StageKeys {
+        highlighted: hasher.finish(),
+        ..keys
+    }
 }
 /// Plan, admit and decode one frame, then grow its reservation to the
 /// measured requirement before development.
@@ -831,9 +926,24 @@ fn decode_frame(
     probe: &dyn Fn(&FrameSource) -> Result<Option<raw::Probed>>,
     cancel: &Arc<AtomicBool>,
     priority: Priority,
+    cache: Option<&CacheUse>,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<DecodedFrame> {
     ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
+    let budget = &shared.budget;
+    let cache = match cache {
+        Some(c) => {
+            let identity = source::identity(input)?;
+            let c = CacheUse {
+                keys: backend_keys(c.keys, backend),
+                ..*c
+            };
+            // Release stale frames before they count against admission.
+            budget.cache_prune(input, identity, &c.keys);
+            Some((c, identity))
+        }
+        None => None,
+    };
     let file_bytes = source::stored_bytes(input)?;
     let probed = probe(input)?;
     // Plan against the limit admission enforces, not the caller's reading.
@@ -863,24 +973,62 @@ fn decode_frame(
     on_stage(Stage::Decoding);
     let start = Instant::now();
     let pool = shared.pool();
-    let mut frame = pool.install(|| {
-        source::decode(
-            input,
-            if options.cfa == Some(develop::CfaMode::Raw) {
-                raw::Normalize::RawCodes
-            } else {
-                raw::Normalize::Yes
-            },
-            options.orient,
-        )
-    })?;
+    let hit = cache.and_then(|(c, identity)| budget.cache_take(input, identity, &c));
+    let start_at = hit.as_ref().map(|h| h.boundary);
+    let (mut frame, reconstructed) = match hit {
+        Some(hit) => (hit.frame, hit.reconstructed),
+        None => {
+            let frame = pool.install(|| {
+                source::decode(
+                    input,
+                    if options.cfa == Some(develop::CfaMode::Raw) {
+                        raw::Normalize::RawCodes
+                    } else {
+                        raw::Normalize::Yes
+                    },
+                    options.orient,
+                )
+            })?;
+            (frame, None)
+        }
+    };
+    // Keep a copy of `frame` at `boundary` when this preview passes it.
+    let keep = |boundary: Boundary, frame: &raw::Decoded| {
+        if let Some((c, identity)) = &cache
+            && start_at < Some(boundary)
+            && (boundary == Boundary::Decoded || boundary == c.keep)
+        {
+            let entry = preview_cache::Entry {
+                boundary,
+                key: c.keys.at(boundary),
+                frame: frame.clone(),
+                reconstructed: None,
+            };
+            budget.cache_insert(input, *identity, true, entry);
+        }
+    };
+    keep(Boundary::Decoded, &frame);
+    if let raw::Decoded::Cfa(cfa) = &mut frame {
+        if start_at < Some(Boundary::Sensor) {
+            develop::prepare_sensor(cfa, options, Some(&pool))?;
+        }
+        keep(Boundary::Sensor, &frame);
+    }
     let (highlights, resources) = match &mut frame {
         raw::Decoded::Cfa(frame) => {
-            develop::prepare_sensor(frame, options, Some(&pool))?;
-            let highlights = pool.install(|| develop::prepare_highlights(frame, options))?;
-            let resources =
-                plan.after_decode_raw(frame, highlights.clipping, lease.share.total(), backend)?;
-            (Prepared::Cfa(highlights), resources)
+            let (highlights, clipping) = match reconstructed {
+                Some(r) => {
+                    let clipping = r.clipping();
+                    (Prepared::Reconstructed(r.reused()), clipping)
+                }
+                None => {
+                    let h = pool.install(|| develop::prepare_highlights(frame, options))?;
+                    let clipping = h.clipping;
+                    (Prepared::Cfa(h), clipping)
+                }
+            };
+            let resources = plan.after_decode_raw(frame, clipping, lease.share.total(), backend)?;
+            (highlights, resources)
         }
         raw::Decoded::Rgb(frame) => {
             let highlights = pool.install(|| develop::prepare_rgb(frame, options))?;
@@ -890,11 +1038,18 @@ fn decode_frame(
         }
     };
     // Reservation waits are queueing, not RAW decode work.
-    let decode_time = start.elapsed()
-        - match &highlights {
-            Prepared::Cfa(h) => h.time(),
-            Prepared::Rgb(h) => h.time(),
-        };
+    let decode_time = start.elapsed() - highlights.time();
+    let keep = cache
+        .filter(|(c, _)| {
+            c.keep == Boundary::Highlighted
+                && start_at < Some(Boundary::Highlighted)
+                && matches!(frame, raw::Decoded::Cfa(_))
+        })
+        .map(|(c, identity)| Keep {
+            source: input.clone(),
+            identity,
+            key: c.keys.highlighted,
+        });
     if let Some(target) = &resources.reservation_target {
         lease.resize_decoded(target.total_bytes, target.shared_workspace_bytes, || {
             backend.release_workspace()
@@ -906,6 +1061,8 @@ fn decode_frame(
         decode_time,
         resources,
         highlights,
+        start: start_at,
+        keep,
     })
 }
 /// A develop turn for a decoded frame, and the lanes its backend allows.
@@ -932,6 +1089,7 @@ fn develop_frame(
     (_turn, lanes): (DevelopTurn<'_>, usize),
     frame: raw::Decoded,
     highlights: Prepared,
+    keep: Option<Keep>,
     resources: &planning::ProcessingResources,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
@@ -964,13 +1122,35 @@ fn develop_frame(
         transfer: options.cfa.is_none().then_some(transfer),
     };
     let developed = shared.pool().install(|| match (frame, highlights) {
-        (raw::Decoded::Cfa(frame), Prepared::Cfa(highlights)) => develop::develop_prepared(
-            frame,
-            options,
-            &limited,
-            resources.settings.sample_type,
-            highlights,
-        ),
+        (raw::Decoded::Cfa(mut frame), Prepared::Cfa(highlights)) => {
+            let reconstructed =
+                develop::reconstruct_highlights(&mut frame, options, &limited, highlights)?;
+            if let Some(keep) = keep {
+                let entry = preview_cache::Entry {
+                    boundary: Boundary::Highlighted,
+                    key: keep.key,
+                    frame: raw::Decoded::Cfa(frame.clone()),
+                    reconstructed: Some(reconstructed.clone()),
+                };
+                budget.cache_insert(&keep.source, keep.identity, true, entry);
+            }
+            develop::develop_reconstructed(
+                frame,
+                options,
+                &limited,
+                resources.settings.sample_type,
+                reconstructed,
+            )
+        }
+        (raw::Decoded::Cfa(frame), Prepared::Reconstructed(reconstructed)) => {
+            develop::develop_reconstructed(
+                frame,
+                options,
+                &limited,
+                resources.settings.sample_type,
+                reconstructed,
+            )
+        }
         (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
             develop::develop_rgb_prepared(frame, options, &limited, highlights)
         }
@@ -991,6 +1171,9 @@ pub struct Preview<T> {
     pub warnings: Vec<String>,
     /// Charge for the retained result; drop it with the value.
     pub retention: Retention,
+    /// The cached boundary the preview started from; None when it read the
+    /// file.
+    pub start: Option<Boundary>,
 }
 /// One decoder and one encoder thread per frame that may be in flight.
 fn frame_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
@@ -1064,6 +1247,7 @@ pub fn develop_preview<T>(
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
     cancel: &Arc<AtomicBool>,
+    cache: Option<&CacheUse>,
     keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
     mut on_stage: impl FnMut(Stage),
 ) -> Result<Preview<T>> {
@@ -1086,6 +1270,7 @@ pub fn develop_preview<T>(
             &source::probe,
             cancel,
             Priority::Preview,
+            cache,
             &mut on_stage,
         )?;
         let DecodedFrame {
@@ -1094,6 +1279,8 @@ pub fn develop_preview<T>(
             decode_time,
             resources,
             highlights,
+            start,
+            keep: keep_highlighted,
         } = decoded;
         let mut warnings: Vec<_> = match &frame {
             raw::Decoded::Cfa(cfa) => options.algorithm_fallback(cfa.mosaic.pattern.kind()),
@@ -1106,6 +1293,7 @@ pub fn develop_preview<T>(
             turn,
             frame,
             highlights,
+            keep_highlighted,
             &resources,
             options,
             backend,
@@ -1128,8 +1316,56 @@ pub fn develop_preview<T>(
             timings,
             warnings,
             retention,
+            start,
         })
     })
+}
+/// Decode `input` into the preview cache as a neighbour's
+/// [`Boundary::Decoded`] frame under `key` ([`StageKeys::decoded`]), when its
+/// storage fits now. Returns whether a frame was cached. It never waits for,
+/// evicts or delays other work beyond its own decode; `cancel` stops it
+/// before decoding.
+pub fn prefetch_preview(
+    input: &FrameSource,
+    options: &DevelopOptions,
+    shared: &SharedResources,
+    cancel: &Arc<AtomicBool>,
+    key: u64,
+) -> Result<bool> {
+    let budget = &shared.budget;
+    let identity = source::identity(input)?;
+    if budget.cache_has_anchor(input, identity, key) {
+        return Ok(false);
+    }
+    let Some(probed) = source::probe(input)? else {
+        return Ok(false);
+    };
+    let bytes = planning::decode_bytes(probed, source::stored_bytes(input)?)?;
+    ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
+    let Some(lease) = budget.try_acquire(bytes, cancel) else {
+        return Ok(false);
+    };
+    let frame = guarded(|| {
+        shared.pool().install(|| {
+            source::decode(
+                input,
+                if options.cfa == Some(develop::CfaMode::Raw) {
+                    raw::Normalize::RawCodes
+                } else {
+                    raw::Normalize::Yes
+                },
+                options.orient,
+            )
+        })
+    })?;
+    drop(lease);
+    let entry = preview_cache::Entry {
+        boundary: Boundary::Decoded,
+        key,
+        frame,
+        reconstructed: None,
+    };
+    Ok(budget.cache_insert(input, identity, false, entry))
 }
 pub fn run(
     jobs: &[Job],
@@ -1321,6 +1557,7 @@ fn run_with_events_and_probe<O: Send>(
                             probe,
                             cancel,
                             Priority::Batch,
+                            None,
                             &mut on_stage,
                         )
                     });
@@ -1377,6 +1614,7 @@ fn run_with_events_and_probe<O: Send>(
                         decode_time,
                         resources,
                         highlights,
+                        ..
                     } = decoded;
                     let mut on_stage = |stage| {
                         let _ = tx.send(Message::Stage(index, stage));
@@ -1386,6 +1624,7 @@ fn run_with_events_and_probe<O: Send>(
                             turn,
                             frame,
                             highlights,
+                            None,
                             &resources,
                             options,
                             backend,
@@ -1520,6 +1759,7 @@ mod tests {
                 inflight: count,
                 policy: MemoryPolicy::Fixed(limit),
             }),
+            cache: Default::default(),
             available: crate::memory::host_available,
         })
     }
@@ -1621,6 +1861,7 @@ mod tests {
                 inflight: 4,
                 policy: MemoryPolicy::Fixed(120),
             }),
+            cache: Default::default(),
             available: || Some(120),
         });
         let prior = budget.acquire_workspace(90, 30, false).unwrap();
@@ -1675,6 +1916,7 @@ mod tests {
                     inflight: 4,
                     policy: MemoryPolicy::Auto,
                 }),
+                cache: Default::default(),
                 available: || Some(40 * 1024 * 1024), // Live ceiling: 32 MiB.
             });
             // Use the same phase boundaries as the decoder: unknown probe,
@@ -1763,6 +2005,7 @@ mod tests {
                     inflight: 4,
                     policy: MemoryPolicy::Auto,
                 }),
+                cache: Default::default(),
                 available: || {
                     if let Some(tx) = &*CHECKED.lock().unwrap() {
                         let _ = tx.send(());
@@ -1824,6 +2067,7 @@ mod tests {
                 inflight: 4,
                 policy: MemoryPolicy::Auto,
             }),
+            cache: Default::default(),
             available: || Some(0),
         });
         assert!(b.acquire_workspace(120, 120, true).is_err());
@@ -1841,6 +2085,7 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
+            cache: Default::default(),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         let a = b.acquire(80, false).unwrap();
@@ -1870,6 +2115,7 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
+            cache: Default::default(),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         let retained = b.acquire(50, false).unwrap().into_retention(50).unwrap();
@@ -1893,6 +2139,7 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
+            cache: Default::default(),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         FREE.store(250, Ordering::SeqCst);
@@ -1912,6 +2159,7 @@ mod tests {
                 inflight: 3,
                 policy: MemoryPolicy::Auto,
             }),
+            cache: Default::default(),
             available: || Some(FREE.load(Ordering::SeqCst)),
         });
         // Ceiling at admission: 80% of 125 = 100.
@@ -2081,6 +2329,7 @@ mod tests {
                     inflight: 4,
                     policy: MemoryPolicy::Auto,
                 }),
+                cache: Default::default(),
                 available: || {
                     if let Some(tx) = &*CHECKED.lock().unwrap() {
                         let _ = tx.send(());

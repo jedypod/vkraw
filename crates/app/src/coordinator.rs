@@ -602,6 +602,7 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         backend.compute.as_ref(),
         &shared,
         cancel,
+        None,
         |developed| {
             let view = pool.install(|| ViewImage::from_developed(developed))?;
             let bytes = view.bytes();

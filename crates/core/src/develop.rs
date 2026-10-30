@@ -305,6 +305,7 @@ fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: C
 }
 
 /// Prepare once, before scheduler scratch measurement, and reuse for processing.
+#[derive(Clone)]
 pub(crate) struct PreparedHighlights {
     pub clipping: [f32; 3],
     analysis: Option<highlight::clipping::Estimate>,
@@ -354,6 +355,88 @@ pub(crate) fn develop_prepared(
     sample_type: ExrSampleType,
     highlights: PreparedHighlights,
 ) -> Result<DevelopedFrame> {
+    let reconstructed = reconstruct_highlights(&mut frame, options, backend, highlights)?;
+    develop_reconstructed(frame, options, backend, sample_type, reconstructed)
+}
+
+/// What highlight reconstruction leaves besides the mosaic it repaired in
+/// place: the measurements and metadata the develop epilogue reports.
+#[derive(Clone)]
+pub(crate) struct Reconstructed {
+    highlights: PreparedHighlights,
+    cfa_metadata: Option<Vec<(String, String)>>,
+    /// Clipping analysis and the CFA stage.
+    time: Duration,
+}
+impl Reconstructed {
+    pub(crate) fn clipping(&self) -> [f32; 3] {
+        self.highlights.clipping
+    }
+    /// The same result for a frame that did not run the stage again.
+    pub(crate) fn reused(mut self) -> Self {
+        self.highlights.time = Duration::ZERO;
+        self.time = Duration::ZERO;
+        self
+    }
+}
+
+/// The CFA highlight stage of [`develop_prepared`]: reconstruction on the
+/// linear mosaic and, for cropped output, mirroring outside the active area.
+/// CFA exports bypass both.
+pub(crate) fn reconstruct_highlights(
+    frame: &mut RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    highlights: PreparedHighlights,
+) -> Result<Reconstructed> {
+    let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
+    if options.cfa.is_some() {
+        return Ok(Reconstructed {
+            highlights,
+            cfa_metadata: None,
+            time: Duration::ZERO,
+        });
+    }
+    output_crop(
+        options.crop,
+        frame.mosaic.size(),
+        frame.active_area,
+        frame.crop,
+    )?;
+    let color = camera::compile_with_camera(
+        &frame.metadata,
+        &options.white_balance,
+        options.gamut.as_ref(),
+    )?;
+    let start = Instant::now();
+    let cfa_metadata = options.highlight.apply_cfa(
+        &mut frame.mosaic,
+        frame.active_area,
+        highlights.clipping,
+        color.gains,
+        backend,
+    )?;
+    let time = start.elapsed() + highlights.time;
+    if options.crop != CropMode::Full {
+        // The masked border is discarded; keep it out of the interpolation.
+        frame.mosaic.mirror_outside(frame.active_area);
+    }
+    Ok(Reconstructed {
+        highlights,
+        cfa_metadata,
+        time,
+    })
+}
+
+/// Demosaic and colour, or the CFA export, of a frame whose highlight stage
+/// has run ([`reconstruct_highlights`]).
+pub(crate) fn develop_reconstructed(
+    frame: RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    sample_type: ExrSampleType,
+    reconstructed: Reconstructed,
+) -> Result<DevelopedFrame> {
     let kind = frame.mosaic.pattern.kind();
     let configured = options;
     let options = &*configured.for_cfa(kind)?;
@@ -363,6 +446,11 @@ pub(crate) fn develop_prepared(
         frame.active_area,
         frame.crop,
     )?;
+    let Reconstructed {
+        highlights,
+        cfa_metadata: cfa_highlights,
+        time: bayer_highlight_time,
+    } = reconstructed;
     if let Some(mode) = options.cfa {
         return develop_cfa(frame, options, mode, crop, highlights);
     }
@@ -376,20 +464,7 @@ pub(crate) fn develop_prepared(
     )?;
     let gains = color.gains;
     let matrix = color.camera_to_output;
-    let start = Instant::now();
-    let cfa_highlights = options.highlight.apply_cfa(
-        &mut frame.mosaic,
-        frame.active_area,
-        highlights.clipping,
-        gains,
-        backend,
-    )?;
     let bayer_highlights = cfa_highlights.is_some();
-    let bayer_highlight_time = start.elapsed() + highlights.time;
-    if options.crop != CropMode::Full {
-        // The masked border is discarded; keep it out of the interpolation.
-        frame.mosaic.mirror_outside(frame.active_area);
-    }
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
     // Colour is a fixed epilogue of develop: the backend applies white

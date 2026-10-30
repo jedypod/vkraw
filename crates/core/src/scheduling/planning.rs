@@ -542,6 +542,21 @@ fn rgb_host_bytes(
     };
     phases().context("resource estimate overflows")
 }
+/// Host storage of decoding alone: the source file, the decoder's samples
+/// and the decoded frame, as in the decode phase of [`host_bytes`].
+pub(super) fn decode_bytes(frame: Probed, file_bytes: usize) -> Result<usize> {
+    let per_pixel = match frame.layout {
+        Layout::Mosaic => DECODER_BYTES_PER_PIXEL + 4,
+        Layout::Rgb => RGB_DECODER_BYTES_PER_PIXEL + 12,
+    };
+    frame
+        .size
+        .pixels()
+        .checked_mul(per_pixel)
+        .and_then(|n| n.checked_add(file_bytes.checked_mul(2)?))
+        .and_then(|n| n.checked_add(FIXED_BYTES))
+        .context("resource estimate overflows")
+}
 /// Metadata and other per-frame allowances outside any one phase.
 const FIXED_BYTES: usize = 8 * 1024 * 1024;
 /// Decoded sensor samples, alive alongside the new f32 mosaic during decode.

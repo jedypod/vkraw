@@ -46,6 +46,7 @@ fn preview_develops_float_rgb_in_memory_and_retains_a_charge() {
         &CpuBackend,
         &shared,
         &cancel,
+        None,
         |frame| {
             assert!(matches!(frame.pixels, develop::DevelopedPixels::Rgb(_)));
             Ok((frame.crop, 4096))
@@ -107,6 +108,7 @@ fn preview_reserves_one_encoder_block() {
         &CpuBackend,
         &shared,
         &cancel,
+        None,
         // The processing reservation is still held here.
         |_| Ok((shared.reserved_bytes(), 0)),
         |_| {},
@@ -139,6 +141,7 @@ fn cancelled_preview_is_rejected_before_admission() {
         &CpuBackend,
         &shared,
         &cancel,
+        None,
         |_| Ok(((), 0)),
         |_| {},
     )
@@ -342,6 +345,7 @@ fn previews_and_batch_frames_take_turns_under_simultaneous_demand() {
                         &backend,
                         &shared,
                         &cancel,
+                        None,
                         |frame| Ok((frame.crop, 4096)),
                         |_| {},
                     )

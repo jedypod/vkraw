@@ -404,6 +404,7 @@ fn only_previews_warn_when_xtrans_frames_fall_back() {
             &CpuBackend,
             &shared,
             &Arc::new(AtomicBool::new(false)),
+            None,
             |_| Ok(((), 0)),
             |_| {},
         )

@@ -53,6 +53,7 @@ fn preview_latency(
                 gpu,
                 &shared,
                 &cancel,
+                None,
                 |_| Ok(((), 0)),
                 |_| {},
             )?;
