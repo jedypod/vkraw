@@ -60,17 +60,18 @@ pub struct ClipSummary {
     /// Frames per second, as numerator and denominator.
     pub fps: (u32, u32),
     pub probed: Probed,
-    /// Conditions that apply to every frame; each developed frame repeats them.
-    pub warnings: Vec<String>,
 }
-/// An open clip. Implementations index the container once when opened and
-/// read frames with positional I/O, so one clip serves many threads.
+/// A clip known at least by its summary. Implementations index the container
+/// once, when a frame is first requested, and read frames with positional
+/// I/O, so one clip serves many threads.
 pub trait Clip: Send + Sync {
     fn summary(&self) -> &ClipSummary;
     fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded>;
     fn shot_info(&self, index: u32) -> Result<ShotInfo>;
     /// Bytes read from storage to decode frame `index`.
     fn stored_bytes(&self, index: u32) -> Result<usize>;
+    /// Files this clip holds open.
+    fn open_files(&self) -> usize;
 }
 /// A clip container format.
 struct Format {
@@ -115,18 +116,33 @@ pub fn is_companion(path: &Path) -> bool {
     FORMATS.iter().any(|f| (f.is_companion)(path))
 }
 
-/// Clips kept open, most recently used last.
-const CACHED_CLIPS: usize = 16;
+/// Files the clip cache may hold open. A clip indexed since it was cached can
+/// overrun this until the next lookup.
+const OPEN_FILES: usize = 128;
 struct Cached {
     path: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
     clip: Arc<dyn Clip>,
 }
+/// Most recently used last.
 static CLIPS: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
 
-/// The clip at `path`, indexed once per process and reopened only when the
-/// file's length or modification time changes.
+/// Drop the least recently used clips holding files until `OPEN_FILES` is
+/// met. Clips that hold none cost only their summary, so they stay.
+fn evict(clips: &mut Vec<Cached>) {
+    let mut open: usize = clips.iter().map(|c| c.clip.open_files()).sum();
+    clips.retain(|c| {
+        let files = c.clip.open_files();
+        let keep = files == 0 || open <= OPEN_FILES;
+        if !keep {
+            open -= files;
+        }
+        keep
+    });
+}
+/// The clip at `path`, indexed at most once per process and reopened only
+/// when the file's length or modification time changes.
 pub fn open_clip(path: &Path) -> Result<Arc<dyn Clip>> {
     let format = format(path).with_context(|| format!("{} is not a clip", path.display()))?;
     let stat = std::fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
@@ -138,23 +154,22 @@ pub fn open_clip(path: &Path) -> Result<Arc<dyn Clip>> {
             if cached.len == len && cached.modified == modified {
                 let clip = cached.clip.clone();
                 clips.push(cached);
+                evict(&mut clips);
                 return Ok(clip);
             }
         }
     }
-    // Index outside the lock: other clips stay available meanwhile.
+    // Open outside the lock: other clips stay available meanwhile.
     let clip = (format.open)(path).with_context(|| format!("open {}", path.display()))?;
     let mut clips = CLIPS.lock().unwrap();
     clips.retain(|c| c.path != path);
-    if clips.len() == CACHED_CLIPS {
-        clips.remove(0);
-    }
     clips.push(Cached {
         path: path.to_owned(),
         len,
         modified,
         clip: clip.clone(),
     });
+    evict(&mut clips);
     Ok(clip)
 }
 /// The clip holding `source`, with its frame index checked.
@@ -218,4 +233,70 @@ fn still(source: &FrameSource) -> Result<&Path> {
         "{source} is a clip; name one of its frames"
     );
     Ok(&source.path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::bail;
+
+    struct Stub(usize);
+    impl Clip for Stub {
+        fn summary(&self) -> &ClipSummary {
+            unimplemented!()
+        }
+        fn decode(&self, _: u32, _: Normalize, _: OrientOptions) -> Result<Decoded> {
+            bail!("stub")
+        }
+        fn shot_info(&self, _: u32) -> Result<ShotInfo> {
+            bail!("stub")
+        }
+        fn stored_bytes(&self, _: u32) -> Result<usize> {
+            bail!("stub")
+        }
+        fn open_files(&self) -> usize {
+            self.0
+        }
+    }
+    fn cached(files: &[usize]) -> Vec<Cached> {
+        files
+            .iter()
+            .enumerate()
+            .map(|(i, &files)| Cached {
+                path: i.to_string().into(),
+                len: 0,
+                modified: None,
+                clip: Arc::new(Stub(files)),
+            })
+            .collect()
+    }
+    fn paths(clips: &[Cached]) -> Vec<String> {
+        clips.iter().map(|c| c.path.display().to_string()).collect()
+    }
+
+    #[test]
+    fn the_cache_evicts_the_oldest_clips_holding_files() {
+        let mut clips = cached(&[100, 0, 30, 90]);
+        evict(&mut clips);
+        // 220 open: dropping the oldest leaves 120; unindexed clips stay.
+        assert_eq!(paths(&clips), ["1", "2", "3"]);
+    }
+
+    #[test]
+    fn the_cache_keeps_every_clip_within_the_limit() {
+        let mut clips = cached(&[1; OPEN_FILES]);
+        evict(&mut clips);
+        assert_eq!(clips.len(), OPEN_FILES);
+        let mut clips = cached(&[1; OPEN_FILES + 1]);
+        evict(&mut clips);
+        assert_eq!(paths(&clips)[0], "1");
+        assert_eq!(clips.len(), OPEN_FILES);
+    }
+
+    #[test]
+    fn the_cache_holds_any_number_of_clips_without_open_files() {
+        let mut clips = cached(&[0; OPEN_FILES * 4]);
+        evict(&mut clips);
+        assert_eq!(clips.len(), OPEN_FILES * 4);
+    }
 }

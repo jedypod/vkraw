@@ -133,6 +133,11 @@ pub struct PlanView {
     pub changed_at: Option<Instant>,
 }
 
+/// A frame's headers, read away from the UI thread.
+enum ShotRead {
+    Reading(mpsc::Receiver<Result<raw::ShotInfo, String>>),
+    Done(Result<raw::ShotInfo, String>),
+}
 /// Where an import came from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ImportSource {
@@ -173,7 +178,7 @@ pub struct VKrawApp {
     pub dialogs: Dialogs,
     pub details: Option<FrameId>,
     /// The headers of the frame whose details are shown, read once.
-    shot_info: Option<(FrameId, Result<raw::ShotInfo, String>)>,
+    shot_info: Option<(FrameId, ShotRead)>,
     about: bool,
     glob_entry: Option<String>,
     session_path: Option<PathBuf>,
@@ -376,6 +381,11 @@ impl VKrawApp {
                 .cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+    /// Whether the details window is still waiting for a frame's headers.
+    #[cfg(test)]
+    pub fn reading_shot(&self) -> bool {
+        matches!(self.shot_info, Some((_, ShotRead::Reading(_))))
     }
     pub fn scanning(&self) -> bool {
         self.scan.active > 0
@@ -1910,13 +1920,29 @@ impl VKrawApp {
             return;
         };
         if self.shot_info.as_ref().is_none_or(|(f, _)| *f != id) {
-            // Headers only: quick enough to read when the window opens.
-            let info = source::shot_info(&frame.source).map_err(|e| format!("{e:#}"));
-            self.shot_info = Some((id, info));
+            // A clip may need indexing first, which takes seconds on slow disks.
+            let (tx, rx) = mpsc::channel();
+            let (source, ctx) = (frame.source.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let info = source::shot_info(&source).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(info);
+                ctx.request_repaint();
+            });
+            self.shot_info = Some((id, ShotRead::Reading(rx)));
         }
-        let Some((_, info)) = &self.shot_info else {
+        let Some((_, read)) = &mut self.shot_info else {
             return;
         };
+        if let ShotRead::Reading(rx) = read {
+            match rx.try_recv() {
+                Ok(info) => *read = ShotRead::Done(info),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *read = ShotRead::Done(Err("reading the headers failed".into()));
+                }
+            }
+        }
+        let read = &*read;
         egui::Grid::new("details").num_columns(2).show(ui, |ui| {
             ui.label("Source");
             ui.label(frame.source.to_string());
@@ -1926,11 +1952,16 @@ impl VKrawApp {
                 ui.label(units::describe(bytes as usize));
                 ui.end_row();
             }
-            match info {
-                Ok(info) => shot_rows(ui, info),
-                Err(e) => {
+            match read {
+                ShotRead::Done(Ok(info)) => shot_rows(ui, info),
+                ShotRead::Done(Err(e)) => {
                     ui.label("Headers");
                     ui.colored_label(ui.visuals().error_fg_color, e);
+                    ui.end_row();
+                }
+                ShotRead::Reading(_) => {
+                    ui.label("Headers");
+                    ui.label("Reading…");
                     ui.end_row();
                 }
             }

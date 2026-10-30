@@ -2007,6 +2007,8 @@ fn frame_details_describe_the_shot() {
     h.get_by_label("Details").click_accesskit();
     h.step();
     h.step();
+    until(&mut h, "headers", |a| !a.reading_shot());
+    h.step();
     h.get_by_label("Synthetic Bayer");
     h.get_by_label("1/200 s · f/2.8 · ISO 400");
     h.get_by_label("32×24");

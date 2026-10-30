@@ -9,8 +9,17 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use mlvio::{Compression, FrameMeta};
-use std::{path::Path, sync::Arc};
+use mlvio::{
+    Block, Compression, FrameMeta, Tag,
+    block::{FileHeader, parse_block},
+    clip::sibling_chunks,
+    scan::{BlockIter, MAX_META_PAYLOAD, read_header, read_payload},
+};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 pub(super) const FORMAT: Format = Format {
     extensions: &["mlv"],
@@ -25,20 +34,123 @@ fn is_companion(path: &Path) -> bool {
     })
 }
 fn open(path: &Path) -> Result<Arc<dyn Clip>> {
-    let clip = mlvio::Clip::open(path)?;
-    Ok(Arc::new(Mlv::new(clip)?))
+    let (summary, index) = match outline(path) {
+        Some(summary) => (summary, OnceLock::new()),
+        None => {
+            let mlv = Mlv::new(mlvio::Clip::open(path)?, None)?;
+            (mlv.summary(), OnceLock::from(mlv))
+        }
+    };
+    Ok(Arc::new(LazyMlv {
+        path: path.to_owned(),
+        summary,
+        index,
+        indexing: Mutex::new(()),
+    }))
+}
+/// `file`'s `MLVI` header.
+fn file_header(file: &File) -> Option<FileHeader> {
+    let header = read_header(file, 0).ok()?;
+    if header.tag != Tag::MLVI {
+        return None;
+    }
+    let payload = read_payload(file, 0, &header, 4096).ok()?;
+    Some(FileHeader::from_bytes(&header, &payload)).filter(|h| !h.truncated)
+}
+/// The summary of the clip at `path` from its file headers and the blocks
+/// before its first frame. `None` when only indexing can tell, or can report
+/// what is wrong: a chunk's count is 0 after an interrupted recording, or the
+/// headers are damaged or unsupported.
+fn outline(path: &Path) -> Option<ClipSummary> {
+    let file = File::open(path).ok()?;
+    let main = file_header(&file)?;
+    if matches!(
+        Compression::from_video_class(main.video_class),
+        Compression::Unsupported(_)
+    ) {
+        return None;
+    }
+    let mut frames = main.video_frame_count;
+    let mut interrupted = frames == 0;
+    for chunk in sibling_chunks(path).ok()? {
+        let count = file_header(&File::open(chunk).ok()?)?.video_frame_count;
+        interrupted |= count == 0;
+        frames = frames.checked_add(count)?;
+    }
+    if interrupted {
+        return None;
+    }
+    let (offset, block) = BlockIter::new(&file)
+        .map_while(Result::ok)
+        .take_while(|(_, block)| block.tag != Tag::VIDF)
+        .find(|(_, block)| block.tag == Tag::RAWI)?;
+    let payload = read_payload(&file, offset, &block, MAX_META_PAYLOAD).ok()?;
+    let Block::RawInfo(raw) = parse_block(&block, &payload) else {
+        return None;
+    };
+    let size = Size::new(raw.x_res.into(), raw.y_res.into()).ok()?;
+    (raw.bits_per_pixel <= 16).then(|| ClipSummary {
+        frames,
+        fps: (main.fps_num, main.fps_den),
+        probed: Probed::mosaic(size),
+    })
+}
+
+/// A clip known by its headers until a frame is requested. Indexing reads
+/// every block in the container, once, and only then does it hold files open.
+struct LazyMlv {
+    path: PathBuf,
+    summary: ClipSummary,
+    index: OnceLock<Mlv>,
+    /// Held while indexing, so concurrent requests share one pass.
+    indexing: Mutex<()>,
+}
+impl LazyMlv {
+    fn index(&self) -> Result<&Mlv> {
+        if let Some(mlv) = self.index.get() {
+            return Ok(mlv);
+        }
+        let _indexing = self.indexing.lock().unwrap();
+        if let Some(mlv) = self.index.get() {
+            return Ok(mlv);
+        }
+        let clip = mlvio::Clip::open(&self.path)?;
+        let mlv = Mlv::new(clip, Some(self.summary.frames))?;
+        Ok(self.index.get_or_init(|| mlv))
+    }
+}
+impl Clip for LazyMlv {
+    fn summary(&self) -> &ClipSummary {
+        &self.summary
+    }
+    fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
+        self.index()?.decode(index, normalize, orient)
+    }
+    fn shot_info(&self, index: u32) -> Result<ShotInfo> {
+        self.index()?.shot_info(index)
+    }
+    fn stored_bytes(&self, index: u32) -> Result<usize> {
+        self.index()?.stored_bytes(index)
+    }
+    fn open_files(&self) -> usize {
+        self.index
+            .get()
+            .map_or(0, |mlv| mlv.clip.info().chunk_count)
+    }
 }
 
 struct Mlv {
     clip: mlvio::Clip,
-    summary: ClipSummary,
+    /// Conditions that apply to every frame; each developed frame repeats them.
+    warnings: Vec<String>,
     size: Size,
     pattern: CfaPattern,
     active: Rect,
     crop: Rect,
 }
 impl Mlv {
-    fn new(clip: mlvio::Clip) -> Result<Self> {
+    /// `recorded` is the frame count the headers gave.
+    fn new(clip: mlvio::Clip, recorded: Option<u32>) -> Result<Self> {
         let info = clip.info();
         if let Compression::Unsupported(kind) = info.compression {
             return Err(mlvio::Error::Unsupported(kind).into());
@@ -75,21 +187,27 @@ impl Mlv {
         if info.dropped_frames {
             warnings.push("the camera dropped frames while recording this clip".into());
         }
+        if let Some(recorded) = recorded.filter(|&recorded| recorded != frames) {
+            warnings.push(format!(
+                "the clip's headers record {recorded} frames but it holds {frames}"
+            ));
+        }
         warnings.extend(clip.warnings().iter().map(|w| format!("{:?}", w.kind)));
-        let summary = ClipSummary {
-            frames,
-            fps: info.fps_rational,
-            probed: Probed::mosaic(size),
-            warnings,
-        };
         Ok(Self {
             clip,
-            summary,
+            warnings,
             size,
             pattern,
             active,
             crop,
         })
+    }
+    fn summary(&self) -> ClipSummary {
+        ClipSummary {
+            frames: self.clip.frame_count() as u32,
+            fps: self.clip.info().fps_rational,
+            probed: Probed::mosaic(self.size),
+        }
     }
     fn camera_metadata(&self, meta: &FrameMeta) -> CameraMetadata {
         let info = self.clip.info();
@@ -98,7 +216,7 @@ impl Mlv {
         let mut metadata = CameraMetadata {
             make: make.into(),
             model: model.into(),
-            warnings: self.summary.warnings.clone(),
+            warnings: self.warnings.clone(),
             ..Default::default()
         };
         // WBAL records the camera's gains as 1024 over the multiplier.
@@ -151,10 +269,7 @@ impl Mlv {
         metadata
     }
 }
-impl Clip for Mlv {
-    fn summary(&self) -> &ClipSummary {
-        &self.summary
-    }
+impl Mlv {
     fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
         let meta = self.clip.frame_meta(index as usize)?;
         let mut samples = vec![0u16; self.size.pixels()];

@@ -184,8 +184,8 @@ with `.exr`.
 **Clips.** Magic Lantern MLV clips (`.MLV`, uncompressed or LJ92, 10/12/14-bit)
 are read with [mlvio](https://github.com/jedypod/mlvio). A clip is one input
 holding many frames; its split chunks (`NAME.M00`…) are found automatically,
-skipped in folders and globs, and rejected when named alone. Each clip is
-indexed once per run. Black and white levels, CFA, active area, the colour
+skipped in folders and globs, and rejected when named alone. Adding a clip reads
+only its headers; it is indexed once per run, when a frame is first needed. Black and white levels, CFA, active area, the colour
 matrix and the as-shot white balance (`WBAL` gains) come from the clip; camera,
 lens, ISO, shutter and recording time are kept as `mlv/*` EXR metadata. Dual ISO
 clips flagged by their `DISO` block develop as ordinary mosaics with a warning.

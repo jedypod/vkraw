@@ -126,11 +126,17 @@ Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
 the same normalize-and-orient code the stills use; a decoder that can only
 produce RGB (such as a vendor SDK) returns linear RGB like Canon sRAW does.
 
-Opening a clip indexes the whole container (MLV: one pass over the block
-headers). A process-wide cache keeps the 16 most recently used clips open,
-reopening one only when its file's size or modification time changes, so
-import, the viewer and every batch frame share one index. Frames are read with
-positional reads, so several threads decode from one open clip without locks.
+Opening a clip reads only its headers (MLV: each chunk's `MLVI` frame count and
+the `RAWI` before the first frame), so import and output planning stay fast on
+slow disks. The first frame requested indexes the whole container, one pass
+over the block headers, and that index is then kept. A clip whose headers
+cannot give its count, such as an interrupted recording, is indexed when
+opened; a count the index contradicts adds a warning to every developed frame.
+A process-wide cache shares clips between import, the viewer and every batch
+frame, reopening one only when its file's size or modification time changes,
+and holds at most 128 files open: indexed clips are evicted oldest first.
+Frames are read with positional reads, so several threads decode from one open
+clip without locks.
 
 A clip is always a sequence. Its frames are named by the sequence name
 template and its movie keeps the clip's frame rate (see the README).
@@ -556,7 +562,7 @@ of state between frames:
 ```mermaid
 flowchart TB
     subgraph Life["Kept for the whole run"]
-        CLIPS["Open clips and their frame indexes<br/>(16 most recent, process-wide)"]
+        CLIPS["Open clips and their frame indexes<br/>(at most 128 files open, process-wide)"]
         DEV["GPU device & queue"]
         PIPE["Compiled shader pipelines<br/>(compiled once, on first use)"]
         POOL["CPU worker pool"]
