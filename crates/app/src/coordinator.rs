@@ -11,7 +11,8 @@
 //! Previews keep intermediate frames in the shared budget's preview cache
 //! (see [`crate::stages`]), and after a preview the worker decodes the
 //! requested neighbours into it once it has been idle for
-//! [`PREFETCH_IDLE`], unless an export is running.
+//! [`PREFETCH_IDLE`], unless an export is running. After a change of image it
+//! also develops them, so stepping through images shows finished previews.
 use crate::{
     backend::{self, Backend},
     discovery::DiscoveredInput,
@@ -28,7 +29,7 @@ use anyhow::Result;
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -36,8 +37,10 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_core::{
-    scheduling::{self, Boundary, CacheUse, Event as CoreEvent, Retention, SharedResources, Stage},
-    source::FrameSource,
+    scheduling::{
+        self, Boundary, CacheUse, Event as CoreEvent, Retention, SharedResources, Stage, StageKeys,
+    },
+    source::{self, FrameSource, Identity},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,7 +162,7 @@ pub struct PreviewImage {
     pub frame: FrameId,
     pub revision: u64,
     pub processing_key: u64,
-    pub view: ViewImage,
+    pub view: Arc<ViewImage>,
     pub timings: FrameTimings,
     pub warnings: Vec<String>,
     /// Actual execution, which may differ from the request while a batch
@@ -227,7 +230,7 @@ struct Slot<T> {
     pending: Option<T>,
     in_flight: Option<Arc<AtomicBool>>,
     /// Optional work after a request, cancelled like it but not counted as
-    /// busy.
+    /// busy, unless the request wants that work's result.
     background: Option<Arc<AtomicBool>>,
     shutdown: bool,
 }
@@ -254,6 +257,12 @@ impl<T> Latest<T> {
             cancel.store(true, Ordering::Relaxed);
         }
         slot.pending = request;
+        self.changed.notify_all();
+    }
+    /// Submit a request that wants the running background work's result, so
+    /// it waits for that work instead of cancelling it.
+    fn submit_after_background(&self, request: T) {
+        self.slot.lock().unwrap().pending = Some(request);
         self.changed.notify_all();
     }
     fn next(&self) -> Option<(T, Arc<AtomicBool>)> {
@@ -302,6 +311,18 @@ impl<T> Latest<T> {
         slot.background = Some(cancel.clone());
         Some(cancel)
     }
+    /// Whether `idle` passes with no request arriving.
+    fn quiet(&self, idle: Duration) -> bool {
+        let slot = self.slot.lock().unwrap();
+        let (slot, _) = self
+            .changed
+            .wait_timeout_while(slot, idle, |s| s.pending.is_none() && !s.shutdown)
+            .unwrap();
+        slot.pending.is_none() && !slot.shutdown
+    }
+    fn pending(&self) -> bool {
+        self.slot.lock().unwrap().pending.is_some()
+    }
     fn background_done(&self) {
         self.slot.lock().unwrap().background = None;
     }
@@ -315,6 +336,10 @@ impl<T> Latest<T> {
 /// before prefetching neighbours: an edit that follows at once is not
 /// delayed by a prefetch decode.
 pub const PREFETCH_IDLE: Duration = Duration::from_millis(250);
+/// How much longer it waits, after decoding a neighbour, before developing
+/// it: a step that follows soon is not held up behind a develop, which cannot
+/// be stopped during highlight reconstruction.
+pub const PREFETCH_DEVELOP_IDLE: Duration = Duration::from_millis(250);
 /// Backends kept for reuse while idle (e.g. CPU for CFA and GPU).
 const IDLE_BACKENDS: usize = 2;
 #[derive(Default)]
@@ -338,6 +363,9 @@ struct Inner {
     export: Mutex<Option<Active>>,
     preview: Latest<PreviewRequest>,
     plan: Latest<PlanRequest>,
+    /// The neighbour and processing key the worker is developing in the
+    /// background.
+    prefetching: Mutex<Option<(FrameSource, u64)>>,
 }
 impl Inner {
     fn emit(&self, event: Event) {
@@ -417,15 +445,16 @@ impl Coordinator {
             export: Mutex::new(None),
             preview: Latest::new(),
             plan: Latest::new(),
+            prefetching: Mutex::new(None),
         });
         let preview = {
             let inner = inner.clone();
             std::thread::Builder::new()
                 .name("vkraw-preview".into())
                 .spawn(move || {
-                    let mut previous = None;
+                    let mut state = PreviewState::default();
                     while let Some((request, cancel)) = inner.preview.next() {
-                        let prefetch = run_preview(&inner, request, &cancel, &mut previous);
+                        let prefetch = run_preview(&inner, request, &cancel, &mut state);
                         inner.preview.done();
                         if let Some(prefetch) = prefetch
                             && let Some(cancel) = inner.preview.background(PREFETCH_IDLE)
@@ -507,7 +536,12 @@ impl Coordinator {
         }
     }
     pub fn request_preview(&self, request: PreviewRequest) {
-        self.inner.preview.submit(Some(request));
+        let wanted = (request.source.clone(), request.effective.processing_key());
+        if self.inner.prefetching.lock().unwrap().as_ref() == Some(&wanted) {
+            self.inner.preview.submit_after_background(request);
+        } else {
+            self.inner.preview.submit(Some(request));
+        }
     }
     /// Drop any pending preview and cancel the one in flight.
     pub fn cancel_preview(&self) {
@@ -626,23 +660,49 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
     }
 }
 
-/// Neighbours to decode into the preview cache after a preview.
+/// Neighbours to bring into the preview cache after a preview.
 struct Prefetch {
     neighbours: Vec<FrameSource>,
+    /// Develop them too: the user is stepping through images. After an edit
+    /// they are only decoded, or each pause would start develops that the
+    /// next edit waits behind.
+    develop: bool,
     effective: Effective,
-    key: u64,
+    keys: StageKeys,
     shared: Arc<SharedResources>,
+    backend: Arc<Backend>,
+}
+/// A finished preview as the cache keeps it.
+struct Finished {
+    view: Arc<ViewImage>,
+    warnings: Vec<String>,
+    backend: String,
+}
+/// The image last published. Weak: it stays charged only while the viewer
+/// holds it, and it joins the cache as a neighbour when the viewer moves on.
+struct Shown {
+    source: FrameSource,
+    identity: Identity,
+    developed: u64,
+    image: Weak<PreviewImage>,
+}
+/// What the preview worker remembers between requests.
+#[derive(Default)]
+struct PreviewState {
+    /// The last request's settings, which choose the frame it keeps for the
+    /// next ([`stages::Requested`]).
+    previous: Option<stages::Requested>,
+    shown: Option<Shown>,
 }
 
-/// Develop one preview, starting from the deepest cached frame its settings
-/// allow. `previous` holds the last request's settings, which choose the
-/// frame it keeps for the next ([`stages::Requested`]). Returns the
+/// Develop one preview, or serve it finished from the cache, otherwise
+/// starting from the deepest cached frame its settings allow. Returns the
 /// neighbours to prefetch once it succeeded.
 fn run_preview(
     inner: &Inner,
     request: PreviewRequest,
     cancel: &Arc<AtomicBool>,
-    previous: &mut Option<stages::Requested>,
+    state: &mut PreviewState,
 ) -> Option<Prefetch> {
     let PreviewRequest {
         frame,
@@ -669,10 +729,70 @@ fn run_preview(
             return None;
         }
     };
-    let requested = stages::Requested::next(previous.as_ref(), &effective);
-    *previous = Some(requested);
+    let requested = stages::Requested::next(state.previous.as_ref(), &effective);
+    state.previous = Some(requested);
+    let developed = scheduling::backend_keys(requested.keys, backend.compute.as_ref()).developed;
     let neighbours: Vec<_> = neighbours.into_iter().filter(|n| *n != source).collect();
-    shared.preview_cache_focus(&source, &neighbours);
+    shared.preview_cache_focus(&source, &neighbours, developed);
+    let navigated = state.shown.as_ref().is_none_or(|s| s.source != source);
+    // The image left behind stays one step away, unless it shows old settings.
+    if let Some(shown) = &state.shown
+        && navigated
+        && shown.developed == developed
+        && neighbours.contains(&shown.source)
+        && let Some(image) = shown.image.upgrade()
+    {
+        let finished = Finished {
+            view: image.view.clone(),
+            warnings: image.warnings.clone(),
+            backend: image.backend.clone(),
+        };
+        let bytes = finished.view.bytes();
+        shared.keep_developed(
+            &shown.source,
+            shown.identity,
+            developed,
+            Arc::new(finished),
+            bytes,
+        );
+    }
+    let prefetch = |effective, shared, backend| Prefetch {
+        neighbours: neighbours.clone(),
+        develop: navigated,
+        effective,
+        keys: requested.keys,
+        shared,
+        backend,
+    };
+    // A file that cannot be read is reported by the develop below.
+    let identity = source::identity(&source).ok();
+    let mut publish = |image: PreviewImage| {
+        let image = Arc::new(image);
+        state.shown = identity.map(|identity| Shown {
+            source: source.clone(),
+            identity,
+            developed,
+            image: Arc::downgrade(&image),
+        });
+        inner.emit(Event::Preview(PreviewEvent::Ready(image)));
+    };
+    if let Some((finished, retention)) =
+        identity.and_then(|i| shared.take_developed::<Finished>(&source, i, developed))
+    {
+        publish(PreviewImage {
+            frame,
+            revision,
+            processing_key,
+            view: finished.view.clone(),
+            timings: FrameTimings::default(),
+            warnings: finished.warnings.clone(),
+            backend: finished.backend.clone(),
+            processing: effective.processing.clone(),
+            start: Some(Boundary::Developed),
+            _retention: retention,
+        });
+        return Some(prefetch(effective, shared, backend));
+    }
     let schedule = effective.schedule(cancel.clone());
     let batch_active = || inner.batch_backend().is_some();
     let pool = shared.pool();
@@ -704,25 +824,19 @@ fn run_preview(
     );
     match result {
         Ok(preview) => {
-            let image = PreviewImage {
+            publish(PreviewImage {
                 frame,
                 revision,
                 processing_key,
-                view: preview.value,
+                view: Arc::new(preview.value),
                 timings: (&preview.timings).into(),
                 warnings: preview.warnings,
                 backend: backend.describe(),
                 processing: effective.processing.clone(),
                 start: preview.start,
                 _retention: preview.retention,
-            };
-            inner.emit(Event::Preview(PreviewEvent::Ready(Arc::new(image))));
-            Some(Prefetch {
-                neighbours,
-                key: requested.keys.decoded,
-                effective,
-                shared,
-            })
+            });
+            Some(prefetch(effective, shared, backend))
         }
         // A superseded request reports nothing; its successor follows.
         Err(_) if cancel.load(Ordering::Relaxed) => None,
@@ -733,12 +847,14 @@ fn run_preview(
     }
 }
 
-/// Decode neighbours into the preview cache until `cancel` or an export
-/// starts. A neighbour that cannot be prefetched is skipped: viewing it
+/// Bring neighbours into the preview cache until `cancel`, a request or an
+/// export. A neighbour that cannot be prefetched is skipped: viewing it
 /// reports its error.
 fn run_prefetch(inner: &Inner, prefetch: Prefetch, cancel: &Arc<AtomicBool>) {
+    let stop =
+        || cancel.load(Ordering::Relaxed) || inner.preview.pending() || inner.export_running();
     for neighbour in &prefetch.neighbours {
-        if cancel.load(Ordering::Relaxed) || inner.export_running() {
+        if stop() {
             return;
         }
         let _ = scheduling::prefetch_preview(
@@ -746,9 +862,62 @@ fn run_prefetch(inner: &Inner, prefetch: Prefetch, cancel: &Arc<AtomicBool>) {
             &prefetch.effective.develop,
             &prefetch.shared,
             cancel,
-            prefetch.key,
+            prefetch.keys.decoded,
         );
+        if prefetch.develop && inner.preview.quiet(PREFETCH_DEVELOP_IDLE) && !stop() {
+            let _ = develop_neighbour(inner, &prefetch, neighbour, cancel);
+        }
     }
+}
+/// Develop `neighbour` from its cached decoded frame and keep the result.
+fn develop_neighbour(
+    inner: &Inner,
+    prefetch: &Prefetch,
+    neighbour: &FrameSource,
+    cancel: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    let Prefetch {
+        effective,
+        keys,
+        shared,
+        backend,
+        ..
+    } = prefetch;
+    let identity = source::identity(neighbour)?;
+    let key = scheduling::backend_keys(*keys, backend.compute.as_ref()).developed;
+    if shared.has_developed(neighbour, identity, key)
+        || !shared.has_decoded(neighbour, identity, keys.decoded)
+    {
+        return Ok(());
+    }
+    *inner.prefetching.lock().unwrap() = Some((neighbour.clone(), effective.processing_key()));
+    let pool = shared.pool();
+    let result = scheduling::prefetch_develop(
+        neighbour,
+        &effective.develop,
+        &effective.exr,
+        &effective.schedule(cancel.clone()),
+        backend.compute.as_ref(),
+        shared,
+        cancel,
+        *keys,
+        |developed| {
+            let view = pool.install(|| ViewImage::from_developed(developed))?;
+            let bytes = view.bytes();
+            Ok((view, bytes))
+        },
+    );
+    *inner.prefetching.lock().unwrap() = None;
+    let preview = result?;
+    let (bytes, value) = (preview.value.bytes(), preview.value);
+    drop(preview.retention);
+    let finished = Finished {
+        view: Arc::new(value),
+        warnings: preview.warnings,
+        backend: backend.describe(),
+    };
+    shared.keep_developed(neighbour, identity, key, Arc::new(finished), bytes);
+    Ok(())
 }
 
 /// Whether a frame stopped because its run was cancelled.

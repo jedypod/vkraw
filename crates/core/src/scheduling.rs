@@ -11,11 +11,12 @@ use crate::{
     image::Size,
     memory::{MemoryPolicy, format_bytes},
     raw,
-    source::{self, FrameSource},
+    source::{self, FrameSource, Identity},
     tiling::MemoryLimitedBackend,
 };
 use anyhow::{Result, ensure};
 use std::{
+    any::Any,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     sync::{
@@ -115,7 +116,7 @@ impl Turns {
     fn waiting(&mut self, priority: Priority) -> &mut usize {
         match priority {
             Priority::Batch => &mut self.batch_waiting,
-            Priority::Preview => &mut self.preview_waiting,
+            Priority::Preview | Priority::Prefetch => &mut self.preview_waiting,
         }
     }
     fn enqueue(&mut self, priority: Priority) {
@@ -127,12 +128,12 @@ impl Turns {
     /// Whether a `priority` request must let the other kind go first.
     fn yields(&self, priority: Priority) -> bool {
         match priority {
-            Priority::Preview => self.batch_waiting > 0 && self.last_preview,
+            Priority::Preview | Priority::Prefetch => self.batch_waiting > 0 && self.last_preview,
             Priority::Batch => self.preview_waiting > 0 && !self.last_preview,
         }
     }
     fn admitted(&mut self, priority: Priority) {
-        self.last_preview = priority == Priority::Preview;
+        self.last_preview = priority != Priority::Batch;
     }
 }
 /// The error of a request cancelled while it waited or before it started.
@@ -214,6 +215,7 @@ struct Lease {
     /// Processing leases count against the in-flight limit; retained results
     /// ([`Retention`]) are charged without occupying a frame slot.
     counted: bool,
+    priority: Priority,
 }
 impl Lease {
     /// Refine one decoded frame before it can allocate its data-dependent graph.
@@ -254,6 +256,7 @@ impl Lease {
                 return Ok(());
             }
             s.reshare(Some(resized), Some(self.share));
+            ensure!(self.priority != Priority::Prefetch, "no room to prefetch");
             // Cached preview frames give way before anything waits.
             if s.cached > 0 {
                 drop(s);
@@ -473,6 +476,17 @@ impl Budget {
             // A larger workspace is charged once per develop turn.
             let shared = (workspace.max(s.active()) * s.lanes.max(1)).max(s.cache_bytes);
             let additional = bytes - workspace + shared - s.shared();
+            // A prefetch takes free room or nothing: it never waits or evicts.
+            // It is itself one of the preview requests waiting.
+            if priority == Priority::Prefetch
+                && (exclusive
+                    || s.exclusive
+                    || s.count >= limits.inflight
+                    || s.turns.batch_waiting + s.turns.preview_waiting > 1
+                    || additional > available_limit.saturating_sub(s.bytes))
+            {
+                break Err(anyhow::anyhow!("no room to prefetch"));
+            }
             if s.count == 0
                 && s.cache_bytes > 0
                 && (exclusive || additional > available_limit.saturating_sub(s.bytes))
@@ -563,6 +577,7 @@ impl Budget {
             exclusive,
             cancel: cancel.clone(),
             counted: true,
+            priority,
         })
     }
 }
@@ -595,6 +610,7 @@ impl Budget {
             exclusive: false,
             cancel: cancel.clone(),
             counted: true,
+            priority: Priority::Prefetch,
         })
     }
 }
@@ -644,6 +660,8 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 pub enum Priority {
     Batch,
     Preview,
+    /// Work nobody asked for yet: it takes free room or is refused.
+    Prefetch,
 }
 /// A frame stage the scheduler has actually entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -834,9 +852,48 @@ impl SharedResources {
         self.budget.state.lock().unwrap().bytes
     }
     /// Keep cached preview frames for `viewed` and `neighbours` only;
-    /// neighbours keep their [`Boundary::Decoded`] frame alone.
-    pub fn preview_cache_focus(&self, viewed: &FrameSource, neighbours: &[FrameSource]) {
-        self.budget.cache_focus(viewed, neighbours);
+    /// neighbours keep their [`Boundary::Decoded`] frame and any finished
+    /// preview for `developed` ([`backend_keys`]).
+    pub fn preview_cache_focus(
+        &self,
+        viewed: &FrameSource,
+        neighbours: &[FrameSource],
+        developed: u64,
+    ) {
+        self.budget.cache_focus(viewed, neighbours, developed);
+    }
+    /// Whether `source` holds a decoded frame for `key` to prefetch from.
+    pub fn has_decoded(&self, source: &FrameSource, identity: Identity, key: u64) -> bool {
+        self.budget.cache_has_anchor(source, identity, key)
+    }
+    /// Whether `source` holds a finished preview for `key`.
+    pub fn has_developed(&self, source: &FrameSource, identity: Identity, key: u64) -> bool {
+        self.budget.cache_has_developed(source, identity, key)
+    }
+    /// Keep a finished preview of `bytes` for `source` under `key`
+    /// ([`StageKeys::developed`] after [`backend_keys`]), evictable, when it
+    /// fits without waiting. Returns whether it was kept.
+    pub fn keep_developed<T: Any + Send + Sync>(
+        &self,
+        source: &FrameSource,
+        identity: Identity,
+        key: u64,
+        value: Arc<T>,
+        bytes: usize,
+    ) -> bool {
+        self.budget
+            .cache_keep_developed(source, identity, key, value, bytes)
+    }
+    /// Move out `source`'s finished preview for `key`, with the charge it now
+    /// carries.
+    pub fn take_developed<T: Any + Send + Sync>(
+        &self,
+        source: &FrameSource,
+        identity: Identity,
+        key: u64,
+    ) -> Option<(Arc<T>, Retention)> {
+        let (value, retention) = self.budget.cache_take_developed(source, identity, key)?;
+        Some((value.downcast().ok()?, retention))
     }
     /// Bytes charged to cached preview frames.
     pub fn preview_cache_bytes(&self) -> usize {
@@ -898,17 +955,21 @@ impl Prepared {
 /// A preview's frame to cache after highlight reconstruction.
 struct Keep {
     source: FrameSource,
-    identity: preview_cache::Identity,
+    identity: Identity,
     key: u64,
 }
 /// `keys` with the backend's identity in the boundaries it runs: highlight
-/// reconstruction solves on the backend.
-fn backend_keys(keys: StageKeys, backend: &dyn ComputeBackend) -> StageKeys {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (keys.highlighted, backend.name()).hash(&mut hasher);
+/// reconstruction solves on the backend, and so does everything after it.
+pub fn backend_keys(keys: StageKeys, backend: &dyn ComputeBackend) -> StageKeys {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mix = |key: u64| {
+        let mut hasher = DefaultHasher::new();
+        (key, backend.name()).hash(&mut hasher);
+        hasher.finish()
+    };
     StageKeys {
-        highlighted: hasher.finish(),
+        highlighted: mix(keys.highlighted),
+        developed: mix(keys.developed),
         ..keys
     }
 }
@@ -1094,6 +1155,7 @@ fn develop_frame(
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
+    cancel: &AtomicBool,
     on_stage: &mut dyn FnMut(Stage),
 ) -> Result<develop::DevelopedFrame> {
     on_stage(Stage::Developing);
@@ -1125,6 +1187,7 @@ fn develop_frame(
         (raw::Decoded::Cfa(mut frame), Prepared::Cfa(highlights)) => {
             let reconstructed =
                 develop::reconstruct_highlights(&mut frame, options, &limited, highlights)?;
+            ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
             if let Some(keep) = keep {
                 let entry = preview_cache::Entry {
                     boundary: Boundary::Highlighted,
@@ -1249,6 +1312,66 @@ pub fn develop_preview<T>(
     cancel: &Arc<AtomicBool>,
     cache: Option<&CacheUse>,
     keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
+    on_stage: impl FnMut(Stage),
+) -> Result<Preview<T>> {
+    develop_at(
+        Priority::Preview,
+        input,
+        options,
+        settings,
+        schedule,
+        backend,
+        shared,
+        cancel,
+        cache,
+        keep,
+        on_stage,
+    )
+}
+/// [`develop_preview`] for a neighbour nobody asked for yet, from its cached
+/// [`Boundary::Decoded`] frame. It takes free room only: it fails rather than
+/// wait for memory or evict anything.
+#[allow(clippy::too_many_arguments)]
+pub fn prefetch_develop<T>(
+    input: &FrameSource,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    shared: &SharedResources,
+    cancel: &Arc<AtomicBool>,
+    keys: StageKeys,
+    keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
+) -> Result<Preview<T>> {
+    develop_at(
+        Priority::Prefetch,
+        input,
+        options,
+        settings,
+        schedule,
+        backend,
+        shared,
+        cancel,
+        Some(&CacheUse {
+            keys,
+            keep: Boundary::Decoded,
+        }),
+        keep,
+        |_| {},
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn develop_at<T>(
+    priority: Priority,
+    input: &FrameSource,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    shared: &SharedResources,
+    cancel: &Arc<AtomicBool>,
+    cache: Option<&CacheUse>,
+    keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
     mut on_stage: impl FnMut(Stage),
 ) -> Result<Preview<T>> {
     // Nothing is encoded: plan one encoder block rather than spending the
@@ -1269,7 +1392,7 @@ pub fn develop_preview<T>(
             shared,
             &source::probe,
             cancel,
-            Priority::Preview,
+            priority,
             cache,
             &mut on_stage,
         )?;
@@ -1288,7 +1411,7 @@ pub fn develop_preview<T>(
         }
         .into_iter()
         .collect();
-        let turn = enter_develop(&frame, options, backend, shared, cancel, Priority::Preview)?;
+        let turn = enter_develop(&frame, options, backend, shared, cancel, priority)?;
         let frame = develop_frame(
             turn,
             frame,
@@ -1298,6 +1421,7 @@ pub fn develop_preview<T>(
             options,
             backend,
             shared,
+            cancel,
             &mut on_stage,
         )?;
         let timings = Timings {
@@ -1629,6 +1753,7 @@ fn run_with_events_and_probe<O: Send>(
                             options,
                             backend,
                             shared,
+                            cancel,
                             &mut on_stage,
                         )
                     });

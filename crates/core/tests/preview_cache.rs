@@ -12,7 +12,7 @@ use vkraw_core::{
     algorithms,
     backend::CpuBackend,
     color::{camera::WhiteBalance, gamut::Gamut},
-    develop::{DevelopOptions, DevelopedPixels},
+    develop::{DevelopOptions, DevelopedFrame, DevelopedPixels},
     encoding::{ExrSampleType, ExrSettings},
     highlight, hot_pixels,
     image::{OrientOptions, Size},
@@ -78,6 +78,13 @@ impl Edit {
                 self.highlight.hash(h);
                 self.gains.map(f64::to_bits).hash(h);
             }),
+            developed: hash(&|h| {
+                sensor(h);
+                self.highlight.hash(h);
+                self.gains.map(f64::to_bits).hash(h);
+                self.algorithm.hash(h);
+                self.gamut.hash(h);
+            }),
         }
     }
 }
@@ -97,6 +104,20 @@ impl Default for Edit {
 /// Output samples' bits and metadata.
 type Output = (Vec<u32>, Vec<(String, String)>);
 
+fn output(frame: &DevelopedFrame) -> Output {
+    let DevelopedPixels::Rgb(rgb) = &frame.pixels else {
+        panic!("expected float RGB");
+    };
+    let bits = rgb
+        .planes()
+        .iter()
+        .flat_map(|p| p.data().iter().map(|v| v.to_bits()))
+        .collect();
+    let mut metadata: Vec<_> = frame.metadata.clone().into_iter().collect();
+    metadata.sort();
+    (bits, metadata)
+}
+
 fn preview(
     input: &Path,
     edit: &Edit,
@@ -113,19 +134,7 @@ fn preview(
         shared,
         &Arc::new(AtomicBool::new(false)),
         cache.as_ref(),
-        |frame| {
-            let DevelopedPixels::Rgb(rgb) = &frame.pixels else {
-                panic!("expected float RGB");
-            };
-            let bits = rgb
-                .planes()
-                .iter()
-                .flat_map(|p| p.data().iter().map(|v| v.to_bits()))
-                .collect();
-            let mut metadata: Vec<_> = frame.metadata.clone().into_iter().collect();
-            metadata.sort();
-            Ok(((bits, metadata), 0))
-        },
+        |frame| Ok((output(&frame), 0)),
         |_| {},
     )
     .unwrap();
@@ -312,7 +321,7 @@ fn prefetched_neighbours_start_decoded_and_leave_with_the_focus() {
     let cancel = Arc::new(AtomicBool::new(false));
     preview(&a, &edit, &shared, cache);
     let (a_source, b_source) = (FrameSource::still(&a), FrameSource::still(&b));
-    shared.preview_cache_focus(&a_source, std::slice::from_ref(&b_source));
+    shared.preview_cache_focus(&a_source, std::slice::from_ref(&b_source), keys.developed);
     let options = edit.options();
     assert!(
         scheduling::prefetch_preview(&b_source, &options, &shared, &cancel, keys.decoded).unwrap()
@@ -322,7 +331,7 @@ fn prefetched_neighbours_start_decoded_and_leave_with_the_focus() {
         !scheduling::prefetch_preview(&b_source, &options, &shared, &cancel, keys.decoded).unwrap()
     );
     let with_b = shared.preview_cache_bytes();
-    shared.preview_cache_focus(&b_source, std::slice::from_ref(&a_source));
+    shared.preview_cache_focus(&b_source, std::slice::from_ref(&a_source), keys.developed);
     let (cached, start) = preview(&b, &edit, &shared, cache);
     assert_eq!(start, Some(Boundary::Decoded));
     let fresh = SharedResources::new(&schedule(1 << 30)).unwrap();
@@ -331,9 +340,120 @@ fn prefetched_neighbours_start_decoded_and_leave_with_the_focus() {
     // drops everything.
     assert!(shared.preview_cache_bytes() <= with_b + with_b / 2);
     let c = FrameSource::still(d.path().join("c.dng"));
-    shared.preview_cache_focus(&c, &[]);
+    shared.preview_cache_focus(&c, &[], keys.developed);
     assert_eq!(shared.preview_cache_bytes(), 0);
     assert_eq!(shared.reserved_bytes(), 0);
+}
+
+/// A prefetched neighbour develops exactly what a preview develops, and its
+/// charge follows it from the cache to the viewer.
+#[test]
+fn a_developed_neighbour_equals_a_preview_and_moves_its_charge() {
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path(), "a.dng", 64);
+    let source = FrameSource::still(&a);
+    let shared = SharedResources::new(&schedule(1 << 30)).unwrap();
+    let edit = Edit::default();
+    let keys = edit.keys();
+    let key = scheduling::backend_keys(keys, &CpuBackend).developed;
+    let identity = vkraw_core::source::identity(&source).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let options = edit.options();
+    assert!(
+        scheduling::prefetch_preview(&source, &options, &shared, &cancel, keys.decoded).unwrap()
+    );
+    let developed = scheduling::prefetch_develop(
+        &source,
+        &options,
+        &ExrSettings::default(),
+        &schedule(1 << 30),
+        &CpuBackend,
+        &shared,
+        &cancel,
+        keys,
+        |frame| Ok((output(&frame), 4096)),
+    )
+    .unwrap();
+    assert_eq!(developed.start, Some(Boundary::Decoded));
+    let fresh = SharedResources::new(&schedule(1 << 30)).unwrap();
+    assert!(developed.value == preview(&a, &edit, &fresh, None).0);
+    drop(developed.retention);
+    let anchor = shared.preview_cache_bytes();
+    assert!(shared.keep_developed(&source, identity, key, Arc::new(7_u32), 4096));
+    assert_eq!(shared.preview_cache_bytes(), anchor + 4096);
+    assert!(shared.has_developed(&source, identity, key));
+    assert!(
+        shared
+            .take_developed::<u32>(&source, identity, key ^ 1)
+            .is_none()
+    );
+    let reserved = shared.reserved_bytes();
+    let (value, retention) = shared
+        .take_developed::<u32>(&source, identity, key)
+        .unwrap();
+    assert_eq!(*value, 7);
+    assert_eq!(shared.preview_cache_bytes(), anchor);
+    assert_eq!(shared.reserved_bytes(), reserved);
+    drop(retention);
+    assert_eq!(shared.reserved_bytes(), reserved - 4096);
+}
+
+/// A change of settings or of the file leaves a finished preview unserved.
+#[test]
+fn a_developed_neighbour_leaves_with_its_settings_or_file() {
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path(), "a.dng", 64);
+    let source = FrameSource::still(&a);
+    let shared = SharedResources::new(&schedule(1 << 30)).unwrap();
+    let identity = vkraw_core::source::identity(&source).unwrap();
+    let viewed = FrameSource::still(d.path().join("b.dng"));
+    let keep = || shared.keep_developed(&source, identity, 1, Arc::new(7_u32), 4096);
+    assert!(keep());
+    // The focus keeps it for the same key and drops it for another.
+    shared.preview_cache_focus(&viewed, std::slice::from_ref(&source), 1);
+    assert_eq!(shared.preview_cache_bytes(), 4096);
+    shared.preview_cache_focus(&viewed, std::slice::from_ref(&source), 2);
+    assert_eq!(shared.preview_cache_bytes(), 0);
+    assert!(keep());
+    let moved = (identity.0 + 1, identity.1);
+    assert!(shared.take_developed::<u32>(&source, moved, 1).is_none());
+    assert_eq!(shared.preview_cache_bytes(), 0);
+    assert_eq!(shared.reserved_bytes(), 0);
+}
+
+/// A prefetch takes free room or nothing: it evicts no cached frame.
+#[test]
+fn a_prefetch_that_does_not_fit_is_refused_and_evicts_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let a = fixture(d.path(), "a.dng", 64);
+    let b = fixture(d.path(), "b.dng", 64);
+    let edit = Edit::default();
+    let keys = edit.keys();
+    let options = edit.options();
+    let (a_source, b_source) = (FrameSource::still(&a), FrameSource::still(&b));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let limit = 1 << 30;
+    let shared = SharedResources::new(&schedule(limit)).unwrap();
+    scheduling::prefetch_preview(&a_source, &options, &shared, &cancel, keys.decoded).unwrap();
+    scheduling::prefetch_preview(&b_source, &options, &shared, &cancel, keys.decoded).unwrap();
+    let cached = shared.preview_cache_bytes();
+    assert!(cached > 0);
+    // Room for the cached frames alone.
+    let schedule = schedule(cached + 1024);
+    shared.reconfigure(&schedule).unwrap();
+    let refused = scheduling::prefetch_develop(
+        &b_source,
+        &options,
+        &ExrSettings::default(),
+        &schedule,
+        &CpuBackend,
+        &shared,
+        &cancel,
+        keys,
+        |frame| Ok((output(&frame), 0)),
+    );
+    assert!(refused.is_err());
+    assert_eq!(shared.preview_cache_bytes(), cached);
 }
 
 /// Cached frames give way to an export's admission instead of blocking it.
@@ -361,7 +481,7 @@ fn cached_frames_are_evicted_for_an_export() {
     let shared = SharedResources::new(&schedule(limit)).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let sources: Vec<_> = files.iter().map(FrameSource::still).collect();
-    shared.preview_cache_focus(&sources[0], &sources);
+    shared.preview_cache_focus(&sources[0], &sources, 0);
     let mut cached = 0;
     for source in &sources {
         cached += usize::from(

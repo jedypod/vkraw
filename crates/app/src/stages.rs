@@ -63,6 +63,7 @@ pub fn stage_keys(effective: &Effective) -> StageKeys {
         decoded: upto(Stage::Decode),
         sensor: upto(Stage::Sensor),
         highlighted: upto(Stage::Highlights),
+        developed: upto(Stage::Develop),
     }
 }
 

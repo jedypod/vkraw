@@ -921,6 +921,9 @@ fn stage_label(stage: Option<Stage>, batch: bool) -> &'static str {
 /// and includes colour, which the GPU fuses into the demosaic.
 fn timing_summary(t: &FrameTimings, start: Option<Boundary>) -> String {
     use crate::app::duration;
+    if start == Some(Boundary::Developed) {
+        return "cached".to_owned();
+    }
     let stage = |time, cached: bool| {
         if cached {
             "cached".to_owned()
@@ -1299,6 +1302,14 @@ mod tests {
         assert_eq!(
             timing_summary(&timings(Some(0)), Some(Boundary::Highlighted)),
             "decode cached · demosaic 400 ms · highlight cached · total 750 ms"
+        );
+    }
+
+    #[test]
+    fn a_finished_preview_from_the_cache_reports_no_stages() {
+        assert_eq!(
+            timing_summary(&FrameTimings::default(), Some(Boundary::Developed)),
+            "cached"
         );
     }
 

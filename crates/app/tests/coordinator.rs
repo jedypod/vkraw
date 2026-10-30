@@ -8,8 +8,8 @@ use std::{
 };
 use vkraw_app::{
     coordinator::{
-        Coordinator, Event, ExportEvent, FrameOutcome, PREFETCH_IDLE, PlanRequest, PreviewEvent,
-        PreviewImage, PreviewRequest, RunKind, RunSpec, RunSummary,
+        Coordinator, Event, ExportEvent, FrameOutcome, PREFETCH_DEVELOP_IDLE, PREFETCH_IDLE,
+        PlanRequest, PreviewEvent, PreviewImage, PreviewRequest, RunKind, RunSpec, RunSummary,
     },
     queue::{Candidate, FrameId, Queue},
     registry::Registries,
@@ -583,8 +583,9 @@ fn prores_exports_one_movie_per_sequence_and_skips_other_frames() {
     assert!(!lone.exists());
 }
 
-/// Edits restart from the frame kept at the input of the stage edited, and a
-/// neighbour prefetched after a preview starts from its decoded frame.
+/// Edits restart from the frame kept at the input of the stage edited. A step
+/// to another image prefetches its neighbours finished, and pixels match a
+/// preview from the file; after an edit they are only decoded.
 #[test]
 fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
     let d = tempfile::tempdir().unwrap();
@@ -611,11 +612,34 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
             other => panic!("{other:?}"),
         }
     };
+    let idle = PREFETCH_IDLE + PREFETCH_DEVELOP_IDLE + Duration::from_millis(1500);
     let mut s = settings();
-    assert_eq!(preview(ids[0], &s, ids[1]).start, None);
-    // The neighbour is prefetched once the worker has been idle.
-    std::thread::sleep(PREFETCH_IDLE + Duration::from_millis(750));
-    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Decoded));
+    // Held as the viewer holds what it shows until the next image is ready.
+    let opened = preview(ids[0], &s, ids[1]);
+    assert_eq!(opened.start, None);
+    // The neighbour is developed once the worker has been idle.
+    std::thread::sleep(idle);
+    let first = preview(ids[1], &s, ids[0]);
+    assert_eq!(first.start, Some(Boundary::Developed));
+    assert_eq!(first.frame, ids[1]);
+    let fresh = Harness::new();
+    fresh.coordinator.request_preview(PreviewRequest {
+        frame: ids[1],
+        source: queue.frame(ids[1]).unwrap().source.clone(),
+        revision: 1,
+        effective: s.resolve(&Registries::BUILTIN).unwrap(),
+        neighbours: Vec::new(),
+    });
+    let events = fresh.until(|e| matches!(e, Event::Preview(PreviewEvent::Ready(_))));
+    let Some(Event::Preview(PreviewEvent::Ready(uncached))) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(uncached.start, None);
+    assert_eq!(first.view.levels[0].rgb, uncached.view.levels[0].rgb);
+    // The image left behind stays finished.
+    assert_eq!(preview(ids[0], &s, ids[1]).start, Some(Boundary::Developed));
+    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Developed));
+    drop((opened, first));
     s.white_balance.mode = WhiteBalanceMode::None;
     assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Decoded));
     s.white_balance.mode = WhiteBalanceMode::Camera;
@@ -627,6 +651,8 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
         preview(ids[1], &s, ids[0]).start,
         Some(Boundary::Highlighted)
     );
-    // Stepping back: the previous image kept its decoded frame.
+    // After an edit the neighbour was only decoded, as settings may still
+    // change.
+    std::thread::sleep(idle);
     assert_eq!(preview(ids[0], &s, ids[1]).start, Some(Boundary::Decoded));
 }
