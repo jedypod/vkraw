@@ -4,14 +4,14 @@ use crate::render::{ImageCallback, ImageRenderer, Placement, layout};
 use eframe::egui::{self, Color32, RichText, Sense, Ui, ViewportBuilder, ViewportId, pos2, vec2};
 use std::{path::PathBuf, sync::Arc};
 use vkraw_app::{
-    coordinator::PreviewImage,
+    coordinator::{FrameTimings, PreviewImage},
     display::{self, Channels},
     persist::Geometry,
     queue::FrameId,
     sequence::Sequence,
     viewer::{Presentation, ViewTarget, ViewerState},
 };
-use vkraw_core::scheduling::Stage;
+use vkraw_core::scheduling::{Boundary, Stage};
 
 /// Zoom bounds, in framebuffer pixels per image pixel. Fit never magnifies
 /// beyond `FIT_ZOOM_MAX`.
@@ -916,6 +916,31 @@ fn stage_label(stage: Option<Stage>, batch: bool) -> &'static str {
         _ => "Rendering",
     }
 }
+/// A preview's stage times. A stage restored from the cache says so rather
+/// than showing the copy as its cost; the total is what this preview took,
+/// and includes colour, which the GPU fuses into the demosaic.
+fn timing_summary(t: &FrameTimings, start: Option<Boundary>) -> String {
+    use crate::app::duration;
+    let stage = |time, cached: bool| {
+        if cached {
+            "cached".to_owned()
+        } else {
+            duration(time)
+        }
+    };
+    let highlight = t.highlight.map_or(String::new(), |h| {
+        format!(
+            " · highlight {}",
+            stage(h, start == Some(Boundary::Highlighted))
+        )
+    });
+    format!(
+        "decode {} · demosaic {}{highlight} · total {}",
+        stage(t.decode, start.is_some()),
+        duration(t.demosaic),
+        duration(t.total()),
+    )
+}
 fn status(ui: &mut Ui, s: &mut ViewerShared) {
     ui.add_space(2.);
     if let Some(note) = s.import_note.clone() {
@@ -945,22 +970,7 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
                 image.view.width, image.view.height, image.revision,
             ));
             ui.label("|");
-            let t = &image.timings;
-            let highlight = t.highlight.map_or(String::new(), |h| {
-                format!(" · highlight {}", crate::app::duration(h))
-            });
-            ui.label(
-                RichText::new(format!(
-                    "decode {} · demosaic {}{highlight} · color {} · total {}",
-                    crate::app::duration(t.decode),
-                    crate::app::duration(t.demosaic),
-                    crate::app::duration(t.color),
-                    crate::app::duration(
-                        t.decode + t.demosaic + t.highlight.unwrap_or_default() + t.color
-                    ),
-                ))
-                .strong(),
-            );
+            ui.label(RichText::new(timing_summary(&image.timings, image.start)).strong());
             if image.view.nonfinite > 0 {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
@@ -1258,8 +1268,47 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
 mod tests {
     use super::*;
     use egui::Rect;
+    use std::time::Duration;
 
     const MONITOR: egui::Vec2 = vec2(2624., 1640.);
+
+    fn timings(highlight: Option<u64>) -> FrameTimings {
+        FrameTimings {
+            decode: Duration::from_millis(300),
+            demosaic: Duration::from_millis(400),
+            highlight: highlight.map(Duration::from_millis),
+            color: Duration::from_millis(50),
+            ..FrameTimings::default()
+        }
+    }
+
+    #[test]
+    fn a_preview_from_the_file_reports_its_decode() {
+        assert_eq!(
+            timing_summary(&timings(Some(250)), None),
+            "decode 300 ms · demosaic 400 ms · highlight 250 ms · total 1.00 s"
+        );
+    }
+
+    #[test]
+    fn a_cached_stage_reports_no_time_of_its_own_and_colour_counts_in_the_total() {
+        assert_eq!(
+            timing_summary(&timings(Some(250)), Some(Boundary::Decoded)),
+            "decode cached · demosaic 400 ms · highlight 250 ms · total 1.00 s"
+        );
+        assert_eq!(
+            timing_summary(&timings(Some(0)), Some(Boundary::Highlighted)),
+            "decode cached · demosaic 400 ms · highlight cached · total 750 ms"
+        );
+    }
+
+    #[test]
+    fn a_frame_without_highlight_work_omits_the_stage() {
+        assert_eq!(
+            timing_summary(&timings(None), Some(Boundary::Highlighted)),
+            "decode cached · demosaic 400 ms · total 750 ms"
+        );
+    }
     /// A window with a 28-point title bar whose inner area starts at `at`.
     fn window(at: egui::Pos2, inner: egui::Vec2) -> (Rect, Rect) {
         let inner = Rect::from_min_size(at, inner);
