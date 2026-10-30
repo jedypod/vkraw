@@ -28,7 +28,10 @@ use vkraw_app::{
     units,
     viewer::ViewTarget,
 };
-use vkraw_core::{raw, source};
+use vkraw_core::{
+    raw,
+    source::{self, FrameSource},
+};
 
 /// Outputs are replanned this long after the last queue or settings change.
 const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -905,6 +908,22 @@ impl VKrawApp {
         self.settings.movie()
             || Template::parse(&self.settings.sequence_name).is_ok_and(|t| !t.has_folder())
     }
+    /// The frames after and before `frame` in the queue's listed order,
+    /// which the viewer steps to next.
+    fn neighbours(&self, frame: FrameId) -> Vec<FrameSource> {
+        let order = self.queue_view.frame_order();
+        let Some(index) = order.iter().position(|f| *f == frame) else {
+            return Vec::new();
+        };
+        [
+            order.get(index + 1),
+            index.checked_sub(1).and_then(|i| order.get(i)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some(self.queue.frame(*f)?.source.clone()))
+        .collect()
+    }
     fn view_target(&self, frame: FrameId) -> Option<ViewTarget> {
         let f = self.queue.frame(frame)?;
         Some(ViewTarget {
@@ -986,7 +1005,8 @@ impl VKrawApp {
             ctx.request_repaint_after(EDIT_DEBOUNCE);
             return;
         }
-        if let Some(request) = viewer.state.request(&effective) {
+        if let Some(mut request) = viewer.state.request(&effective) {
+            request.neighbours = self.neighbours(request.frame);
             self.coordinator.request_preview(request);
         }
     }

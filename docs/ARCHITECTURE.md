@@ -666,6 +666,19 @@ processed numbers with only exposure and a simple gamma applied.
   lock, so there is no lock order that could deadlock.
 - **Superseded previews are dropped.** If you change a setting while a preview
   is pending, the older request is replaced instead of queuing behind it.
+- **Edits restart from cached frames.** The viewed image keeps its decoded
+  mosaic and one more frame at the input of the stage you last edited: after
+  hot pixel repair when you edit white balance or highlights, after highlight
+  reconstruction when you edit the demosaic or gamut. Each cached frame is
+  keyed on the file (path, length, modification time) and on every setting of
+  the stages before it, so an edit to an earlier stage falls back to an
+  earlier frame or the file; the result is bit-identical either way. White
+  balance feeds highlight reconstruction, so a white balance edit still runs
+  reconstruction and demosaic. After a preview the worker, once idle, decodes
+  the previous and next images in the queue, so stepping to them skips the
+  file read and decode; this never runs during an export. Cached frames are
+  charged to the shared memory budget and evicted, neighbours first, whenever
+  a preview or export needs their room.
 - **Display is separate.** Exposure, gamma and channel view only redraw the
   float image already held; they never re-run development. Display textures are
   tiled, uploaded on demand and capped at 384 MiB of the display GPU.

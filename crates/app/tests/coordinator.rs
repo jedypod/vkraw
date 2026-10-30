@@ -8,14 +8,15 @@ use std::{
 };
 use vkraw_app::{
     coordinator::{
-        Coordinator, Event, ExportEvent, FrameOutcome, PlanRequest, PreviewEvent, RunKind, RunSpec,
-        RunSummary,
+        Coordinator, Event, ExportEvent, FrameOutcome, PREFETCH_IDLE, PlanRequest, PreviewEvent,
+        PreviewImage, PreviewRequest, RunKind, RunSpec, RunSummary,
     },
     queue::{Candidate, FrameId, Queue},
     registry::Registries,
     settings::{BackendChoice, Existing, Format, SampleType, Settings, WhiteBalanceMode},
     viewer::{Presentation, ViewTarget, ViewerState},
 };
+use vkraw_core::scheduling::Boundary;
 
 fn settings() -> Settings {
     Settings {
@@ -580,4 +581,52 @@ fn prores_exports_one_movie_per_sequence_and_skips_other_frames() {
         Some(Event::Export(ExportEvent::Rejected { message, .. })) if message.contains("image sequences")
     ));
     assert!(!lone.exists());
+}
+
+/// Edits restart from the frame kept at the input of the stage edited, and a
+/// neighbour prefetched after a preview starts from its decoded frame.
+#[test]
+fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng"]);
+    let h = Harness::new();
+    let mut revision = 0;
+    let mut preview = |frame: FrameId, s: &Settings, neighbour: FrameId| -> Arc<PreviewImage> {
+        revision += 1;
+        h.coordinator.request_preview(PreviewRequest {
+            frame,
+            source: queue.frame(frame).unwrap().source.clone(),
+            revision,
+            effective: s.resolve(&Registries::BUILTIN).unwrap(),
+            neighbours: vec![queue.frame(neighbour).unwrap().source.clone()],
+        });
+        let events = h.until(|e| {
+            matches!(
+                e,
+                Event::Preview(PreviewEvent::Ready(_) | PreviewEvent::Failed { .. })
+            )
+        });
+        match events.last() {
+            Some(Event::Preview(PreviewEvent::Ready(image))) => image.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut s = settings();
+    assert_eq!(preview(ids[0], &s, ids[1]).start, None);
+    // The neighbour is prefetched once the worker has been idle.
+    std::thread::sleep(PREFETCH_IDLE + Duration::from_millis(750));
+    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Decoded));
+    s.white_balance.mode = WhiteBalanceMode::None;
+    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Decoded));
+    s.white_balance.mode = WhiteBalanceMode::Camera;
+    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Sensor));
+    s.algorithm = "dwi".into();
+    assert_eq!(preview(ids[1], &s, ids[0]).start, Some(Boundary::Sensor));
+    s.algorithm = "ri".into();
+    assert_eq!(
+        preview(ids[1], &s, ids[0]).start,
+        Some(Boundary::Highlighted)
+    );
+    // Stepping back: the previous image kept its decoded frame.
+    assert_eq!(preview(ids[0], &s, ids[1]).start, Some(Boundary::Decoded));
 }

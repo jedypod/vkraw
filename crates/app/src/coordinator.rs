@@ -7,6 +7,11 @@
 //! coalesced pending request; a newer request cancels the older one at its
 //! next safe boundary (before admission or development), and results carry
 //! the request's revision so front ends can discard stale ones.
+//!
+//! Previews keep intermediate frames in the shared budget's preview cache
+//! (see [`crate::stages`]), and after a preview the worker decodes the
+//! requested neighbours into it once it has been idle for
+//! [`PREFETCH_IDLE`], unless an export is running.
 use crate::{
     backend::{self, Backend},
     discovery::DiscoveredInput,
@@ -16,6 +21,7 @@ use crate::{
     sequence::Sequence,
     sequence_name::{self, Naming},
     settings::{Effective, Existing},
+    stages,
     view::ViewImage,
 };
 use anyhow::Result;
@@ -30,7 +36,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_core::{
-    scheduling::{self, Event as CoreEvent, Retention, SharedResources, Stage},
+    scheduling::{self, Boundary, CacheUse, Event as CoreEvent, Retention, SharedResources, Stage},
     source::FrameSource,
 };
 
@@ -145,6 +151,8 @@ pub struct PreviewRequest {
     /// Monotonic, assigned by the front end.
     pub revision: u64,
     pub effective: Effective,
+    /// Images likely viewed next, in prefetch order.
+    pub neighbours: Vec<FrameSource>,
 }
 /// A developed preview. Dropping the last reference releases its charge.
 pub struct PreviewImage {
@@ -158,6 +166,9 @@ pub struct PreviewImage {
     /// owns the backend.
     pub backend: String,
     pub processing: Vec<(String, String)>,
+    /// The cached boundary the preview started from; None when it read the
+    /// file.
+    pub start: Option<Boundary>,
     _retention: Retention,
 }
 impl std::fmt::Debug for PreviewImage {
@@ -215,6 +226,9 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 struct Slot<T> {
     pending: Option<T>,
     in_flight: Option<Arc<AtomicBool>>,
+    /// Optional work after a request, cancelled like it but not counted as
+    /// busy.
+    background: Option<Arc<AtomicBool>>,
     shutdown: bool,
 }
 /// A worker that always processes the most recent request.
@@ -228,6 +242,7 @@ impl<T> Latest<T> {
             slot: Mutex::new(Slot {
                 pending: None,
                 in_flight: None,
+                background: None,
                 shutdown: false,
             }),
             changed: Condvar::new(),
@@ -235,7 +250,7 @@ impl<T> Latest<T> {
     }
     fn submit(&self, request: Option<T>) {
         let mut slot = self.slot.lock().unwrap();
-        if let Some(cancel) = &slot.in_flight {
+        for cancel in slot.in_flight.iter().chain(&slot.background) {
             cancel.store(true, Ordering::Relaxed);
         }
         slot.pending = request;
@@ -267,12 +282,39 @@ impl<T> Latest<T> {
         let mut slot = self.slot.lock().unwrap();
         slot.shutdown = true;
         slot.pending = None;
-        if let Some(cancel) = &slot.in_flight {
+        for cancel in slot.in_flight.iter().chain(&slot.background) {
             cancel.store(true, Ordering::Relaxed);
         }
         self.changed.notify_all();
     }
+    /// After `idle` without a new request, a cancellation token for
+    /// background work; None when a request or shutdown arrives first.
+    fn background(&self, idle: Duration) -> Option<Arc<AtomicBool>> {
+        let slot = self.slot.lock().unwrap();
+        let (mut slot, _) = self
+            .changed
+            .wait_timeout_while(slot, idle, |s| s.pending.is_none() && !s.shutdown)
+            .unwrap();
+        if slot.pending.is_some() || slot.shutdown {
+            return None;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        slot.background = Some(cancel.clone());
+        Some(cancel)
+    }
+    fn background_done(&self) {
+        self.slot.lock().unwrap().background = None;
+    }
+    fn cancel_background(&self) {
+        if let Some(cancel) = &self.slot.lock().unwrap().background {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
 }
+/// How long the preview worker waits after a preview, without a new request,
+/// before prefetching neighbours: an edit that follows at once is not
+/// delayed by a prefetch decode.
+pub const PREFETCH_IDLE: Duration = Duration::from_millis(250);
 /// Backends kept for reuse while idle (e.g. CPU for CFA and GPU).
 const IDLE_BACKENDS: usize = 2;
 #[derive(Default)]
@@ -301,6 +343,12 @@ impl Inner {
     fn emit(&self, event: Event) {
         let _ = self.events.send(event);
         (self.repaint)();
+    }
+    fn export_running(&self) -> bool {
+        let export = self.export.lock().unwrap();
+        export
+            .as_ref()
+            .is_some_and(|a| a.running.load(Ordering::Acquire))
     }
     fn batch_backend(&self) -> Option<Arc<Backend>> {
         let export = self.export.lock().unwrap();
@@ -375,9 +423,16 @@ impl Coordinator {
             std::thread::Builder::new()
                 .name("vkraw-preview".into())
                 .spawn(move || {
+                    let mut previous = None;
                     while let Some((request, cancel)) = inner.preview.next() {
-                        run_preview(&inner, request, &cancel);
+                        let prefetch = run_preview(&inner, request, &cancel, &mut previous);
                         inner.preview.done();
+                        if let Some(prefetch) = prefetch
+                            && let Some(cancel) = inner.preview.background(PREFETCH_IDLE)
+                        {
+                            run_prefetch(&inner, prefetch, &cancel);
+                            inner.preview.background_done();
+                        }
                     }
                 })
                 .expect("spawn preview worker")
@@ -417,6 +472,8 @@ impl Coordinator {
         if let Some(previous) = export.take() {
             let _ = previous.thread.join();
         }
+        // Neighbour prefetches never compete with an export.
+        self.inner.preview.cancel_background();
         let cancel = Arc::new(AtomicBool::new(false));
         let run = spec.id;
         let inner = self.inner.clone();
@@ -569,12 +626,30 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
     }
 }
 
-fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>) {
+/// Neighbours to decode into the preview cache after a preview.
+struct Prefetch {
+    neighbours: Vec<FrameSource>,
+    effective: Effective,
+    key: u64,
+    shared: Arc<SharedResources>,
+}
+
+/// Develop one preview, starting from the deepest cached frame its settings
+/// allow. `previous` holds the last request's settings, which choose the
+/// frame it keeps for the next ([`stages::Requested`]). Returns the
+/// neighbours to prefetch once it succeeded.
+fn run_preview(
+    inner: &Inner,
+    request: PreviewRequest,
+    cancel: &Arc<AtomicBool>,
+    previous: &mut Option<stages::Requested>,
+) -> Option<Prefetch> {
     let PreviewRequest {
         frame,
         source,
         revision,
         effective,
+        neighbours,
     } = request;
     let processing_key = effective.processing_key();
     let fail = |message: String| {
@@ -585,12 +660,19 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         }))
     };
     if cancel.load(Ordering::Relaxed) {
-        return;
+        return None;
     }
     let (shared, backend) = match inner.resources(&effective) {
         Ok(r) => r,
-        Err(e) => return fail(format!("{e:#}")),
+        Err(e) => {
+            fail(format!("{e:#}"));
+            return None;
+        }
     };
+    let requested = stages::Requested::next(previous.as_ref(), &effective);
+    *previous = Some(requested);
+    let neighbours: Vec<_> = neighbours.into_iter().filter(|n| *n != source).collect();
+    shared.preview_cache_focus(&source, &neighbours);
     let schedule = effective.schedule(cancel.clone());
     let batch_active = || inner.batch_backend().is_some();
     let pool = shared.pool();
@@ -602,7 +684,10 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
         backend.compute.as_ref(),
         &shared,
         cancel,
-        None,
+        Some(&CacheUse {
+            keys: requested.keys,
+            keep: requested.keep,
+        }),
         |developed| {
             let view = pool.install(|| ViewImage::from_developed(developed))?;
             let bytes = view.bytes();
@@ -628,13 +713,41 @@ fn run_preview(inner: &Inner, request: PreviewRequest, cancel: &Arc<AtomicBool>)
                 warnings: preview.warnings,
                 backend: backend.describe(),
                 processing: effective.processing.clone(),
+                start: preview.start,
                 _retention: preview.retention,
             };
             inner.emit(Event::Preview(PreviewEvent::Ready(Arc::new(image))));
+            Some(Prefetch {
+                neighbours,
+                key: requested.keys.decoded,
+                effective,
+                shared,
+            })
         }
         // A superseded request reports nothing; its successor follows.
-        Err(_) if cancel.load(Ordering::Relaxed) => {}
-        Err(e) => fail(format!("{e:#}")),
+        Err(_) if cancel.load(Ordering::Relaxed) => None,
+        Err(e) => {
+            fail(format!("{e:#}"));
+            None
+        }
+    }
+}
+
+/// Decode neighbours into the preview cache until `cancel` or an export
+/// starts. A neighbour that cannot be prefetched is skipped: viewing it
+/// reports its error.
+fn run_prefetch(inner: &Inner, prefetch: Prefetch, cancel: &Arc<AtomicBool>) {
+    for neighbour in &prefetch.neighbours {
+        if cancel.load(Ordering::Relaxed) || inner.export_running() {
+            return;
+        }
+        let _ = scheduling::prefetch_preview(
+            neighbour,
+            &prefetch.effective.develop,
+            &prefetch.shared,
+            cancel,
+            prefetch.key,
+        );
     }
 }
 

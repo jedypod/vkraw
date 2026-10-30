@@ -115,6 +115,7 @@ impl ViewerState {
             source: target.source,
             revision,
             effective: effective.clone(),
+            neighbours: Vec::new(),
         })
     }
     fn latest(&self, revision: u64, frame: FrameId) -> bool {

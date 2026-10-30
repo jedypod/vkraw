@@ -358,7 +358,12 @@ batch owns the backend, previews use it too (the status line shows the actual
 backend).
 
 The viewer's float image (about 16 bytes per pixel including its pyramid) stays
-charged to the processing budget while displayed. Display textures are tiled,
+charged to the processing budget while displayed. So do the preview cache's
+frames (4 bytes per photosite each): the viewed image's decoded mosaic and its
+frame at the input of the stage last edited, and the decoded mosaics of the
+previous and next queued images, prefetched once the viewer is idle and never
+during an export. They are evicted, neighbours first, whenever a preview or an
+export needs the room, and dropped when they stop being neighbours. Display textures are tiled,
 uploaded on demand and limited to 384 MiB of the rendering device, separately
 from processing memory (About shows the resident amount); the rendering GPU
 may differ from the processing GPU. Using the GPU to draw the window is not

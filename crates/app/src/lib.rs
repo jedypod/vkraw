@@ -17,6 +17,7 @@ pub mod schema;
 pub mod sequence;
 pub mod sequence_name;
 pub mod settings;
+pub mod stages;
 pub mod units;
 pub mod view;
 pub mod viewer;
