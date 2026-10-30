@@ -227,10 +227,13 @@ mod tests {
         let wb = keys(&|s| s.white_balance.mode = WhiteBalanceMode::None);
         assert_eq!(wb.sensor, before.sensor);
         assert_ne!(wb.highlighted, before.highlighted);
-        let algorithm = keys(&|s| s.algorithm = "dwi".into());
-        assert_eq!(algorithm, before);
-        let gamut = keys(&|s| s.gamut.mode = GamutMode::Builtin);
-        assert_eq!(gamut, before);
+        assert_ne!(wb.developed, before.developed);
+        let develop_only = |edited: StageKeys| {
+            assert_eq!(edited.highlighted, before.highlighted);
+            assert_ne!(edited.developed, before.developed);
+        };
+        develop_only(keys(&|s| s.algorithm = "dwi".into()));
+        develop_only(keys(&|s| s.gamut.mode = GamutMode::Builtin));
     }
 
     #[test]
