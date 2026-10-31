@@ -1392,12 +1392,12 @@ dependencies = [
 [[package]]
 name = "exr"
 version = "1.74.2"
-source = "git+https://github.com/jedypod/exrs?branch=exrs_optimizations#567a7a8b91677a96efb1f817efffcaddf966d47e"
+source = "git+https://github.com/jedypod/exrs?branch=exrs_optimizations#73fc420cee3eaab9c20da9e133d163b8ee0db1d4"
 dependencies = [
  "bit_field",
  "half",
  "lebe",
- "multiversion",
+ "multiversion 0.9.2",
  "smallvec",
  "zlib-rs",
  "zune-inflate",
@@ -2504,8 +2504,17 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb8a68be21d0755f83bfe47e79b896cc732687cf1903f0e50585e8d6ecc53076"
 dependencies = [
- "multiversion-macros",
+ "multiversion-macros 0.8.1",
  "target-features",
+]
+
+[[package]]
+name = "multiversion"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18f07d0ab403c0c662001890da44da2500990d86e15788489cf9a94895f19e4e"
+dependencies = [
+ "multiversion-macros 0.9.2",
 ]
 
 [[package]]
@@ -2518,6 +2527,18 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "target-features",
+]
+
+[[package]]
+name = "multiversion-macros"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e521b4032cf166c0d10a5d8598abd9858696612b9e2a4576ef97c7af4626bd6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustversion",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -3403,7 +3424,7 @@ dependencies = [
  "log",
  "md5",
  "memmap2",
- "multiversion",
+ "multiversion 0.8.1",
  "num",
  "num_enum",
  "rayon",
