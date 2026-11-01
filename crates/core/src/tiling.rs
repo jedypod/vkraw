@@ -660,6 +660,39 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         }
         unreachable!("the second attempt returns")
     }
+    /// Whole frames only: the measurement needs the whole analysis
+    /// rectangle, so a frame that does not fit takes the host route.
+    fn try_develop_lateral_ca(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: crate::lateral_ca::Correction,
+    ) -> Result<Option<Developed>> {
+        let size = input.size();
+        let Some(extra) = self.inner.lateral_ca_bytes(size, algorithm, curve) else {
+            return Ok(None);
+        };
+        let bytes = self
+            .inner
+            .transfer_working_bytes(size, algorithm, curve)?
+            .saturating_add(extra);
+        if bytes > self.workspace_limit || self.inner.validate_frame(size, algorithm).is_err() {
+            return Ok(None);
+        }
+        self.inner
+            .try_develop_lateral_ca(algorithm, input, curve, color, sample_type, correction)
+    }
+    fn lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn DemosaicTransfer,
+    ) -> Option<usize> {
+        self.inner.lateral_ca_bytes(size, algorithm, curve)
+    }
     fn name(&self) -> &'static str {
         self.inner.name()
     }

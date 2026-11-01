@@ -318,9 +318,18 @@ pub(super) fn estimate(
     backend: &dyn ComputeBackend,
 ) -> Result<usize> {
     let frame = Probed::mosaic(size);
-    host_bytes(frame, file_bytes, options, settings, None, Output::F32)?
-        .checked_add(shared_workspace(frame, options, backend, Output::F32)?)
-        .context("resource estimate overflows")
+    let device_lateral_ca = device_lateral_ca(frame, options, backend).is_some();
+    host_bytes(
+        frame,
+        file_bytes,
+        options,
+        settings,
+        None,
+        Output::F32,
+        device_lateral_ca,
+    )?
+    .checked_add(shared_workspace(frame, options, backend, Output::F32)?)
+    .context("resource estimate overflows")
 }
 
 /// Graph scratch admission reserves before decode: known dimensions are
@@ -371,8 +380,17 @@ fn limited_backend<'b>(
     settings: &ExrSettings,
     scratch: Option<usize>,
 ) -> Result<MemoryLimitedBackend<'b>> {
+    let device_lateral_ca = device_lateral_ca(frame, options, backend).is_some();
     let allowance = |output: Output| -> Result<usize> {
-        let host = host_bytes(frame, file_bytes, options, settings, scratch, output)?;
+        let host = host_bytes(
+            frame,
+            file_bytes,
+            options,
+            settings,
+            scratch,
+            output,
+            device_lateral_ca,
+        )?;
         Ok(total
             .saturating_sub(host)
             .saturating_add(frame_buffers(frame, output)?))
@@ -428,7 +446,23 @@ fn shared_workspace(
     }
     Ok(backend
         .working_bytes(frame.size, options.algorithm.as_ref())?
+        .saturating_add(device_lateral_ca(frame, options, backend).unwrap_or(0))
         .saturating_sub(output.frame_buffers(frame.size)?))
+}
+
+/// The device workspace lateral CA correction adds when `backend` runs it on
+/// its device, beside the demosaic; None when the frame is not corrected or
+/// is corrected on the host route.
+fn device_lateral_ca(
+    frame: Probed,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Option<usize> {
+    options.lateral_ca?;
+    if options.cfa.is_some() || frame.layout != Layout::Mosaic {
+        return None;
+    }
+    backend.lateral_ca_bytes(frame.size, options.algorithm.as_ref(), options.transfer())
 }
 
 /// A frame's own reservation, excluding the shared demosaic workspace: its
@@ -437,6 +471,8 @@ fn shared_workspace(
 /// demosaic holds the mosaic and output; colour holds f32 RGB; encoding
 /// holds the output and its codec buffers. Each phase releases the previous
 /// one's storage. Half tiles finish colour per tile, within demosaic.
+/// `device_lateral_ca` marks lateral CA correction on the device, which
+/// holds only its measurement on the host, beside the mosaic.
 fn host_bytes(
     frame: Probed,
     file_bytes: usize,
@@ -444,6 +480,7 @@ fn host_bytes(
     settings: &ExrSettings,
     scratch: Option<usize>,
     output: Output,
+    device_lateral_ca: bool,
 ) -> Result<usize> {
     let size = frame.size;
     // Scheduled settings are already resolved: do not initialize Rayon's global
@@ -509,22 +546,30 @@ fn host_bytes(
             Output::F32 => (pixels(12usize.checked_add(highlight)?)?, 12),
             Output::HalfTiles => (0, 6),
         };
-        // Lateral CA keeps the frame on the host route, with its working
-        // planes beside the RGB.
-        let colour = if options.lateral_ca.is_some() {
-            colour.max(pixels(
-                crate::lateral_ca::BYTES_PER_PIXEL
-                    .checked_add(12)?
-                    .checked_add(highlight)?,
-            )?)
-        } else {
-            colour
+        // Lateral CA on the host route holds its working planes beside the
+        // RGB; on the device route, its measurement beside the mosaic.
+        let (demosaic, colour) = match options.lateral_ca {
+            Some(_) if device_lateral_ca => (
+                frame_buffers.max(pixels(
+                    crate::lateral_ca::MEASUREMENT_BYTES_PER_PIXEL.checked_add(4)?,
+                )?),
+                colour,
+            ),
+            Some(_) => (
+                frame_buffers,
+                colour.max(pixels(
+                    crate::lateral_ca::BYTES_PER_PIXEL
+                        .checked_add(12)?
+                        .checked_add(highlight)?,
+                )?),
+            ),
+            None => (frame_buffers, colour),
         };
         Some([
             decode,
             prepass,
             pixels(4usize.checked_add(highlight)?)?.checked_add(scratch.unwrap_or(0))?,
-            frame_buffers,
+            demosaic,
             colour,
             pixels(rgb)?.checked_add(codec)?,
         ])
@@ -609,6 +654,7 @@ fn resolve_frame_settings(
         scratch,
     )?;
     let output = output(frame, options, &backend)?;
+    let device_lateral_ca = device_lateral_ca(frame, options, &backend).is_some();
     let host = |blocks| {
         host_bytes(
             frame,
@@ -617,6 +663,7 @@ fn resolve_frame_settings(
             &with_blocks(blocks),
             scratch,
             output,
+            device_lateral_ca,
         )
     };
     let shared = shared_workspace(frame, options, &backend, output)?;

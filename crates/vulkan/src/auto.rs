@@ -211,6 +211,48 @@ impl ComputeBackend for AutoBackend {
             || Ok(None),
         )
     }
+    /// The whole frame on the device: tiles cannot measure it, so a frame
+    /// that does not fit takes the host route.
+    fn try_develop_lateral_ca(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: vkraw_core::lateral_ca::Correction,
+    ) -> Result<Option<Developed>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        self.run_plans(
+            algorithm,
+            input.size(),
+            Some(curve),
+            "lateral CA",
+            |gpu, step| match step {
+                Step::Device => gpu.try_develop_lateral_ca(
+                    algorithm,
+                    input,
+                    curve,
+                    color,
+                    sample_type,
+                    correction,
+                ),
+                Step::DeviceTiles(_) => Ok(None),
+            },
+            || Ok(None),
+        )
+    }
+    fn lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+    ) -> Option<usize> {
+        self.device_for(algorithm)
+            .and_then(|gpu| gpu.lateral_ca_bytes(size, algorithm, curve))
+    }
     fn name(&self) -> &'static str {
         if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
             "gpu"

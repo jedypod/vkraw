@@ -165,6 +165,7 @@ fn known_shared_attribution_uses_one_block_even_when_explicit_blocks_force_tiles
             &settings,
             None,
             Output::F32,
+            false,
         )
         .unwrap()
             + 24_576,
@@ -535,6 +536,7 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
             &settings,
             None,
             Output::F32,
+            false,
         )
         .unwrap()
     };
@@ -578,6 +580,7 @@ fn automatic_blocks_follow_workers_budget_and_frame_count() {
         },
         None,
         Output::HalfTiles,
+        false,
     )
     .unwrap();
     let (_, bytes) =
@@ -678,7 +681,8 @@ fn rhi_known_frame_refines_the_lease_from_measured_scratch() {
             &options,
             &settings,
             Some(scratch),
-            Output::F32
+            Output::F32,
+            false,
         )
         .unwrap()
             + initial.shared_workspace_bytes
@@ -900,6 +904,7 @@ fn sequential_phases_reserve_their_largest_not_their_sum() {
             &settings,
             Some(scratch),
             Output::F32,
+            false,
         )
         .unwrap()
     };
@@ -934,6 +939,7 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
             &settings,
             None,
             output,
+            false,
         )
         .unwrap()
     };

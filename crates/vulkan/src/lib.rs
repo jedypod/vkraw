@@ -1,8 +1,9 @@
-//! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, and the post-filter. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, the post-filter and lateral CA correction. Transfer definitions live in core; Vulkan executes them in-place.
 mod auto;
 mod dmodx;
 mod gpu;
 mod laplacian;
+mod lateral_ca;
 mod memory;
 mod mlri;
 mod output;
@@ -42,6 +43,9 @@ pub(crate) struct Tail<'a> {
     pub transfer: Option<&'a transfer::Frame>,
     /// The lowpass/sharpen post-filter, before the inverse transfer.
     pub post: Option<vkraw_core::postfilter::PostFilter>,
+    /// Lateral CA correction, between the post-filter's lowpass and its
+    /// sharpen term.
+    pub lateral: Option<lateral_ca::Lateral>,
     pub epilogue: Epilogue<'a>,
 }
 /// The colour epilogue: white balance and the output matrix, which for
@@ -211,6 +215,7 @@ pub struct VulkanBackend {
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
+    lateral_ca: OnceLock<lateral_ca::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
@@ -340,6 +345,7 @@ impl VulkanBackend {
             mlri: OnceLock::new(),
             residual: OnceLock::new(),
             output: OnceLock::new(),
+            lateral_ca: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state: Mutex::new(State::default()),
@@ -550,6 +556,7 @@ impl VulkanBackend {
         input: &CfaImage<D>,
         curve: Option<vkraw_core::transfer::BuiltinTransfer>,
         epilogue: Epilogue<'_>,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
     ) -> Result<Output> {
         let guard = self.lock_state();
         let state: &State = &guard;
@@ -560,9 +567,25 @@ impl VulkanBackend {
         );
         let size = input.size();
         let bytes = self.validate_algorithm_size(size, algorithm)?;
+        let post = algorithm.post_filter();
+        let lateral = correction
+            .map(|correction| -> Result<_> {
+                Ok(lateral_ca::Lateral {
+                    correction,
+                    rect: vkraw_core::lateral_ca::analysis(correction.area, size)?,
+                    native_log: curve == Some(vkraw_core::transfer::BuiltinTransfer::Log),
+                })
+            })
+            .transpose()?;
         state.borrow_mut().take_spare();
         let retained = state.borrow().retained();
-        let required = device_working_bytes(size, algorithm, self.profiling)?;
+        let required = device_working_bytes(size, algorithm, self.profiling)?
+            .checked_add(match lateral {
+                Some(_) => lateral_ca::device_bytes(size, post.is_some())
+                    .context("GPU workspace overflow")?,
+                None => 0,
+            })
+            .context("GPU workspace overflow")?;
         let limit = self.memory.limit(self.memory_policy, retained, false);
         if required > limit {
             return Err(memory::AdmissionError(required, limit).into());
@@ -572,17 +595,17 @@ impl VulkanBackend {
         self.make_room(state, Retained::Workspace, demand, limit);
         // Workspace slots are positional: the colour epilogue adds slots and
         // half output allocates different readback slots, so keep each apart.
-        let post = algorithm.post_filter();
         let (color, half) = match epilogue {
             Epilogue::None => (false, false),
             Epilogue::Color { half, .. } => (true, half),
         };
         // DMOD's Bayer and X-Trans forms share a name.
         let key = format!(
-            "{}:{}:{curve:?}:{color}:{half}:{}",
+            "{}:{}:{curve:?}:{color}:{half}:{}:{}",
             algorithm.name(),
             input.pattern.kind().name(),
-            post.is_some()
+            post.is_some(),
+            lateral.map_or_else(String::new, |lateral| lateral.key(post))
         );
         let extended_pixels = match algorithm.descriptor().device.and_then(|d| d.padding) {
             Some(padding) => (size.width + 2 * padding.border) * (size.height + 2 * padding.border),
@@ -616,6 +639,7 @@ impl VulkanBackend {
             let tail = Tail {
                 transfer: transfer.as_ref(),
                 post,
+                lateral,
                 epilogue,
             };
             if kernel(algorithm) == Some(DeviceKernel::Dmodx) {
@@ -785,8 +809,15 @@ impl VulkanBackend {
         bytes: u64,
         tail: Tail<'_>,
     ) -> Result<Readback> {
-        if let Some(filter) = tail.post {
-            self.dispatch_post_filter(state, &mut encoder, planes, size, bytes, filter);
+        match (tail.lateral, tail.post) {
+            (Some(lateral), post) => {
+                encoder =
+                    self.correct_lateral_ca(state, encoder, planes, size, bytes, post, lateral)?;
+            }
+            (None, Some(filter)) => {
+                self.dispatch_post_filter(state, &mut encoder, planes, size, bytes, filter);
+            }
+            (None, None) => {}
         }
         if let Some(parameters) = tail.transfer {
             for plane in planes {
@@ -877,6 +908,42 @@ impl VulkanBackend {
             bytes,
             mapping,
         })
+    }
+}
+impl VulkanBackend {
+    /// [`ComputeBackend::try_develop`], with lateral CA correction when
+    /// `correction` is given.
+    fn develop(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
+    ) -> Result<Option<Developed>> {
+        if !self.supports_transfer(algorithm, curve)
+            || input.pattern.kind() != algorithm.descriptor().cfa
+        {
+            return Ok(None);
+        }
+        self.validate_frame(input.size(), algorithm)?;
+        let limits = &self.limits;
+        // Packed half planes are bound as one buffer; beyond the binding
+        // limit, round on the host instead.
+        let half = sample_type == ExrSampleType::Half
+            && output::packed_bytes(input.size())
+                <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let program = curve
+            .builtin()
+            .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
+        let epilogue = Epilogue::Color { color, half };
+        Ok(Some(
+            match self.execute(algorithm, input, program, epilogue, correction)? {
+                Output::Half(half) => Developed::Half(half),
+                Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
+            },
+        ))
     }
 }
 impl Readback {
@@ -1005,7 +1072,7 @@ impl ComputeBackend for VulkanBackend {
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         let output = self
-            .execute(algorithm, input, program, Epilogue::None)?
+            .execute(algorithm, input, program, Epilogue::None, None)?
             .rgb();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
@@ -1017,27 +1084,43 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        if !self.supports_transfer(algorithm, curve)
-            || input.pattern.kind() != algorithm.descriptor().cfa
+        self.develop(algorithm, input, curve, color, sample_type, None)
+    }
+    fn try_develop_lateral_ca(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: vkraw_core::lateral_ca::Correction,
+    ) -> Result<Option<Developed>> {
+        if self
+            .lateral_ca_bytes(input.size(), algorithm, curve)
+            .is_none()
         {
             return Ok(None);
         }
-        self.validate_frame(input.size(), algorithm)?;
-        let limits = &self.limits;
-        // Packed half planes are bound as one buffer; beyond the binding
-        // limit, round on the host instead.
-        let half = sample_type == ExrSampleType::Half
-            && output::packed_bytes(input.size())
-                <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-        let program = curve
-            .builtin()
-            .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
-        Ok(Some(
-            match self.execute(algorithm, input, program, Epilogue::Color { color, half })? {
-                Output::Half(half) => Developed::Half(half),
-                Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
-            },
-        ))
+        self.develop(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            Some(correction),
+        )
+    }
+    /// Output at the input's resolution, which the correction's area is in.
+    fn lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+    ) -> Option<usize> {
+        if !self.supports_transfer(algorithm, curve) || algorithm.descriptor().downsample != 1 {
+            return None;
+        }
+        lateral_ca::device_bytes(size, algorithm.post_filter().is_some())
     }
     fn name(&self) -> &'static str {
         "gpu"
@@ -1129,7 +1212,9 @@ impl ComputeBackend for VulkanBackend {
             input.pattern.kind()
         );
         self.validate_frame(input.size(), algorithm)?;
-        Ok(self.execute(algorithm, input, None, Epilogue::None)?.rgb())
+        Ok(self
+            .execute(algorithm, input, None, Epilogue::None, None)?
+            .rgb())
     }
 }
 

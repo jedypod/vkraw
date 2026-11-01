@@ -575,13 +575,14 @@ pub(crate) fn develop_reconstructed(
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
     let downsample = options.algorithm.descriptor().downsample;
-    let lateral_ca = |rgb: RgbImage<Interpolation>| match options.lateral_ca {
-        Some(settings) => crate::lateral_ca::correct(
-            rgb,
-            options.transfer(),
-            downsampled(crop, downsample),
+    let correction = options
+        .lateral_ca
+        .map(|settings| crate::lateral_ca::Correction {
+            area: downsampled(crop, downsample),
             settings,
-        ),
+        });
+    let lateral_ca = |rgb: RgbImage<Interpolation>| match correction {
+        Some(c) => crate::lateral_ca::correct(rgb, options.transfer(), c.area, c.settings),
         None => Ok(rgb),
     };
     // The post-filter, with lateral CA correction between its lowpass and
@@ -610,21 +611,23 @@ pub(crate) fn develop_reconstructed(
         let start = Instant::now();
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
-    } else if let Some(developed) = options
-        .lateral_ca
-        .is_none()
-        .then(|| {
-            backend.try_develop(
-                options.algorithm.as_ref(),
-                &frame.mosaic,
-                options.transfer(),
-                &pixel_color,
-                sample_type,
-            )
-        })
-        .transpose()?
-        .flatten()
-    {
+    } else if let Some(developed) = match correction {
+        None => backend.try_develop(
+            options.algorithm.as_ref(),
+            &frame.mosaic,
+            options.transfer(),
+            &pixel_color,
+            sample_type,
+        )?,
+        Some(correction) => backend.try_develop_lateral_ca(
+            options.algorithm.as_ref(),
+            &frame.mosaic,
+            options.transfer(),
+            &pixel_color,
+            sample_type,
+            correction,
+        )?,
+    } {
         drop(frame.mosaic);
         // Colour is part of the readback or each tile; it has no separate time.
         (

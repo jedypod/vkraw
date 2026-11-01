@@ -30,6 +30,20 @@ impl Pipelines {
     }
 }
 
+/// The log curve's `encode` and `decode`, without the transfer passes'
+/// bindings and entry points, for shaders that convert to and from it.
+pub(crate) fn log_functions() -> String {
+    let source = BuiltinTransfer::Log
+        .wgsl()
+        .expect("the log curve has a shader");
+    let end = source.find("@compute").unwrap_or(source.len());
+    source[..end]
+        .lines()
+        .filter(|line| !line.starts_with("@group") && !line.starts_with("struct Params"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl super::VulkanBackend {
     pub(crate) fn forward_transfer(
         &self,

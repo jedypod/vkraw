@@ -2,7 +2,10 @@
 //! columns back, for each of the three planes before the inverse transfer.
 use crate::gpu;
 use bytemuck::{Pod, Zeroable};
-use vkraw_core::{image::Size, postfilter::PostFilter};
+use vkraw_core::{
+    image::Size,
+    postfilter::{PostFilter, Taps},
+};
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {
@@ -39,9 +42,37 @@ impl super::VulkanBackend {
         bytes: u64,
         filter: PostFilter,
     ) {
+        let scratch = self.workspace_buffer(
+            state,
+            "post-filter scratch",
+            bytes,
+            wgpu::BufferUsages::STORAGE,
+        );
+        self.dispatch_taps(
+            state,
+            encoder,
+            planes,
+            size,
+            &filter.taps(),
+            &scratch,
+            "post-filter",
+        );
+    }
+    /// Filter `planes` in place by `taps` through `scratch`, a plane at
+    /// least as large: the post-filter, or one of its split parts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn dispatch_taps(
+        &self,
+        state: &crate::State,
+        encoder: &mut wgpu::CommandEncoder,
+        planes: [&wgpu::Buffer; 3],
+        size: Size,
+        taps: &Taps,
+        scratch: &wgpu::Buffer,
+        stage: &str,
+    ) {
         let allocation = self.profile_allocation_started();
         let pipelines = self.post.get_or_init(|| Pipelines::new(&self.device));
-        let taps = filter.taps();
         let params = Params {
             width: size.width as u32,
             height: size.height as u32,
@@ -56,12 +87,6 @@ impl super::VulkanBackend {
             bytemuck::bytes_of(&params),
             wgpu::BufferUsages::UNIFORM,
         );
-        let scratch = self.workspace_buffer(
-            state,
-            "post-filter scratch",
-            bytes,
-            wgpu::BufferUsages::STORAGE,
-        );
         let group = |src: &wgpu::Buffer, dst: &wgpu::Buffer| {
             gpu::group(
                 self,
@@ -73,10 +98,10 @@ impl super::VulkanBackend {
         };
         let groups: Vec<_> = planes
             .iter()
-            .map(|plane| [group(plane, &scratch), group(&scratch, plane)])
+            .map(|plane| [group(plane, scratch), group(scratch, plane)])
             .collect();
         self.record_profile_allocation(allocation);
-        let stage = self.profile_stage_started(encoder, || "post-filter".into());
+        let stage = self.profile_stage_started(encoder, || stage.into());
         for pair in &groups {
             for (pipeline, bindings) in pipelines.passes.iter().zip(pair) {
                 let groups = gpu::tiles(size.width, size.height);

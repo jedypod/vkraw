@@ -287,6 +287,34 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<Option<Developed>> {
         Ok(None)
     }
+    /// [`Self::try_develop`] with lateral CA correction between the
+    /// post-filter's lowpass and its sharpen term (after the demosaic when
+    /// there is no post-filter), as the host route applies it: only the
+    /// measurement ([`crate::lateral_ca::estimate_from_downsampled`]) runs on
+    /// the host. None requests the host route.
+    fn try_develop_lateral_ca(
+        &self,
+        _: &dyn DemosaicAlgorithm,
+        _: &CfaImage<Linear>,
+        _: &dyn crate::transfer::DemosaicTransfer,
+        _: &crate::color::processing::PixelColor,
+        _: crate::encoding::ExrSampleType,
+        _: crate::lateral_ca::Correction,
+    ) -> Result<Option<Developed>> {
+        Ok(None)
+    }
+    /// Workspace [`Self::try_develop_lateral_ca`] needs beyond
+    /// [`Self::transfer_working_bytes`], or None when this backend has no
+    /// such route for `algorithm` and `curve`, so planning reserves the host
+    /// route's planes instead.
+    fn lateral_ca_bytes(
+        &self,
+        _: Size,
+        _: &dyn DemosaicAlgorithm,
+        _: &dyn crate::transfer::DemosaicTransfer,
+    ) -> Option<usize> {
+        None
+    }
     fn name(&self) -> &'static str;
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool;
     /// Working set of the route [`Self::demosaic`] takes, including any

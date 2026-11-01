@@ -26,6 +26,9 @@
 //!    reweighted, per channel.
 //! 5. Warp: `C' = C − low(C) + warp(low(C))` in the signed log domain with
 //!    Lanczos-3. Nothing is clipped.
+//!
+//! A device can run the downsample of stage 1 and the warp itself, leaving
+//! the host [`estimate_from_downsampled`]; [`correct`] runs every stage here.
 use crate::{
     image::{Interpolation, Plane, Rect, RgbImage, Size},
     transfer::{self, BuiltinTransfer, DemosaicTransfer},
@@ -41,12 +44,15 @@ pub const TOOLTIP: &str = "Correct lateral chromatic aberration: measure how far
 /// Peak bytes per site of the analysis rectangle beyond the RGB planes: the
 /// analysis planes (3 planes at a quarter of the sites) and one low-band plane.
 pub(crate) const BYTES_PER_PIXEL: usize = 8;
+/// Peak bytes per site of the analysis rectangle that
+/// [`estimate_from_downsampled`] holds: its three planes and the blur's two.
+pub(crate) const MEASUREMENT_BYTES_PER_PIXEL: usize = 5;
 
 const MIN_SIDE: usize = 32;
 const ANALYSIS_MARGIN: usize = 8;
 /// The analysis image's downsample. Two averages exactly one Bayer period,
 /// and keeps the measurement in the band the warp moves.
-const ANALYSIS_SCALE: usize = 2;
+pub const ANALYSIS_SCALE: usize = 2;
 const TOE: f32 = 1. / 4096.;
 const CLIP_LEVEL: f32 = 0.98;
 const BLACK_LEVEL: f32 = 0.;
@@ -62,8 +68,10 @@ const HUBER: f64 = 1.5;
 /// Sigma-1 binomial: the analysis blur and the band split of the warp.
 const BINOMIAL: [f32; 5] = [1. / 16., 4. / 16., 6. / 16., 4. / 16., 1. / 16.];
 const LANCZOS_LOBES: usize = 3;
-const LANCZOS_TAPS: usize = 2 * LANCZOS_LOBES;
-const LANCZOS_PHASES: usize = 1024;
+pub const LANCZOS_TAPS: usize = 2 * LANCZOS_LOBES;
+/// Fractions of a pixel the warp's taps are tabulated at; a source position
+/// uses the nearest.
+pub const LANCZOS_PHASES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
@@ -91,21 +99,52 @@ impl Settings {
     }
 }
 
+/// A frame's correction as a develop route runs it: [`correct`]'s area, in
+/// output pixels, and settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Correction {
+    pub area: Rect,
+    pub settings: Settings,
+}
+
 /// Align red and blue with green inside `area`. Green and everything outside
 /// `area` stay as they are, though the analysis also reads a margin around it.
 pub fn correct(
-    mut rgb: RgbImage<Interpolation>,
+    rgb: RgbImage<Interpolation>,
     transfer: &dyn DemosaicTransfer,
     area: Rect,
     settings: Settings,
 ) -> Result<RgbImage<Interpolation>> {
     settings.validate()?;
-    let area = area.validate(rgb.size())?;
-    let analysis = analysis_rect(area, rgb.size());
-    if analysis.width < MIN_SIDE || analysis.height < MIN_SIDE {
+    let Some(rect) = analysis(area, rgb.size())? else {
         return Ok(rgb);
-    }
-    let model = estimate(&rgb, transfer, analysis, settings);
+    };
+    let planes = rgb
+        .planes
+        .each_ref()
+        .map(|plane| downsample(plane, rect, ANALYSIS_SCALE, transfer));
+    let model = estimate_from_downsampled(planes, rect, settings);
+    resample(rgb, transfer, area, &model)
+}
+
+/// The rectangle `area` is measured over in an image of `size`, or None when
+/// it is too small to measure and correction leaves the image as it is.
+pub fn analysis(area: Rect, size: Size) -> Result<Option<Rect>> {
+    let rect = analysis_rect(area.validate(size)?, size);
+    Ok((rect.width >= MIN_SIDE && rect.height >= MIN_SIDE).then_some(rect))
+}
+
+/// Resample red and blue inside `area` by `model`, whose coordinates are
+/// local to [`analysis`]'s rectangle: the second half of [`correct`].
+pub fn resample(
+    mut rgb: RgbImage<Interpolation>,
+    transfer: &dyn DemosaicTransfer,
+    area: Rect,
+    model: &Model,
+) -> Result<RgbImage<Interpolation>> {
+    let Some(analysis) = analysis(area, rgb.size())? else {
+        return Ok(rgb);
+    };
     let native_log = transfer.builtin() == Some(BuiltinTransfer::Log);
     let table = lanczos_table();
     for (plane, channel) in [(0, 0), (2, 1)] {
@@ -114,7 +153,7 @@ pub fn correct(
             low: &low,
             w: analysis.width,
             h: analysis.height,
-            model: &model,
+            model,
             channel,
             table: &table,
         };
@@ -164,20 +203,6 @@ fn toe_log(x: f32) -> f32 {
     if x < 0. { 2. * TOE.log2() - log } else { log }
 }
 
-/// One channel's analysis plane: downsampled, toe-log encoded, then blurred so
-/// edges are at least about two analysis pixels wide.
-fn analysis_plane(
-    plane: &Plane,
-    rect: Rect,
-    scale: usize,
-    transfer: &dyn DemosaicTransfer,
-) -> Vec<f32> {
-    let (sw, sh) = (rect.width / scale, rect.height / scale);
-    let mut out = downsample(plane, rect, scale, transfer);
-    out.par_iter_mut().for_each(|v| *v = toe_log(*v));
-    blur5(&out, sw, sh)
-}
-
 /// Analysis rows per band of the downsample and rows per band of the
 /// low-band blur: enough rows that a band's halo is a small fraction of it.
 const BAND_ROWS: usize = 32;
@@ -194,10 +219,7 @@ fn downsample(
 ) -> Vec<f32> {
     let (sw, sh) = (rect.width / scale, rect.height / scale);
     let stride = plane.size().width;
-    let taps: Vec<f32> = (1..=scale)
-        .chain((1..=scale).rev())
-        .map(|t| t as f32 / (scale * (scale + 1)) as f32)
-        .collect();
+    let taps = tent(scale);
     let half = scale / 2;
     let source = |p: usize, k: usize, n: usize| (p * scale + k).saturating_sub(half).min(n - 1);
     let mut out = vec![0f32; sw * sh];
@@ -235,6 +257,14 @@ fn downsample(
         },
     );
     out
+}
+
+/// The downsample's tent taps for `scale`, `2·scale` of them summing to one.
+pub fn tent(scale: usize) -> Vec<f32> {
+    (1..=scale)
+        .chain((1..=scale).rev())
+        .map(|t| t as f32 / (scale * (scale + 1)) as f32)
+        .collect()
 }
 
 /// Separable 5-tap binomial blur with repeated edges.
@@ -382,11 +412,12 @@ fn node_weights(bounds: &[usize]) -> Vec<(usize, usize, f32)> {
 
 /// Per channel, `d(p) = (p − c)·(k0 + k1 ρ² + k2 ρ⁴) + t` with `ρ = |p − c| / R`,
 /// in rectangle-local output pixels.
-struct Model {
-    centre: [f32; 2],
-    radius: f32,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Model {
+    pub centre: [f32; 2],
+    pub radius: f32,
     /// `[red, blue]` of `[k0, k1, k2, tx, ty]`.
-    coeff: [[f64; PARAMS]; 2],
+    pub coeff: [[f64; PARAMS]; 2],
 }
 
 impl Model {
@@ -401,7 +432,9 @@ impl Model {
         ([-r, -r * rho2, -r * rho2 * rho2, unit[0], unit[1]], unit)
     }
 
-    fn shift(&self, channel: usize, x: f32, y: f32) -> [f32; 2] {
+    /// Where channel `channel` (0 red, 1 blue) at `(x, y)` is read from,
+    /// relative to `(x, y)`.
+    pub fn shift(&self, channel: usize, x: f32, y: f32) -> [f32; 2] {
         let k = &self.coeff[channel];
         let (dx, dy) = (x - self.centre[0], y - self.centre[1]);
         let rho2 = ((dx * dx + dy * dy) / (self.radius * self.radius)) as f64;
@@ -413,18 +446,18 @@ impl Model {
 /// Per tile and channel: `ΣΔr`, `Σr²`, and `Σr²·b` for each basis function.
 type TileSums = [[f64; 2 + PARAMS]; 2];
 
-fn estimate(
-    rgb: &RgbImage<Interpolation>,
-    transfer: &dyn DemosaicTransfer,
-    rect: Rect,
-    settings: Settings,
-) -> Model {
+/// The model from `rect`'s linear RGB downsampled by [`ANALYSIS_SCALE`] with
+/// [`tent`], centred on each block and clamped at the rectangle's edges:
+/// each plane is toe-log encoded and blurred so edges are at least about two
+/// analysis pixels wide, then measured and fitted. A device can produce the
+/// planes and leave only this to the host.
+pub fn estimate_from_downsampled(planes: [Vec<f32>; 3], rect: Rect, settings: Settings) -> Model {
     let scale = ANALYSIS_SCALE;
     let (w, h) = (rect.width / scale, rect.height / scale);
-    let analysis = rgb
-        .planes
-        .each_ref()
-        .map(|plane| analysis_plane(plane, rect, scale, transfer));
+    let analysis = planes.map(|mut plane| {
+        plane.par_iter_mut().for_each(|v| *v = toe_log(*v));
+        blur5(&plane, w, h)
+    });
     let (xs, ys) = (
         tile_boundaries(0, w, settings.tile_size),
         tile_boundaries(0, h, settings.tile_size),
@@ -803,7 +836,7 @@ fn lanczos(x: f32) -> f32 {
 }
 
 /// Unit-sum Lanczos taps for each fraction of a pixel from 0 to 1 inclusive.
-fn lanczos_table() -> Vec<[f32; LANCZOS_TAPS]> {
+pub fn lanczos_table() -> Vec<[f32; LANCZOS_TAPS]> {
     (0..=LANCZOS_PHASES)
         .map(|phase| {
             let t = phase as f32 / LANCZOS_PHASES as f32;
@@ -909,6 +942,19 @@ mod tests {
             }
         }
         (sum / n).sqrt() as f32
+    }
+
+    fn estimate(
+        rgb: &RgbImage<Interpolation>,
+        transfer: &dyn DemosaicTransfer,
+        rect: Rect,
+        settings: Settings,
+    ) -> Model {
+        let planes = rgb
+            .planes
+            .each_ref()
+            .map(|plane| downsample(plane, rect, ANALYSIS_SCALE, transfer));
+        estimate_from_downsampled(planes, rect, settings)
     }
 
     fn corrected(rgb: RgbImage<Interpolation>) -> RgbImage<Interpolation> {
