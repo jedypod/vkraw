@@ -74,6 +74,9 @@ pub struct ViewImage {
     pub nonfinite: usize,
     /// Output gamut name, or "native".
     pub gamut: String,
+    /// The lateral CA solve the frame was developed with, which the viewer
+    /// offers as a fixed one.
+    pub lateral_ca: Option<vkraw_core::lateral_ca::Solve>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inspection {
@@ -149,6 +152,10 @@ impl ViewImage {
             .output_gamut
             .as_ref()
             .map_or("native".into(), |g| g.name.clone());
+        let lateral_ca = frame
+            .metadata
+            .get("lateral-ca-model")
+            .and_then(|m| m.parse().ok());
         Ok(Self {
             width: out.width,
             height: out.height,
@@ -160,6 +167,7 @@ impl ViewImage {
             mosaic,
             nonfinite,
             gamut,
+            lateral_ca,
         })
     }
     /// The orientation applied at decode (1–8): the recorded one, or 1 when

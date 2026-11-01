@@ -594,6 +594,12 @@ fn key(values: &[(String, String)]) -> u64 {
 pub type Inactive = Option<&'static str>;
 
 impl Settings {
+    /// Correct every frame with `solve`, such as one a frame was measured
+    /// with, instead of measuring.
+    pub fn fix_lateral_ca(&mut self, solve: &vkraw_core::lateral_ca::Solve) {
+        self.lateral_ca = LateralCaMode::Fixed;
+        self.lateral_ca_model = solve.numbers().to_vec();
+    }
     pub fn cfa(&self) -> Option<CfaMode> {
         (self.mode == Mode::Cfa).then(|| CfaMode::from_number(self.cfa_level))?
     }

@@ -2014,6 +2014,63 @@ fn frame_details_describe_the_shot() {
     h.get_by_label("32×24");
 }
 
+/// A measured frame's solve becomes the fixed model at a click, and the
+/// preview develops again with it.
+#[test]
+fn the_viewed_frames_lateral_ca_solve_becomes_the_fixed_model() {
+    use egui::accesskit::Role;
+    use vkraw_app::settings::LateralCaMode;
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("frame.dng");
+    std::fs::write(
+        &file,
+        dng::fixture_with_magnification(800, 600, 1.002, 0.9985),
+    )
+    .unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.set_size(egui::vec2(1500., 2400.));
+    h.state_mut().settings.lateral_ca = LateralCaMode::Auto;
+    h.state_mut().settings_changed();
+    let button = "Use this frame's solve";
+    h.step();
+    assert!(
+        h.get_by_role_and_label(Role::Button, button)
+            .accesskit_node()
+            .is_disabled()
+    );
+    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
+    add(&mut h, vec![file]);
+    until(&mut h, "measured preview", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.view.lateral_ca.is_some())
+    });
+    let (revision, solve) = {
+        let v = viewer(h.state());
+        let image = v.state.image().unwrap();
+        (image.revision, image.view.lateral_ca.clone().unwrap())
+    };
+    assert_ne!(solve, Default::default());
+    h.get_by_role_and_label(Role::Button, button).click();
+    h.step();
+    let settings = &h.state().settings;
+    assert_eq!(settings.lateral_ca, LateralCaMode::Fixed);
+    assert_eq!(settings.lateral_ca_model, solve.numbers());
+    let fixed = h.state().valid_effective().unwrap();
+    assert_eq!(
+        fixed.develop.lateral_ca_source,
+        vkraw_core::lateral_ca::Source::Fixed(solve.clone())
+    );
+    until(&mut h, "fixed preview", |a| revision < self::revision(a));
+    assert_eq!(
+        viewer(h.state()).state.image().unwrap().view.lateral_ca,
+        Some(solve)
+    );
+}
+
 /// Highlight reconstruction is a checkbox; Off is not a method to choose,
 /// and turning it back on restores the method.
 #[test]

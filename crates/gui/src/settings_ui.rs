@@ -651,7 +651,14 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
             }
         });
     });
-    if let Some(reason) = inactive {
+    if d.id == "lateral-ca-model" {
+        ui.horizontal(|ui| {
+            use_frame_solve(app, ui);
+            if let Some(reason) = inactive {
+                ui.label(RichText::new(reason).small().weak());
+            }
+        });
+    } else if let Some(reason) = inactive {
         ui.label(RichText::new(format!("   {reason}")).small().weak());
     }
     // A typed-text error for the field or one of its `id#index` parts,
@@ -675,6 +682,34 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
         && inactive.is_none()
     {
         ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {message}"));
+    }
+}
+/// Fix the solve the viewed frame was corrected with. The button stays
+/// enabled while the model is not: the model applies only in the fixed mode
+/// the button sets.
+fn use_frame_solve(app: &mut VKrawApp, ui: &mut Ui) {
+    let solve = app
+        .viewer
+        .lock()
+        .unwrap()
+        .state
+        .image()
+        .and_then(|image| image.view.lateral_ca.clone());
+    let clicked = ui
+        .add_enabled(
+            solve.is_some() && app.settings.inactive("lateral-ca").is_none(),
+            egui::Button::new("Use this frame's solve").small(),
+        )
+        .on_hover_text(
+            "Apply the solve the viewed frame was corrected with to every frame, as a fixed model",
+        )
+        .clicked();
+    if let Some(solve) = solve.filter(|_| clicked) {
+        let prefix = "lateral-ca-model#";
+        app.settings_view.text.retain(|k, _| !k.starts_with(prefix));
+        app.field_errors.retain(|k, _| !k.starts_with(prefix));
+        app.settings.fix_lateral_ca(&solve);
+        app.settings_changed();
     }
 }
 /// An exact numeric entry. Incomplete or invalid text is kept with an
