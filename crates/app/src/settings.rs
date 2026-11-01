@@ -12,7 +12,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
@@ -35,6 +36,7 @@ use vkraw_core::{
         encode::{Profile, Transform},
     },
     scheduling::ScheduleOptions,
+    source::FrameSource,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -550,6 +552,37 @@ impl Effective {
             cancellation,
         }
     }
+    /// The develop options for an export of `sequences`. Sequence mode needs
+    /// the export's whole set of frames to know which share a solve, so a
+    /// resolved setting alone measures every frame.
+    pub fn export_develop(
+        &self,
+        sequences: impl IntoIterator<Item = impl IntoIterator<Item = FrameSource>>,
+    ) -> Cow<'_, DevelopOptions> {
+        match self.develop.lateral_ca {
+            Some(s) if s.mode == vkraw_core::lateral_ca::Mode::Sequence => {
+                let mut develop = self.develop.clone();
+                develop.lateral_ca_source = sequence_lateral_ca(sequences);
+                Cow::Owned(develop)
+            }
+            _ => Cow::Borrowed(&self.develop),
+        }
+    }
+}
+/// A lateral CA source under which each of `sequences` shares one solve and
+/// a frame outside all of them is measured alone.
+pub fn sequence_lateral_ca(
+    sequences: impl IntoIterator<Item = impl IntoIterator<Item = FrameSource>>,
+) -> vkraw_core::lateral_ca::Source {
+    let mut keys = HashMap::new();
+    for (key, frames) in sequences.into_iter().enumerate() {
+        for frame in frames {
+            keys.insert(frame, key as u64);
+        }
+    }
+    vkraw_core::lateral_ca::Source::Keyed(Arc::new(vkraw_core::lateral_ca::Keyed::new(
+        move |input| keys.get(input).copied(),
+    )))
 }
 fn key(values: &[(String, String)]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -655,7 +688,8 @@ impl Settings {
             }
             _ => None,
         };
-        // Sequence mode shares solves through the export's own source.
+        // Sequence mode shares solves through the export's own source
+        // (`Effective::export_develop`).
         let lateral_ca_source = match (lateral_ca, self.lateral_ca) {
             (Some(_), LateralCaMode::Fixed) => {
                 match vkraw_core::lateral_ca::Solve::from_numbers(&self.lateral_ca_model) {
@@ -1382,5 +1416,46 @@ mod tests {
         let before = resolved(&zip).export_key();
         zip.dwa_level = 10.;
         assert_eq!(before, resolved(&zip).export_key());
+    }
+    #[test]
+    fn sequence_mode_shares_one_solve_per_sequence_and_measures_lone_frames() {
+        use vkraw_core::lateral_ca::Source;
+        let still = |name: &str| FrameSource::still(format!("/shoot/{name}"));
+        let sequences = [
+            vec![still("a_0001.dng"), still("a_0002.dng")],
+            vec![
+                FrameSource::clip_frame("/shoot/b.mlv", 0),
+                FrameSource::clip_frame("/shoot/b.mlv", 1),
+            ],
+        ];
+        let mut s = Settings {
+            lateral_ca: LateralCaMode::Sequence,
+            ..Default::default()
+        };
+        let effective = resolved(&s);
+        assert_eq!(effective.develop.lateral_ca_source, Source::Measure);
+        let develop = effective.export_develop(sequences.clone());
+        let slot = |frame: &FrameSource| match develop.for_frame(frame).lateral_ca_source.clone() {
+            Source::Shared(slot) => Some(slot),
+            Source::Measure => None,
+            other => panic!("{other:?}"),
+        };
+        let a = slot(&sequences[0][0]).unwrap();
+        let b = slot(&sequences[1][0]).unwrap();
+        assert!(Arc::ptr_eq(&a, &slot(&sequences[0][1]).unwrap()));
+        assert!(Arc::ptr_eq(&b, &slot(&sequences[1][1]).unwrap()));
+        assert!(!Arc::ptr_eq(&a, &b));
+        // A clip's other frame, and a still outside every sequence.
+        assert!(slot(&FrameSource::clip_frame("/shoot/b.mlv", 2)).is_none());
+        assert!(slot(&still("lone.dng")).is_none());
+        // With no sequences every frame is measured; other modes ignore them.
+        let develop = effective.export_develop(Vec::<Vec<FrameSource>>::new());
+        let measured = develop.for_frame(&sequences[0][0]);
+        assert_eq!(measured.lateral_ca_source, Source::Measure);
+        s.lateral_ca = LateralCaMode::Auto;
+        let effective = resolved(&s);
+        let develop = effective.export_develop(sequences.clone());
+        assert!(matches!(develop, Cow::Borrowed(_)));
+        assert_eq!(develop.lateral_ca_source, Source::Measure);
     }
 }

@@ -633,7 +633,11 @@ fn convert(c: Cli) -> Result<()> {
         &sequence_name::groups(&sequences, Some),
     )?;
     let (jobs, skipped) = output::jobs(&paths, c.output.as_deref(), requested.existing)?;
-    let options = effective.develop.clone();
+    let options = effective.export_develop(
+        sequences
+            .iter()
+            .map(|s| s.members.iter().map(|m| paths[m.id].source.clone())),
+    );
     let settings = effective.exr.clone();
     let schedule = effective.schedule(Default::default());
     let cancellation = schedule.cancellation.clone();
@@ -736,6 +740,11 @@ fn convert_movies(
         eprintln!("Vulkan adapter: {adapter}");
     }
     let backend = backend.compute;
+    let develop = effective.export_develop(
+        plan.movies
+            .iter()
+            .map(|m| m.members.iter().map(|&i| paths[i].source.clone())),
+    );
     let mut failures = 0;
     for movie in &plan.movies {
         let settings = &vkraw_core::prores::encode::Settings {
@@ -780,7 +789,7 @@ fn convert_movies(
                 output: &movie.output,
                 overwrite: existing == app::Existing::Replace,
             },
-            &effective.develop,
+            &develop,
             settings,
             &transform,
             &schedule,

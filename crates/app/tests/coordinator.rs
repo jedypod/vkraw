@@ -14,7 +14,8 @@ use vkraw_app::{
     queue::{Candidate, FrameId, Queue},
     registry::Registries,
     settings::{
-        BackendChoice, Existing, Format, GamutMode, Mode, SampleType, Settings, WhiteBalanceMode,
+        BackendChoice, Existing, Format, GamutMode, LateralCaMode, Mode, SampleType, Settings,
+        WhiteBalanceMode,
     },
     viewer::{Presentation, ViewTarget, ViewerState},
 };
@@ -74,6 +75,14 @@ impl Harness {
     }
 }
 fn shoot(dir: &Path, names: &[&str]) -> (Queue, Vec<FrameId>) {
+    shoot_with(dir, names, |_| dng::fixture_with_size(24, 16))
+}
+/// [`shoot`] with each named file's bytes from `file(index)`.
+fn shoot_with(
+    dir: &Path,
+    names: &[&str],
+    file: impl Fn(usize) -> Vec<u8>,
+) -> (Queue, Vec<FrameId>) {
     let root = dir.join("shoot");
     std::fs::create_dir_all(&root).unwrap();
     let mut queue = Queue::new();
@@ -81,9 +90,10 @@ fn shoot(dir: &Path, names: &[&str]) -> (Queue, Vec<FrameId>) {
     queue.add_root(canonical.clone(), "shoot".into());
     let ids = names
         .iter()
-        .map(|name| {
+        .enumerate()
+        .map(|(i, name)| {
             let path = canonical.join(name);
-            std::fs::write(&path, dng::fixture_with_size(24, 16)).unwrap();
+            std::fs::write(&path, file(i)).unwrap();
             match queue.add(Candidate {
                 source: path.clone().into(),
                 located: path,
@@ -360,6 +370,52 @@ fn skipped_and_cancelled_frames_reach_honest_terminal_counts() {
             .all(|p| p.extension().is_some_and(|e| e == "exr")),
         "no abandoned temporary files"
     );
+}
+
+#[test]
+fn sequence_lateral_ca_shares_one_solve_per_sequence() {
+    let d = tempfile::tempdir().unwrap();
+    let names = [
+        "a_0001.dng",
+        "a_0002.dng",
+        "b_0001.dng",
+        "b_0002.dng",
+        "lone.dng",
+    ];
+    // Each file's red and blue magnified differently, so each would measure
+    // its own solve.
+    let (queue, ids) = shoot_with(d.path(), &names, |i| {
+        let k = (i + 1) as f64;
+        dng::fixture_with_magnification(800, 600, 1. + 0.001 * k, 1. - 0.0007 * k)
+    });
+    assert_eq!(queue.sequences().len(), 2);
+    let out = d.path().join("out");
+    let h = Harness::new();
+    let mut s = settings();
+    s.lateral_ca = LateralCaMode::Sequence;
+    h.coordinator
+        .submit(spec(1, &queue, &ids, out.clone(), &s))
+        .ok()
+        .unwrap();
+    let (events, summary) = h.finish(1);
+    assert_eq!(summary.succeeded, names.len(), "{events:?}");
+    let mut models = std::collections::HashMap::new();
+    for e in &events {
+        if let Event::Export(ExportEvent::Frame { frame, output, .. }) = e {
+            let (_, _, attributes) = read_exr(output);
+            assert_eq!(
+                attribute(&attributes, "vkraw/lateral-ca"),
+                "mosaic; sequence; radial; tile=100"
+            );
+            models.insert(*frame, attribute(&attributes, "vkraw/lateral-ca-model"));
+        }
+    }
+    let model = |i: usize| models[&ids[i]].clone();
+    assert_eq!(model(0), model(1));
+    assert_eq!(model(2), model(3));
+    assert_ne!(model(0), model(2));
+    assert_ne!(model(4), model(0));
+    assert_ne!(model(4), model(2));
 }
 
 #[test]

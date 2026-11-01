@@ -1024,9 +1024,21 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
     if let (Some(shared), Some(backend)) = (shared, backend) {
         let jobs = plan.jobs();
         let schedule = spec.effective.schedule(cancel.clone());
+        let sources: std::collections::HashMap<_, _> = spec
+            .frames
+            .iter()
+            .map(|(id, input)| (*id, &input.source))
+            .collect();
+        let develop = spec
+            .effective
+            .export_develop(spec.sequences.iter().map(|s| {
+                s.members
+                    .iter()
+                    .filter_map(|m| sources.get(&m.id).map(|&source| source.clone()))
+            }));
         let result = scheduling::run_with_events(
             &jobs,
-            &spec.effective.develop,
+            &develop,
             &spec.effective.exr,
             &schedule,
             backend.compute.as_ref(),
@@ -1164,6 +1176,11 @@ fn run_movies(
     }
     if let Some((shared, backend, transform)) = resources {
         let schedule = spec.effective.schedule(cancel.clone());
+        let develop = spec.effective.export_develop(
+            plan.movies
+                .iter()
+                .map(|m| m.members.iter().map(|&i| inputs[i].source.clone())),
+        );
         for m in plan.movies.iter().filter(|m| m.action == Action::Write) {
             let frame = |index: usize| spec.frames[m.members[index]].0;
             let jobs: Vec<_> = m
@@ -1195,7 +1212,7 @@ fn run_movies(
                     output: &m.output,
                     overwrite: spec.effective.exr.overwrite,
                 },
-                &spec.effective.develop,
+                &develop,
                 &vkraw_core::prores::encode::Settings {
                     rate: m.rate.unwrap_or(options.settings.rate),
                     ..options.settings

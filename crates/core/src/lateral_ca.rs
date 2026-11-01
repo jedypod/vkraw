@@ -266,12 +266,23 @@ impl PartialEq for Source {
 
 impl Source {
     /// The frame's solve: `measure` runs only when nothing provides one.
-    /// Frames sharing a slot wait for the one measuring it.
+    /// Frames sharing a slot all use the first solve stored in it.
     pub fn solve(&self, measure: impl FnOnce() -> Solve) -> Solve {
         match self {
             Self::Measure | Self::Keyed(_) => measure(),
             Self::Fixed(solve) => solve.clone(),
-            Self::Shared(slot) => slot.get_or_init(measure).clone(),
+            Self::Shared(slot) => match slot.get() {
+                Some(solve) => solve.clone(),
+                // Measured without holding the slot: a pool worker waiting
+                // inside one frame's measurement can take up another frame of
+                // the sequence, which would then wait forever on the slot its
+                // own thread holds. Frames that start together each measure,
+                // and the first to finish sets the solve.
+                None => {
+                    let solve = measure();
+                    slot.get_or_init(|| solve).clone()
+                }
+            },
         }
     }
 

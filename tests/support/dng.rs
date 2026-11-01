@@ -25,6 +25,39 @@ pub fn fixture_with_crop(
 ) -> Vec<u8> {
     fixture_with_orientation(width, height, origin, crop_size, 6)
 }
+/// A `width` x `height` RGGB frame of edges and texture with lateral CA:
+/// red and blue are the scene magnified by `red` and `blue` about the centre.
+/// Measuring it takes several tiles of 200 sites a side.
+#[allow(dead_code)]
+pub fn fixture_with_magnification(width: u32, height: u32, red: f64, blue: f64) -> Vec<u8> {
+    let scene = |x: f64, y: f64| {
+        let texture = (x / 7.3).sin() * (y / 5.1).sin();
+        let e1 = ((x / 23. + y / 31.).sin() * 6.).tanh();
+        let e2 = ((x / 29. - y / 19.).sin() * 6.).tanh();
+        0.42 + 0.06 * texture + 0.12 * e1 + 0.12 * e2
+    };
+    let mut file = fixture_with_size(width, height);
+    let (width, height) = (width as usize, height as usize);
+    let strip = file.len() - 2 * width * height;
+    let centre = [(width - 1) as f64 / 2., (height - 1) as f64 / 2.];
+    for (site, sample) in file[strip..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let (x, y) = (site % width, site / width);
+        let scale = match (x % 2, y % 2) {
+            (0, 0) => red,
+            (1, 1) => blue,
+            _ => 1.,
+        };
+        let [x, y] = [x, y].map(|p| p as f64);
+        // Below the linearization table's 6000 entries.
+        let value = 5000.
+            * scene(
+                centre[0] + (x - centre[0]) * scale,
+                centre[1] + (y - centre[1]) * scale,
+            );
+        *sample = (value as u16).to_le_bytes();
+    }
+    file
+}
 /// [`fixture_with_crop`] recording EXIF `orientation` (1–8) instead of 6.
 pub fn fixture_with_orientation(
     width: u32,

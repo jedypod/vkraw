@@ -1045,3 +1045,62 @@ fn sequence_names_and_clip_movies_follow_their_settings() {
     assert!(movies.join("shoot/A001.mov").is_file(), "{log}");
     assert!(log.contains("at 25/1 fps"), "{log}");
 }
+#[test]
+fn sequence_lateral_ca_shares_a_solve_unless_sequences_are_off() {
+    let d = tempfile::tempdir().unwrap();
+    let shoot = d.path().join("shoot");
+    fs::create_dir(&shoot).unwrap();
+    for (i, name) in ["a_0001.dng", "a_0002.dng", "lone.dng"].iter().enumerate() {
+        let k = (i + 1) as f64;
+        fs::write(
+            shoot.join(name),
+            dng::fixture_with_magnification(800, 600, 1. + 0.001 * k, 1. - 0.0007 * k),
+        )
+        .unwrap();
+    }
+    let models = |out: &Path, extra: &[&str]| {
+        let mut args = vec![arg(&shoot), "-o", arg(out), "--backend", "cpu"];
+        args.extend(["--lateral-ca", "sequence"]);
+        args.extend(extra);
+        let result = run_ok(&args);
+        let mut found: Vec<_> = walk(out)
+            .into_iter()
+            .map(|path| {
+                let image = exr::prelude::read_first_flat_layer_from_file(&path).unwrap();
+                let text = |key: &str| match &image.layer_data.attributes.other
+                    [&exr::prelude::Text::from(key)]
+                {
+                    exr::meta::attribute::AttributeValue::Text(t) => t.to_string(),
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(
+                    text("vkraw/lateral-ca"),
+                    "mosaic; sequence; radial; tile=100"
+                );
+                (path, text("vkraw/lateral-ca-model"))
+            })
+            .collect();
+        found.sort();
+        assert_eq!(found.len(), 3, "{}", stderr(&result));
+        found.into_iter().map(|(_, m)| m).collect::<Vec<_>>()
+    };
+    // The sequence's frames (a/a.00000, a/a.00001) share one solve.
+    let shared = models(&d.path().join("shared"), &[]);
+    assert_eq!(shared[0], shared[1]);
+    assert_ne!(shared[0], shared[2]);
+    // Without sequences every frame is measured alone.
+    let alone = models(&d.path().join("alone"), &["--no-sequences"]);
+    assert_ne!(alone[0], alone[1]);
+    assert_ne!(alone[0], alone[2]);
+}
+fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        if entry.path().is_dir() {
+            out.extend(walk(&entry.path()));
+        } else {
+            out.push(entry.path());
+        }
+    }
+    out
+}
