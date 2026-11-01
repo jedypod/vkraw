@@ -25,8 +25,8 @@
 //! mosaics have no regular red or blue lattice and keep the post-demosaic
 //! correction.
 use super::{
-    CLIP_LEVEL, Grid, MIN_SIDE, Model, PARAMS, Settings, Warp, blur5, fit_planes, lanczos_table,
-    toe_log,
+    CLIP_LEVEL, Grid, MIN_SIDE, Model, PARAMS, Settings, Solve, Source, Warp, blur5, fit_planes,
+    lanczos_table, toe_log,
 };
 use crate::{
     image::{CfaImage, Linear, Plane, Rect},
@@ -40,60 +40,120 @@ use rayon::prelude::*;
 /// blur's two) at a quarter of the sites.
 pub(crate) const BYTES_PER_PIXEL: usize = 8;
 
-/// The red and blue sites of `area` resampled onto green, and the model.
-/// None when the mosaic is not Bayer or `area` is too small to measure.
+/// A Bayer mosaic's correction: the pattern, the area in it, and the sensor
+/// centre and radius the model is about.
+struct Frame<'a> {
+    mosaic: &'a CfaImage<Linear>,
+    pattern: crate::image::BayerPattern,
+    area: Rect,
+    clipping: [f32; 3],
+    centre: [f32; 2],
+    radius: f32,
+}
+
+impl<'a> Frame<'a> {
+    /// None when the mosaic is not Bayer or `area` is too small to measure.
+    fn new(mosaic: &'a CfaImage<Linear>, area: Rect, clipping: [f32; 3]) -> Result<Option<Self>> {
+        let Some(pattern) = mosaic.pattern.bayer() else {
+            return Ok(None);
+        };
+        let area = area.validate(mosaic.size())?;
+        if area.width < 2 * MIN_SIDE || area.height < 2 * MIN_SIDE {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            mosaic,
+            pattern,
+            area,
+            clipping,
+            centre: [
+                area.x as f32 + (area.width - 1) as f32 / 2.,
+                area.y as f32 + (area.height - 1) as f32 / 2.,
+            ],
+            radius: (area.width as f32 / 2.).hypot(area.height as f32 / 2.),
+        }))
+    }
+
+    /// Each channel's half plane and the green at its sites.
+    fn lattice(&self, colour: usize) -> Option<(Lattice, Vec<f32>, Vec<f32>)> {
+        let lattice = Lattice::new(self.pattern, colour, self.area);
+        if lattice.w == 0 || lattice.h == 0 {
+            return None;
+        }
+        let size = self.mosaic.size();
+        let (plane, green) = lattice.planes(self.mosaic.samples(), size.width, size.height);
+        Some((lattice, plane, green))
+    }
+
+    fn measure(&self, settings: Settings) -> Solve {
+        let mut model = Model {
+            centre: self.centre,
+            radius: self.radius,
+            coeff: [[0.; PARAMS]; 2],
+        };
+        let clip = |c: usize| {
+            if self.clipping[c].is_finite() {
+                self.clipping[c]
+            } else {
+                1.
+            }
+        };
+        for (colour, channel) in [(0usize, 0usize), (2, 1)] {
+            let Some((lattice, plane, green)) = self.lattice(colour) else {
+                continue;
+            };
+            let grid = Grid {
+                w: lattice.w,
+                h: lattice.h,
+                scale: 2,
+                // Site `i` is at `x0 + 2i`; the analysis maps it to `2i + 0.5`.
+                origin: [lattice.x0 as f32 - 0.5, lattice.y0 as f32 - 0.5],
+                high: toe_log(CLIP_LEVEL * clip(colour).min(clip(1))),
+                tile_size: settings.tile_size,
+            };
+            let analysis = [encode(&plane, &grid), encode(&green, &grid), Vec::new()];
+            drop((plane, green));
+            fit_planes(&analysis, &[(0, channel)], &grid, &mut model);
+        }
+        Solve::from_model(&model)
+    }
+}
+
+/// The solve of `area` of a Bayer mosaic, measured; None when it is not
+/// Bayer or too small.
+pub fn solve(
+    mosaic: &CfaImage<Linear>,
+    area: Rect,
+    clipping: [f32; 3],
+    settings: Settings,
+) -> Result<Option<Solve>> {
+    settings.validate()?;
+    Ok(Frame::new(mosaic, area, clipping)?.map(|frame| frame.measure(settings)))
+}
+
+/// The red and blue sites of `area` resampled onto green by the source's
+/// solve, measured here when the source has none, and that solve. None when
+/// the mosaic is not Bayer or `area` is too small to measure.
 pub fn correct(
     mosaic: &CfaImage<Linear>,
     area: Rect,
     clipping: [f32; 3],
     settings: Settings,
-) -> Result<Option<(Plane, Model)>> {
+    source: &Source,
+) -> Result<Option<(Plane, Solve)>> {
     settings.validate()?;
-    let Some(pattern) = mosaic.pattern.bayer() else {
+    let Some(frame) = Frame::new(mosaic, area, clipping)? else {
         return Ok(None);
     };
+    let solve = source.solve(|| frame.measure(settings));
+    let model = solve.model(frame.centre, frame.radius);
     let size = mosaic.size();
-    let area = area.validate(size)?;
-    if area.width < 2 * MIN_SIDE || area.height < 2 * MIN_SIDE {
-        return Ok(None);
-    }
-    let samples = mosaic.samples();
-    let mut model = Model {
-        centre: [
-            area.x as f32 + (area.width - 1) as f32 / 2.,
-            area.y as f32 + (area.height - 1) as f32 / 2.,
-        ],
-        radius: (area.width as f32 / 2.).hypot(area.height as f32 / 2.),
-        coeff: [[0.; PARAMS]; 2],
-    };
-    let mut out = samples.to_vec();
+    let mut out = mosaic.samples().to_vec();
     let table = lanczos_table();
     for (colour, channel) in [(0usize, 0usize), (2, 1)] {
-        let lattice = Lattice::new(pattern, colour, area);
-        if lattice.w == 0 || lattice.h == 0 {
+        let Some((lattice, plane, _)) = frame.lattice(colour) else {
             continue;
-        }
-        let (plane, green) = lattice.planes(samples, size.width, size.height);
-        let clip = |c: usize| {
-            if clipping[c].is_finite() {
-                clipping[c]
-            } else {
-                1.
-            }
         };
-        let grid = Grid {
-            w: lattice.w,
-            h: lattice.h,
-            scale: 2,
-            // Site `i` is at `x0 + 2i`; the analysis maps it to `2i + 0.5`.
-            origin: [lattice.x0 as f32 - 0.5, lattice.y0 as f32 - 0.5],
-            high: toe_log(CLIP_LEVEL * clip(colour).min(clip(1))),
-            tile_size: settings.tile_size,
-        };
-        let analysis = [encode(&plane, &grid), encode(&green, &grid), Vec::new()];
-        drop(green);
-        fit_planes(&analysis, &[(0, channel)], &grid, &mut model);
-        drop(analysis);
         let mut encoded = plane;
         transfer::LOG.forward(&mut encoded);
         let warp = Warp {
@@ -128,7 +188,7 @@ pub fn correct(
                 },
             );
     }
-    Ok(Some((Plane::new(size, out)?, model)))
+    Ok(Some((Plane::new(size, out)?, solve)))
 }
 
 /// A channel's sites within an area: the first site `(x0, y0)` and the
@@ -250,14 +310,20 @@ mod tests {
     }
 
     fn corrected(mosaic: &CfaImage<Linear>) -> (Plane, Model) {
-        correct(
+        let (plane, solve) = correct(
             mosaic,
             Rect::full(mosaic.size()),
             [1.; 3],
             Settings::default(),
+            &Source::Measure,
         )
         .unwrap()
-        .unwrap()
+        .unwrap();
+        let model = solve.model(
+            [(W - 1) as f32 / 2., (H - 1) as f32 / 2.],
+            (W as f32 / 2.).hypot(H as f32 / 2.),
+        );
+        (plane, model)
     }
 
     #[test]
@@ -305,7 +371,7 @@ mod tests {
             width: 1300,
             height: 1000,
         };
-        let (plane, _) = correct(&input, area, [1.; 3], Settings::default())
+        let (plane, _) = correct(&input, area, [1.; 3], Settings::default(), &Source::Measure)
             .unwrap()
             .unwrap();
         for y in 0..H {
@@ -347,9 +413,15 @@ mod tests {
             height: 40,
         };
         assert!(
-            correct(&input, small, [1.; 3], Settings::default())
-                .unwrap()
-                .is_none()
+            correct(
+                &input,
+                small,
+                [1.; 3],
+                Settings::default(),
+                &Source::Measure
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

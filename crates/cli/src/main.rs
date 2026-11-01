@@ -1,5 +1,5 @@
 mod moltenvk;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{
     CommandFactory, Parser,
     builder::{PossibleValue, PossibleValuesParser},
@@ -91,8 +91,25 @@ struct Cli {
     #[arg(long, value_name = "VALUE", requires = "hot_pixels", default_value_t = vkraw_core::hot_pixels::Settings::default().threshold,
         help_heading = "Sensor cleanup", help = help("hot-pixel-threshold"))]
     hot_pixel_threshold: f32,
-    #[arg(long, help_heading = "Demosaic", help = vkraw_core::lateral_ca::TOOLTIP)]
-    lateral_ca: bool,
+    #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "auto",
+        value_parser = choices("lateral-ca"), help_heading = "Demosaic",
+        help = format!("{} MODE: off; auto measures every frame; sequence measures the first frame of \
+        each image sequence and applies its solve to the rest; fixed applies --lateral-ca-model. \
+        --lateral-ca alone is auto.", vkraw_core::lateral_ca::TOOLTIP))]
+    lateral_ca: Option<String>,
+    #[arg(long, value_name = "MODEL", requires = "lateral_ca", allow_hyphen_values = true,
+        help_heading = "Demosaic",
+        help = help("lateral-ca-model").to_string() + " Ten numbers separated by spaces or commas, or @FILE \
+        holding them (such as the line --lateral-ca-solve prints).")]
+    lateral_ca_model: Option<String>,
+    #[arg(
+        long,
+        help_heading = "Demosaic",
+        conflicts_with = "output",
+        help = "Measure each input's lateral CA solve on its Bayer mosaic and print it as a \
+        --lateral-ca-model line, writing nothing."
+    )]
+    lateral_ca_solve: bool,
     #[arg(short = 'h', long, default_value = "rhi", value_parser = choices("highlight"),
         help_heading = "Color", help = help("highlight"))]
     highlight: String,
@@ -374,7 +391,10 @@ fn settings(c: &Cli) -> Result<Settings> {
             "hot-pixel-threshold",
             Value::Float(widen(c.hot_pixel_threshold)),
         ),
-        ("lateral-ca", Value::Bool(c.lateral_ca)),
+        (
+            "lateral-ca",
+            choice(c.lateral_ca.as_deref().unwrap_or("off")),
+        ),
         ("mode", Value::Bool(c.cfa.is_some())),
         ("algorithm", choice(&spec.name)),
         ("lowpass", Value::Bool(c.lowpass)),
@@ -412,6 +432,16 @@ fn settings(c: &Cli) -> Result<Settings> {
             }),
         ),
     ];
+    if let Some(model) = &c.lateral_ca_model {
+        let text = match model.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path)
+                .with_context(|| format!("read lateral CA model {path}"))?,
+            None => model.clone(),
+        };
+        let solve: vkraw_core::lateral_ca::Solve =
+            text.trim().parse().context("--lateral-ca-model")?;
+        values.push(("lateral-ca-model", Value::Floats(solve.numbers().to_vec())));
+    }
     if let Some(mode) = c.cfa {
         values.push(("cfa-level", choice(&mode.number().to_string())));
     }
@@ -944,6 +974,30 @@ fn normalized_cli_args(
 /// to the kernel, which re-faults them page by page (notably on macOS).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+/// Print each input's solve, measured on its mosaic, as a line for
+/// --lateral-ca-model: one solve serves every frame shot with the lens.
+fn solve(cli: &Cli) -> Result<()> {
+    let settings = vkraw_core::lateral_ca::Settings::default();
+    for path in &cli.paths {
+        let frame =
+            vkraw_core::raw::load(path).with_context(|| format!("decode {}", path.display()))?;
+        match vkraw_core::lateral_ca::mosaic::solve(
+            &frame.mosaic,
+            frame.active_area,
+            frame.clipping,
+            settings,
+        )? {
+            Some(solve) => println!("{}: {solve}", path.display()),
+            None => eprintln!(
+                "{}: not a Bayer mosaic large enough to measure; X-Trans frames are measured \
+                 after demosaicing and have no reusable solve",
+                path.display()
+            ),
+        }
+    }
+    Ok(())
+}
+
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
     if cli.paths.is_empty() {
@@ -953,7 +1007,11 @@ fn main() -> std::process::ExitCode {
     if cli.backend != "cpu" && cli.cfa.is_none() {
         moltenvk::quiet();
     }
-    let result = convert(cli);
+    let result = if cli.lateral_ca_solve {
+        solve(&cli)
+    } else {
+        convert(cli)
+    };
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -1151,7 +1209,9 @@ mod tests {
             let name = argument.get_id().as_str();
             let descriptor = match name {
                 // Command-line adapter concerns, not processing settings.
-                "help" | "version" | "paths" | "output" | "no_sequences" => continue,
+                "help" | "version" | "paths" | "output" | "no_sequences" | "lateral_ca_solve" => {
+                    continue;
+                }
                 "overwrite" => "existing",
                 "tint" => "wb-tint",
                 "cfa" => "cfa-level",

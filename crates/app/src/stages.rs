@@ -56,14 +56,15 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         // A level-1 CFA export decodes raw codes; orientation applies at decode.
         "mode" | "ignore-orientation" => Stage::Decode,
         // Repair is bounded by the crop's area.
-        "hot-pixels" | "crop" => Stage::Sensor,
+        // Lateral CA corrects Bayer mosaics in the sensor prepass.
+        "hot-pixels" | "lateral-ca" | "lateral-ca-model" | "crop" => Stage::Sensor,
         // Reconstruction solves on the backend; clip normalization reads the
         // analysis.
         "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
         "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
-        "lateral-ca" | "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
+        "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,
     })
 }
@@ -105,7 +106,7 @@ mod tests {
     use super::*;
     use crate::{
         registry::Registries,
-        settings::{Crop, Format, GamutMode, Mode, Settings, WhiteBalanceMode},
+        settings::{Crop, Format, GamutMode, LateralCaMode, Mode, Settings, WhiteBalanceMode},
     };
 
     fn resolved(settings: &Settings) -> Effective {
@@ -123,7 +124,11 @@ mod tests {
             all.push(s);
         };
         with(&|s| s.hot_pixels = true);
-        with(&|s| s.lateral_ca = true);
+        with(&|s| s.lateral_ca = LateralCaMode::Auto);
+        with(&|s| {
+            s.lateral_ca = LateralCaMode::Fixed;
+            s.lateral_ca_model = vec![0.001; 10];
+        });
         with(&|s| s.lowpass = !s.lowpass);
         with(&|s| s.crop = Crop::Full);
         with(&|s| s.orientation.ignore_metadata = true);
@@ -181,6 +186,7 @@ mod tests {
             "ignore-orientation",
             "hot-pixels",
             "lateral-ca",
+            "lateral-ca-model",
             "crop",
             "highlight",
             "white-balance",

@@ -8,8 +8,8 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, Crop, Existing, Format, GamutMode, GpuMemory, Inactive, KELVIN, LutOutput,
-        Mode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
+        BackendChoice, Crop, Existing, Format, GamutMode, GpuMemory, Inactive, KELVIN,
+        LateralCaMode, LutOutput, Mode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use std::path::PathBuf;
@@ -343,6 +343,24 @@ fn gamut_mode(s: &Settings, mode: GamutMode, reason: &'static str) -> Inactive {
 fn cpu_only(s: &Settings) -> Inactive {
     (s.mode != Mode::Developed).then_some("CFA export always uses the CPU")
 }
+fn lateral_ca_choice(mode: LateralCaMode) -> Choice {
+    let (label, help) = match mode {
+        LateralCaMode::Off => ("Off", "No correction."),
+        LateralCaMode::Auto => ("Each frame", "Measure every frame."),
+        LateralCaMode::Sequence => (
+            "Per sequence",
+            "Measure the first frame of each image sequence to reach the correction and apply \
+             its solve to the rest: one lens, one field, no frame-to-frame jitter. Frames \
+             outside a sequence are measured on their own.",
+        ),
+        LateralCaMode::Fixed => ("Fixed", "Apply the model below to every frame."),
+    };
+    Choice {
+        id: mode.id().into(),
+        label: label.into(),
+        help: help.into(),
+    }
+}
 fn white_balance_choice(mode: WhiteBalanceMode) -> Choice {
     let (label, help) = match mode {
         WhiteBalanceMode::Camera => ("Camera (as shot)", "Each frame's recorded white balance."),
@@ -506,16 +524,39 @@ static FIELDS: &[Field] = &[
     },
     Field {
         id: "lateral-ca",
-        label: "Correct lateral CA",
+        label: "Lateral CA",
         group: Group::Demosaic,
         help: vkraw_core::lateral_ca::TOOLTIP,
-        kind: |_| Kind::Bool,
+        kind: |_| Kind::Choice(LateralCaMode::ALL.map(lateral_ca_choice).to_vec()),
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Bool(s.lateral_ca),
-        set: |s, v| v.bool().map(|b| s.lateral_ca = b),
+        get: |s| Value::Choice(s.lateral_ca.id().into()),
+        set: |s, v| {
+            find(&LateralCaMode::ALL, LateralCaMode::id, &v.choice()?).map(|m| s.lateral_ca = m)
+        },
         inactive: raw_cfa,
+    },
+    Field {
+        id: "lateral-ca-model",
+        label: "Model",
+        group: Group::Demosaic,
+        help: "The solve a fixed correction applies: ten numbers, red's k0 k1 k2 tx ty then \
+            blue's, as a render's lateral-ca-model metadata reports them, or as vkraw \
+            --lateral-ca-solve prints them. Dimensionless, about the sensor's centre, so one \
+            solve serves every frame shot with the lens whatever the crop.",
+        kind: |_| Kind::Floats(10),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Floats(s.lateral_ca_model.clone()),
+        set: |s, v| v.floats::<10>().map(|m| s.lateral_ca_model = m.to_vec()),
+        inactive: |s| {
+            raw_cfa(s).or_else(|| {
+                (s.lateral_ca != LateralCaMode::Fixed)
+                    .then_some("Applies to a fixed lateral CA solve")
+            })
+        },
     },
     Field {
         id: "highlight",

@@ -19,7 +19,7 @@ const _: () = assert!(
 );
 
 /// A frame's correction as the device runs it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Lateral {
     pub correction: Correction,
     /// The analysis rectangle; None when the area is too small to measure,
@@ -197,7 +197,7 @@ impl super::VulkanBackend {
                 bytes,
                 wgpu::BufferUsages::STORAGE,
             );
-            let model = self.measure(state, encoder, pipelines, planes, size, rect, lateral)?;
+            let model = self.measure(state, encoder, pipelines, planes, size, rect, &lateral)?;
             encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -240,7 +240,7 @@ impl super::VulkanBackend {
         planes: [&wgpu::Buffer; 3],
         size: Size,
         rect: Rect,
-        lateral: Lateral,
+        lateral: &Lateral,
     ) -> Result<Model> {
         let (w, h) = (rect.width / 2, rect.height / 2);
         let sites = w * h;
@@ -311,11 +311,15 @@ impl super::VulkanBackend {
         });
         drop(mapped);
         download.unmap();
-        Ok(lateral_ca::estimate_from_downsampled(
-            planes,
-            rect,
-            lateral.correction.settings,
-        ))
+        Ok(lateral.correction.resolve(rect, |centre, radius| {
+            lateral_ca::estimate_from_downsampled(
+                planes,
+                rect,
+                lateral.correction.settings,
+                centre,
+                radius,
+            )
+        }))
     }
 
     /// Record the warp of `[red, blue]` through `[scratch, low]`, planes at
@@ -500,7 +504,10 @@ mod tests {
             let lateral = Lateral {
                 correction: Correction {
                     area,
+                    centre: [(W - 1) as f32 / 2., (H - 1) as f32 / 2.],
+                    radius: (W as f32 / 2.).hypot(H as f32 / 2.),
                     settings: Default::default(),
+                    source: Default::default(),
                 },
                 rect: Some(rect),
                 native_log,
@@ -573,6 +580,7 @@ mod tests {
             applied_orientation: vkraw_core::image::Orientation(1),
             clipping: [1.; 3],
             white_level: 1.,
+            lateral_ca: None,
             metadata: Default::default(),
         }
     }

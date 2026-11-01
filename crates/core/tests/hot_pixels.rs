@@ -209,6 +209,7 @@ fn normalized_exports_filter_once_raw_exports_and_default_remain_unchanged() {
                 applied_orientation: Orientation(1),
                 clipping: [1.; 3],
                 white_level: 1.,
+                lateral_ca: None,
                 metadata: CameraMetadata::default(),
             };
             let options = DevelopOptions {

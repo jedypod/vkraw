@@ -233,6 +233,7 @@ fn cfa_clip_normalize_divides_by_the_lowest_estimated_clip_level() {
         applied_orientation: Orientation(1),
         clipping: [1.; 3],
         white_level: 1.,
+        lateral_ca: None,
         metadata: raw::CameraMetadata::default(),
     };
     let gains = [2., 1., 1.5];

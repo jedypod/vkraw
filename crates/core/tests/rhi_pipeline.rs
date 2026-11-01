@@ -81,6 +81,7 @@ fn frame(size: Size) -> RawFrame {
         applied_orientation: Orientation(1),
         clipping: [1.; 3],
         white_level: 1.,
+        lateral_ca: None,
         metadata: CameraMetadata::default(),
     }
 }
@@ -258,6 +259,7 @@ fn xtrans_frame(size: Size, shift: usize) -> RawFrame {
         applied_orientation: Orientation(1),
         clipping: [1.; 3],
         white_level: 1.,
+        lateral_ca: None,
         metadata: CameraMetadata::default(),
     }
 }

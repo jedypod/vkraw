@@ -67,6 +67,39 @@ impl WhiteBalanceMode {
         }
     }
 }
+/// Lateral CA correction, and where its solve comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LateralCaMode {
+    #[default]
+    Off,
+    /// Measure every frame.
+    Auto,
+    /// Measure once per image sequence; its frames share the solve.
+    Sequence,
+    /// The solve in [`Settings::lateral_ca_model`].
+    Fixed,
+}
+impl LateralCaMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Auto, Self::Sequence, Self::Fixed];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Sequence => "sequence",
+            Self::Fixed => "fixed",
+        }
+    }
+    pub fn core(self) -> Option<vkraw_core::lateral_ca::Mode> {
+        use vkraw_core::lateral_ca::Mode;
+        match self {
+            Self::Off => None,
+            Self::Auto => Some(Mode::Auto),
+            Self::Sequence => Some(Mode::Sequence),
+            Self::Fixed => Some(Mode::Fixed),
+        }
+    }
+}
 /// The correlated colour temperatures white balance accepts, in kelvin.
 pub const KELVIN: std::ops::RangeInclusive<f64> = 2000.0..=50000.0;
 /// How recorded orientation is applied. A group, so later flip, flop and
@@ -361,8 +394,11 @@ pub struct Settings {
     pub hot_pixels: bool,
     /// Square-root sensor difference before a photosite is repaired.
     pub hot_pixel_threshold: f32,
-    /// Correct lateral chromatic aberration after demosaicing.
-    pub lateral_ca: bool,
+    /// Correct lateral chromatic aberration, and how its solve is found.
+    pub lateral_ca: LateralCaMode,
+    /// The solve [`LateralCaMode::Fixed`] applies: ten numbers, red's
+    /// `k0 k1 k2 tx ty` then blue's, as a render's metadata reports them.
+    pub lateral_ca_model: Vec<f64>,
     pub mode: Mode,
     /// CFA export level 1–4, retained while developing.
     pub cfa_level: u8,
@@ -414,7 +450,8 @@ impl Default for Settings {
         Self {
             hot_pixels: develop.hot_pixels.is_some(),
             hot_pixel_threshold: vkraw_core::hot_pixels::Settings::default().threshold,
-            lateral_ca: develop.lateral_ca.is_some(),
+            lateral_ca: LateralCaMode::default(),
+            lateral_ca_model: vec![0.; 10],
             mode: Mode::Developed,
             cfa_level: CfaMode::Normalized.number(),
             algorithm: develop.algorithm.name().into(),
@@ -607,12 +644,32 @@ impl Settings {
                 vkraw_core::backend::widen(self.hot_pixel_threshold).to_string(),
             );
         }
-        let lateral_ca = if self.lateral_ca && cfa != Some(CfaMode::Raw) {
-            let s = vkraw_core::lateral_ca::Settings::default();
-            record("lateral-ca", s.describe());
-            Some(s)
-        } else {
-            None
+        let lateral_ca = match self.lateral_ca.core() {
+            Some(mode) if cfa != Some(CfaMode::Raw) => {
+                let s = vkraw_core::lateral_ca::Settings {
+                    mode,
+                    ..Default::default()
+                };
+                record("lateral-ca", s.describe());
+                Some(s)
+            }
+            _ => None,
+        };
+        // Sequence mode shares solves through the export's own source.
+        let lateral_ca_source = match (lateral_ca, self.lateral_ca) {
+            (Some(_), LateralCaMode::Fixed) => {
+                match vkraw_core::lateral_ca::Solve::from_numbers(&self.lateral_ca_model) {
+                    Ok(solve) => {
+                        record("lateral-ca-model", solve.to_string());
+                        vkraw_core::lateral_ca::Source::Fixed(solve)
+                    }
+                    Err(e) => {
+                        issue("lateral-ca-model", format!("{e:#}"));
+                        vkraw_core::lateral_ca::Source::Measure
+                    }
+                }
+            }
+            _ => vkraw_core::lateral_ca::Source::Measure,
         };
         let mut algorithm = defaults.algorithm;
         let mut demosaic_transfer = defaults.demosaic_transfer;
@@ -967,6 +1024,7 @@ impl Settings {
             develop: DevelopOptions {
                 hot_pixels,
                 lateral_ca,
+                lateral_ca_source,
                 cfa,
                 cfa_layout,
                 cfa_clip_normalize,

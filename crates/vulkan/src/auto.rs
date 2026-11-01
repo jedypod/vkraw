@@ -237,7 +237,7 @@ impl ComputeBackend for AutoBackend {
                     curve,
                     color,
                     sample_type,
-                    correction,
+                    correction.clone(),
                 ),
                 Step::DeviceTiles(_) => Ok(None),
             },

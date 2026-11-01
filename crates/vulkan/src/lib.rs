@@ -38,7 +38,7 @@ use vkraw_core::{
 
 /// What follows demosaicing on the device: the optional inverse transfer and
 /// the colour epilogue.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Tail<'a> {
     pub transfer: Option<&'a transfer::Frame>,
     /// The lowpass/sharpen post-filter, before the inverse transfer.
@@ -570,9 +570,10 @@ impl VulkanBackend {
         let post = algorithm.post_filter();
         let lateral = correction
             .map(|correction| -> Result<_> {
+                let rect = vkraw_core::lateral_ca::analysis(correction.area, size)?;
                 Ok(lateral_ca::Lateral {
                     correction,
-                    rect: vkraw_core::lateral_ca::analysis(correction.area, size)?,
+                    rect,
                     native_log: curve == Some(vkraw_core::transfer::BuiltinTransfer::Log),
                 })
             })
@@ -605,7 +606,9 @@ impl VulkanBackend {
             algorithm.name(),
             input.pattern.kind().name(),
             post.is_some(),
-            lateral.map_or_else(String::new, |lateral| lateral.key(post))
+            lateral
+                .as_ref()
+                .map_or_else(String::new, |lateral| lateral.key(post))
         );
         let extended_pixels = match algorithm.descriptor().device.and_then(|d| d.padding) {
             Some(padding) => (size.width + 2 * padding.border) * (size.height + 2 * padding.border),

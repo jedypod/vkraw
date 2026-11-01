@@ -38,6 +38,10 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 pub const TOOLTIP: &str = "Correct lateral chromatic aberration: measure how far red and blue \
     sit from green along the line to the image centre, fit a radial model, and resample them to \
@@ -76,15 +80,43 @@ pub const LANCZOS_TAPS: usize = 2 * LANCZOS_LOBES;
 /// uses the nearest.
 pub const LANCZOS_PHASES: usize = 1024;
 
+/// Where a frame's model comes from. Every mode resamples the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Measure every frame.
+    #[default]
+    Auto,
+    /// Measure once per image sequence and reuse the solve for its frames:
+    /// one lens, one field, and no frame-to-frame jitter of the correction.
+    Sequence,
+    /// A given solve.
+    Fixed,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Sequence, Self::Fixed];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Sequence => "sequence",
+            Self::Fixed => "fixed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
+    pub mode: Mode,
     /// Target tile side in analysis pixels.
     pub tile_size: usize,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { tile_size: 100 }
+        Self {
+            mode: Mode::Auto,
+            tile_size: 100,
+        }
     }
 }
 
@@ -98,36 +130,250 @@ impl Settings {
     }
 
     pub fn describe(self) -> String {
-        format!("radial; tile={}", self.tile_size)
+        format!("{}; radial; tile={}", self.mode.id(), self.tile_size)
     }
 }
 
-/// A frame's correction as a develop route runs it: [`correct`]'s area, in
-/// output pixels, and settings.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Correction {
-    pub area: Rect,
-    pub settings: Settings,
+/// A lens's field as ten dimensionless numbers, so one solve serves every
+/// frame shot with the lens whatever the crop or output scale: per channel
+/// `[k0, k1, k2, tx / R, ty / R]` of a [`Model`] about the sensor's centre
+/// with `R` half its diagonal.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Solve {
+    pub coeff: [[f64; PARAMS]; 2],
 }
 
-/// Align red and blue with green inside `area`. Green and everything outside
-/// `area` stay as they are, though the analysis also reads a margin around it.
+impl Solve {
+    pub fn from_model(model: &Model) -> Self {
+        let mut coeff = model.coeff;
+        for c in &mut coeff {
+            c[TERMS] /= model.radius as f64;
+            c[TERMS + 1] /= model.radius as f64;
+        }
+        Self { coeff }
+    }
+
+    /// The model about `centre` with `radius`, in whatever pixels they are in.
+    pub fn model(&self, centre: [f32; 2], radius: f32) -> Model {
+        let mut coeff = self.coeff;
+        for c in &mut coeff {
+            c[TERMS] *= radius as f64;
+            c[TERMS + 1] *= radius as f64;
+        }
+        Model {
+            centre,
+            radius,
+            coeff,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.coeff.iter().flatten().all(|v| v.is_finite()),
+            "lateral CA model has a value that is not a number"
+        );
+        Ok(())
+    }
+
+    /// The ten numbers in a row: red's five, then blue's.
+    pub fn numbers(&self) -> [f64; 2 * PARAMS] {
+        std::array::from_fn(|i| self.coeff[i / PARAMS][i % PARAMS])
+    }
+
+    pub fn from_numbers(numbers: &[f64]) -> Result<Self> {
+        ensure!(
+            numbers.len() == 2 * PARAMS,
+            "a lateral CA model is {} numbers, not {}",
+            2 * PARAMS,
+            numbers.len()
+        );
+        let solve = Self {
+            coeff: std::array::from_fn(|c| std::array::from_fn(|j| numbers[c * PARAMS + j])),
+        };
+        solve.validate()?;
+        Ok(solve)
+    }
+}
+
+impl std::fmt::Display for Solve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, v) in self.numbers().iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{v}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::str::FromStr for Solve {
+    type Err = anyhow::Error;
+    /// Ten numbers separated by spaces or commas.
+    fn from_str(s: &str) -> Result<Self> {
+        let numbers = s
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                t.parse::<f64>()
+                    .map_err(|_| anyhow::anyhow!("'{t}' is not a number"))
+            })
+            .collect::<Result<Vec<f64>>>()?;
+        Self::from_numbers(&numbers)
+    }
+}
+
+/// A slot that the first frame of a sequence to measure fills, and every
+/// frame after reads.
+pub type Shared = Arc<OnceLock<Solve>>;
+
+/// Where a frame's solve comes from.
+#[derive(Clone, Default)]
+pub enum Source {
+    /// Measure the frame.
+    #[default]
+    Measure,
+    Fixed(Solve),
+    /// Measure unless another frame has, then use its solve.
+    Shared(Shared),
+    /// Frames keyed to the slot their sequence shares; a frame without a key
+    /// is measured on its own.
+    Keyed(Arc<Keyed>),
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Measure => f.write_str("Measure"),
+            Self::Fixed(s) => write!(f, "Fixed({s})"),
+            Self::Shared(s) => write!(f, "Shared({:?})", s.get()),
+            Self::Keyed(_) => f.write_str("Keyed"),
+        }
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Measure, Self::Measure) => true,
+            (Self::Fixed(a), Self::Fixed(b)) => a == b,
+            (Self::Shared(a), Self::Shared(b)) => Arc::ptr_eq(a, b),
+            (Self::Keyed(a), Self::Keyed(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Source {
+    /// The frame's solve: `measure` runs only when nothing provides one.
+    /// Frames sharing a slot wait for the one measuring it.
+    pub fn solve(&self, measure: impl FnOnce() -> Solve) -> Solve {
+        match self {
+            Self::Measure | Self::Keyed(_) => measure(),
+            Self::Fixed(solve) => solve.clone(),
+            Self::Shared(slot) => slot.get_or_init(measure).clone(),
+        }
+    }
+
+    /// The solve this source already holds, if any.
+    pub fn known(&self) -> Option<&Solve> {
+        match self {
+            Self::Fixed(solve) => Some(solve),
+            Self::Shared(slot) => slot.get(),
+            Self::Measure | Self::Keyed(_) => None,
+        }
+    }
+
+    /// This source for one frame: a keyed source becomes that frame's
+    /// sequence slot, or a measurement when it has none.
+    pub fn for_frame(&self, input: &crate::source::FrameSource) -> Self {
+        match self {
+            Self::Keyed(keyed) => match (keyed.key)(input) {
+                Some(key) => Self::Shared(keyed.slot(key)),
+                None => Self::Measure,
+            },
+            other => other.clone(),
+        }
+    }
+}
+
+/// A frame's sequence key: None for a frame outside every sequence.
+type Key = dyn Fn(&crate::source::FrameSource) -> Option<u64> + Send + Sync;
+
+/// Sequence slots by key, made as frames arrive.
+pub struct Keyed {
+    key: Box<Key>,
+    slots: Mutex<HashMap<u64, Shared>>,
+}
+
+impl Keyed {
+    pub fn new(
+        key: impl Fn(&crate::source::FrameSource) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            key: Box::new(key),
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn slot(&self, key: u64) -> Shared {
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+}
+
+/// A frame's correction as a develop route runs it: [`correct`]'s area and
+/// the sensor's centre and radius, in output pixels; the settings; and
+/// where the solve comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Correction {
+    pub area: Rect,
+    /// The sensor's centre and half diagonal in the same pixels as `area`,
+    /// which a [`Solve`] is about.
+    pub centre: [f32; 2],
+    pub radius: f32,
+    pub settings: Settings,
+    pub source: Source,
+}
+
+impl Correction {
+    /// The model local to the analysis rectangle `rect`: the source's solve,
+    /// or `measure` run about the sensor centre in `rect`'s pixels.
+    pub fn resolve(&self, rect: Rect, measure: impl FnOnce([f32; 2], f32) -> Model) -> Model {
+        let centre = [
+            self.centre[0] - rect.x as f32,
+            self.centre[1] - rect.y as f32,
+        ];
+        self.source
+            .solve(|| Solve::from_model(&measure(centre, self.radius)))
+            .model(centre, self.radius)
+    }
+}
+
+/// Align red and blue with green inside the correction's area. Green and
+/// everything outside the area stay as they are, though the analysis also
+/// reads a margin around it.
 pub fn correct(
     rgb: RgbImage<Interpolation>,
     transfer: &dyn DemosaicTransfer,
-    area: Rect,
-    settings: Settings,
+    correction: &Correction,
 ) -> Result<RgbImage<Interpolation>> {
-    settings.validate()?;
-    let Some(rect) = analysis(area, rgb.size())? else {
+    correction.settings.validate()?;
+    let Some(rect) = analysis(correction.area, rgb.size())? else {
         return Ok(rgb);
     };
-    let planes = rgb
-        .planes
-        .each_ref()
-        .map(|plane| downsample(plane, rect, ANALYSIS_SCALE, transfer));
-    let model = estimate_from_downsampled(planes, rect, settings);
-    resample(rgb, transfer, area, &model)
+    let model = correction.resolve(rect, |centre, radius| {
+        let planes = rgb
+            .planes
+            .each_ref()
+            .map(|plane| downsample(plane, rect, ANALYSIS_SCALE, transfer));
+        estimate_from_downsampled(planes, rect, correction.settings, centre, radius)
+    });
+    resample(rgb, transfer, correction.area, &model)
 }
 
 /// The rectangle `area` is measured over in an image of `size`, or None when
@@ -453,12 +699,19 @@ impl Model {
 /// Per tile and channel: `ΣΔr`, `Σr²`, and `Σr²·b` for each basis function.
 type TileSums = [[f64; 2 + PARAMS]; 2];
 
-/// The model from `rect`'s linear RGB downsampled by [`ANALYSIS_SCALE`] with
-/// [`tent`], centred on each block and clamped at the rectangle's edges:
-/// each plane is toe-log encoded and blurred so edges are at least about two
-/// analysis pixels wide, then measured and fitted. A device can produce the
-/// planes and leave only this to the host.
-pub fn estimate_from_downsampled(planes: [Vec<f32>; 3], rect: Rect, settings: Settings) -> Model {
+/// The model about `centre` with `radius`, in rectangle-local pixels, from
+/// `rect`'s linear RGB downsampled by [`ANALYSIS_SCALE`] with [`tent`],
+/// centred on each block and clamped at the rectangle's edges: each plane is
+/// toe-log encoded and blurred so edges are at least about two analysis
+/// pixels wide, then measured and fitted. A device can produce the planes
+/// and leave only this to the host.
+pub fn estimate_from_downsampled(
+    planes: [Vec<f32>; 3],
+    rect: Rect,
+    settings: Settings,
+    centre: [f32; 2],
+    radius: f32,
+) -> Model {
     let scale = ANALYSIS_SCALE;
     let (w, h) = (rect.width / scale, rect.height / scale);
     let analysis = planes.map(|mut plane| {
@@ -466,11 +719,8 @@ pub fn estimate_from_downsampled(planes: [Vec<f32>; 3], rect: Rect, settings: Se
         blur5(&plane, w, h)
     });
     let mut model = Model {
-        centre: [
-            analysis_to_full((w - 1) as f32 / 2., scale),
-            analysis_to_full((h - 1) as f32 / 2., scale),
-        ],
-        radius: (rect.width as f32 / 2.).hypot(rect.height as f32 / 2.),
+        centre,
+        radius,
         coeff: [[0.; PARAMS]; 2],
     };
     let grid = Grid {
@@ -1002,12 +1252,25 @@ mod tests {
             .planes
             .each_ref()
             .map(|plane| downsample(plane, rect, ANALYSIS_SCALE, transfer));
-        estimate_from_downsampled(planes, rect, settings)
+        let centre = [(rect.width - 1) as f32 / 2., (rect.height - 1) as f32 / 2.];
+        let radius = (rect.width as f32 / 2.).hypot(rect.height as f32 / 2.);
+        estimate_from_downsampled(planes, rect, settings, centre, radius)
+    }
+
+    /// A correction of `area` of a `size` image, measured about its centre.
+    fn correction(area: Rect, size: Size) -> Correction {
+        Correction {
+            area,
+            centre: [(size.width - 1) as f32 / 2., (size.height - 1) as f32 / 2.],
+            radius: (size.width as f32 / 2.).hypot(size.height as f32 / 2.),
+            settings: Settings::default(),
+            source: Source::Measure,
+        }
     }
 
     fn corrected(rgb: RgbImage<Interpolation>) -> RgbImage<Interpolation> {
-        let area = Rect::full(rgb.size());
-        correct(rgb, &transfer::LINEAR, area, Settings::default()).unwrap()
+        let c = correction(Rect::full(rgb.size()), rgb.size());
+        correct(rgb, &transfer::LINEAR, &c).unwrap()
     }
 
     /// The model's linear term against the true scale difference, at the
@@ -1068,8 +1331,8 @@ mod tests {
                 plane
             }))
             .unwrap();
-        let area = Rect::full(encoded.size());
-        let out = correct(encoded, &transfer::LOG, area, Settings::default()).unwrap();
+        let c = correction(Rect::full(encoded.size()), encoded.size());
+        let out = correct(encoded, &transfer::LOG, &c).unwrap();
         let decoded: RgbImage<Interpolation> =
             RgbImage::from_planes(out.into_planes().map(|mut plane| {
                 transfer::LOG.inverse(plane.data_mut());
@@ -1175,7 +1438,8 @@ mod tests {
             width: 1200,
             height: 900,
         };
-        let out = correct(image, &transfer::LINEAR, area, Settings::default()).unwrap();
+        let c = correction(area, image.size());
+        let out = correct(image, &transfer::LINEAR, &c).unwrap();
         let (outer, inner) = ((10, 10), (800, 300));
         assert_eq!(
             out.planes[0].get(outer.0, outer.1),
@@ -1336,6 +1600,82 @@ mod tests {
                 "{fitted:?} vs {truth:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_solve_round_trips_through_text_and_any_frame_geometry() {
+        let model = Model {
+            centre: [800., 600.],
+            radius: 1000.,
+            coeff: [
+                [-0.002, 0.0003, -0.0001, 0.4, -0.2],
+                [0.0011, -0.0002, 0.00005, -0.3, 0.1],
+            ],
+        };
+        let solve = Solve::from_model(&model);
+        assert_eq!(solve.coeff[0][3], 0.0004);
+        let text = solve.to_string();
+        assert_eq!(text.split(' ').count(), 10);
+        let parsed: Solve = text.parse().unwrap();
+        assert_eq!(parsed, solve);
+        let parsed: Solve = text.replace(' ', ", ").parse().unwrap();
+        assert_eq!(parsed, solve);
+        // Half-size output: the same field in half the pixels.
+        let half = solve.model([399.75, 299.75], 500.);
+        let [dx, dy] = model.shift(0, 1400., 900.);
+        let [hx, hy] = half.shift(0, 699.75, 449.75);
+        assert!((hx * 2. - dx).abs() < 1e-3 && (hy * 2. - dy).abs() < 1e-3);
+        assert!("1 2 3".parse::<Solve>().is_err());
+        assert!("1 2 3 4 5 6 7 8 9 nan".parse::<Solve>().is_err());
+    }
+
+    #[test]
+    fn a_shared_source_measures_once() {
+        let slot = Shared::default();
+        let source = Source::Shared(slot.clone());
+        let mut measured = 0;
+        let mut measure = || {
+            measured += 1;
+            Solve::from_numbers(&[1., 0., 0., 0., 0., 2., 0., 0., 0., 0.]).unwrap()
+        };
+        let first = source.solve(&mut measure);
+        let second = source.solve(&mut measure);
+        assert_eq!(measured, 1);
+        assert_eq!(first, second);
+        assert_eq!(source.known(), Some(&first));
+        assert_eq!(Source::Measure.known(), None);
+        assert_eq!(
+            Source::Fixed(first.clone()).solve(|| panic!("measured")),
+            first
+        );
+    }
+
+    #[test]
+    fn a_correction_resolves_its_model_about_the_sensor_centre() {
+        let solve =
+            Solve::from_numbers(&[0.001, 0., 0., 0.01, 0., -0.001, 0., 0., 0., 0.]).unwrap();
+        let correction = Correction {
+            area: Rect {
+                x: 100,
+                y: 50,
+                width: 800,
+                height: 600,
+            },
+            centre: [500., 350.],
+            radius: 1000.,
+            settings: Settings::default(),
+            source: Source::Fixed(solve),
+        };
+        let rect = Rect {
+            x: 92,
+            y: 42,
+            width: 816,
+            height: 616,
+        };
+        let model = correction.resolve(rect, |_, _| panic!("measured"));
+        assert_eq!(model.centre, [408., 308.]);
+        assert_eq!(model.radius, 1000.);
+        assert!((model.coeff[0][3] - 10.).abs() < 1e-9);
     }
 
     #[test]

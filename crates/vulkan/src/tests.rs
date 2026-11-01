@@ -251,6 +251,7 @@ fn cpu_fallback_reuses_the_linear_mosaic_and_matches_a_cpu_run() {
         applied_orientation: vkraw_core::image::Orientation(1),
         clipping: [1.; 3],
         white_level: 1.,
+        lateral_ca: None,
         metadata: Default::default(),
     };
     let options = DevelopOptions {
@@ -1239,6 +1240,7 @@ fn a_fault_while_another_frame_is_read_back_falls_back_alone() {
         applied_orientation: vkraw_core::image::Orientation(1),
         clipping: [1.; 3],
         white_level: 1.,
+        lateral_ca: None,
         metadata: Default::default(),
     };
     let options = DevelopOptions {

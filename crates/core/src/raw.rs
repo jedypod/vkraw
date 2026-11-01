@@ -53,6 +53,9 @@ pub struct RawFrame {
     /// Largest decoded white level, in sensor code values. Unnormalized
     /// mosaics are divided by it, so a clipped site reads 1.
     pub white_level: f32,
+    /// The lateral CA solve the sensor prepass applied, for the output's
+    /// metadata.
+    pub lateral_ca: Option<crate::lateral_ca::Solve>,
     pub metadata: CameraMetadata,
 }
 /// A source the camera stored already demosaiced (Canon sRAW/mRAW and
@@ -353,6 +356,7 @@ impl Sensor<'_> {
             applied_orientation: applied,
             clipping,
             white_level,
+            lateral_ca: None,
             metadata,
         })
     }

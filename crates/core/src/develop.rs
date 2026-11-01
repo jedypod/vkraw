@@ -122,6 +122,9 @@ pub struct DevelopOptions {
     pub hot_pixels: Option<crate::hot_pixels::Settings>,
     /// Optional lateral CA correction after demosaicing; None skips it.
     pub lateral_ca: Option<crate::lateral_ca::Settings>,
+    /// Where lateral CA solves come from: measured per frame, given, or
+    /// shared by the frames of a sequence.
+    pub lateral_ca_source: crate::lateral_ca::Source,
     /// The configured algorithm, wrapped in the post-filter when it is on.
     pub algorithm: crate::backend::Algorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
@@ -159,6 +162,18 @@ impl DevelopOptions {
             options.to_mut().highlight = std::sync::Arc::new(highlight::OFF);
         }
         Ok(options)
+    }
+    /// These options for one frame: a keyed lateral CA source becomes the
+    /// frame's own.
+    pub fn for_frame(&self, input: &crate::source::FrameSource) -> Cow<'_, Self> {
+        match &self.lateral_ca_source {
+            crate::lateral_ca::Source::Keyed(_) => {
+                let mut options = self.clone();
+                options.lateral_ca_source = self.lateral_ca_source.for_frame(input);
+                Cow::Owned(options)
+            }
+            _ => Cow::Borrowed(self),
+        }
     }
     /// Lateral CA correction of a `kind` frame on its mosaic, before
     /// demosaicing: Bayer frames, whose red and blue sites form regular
@@ -216,6 +231,7 @@ impl Default for DevelopOptions {
             cfa_clip_normalize: false,
             hot_pixels: None,
             lateral_ca: None,
+            lateral_ca_source: Default::default(),
             algorithm: algorithms::default_bayer(),
             demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
@@ -307,20 +323,34 @@ pub(crate) fn prepare_sensor(
         // The whole active area, so the model is centred on the sensor and
         // a crop takes a subset of one correction.
         let area = frame.active_area;
-        let correct =
-            || crate::lateral_ca::mosaic::correct(&frame.mosaic, area, frame.clipping, settings);
+        let correct = || {
+            crate::lateral_ca::mosaic::correct(
+                &frame.mosaic,
+                area,
+                frame.clipping,
+                settings,
+                &options.lateral_ca_source,
+            )
+        };
         let corrected = match cpu_pool {
             Some(pool) => pool.install(correct),
             None => correct(),
         }?;
-        if let Some((plane, _)) = corrected {
+        if let Some((plane, solve)) = corrected {
             frame.mosaic.plane = plane;
+            frame.lateral_ca = Some(solve);
         }
     }
     Ok(())
 }
 
-fn lateral_ca_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: CfaKind) {
+/// The correction's stage, mode and settings, and the solve it applied.
+fn lateral_ca_metadata(
+    metadata: &mut Metadata,
+    options: &DevelopOptions,
+    kind: CfaKind,
+    solve: Option<&crate::lateral_ca::Solve>,
+) {
     let value = match (
         options.lateral_ca_on_mosaic(kind),
         options.lateral_ca_demosaiced(kind),
@@ -330,6 +360,9 @@ fn lateral_ca_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: 
         _ => "off".into(),
     };
     metadata.insert("lateral-ca".into(), value);
+    if let Some(solve) = solve {
+        metadata.insert("lateral-ca-model".into(), solve.to_string());
+    }
 }
 
 fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: CfaKind) {
@@ -606,22 +639,47 @@ pub(crate) fn develop_reconstructed(
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
     let downsample = options.algorithm.descriptor().downsample;
+    // A slot the correction fills with the solve it measures, or finds
+    // filled, for the metadata; a sequence's frames share theirs.
+    let slot: crate::lateral_ca::Shared = match &options.lateral_ca_source {
+        crate::lateral_ca::Source::Shared(slot) => slot.clone(),
+        source => {
+            let slot = crate::lateral_ca::Shared::default();
+            if let Some(solve) = source.known() {
+                let _ = slot.set(solve.clone());
+            }
+            slot
+        }
+    };
+    let mosaic_solve = frame.lateral_ca.clone();
     let correction =
         options
             .lateral_ca_demosaiced(kind)
             .map(|settings| crate::lateral_ca::Correction {
                 area: downsampled(crop, downsample),
+                centre: [
+                    (frame.active_area.x as f32 + (frame.active_area.width - 1) as f32 / 2.
+                        - crop.x as f32)
+                        / downsample as f32,
+                    (frame.active_area.y as f32 + (frame.active_area.height - 1) as f32 / 2.
+                        - crop.y as f32)
+                        / downsample as f32,
+                ],
+                radius: (frame.active_area.width as f32 / 2.)
+                    .hypot(frame.active_area.height as f32 / 2.)
+                    / downsample as f32,
                 settings,
+                source: crate::lateral_ca::Source::Shared(slot.clone()),
             });
-    let lateral_ca = |rgb: RgbImage<Interpolation>| match correction {
-        Some(c) => crate::lateral_ca::correct(rgb, options.transfer(), c.area, c.settings),
+    let lateral_ca = |rgb: RgbImage<Interpolation>| match &correction {
+        Some(c) => crate::lateral_ca::correct(rgb, options.transfer(), c),
         None => Ok(rgb),
     };
     // The post-filter, with lateral CA correction between its lowpass and
     // its sharpen term when it is on: the lowpass settles the Bayer grid
     // before the analysis, and sharpening follows the resampling.
     let filtered = |rgb: RgbImage<Interpolation>| -> Result<RgbImage<Interpolation>> {
-        match (options.algorithm.post_filter(), correction) {
+        match (options.algorithm.post_filter(), &correction) {
             (Some(filter), Some(_)) => {
                 let (lowpass, sharpen) = filter.split();
                 let rgb = lateral_ca(lowpass.apply_rgb(rgb))?;
@@ -643,7 +701,7 @@ pub(crate) fn develop_reconstructed(
         let start = Instant::now();
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
-    } else if let Some(developed) = match correction {
+    } else if let Some(developed) = match &correction {
         None => backend.try_develop(
             options.algorithm.as_ref(),
             &frame.mosaic,
@@ -657,7 +715,7 @@ pub(crate) fn develop_reconstructed(
             options.transfer(),
             &pixel_color,
             sample_type,
-            correction,
+            correction.clone(),
         )?,
     } {
         drop(frame.mosaic);
@@ -710,7 +768,12 @@ pub(crate) fn develop_reconstructed(
         options.highlight.name().into()
     };
     hot_pixel_metadata(&mut metadata, options, kind);
-    lateral_ca_metadata(&mut metadata, options, kind);
+    lateral_ca_metadata(
+        &mut metadata,
+        options,
+        kind,
+        slot.get().or(mosaic_solve.as_ref()),
+    );
     metadata.extend(options.highlight.metadata());
     metadata.extend(cfa_highlights.into_iter().flatten());
     if let Some(analysis) = highlights.analysis {
@@ -892,7 +955,7 @@ fn develop_cfa(
     }
     let mut metadata = frame.metadata.exif;
     hot_pixel_metadata(&mut metadata, options, kind);
-    lateral_ca_metadata(&mut metadata, options, kind);
+    lateral_ca_metadata(&mut metadata, options, kind, frame.lateral_ca.as_ref());
     if let Some(native) = &native {
         camera_metadata(&mut metadata, native);
     }
