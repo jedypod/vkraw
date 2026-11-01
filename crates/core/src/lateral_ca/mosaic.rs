@@ -21,9 +21,12 @@
 //! The model is in sensor coordinates, centred on `area` with half its
 //! diagonal as the radius, so one solve describes the lens whatever the
 //! crop. Site `(X, Y)` of a channel reads its half plane at `(X, Y) + d / 2`
-//! with Lanczos-3 in the signed log domain; nothing is clipped. X-Trans
-//! mosaics have no regular red or blue lattice and keep the post-demosaic
-//! correction.
+//! with Lanczos-3 in the signed log domain; nothing is clipped. The pass
+//! runs after highlight reconstruction: resampling clipped sites first
+//! hands reconstruction inconsistent values and leaves colour blotches in
+//! what it rebuilds, while resampling reconstructed data is harmless, and
+//! the solve measured is the same either way. X-Trans mosaics have no
+//! regular red or blue lattice and keep the post-demosaic correction.
 use super::{
     CLIP_LEVEL, Grid, MIN_SIDE, Model, PARAMS, Settings, Solve, Source, Warp, blur5, fit_planes,
     lanczos_table, toe_log,

@@ -1091,9 +1091,7 @@ fn decode_frame(
         if start_at < Some(Boundary::Sensor) {
             develop::prepare_sensor(cfa, options, Some(&pool))?;
         }
-        if (options.hot_pixels.is_some() || options.lateral_ca.is_some())
-            && options.cfa != Some(develop::CfaMode::Raw)
-        {
+        if options.hot_pixels.is_some() && options.cfa != Some(develop::CfaMode::Raw) {
             keep(Boundary::Sensor, &frame);
         }
     }
@@ -1887,6 +1885,8 @@ fn run_with_events_and_probe<O: Send>(
                         highlights,
                         ..
                     } = decoded;
+                    let frame_options = options.for_frame(&jobs[index].input);
+                    let options = &*frame_options;
                     let mut on_stage = |stage| {
                         let _ = tx.send(Message::Stage(index, stage));
                     };

@@ -56,13 +56,14 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         // A level-1 CFA export decodes raw codes; orientation applies at decode.
         "mode" | "ignore-orientation" => Stage::Decode,
         // Repair is bounded by the crop's area.
-        // Lateral CA corrects Bayer mosaics in the sensor prepass.
-        "hot-pixels" | "lateral-ca" | "lateral-ca-model" | "crop" => Stage::Sensor,
+        "hot-pixels" | "crop" => Stage::Sensor,
         // Reconstruction solves on the backend; clip normalization reads the
         // analysis.
         "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
+        // Lateral CA corrects Bayer mosaics at the end of the highlight stage.
+        "lateral-ca" | "lateral-ca-model" => Stage::Tint,
         "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
         "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,

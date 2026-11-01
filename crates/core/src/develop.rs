@@ -319,27 +319,29 @@ pub(crate) fn prepare_sensor(
             }?;
         }
     }
-    if let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) {
-        // The whole active area, so the model is centred on the sensor and
-        // a crop takes a subset of one correction.
-        let area = frame.active_area;
-        let correct = || {
-            crate::lateral_ca::mosaic::correct(
-                &frame.mosaic,
-                area,
-                frame.clipping,
-                settings,
-                &options.lateral_ca_source,
-            )
-        };
-        let corrected = match cpu_pool {
-            Some(pool) => pool.install(correct),
-            None => correct(),
-        }?;
-        if let Some((plane, solve)) = corrected {
-            frame.mosaic.plane = plane;
-            frame.lateral_ca = Some(solve);
-        }
+    Ok(())
+}
+
+/// The lateral CA correction of a Bayer mosaic, at the end of the highlight
+/// stage: resampling clipped sites before reconstruction hands it
+/// inconsistent values, resampling reconstructed data is harmless, and the
+/// alignment measured is the same either way. The solve comes from the
+/// options' source or is measured here, and is kept for the metadata.
+fn correct_mosaic(frame: &mut RawFrame, options: &DevelopOptions) -> Result<()> {
+    let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) else {
+        return Ok(());
+    };
+    // The whole active area, so the model is centred on the sensor and a
+    // crop takes a subset of one correction.
+    if let Some((plane, solve)) = crate::lateral_ca::mosaic::correct(
+        &frame.mosaic,
+        frame.active_area,
+        frame.clipping,
+        settings,
+        &options.lateral_ca_source,
+    )? {
+        frame.mosaic.plane = plane;
+        frame.lateral_ca = Some(solve);
     }
     Ok(())
 }
@@ -489,6 +491,7 @@ pub(crate) fn reconstruct_highlights(
 ) -> Result<Reconstructed> {
     let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
     if options.cfa.is_some() {
+        correct_mosaic(frame, options)?;
         return Ok(Reconstructed {
             highlights,
             cfa_metadata: None,
@@ -514,6 +517,7 @@ pub(crate) fn reconstruct_highlights(
         color.gains,
         backend,
     )?;
+    correct_mosaic(frame, options)?;
     let time = start.elapsed() + highlights.time;
     if options.crop != CropMode::Full {
         // The masked border is discarded; keep it out of the interpolation.
@@ -578,6 +582,7 @@ pub(crate) fn finish_highlights(
         color.gains,
         &solved.repair,
     )?;
+    correct_mosaic(frame, options)?;
     let time = start.elapsed() + solved.time;
     if options.crop != CropMode::Full {
         // The masked border is discarded; keep it out of the interpolation.
