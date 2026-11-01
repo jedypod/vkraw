@@ -91,6 +91,8 @@ struct Cli {
     #[arg(long, value_name = "VALUE", requires = "hot_pixels", default_value_t = vkraw_core::hot_pixels::Settings::default().threshold,
         help_heading = "Sensor cleanup", help = help("hot-pixel-threshold"))]
     hot_pixel_threshold: f32,
+    #[arg(long, help_heading = "Demosaic", help = vkraw_core::lateral_ca::TOOLTIP)]
+    lateral_ca: bool,
     #[arg(short = 'h', long, default_value = "rhi", value_parser = choices("highlight"),
         help_heading = "Color", help = help("highlight"))]
     highlight: String,
@@ -372,6 +374,7 @@ fn settings(c: &Cli) -> Result<Settings> {
             "hot-pixel-threshold",
             Value::Float(widen(c.hot_pixel_threshold)),
         ),
+        ("lateral-ca", Value::Bool(c.lateral_ca)),
         ("mode", Value::Bool(c.cfa.is_some())),
         ("algorithm", choice(&spec.name)),
         ("lowpass", Value::Bool(c.lowpass)),

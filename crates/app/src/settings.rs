@@ -361,6 +361,8 @@ pub struct Settings {
     pub hot_pixels: bool,
     /// Square-root sensor difference before a photosite is repaired.
     pub hot_pixel_threshold: f32,
+    /// Correct lateral chromatic aberration after demosaicing.
+    pub lateral_ca: bool,
     pub mode: Mode,
     /// CFA export level 1–4, retained while developing.
     pub cfa_level: u8,
@@ -412,6 +414,7 @@ impl Default for Settings {
         Self {
             hot_pixels: develop.hot_pixels.is_some(),
             hot_pixel_threshold: vkraw_core::hot_pixels::Settings::default().threshold,
+            lateral_ca: develop.lateral_ca.is_some(),
             mode: Mode::Developed,
             cfa_level: CfaMode::Normalized.number(),
             algorithm: develop.algorithm.name().into(),
@@ -604,6 +607,13 @@ impl Settings {
                 vkraw_core::backend::widen(self.hot_pixel_threshold).to_string(),
             );
         }
+        let lateral_ca = if self.lateral_ca && cfa.is_none() {
+            let s = vkraw_core::lateral_ca::Settings::default();
+            record("lateral-ca", s.describe());
+            Some(s)
+        } else {
+            None
+        };
         let mut algorithm = defaults.algorithm;
         let mut demosaic_transfer = defaults.demosaic_transfer;
         let mut highlight = defaults.highlight.clone();
@@ -956,6 +966,7 @@ impl Settings {
             },
             develop: DevelopOptions {
                 hot_pixels,
+                lateral_ca,
                 cfa,
                 cfa_layout,
                 cfa_clip_normalize,

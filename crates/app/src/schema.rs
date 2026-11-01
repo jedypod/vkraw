@@ -505,6 +505,23 @@ static FIELDS: &[Field] = &[
         inactive: demosaic_bypassed,
     },
     Field {
+        id: "lateral-ca",
+        label: "Correct lateral CA",
+        group: Group::Demosaic,
+        help: vkraw_core::lateral_ca::TOOLTIP,
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.lateral_ca),
+        set: |s, v| v.bool().map(|b| s.lateral_ca = b),
+        inactive: |s| {
+            s.cfa()
+                .is_some()
+                .then_some("Lateral CA is corrected after demosaicing, which a CFA export skips")
+        },
+    },
+    Field {
         id: "highlight",
         label: "Method",
         group: Group::Highlights,

@@ -120,6 +120,8 @@ pub struct DevelopOptions {
     pub cfa_clip_normalize: bool,
     /// Optional sensor-linear defect repair; None leaves samples untouched.
     pub hot_pixels: Option<crate::hot_pixels::Settings>,
+    /// Optional lateral CA correction after demosaicing; None skips it.
+    pub lateral_ca: Option<crate::lateral_ca::Settings>,
     /// The configured algorithm, wrapped in the post-filter when it is on.
     pub algorithm: crate::backend::Algorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
@@ -200,6 +202,7 @@ impl Default for DevelopOptions {
             cfa_layout: None,
             cfa_clip_normalize: false,
             hot_pixels: None,
+            lateral_ca: None,
             algorithm: algorithms::default_bayer(),
             demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
@@ -288,6 +291,14 @@ pub(crate) fn prepare_sensor(
         }
     }
     Ok(())
+}
+
+fn lateral_ca_metadata(metadata: &mut Metadata, options: &DevelopOptions) {
+    let value = match options.lateral_ca {
+        Some(s) if options.cfa.is_none() => s.describe(),
+        _ => "off".into(),
+    };
+    metadata.insert("lateral-ca".into(), value);
 }
 
 fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: CfaKind) {
@@ -563,26 +574,57 @@ pub(crate) fn develop_reconstructed(
     let bayer_highlights = cfa_highlights.is_some();
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
-    let filtered = |rgb: RgbImage<Interpolation>| match options.algorithm.post_filter() {
-        Some(filter) => filter.apply_rgb(rgb),
-        None => rgb,
+    let downsample = options.algorithm.descriptor().downsample;
+    let lateral_ca = |rgb: RgbImage<Interpolation>| match options.lateral_ca {
+        Some(settings) => crate::lateral_ca::correct(
+            rgb,
+            options.transfer(),
+            downsampled(crop, downsample),
+            settings,
+        ),
+        None => Ok(rgb),
+    };
+    // The post-filter, with lateral CA correction between its lowpass and
+    // its sharpen term when it is on: the lowpass settles the Bayer grid
+    // before the analysis, and sharpening follows the resampling.
+    let filtered = |rgb: RgbImage<Interpolation>| -> Result<RgbImage<Interpolation>> {
+        match (options.algorithm.post_filter(), options.lateral_ca) {
+            (Some(filter), Some(_)) => {
+                let (lowpass, sharpen) = filter.split();
+                let rgb = lateral_ca(lowpass.apply_rgb(rgb))?;
+                Ok(match sharpen {
+                    Some(taps) => crate::postfilter::PostFilter::apply_taps_rgb(&taps, rgb),
+                    None => rgb,
+                })
+            }
+            (Some(filter), None) => Ok(filter.apply_rgb(rgb)),
+            (None, _) => lateral_ca(rgb),
+        }
     };
     // Colour is a fixed epilogue of develop: the backend applies white
     // balance and gamut (and binary16 rounding for half output) in its
     // readback, or per tile.
     let (pixels, demosaic_time, color_time) = if let Some(HostDemosaic::Resume(rgb)) = host {
-        let encoded_rgb = filtered(rgb);
+        let encoded_rgb = filtered(rgb)?;
         let demosaic_time = start.elapsed();
         let start = Instant::now();
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
-    } else if let Some(developed) = backend.try_develop(
-        options.algorithm.as_ref(),
-        &frame.mosaic,
-        options.transfer(),
-        &pixel_color,
-        sample_type,
-    )? {
+    } else if let Some(developed) = options
+        .lateral_ca
+        .is_none()
+        .then(|| {
+            backend.try_develop(
+                options.algorithm.as_ref(),
+                &frame.mosaic,
+                options.transfer(),
+                &pixel_color,
+                sample_type,
+            )
+        })
+        .transpose()?
+        .flatten()
+    {
         drop(frame.mosaic);
         // Colour is part of the readback or each tile; it has no separate time.
         (
@@ -600,7 +642,11 @@ pub(crate) fn develop_reconstructed(
                 let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
                 let rgb = backend.demosaic(unfiltered.as_ref(), &encoded)?;
                 keep(&rgb);
-                filtered(rgb)
+                filtered(rgb)?
+            }
+            _ if options.lateral_ca.is_some() => {
+                let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
+                filtered(backend.demosaic(unfiltered.as_ref(), &encoded)?)?
             }
             _ => backend.demosaic(options.algorithm.as_ref(), &encoded)?,
         };
@@ -629,6 +675,7 @@ pub(crate) fn develop_reconstructed(
         options.highlight.name().into()
     };
     hot_pixel_metadata(&mut metadata, options, kind);
+    lateral_ca_metadata(&mut metadata, options);
     metadata.extend(options.highlight.metadata());
     metadata.extend(cfa_highlights.into_iter().flatten());
     if let Some(analysis) = highlights.analysis {
@@ -810,6 +857,7 @@ fn develop_cfa(
     }
     let mut metadata = frame.metadata.exif;
     hot_pixel_metadata(&mut metadata, options, kind);
+    lateral_ca_metadata(&mut metadata, options);
     if let Some(native) = &native {
         camera_metadata(&mut metadata, native);
     }

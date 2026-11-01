@@ -1,0 +1,1122 @@
+//! Lateral chromatic aberration correction on demosaiced camera RGB.
+//!
+//! A lens images each wavelength at a slightly different magnification, so
+//! red and blue are the green image at slightly different scales about the
+//! optical axis. This module measures, per channel, a displacement field
+//! `d(p)` with `C(p + d(p)) = G(p)` and resamples red and blue with it. Green
+//! is the reference and never changes.
+//!
+//! The measurement is one Lucas–Kanade least-squares step (Lucas & Kanade
+//! 1981; Baker & Matthews 2004 for the symmetric-gradient form) restricted to
+//! one degree of freedom along the line to the image centre, taken per tile
+//! of a downsampled log analysis image, and fitted to a Brown-style radial
+//! polynomial plus a translation. Only the low band of red and blue is
+//! resampled: their high band comes from green during demosaicing and is
+//! already aligned.
+//!
+//! Stages:
+//! 1. Analysis: the analysis rectangle is downsampled by an even factor with a
+//!    tent, encoded through a toe log (so a gain is an offset) and blurred.
+//! 2. Tile levels: each tile's mean per channel over unclipped sites lifts
+//!    every channel to the brightest, interpolated per site.
+//! 3. Tile estimates: with `r = u·∇((G+C)/2)` and `Δ = G − C` smoothed like
+//!    the gradient stencil, accumulate `ΣΔr`, `Σr²` and `Σr²·b` for each
+//!    model basis function `b`.
+//! 4. Fit: weighted least squares of `ΣΔr/Σr²` on `Σr²b/Σr²`, Huber
+//!    reweighted, per channel.
+//! 5. Warp: `C' = C − low(C) + warp(low(C))` in the signed log domain with
+//!    Lanczos-3. Nothing is clipped.
+use crate::{
+    image::{Interpolation, Plane, Rect, RgbImage, Size},
+    transfer::{self, BuiltinTransfer, DemosaicTransfer},
+};
+use anyhow::{Result, ensure};
+use rayon::prelude::*;
+
+pub const TOOLTIP: &str = "Correct lateral chromatic aberration: measure how far red and blue \
+    sit from green along the line to the image centre, fit a radial model, and resample their \
+    low band to align. Applies to demosaiced output, after the lowpass and before the sharpen \
+    term.";
+
+/// Peak bytes per site of the analysis rectangle beyond the RGB planes: the
+/// analysis planes (3 planes at a quarter of the sites) and one low-band plane.
+pub(crate) const BYTES_PER_PIXEL: usize = 8;
+
+const MIN_SIDE: usize = 32;
+const ANALYSIS_MARGIN: usize = 8;
+/// The analysis image's downsample. Two averages exactly one Bayer period,
+/// and keeps the measurement in the band the warp moves.
+const ANALYSIS_SCALE: usize = 2;
+const TOE: f32 = 1. / 4096.;
+const CLIP_LEVEL: f32 = 0.98;
+const BLACK_LEVEL: f32 = 0.;
+const FULL_COVERAGE: f64 = 0.95;
+const COVERAGE_EPSILON: f64 = 1e-8;
+const MIN_EVIDENCE: f64 = 1e-6;
+/// Odd radial powers in the model: 1, 3, 5.
+const TERMS: usize = 3;
+/// Radial terms plus a translation.
+const PARAMS: usize = TERMS + 2;
+const IRLS_PASSES: usize = 4;
+const HUBER: f64 = 1.5;
+/// Sigma-1 binomial: the analysis blur and the band split of the warp.
+const BINOMIAL: [f32; 5] = [1. / 16., 4. / 16., 6. / 16., 4. / 16., 1. / 16.];
+const LANCZOS_LOBES: usize = 3;
+const LANCZOS_TAPS: usize = 2 * LANCZOS_LOBES;
+const LANCZOS_PHASES: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    /// Target tile side in analysis pixels.
+    pub tile_size: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { tile_size: 100 }
+    }
+}
+
+impl Settings {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.tile_size >= 16,
+            "lateral CA tile size must be at least 16"
+        );
+        Ok(())
+    }
+
+    pub fn describe(self) -> String {
+        format!("radial; tile={}", self.tile_size)
+    }
+}
+
+/// Align red and blue with green inside `area`. Green and everything outside
+/// `area` stay as they are, though the analysis also reads a margin around it.
+pub fn correct(
+    mut rgb: RgbImage<Interpolation>,
+    transfer: &dyn DemosaicTransfer,
+    area: Rect,
+    settings: Settings,
+) -> Result<RgbImage<Interpolation>> {
+    settings.validate()?;
+    let area = area.validate(rgb.size())?;
+    let analysis = analysis_rect(area, rgb.size());
+    if analysis.width < MIN_SIDE || analysis.height < MIN_SIDE {
+        return Ok(rgb);
+    }
+    let model = estimate(&rgb, transfer, analysis, settings);
+    let native_log = transfer.builtin() == Some(BuiltinTransfer::Log);
+    let table = lanczos_table();
+    for (plane, channel) in [(0, 0), (2, 1)] {
+        let low = low_band(&rgb.planes[plane], analysis, transfer);
+        let warp = Warp {
+            low: &low,
+            w: analysis.width,
+            h: analysis.height,
+            model: &model,
+            channel,
+            table: &table,
+        };
+        let stride = rgb.planes[plane].size().width;
+        rgb.planes[plane]
+            .data_mut()
+            .par_chunks_mut(stride)
+            .skip(area.y)
+            .take(area.height)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let row = &mut row[area.x..area.x + area.width];
+                if !native_log {
+                    transfer.inverse_chunk(row);
+                    transfer::LOG.forward(row);
+                }
+                warp.row([area.x - analysis.x, area.y - analysis.y + y], row);
+                if !native_log {
+                    transfer::LOG.inverse(row);
+                    transfer.forward(row);
+                }
+            });
+    }
+    Ok(rgb)
+}
+
+/// `area` grown by the analysis margin, within the image.
+fn analysis_rect(area: Rect, size: Size) -> Rect {
+    let x = area.x.saturating_sub(ANALYSIS_MARGIN);
+    let y = area.y.saturating_sub(ANALYSIS_MARGIN);
+    Rect {
+        x,
+        y,
+        width: (area.x + area.width + ANALYSIS_MARGIN).min(size.width) - x,
+        height: (area.y + area.height + ANALYSIS_MARGIN).min(size.height) - y,
+    }
+}
+
+/// Centre of analysis pixel `p` in rectangle-local output pixels.
+fn analysis_to_full(p: f32, scale: usize) -> f32 {
+    p * scale as f32 + (scale - 1) as f32 / 2.
+}
+
+/// Log with a toe, odd about black so negatives stay ordered below it.
+fn toe_log(x: f32) -> f32 {
+    let log = (TOE + x.abs()).log2();
+    if x < 0. { 2. * TOE.log2() - log } else { log }
+}
+
+/// One channel's analysis plane: downsampled, toe-log encoded, then blurred so
+/// edges are at least about two analysis pixels wide.
+fn analysis_plane(
+    plane: &Plane,
+    rect: Rect,
+    scale: usize,
+    transfer: &dyn DemosaicTransfer,
+) -> Vec<f32> {
+    let (sw, sh) = (rect.width / scale, rect.height / scale);
+    let mut out = downsample(plane, rect, scale, transfer);
+    out.par_iter_mut().for_each(|v| *v = toe_log(*v));
+    blur5(&out, sw, sh)
+}
+
+/// `rect` decoded to linear and downsampled by `scale` with a tent of width
+/// `2·scale` centred on each block. Analysis rows run in parallel; each decodes
+/// its own source rows.
+fn downsample(
+    plane: &Plane,
+    rect: Rect,
+    scale: usize,
+    transfer: &dyn DemosaicTransfer,
+) -> Vec<f32> {
+    let (sw, sh) = (rect.width / scale, rect.height / scale);
+    let stride = plane.size().width;
+    let taps: Vec<f32> = (1..=scale)
+        .chain((1..=scale).rev())
+        .map(|t| t as f32 / (scale * (scale + 1)) as f32)
+        .collect();
+    let half = scale / 2;
+    let source = |p: usize, k: usize, n: usize| (p * scale + k).saturating_sub(half).min(n - 1);
+    let mut out = vec![0f32; sw * sh];
+    out.par_chunks_mut(sw).enumerate().for_each_init(
+        || (vec![0f32; rect.width], vec![0f32; sw]),
+        |(row, tent), (j, out)| {
+            for (k, &tap) in taps.iter().enumerate() {
+                let y = rect.y + source(j, k, rect.height);
+                row.copy_from_slice(
+                    &plane.data()[y * stride + rect.x..y * stride + rect.x + rect.width],
+                );
+                transfer.inverse_chunk(row);
+                for (i, t) in tent.iter_mut().enumerate() {
+                    *t = taps
+                        .iter()
+                        .enumerate()
+                        .map(|(kx, &tx)| tx * row[source(i, kx, rect.width)])
+                        .sum();
+                }
+                for (o, t) in out.iter_mut().zip(tent.iter()) {
+                    *o += tap * t;
+                }
+            }
+        },
+    );
+    out
+}
+
+/// Separable 5-tap binomial blur with repeated edges.
+fn blur5(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut rows = vec![0f32; w * h];
+    rows.par_chunks_mut(w)
+        .zip(src.par_chunks(w))
+        .for_each(|(out, row)| blur5_row(row, out));
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        for (k, &tap) in BINOMIAL.iter().enumerate() {
+            let r = (y + k).saturating_sub(2).min(h - 1);
+            for (o, s) in out.iter_mut().zip(&rows[r * w..(r + 1) * w]) {
+                *o += tap * s;
+            }
+        }
+    });
+    out
+}
+
+fn blur5_row(row: &[f32], out: &mut [f32]) {
+    let n = row.len();
+    for (x, o) in out.iter_mut().enumerate() {
+        *o = BINOMIAL
+            .iter()
+            .enumerate()
+            .map(|(k, &tap)| tap * row[(x + k).saturating_sub(2).min(n - 1)])
+            .sum();
+    }
+}
+
+/// `start..end` cut into tiles. Spare pixels go alternately to the first and
+/// last tiles still without one.
+fn tile_boundaries(start: usize, end: usize, target: usize) -> Vec<usize> {
+    let range = end - start;
+    let n = match range {
+        0..4 => 1,
+        4..16 => 2,
+        _ => (range / target).max(2),
+    };
+    let mut sizes = vec![range / n; n];
+    for k in 0..range % n {
+        let tile = if k % 2 == 0 { k / 2 } else { n - 1 - k / 2 };
+        sizes[tile] += 1;
+    }
+    let mut bounds = vec![start];
+    for size in sizes {
+        bounds.push(bounds[bounds.len() - 1] + size);
+    }
+    bounds
+}
+
+/// Each tile's mean analysis colour over sites no channel clips, and the fraction
+/// of its sites that are.
+fn tile_statistics(
+    analysis: &[Vec<f32>; 3],
+    w: usize,
+    xs: &[usize],
+    ys: &[usize],
+    high: f32,
+) -> (Vec<[f64; 3]>, Vec<f64>) {
+    let nx = xs.len() - 1;
+    let tiles: Vec<([f64; 3], f64)> = (0..nx * (ys.len() - 1))
+        .into_par_iter()
+        .map(|tile| {
+            let (tx, ty) = (tile % nx, tile / nx);
+            let mut sum = [0f64; 3];
+            let mut count = 0u64;
+            for y in ys[ty]..ys[ty + 1] {
+                for x in xs[tx]..xs[tx + 1] {
+                    let i = y * w + x;
+                    let v = [analysis[0][i], analysis[1][i], analysis[2][i]];
+                    if v.iter().all(|&s| s < high) {
+                        sum.iter_mut().zip(v).for_each(|(s, v)| *s += v as f64);
+                        count += 1;
+                    }
+                }
+            }
+            let sites = (xs[tx + 1] - xs[tx]) * (ys[ty + 1] - ys[ty]);
+            (
+                sum.map(|s| s / (count as f64).max(1e-8)),
+                (count as f64 / sites as f64).min(1.),
+            )
+        })
+        .collect();
+    tiles.into_iter().unzip()
+}
+
+/// Pull the mean of a partly clipped tile toward its neighbours, in proportion
+/// to the sites it lacks.
+fn fill_uncovered(means: &mut [[f64; 3]], coverage: &[f64], nx: usize, ny: usize) {
+    let original = means.to_vec();
+    for ty in 0..ny {
+        for tx in 0..nx {
+            let tile = ty * nx + tx;
+            if coverage[tile] >= FULL_COVERAGE {
+                continue;
+            }
+            let mut sum = [0f64; 3];
+            let mut weight = 0f64;
+            for ny_ in ty.saturating_sub(1)..=(ty + 1).min(ny - 1) {
+                for nx_ in tx.saturating_sub(1)..=(tx + 1).min(nx - 1) {
+                    let other = ny_ * nx + nx_;
+                    if other != tile {
+                        let c = coverage[other];
+                        sum.iter_mut()
+                            .zip(original[other])
+                            .for_each(|(s, m)| *s += m * c);
+                        weight += c;
+                    }
+                }
+            }
+            let scale = (1. + COVERAGE_EPSILON) / (weight + COVERAGE_EPSILON);
+            means[tile] = std::array::from_fn(|c| {
+                let average = sum[c] * scale;
+                average + coverage[tile] * (original[tile][c] - average)
+            });
+        }
+    }
+}
+
+/// The two tiles a coordinate's level interpolates between, and how far
+/// along. Nodes sit at tile centres; outside the outer centres a coordinate
+/// holds to the last one.
+fn node_weights(bounds: &[usize]) -> Vec<(usize, usize, f32)> {
+    let last = bounds.len() - 2;
+    let centres: Vec<usize> = bounds
+        .windows(2)
+        .map(|b| (b[0] + b[1]).div_ceil(2))
+        .collect();
+    (bounds[0]..bounds[bounds.len() - 1])
+        .map(|p| {
+            if p < centres[0] {
+                return (0, 0, 0.);
+            }
+            if p >= centres[last] {
+                return (last, last, 0.);
+            }
+            let i = centres.partition_point(|&c| c <= p) - 1;
+            let span = (centres[i + 1] - centres[i]) as f32;
+            (i, i + 1, (p - centres[i]) as f32 / span)
+        })
+        .collect()
+}
+
+/// Per channel, `d(p) = (p − c)·(k0 + k1 ρ² + k2 ρ⁴) + t` with `ρ = |p − c| / R`,
+/// in rectangle-local output pixels.
+struct Model {
+    centre: [f32; 2],
+    radius: f32,
+    /// `[red, blue]` of `[k0, k1, k2, tx, ty]`.
+    coeff: [[f64; PARAMS]; 2],
+}
+
+impl Model {
+    /// Basis of the scalar shift along the unit vector toward the centre at
+    /// `(x, y)`: `[−r, −r ρ², −r ρ⁴, ux, uy]`. The unit vector is returned
+    /// with it.
+    fn basis(&self, x: f32, y: f32) -> ([f32; PARAMS], [f32; 2]) {
+        let (dx, dy) = (x - self.centre[0], y - self.centre[1]);
+        let r = dx.hypot(dy);
+        let unit = if r > 0. { [-dx / r, -dy / r] } else { [0., 0.] };
+        let rho2 = (r / self.radius).powi(2);
+        ([-r, -r * rho2, -r * rho2 * rho2, unit[0], unit[1]], unit)
+    }
+
+    fn shift(&self, channel: usize, x: f32, y: f32) -> [f32; 2] {
+        let k = &self.coeff[channel];
+        let (dx, dy) = (x - self.centre[0], y - self.centre[1]);
+        let rho2 = ((dx * dx + dy * dy) / (self.radius * self.radius)) as f64;
+        let g = (k[0] + rho2 * (k[1] + rho2 * k[2])) as f32;
+        [dx * g + k[3] as f32, dy * g + k[4] as f32]
+    }
+}
+
+/// Per tile and channel: `ΣΔr`, `Σr²`, and `Σr²·b` for each basis function.
+type TileSums = [[f64; 2 + PARAMS]; 2];
+
+fn estimate(
+    rgb: &RgbImage<Interpolation>,
+    transfer: &dyn DemosaicTransfer,
+    rect: Rect,
+    settings: Settings,
+) -> Model {
+    let scale = ANALYSIS_SCALE;
+    let (w, h) = (rect.width / scale, rect.height / scale);
+    let analysis = rgb
+        .planes
+        .each_ref()
+        .map(|plane| analysis_plane(plane, rect, scale, transfer));
+    let (xs, ys) = (
+        tile_boundaries(0, w, settings.tile_size),
+        tile_boundaries(0, h, settings.tile_size),
+    );
+    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+    let (high, low) = (toe_log(CLIP_LEVEL), toe_log(BLACK_LEVEL));
+    let (mut means, coverage) = tile_statistics(&analysis, w, &xs, &ys, high);
+    fill_uncovered(&mut means, &coverage, nx, ny);
+    let offsets: Vec<[f32; 3]> = means
+        .iter()
+        .map(|mean| {
+            let top = mean.iter().copied().fold(f64::MIN, f64::max);
+            mean.map(|m| (top - m) as f32)
+        })
+        .collect();
+    let mut model = Model {
+        centre: [
+            analysis_to_full((w - 1) as f32 / 2., scale),
+            analysis_to_full((h - 1) as f32 / 2., scale),
+        ],
+        radius: (rect.width as f32 / 2.).hypot(rect.height as f32 / 2.),
+        coeff: [[0.; PARAMS]; 2],
+    };
+    let region = Region {
+        xs: &xs,
+        ys: &ys,
+        offsets: &offsets,
+        low,
+        high,
+        scale,
+    };
+    let sums = accumulate(&analysis, w, &region, &model);
+    drop(analysis);
+    for (channel, coeff) in model.coeff.iter_mut().enumerate() {
+        let observations: Vec<Observation> = sums
+            .iter()
+            .map(|t| {
+                let s = t[channel];
+                let evidence = s[1];
+                let safe = if evidence > MIN_EVIDENCE {
+                    evidence
+                } else {
+                    1.
+                };
+                Observation {
+                    shift: if evidence > MIN_EVIDENCE {
+                        s[0] / evidence * scale as f64
+                    } else {
+                        0.
+                    },
+                    evidence,
+                    design: std::array::from_fn(|j| s[2 + j] / safe),
+                }
+            })
+            .collect();
+        *coeff = fit(&observations);
+    }
+    model
+}
+
+struct Region<'a> {
+    xs: &'a [usize],
+    ys: &'a [usize],
+    offsets: &'a [[f32; 3]],
+    low: f32,
+    high: f32,
+    scale: usize,
+}
+
+/// The per-site sums of each tile. Rows run in parallel, each with its own
+/// three rows of level-corrected differences per channel.
+fn accumulate(analysis: &[Vec<f32>; 3], w: usize, region: &Region, model: &Model) -> Vec<TileSums> {
+    let Region { xs, ys, .. } = *region;
+    let h = analysis[0].len() / w;
+    let nx = xs.len() - 1;
+    let tiles = nx * (ys.len() - 1);
+    let across = node_weights(xs);
+    let down = node_weights(ys);
+    let tile_of_x: Vec<usize> = (0..w)
+        .map(|x| xs.partition_point(|&b| b <= x) - 1)
+        .collect();
+    let tile_of_y: Vec<usize> = (0..h)
+        .map(|y| ys.partition_point(|&b| b <= y) - 1)
+        .collect();
+    // Level-corrected value of channel `c` at a site.
+    let value = |c: usize, x: usize, y: usize| {
+        let (i0, i1, wx) = across[x];
+        let (j0, j1, wy) = down[y];
+        let at = |j: usize, i: usize| region.offsets[j * nx + i][c];
+        let top = at(j0, i0) + wx * (at(j0, i1) - at(j0, i0));
+        let bottom = at(j1, i0) + wx * (at(j1, i1) - at(j1, i0));
+        analysis[c][y * w + x] + top + wy * (bottom - top)
+    };
+    (0..h)
+        .into_par_iter()
+        .fold(
+            || (vec![[[0f64; 2 + PARAMS]; 2]; tiles], vec![0f32; 3 * w * 2]),
+            |(mut totals, mut diff), y| {
+                let rows = [y.saturating_sub(1), y, (y + 1).min(h - 1)];
+                // Three rows of Δ per channel, for the 3x3 smoothing.
+                for (k, plane) in [0usize, 2].into_iter().enumerate() {
+                    for (r, &yy) in rows.iter().enumerate() {
+                        let row = &mut diff[(k * 3 + r) * w..(k * 3 + r + 1) * w];
+                        for (x, d) in row.iter_mut().enumerate() {
+                            *d = value(1, x, yy) - value(plane, x, yy);
+                        }
+                    }
+                }
+                for (x, &tile_x) in tile_of_x.iter().enumerate() {
+                    let (basis, unit) = model.basis(
+                        analysis_to_full(x as f32, region.scale),
+                        analysis_to_full(y as f32, region.scale),
+                    );
+                    let tile = tile_of_y[y] * nx + tile_x;
+                    let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
+                    for (k, plane) in [0usize, 2].into_iter().enumerate() {
+                        let g = value(1, x, y);
+                        let c = value(plane, x, y);
+                        if !((region.low..=region.high).contains(&g)
+                            && (region.low..=region.high).contains(&c))
+                        {
+                            continue;
+                        }
+                        let smoothed = {
+                            let d = &diff[k * 3 * w..(k * 3 + 3) * w];
+                            let mut s = 0.;
+                            for (r, wr) in [0.25f32, 0.5, 0.25].into_iter().enumerate() {
+                                let row = &d[r * w..(r + 1) * w];
+                                s += wr
+                                    * (0.25 * row[cols[0]]
+                                        + 0.5 * row[cols[1]]
+                                        + 0.25 * row[cols[2]]);
+                            }
+                            s
+                        };
+                        let r = {
+                            let mean = |yy: usize, xx: usize| {
+                                0.5 * (analysis[1][yy * w + xx] + analysis[plane][yy * w + xx])
+                            };
+                            let across = 0.125 * (mean(rows[0], cols[2]) - mean(rows[0], cols[0]))
+                                + 0.25 * (mean(rows[1], cols[2]) - mean(rows[1], cols[0]))
+                                + 0.125 * (mean(rows[2], cols[2]) - mean(rows[2], cols[0]));
+                            let down = 0.125 * (mean(rows[2], cols[0]) - mean(rows[0], cols[0]))
+                                + 0.25 * (mean(rows[2], cols[1]) - mean(rows[0], cols[1]))
+                                + 0.125 * (mean(rows[2], cols[2]) - mean(rows[0], cols[2]));
+                            unit[0] * across + unit[1] * down
+                        };
+                        let den = (r * r) as f64;
+                        let t = &mut totals[tile][k];
+                        t[0] += (smoothed * r) as f64;
+                        t[1] += den;
+                        for (j, b) in basis.iter().enumerate() {
+                            t[2 + j] += den * *b as f64;
+                        }
+                    }
+                }
+                (totals, diff)
+            },
+        )
+        .map(|(totals, _)| totals)
+        .reduce(
+            || vec![[[0f64; 2 + PARAMS]; 2]; tiles],
+            |mut a, b| {
+                for (a, b) in a.iter_mut().zip(b) {
+                    for (a, b) in a.iter_mut().zip(b) {
+                        a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
+                    }
+                }
+                a
+            },
+        )
+}
+
+struct Observation {
+    /// The tile's evidence-weighted mean shift, output pixels.
+    shift: f64,
+    evidence: f64,
+    /// The same mean of the basis.
+    design: [f64; PARAMS],
+}
+
+/// Weighted least squares of the observations, Huber-reweighted. Zero when
+/// there is too little evidence.
+fn fit(observations: &[Observation]) -> [f64; PARAMS] {
+    let weight: Vec<f64> = observations
+        .iter()
+        .map(|o| {
+            if o.evidence > MIN_EVIDENCE {
+                o.evidence
+            } else {
+                0.
+            }
+        })
+        .collect();
+    if weight.iter().filter(|&&w| w > 0.).count() < PARAMS + 2 {
+        return [0.; PARAMS];
+    }
+    let mut robust = vec![1f64; observations.len()];
+    let mut coeff = [0.; PARAMS];
+    for _ in 0..IRLS_PASSES {
+        let mut a = [[0f64; PARAMS]; PARAMS];
+        let mut b = [0f64; PARAMS];
+        for ((o, &w), &r) in observations.iter().zip(&weight).zip(&robust) {
+            let w = w * r;
+            if w == 0. {
+                continue;
+            }
+            for ((row, b), &di) in a.iter_mut().zip(&mut b).zip(&o.design) {
+                *b += w * di * o.shift;
+                for (a, &dj) in row.iter_mut().zip(&o.design) {
+                    *a += w * di * dj;
+                }
+            }
+        }
+        let Some(solved) = solve(a, b) else {
+            return [0.; PARAMS];
+        };
+        coeff = solved;
+        let residual: Vec<f64> = observations
+            .iter()
+            .map(|o| o.shift - o.design.iter().zip(&coeff).map(|(d, c)| d * c).sum::<f64>())
+            .collect();
+        let mut used: Vec<f64> = (0..residual.len())
+            .filter(|&i| weight[i] * robust[i] > 0.)
+            .map(|i| residual[i])
+            .collect();
+        let centre = median(&mut used);
+        let mut deviations: Vec<f64> = used.iter().map(|e| (e - centre).abs()).collect();
+        let mad = median(&mut deviations) * 1.4826 + 1e-6;
+        for (r, &e) in robust.iter_mut().zip(&residual) {
+            let t = e.abs() / (HUBER * mad);
+            *r = if t <= 1. { 1. } else { 1. / t };
+        }
+    }
+    coeff
+}
+
+fn median(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let n = values.len();
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        0.5 * (values[n / 2 - 1] + values[n / 2])
+    }
+}
+
+/// Gaussian elimination with partial pivoting; None when singular.
+fn solve(mut a: [[f64; PARAMS]; PARAMS], mut b: [f64; PARAMS]) -> Option<[f64; PARAMS]> {
+    for col in 0..PARAMS {
+        let pivot = (col..PARAMS).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
+        if a[pivot][col].abs() < 1e-300 {
+            return None;
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        let (upper, lower) = a.split_at_mut(col + 1);
+        let lead = &upper[col];
+        let b_lead = b[col];
+        for (row, b_row) in lower.iter_mut().zip(&mut b[col + 1..]) {
+            let f = row[col] / lead[col];
+            for (r, &l) in row.iter_mut().zip(lead).skip(col) {
+                *r -= f * l;
+            }
+            *b_row -= f * b_lead;
+        }
+    }
+    let mut x = [0.; PARAMS];
+    for row in (0..PARAMS).rev() {
+        let s: f64 = (row + 1..PARAMS).map(|k| a[row][k] * x[k]).sum();
+        x[row] = (b[row] - s) / a[row][row];
+    }
+    Some(x)
+}
+
+/// The low band of `rect` of a plane in the signed log domain: a sigma-1
+/// binomial blur. Rows decode and blur across in parallel; the pass down is
+/// sequential in place through a ring of five rows.
+fn low_band(plane: &Plane, rect: Rect, transfer: &dyn DemosaicTransfer) -> Vec<f32> {
+    let (w, h) = (rect.width, rect.height);
+    let stride = plane.size().width;
+    let native_log = transfer.builtin() == Some(BuiltinTransfer::Log);
+    let mut low = vec![0f32; w * h];
+    low.par_chunks_mut(w).enumerate().for_each_init(
+        || vec![0f32; w],
+        |row, (y, out)| {
+            let start = (rect.y + y) * stride + rect.x;
+            row.copy_from_slice(&plane.data()[start..start + w]);
+            if !native_log {
+                transfer.inverse_chunk(row);
+                transfer::LOG.forward(row);
+            }
+            blur5_row(row, out);
+        },
+    );
+    // ring[k] holds row y + k - 2 (clamped) for the row y being written;
+    // rows above y are already written, rows below are still unblurred.
+    let mut ring: Vec<Vec<f32>> = (0..5usize)
+        .map(|k| {
+            let r = k.saturating_sub(2);
+            low[r * w..(r + 1) * w].to_vec()
+        })
+        .collect();
+    for y in 0..h {
+        let out = &mut low[y * w..(y + 1) * w];
+        for (x, o) in out.iter_mut().enumerate() {
+            *o = BINOMIAL
+                .iter()
+                .zip(&ring)
+                .map(|(tap, row)| tap * row[x])
+                .sum();
+        }
+        let next = (y + 3).min(h - 1);
+        ring.rotate_left(1);
+        if next > y {
+            ring[4].copy_from_slice(&low[next * w..(next + 1) * w]);
+        }
+    }
+    low
+}
+
+fn lanczos(x: f32) -> f32 {
+    let sinc = |x: f32| {
+        if x == 0. {
+            1.
+        } else {
+            let x = std::f32::consts::PI * x;
+            x.sin() / x
+        }
+    };
+    sinc(x) * sinc(x / LANCZOS_LOBES as f32)
+}
+
+/// Unit-sum Lanczos taps for each fraction of a pixel from 0 to 1 inclusive.
+fn lanczos_table() -> Vec<[f32; LANCZOS_TAPS]> {
+    (0..=LANCZOS_PHASES)
+        .map(|phase| {
+            let t = phase as f32 / LANCZOS_PHASES as f32;
+            let mut taps: [f32; LANCZOS_TAPS] =
+                std::array::from_fn(|i| lanczos(i as f32 + 1. - LANCZOS_LOBES as f32 - t));
+            let sum: f32 = taps.iter().sum();
+            taps.iter_mut().for_each(|tap| *tap /= sum);
+            taps
+        })
+        .collect()
+}
+
+/// One channel's band-split resampling: each output site keeps its high band
+/// and reads the low band at its own position plus the model's shift, since
+/// `C(p + d) = G(p)`.
+struct Warp<'a> {
+    low: &'a [f32],
+    w: usize,
+    h: usize,
+    model: &'a Model,
+    channel: usize,
+    table: &'a [[f32; LANCZOS_TAPS]],
+}
+
+impl Warp<'_> {
+    /// Rewrite `row`, log-encoded, whose first site is `origin` in the analysis
+    /// rectangle.
+    fn row(&self, origin: [usize; 2], row: &mut [f32]) {
+        let y = origin[1] as f32;
+        let low = &self.low[origin[1] * self.w..(origin[1] + 1) * self.w];
+        for (x, out) in row.iter_mut().enumerate() {
+            let xf = (origin[0] + x) as f32;
+            let [dx, dy] = self.model.shift(self.channel, xf, y);
+            let sx = (xf + dx).clamp(0., (self.w - 1) as f32);
+            let sy = (y + dy).clamp(0., (self.h - 1) as f32);
+            *out += self.sample(sx, sy) - low[origin[0] + x];
+        }
+    }
+
+    #[inline]
+    fn sample(&self, x: f32, y: f32) -> f32 {
+        let taps = |p: f32| {
+            let floor = p.floor();
+            let phase = ((p - floor) * LANCZOS_PHASES as f32).round() as usize;
+            (floor as isize, &self.table[phase])
+        };
+        let ((x0, across), (y0, down)) = (taps(x), taps(y));
+        let first = 1 - LANCZOS_LOBES as isize;
+        let mut sum = 0.;
+        for (i, weight) in down.iter().enumerate() {
+            let row = (y0 + first + i as isize).clamp(0, self.h as isize - 1) as usize * self.w;
+            let mut line = 0.;
+            for (j, tap) in across.iter().enumerate() {
+                let col = (x0 + first + j as isize).clamp(0, self.w as isize - 1) as usize;
+                line += tap * self.low[row + col];
+            }
+            sum += weight * line;
+        }
+        sum
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{image::Size, transfer};
+
+    const W: usize = 1600;
+    const H: usize = 1200;
+
+    /// Two families of soft edges plus texture.
+    fn scene(x: f32, y: f32) -> f32 {
+        let texture = (x / 7.3).sin() * (y / 5.1).sin();
+        let e1 = ((x / 23. + y / 31.).sin() * 6.).tanh();
+        let e2 = ((x / 29. - y / 19.).sin() * 6.).tanh();
+        0.42 + 0.06 * texture + 0.12 * e1 + 0.12 * e2
+    }
+
+    /// Green shows the scene; red and blue show it scaled about the centre.
+    fn aberrated(red: f32, blue: f32, gains: [f32; 2]) -> RgbImage<Interpolation> {
+        let (cx, cy) = ((W - 1) as f32 / 2., (H - 1) as f32 / 2.);
+        let plane = |scale: f32, gain: f32| {
+            let data = (0..W * H)
+                .map(|i| {
+                    let (x, y) = ((i % W) as f32, (i / W) as f32);
+                    gain * scene(cx + (x - cx) * scale, cy + (y - cy) * scale)
+                })
+                .collect();
+            Plane::new(Size::new(W, H).unwrap(), data).unwrap()
+        };
+        RgbImage::from_planes([plane(red, gains[0]), plane(1., 1.), plane(blue, gains[1])]).unwrap()
+    }
+
+    /// RMS difference from green away from the frame edge, undoing the gain.
+    fn error(rgb: &RgbImage<Interpolation>, plane: usize, gain: f32) -> f32 {
+        let mut sum = 0f64;
+        let mut n = 0f64;
+        for y in (64..H - 64).step_by(3) {
+            for x in (64..W - 64).step_by(3) {
+                let [c, g] = [rgb.planes[plane].get(x, y) / gain, rgb.planes[1].get(x, y)];
+                sum += ((c - g) as f64).powi(2);
+                n += 1.;
+            }
+        }
+        (sum / n).sqrt() as f32
+    }
+
+    fn corrected(rgb: RgbImage<Interpolation>) -> RgbImage<Interpolation> {
+        let area = Rect::full(rgb.size());
+        correct(rgb, &transfer::LINEAR, area, Settings::default()).unwrap()
+    }
+
+    /// The model's linear term against the true scale difference, at the
+    /// frame's half width.
+    fn fitted_gain(model: &Model, channel: usize, scale: f32) -> f32 {
+        let truth = (1. / scale - 1.) * (W as f32 / 2.);
+        let [dx, _] = model.shift(channel, model.centre[0] + W as f32 / 2., model.centre[1]);
+        dx / truth
+    }
+
+    #[test]
+    fn the_model_recovers_a_known_magnification() {
+        // The one-step estimate is within 1 % at 1.2 px of shift and within
+        // 4 % at 3.2 px (the first-order expansion's own limit).
+        for (red, blue, tolerance) in [
+            (1.0015, 0.9985, 0.01),
+            (0.9985, 1.0015, 0.01),
+            (1.004, 0.998, 0.04),
+        ] {
+            let image = aberrated(red, blue, [0.6, 0.8]);
+            let rect = Rect::full(image.size());
+            let model = estimate(&image, &transfer::LINEAR, rect, Settings::default());
+            for (channel, scale) in [(0, red), (1, blue)] {
+                let gain = fitted_gain(&model, channel, scale);
+                assert!(
+                    (gain - 1.).abs() < tolerance,
+                    "{red}/{blue} channel {channel}: gain {gain}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn radial_aberration_is_removed_in_the_right_direction() {
+        for (red, blue) in [(1.0015, 0.9985), (0.9985, 1.0015)] {
+            let gains = [0.6, 0.8];
+            let image = aberrated(red, blue, gains);
+            let before = [error(&image, 0, gains[0]), error(&image, 2, gains[1])];
+            let after = corrected(image);
+            let after = [error(&after, 0, gains[0]), error(&after, 2, gains[1])];
+            for (before, after) in before.into_iter().zip(after) {
+                assert!(
+                    after < before / 3.,
+                    "scales {red}/{blue}: error {before} became {after}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn log_encoded_input_is_warped_in_place_and_stays_aligned() {
+        let gains = [0.6, 0.8];
+        let image = aberrated(1.0015, 0.9985, gains);
+        let before = error(&image, 0, gains[0]);
+        let encoded: RgbImage<Interpolation> =
+            RgbImage::from_planes(image.into_planes().map(|mut plane| {
+                transfer::LOG.forward(plane.data_mut());
+                plane
+            }))
+            .unwrap();
+        let area = Rect::full(encoded.size());
+        let out = correct(encoded, &transfer::LOG, area, Settings::default()).unwrap();
+        let decoded: RgbImage<Interpolation> =
+            RgbImage::from_planes(out.into_planes().map(|mut plane| {
+                transfer::LOG.inverse(plane.data_mut());
+                plane
+            }))
+            .unwrap();
+        let after = error(&decoded, 0, gains[0]);
+        assert!(after < before / 3., "error {before} became {after}");
+    }
+
+    #[test]
+    fn values_outside_zero_to_one_survive() {
+        let image = aberrated(1.0015, 0.9985, [0.6, 0.8]);
+        let [r, g, b] = image.into_planes().map(|plane| {
+            let size = plane.size();
+            let data = plane.into_data().into_iter();
+            Plane::new(size, data.map(|v| 4. * v - 0.5).collect()).unwrap()
+        });
+        let image: RgbImage<Interpolation> = RgbImage::from_planes([r, g, b]).unwrap();
+        let out = corrected(image);
+        for plane in [0, 2] {
+            let data = out.planes[plane].data();
+            assert!(
+                data.iter().any(|&v| v < -0.05),
+                "plane {plane} lost negatives"
+            );
+            assert!(
+                data.iter().any(|&v| v > 1.2),
+                "plane {plane} lost highlights"
+            );
+        }
+    }
+
+    #[test]
+    fn lanczos_taps_sum_to_one_and_are_exact_on_a_sample() {
+        let table = lanczos_table();
+        assert!(
+            table
+                .iter()
+                .all(|t| (t.iter().sum::<f32>() - 1.).abs() < 1e-5)
+        );
+        let on_sample = [0., 0., 1., 0., 0., 0.];
+        assert!(
+            table[0]
+                .iter()
+                .zip(on_sample)
+                .all(|(a, b)| (a - b).abs() < 1e-6)
+        );
+        assert!((table[LANCZOS_PHASES][3] - 1.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn aligned_channels_stay_put() {
+        let image = aberrated(1., 1., [0.7, 0.9]);
+        let original = image.clone();
+        let out = corrected(image);
+        for plane in [0, 2] {
+            let moved = (0..W * H)
+                .map(|i| (out.planes[plane].data()[i] - original.planes[plane].data()[i]).abs())
+                .fold(0f32, f32::max);
+            assert!(moved < 0.005, "plane {plane} moved by {moved}");
+        }
+    }
+
+    #[test]
+    fn green_and_small_images_are_untouched() {
+        let image = aberrated(1.002, 0.998, [1., 1.]);
+        let green = image.planes[1].data().to_vec();
+        assert_eq!(corrected(image).planes[1].data(), &green[..]);
+
+        let size = Size::new(31, 64).unwrap();
+        let plane = Plane::new(size, vec![0.5; size.pixels()]).unwrap();
+        let small: RgbImage<Interpolation> =
+            RgbImage::from_planes([plane.clone(), plane.clone(), plane]).unwrap();
+        let out = corrected(small.clone());
+        assert_eq!(out.planes[0].data(), small.planes[0].data());
+    }
+
+    #[test]
+    fn the_analysis_margin_stays_inside_the_image() {
+        let size = Size::new(100, 80).unwrap();
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        assert_eq!(
+            analysis_rect(rect(20, 20, 40, 30), size),
+            rect(12, 12, 56, 46)
+        );
+        assert_eq!(analysis_rect(rect(3, 0, 95, 80), size), rect(0, 0, 100, 80));
+        assert_eq!(analysis_rect(Rect::full(size), size), Rect::full(size));
+    }
+
+    #[test]
+    fn a_cropped_area_is_corrected_and_nothing_outside_it_changes() {
+        let image = aberrated(1.0015, 0.9985, [0.6, 0.8]);
+        let original = image.clone();
+        let area = Rect {
+            x: 200,
+            y: 150,
+            width: 1200,
+            height: 900,
+        };
+        let out = correct(image, &transfer::LINEAR, area, Settings::default()).unwrap();
+        let (outer, inner) = ((10, 10), (800, 300));
+        assert_eq!(
+            out.planes[0].get(outer.0, outer.1),
+            original.planes[0].get(outer.0, outer.1)
+        );
+        assert_ne!(
+            out.planes[0].get(inner.0, inner.1),
+            original.planes[0].get(inner.0, inner.1)
+        );
+    }
+
+    #[test]
+    fn tile_boundaries_share_spare_pixels_from_both_ends() {
+        assert_eq!(tile_boundaries(8, 1008, 200), [8, 208, 408, 608, 808, 1008]);
+        assert_eq!(tile_boundaries(0, 100, 200), [0, 50, 100]);
+        let bounds = tile_boundaries(0, 1203, 200);
+        let sizes: Vec<_> = bounds.windows(2).map(|b| b[1] - b[0]).collect();
+        assert_eq!(sizes, [201, 201, 200, 200, 200, 201]);
+    }
+
+    #[test]
+    fn the_tent_downsample_is_centred_on_each_block() {
+        let size = Size::new(64, 8).unwrap();
+        let ramp = Plane::from_fn(size, |x, _| x as f32);
+        for scale in [2, 4] {
+            let analysis = downsample(&ramp, Rect::full(size), scale, &transfer::LINEAR);
+            let w = 64 / scale;
+            for (i, &value) in analysis.iter().enumerate().take(w - 2).skip(2) {
+                let expected = analysis_to_full(i as f32, scale);
+                assert!(
+                    (value - expected).abs() < 1e-3,
+                    "scale {scale} at {i}: {value} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nodes_interpolate_between_centres_and_hold_outside() {
+        let weights = node_weights(&[0, 100, 200]);
+        assert_eq!(weights[10], (0, 0, 0.));
+        assert_eq!(weights[100], (0, 1, 0.5));
+        assert_eq!(weights[199], (1, 1, 0.));
+    }
+
+    #[test]
+    fn covered_tiles_keep_their_mean_and_others_blend() {
+        let mut means = vec![[0.5; 3], [0.1; 3], [0.5; 3], [0.5; 3]];
+        let coverage = [1., 0.25, 1., 1.];
+        fill_uncovered(&mut means, &coverage, 2, 2);
+        assert_eq!(means[0], [0.5; 3]);
+        assert!((means[1][0] - (0.5 + 0.25 * (0.1 - 0.5))).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_fit_recovers_coefficients_and_ignores_an_outlier() {
+        let truth = [-0.002, 0.0003, -0.0001, 0.4, -0.2];
+        let model = Model {
+            centre: [800., 600.],
+            radius: 1000.,
+            coeff: [truth, [0.; PARAMS]],
+        };
+        let mut observations: Vec<Observation> = (0..200)
+            .map(|i| {
+                let (x, y) = ((i % 20) as f32 * 80. + 40., (i / 20) as f32 * 120. + 60.);
+                let (basis, _) = model.basis(x, y);
+                let design = basis.map(f64::from);
+                Observation {
+                    shift: design.iter().zip(&truth).map(|(d, c)| d * c).sum(),
+                    evidence: 100.,
+                    design,
+                }
+            })
+            .collect();
+        observations[57].shift += 30.;
+        let fitted = fit(&observations);
+        for (f, t) in fitted.iter().zip(&truth) {
+            assert!(
+                (f - t).abs() < 1e-3 * t.abs().max(1e-3),
+                "{fitted:?} vs {truth:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_toe_log_is_odd_about_black_and_has_no_upper_limit() {
+        let black = toe_log(0.);
+        assert_eq!(black, -12.);
+        for x in [1e-4, 0.5, 8.] {
+            let (above, below) = (toe_log(x), toe_log(-x));
+            assert!((above + below - 2. * black).abs() < 1e-4);
+        }
+        assert!(toe_log(16.) > toe_log(8.) + 0.99);
+    }
+}

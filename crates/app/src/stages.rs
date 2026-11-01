@@ -63,7 +63,7 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
         "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
-        "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
+        "lateral-ca" | "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,
     })
 }
@@ -123,6 +123,7 @@ mod tests {
             all.push(s);
         };
         with(&|s| s.hot_pixels = true);
+        with(&|s| s.lateral_ca = true);
         with(&|s| s.lowpass = !s.lowpass);
         with(&|s| s.crop = Crop::Full);
         with(&|s| s.orientation.ignore_metadata = true);
@@ -179,6 +180,7 @@ mod tests {
             "mode",
             "ignore-orientation",
             "hot-pixels",
+            "lateral-ca",
             "crop",
             "highlight",
             "white-balance",

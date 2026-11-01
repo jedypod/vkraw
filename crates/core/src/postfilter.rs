@@ -62,9 +62,23 @@ impl PostFilter {
         h[6] -= k / 4.;
         h.map(|t| t as f32)
     }
+    /// The filter as two passes around another operation: the lowpass alone,
+    /// then the sharpen term alone (identity plus its second difference).
+    /// Above 0.25 cycles/pixel the product differs a little from the fused
+    /// filter, which sharpens there without the lowpass's roll-off.
+    pub fn split(self) -> (Self, Option<Taps>) {
+        let k = self.sharpen;
+        let mut sharpen = [0f32; 9];
+        sharpen[4] = 1. + k / 2.;
+        sharpen[2] = -k / 4.;
+        sharpen[6] = -k / 4.;
+        (Self { sharpen: 0. }, (k > 0.).then_some(sharpen))
+    }
     /// The filter over one plane: rows into a temporary plane, then columns.
     pub fn apply(&self, plane: &Plane) -> Plane {
-        let taps = self.taps();
+        Self::apply_taps(&self.taps(), plane)
+    }
+    pub fn apply_taps(taps: &Taps, plane: &Plane) -> Plane {
         let size = plane.size();
         let (w, h, r) = (size.width, size.height, Self::RADIUS);
         let mut rows = vec![0f32; w * h];
@@ -74,7 +88,7 @@ impl PostFilter {
                 || vec![0f32; w + 2 * r],
                 |pad, (out, row)| {
                     extend_row(row, r, pad);
-                    correlate(pad, &taps, out);
+                    correlate(pad, taps, out);
                 },
             );
         let mut out = vec![0f32; w * h];
@@ -89,7 +103,10 @@ impl PostFilter {
         Plane::new(size, out).expect("filtered plane size")
     }
     pub fn apply_rgb(&self, rgb: RgbImage<Interpolation>) -> RgbImage<Interpolation> {
-        RgbImage::from_planes(rgb.planes().each_ref().map(|p| self.apply(p)))
+        Self::apply_taps_rgb(&self.taps(), rgb)
+    }
+    pub fn apply_taps_rgb(taps: &Taps, rgb: RgbImage<Interpolation>) -> RgbImage<Interpolation> {
+        RgbImage::from_planes(rgb.planes().each_ref().map(|p| Self::apply_taps(taps, p)))
             .expect("filtered RGB size")
     }
     /// The value recorded in output metadata.

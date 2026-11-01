@@ -509,6 +509,17 @@ fn host_bytes(
             Output::F32 => (pixels(12usize.checked_add(highlight)?)?, 12),
             Output::HalfTiles => (0, 6),
         };
+        // Lateral CA keeps the frame on the host route, with its working
+        // planes beside the RGB.
+        let colour = if options.lateral_ca.is_some() {
+            colour.max(pixels(
+                crate::lateral_ca::BYTES_PER_PIXEL
+                    .checked_add(12)?
+                    .checked_add(highlight)?,
+            )?)
+        } else {
+            colour
+        };
         Some([
             decode,
             prepass,
