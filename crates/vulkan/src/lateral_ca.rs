@@ -557,13 +557,12 @@ mod tests {
         }
     }
 
-    /// An RGGB mosaic of the aberrated scene.
-    fn frame() -> vkraw_core::raw::RawFrame {
+    /// A mosaic of the aberrated scene in `pattern`.
+    fn frame(pattern: vkraw_core::image::CfaPattern) -> vkraw_core::raw::RawFrame {
         let planes = aberrated([1.002, 1., 0.998]);
         let size = Size::new(W, H).unwrap();
-        let pattern = BayerPattern::Rggb;
         let mosaic = Plane::from_fn(size, |x, y| {
-            let channel = vkraw_core::image::CfaPattern::Bayer(pattern).channel(x, y);
+            let channel = pattern.channel(x, y);
             planes[channel].get(x, y) * [0.6, 1., 0.8][channel]
         });
         vkraw_core::raw::RawFrame {
@@ -583,13 +582,29 @@ mod tests {
         let Some(gpu) = gpu() else { return };
         let gdwi: Algorithm =
             vkraw_core::algorithms::configure(&vkraw_core::algorithms::GDWI, &[]).unwrap();
-        for (algorithm, curve) in [
+        // Bayer frames are corrected on the mosaic before demosaicing, X-Trans
+        // frames on the device after it; both must match the CPU backend.
+        let bayer = vkraw_core::image::CfaPattern::Bayer(BayerPattern::Rggb);
+        const XTRANS: [[usize; 6]; 6] = [
+            [1, 2, 1, 1, 0, 1],
+            [0, 1, 0, 2, 1, 2],
+            [1, 2, 1, 1, 0, 1],
+            [1, 0, 1, 1, 2, 1],
+            [2, 1, 2, 0, 1, 0],
+            [1, 0, 1, 1, 2, 1],
+        ];
+        let xtrans = vkraw_core::image::CfaPattern::XTrans(
+            vkraw_core::image::XTransPattern::new(|x, y| XTRANS[y % 6][x % 6]).unwrap(),
+        );
+        for (pattern, algorithm, curve) in [
             (
+                bayer,
                 vkraw_core::algorithms::default_bayer(),
                 &LOG as &'static dyn DemosaicTransfer,
             ),
-            (vkraw_core::algorithms::default_bayer(), &LINEAR),
-            (gdwi, &LOG),
+            (bayer, vkraw_core::algorithms::default_bayer(), &LINEAR),
+            (bayer, gdwi, &LOG),
+            (xtrans, vkraw_core::algorithms::default_bayer(), &LOG),
         ] {
             let options = DevelopOptions {
                 white_balance: vkraw_core::color::camera::WhiteBalance::None,
@@ -599,13 +614,22 @@ mod tests {
                 demosaic_transfer: curve,
                 ..Default::default()
             };
-            let device = develop(frame(), &options, &gpu).unwrap();
-            let host = develop(frame(), &options, &CpuBackend).unwrap();
+            let device = develop(frame(pattern), &options, &gpu).unwrap();
+            let host = develop(frame(pattern), &options, &CpuBackend).unwrap();
             // The device route colours in its readback.
             assert_eq!(device.color_time, std::time::Duration::ZERO);
             assert_eq!(
                 device.metadata.get("lateral-ca"),
                 host.metadata.get("lateral-ca")
+            );
+            let stage = match pattern.kind() {
+                vkraw_core::image::CfaKind::Bayer => "mosaic",
+                vkraw_core::image::CfaKind::XTrans => "demosaiced",
+            };
+            assert!(
+                device.metadata["lateral-ca"].starts_with(stage),
+                "{:?}",
+                device.metadata.get("lateral-ca")
             );
             let (DevelopedPixels::Rgb(a), DevelopedPixels::Rgb(b)) = (&device.pixels, &host.pixels)
             else {
@@ -618,11 +642,17 @@ mod tests {
                 .flat_map(|(a, b)| a.data().iter().zip(b.data()).map(|(a, b)| (a - b).abs()))
                 .fold(0f32, f32::max);
             eprintln!(
-                "{} through {}: worst {worst}",
+                "{} {} through {}: worst {worst}",
+                pattern.kind().name(),
                 options.algorithm.name(),
                 curve.name()
             );
-            assert!(worst < 1e-4, "{}: worst {worst}", curve.name());
+            assert!(
+                worst < 1e-4,
+                "{} {}: worst {worst}",
+                pattern.kind().name(),
+                curve.name()
+            );
         }
     }
 }

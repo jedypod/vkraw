@@ -515,11 +515,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Bool(s.lateral_ca),
         set: |s, v| v.bool().map(|b| s.lateral_ca = b),
-        inactive: |s| {
-            s.cfa()
-                .is_some()
-                .then_some("Lateral CA is corrected after demosaicing, which a CFA export skips")
-        },
+        inactive: raw_cfa,
     },
     Field {
         id: "highlight",

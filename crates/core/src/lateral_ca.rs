@@ -29,6 +29,9 @@
 //!
 //! A device can run the downsample of stage 1 and the warp itself, leaving
 //! the host [`estimate_from_downsampled`]; [`correct`] runs every stage here.
+//! Bayer frames are corrected before demosaicing instead, by [`mosaic`].
+pub mod mosaic;
+
 use crate::{
     image::{Interpolation, Plane, Rect, RgbImage, Size},
     transfer::{self, BuiltinTransfer, DemosaicTransfer},
@@ -37,9 +40,9 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
 pub const TOOLTIP: &str = "Correct lateral chromatic aberration: measure how far red and blue \
-    sit from green along the line to the image centre, fit a radial model, and resample their \
-    low band to align. Applies to demosaiced output, after the lowpass and before the sharpen \
-    term.";
+    sit from green along the line to the image centre, fit a radial model, and resample them to \
+    align. Bayer frames are corrected on the mosaic before demosaicing, so CFA exports carry it \
+    too; X-Trans frames after demosaicing, between the lowpass and the sharpen term.";
 
 /// Peak bytes per site of the analysis rectangle beyond the RGB planes: the
 /// analysis planes (3 planes at a quarter of the sites) and one low-band plane.
@@ -223,39 +226,41 @@ fn downsample(
     let half = scale / 2;
     let source = |p: usize, k: usize, n: usize| (p * scale + k).saturating_sub(half).min(n - 1);
     let mut out = vec![0f32; sw * sh];
-    out.par_chunks_mut(sw * BAND_ROWS).enumerate().for_each_init(
-        || (vec![0f32; rect.width], Vec::new()),
-        |(row, tents), (band, out)| {
-            let first = band * BAND_ROWS;
-            let rows = out.len() / sw;
-            // Source rows `base..base + count`, clamped as `source` clamps.
-            let base = (first * scale).saturating_sub(half);
-            let count = source(first + rows - 1, 2 * scale - 1, rect.height) + 1 - base;
-            tents.resize(count * sw, 0.);
-            for (r, tent) in tents.chunks_mut(sw).enumerate() {
-                let y = rect.y + base + r;
-                row.copy_from_slice(
-                    &plane.data()[y * stride + rect.x..y * stride + rect.x + rect.width],
-                );
-                transfer.inverse_chunk(row);
-                for (i, t) in tent.iter_mut().enumerate() {
-                    *t = taps
-                        .iter()
-                        .enumerate()
-                        .map(|(kx, &tx)| tx * row[source(i, kx, rect.width)])
-                        .sum();
-                }
-            }
-            for (j, out) in out.chunks_mut(sw).enumerate() {
-                for (k, &tap) in taps.iter().enumerate() {
-                    let r = source(first + j, k, rect.height) - base;
-                    for (o, t) in out.iter_mut().zip(&tents[r * sw..(r + 1) * sw]) {
-                        *o += tap * t;
+    out.par_chunks_mut(sw * BAND_ROWS)
+        .enumerate()
+        .for_each_init(
+            || (vec![0f32; rect.width], Vec::new()),
+            |(row, tents), (band, out)| {
+                let first = band * BAND_ROWS;
+                let rows = out.len() / sw;
+                // Source rows `base..base + count`, clamped as `source` clamps.
+                let base = (first * scale).saturating_sub(half);
+                let count = source(first + rows - 1, 2 * scale - 1, rect.height) + 1 - base;
+                tents.resize(count * sw, 0.);
+                for (r, tent) in tents.chunks_mut(sw).enumerate() {
+                    let y = rect.y + base + r;
+                    row.copy_from_slice(
+                        &plane.data()[y * stride + rect.x..y * stride + rect.x + rect.width],
+                    );
+                    transfer.inverse_chunk(row);
+                    for (i, t) in tent.iter_mut().enumerate() {
+                        *t = taps
+                            .iter()
+                            .enumerate()
+                            .map(|(kx, &tx)| tx * row[source(i, kx, rect.width)])
+                            .sum();
                     }
                 }
-            }
-        },
-    );
+                for (j, out) in out.chunks_mut(sw).enumerate() {
+                    for (k, &tap) in taps.iter().enumerate() {
+                        let r = source(first + j, k, rect.height) - base;
+                        for (o, t) in out.iter_mut().zip(&tents[r * sw..(r + 1) * sw]) {
+                            *o += tap * t;
+                        }
+                    }
+                }
+            },
+        );
     out
 }
 
@@ -317,10 +322,11 @@ fn tile_boundaries(start: usize, end: usize, target: usize) -> Vec<usize> {
     bounds
 }
 
-/// Each tile's mean analysis colour over sites no channel clips, and the fraction
-/// of its sites that are.
+/// Each tile's mean analysis colour over sites none of `planes` clips, and
+/// the fraction of its sites that are. Planes not listed read as zero.
 fn tile_statistics(
     analysis: &[Vec<f32>; 3],
+    planes: &[usize],
     w: usize,
     xs: &[usize],
     ys: &[usize],
@@ -336,9 +342,10 @@ fn tile_statistics(
             for y in ys[ty]..ys[ty + 1] {
                 for x in xs[tx]..xs[tx + 1] {
                     let i = y * w + x;
-                    let v = [analysis[0][i], analysis[1][i], analysis[2][i]];
-                    if v.iter().all(|&s| s < high) {
-                        sum.iter_mut().zip(v).for_each(|(s, v)| *s += v as f64);
+                    if planes.iter().all(|&p| analysis[p][i] < high) {
+                        for &p in planes {
+                            sum[p] += analysis[p][i] as f64;
+                        }
                         count += 1;
                     }
                 }
@@ -458,21 +465,6 @@ pub fn estimate_from_downsampled(planes: [Vec<f32>; 3], rect: Rect, settings: Se
         plane.par_iter_mut().for_each(|v| *v = toe_log(*v));
         blur5(&plane, w, h)
     });
-    let (xs, ys) = (
-        tile_boundaries(0, w, settings.tile_size),
-        tile_boundaries(0, h, settings.tile_size),
-    );
-    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
-    let (high, low) = (toe_log(CLIP_LEVEL), toe_log(BLACK_LEVEL));
-    let (mut means, coverage) = tile_statistics(&analysis, w, &xs, &ys, high);
-    fill_uncovered(&mut means, &coverage, nx, ny);
-    let offsets: Vec<[f32; 3]> = means
-        .iter()
-        .map(|mean| {
-            let top = mean.iter().copied().fold(f64::MIN, f64::max);
-            mean.map(|m| (top - m) as f32)
-        })
-        .collect();
     let mut model = Model {
         centre: [
             analysis_to_full((w - 1) as f32 / 2., scale),
@@ -481,21 +473,68 @@ pub fn estimate_from_downsampled(planes: [Vec<f32>; 3], rect: Rect, settings: Se
         radius: (rect.width as f32 / 2.).hypot(rect.height as f32 / 2.),
         coeff: [[0.; PARAMS]; 2],
     };
+    let grid = Grid {
+        w,
+        h,
+        scale,
+        origin: [0., 0.],
+        high: toe_log(CLIP_LEVEL),
+        tile_size: settings.tile_size,
+    };
+    fit_planes(&analysis, &[(0, 0), (2, 1)], &grid, &mut model);
+    model
+}
+
+/// How an analysis image maps to the model's coordinates: site `(x, y)` is
+/// at `origin + analysis_to_full((x, y), scale)`; and its clip level and
+/// tile size.
+struct Grid {
+    w: usize,
+    h: usize,
+    scale: usize,
+    origin: [f32; 2],
+    high: f32,
+    tile_size: usize,
+}
+
+/// Measure each `(plane, channel)` of `analysis` against plane 1 over the
+/// grid's tiles and fit `model.coeff[channel]`.
+fn fit_planes(
+    analysis: &[Vec<f32>; 3],
+    channels: &[(usize, usize)],
+    grid: &Grid,
+    model: &mut Model,
+) {
+    let (xs, ys) = (
+        tile_boundaries(0, grid.w, grid.tile_size),
+        tile_boundaries(0, grid.h, grid.tile_size),
+    );
+    let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+    let planes: Vec<usize> = channels.iter().map(|&(p, _)| p).chain([1]).collect();
+    let (mut means, coverage) = tile_statistics(analysis, &planes, grid.w, &xs, &ys, grid.high);
+    fill_uncovered(&mut means, &coverage, nx, ny);
+    let offsets: Vec<[f32; 3]> = means
+        .iter()
+        .map(|mean| {
+            let top = planes.iter().map(|&p| mean[p]).fold(f64::MIN, f64::max);
+            mean.map(|m| (top - m) as f32)
+        })
+        .collect();
     let region = Region {
         xs: &xs,
         ys: &ys,
         offsets: &offsets,
-        low,
-        high,
-        scale,
+        low: toe_log(BLACK_LEVEL),
+        high: grid.high,
+        scale: grid.scale,
+        origin: grid.origin,
     };
-    let sums = accumulate(&analysis, w, &region, &model);
-    drop(analysis);
-    for (channel, coeff) in model.coeff.iter_mut().enumerate() {
+    let sums = accumulate(analysis, grid.w, &region, model, &planes[..channels.len()]);
+    for (k, &(_, channel)) in channels.iter().enumerate() {
         let observations: Vec<Observation> = sums
             .iter()
             .map(|t| {
-                let s = t[channel];
+                let s = t[k];
                 let evidence = s[1];
                 let safe = if evidence > MIN_EVIDENCE {
                     evidence
@@ -504,7 +543,7 @@ pub fn estimate_from_downsampled(planes: [Vec<f32>; 3], rect: Rect, settings: Se
                 };
                 Observation {
                     shift: if evidence > MIN_EVIDENCE {
-                        s[0] / evidence * scale as f64
+                        s[0] / evidence * grid.scale as f64
                     } else {
                         0.
                     },
@@ -513,9 +552,8 @@ pub fn estimate_from_downsampled(planes: [Vec<f32>; 3], rect: Rect, settings: Se
                 }
             })
             .collect();
-        *coeff = fit(&observations);
+        model.coeff[channel] = fit(&observations);
     }
-    model
 }
 
 struct Region<'a> {
@@ -525,11 +563,19 @@ struct Region<'a> {
     low: f32,
     high: f32,
     scale: usize,
+    origin: [f32; 2],
 }
 
-/// The per-site sums of each tile. Rows run in parallel, each with its own
-/// three rows of level-corrected differences per channel.
-fn accumulate(analysis: &[Vec<f32>; 3], w: usize, region: &Region, model: &Model) -> Vec<TileSums> {
+/// The per-site sums of each tile for each of `planes` against plane 1. Rows
+/// run in parallel, each with its own three rows of level-corrected
+/// differences per plane.
+fn accumulate(
+    analysis: &[Vec<f32>; 3],
+    w: usize,
+    region: &Region,
+    model: &Model,
+    planes: &[usize],
+) -> Vec<TileSums> {
     let Region { xs, ys, .. } = *region;
     let h = analysis[0].len() / w;
     let nx = xs.len() - 1;
@@ -558,7 +604,7 @@ fn accumulate(analysis: &[Vec<f32>; 3], w: usize, region: &Region, model: &Model
             |(mut totals, mut diff), y| {
                 let rows = [y.saturating_sub(1), y, (y + 1).min(h - 1)];
                 // Three rows of Δ per channel, for the 3x3 smoothing.
-                for (k, plane) in [0usize, 2].into_iter().enumerate() {
+                for (k, &plane) in planes.iter().enumerate() {
                     for (r, &yy) in rows.iter().enumerate() {
                         let row = &mut diff[(k * 3 + r) * w..(k * 3 + r + 1) * w];
                         for (x, d) in row.iter_mut().enumerate() {
@@ -568,12 +614,12 @@ fn accumulate(analysis: &[Vec<f32>; 3], w: usize, region: &Region, model: &Model
                 }
                 for (x, &tile_x) in tile_of_x.iter().enumerate() {
                     let (basis, unit) = model.basis(
-                        analysis_to_full(x as f32, region.scale),
-                        analysis_to_full(y as f32, region.scale),
+                        region.origin[0] + analysis_to_full(x as f32, region.scale),
+                        region.origin[1] + analysis_to_full(y as f32, region.scale),
                     );
                     let tile = tile_of_y[y] * nx + tile_x;
                     let cols = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
-                    for (k, plane) in [0usize, 2].into_iter().enumerate() {
+                    for (k, &plane) in planes.iter().enumerate() {
                         let g = value(1, x, y);
                         let c = value(plane, x, y);
                         if !((region.low..=region.high).contains(&g)
@@ -802,7 +848,9 @@ fn low_band(plane: &Plane, rect: Rect, transfer: &dyn DemosaicTransfer) -> Vec<f
             // written; rows above y are already written, rows below are
             // still unblurred.
             let mut ring: Vec<Vec<f32>> = (0..5usize)
-                .map(|k| fetch(rows, &halo, span, (first + k).saturating_sub(2).min(h - 1)).to_vec())
+                .map(|k| {
+                    fetch(rows, &halo, span, (first + k).saturating_sub(2).min(h - 1)).to_vec()
+                })
                 .collect();
             for y in first..end {
                 let out = &mut rows[(y - first) * w..(y - first + 1) * w];
@@ -1221,7 +1269,8 @@ mod tests {
                 .map(|t| t as f32 / (scale * (scale + 1)) as f32)
                 .collect();
             let half = scale / 2;
-            let source = |p: usize, k: usize, n: usize| (p * scale + k).saturating_sub(half).min(n - 1);
+            let source =
+                |p: usize, k: usize, n: usize| (p * scale + k).saturating_sub(half).min(n - 1);
             let mut worst = 0f32;
             for j in 0..sh {
                 for i in 0..sw {

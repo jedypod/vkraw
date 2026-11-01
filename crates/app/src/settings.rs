@@ -607,7 +607,7 @@ impl Settings {
                 vkraw_core::backend::widen(self.hot_pixel_threshold).to_string(),
             );
         }
-        let lateral_ca = if self.lateral_ca && cfa.is_none() {
+        let lateral_ca = if self.lateral_ca && cfa != Some(CfaMode::Raw) {
             let s = vkraw_core::lateral_ca::Settings::default();
             record("lateral-ca", s.describe());
             Some(s)

@@ -160,6 +160,19 @@ impl DevelopOptions {
         }
         Ok(options)
     }
+    /// Lateral CA correction of a `kind` frame on its mosaic, before
+    /// demosaicing: Bayer frames, whose red and blue sites form regular
+    /// lattices. A raw CFA export skips it like every repair.
+    pub fn lateral_ca_on_mosaic(&self, kind: CfaKind) -> Option<crate::lateral_ca::Settings> {
+        self.lateral_ca
+            .filter(|_| kind == CfaKind::Bayer && self.cfa != Some(CfaMode::Raw))
+    }
+    /// Lateral CA correction of a `kind` frame after demosaicing: X-Trans
+    /// frames, which have no regular red or blue lattice.
+    pub fn lateral_ca_demosaiced(&self, kind: CfaKind) -> Option<crate::lateral_ca::Settings> {
+        self.lateral_ca
+            .filter(|_| kind == CfaKind::XTrans && self.cfa.is_none())
+    }
     /// Why a `kind` frame develops with another demosaic algorithm than the
     /// configured one: X-Trans frames run [`algorithms::xtrans`], an X-Trans
     /// form of DMOD or half size. Previews report it; exports do not.
@@ -290,12 +303,30 @@ pub(crate) fn prepare_sensor(
             }?;
         }
     }
+    if let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) {
+        // The whole active area, so the model is centred on the sensor and
+        // a crop takes a subset of one correction.
+        let area = frame.active_area;
+        let correct =
+            || crate::lateral_ca::mosaic::correct(&frame.mosaic, area, frame.clipping, settings);
+        let corrected = match cpu_pool {
+            Some(pool) => pool.install(correct),
+            None => correct(),
+        }?;
+        if let Some((plane, _)) = corrected {
+            frame.mosaic.plane = plane;
+        }
+    }
     Ok(())
 }
 
-fn lateral_ca_metadata(metadata: &mut Metadata, options: &DevelopOptions) {
-    let value = match options.lateral_ca {
-        Some(s) if options.cfa.is_none() => s.describe(),
+fn lateral_ca_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: CfaKind) {
+    let value = match (
+        options.lateral_ca_on_mosaic(kind),
+        options.lateral_ca_demosaiced(kind),
+    ) {
+        (Some(s), _) => format!("mosaic; {}", s.describe()),
+        (_, Some(s)) => format!("demosaiced; {}", s.describe()),
         _ => "off".into(),
     };
     metadata.insert("lateral-ca".into(), value);
@@ -575,12 +606,13 @@ pub(crate) fn develop_reconstructed(
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
     let downsample = options.algorithm.descriptor().downsample;
-    let correction = options
-        .lateral_ca
-        .map(|settings| crate::lateral_ca::Correction {
-            area: downsampled(crop, downsample),
-            settings,
-        });
+    let correction =
+        options
+            .lateral_ca_demosaiced(kind)
+            .map(|settings| crate::lateral_ca::Correction {
+                area: downsampled(crop, downsample),
+                settings,
+            });
     let lateral_ca = |rgb: RgbImage<Interpolation>| match correction {
         Some(c) => crate::lateral_ca::correct(rgb, options.transfer(), c.area, c.settings),
         None => Ok(rgb),
@@ -589,7 +621,7 @@ pub(crate) fn develop_reconstructed(
     // its sharpen term when it is on: the lowpass settles the Bayer grid
     // before the analysis, and sharpening follows the resampling.
     let filtered = |rgb: RgbImage<Interpolation>| -> Result<RgbImage<Interpolation>> {
-        match (options.algorithm.post_filter(), options.lateral_ca) {
+        match (options.algorithm.post_filter(), correction) {
             (Some(filter), Some(_)) => {
                 let (lowpass, sharpen) = filter.split();
                 let rgb = lateral_ca(lowpass.apply_rgb(rgb))?;
@@ -647,7 +679,7 @@ pub(crate) fn develop_reconstructed(
                 keep(&rgb);
                 filtered(rgb)?
             }
-            _ if options.lateral_ca.is_some() => {
+            _ if correction.is_some() => {
                 let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
                 filtered(backend.demosaic(unfiltered.as_ref(), &encoded)?)?
             }
@@ -678,7 +710,7 @@ pub(crate) fn develop_reconstructed(
         options.highlight.name().into()
     };
     hot_pixel_metadata(&mut metadata, options, kind);
-    lateral_ca_metadata(&mut metadata, options);
+    lateral_ca_metadata(&mut metadata, options, kind);
     metadata.extend(options.highlight.metadata());
     metadata.extend(cfa_highlights.into_iter().flatten());
     if let Some(analysis) = highlights.analysis {
@@ -860,7 +892,7 @@ fn develop_cfa(
     }
     let mut metadata = frame.metadata.exif;
     hot_pixel_metadata(&mut metadata, options, kind);
-    lateral_ca_metadata(&mut metadata, options);
+    lateral_ca_metadata(&mut metadata, options, kind);
     if let Some(native) = &native {
         camera_metadata(&mut metadata, native);
     }

@@ -526,14 +526,25 @@ fn host_bytes(
     let frame_buffers = output.frame_buffers(size)?;
     let phases = || -> Option<[usize; 6]> {
         let pixels = |bytes: usize| size.pixels().checked_mul(bytes);
-        // The CPU prepass holds its input and output planes. It runs after
-        // decoding, before clipping, under the same frame reservation.
-        let prepass =
-            if options.hot_pixels.is_some() && options.cfa != Some(crate::develop::CfaMode::Raw) {
-                crate::hot_pixels::BYTES_PER_PIXEL
-            } else {
-                0
-            };
+        // The CPU prepasses each hold their input and output planes, one
+        // after the other. They run after decoding, before clipping, under
+        // the same frame reservation.
+        let repairs = options.cfa != Some(crate::develop::CfaMode::Raw);
+        let prepass = [
+            (
+                options.hot_pixels.is_some(),
+                crate::hot_pixels::BYTES_PER_PIXEL,
+            ),
+            (
+                options.lateral_ca.is_some(),
+                crate::lateral_ca::mosaic::BYTES_PER_PIXEL,
+            ),
+        ]
+        .into_iter()
+        .filter(|&(on, _)| on && repairs)
+        .map(|(_, bytes)| bytes)
+        .max()
+        .unwrap_or(0);
         let prepass = pixels(prepass)?;
         let decode = pixels(DECODER_BYTES_PER_PIXEL + 4)?
             .checked_add(file_bytes.checked_mul(2)?)?
