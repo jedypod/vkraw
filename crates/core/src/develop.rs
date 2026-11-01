@@ -327,15 +327,52 @@ pub(crate) fn prepare_sensor(
 /// inconsistent values, resampling reconstructed data is harmless, and the
 /// alignment measured is the same either way. The solve comes from the
 /// options' source or is measured here, and is kept for the metadata.
-fn correct_mosaic(frame: &mut RawFrame, options: &DevelopOptions) -> Result<()> {
+///
+/// When `backend` corrects the mosaic itself in its demosaic submit, only
+/// the solve is resolved here and the correction is returned for it: the
+/// host's resampling and its plane copy are most of the stage's cost once
+/// nothing is measured.
+fn correct_mosaic(
+    frame: &mut RawFrame,
+    options: &DevelopOptions,
+    backend: Option<&dyn ComputeBackend>,
+) -> Result<Option<crate::lateral_ca::mosaic::MosaicCorrection>> {
     let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) else {
-        return Ok(());
+        return Ok(None);
     };
+    let on_device = options.cfa.is_none()
+        && backend.is_some_and(|backend| {
+            backend
+                .mosaic_lateral_ca_bytes(
+                    frame.mosaic.size(),
+                    options.algorithm.as_ref(),
+                    options.transfer(),
+                )
+                .is_some()
+        });
     // The whole active area, so the model is centred on the sensor and a
     // crop takes a subset of one correction.
+    let area = frame.active_area;
+    if on_device {
+        let solve = crate::lateral_ca::mosaic::resolve(
+            &frame.mosaic,
+            area,
+            frame.clipping,
+            settings,
+            &options.lateral_ca_source,
+        )?;
+        frame.lateral_ca = solve.clone();
+        return Ok(
+            solve.map(|solve| crate::lateral_ca::mosaic::MosaicCorrection {
+                area,
+                solve,
+                mirrored: options.crop != CropMode::Full,
+            }),
+        );
+    }
     if let Some((plane, solve)) = crate::lateral_ca::mosaic::correct(
         &frame.mosaic,
-        frame.active_area,
+        area,
         frame.clipping,
         settings,
         &options.lateral_ca_source,
@@ -343,7 +380,7 @@ fn correct_mosaic(frame: &mut RawFrame, options: &DevelopOptions) -> Result<()> 
         frame.mosaic.plane = plane;
         frame.lateral_ca = Some(solve);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The correction's stage, mode and settings, and the solve it applied.
@@ -442,6 +479,8 @@ pub(crate) fn develop_prepared(
 pub(crate) struct Reconstructed {
     highlights: PreparedHighlights,
     cfa_metadata: Option<Vec<(String, String)>>,
+    /// The mosaic's lateral CA correction when it was left to the backend.
+    mosaic_lateral_ca: Option<crate::lateral_ca::mosaic::MosaicCorrection>,
     /// Clipping analysis and the CFA stage.
     time: Duration,
 }
@@ -491,10 +530,12 @@ pub(crate) fn reconstruct_highlights(
 ) -> Result<Reconstructed> {
     let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
     if options.cfa.is_some() {
-        correct_mosaic(frame, options)?;
+        // CFA exports write the mosaic itself, so the host corrects it.
+        correct_mosaic(frame, options, None)?;
         return Ok(Reconstructed {
             highlights,
             cfa_metadata: None,
+            mosaic_lateral_ca: None,
             time: Duration::ZERO,
         });
     }
@@ -517,7 +558,7 @@ pub(crate) fn reconstruct_highlights(
         color.gains,
         backend,
     )?;
-    correct_mosaic(frame, options)?;
+    let mosaic_lateral_ca = correct_mosaic(frame, options, Some(backend))?;
     let time = start.elapsed() + highlights.time;
     if options.crop != CropMode::Full {
         // The masked border is discarded; keep it out of the interpolation.
@@ -526,6 +567,7 @@ pub(crate) fn reconstruct_highlights(
     Ok(Reconstructed {
         highlights,
         cfa_metadata,
+        mosaic_lateral_ca,
         time,
     })
 }
@@ -562,10 +604,12 @@ pub(crate) fn solve_highlights(
     }))
 }
 
-/// The rest of [`reconstruct_highlights`] after [`solve_highlights`].
+/// The rest of [`reconstruct_highlights`] after [`solve_highlights`];
+/// `backend` is the one the frame will develop on.
 pub(crate) fn finish_highlights(
     frame: &mut RawFrame,
     options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
     solved: Solved,
 ) -> Result<Reconstructed> {
     let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
@@ -582,7 +626,7 @@ pub(crate) fn finish_highlights(
         color.gains,
         &solved.repair,
     )?;
-    correct_mosaic(frame, options)?;
+    let mosaic_lateral_ca = correct_mosaic(frame, options, Some(backend))?;
     let time = start.elapsed() + solved.time;
     if options.crop != CropMode::Full {
         // The masked border is discarded; keep it out of the interpolation.
@@ -591,6 +635,7 @@ pub(crate) fn finish_highlights(
     Ok(Reconstructed {
         highlights: solved.highlights,
         cfa_metadata,
+        mosaic_lateral_ca,
         time,
     })
 }
@@ -606,7 +651,7 @@ pub(crate) enum HostDemosaic<'a> {
 /// Demosaic and colour, or the CFA export, of a frame whose highlight stage
 /// has run ([`reconstruct_highlights`]). Exports pass no `host`.
 pub(crate) fn develop_reconstructed(
-    frame: RawFrame,
+    mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     sample_type: ExrSampleType,
@@ -625,6 +670,7 @@ pub(crate) fn develop_reconstructed(
     let Reconstructed {
         highlights,
         cfa_metadata: cfa_highlights,
+        mosaic_lateral_ca,
         time: bayer_highlight_time,
     } = reconstructed;
     if let Some(mode) = options.cfa {
@@ -706,21 +752,43 @@ pub(crate) fn develop_reconstructed(
         let start = Instant::now();
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
-    } else if let Some(developed) = match &correction {
-        None => backend.try_develop(
-            options.algorithm.as_ref(),
-            &frame.mosaic,
-            options.transfer(),
-            &pixel_color,
-            sample_type,
-        )?,
-        Some(correction) => backend.try_develop_lateral_ca(
+    } else if let Some(developed) = match (&correction, &mosaic_lateral_ca) {
+        (Some(correction), _) => backend.try_develop_lateral_ca(
             options.algorithm.as_ref(),
             &frame.mosaic,
             options.transfer(),
             &pixel_color,
             sample_type,
             correction.clone(),
+        )?,
+        (None, Some(mosaic)) => match backend.try_develop_mosaic_lateral_ca(
+            options.algorithm.as_ref(),
+            &frame.mosaic,
+            options.transfer(),
+            &pixel_color,
+            sample_type,
+            mosaic,
+        )? {
+            Some(developed) => Some(developed),
+            // Declined after all (out of device memory, or the device was
+            // lost): correct here, then take the ordinary routes.
+            None => {
+                mosaic.apply(&mut frame.mosaic)?;
+                backend.try_develop(
+                    options.algorithm.as_ref(),
+                    &frame.mosaic,
+                    options.transfer(),
+                    &pixel_color,
+                    sample_type,
+                )?
+            }
+        },
+        (None, None) => backend.try_develop(
+            options.algorithm.as_ref(),
+            &frame.mosaic,
+            options.transfer(),
+            &pixel_color,
+            sample_type,
         )?,
     } {
         drop(frame.mosaic);
@@ -1493,6 +1561,7 @@ fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image::CfaImage;
 
     #[test]
     fn conformed_crops_trim_at_most_one_photosite_per_edge() {
@@ -1539,5 +1608,120 @@ mod tests {
         assert!(
             conform_crop(tiny, BayerPattern::Rggb, Orientation(1), BayerPattern::Bggr).is_err()
         );
+    }
+
+    /// The host backend, claiming the mosaic lateral CA correction in the
+    /// highlight stage and declining it when the frame develops.
+    struct Declining(std::sync::atomic::AtomicUsize);
+    impl ComputeBackend for Declining {
+        fn try_develop_mosaic_lateral_ca(
+            &self,
+            _: &dyn crate::backend::DemosaicAlgorithm,
+            _: &CfaImage<Linear>,
+            _: &dyn transfer::DemosaicTransfer,
+            _: &crate::color::processing::PixelColor,
+            _: ExrSampleType,
+            _: &crate::lateral_ca::mosaic::MosaicCorrection,
+        ) -> Result<Option<Developed>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(None)
+        }
+        fn mosaic_lateral_ca_bytes(
+            &self,
+            _: Size,
+            _: &dyn crate::backend::DemosaicAlgorithm,
+            _: &dyn transfer::DemosaicTransfer,
+        ) -> Option<usize> {
+            Some(0)
+        }
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+        fn supports(&self, algorithm: &dyn crate::backend::DemosaicAlgorithm) -> bool {
+            crate::backend::CpuBackend.supports(algorithm)
+        }
+        fn working_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        ) -> Result<usize> {
+            crate::backend::CpuBackend.working_bytes(size, algorithm)
+        }
+        fn demosaic(
+            &self,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+            input: &CfaImage<Interpolation>,
+        ) -> Result<RgbImage<Interpolation>> {
+            crate::backend::CpuBackend.demosaic(algorithm, input)
+        }
+    }
+
+    #[test]
+    fn a_declined_mosaic_correction_is_applied_on_the_host() {
+        let size = Size::new(320, 240).unwrap();
+        // Mirrored about an inset active area, as a cropped output is.
+        let active = Rect {
+            x: 5,
+            y: 4,
+            width: 308,
+            height: 229,
+        };
+        let frame = || RawFrame {
+            mosaic: CfaImage::new(
+                Plane::from_fn(size, |x, y| {
+                    let (x, y) = (x as f32, y as f32);
+                    0.4 + 0.2 * ((x / 7.3).sin() * (y / 5.1).sin())
+                        + 0.1 * ((x / 23. + y / 31.).sin() * 6.).tanh()
+                }),
+                BayerPattern::Rggb,
+            )
+            .unwrap(),
+            crop: active,
+            active_area: active,
+            source_orientation: Orientation(1),
+            applied_orientation: Orientation(1),
+            clipping: [1.; 3],
+            white_level: 1.,
+            lateral_ca: None,
+            metadata: Default::default(),
+        };
+        let solve = crate::lateral_ca::Solve::from_numbers(&[
+            -2e-3, 1e-3, 0., 1e-3, 0., 2e-3, 0., -1e-3, 0., 1e-3,
+        ])
+        .unwrap();
+        let options = DevelopOptions {
+            white_balance: WhiteBalance::None,
+            highlight: std::sync::Arc::new(highlight::OFF),
+            lateral_ca: Some(Default::default()),
+            lateral_ca_source: crate::lateral_ca::Source::Fixed(solve),
+            ..Default::default()
+        };
+        let declining = Declining(Default::default());
+        let declined = develop(frame(), &options, &declining).unwrap();
+        let host = develop(frame(), &options, &crate::backend::CpuBackend).unwrap();
+        assert_eq!(declining.0.into_inner(), 1);
+        let (DevelopedPixels::Rgb(a), DevelopedPixels::Rgb(b)) = (&declined.pixels, &host.pixels)
+        else {
+            panic!("float output")
+        };
+        assert!(
+            a.planes()
+                .iter()
+                .zip(b.planes())
+                .all(|(a, b)| a.data() == b.data())
+        );
+        let uncorrected = develop(
+            frame(),
+            &DevelopOptions {
+                lateral_ca: None,
+                ..options.clone()
+            },
+            &crate::backend::CpuBackend,
+        )
+        .unwrap();
+        let DevelopedPixels::Rgb(c) = &uncorrected.pixels else {
+            panic!("float output")
+        };
+        assert_ne!(a.planes()[0].data(), c.planes()[0].data());
     }
 }

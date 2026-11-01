@@ -253,6 +253,49 @@ impl ComputeBackend for AutoBackend {
         self.device_for(algorithm)
             .and_then(|gpu| gpu.lateral_ca_bytes(size, algorithm, curve))
     }
+    /// The whole frame on the device; a frame that runs out of memory there
+    /// returns None, and the caller corrects the mosaic on the host before
+    /// the ordinary routes, which can still tile it on the device.
+    fn try_develop_mosaic_lateral_ca(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: &vkraw_core::lateral_ca::mosaic::MosaicCorrection,
+    ) -> Result<Option<Developed>> {
+        if !self.supports_transfer(algorithm, curve) {
+            return Ok(None);
+        }
+        self.run_plans(
+            algorithm,
+            input.size(),
+            Some(curve),
+            "lateral CA",
+            |gpu, step| match step {
+                Step::Device => gpu.try_develop_mosaic_lateral_ca(
+                    algorithm,
+                    input,
+                    curve,
+                    color,
+                    sample_type,
+                    correction,
+                ),
+                Step::DeviceTiles(_) => Ok(None),
+            },
+            || Ok(None),
+        )
+    }
+    fn mosaic_lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+    ) -> Option<usize> {
+        self.device_for(algorithm)
+            .and_then(|gpu| gpu.mosaic_lateral_ca_bytes(size, algorithm, curve))
+    }
     fn name(&self) -> &'static str {
         if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
             "gpu"

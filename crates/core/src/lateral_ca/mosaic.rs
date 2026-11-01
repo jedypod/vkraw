@@ -27,15 +27,20 @@
 //! what it rebuilds, while resampling reconstructed data is harmless, and
 //! the solve measured is the same either way. X-Trans mosaics have no
 //! regular red or blue lattice and keep the post-demosaic correction.
+//!
+//! Measuring ([`resolve`]) and resampling ([`warp`]) are apart so that a
+//! backend that demosaics on a device can resample there, at the front of
+//! its demosaic submit, from the same model and lattices
+//! ([`MosaicCorrection`]); [`correct`] runs both here.
 use super::{
     CLIP_LEVEL, Grid, MIN_SIDE, Model, PARAMS, Settings, Solve, Source, Warp, blur5, fit_planes,
     lanczos_table, toe_log,
 };
 use crate::{
-    image::{CfaImage, Linear, Plane, Rect},
+    image::{BayerPattern, CfaImage, Linear, Plane, Rect},
     transfer::{self, DemosaicTransfer},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 
 /// Peak bytes per sensor site of the pass: the output plane beside the
@@ -47,16 +52,15 @@ pub(crate) const BYTES_PER_PIXEL: usize = 8;
 /// centre and radius the model is about.
 struct Frame<'a> {
     mosaic: &'a CfaImage<Linear>,
-    pattern: crate::image::BayerPattern,
+    pattern: BayerPattern,
     area: Rect,
-    clipping: [f32; 3],
     centre: [f32; 2],
     radius: f32,
 }
 
 impl<'a> Frame<'a> {
     /// None when the mosaic is not Bayer or `area` is too small to measure.
-    fn new(mosaic: &'a CfaImage<Linear>, area: Rect, clipping: [f32; 3]) -> Result<Option<Self>> {
+    fn new(mosaic: &'a CfaImage<Linear>, area: Rect) -> Result<Option<Self>> {
         let Some(pattern) = mosaic.pattern.bayer() else {
             return Ok(None);
         };
@@ -64,16 +68,13 @@ impl<'a> Frame<'a> {
         if area.width < 2 * MIN_SIDE || area.height < 2 * MIN_SIDE {
             return Ok(None);
         }
+        let (centre, radius) = centre_and_radius(area);
         Ok(Some(Self {
             mosaic,
             pattern,
             area,
-            clipping,
-            centre: [
-                area.x as f32 + (area.width - 1) as f32 / 2.,
-                area.y as f32 + (area.height - 1) as f32 / 2.,
-            ],
-            radius: (area.width as f32 / 2.).hypot(area.height as f32 / 2.),
+            centre,
+            radius,
         }))
     }
 
@@ -88,20 +89,20 @@ impl<'a> Frame<'a> {
         Some((lattice, plane, green))
     }
 
-    fn measure(&self, settings: Settings) -> Solve {
+    fn measure(&self, clipping: [f32; 3], settings: Settings) -> Solve {
         let mut model = Model {
             centre: self.centre,
             radius: self.radius,
             coeff: [[0.; PARAMS]; 2],
         };
         let clip = |c: usize| {
-            if self.clipping[c].is_finite() {
-                self.clipping[c]
+            if clipping[c].is_finite() {
+                clipping[c]
             } else {
                 1.
             }
         };
-        for (colour, channel) in [(0usize, 0usize), (2, 1)] {
+        for (colour, channel) in CHANNELS {
             let Some((lattice, plane, green)) = self.lattice(colour) else {
                 continue;
             };
@@ -120,6 +121,67 @@ impl<'a> Frame<'a> {
         }
         Solve::from_model(&model)
     }
+
+    /// The red and blue sites of the area resampled by `solve`.
+    fn warp(&self, solve: &Solve) -> Result<Plane> {
+        let model = solve.model(self.centre, self.radius);
+        let size = self.mosaic.size();
+        let mut out = self.mosaic.samples().to_vec();
+        let table = lanczos_table();
+        for (colour, channel) in CHANNELS {
+            let Some((lattice, plane, _)) = self.lattice(colour) else {
+                continue;
+            };
+            let mut encoded = plane;
+            transfer::LOG.forward(&mut encoded);
+            let warp = Warp {
+                low: &encoded,
+                w: lattice.w,
+                h: lattice.h,
+                model: &model,
+                channel,
+                table: &table,
+            };
+            let stride = size.width;
+            out.par_chunks_mut(2 * stride)
+                .skip(lattice.y0 / 2)
+                .take(lattice.h)
+                .enumerate()
+                .for_each_init(
+                    || vec![0f32; lattice.w],
+                    |row, (j, rows)| {
+                        let y = lattice.y0 + 2 * j;
+                        for (i, v) in row.iter_mut().enumerate() {
+                            let x = lattice.x0 + 2 * i;
+                            let [dx, dy] = model.shift(channel, x as f32, y as f32);
+                            let sx = (i as f32 + dx / 2.).clamp(0., (lattice.w - 1) as f32);
+                            let sy = (j as f32 + dy / 2.).clamp(0., (lattice.h - 1) as f32);
+                            *v = warp.sample(sx, sy);
+                        }
+                        transfer::LOG.inverse_chunk(row);
+                        let line = &mut rows[(y % 2) * stride..(y % 2 + 1) * stride];
+                        for (i, &v) in row.iter().enumerate() {
+                            line[lattice.x0 + 2 * i] = v;
+                        }
+                    },
+                );
+        }
+        Plane::new(size, out)
+    }
+}
+
+/// Red and blue: the mosaic colour and the model channel of each.
+const CHANNELS: [(usize, usize); 2] = [(0, 0), (2, 1)];
+
+/// The sensor centre and half diagonal of `area`, which a solve is about.
+fn centre_and_radius(area: Rect) -> ([f32; 2], f32) {
+    (
+        [
+            area.x as f32 + (area.width - 1) as f32 / 2.,
+            area.y as f32 + (area.height - 1) as f32 / 2.,
+        ],
+        (area.width as f32 / 2.).hypot(area.height as f32 / 2.),
+    )
 }
 
 /// The solve of `area` of a Bayer mosaic, measured; None when it is not
@@ -131,7 +193,30 @@ pub fn solve(
     settings: Settings,
 ) -> Result<Option<Solve>> {
     settings.validate()?;
-    Ok(Frame::new(mosaic, area, clipping)?.map(|frame| frame.measure(settings)))
+    Ok(Frame::new(mosaic, area)?.map(|frame| frame.measure(clipping, settings)))
+}
+
+/// The source's solve for `area`, measured here when the source has none:
+/// what [`correct`] applies, for a caller that leaves the [`warp`] to a
+/// device. None when the mosaic is not Bayer or `area` is too small.
+pub fn resolve(
+    mosaic: &CfaImage<Linear>,
+    area: Rect,
+    clipping: [f32; 3],
+    settings: Settings,
+    source: &Source,
+) -> Result<Option<Solve>> {
+    settings.validate()?;
+    Ok(Frame::new(mosaic, area)?.map(|frame| source.solve(|| frame.measure(clipping, settings))))
+}
+
+/// The red and blue sites of `area` resampled onto green by `solve`; every
+/// other site as it was. Fails when the mosaic is not Bayer or `area` is too
+/// small to correct, which [`resolve`] reports as None.
+pub fn warp(mosaic: &CfaImage<Linear>, area: Rect, solve: &Solve) -> Result<Plane> {
+    let frame = Frame::new(mosaic, area)?
+        .context("lateral CA correction needs a Bayer mosaic of at least 64x64 sites")?;
+    frame.warp(solve)
 }
 
 /// The red and blue sites of `area` resampled onto green by the source's
@@ -144,67 +229,74 @@ pub fn correct(
     settings: Settings,
     source: &Source,
 ) -> Result<Option<(Plane, Solve)>> {
-    settings.validate()?;
-    let Some(frame) = Frame::new(mosaic, area, clipping)? else {
+    let Some(solve) = resolve(mosaic, area, clipping, settings, source)? else {
         return Ok(None);
     };
-    let solve = source.solve(|| frame.measure(settings));
-    let model = solve.model(frame.centre, frame.radius);
-    let size = mosaic.size();
-    let mut out = mosaic.samples().to_vec();
-    let table = lanczos_table();
-    for (colour, channel) in [(0usize, 0usize), (2, 1)] {
-        let Some((lattice, plane, _)) = frame.lattice(colour) else {
-            continue;
-        };
-        let mut encoded = plane;
-        transfer::LOG.forward(&mut encoded);
-        let warp = Warp {
-            low: &encoded,
-            w: lattice.w,
-            h: lattice.h,
-            model: &model,
-            channel,
-            table: &table,
-        };
-        let stride = size.width;
-        out.par_chunks_mut(2 * stride)
-            .skip(lattice.y0 / 2)
-            .take(lattice.h)
-            .enumerate()
-            .for_each_init(
-                || vec![0f32; lattice.w],
-                |row, (j, rows)| {
-                    let y = lattice.y0 + 2 * j;
-                    for (i, v) in row.iter_mut().enumerate() {
-                        let x = lattice.x0 + 2 * i;
-                        let [dx, dy] = model.shift(channel, x as f32, y as f32);
-                        let sx = (i as f32 + dx / 2.).clamp(0., (lattice.w - 1) as f32);
-                        let sy = (j as f32 + dy / 2.).clamp(0., (lattice.h - 1) as f32);
-                        *v = warp.sample(sx, sy);
-                    }
-                    transfer::LOG.inverse_chunk(row);
-                    let line = &mut rows[(y % 2) * stride..(y % 2 + 1) * stride];
-                    for (i, &v) in row.iter().enumerate() {
-                        line[lattice.x0 + 2 * i] = v;
-                    }
-                },
-            );
+    Ok(Some((warp(mosaic, area, &solve)?, solve)))
+}
+
+/// A frame's correction left for its demosaic backend to apply, which a
+/// device does in the submit that demosaics: the area resampled (the active
+/// area, whose centre the model is about) and the solve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MosaicCorrection {
+    pub area: Rect,
+    pub solve: Solve,
+    /// Whether the sites outside `area` mirror those inside it. A cropped
+    /// output's border is mirrored at the end of the highlight stage, after
+    /// the host would have corrected the mosaic, so it holds uncorrected
+    /// copies that the correction must replace with corrected ones.
+    pub mirrored: bool,
+}
+
+impl MosaicCorrection {
+    /// The model in sensor pixels of the full mosaic, about the area's
+    /// centre, exactly as [`warp`] applies it.
+    pub fn model(&self) -> Model {
+        let (centre, radius) = centre_and_radius(self.area);
+        self.solve.model(centre, radius)
     }
-    Ok(Some((Plane::new(size, out)?, solve)))
+
+    /// The red and blue lattices of the area in a `pattern` mosaic.
+    pub fn lattices(&self, pattern: BayerPattern) -> [Lattice; 2] {
+        CHANNELS.map(|(colour, _)| Lattice::new(pattern, colour, self.area))
+    }
+
+    /// The column each column of `mosaic` copies and the row each row
+    /// copies: the mirror's source outside the area when it is mirrored,
+    /// itself everywhere else. A site's corrected value is the corrected
+    /// value of the site it copies.
+    pub fn folds(&self, mosaic: &CfaImage<Linear>) -> [Vec<usize>; 2] {
+        let size = mosaic.size();
+        self.mirrored
+            .then(|| mosaic.mirror_folds(self.area))
+            .flatten()
+            .unwrap_or_else(|| [(0..size.width).collect(), (0..size.height).collect()])
+    }
+
+    /// The correction on the host, for a frame its backend declined to
+    /// correct: the warp, then the mirror again.
+    pub fn apply(&self, mosaic: &mut CfaImage<Linear>) -> Result<()> {
+        mosaic.plane = warp(mosaic, self.area, &self.solve)?;
+        if self.mirrored {
+            mosaic.mirror_outside(self.area);
+        }
+        Ok(())
+    }
 }
 
 /// A channel's sites within an area: the first site `(x0, y0)` and the
 /// count along each axis, every second sensor site from there.
-struct Lattice {
-    x0: usize,
-    y0: usize,
-    w: usize,
-    h: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lattice {
+    pub x0: usize,
+    pub y0: usize,
+    pub w: usize,
+    pub h: usize,
 }
 
 impl Lattice {
-    fn new(pattern: crate::image::BayerPattern, colour: usize, area: Rect) -> Self {
+    pub fn new(pattern: BayerPattern, colour: usize, area: Rect) -> Self {
         let (px, py) = (0..2)
             .flat_map(|y| (0..2).map(move |x| (x, y)))
             .find(|&(x, y)| pattern.channel(x, y) == colour)
@@ -263,7 +355,7 @@ fn encode(plane: &[f32], grid: &Grid) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{BayerPattern, Size};
+    use crate::image::Size;
 
     const W: usize = 1600;
     const H: usize = 1200;

@@ -315,6 +315,34 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Option<usize> {
         None
     }
+    /// [`Self::try_develop`] of a Bayer mosaic whose lateral CA correction
+    /// ([`crate::lateral_ca::mosaic::warp`]) is still to be applied, which
+    /// this backend applies before demosaicing. None leaves the correction
+    /// to the host, which then applies it and calls [`Self::try_develop`].
+    fn try_develop_mosaic_lateral_ca(
+        &self,
+        _: &dyn DemosaicAlgorithm,
+        _: &CfaImage<Linear>,
+        _: &dyn crate::transfer::DemosaicTransfer,
+        _: &crate::color::processing::PixelColor,
+        _: crate::encoding::ExrSampleType,
+        _: &crate::lateral_ca::mosaic::MosaicCorrection,
+    ) -> Result<Option<Developed>> {
+        Ok(None)
+    }
+    /// Workspace [`Self::try_develop_mosaic_lateral_ca`] needs beyond
+    /// [`Self::transfer_working_bytes`] for a whole Bayer frame of `size`,
+    /// or None when this backend would not correct it, so the highlight
+    /// stage corrects the mosaic on the host instead. A frame that does not
+    /// fit whole is declined here, so the decision is made once, up front.
+    fn mosaic_lateral_ca_bytes(
+        &self,
+        _: Size,
+        _: &dyn DemosaicAlgorithm,
+        _: &dyn crate::transfer::DemosaicTransfer,
+    ) -> Option<usize> {
+        None
+    }
     fn name(&self) -> &'static str;
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool;
     /// Working set of the route [`Self::demosaic`] takes, including any

@@ -2,8 +2,7 @@
 // log domain: the low band of the analysis rectangle (a sigma-1 binomial,
 // rows then columns, edges repeated), then each site of the area keeps its
 // high band and reads the low band at its position plus the model's shift
-// with tabulated Lanczos-3 taps. Products round before each sum, as on the
-// host, so the source positions and phases agree with it.
+// with tabulated Lanczos-3 taps (lateral_ca_model.wgsl).
 struct Params {
     width:u32, height:u32,
     rect_x:u32, rect_y:u32, rect_w:u32, rect_h:u32,
@@ -20,8 +19,7 @@ struct Params {
 @group(0) @binding(3) var<uniform> params:Params;
 // PAIRED_ARITHMETIC
 // LOG_TRANSFER
-const PHASES=1024.;
-const TAPS=6u;
+// LATERAL_CA_MODEL
 fn to_log(v:f32)->f32 {return select(encode(v),v,params.native_log!=0u);}
 fn from_log(v:f32)->f32 {return select(decode(v),v,params.native_log!=0u);}
 // The plane's rows across the rectangle, log encoded and blurred, into `dst`
@@ -49,14 +47,6 @@ fn cols_pass(@builtin(global_invocation_id) id:vec3<u32>) {
     }
     dst[id.y*params.rect_w+id.x]=acc;
 }
-// The nearest tabulated phase of `p`'s fraction, rounding halves up, and
-// its integer part.
-fn phase(p:f32)->vec2<u32> {
-    let whole=floor(p);
-    let v=(p-whole)*PHASES;
-    let t=floor(v);
-    return vec2(u32(whole),u32(select(t,t+1.,v-t>=0.5)));
-}
 fn sample(p:vec2<f32>)->f32 {
     let across=phase(p.x);
     let down=phase(p.y);
@@ -72,19 +62,15 @@ fn sample(p:vec2<f32>)->f32 {
     }
     return sum;
 }
-// The model's shift at rectangle-local `p`: `(p − c)·g + t` with `g` the
-// radial polynomial in `ρ² = |p − c|² / R²`, evaluated in pairs.
+// The model's shift at rectangle-local `p`.
 fn shift(p:vec2<f32>)->vec2<f32> {
-    let d=vec2(rounded(p.x-params.centre_x),rounded(p.y-params.centre_y));
-    let s=rounded(rounded(d.x*d.x)+rounded(d.y*d.y));
-    // The quotient corrected by its remainder, so it rounds as the host's.
-    let q=rounded(s/params.radius_sq);
-    let rho2=rounded(q+fma(-q,params.radius_sq,s)/params.radius_sq);
-    let r=vec2(rho2,0.);
-    let inner=pair_add(vec2(params.k1_hi,params.k1_lo),pair_mul(r,vec2(params.k2_hi,params.k2_lo)));
-    let g2=pair_add(vec2(params.k0_hi,params.k0_lo),pair_mul(r,inner));
-    let g=rounded(g2.x+g2.y);
-    return vec2(rounded(rounded(d.x*g)+params.tx),rounded(rounded(d.y*g)+params.ty));
+    let model=Radial(
+        vec2(params.k0_hi,params.k0_lo),
+        vec2(params.k1_hi,params.k1_lo),
+        vec2(params.k2_hi,params.k2_lo),
+        vec2(params.tx,params.ty),
+    );
+    return model_shift(p,vec2(params.centre_x,params.centre_y),params.radius_sq,model);
 }
 // `dst` is the plane and `src` its low band.
 @compute @workgroup_size(16,16)

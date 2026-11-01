@@ -459,30 +459,52 @@ impl<D> CfaImage<D> {
     /// the active area's edge never see the masked border. An active area
     /// smaller than the pattern period is left alone.
     pub(crate) fn mirror_outside(&mut self, active: Rect) {
+        let Some([columns, rows]) = self.mirror_folds(active) else {
+            return;
+        };
+        let Size { width, height } = self.size();
+        let (right, bottom) = (active.x + active.width, active.y + active.height);
+        let data = self.plane.data_mut();
+        for y in active.y..bottom {
+            let row = &mut data[y * width..(y + 1) * width];
+            for x in (0..active.x).chain(right..width) {
+                row[x] = row[columns[x]];
+            }
+        }
+        // Whole rows copy from active rows, whose columns are now complete.
+        for y in (0..active.y).chain(bottom..height) {
+            let source = rows[y];
+            data.copy_within(source * width..(source + 1) * width, y * width);
+        }
+    }
+    /// The column inside `active` each column copies under
+    /// [`Self::mirror_outside`], and the row each row copies, the same
+    /// colour phase reflected about the edge; inside sites copy themselves.
+    /// None when it leaves the mosaic as it is.
+    pub(crate) fn mirror_folds(&self, active: Rect) -> Option<[Vec<usize>; 2]> {
         let period = self.pattern.period();
         let Size { width, height } = self.size();
         if (active.width == width && active.height == height)
             || active.width < period
             || active.height < period
         {
-            return;
+            return None;
         }
-        let fold = |i: usize, origin: usize, n: usize| {
-            origin + reflect_phase(i as isize - origin as isize, n, period)
+        let fold = |n: usize, origin: usize, extent: usize| -> Vec<usize> {
+            (0..n)
+                .map(|i| {
+                    if (origin..origin + extent).contains(&i) {
+                        i
+                    } else {
+                        origin + reflect_phase(i as isize - origin as isize, extent, period)
+                    }
+                })
+                .collect()
         };
-        let (right, bottom) = (active.x + active.width, active.y + active.height);
-        let data = self.plane.data_mut();
-        for y in active.y..bottom {
-            let row = &mut data[y * width..(y + 1) * width];
-            for x in (0..active.x).chain(right..width) {
-                row[x] = row[fold(x, active.x, active.width)];
-            }
-        }
-        // Whole rows copy from active rows, whose columns are now complete.
-        for y in (0..active.y).chain(bottom..height) {
-            let source = fold(y, active.y, active.height);
-            data.copy_within(source * width..(source + 1) * width, y * width);
-        }
+        Some([
+            fold(width, active.x, active.width),
+            fold(height, active.y, active.height),
+        ])
     }
     pub(crate) fn into_domain<T>(self) -> CfaImage<T> {
         CfaImage {

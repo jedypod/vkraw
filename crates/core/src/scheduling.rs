@@ -1303,7 +1303,7 @@ fn develop_resumed(
         Prepared::Rgb(_) => unreachable!("an RGB frame's highlights prepared for a mosaic"),
     };
     let reconstructed = match solved {
-        Ok(solved) => develop::finish_highlights(&mut frame, options, solved)?,
+        Ok(solved) => develop::finish_highlights(&mut frame, options, backend, solved)?,
         Err(highlights) => {
             develop::reconstruct_highlights(&mut frame, options, backend, highlights)?
         }

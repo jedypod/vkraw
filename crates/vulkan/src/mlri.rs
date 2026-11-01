@@ -118,6 +118,7 @@ impl MlriPipelines {
                 label: Some("MLRI stages"),
             });
         backend.begin_profiled_encoder(&mut encoder);
+        backend.correct_mosaic(state, &mut encoder, &mosaic, size, tail.mosaic)?;
         backend.forward_transfer(state, &mut encoder, &mosaic, size, tail.transfer);
         let filter = |encoder: &mut wgpu::CommandEncoder,
                       direction,

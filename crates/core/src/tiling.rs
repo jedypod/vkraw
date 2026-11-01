@@ -693,6 +693,49 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     ) -> Option<usize> {
         self.inner.lateral_ca_bytes(size, algorithm, curve)
     }
+    /// Whole frames only, as [`Self::mosaic_lateral_ca_bytes`] promised.
+    fn try_develop_mosaic_lateral_ca(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: &crate::lateral_ca::mosaic::MosaicCorrection,
+    ) -> Result<Option<Developed>> {
+        if self
+            .mosaic_lateral_ca_bytes(input.size(), algorithm, curve)
+            .is_none()
+        {
+            return Ok(None);
+        }
+        self.inner.try_develop_mosaic_lateral_ca(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            correction,
+        )
+    }
+    /// The inner backend's, when the whole frame with it fits the allowance:
+    /// the correction does not run per tile, so a frame that would tile is
+    /// corrected on the host in its highlight stage instead.
+    fn mosaic_lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn DemosaicTransfer,
+    ) -> Option<usize> {
+        let extra = self.inner.mosaic_lateral_ca_bytes(size, algorithm, curve)?;
+        let bytes = self
+            .inner
+            .transfer_working_bytes(size, algorithm, curve)
+            .ok()?
+            .saturating_add(extra);
+        (bytes <= self.workspace_limit && self.inner.validate_frame(size, algorithm).is_ok())
+            .then_some(extra)
+    }
     fn name(&self) -> &'static str {
         self.inner.name()
     }

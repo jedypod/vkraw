@@ -33,6 +33,7 @@ use vkraw_core::{
     color::processing::PixelColor,
     encoding::ExrSampleType,
     image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    lateral_ca::mosaic::MosaicCorrection,
     tiling::FRAME_BUFFER_BYTES_PER_PIXEL,
 };
 
@@ -46,6 +47,8 @@ pub(crate) struct Tail<'a> {
     /// Lateral CA correction, between the post-filter's lowpass and its
     /// sharpen term.
     pub lateral: Option<lateral_ca::Lateral>,
+    /// Lateral CA correction of a Bayer mosaic, before the forward transfer.
+    pub mosaic: Option<&'a lateral_ca::MosaicWarp>,
     pub epilogue: Epilogue<'a>,
 }
 /// The colour epilogue: white balance and the output matrix, which for
@@ -216,6 +219,7 @@ pub struct VulkanBackend {
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
     lateral_ca: OnceLock<lateral_ca::Pipelines>,
+    lateral_ca_mosaic: OnceLock<lateral_ca::MosaicPipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
@@ -346,6 +350,7 @@ impl VulkanBackend {
             residual: OnceLock::new(),
             output: OnceLock::new(),
             lateral_ca: OnceLock::new(),
+            lateral_ca_mosaic: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state: Mutex::new(State::default()),
@@ -557,6 +562,7 @@ impl VulkanBackend {
         curve: Option<vkraw_core::transfer::BuiltinTransfer>,
         epilogue: Epilogue<'_>,
         correction: Option<vkraw_core::lateral_ca::Correction>,
+        mosaic: Option<lateral_ca::MosaicWarp>,
     ) -> Result<Output> {
         let guard = self.lock_state();
         let state: &State = &guard;
@@ -567,6 +573,10 @@ impl VulkanBackend {
         );
         let size = input.size();
         let bytes = self.validate_algorithm_size(size, algorithm)?;
+        ensure!(
+            mosaic.is_none() || input.pattern.bayer().is_some(),
+            "lateral CA mosaic correction needs a Bayer mosaic"
+        );
         let post = algorithm.post_filter();
         let lateral = correction
             .map(|correction| -> Result<_> {
@@ -586,6 +596,10 @@ impl VulkanBackend {
                     .context("GPU workspace overflow")?,
                 None => 0,
             })
+            .and_then(|bytes| match mosaic {
+                Some(_) => bytes.checked_add(lateral_ca::mosaic_device_bytes(size)?),
+                None => Some(bytes),
+            })
             .context("GPU workspace overflow")?;
         let limit = self.memory.limit(self.memory_policy, retained, false);
         if required > limit {
@@ -602,13 +616,14 @@ impl VulkanBackend {
         };
         // DMOD's Bayer and X-Trans forms share a name.
         let key = format!(
-            "{}:{}:{curve:?}:{color}:{half}:{}:{}",
+            "{}:{}:{curve:?}:{color}:{half}:{}:{}:{}",
             algorithm.name(),
             input.pattern.kind().name(),
             post.is_some(),
             lateral
                 .as_ref()
-                .map_or_else(String::new, |lateral| lateral.key(post))
+                .map_or_else(String::new, |lateral| lateral.key(post)),
+            mosaic.is_some()
         );
         let extended_pixels = match algorithm.descriptor().device.and_then(|d| d.padding) {
             Some(padding) => (size.width + 2 * padding.border) * (size.height + 2 * padding.border),
@@ -643,6 +658,7 @@ impl VulkanBackend {
                 transfer: transfer.as_ref(),
                 post,
                 lateral,
+                mosaic: mosaic.as_ref(),
                 epilogue,
             };
             if kernel(algorithm) == Some(DeviceKernel::Dmodx) {
@@ -713,6 +729,7 @@ impl VulkanBackend {
                     label: Some("demosaic stages"),
                 });
             self.begin_profiled_encoder(&mut encoder);
+            self.correct_mosaic(state, &mut encoder, &input_buffer, size, tail.mosaic)?;
             self.forward_transfer(state, &mut encoder, &input_buffer, size, tail.transfer);
             let pipelines: &[wgpu::ComputePipeline] =
                 if kernel(algorithm) == Some(DeviceKernel::Dmod) {
@@ -914,8 +931,10 @@ impl VulkanBackend {
     }
 }
 impl VulkanBackend {
-    /// [`ComputeBackend::try_develop`], with lateral CA correction when
-    /// `correction` is given.
+    /// [`ComputeBackend::try_develop`], with lateral CA correction of the
+    /// demosaiced planes when `correction` is given and of the mosaic when
+    /// `mosaic` is.
+    #[allow(clippy::too_many_arguments)]
     fn develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -924,6 +943,7 @@ impl VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
         correction: Option<vkraw_core::lateral_ca::Correction>,
+        mosaic: Option<&MosaicCorrection>,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve)
             || input.pattern.kind() != algorithm.descriptor().cfa
@@ -941,8 +961,11 @@ impl VulkanBackend {
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         let epilogue = Epilogue::Color { color, half };
+        let mosaic = mosaic
+            .map(|mosaic| lateral_ca::MosaicWarp::new(mosaic, input))
+            .transpose()?;
         Ok(Some(
-            match self.execute(algorithm, input, program, epilogue, correction)? {
+            match self.execute(algorithm, input, program, epilogue, correction, mosaic)? {
                 Output::Half(half) => Developed::Half(half),
                 Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
             },
@@ -1075,7 +1098,7 @@ impl ComputeBackend for VulkanBackend {
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         let output = self
-            .execute(algorithm, input, program, Epilogue::None, None)?
+            .execute(algorithm, input, program, Epilogue::None, None, None)?
             .rgb();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
@@ -1087,7 +1110,7 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        self.develop(algorithm, input, curve, color, sample_type, None)
+        self.develop(algorithm, input, curve, color, sample_type, None, None)
     }
     fn try_develop_lateral_ca(
         &self,
@@ -1111,7 +1134,58 @@ impl ComputeBackend for VulkanBackend {
             color,
             sample_type,
             Some(correction),
+            None,
         )
+    }
+    /// The whole frame, the mosaic corrected at the front of its submit.
+    fn try_develop_mosaic_lateral_ca(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: &MosaicCorrection,
+    ) -> Result<Option<Developed>> {
+        if input.pattern.bayer().is_none()
+            || self
+                .mosaic_lateral_ca_bytes(input.size(), algorithm, curve)
+                .is_none()
+        {
+            return Ok(None);
+        }
+        self.develop(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            None,
+            Some(correction),
+        )
+    }
+    /// Whenever the transfer route takes the whole frame: the correction is
+    /// two passes over the uploaded mosaic.
+    fn mosaic_lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+    ) -> Option<usize> {
+        if !self.supports_transfer(algorithm, curve)
+            || self.validate_algorithm_size(size, algorithm).is_err()
+        {
+            return None;
+        }
+        let extra = lateral_ca::mosaic_device_bytes(size)?;
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        device_working_bytes(size, algorithm, self.profiling)
+            .ok()?
+            .checked_add(extra)
+            .is_some_and(|bytes| bytes <= limit)
+            .then_some(extra)
     }
     /// Output at the input's resolution, which the correction's area is in.
     fn lateral_ca_bytes(
@@ -1216,7 +1290,7 @@ impl ComputeBackend for VulkanBackend {
         );
         self.validate_frame(input.size(), algorithm)?;
         Ok(self
-            .execute(algorithm, input, None, Epilogue::None, None)?
+            .execute(algorithm, input, None, Epilogue::None, None, None)?
             .rgb())
     }
 }

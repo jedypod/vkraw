@@ -1,15 +1,22 @@
-//! Lateral CA correction on the device ([`vkraw_core::lateral_ca`]), between
-//! the post-filter's lowpass and its sharpen term as on the host route. The
-//! analysis downsample is downloaded for the measurement, which runs on the
-//! host; the model comes back as uniforms for the band-split warp of red and
-//! blue, in place.
+//! Lateral CA correction on the device ([`vkraw_core::lateral_ca`]).
+//!
+//! X-Trans frames are corrected between the post-filter's lowpass and its
+//! sharpen term as on the host route. The analysis downsample is downloaded
+//! for the measurement, which runs on the host; the model comes back as
+//! uniforms for the band-split warp of red and blue, in place.
+//!
+//! Bayer frames are corrected on the mosaic
+//! ([`vkraw_core::lateral_ca::mosaic`]), at the front of the demosaic
+//! submit: the host resolves the solve in its highlight stage and leaves
+//! the resampling, which is most of the cost once nothing is measured, to
+//! the device.
 use crate::{gpu, readback};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
 use vkraw_core::{
-    image::{Rect, Size},
-    lateral_ca::{self, Correction, Model},
+    image::{CfaImage, Linear, Rect, Size},
+    lateral_ca::{self, Correction, Model, mosaic::MosaicCorrection},
     postfilter::PostFilter,
 };
 
@@ -78,6 +85,12 @@ struct WarpParams {
     translation: [f32; 2],
     pad1: f32,
 }
+/// `v` as a float32 pair, `hi + lo`.
+fn pair(v: f64) -> [f32; 2] {
+    let hi = v as f32;
+    [hi, (v - f64::from(hi)) as f32]
+}
+
 impl WarpParams {
     fn new(
         size: Size,
@@ -88,10 +101,6 @@ impl WarpParams {
         channel: usize,
     ) -> Self {
         let k = model.coeff[channel];
-        let pair = |v: f64| {
-            let hi = v as f32;
-            [hi, (v - f64::from(hi)) as f32]
-        };
         let corners = |r: Rect| [r.x, r.y, r.width, r.height].map(|v| v as u32);
         Self {
             size: [size.width as u32, size.height as u32],
@@ -115,13 +124,16 @@ pub(crate) struct Pipelines {
     /// The low band's rows and columns, then the warp.
     warp: [wgpu::ComputePipeline; 3],
 }
+/// `wgsl` with the shared arithmetic, the log curve and the model.
+fn source(wgsl: &str) -> String {
+    crate::shader::source(wgsl)
+        .replace("// LOG_TRANSFER", &crate::transfer::log_functions())
+        .replace("// LATERAL_CA_MODEL", include_str!("lateral_ca_model.wgsl"))
+}
+
 impl Pipelines {
     pub fn new(device: &wgpu::Device) -> Self {
         use gpu::Binding::{Read, Uniform, Write};
-        let source = |wgsl: &str| {
-            crate::shader::source(wgsl)
-                .replace("// LOG_TRANSFER", &crate::transfer::log_functions())
-        };
         let analysis_layout = gpu::layout(
             device,
             "lateral CA analysis",
@@ -386,6 +398,174 @@ impl super::VulkanBackend {
     }
 }
 
+/// One channel of [`MosaicParams`]: its lattice and coefficients.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MosaicChannel {
+    lattice: [u32; 4],
+    /// `k0`, `k1` and `k2`, each as a float32 pair.
+    radial: [[f32; 2]; 3],
+    translation: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MosaicParams {
+    size: [u32; 2],
+    pad0: [u32; 2],
+    centre: [f32; 2],
+    radius_sq: f32,
+    pad1: f32,
+    channels: [MosaicChannel; 2],
+}
+
+/// A Bayer mosaic's correction as the device runs it: the uniforms, from
+/// [`MosaicCorrection::model`] and [`MosaicCorrection::lattices`] so the
+/// numbers are the host's, and the mirror's folds.
+pub(crate) struct MosaicWarp {
+    params: MosaicParams,
+    folds: Vec<u32>,
+}
+
+impl MosaicWarp {
+    pub fn new(correction: &MosaicCorrection, mosaic: &CfaImage<Linear>) -> Result<Self> {
+        let pattern = mosaic
+            .pattern
+            .bayer()
+            .context("the mosaic lateral CA correction needs a Bayer mosaic")?;
+        let size = mosaic.size();
+        correction.area.validate(size)?;
+        let model = correction.model();
+        let lattices = correction.lattices(pattern);
+        let channels = std::array::from_fn(|channel| {
+            let (lattice, k) = (lattices[channel], model.coeff[channel]);
+            MosaicChannel {
+                lattice: [lattice.x0, lattice.y0, lattice.w, lattice.h].map(|v| v as u32),
+                radial: [pair(k[0]), pair(k[1]), pair(k[2])],
+                translation: [k[3] as f32, k[4] as f32],
+            }
+        });
+        let [columns, rows] = correction.folds(mosaic);
+        Ok(Self {
+            params: MosaicParams {
+                size: [size.width as u32, size.height as u32],
+                pad0: [0; 2],
+                centre: model.centre,
+                radius_sq: model.radius * model.radius,
+                pad1: 0.,
+                channels,
+            },
+            folds: columns.into_iter().chain(rows).map(|v| v as u32).collect(),
+        })
+    }
+}
+
+/// Device bytes of the mosaic correction beyond the demosaic's own: the
+/// encoded mosaic, the Lanczos taps, the folds and the parameters.
+pub(crate) fn mosaic_device_bytes(size: Size) -> Option<usize> {
+    size.pixels()
+        .checked_mul(4)?
+        .checked_add(4 * (size.width + size.height))?
+        .checked_add(TABLE_BYTES + 256)
+}
+
+pub(crate) struct MosaicPipelines {
+    layout: wgpu::BindGroupLayout,
+    /// The encode, then the warp.
+    passes: [wgpu::ComputePipeline; 2],
+}
+impl MosaicPipelines {
+    pub fn new(device: &wgpu::Device) -> Self {
+        use gpu::Binding::{Read, Uniform, Write};
+        let layout = gpu::layout(
+            device,
+            "lateral CA mosaic",
+            &[Write, Write, Read, Read, Uniform],
+        );
+        let passes = gpu::pipelines(
+            device,
+            &layout,
+            "lateral CA mosaic",
+            &source(include_str!("lateral_ca_mosaic.wgsl")),
+            ["encode_pass", "warp_pass"],
+        );
+        Self { layout, passes }
+    }
+}
+
+impl super::VulkanBackend {
+    /// Record the correction of the linear Bayer `mosaic` in place, when
+    /// `warp` is given; the demosaic routes call it before their forward
+    /// transfer.
+    pub(crate) fn correct_mosaic(
+        &self,
+        state: &crate::State,
+        encoder: &mut wgpu::CommandEncoder,
+        mosaic: &wgpu::Buffer,
+        size: Size,
+        warp: Option<&MosaicWarp>,
+    ) -> Result<()> {
+        let Some(warp) = warp else {
+            return Ok(());
+        };
+        ensure!(
+            warp.params.size == [size.width as u32, size.height as u32],
+            "lateral CA mosaic correction prepared for another frame size"
+        );
+        let pipelines = self
+            .lateral_ca_mosaic
+            .get_or_init(|| MosaicPipelines::new(&self.device));
+        let allocation = self.profile_allocation_started();
+        let encoded = self.workspace_buffer(
+            state,
+            "lateral CA encoded mosaic",
+            (size.pixels() * 4) as u64,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let table: Vec<f32> = lateral_ca::lanczos_table().into_iter().flatten().collect();
+        let table = self.workspace_upload(
+            state,
+            "Lanczos taps",
+            bytemuck::cast_slice(&table),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let folds = self.workspace_upload(
+            state,
+            "lateral CA mosaic folds",
+            bytemuck::cast_slice(&warp.folds),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let uniform = self.workspace_upload(
+            state,
+            "lateral CA mosaic parameters",
+            bytemuck::bytes_of(&warp.params),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let bindings = gpu::group(
+            self,
+            state,
+            &pipelines.layout,
+            "lateral CA mosaic",
+            &[mosaic, &encoded, &table, &folds, &uniform],
+        );
+        self.record_profile_allocation(allocation);
+        let stage = self.profile_stage_started(encoder, || "lateral-ca/mosaic".into());
+        for pipeline in &pipelines.passes {
+            let tiles = gpu::tiles(size.width, size.height);
+            gpu::dispatch(
+                encoder,
+                "lateral CA mosaic",
+                pipeline,
+                &bindings,
+                &[],
+                tiles,
+            );
+        }
+        self.profile_stage_finished(encoder, stage);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,8 +744,211 @@ mod tests {
         }
     }
 
+    /// An RGGB mosaic of the aberrated scene, red and blue scaled by gains.
+    fn aberrated_mosaic() -> CfaImage<Linear> {
+        let planes = aberrated([1.002, 1., 0.998]);
+        let pattern = BayerPattern::Rggb;
+        let mosaic = Plane::from_fn(Size::new(W, H).unwrap(), |x, y| {
+            let channel = pattern.channel(x, y);
+            planes[channel].get(x, y) * [0.6, 1., 0.8][channel]
+        });
+        CfaImage::new(mosaic, pattern).unwrap()
+    }
+
+    #[test]
+    fn the_device_mosaic_warp_matches_the_host() {
+        let Some(gpu) = gpu() else { return };
+        let size = Size::new(W, H).unwrap();
+        // About a pixel and a half of shift in the corners, and a translation.
+        let solve = lateral_ca::Solve::from_numbers(&[
+            -2.1e-3, 1.4e-3, -6e-4, 1.1e-3, -7e-4, 1.8e-3, -9e-4, 5e-4, -8e-4, 6e-4,
+        ])
+        .unwrap();
+        let original = aberrated_mosaic();
+        let bytes = (size.pixels() * 4) as u64;
+        for (area, mirrored) in [
+            (Rect::full(size), false),
+            (
+                Rect {
+                    x: 13,
+                    y: 10,
+                    width: W - 30,
+                    height: H - 23,
+                },
+                false,
+            ),
+            (
+                Rect {
+                    x: 13,
+                    y: 10,
+                    width: W - 30,
+                    height: H - 23,
+                },
+                true,
+            ),
+        ] {
+            let correction = MosaicCorrection {
+                area,
+                solve: solve.clone(),
+                mirrored,
+            };
+            // The mosaic as the highlight stage leaves it for the device:
+            // the border mirrored, uncorrected.
+            let [columns, rows] = correction.folds(&original);
+            let input = CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| original.samples()[rows[y] * W + columns[x]]),
+                original.pattern,
+            )
+            .unwrap();
+            let mut host = input.clone();
+            correction.apply(&mut host).unwrap();
+            let warp = MosaicWarp::new(&correction, &input).unwrap();
+            let guard = gpu.lock_state();
+            let state: &crate::State = &guard;
+            let buffer = gpu.workspace_upload(
+                state,
+                "mosaic",
+                bytemuck::cast_slice(input.samples()),
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            gpu.correct_mosaic(state, &mut encoder, &buffer, size, Some(&warp))
+                .unwrap();
+            gpu.queue.submit([encoder.finish()]);
+            let [device, _] = download(&gpu, [&buffer, &buffer], bytes);
+            drop(guard);
+            let log = |v: f32| {
+                let mut v = [v];
+                LOG.forward(&mut v);
+                v[0]
+            };
+            let (mut worst, mut changed) = (0f32, 0usize);
+            for (i, ((&a, &b), &v)) in device
+                .iter()
+                .zip(host.samples())
+                .zip(input.samples())
+                .enumerate()
+            {
+                let (x, y) = (i % W, i / W);
+                let inside = (area.x..area.x + area.width).contains(&x)
+                    && (area.y..area.y + area.height).contains(&y);
+                if input.pattern.channel(x, y) == 1 || !(inside || mirrored) {
+                    assert_eq!(a.to_bits(), v.to_bits(), "({x}, {y}) changed");
+                }
+                changed += usize::from(a.to_bits() != v.to_bits());
+                worst = worst.max((log(a) - log(b)).abs());
+            }
+            eprintln!("mosaic warp of {area:?}, mirrored {mirrored}: worst {worst}");
+            assert!(changed > size.pixels() / 3, "{changed} sites corrected");
+            assert!(worst < 1e-4, "{area:?}, mirrored {mirrored}: worst {worst}");
+        }
+    }
+
+    /// The device backend, recording the mosaic each mosaic correction
+    /// receives, so a test can see that the host left it uncorrected.
+    struct Observed<'a> {
+        gpu: &'a VulkanBackend,
+        mosaics: std::sync::Mutex<Vec<Vec<f32>>>,
+    }
+    impl vkraw_core::backend::ComputeBackend for Observed<'_> {
+        fn supports_transfer(
+            &self,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+            curve: &dyn DemosaicTransfer,
+        ) -> bool {
+            self.gpu.supports_transfer(algorithm, curve)
+        }
+        fn try_develop(
+            &self,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+            input: &CfaImage<Linear>,
+            curve: &dyn DemosaicTransfer,
+            color: &vkraw_core::color::processing::PixelColor,
+            sample_type: vkraw_core::encoding::ExrSampleType,
+        ) -> Result<Option<vkraw_core::backend::Developed>> {
+            self.gpu
+                .try_develop(algorithm, input, curve, color, sample_type)
+        }
+        fn try_develop_lateral_ca(
+            &self,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+            input: &CfaImage<Linear>,
+            curve: &dyn DemosaicTransfer,
+            color: &vkraw_core::color::processing::PixelColor,
+            sample_type: vkraw_core::encoding::ExrSampleType,
+            correction: Correction,
+        ) -> Result<Option<vkraw_core::backend::Developed>> {
+            self.gpu
+                .try_develop_lateral_ca(algorithm, input, curve, color, sample_type, correction)
+        }
+        fn lateral_ca_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+            curve: &dyn DemosaicTransfer,
+        ) -> Option<usize> {
+            self.gpu.lateral_ca_bytes(size, algorithm, curve)
+        }
+        fn try_develop_mosaic_lateral_ca(
+            &self,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+            input: &CfaImage<Linear>,
+            curve: &dyn DemosaicTransfer,
+            color: &vkraw_core::color::processing::PixelColor,
+            sample_type: vkraw_core::encoding::ExrSampleType,
+            correction: &MosaicCorrection,
+        ) -> Result<Option<vkraw_core::backend::Developed>> {
+            self.mosaics.lock().unwrap().push(input.samples().to_vec());
+            self.gpu.try_develop_mosaic_lateral_ca(
+                algorithm,
+                input,
+                curve,
+                color,
+                sample_type,
+                correction,
+            )
+        }
+        fn mosaic_lateral_ca_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+            curve: &dyn DemosaicTransfer,
+        ) -> Option<usize> {
+            self.gpu.mosaic_lateral_ca_bytes(size, algorithm, curve)
+        }
+        fn name(&self) -> &'static str {
+            self.gpu.name()
+        }
+        fn supports(&self, algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm) -> bool {
+            self.gpu.supports(algorithm)
+        }
+        fn working_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+        ) -> Result<usize> {
+            self.gpu.working_bytes(size, algorithm)
+        }
+        fn validate_frame(
+            &self,
+            size: Size,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+        ) -> Result<()> {
+            self.gpu.validate_frame(size, algorithm)
+        }
+        fn demosaic(
+            &self,
+            algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+            input: &CfaImage<vkraw_core::image::Interpolation>,
+        ) -> Result<RgbImage<vkraw_core::image::Interpolation>> {
+            self.gpu.demosaic(algorithm, input)
+        }
+    }
+
     /// A mosaic of the aberrated scene in `pattern`.
-    fn frame(pattern: vkraw_core::image::CfaPattern) -> vkraw_core::raw::RawFrame {
+    fn frame(pattern: vkraw_core::image::CfaPattern, active: Rect) -> vkraw_core::raw::RawFrame {
         let planes = aberrated([1.002, 1., 0.998]);
         let size = Size::new(W, H).unwrap();
         let mosaic = Plane::from_fn(size, |x, y| {
@@ -574,8 +957,8 @@ mod tests {
         });
         vkraw_core::raw::RawFrame {
             mosaic: CfaImage::<Linear>::new(mosaic, pattern).unwrap(),
-            crop: Rect::full(size),
-            active_area: Rect::full(size),
+            crop: active,
+            active_area: active,
             source_orientation: vkraw_core::image::Orientation(1),
             applied_orientation: vkraw_core::image::Orientation(1),
             clipping: [1.; 3],
@@ -590,8 +973,10 @@ mod tests {
         let Some(gpu) = gpu() else { return };
         let gdwi: Algorithm =
             vkraw_core::algorithms::configure(&vkraw_core::algorithms::GDWI, &[]).unwrap();
-        // Bayer frames are corrected on the mosaic before demosaicing, X-Trans
-        // frames on the device after it; both must match the CPU backend.
+        // Bayer frames are corrected on the mosaic at the front of the
+        // demosaic submit, X-Trans frames on the device after demosaicing;
+        // both must match the CPU backend, which corrects Bayer mosaics in
+        // the highlight stage.
         let bayer = vkraw_core::image::CfaPattern::Bayer(BayerPattern::Rggb);
         const XTRANS: [[usize; 6]; 6] = [
             [1, 2, 1, 1, 0, 1],
@@ -604,15 +989,36 @@ mod tests {
         let xtrans = vkraw_core::image::CfaPattern::XTrans(
             vkraw_core::image::XTransPattern::new(|x, y| XTRANS[y % 6][x % 6]).unwrap(),
         );
-        for (pattern, algorithm, curve) in [
+        let full = Rect::full(Size::new(W, H).unwrap());
+        // A cropped output mirrors the border about the active area.
+        let inset = Rect {
+            x: 9,
+            y: 6,
+            width: W - 20,
+            height: H - 15,
+        };
+        let mlri: Algorithm =
+            vkraw_core::algorithms::configure(&vkraw_core::algorithms::MLRI, &[]).unwrap();
+        let ri: Algorithm =
+            vkraw_core::algorithms::configure(&vkraw_core::algorithms::RI, &[]).unwrap();
+        for (pattern, active, algorithm, curve) in [
             (
                 bayer,
+                full,
                 vkraw_core::algorithms::default_bayer(),
                 &LOG as &'static dyn DemosaicTransfer,
             ),
-            (bayer, vkraw_core::algorithms::default_bayer(), &LINEAR),
-            (bayer, gdwi, &LOG),
-            (xtrans, vkraw_core::algorithms::default_bayer(), &LOG),
+            (
+                bayer,
+                full,
+                vkraw_core::algorithms::default_bayer(),
+                &LINEAR,
+            ),
+            (bayer, full, gdwi, &LOG),
+            (bayer, inset, mlri, &LOG),
+            (bayer, full, ri, &LINEAR),
+            (bayer, inset, vkraw_core::algorithms::default_bayer(), &LOG),
+            (xtrans, full, vkraw_core::algorithms::default_bayer(), &LOG),
         ] {
             let options = DevelopOptions {
                 white_balance: vkraw_core::color::camera::WhiteBalance::None,
@@ -622,8 +1028,33 @@ mod tests {
                 demosaic_transfer: curve,
                 ..Default::default()
             };
-            let device = develop(frame(pattern), &options, &gpu).unwrap();
-            let host = develop(frame(pattern), &options, &CpuBackend).unwrap();
+            let observed = Observed {
+                gpu: &gpu,
+                mosaics: Default::default(),
+            };
+            let device = develop(frame(pattern, active), &options, &observed).unwrap();
+            let host = develop(frame(pattern, active), &options, &CpuBackend).unwrap();
+            // The device received the mosaic uncorrected: the host only
+            // resolved the solve.
+            let mosaics = observed.mosaics.into_inner().unwrap();
+            match pattern.kind() {
+                vkraw_core::image::CfaKind::Bayer => {
+                    let [mosaic] = &mosaics[..] else {
+                        panic!("{} mosaic corrections on the device", mosaics.len())
+                    };
+                    let original = frame(pattern, active).mosaic;
+                    for y in active.y..active.y + active.height {
+                        for x in active.x..active.x + active.width {
+                            assert_eq!(
+                                mosaic[y * W + x].to_bits(),
+                                original.samples()[y * W + x].to_bits(),
+                                "({x}, {y}) was corrected on the host"
+                            );
+                        }
+                    }
+                }
+                vkraw_core::image::CfaKind::XTrans => assert!(mosaics.is_empty()),
+            }
             // The device route colours in its readback.
             assert_eq!(device.color_time, std::time::Duration::ZERO);
             assert_eq!(
@@ -650,7 +1081,7 @@ mod tests {
                 .flat_map(|(a, b)| a.data().iter().zip(b.data()).map(|(a, b)| (a - b).abs()))
                 .fold(0f32, f32::max);
             eprintln!(
-                "{} {} through {}: worst {worst}",
+                "{} {} through {} in {active:?}: worst {worst}",
                 pattern.kind().name(),
                 options.algorithm.name(),
                 curve.name()

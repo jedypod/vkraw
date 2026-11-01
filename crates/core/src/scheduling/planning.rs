@@ -452,7 +452,8 @@ fn shared_workspace(
 
 /// The device workspace lateral CA correction adds when `backend` runs it on
 /// its device, beside the demosaic; None when the frame is not corrected or
-/// is corrected on the host route.
+/// is corrected on the host route. A probe does not tell Bayer from X-Trans,
+/// so it is the larger of the mosaic and the demosaiced corrections.
 fn device_lateral_ca(
     frame: Probed,
     options: &DevelopOptions,
@@ -462,7 +463,14 @@ fn device_lateral_ca(
     if options.cfa.is_some() || frame.layout != Layout::Mosaic {
         return None;
     }
-    backend.lateral_ca_bytes(frame.size, options.algorithm.as_ref(), options.transfer())
+    let (algorithm, curve) = (options.algorithm.as_ref(), options.transfer());
+    match (
+        backend.lateral_ca_bytes(frame.size, algorithm, curve),
+        backend.mosaic_lateral_ca_bytes(frame.size, algorithm, curve),
+    ) {
+        (Some(demosaiced), Some(mosaic)) => Some(demosaiced.max(mosaic)),
+        (demosaiced, mosaic) => demosaiced.or(mosaic),
+    }
 }
 
 /// A frame's own reservation, excluding the shared demosaic workspace: its
