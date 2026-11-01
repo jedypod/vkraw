@@ -178,9 +178,14 @@ fn analysis_plane(
     blur5(&out, sw, sh)
 }
 
+/// Analysis rows per band of the downsample and rows per band of the
+/// low-band blur: enough rows that a band's halo is a small fraction of it.
+const BAND_ROWS: usize = 32;
+
 /// `rect` decoded to linear and downsampled by `scale` with a tent of width
-/// `2·scale` centred on each block. Analysis rows run in parallel; each decodes
-/// its own source rows.
+/// `2·scale` centred on each block. Bands of analysis rows run in parallel;
+/// each decodes and tents every source row it touches once, including the
+/// `scale − 1` rows it shares with each neighbouring band.
 fn downsample(
     plane: &Plane,
     rect: Rect,
@@ -196,11 +201,17 @@ fn downsample(
     let half = scale / 2;
     let source = |p: usize, k: usize, n: usize| (p * scale + k).saturating_sub(half).min(n - 1);
     let mut out = vec![0f32; sw * sh];
-    out.par_chunks_mut(sw).enumerate().for_each_init(
-        || (vec![0f32; rect.width], vec![0f32; sw]),
-        |(row, tent), (j, out)| {
-            for (k, &tap) in taps.iter().enumerate() {
-                let y = rect.y + source(j, k, rect.height);
+    out.par_chunks_mut(sw * BAND_ROWS).enumerate().for_each_init(
+        || (vec![0f32; rect.width], Vec::new()),
+        |(row, tents), (band, out)| {
+            let first = band * BAND_ROWS;
+            let rows = out.len() / sw;
+            // Source rows `base..base + count`, clamped as `source` clamps.
+            let base = (first * scale).saturating_sub(half);
+            let count = source(first + rows - 1, 2 * scale - 1, rect.height) + 1 - base;
+            tents.resize(count * sw, 0.);
+            for (r, tent) in tents.chunks_mut(sw).enumerate() {
+                let y = rect.y + base + r;
                 row.copy_from_slice(
                     &plane.data()[y * stride + rect.x..y * stride + rect.x + rect.width],
                 );
@@ -212,8 +223,13 @@ fn downsample(
                         .map(|(kx, &tx)| tx * row[source(i, kx, rect.width)])
                         .sum();
                 }
-                for (o, t) in out.iter_mut().zip(tent.iter()) {
-                    *o += tap * t;
+            }
+            for (j, out) in out.chunks_mut(sw).enumerate() {
+                for (k, &tap) in taps.iter().enumerate() {
+                    let r = source(first + j, k, rect.height) - base;
+                    for (o, t) in out.iter_mut().zip(&tents[r * sw..(r + 1) * sw]) {
+                        *o += tap * t;
+                    }
                 }
             }
         },
@@ -688,8 +704,10 @@ fn solve(mut a: [[f64; PARAMS]; PARAMS], mut b: [f64; PARAMS]) -> Option<[f64; P
 }
 
 /// The low band of `rect` of a plane in the signed log domain: a sigma-1
-/// binomial blur. Rows decode and blur across in parallel; the pass down is
-/// sequential in place through a ring of five rows.
+/// binomial blur. Rows decode and blur across in parallel; the pass down runs
+/// in place, in parallel over bands of rows, each band through a ring of five
+/// rows with private copies of the two rows beyond each end taken before any
+/// band writes.
 fn low_band(plane: &Plane, rect: Rect, transfer: &dyn DemosaicTransfer) -> Vec<f32> {
     let (w, h) = (rect.width, rect.height);
     let stride = plane.size().width;
@@ -707,29 +725,68 @@ fn low_band(plane: &Plane, rect: Rect, transfer: &dyn DemosaicTransfer) -> Vec<f
             blur5_row(row, out);
         },
     );
-    // ring[k] holds row y + k - 2 (clamped) for the row y being written;
-    // rows above y are already written, rows below are still unblurred.
-    let mut ring: Vec<Vec<f32>> = (0..5usize)
-        .map(|k| {
-            let r = k.saturating_sub(2);
-            low[r * w..(r + 1) * w].to_vec()
+    let band = BAND_ROWS;
+    // Halo rows of each band: `first − 2`, `first − 1`, `end`, `end + 1`,
+    // clamped to the image.
+    let halos: Vec<[Vec<f32>; 4]> = low
+        .par_chunks(w * band)
+        .enumerate()
+        .map(|(b, _)| {
+            let (first, end) = (b * band, ((b + 1) * band).min(h));
+            [
+                first.saturating_sub(2),
+                first.saturating_sub(1),
+                end.min(h - 1),
+                (end + 1).min(h - 1),
+            ]
+            .map(|r| low[r * w..(r + 1) * w].to_vec())
         })
         .collect();
-    for y in 0..h {
-        let out = &mut low[y * w..(y + 1) * w];
-        for (x, o) in out.iter_mut().enumerate() {
-            *o = BINOMIAL
-                .iter()
-                .zip(&ring)
-                .map(|(tap, row)| tap * row[x])
-                .sum();
-        }
-        let next = (y + 3).min(h - 1);
-        ring.rotate_left(1);
-        if next > y {
-            ring[4].copy_from_slice(&low[next * w..(next + 1) * w]);
-        }
-    }
+    low.par_chunks_mut(w * band)
+        .zip(halos)
+        .enumerate()
+        .for_each(|(b, (rows, halo))| {
+            let first = b * band;
+            let end = first + rows.len() / w;
+            // Row `r` of the image: a band row (unblurred while below the
+            // row being written) or a halo copy.
+            fn fetch<'a>(
+                rows: &'a [f32],
+                halo: &'a [Vec<f32>; 4],
+                (first, end, w): (usize, usize, usize),
+                r: usize,
+            ) -> &'a [f32] {
+                if r < first {
+                    &halo[if r + 2 == first { 0 } else { 1 }]
+                } else if r >= end {
+                    &halo[if r == end { 2 } else { 3 }]
+                } else {
+                    &rows[(r - first) * w..(r - first + 1) * w]
+                }
+            }
+            let span = (first, end, w);
+            // ring[k] holds row y + k − 2 (clamped) for the row y being
+            // written; rows above y are already written, rows below are
+            // still unblurred.
+            let mut ring: Vec<Vec<f32>> = (0..5usize)
+                .map(|k| fetch(rows, &halo, span, (first + k).saturating_sub(2).min(h - 1)).to_vec())
+                .collect();
+            for y in first..end {
+                let out = &mut rows[(y - first) * w..(y - first + 1) * w];
+                for (x, o) in out.iter_mut().enumerate() {
+                    *o = BINOMIAL
+                        .iter()
+                        .zip(&ring)
+                        .map(|(tap, row)| tap * row[x])
+                        .sum();
+                }
+                let next = (y + 3).min(h - 1);
+                ring.rotate_left(1);
+                if next > y {
+                    ring[4].copy_from_slice(fetch(rows, &halo, span, next));
+                }
+            }
+        });
     low
 }
 
@@ -1059,6 +1116,83 @@ mod tests {
                     "scale {scale} at {i}: {value} vs {expected}"
                 );
             }
+        }
+    }
+
+    /// Deterministic texture with content at every scale.
+    fn noisy(x: usize, y: usize) -> f32 {
+        let h = (x as u32).wrapping_mul(2654435761) ^ (y as u32).wrapping_mul(40503);
+        0.3 + 0.4 * ((h >> 8) & 0xffff) as f32 / 65535. + 0.1 * ((x + 2 * y) as f32 / 9.).sin()
+    }
+
+    #[test]
+    fn the_banded_low_band_matches_a_whole_image_blur() {
+        // Several bands, a partial last band, and a rectangle inside the plane.
+        let size = Size::new(240, 5 * BAND_ROWS + 7).unwrap();
+        let plane = Plane::from_fn(size, noisy);
+        let rect = Rect {
+            x: 3,
+            y: 5,
+            width: 230,
+            height: 5 * BAND_ROWS - 1,
+        };
+        for transfer in [&transfer::LINEAR as &dyn DemosaicTransfer, &transfer::LOG] {
+            let low = low_band(&plane, rect, transfer);
+            let mut encoded = vec![0f32; rect.width * rect.height];
+            for (y, row) in encoded.chunks_mut(rect.width).enumerate() {
+                let start = (rect.y + y) * size.width + rect.x;
+                row.copy_from_slice(&plane.data()[start..start + rect.width]);
+                if transfer.builtin() != Some(BuiltinTransfer::Log) {
+                    transfer.inverse_chunk(row);
+                    transfer::LOG.forward(row);
+                }
+            }
+            let reference = blur5(&encoded, rect.width, rect.height);
+            let worst = low
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(worst < 1e-6, "{} differs by {worst}", transfer.name());
+        }
+    }
+
+    #[test]
+    fn the_banded_downsample_matches_a_per_row_tent() {
+        let size = Size::new(200, 300).unwrap();
+        let plane = Plane::from_fn(size, noisy);
+        let rect = Rect {
+            x: 1,
+            y: 2,
+            width: 197,
+            height: 2 * (3 * BAND_ROWS + 5),
+        };
+        for scale in [2, 4] {
+            let out = downsample(&plane, rect, scale, &transfer::LINEAR);
+            let (sw, sh) = (rect.width / scale, rect.height / scale);
+            let taps: Vec<f32> = (1..=scale)
+                .chain((1..=scale).rev())
+                .map(|t| t as f32 / (scale * (scale + 1)) as f32)
+                .collect();
+            let half = scale / 2;
+            let source = |p: usize, k: usize, n: usize| (p * scale + k).saturating_sub(half).min(n - 1);
+            let mut worst = 0f32;
+            for j in 0..sh {
+                for i in 0..sw {
+                    let mut expected = 0.;
+                    for (ky, &ty) in taps.iter().enumerate() {
+                        for (kx, &tx) in taps.iter().enumerate() {
+                            let (x, y) = (
+                                rect.x + source(i, kx, rect.width),
+                                rect.y + source(j, ky, rect.height),
+                            );
+                            expected += ty * tx * plane.get(x, y);
+                        }
+                    }
+                    worst = worst.max((out[j * sw + i] - expected).abs());
+                }
+            }
+            assert!(worst < 1e-5, "scale {scale} differs by {worst}");
         }
     }
 
