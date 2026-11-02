@@ -293,10 +293,28 @@ pub fn develop_for_output(
     develop_prepared(frame, options, backend, sample_type, highlights)
 }
 
+/// The lateral CA solve of `frame` exactly as a develop under `options`
+/// measures it: the sensor stage, which repairs hot pixels and then measures
+/// the raw Bayer mosaic. A shared source in `options` receives the solve
+/// too. None without a mosaic correction, such as for X-Trans or with the
+/// correction off.
+pub fn solve_lateral_ca(
+    mut frame: RawFrame,
+    options: &DevelopOptions,
+) -> Result<Option<crate::lateral_ca::Solve>> {
+    prepare_sensor(&mut frame, options, None)?;
+    Ok(frame.lateral_ca)
+}
+
 /// The scheduler invokes this once, under the decode reservation, before
-/// clipping analysis and scratch measurement. Raw CFA exports bypass repair.
-/// It always runs on the CPU: clipping analysis needs the host plane next,
-/// and a device upload and readback cost more than the filter.
+/// clipping analysis and scratch measurement: hot pixel repair, then the
+/// lateral CA measurement of the repaired Bayer mosaic, whose solve the
+/// frame carries to the end of the highlight stage ([`correct_mosaic`]).
+/// Measured here, the solve depends on the raw sites alone: not on the
+/// highlight method, which later fills clipped sites with values it invents,
+/// nor on the backend. Raw CFA exports bypass both. It always runs on the
+/// CPU: clipping analysis needs the host plane next, and a device upload
+/// and readback cost more than the filter.
 pub(crate) fn prepare_sensor(
     frame: &mut RawFrame,
     options: &DevelopOptions,
@@ -319,25 +337,46 @@ pub(crate) fn prepare_sensor(
             }?;
         }
     }
+    if let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) {
+        // The whole active area, so the model is centred on the sensor and
+        // a crop takes a subset of one correction.
+        let measure = || {
+            crate::lateral_ca::mosaic::resolve(
+                &frame.mosaic,
+                frame.active_area,
+                frame.clipping,
+                settings,
+                &options.lateral_ca_source,
+            )
+        };
+        frame.lateral_ca = match cpu_pool {
+            Some(pool) => pool.install(measure),
+            None => measure(),
+        }?;
+    }
     Ok(())
 }
 
 /// The lateral CA correction of a Bayer mosaic, at the end of the highlight
-/// stage: resampling clipped sites before reconstruction hands it
-/// inconsistent values, resampling reconstructed data is harmless, and the
-/// alignment measured is the same either way. The solve comes from the
-/// options' source or is measured here, and is kept for the metadata.
+/// stage, with the solve the sensor stage measured ([`prepare_sensor`]):
+/// resampling clipped sites before reconstruction hands it inconsistent
+/// values, resampling reconstructed data is harmless.
 ///
-/// When `backend` corrects the mosaic itself in its demosaic submit, only
-/// the solve is resolved here and the correction is returned for it: the
-/// host's resampling and its plane copy are most of the stage's cost once
-/// nothing is measured.
+/// When `backend` corrects the mosaic itself in its demosaic submit, the
+/// correction is returned for it instead: the host's resampling and its
+/// plane copy are most of the stage's cost.
 fn correct_mosaic(
     frame: &mut RawFrame,
     options: &DevelopOptions,
     backend: Option<&dyn ComputeBackend>,
 ) -> Result<Option<crate::lateral_ca::mosaic::MosaicCorrection>> {
-    let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) else {
+    if options
+        .lateral_ca_on_mosaic(frame.mosaic.pattern.kind())
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let Some(solve) = frame.lateral_ca.clone() else {
         return Ok(None);
     };
     let on_device = options.cfa.is_none()
@@ -350,36 +389,15 @@ fn correct_mosaic(
                 )
                 .is_some()
         });
-    // The whole active area, so the model is centred on the sensor and a
-    // crop takes a subset of one correction.
     let area = frame.active_area;
     if on_device {
-        let solve = crate::lateral_ca::mosaic::resolve(
-            &frame.mosaic,
+        return Ok(Some(crate::lateral_ca::mosaic::MosaicCorrection {
             area,
-            frame.clipping,
-            settings,
-            &options.lateral_ca_source,
-        )?;
-        frame.lateral_ca = solve.clone();
-        return Ok(
-            solve.map(|solve| crate::lateral_ca::mosaic::MosaicCorrection {
-                area,
-                solve,
-                mirrored: options.crop != CropMode::Full,
-            }),
-        );
+            solve,
+            mirrored: options.crop != CropMode::Full,
+        }));
     }
-    if let Some((plane, solve)) = crate::lateral_ca::mosaic::correct(
-        &frame.mosaic,
-        area,
-        frame.clipping,
-        settings,
-        &options.lateral_ca_source,
-    )? {
-        frame.mosaic.plane = plane;
-        frame.lateral_ca = Some(solve);
-    }
+    frame.mosaic.plane = crate::lateral_ca::mosaic::warp(&frame.mosaic, area, &solve)?;
     Ok(None)
 }
 

@@ -21,12 +21,14 @@
 //! The model is in sensor coordinates, centred on `area` with half its
 //! diagonal as the radius, so one solve describes the lens whatever the
 //! crop. Site `(X, Y)` of a channel reads its half plane at `(X, Y) + d / 2`
-//! with Lanczos-3 in the signed log domain; nothing is clipped. The pass
-//! runs after highlight reconstruction: resampling clipped sites first
-//! hands reconstruction inconsistent values and leaves colour blotches in
-//! what it rebuilds, while resampling reconstructed data is harmless, and
-//! the solve measured is the same either way. X-Trans mosaics have no
-//! regular red or blue lattice and keep the post-demosaic correction.
+//! with Lanczos-3 in the signed log domain; nothing is clipped. The solve
+//! is measured in the sensor stage, on the repaired raw mosaic, so it
+//! depends on the real sites alone; the resampling runs after highlight
+//! reconstruction, since resampling clipped sites first hands
+//! reconstruction inconsistent values and leaves colour blotches in what it
+//! rebuilds, while resampling reconstructed data is harmless. X-Trans
+//! mosaics have no regular red or blue lattice and keep the post-demosaic
+//! correction.
 //!
 //! Measuring ([`resolve`]) and resampling ([`warp`]) are apart so that a
 //! backend that demosaics on a device can resample there, at the front of
@@ -197,8 +199,8 @@ pub fn solve(
 }
 
 /// The source's solve for `area`, measured here when the source has none:
-/// what [`correct`] applies, for a caller that leaves the [`warp`] to a
-/// device. None when the mosaic is not Bayer or `area` is too small.
+/// what [`warp`] later applies, on the host or a device. None when the
+/// mosaic is not Bayer or `area` is too small.
 pub fn resolve(
     mosaic: &CfaImage<Linear>,
     area: Rect,

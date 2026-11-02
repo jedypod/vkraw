@@ -7,7 +7,7 @@ use crate::sequence::{Key, Sequence};
 use std::{collections::HashMap, sync::Arc};
 use vkraw_core::{
     develop::DevelopOptions,
-    lateral_ca::{Keyed, Shared, Solve, Source, mosaic},
+    lateral_ca::{Keyed, Shared, Solve, Source},
     raw::{Decoded, Normalize},
     source::{self, FrameSource},
 };
@@ -66,11 +66,11 @@ impl ClipSolves {
     }
 }
 
-/// Fill `slot` with the solve of `first`, measured on its mosaic as
-/// `--lateral-ca-solve` does, unless it already holds one. Decoded with the
-/// develop's orientation, which the solve's translation terms follow. An
-/// X-Trans frame has no mosaic solve and leaves the slot for the frames'
-/// post-demosaic correction to fill.
+/// Fill `slot` with the solve of `first` exactly as its own develop under
+/// `develop` would measure it, unless the slot already holds one: the frame
+/// is decoded and run through the sensor stage, where the measurement of
+/// the repaired mosaic fills the slot. An X-Trans frame has no mosaic solve
+/// and leaves the slot for the frames' post-demosaic correction to fill.
 pub fn presolve(
     slot: &Shared,
     first: &FrameSource,
@@ -79,13 +79,15 @@ pub fn presolve(
     if slot.get().is_some() {
         return Ok(());
     }
-    let settings = develop.lateral_ca.unwrap_or_default();
     let decoded = source::decode(first, Normalize::Yes, develop.orient)?;
     let Decoded::Cfa(frame) = decoded else {
         return Ok(());
     };
-    if let Some(solve) = mosaic::solve(&frame.mosaic, frame.active_area, frame.clipping, settings)?
-    {
+    let options = DevelopOptions {
+        lateral_ca_source: Source::Shared(slot.clone()),
+        ..develop.clone()
+    };
+    if let Some(solve) = vkraw_core::develop::solve_lateral_ca(frame, &options)? {
         let _ = slot.set(solve);
     }
     Ok(())
@@ -93,8 +95,8 @@ pub fn presolve(
 
 /// Solve the first frame of each sequence whose slot under `develop` is
 /// still empty, so the whole sequence is corrected with its first frame's
-/// field whatever order its frames are developed in. Decode failures are
-/// left for the frame's own develop to report.
+/// field whatever order its frames are developed in. Failures are left for
+/// the frame's own develop to report.
 pub fn presolve_sequences<'a>(
     develop: &DevelopOptions,
     firsts: impl IntoIterator<Item = &'a FrameSource>,

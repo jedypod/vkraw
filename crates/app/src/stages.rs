@@ -55,16 +55,18 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
     Some(match stem {
         // A level-1 CFA export decodes raw codes; orientation applies at decode.
         "mode" | "ignore-orientation" => Stage::Decode,
-        // Repair is bounded by the crop's area.
-        "hot-pixels" | "crop" => Stage::Sensor,
+        // Repair is bounded by the crop's area. Lateral CA is measured on
+        // the repaired mosaic here, though applied at the end of the
+        // highlight stage; a preview records its clip's solve revision as
+        // lateral-ca-solve.
+        "hot-pixels" | "crop" | "lateral-ca" | "lateral-ca-model" | "lateral-ca-solve" => {
+            Stage::Sensor
+        }
         // Reconstruction solves on the backend; clip normalization reads the
         // analysis.
         "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
-        // Lateral CA corrects Bayer mosaics at the end of the highlight stage;
-        // a preview records its clip's solve revision as lateral-ca-solve.
-        "lateral-ca" | "lateral-ca-model" | "lateral-ca-solve" => Stage::Tint,
         "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
         "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,
@@ -208,8 +210,8 @@ mod tests {
             assert!(seen.contains(stem), "{stem} is never recorded");
         }
         // Recorded by the GUI's previews, not by resolve: a clip's solve
-        // revision changes the mosaic the demosaic reads.
-        assert_eq!(processing_stage("lateral-ca-solve"), Some(Stage::Tint));
+        // revision changes what the sensor stage measures.
+        assert_eq!(processing_stage("lateral-ca-solve"), Some(Stage::Sensor));
     }
 
     #[test]

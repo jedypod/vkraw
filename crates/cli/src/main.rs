@@ -106,8 +106,9 @@ struct Cli {
         long,
         help_heading = "Pre-demosaic",
         conflicts_with = "output",
-        help = "Measure each input's lateral CA solve on its Bayer mosaic and print it as a \
-        --lateral-ca-model line, writing nothing."
+        help = "Measure each input's lateral CA solve on its Bayer mosaic, after the hot pixel \
+        repair if that is on, exactly as a develop with these options measures it, and print \
+        it as a --lateral-ca-model line, writing nothing."
     )]
     lateral_ca_solve: bool,
     #[arg(short = 'h', long, default_value = "rhi", value_parser = choices("highlight"),
@@ -638,12 +639,6 @@ fn convert(c: Cli) -> Result<()> {
             .iter()
             .map(|s| s.members.iter().map(|m| paths[m.id].source.clone())),
     );
-    vkraw_app::clip_solves::presolve_sequences(
-        &options,
-        sequences
-            .iter()
-            .filter_map(|s| Some(&paths[s.members.first()?.id].source)),
-    );
     let settings = effective.exr.clone();
     let schedule = effective.schedule(Default::default());
     let cancellation = schedule.cancellation.clone();
@@ -656,6 +651,12 @@ fn convert(c: Cli) -> Result<()> {
         eprintln!("Vulkan adapter: {adapter}");
     }
     let backend = backend.compute;
+    vkraw_app::clip_solves::presolve_sequences(
+        &options,
+        sequences
+            .iter()
+            .filter_map(|s| Some(&paths[s.members.first()?.id].source)),
+    );
     if let Some(limit) = c.gpu_memory_limit {
         eprintln!("GPU memory policy: {limit:?}");
     }
@@ -996,19 +997,29 @@ fn normalized_cli_args(
 /// to the kernel, which re-faults them page by page (notably on macOS).
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-/// Print each input's solve, measured on its mosaic, as a line for
-/// --lateral-ca-model: one solve serves every frame shot with the lens.
+/// Print each input's solve, measured exactly as a develop with these
+/// options would (the sensor stage: hot pixel repair when it is on, then the
+/// measurement), as a line for --lateral-ca-model: one solve serves every
+/// frame shot with the lens.
 fn solve(cli: &Cli) -> Result<()> {
-    let settings = vkraw_core::lateral_ca::Settings::default();
+    let effective = settings(cli)?
+        .resolve(&Registries::BUILTIN)
+        .map_err(|issues| anyhow::anyhow!("{}", issues[0].message))?;
+    let options = vkraw_core::develop::DevelopOptions {
+        lateral_ca: Some(effective.develop.lateral_ca.unwrap_or_default()),
+        lateral_ca_source: vkraw_core::lateral_ca::Source::Measure,
+        ..effective.develop.clone()
+    };
     for path in &cli.paths {
-        let frame =
-            vkraw_core::raw::load(path).with_context(|| format!("decode {}", path.display()))?;
-        match vkraw_core::lateral_ca::mosaic::solve(
-            &frame.mosaic,
-            frame.active_area,
-            frame.clipping,
-            settings,
-        )? {
+        let source = vkraw_core::source::FrameSource::from(path.as_path());
+        let decoded =
+            vkraw_core::source::decode(&source, vkraw_core::raw::Normalize::Yes, options.orient)
+                .with_context(|| format!("decode {}", path.display()))?;
+        let vkraw_core::raw::Decoded::Cfa(frame) = decoded else {
+            eprintln!("{}: not a CFA mosaic", path.display());
+            continue;
+        };
+        match vkraw_core::develop::solve_lateral_ca(frame, &options)? {
             Some(solve) => println!("{}: {solve}", path.display()),
             None => eprintln!(
                 "{}: not a Bayer mosaic large enough to measure; X-Trans frames are measured \
@@ -1249,8 +1260,11 @@ mod tests {
             let Some(shared) = descriptors.iter().find(|d| d.id == descriptor) else {
                 panic!("{name} has no descriptor")
             };
-            // Hidden options stay hidden in every front end.
-            if !matches!(name, "cfa" | "overwrite") {
+            // Hidden options stay hidden in every front end, except the
+            // lateral CA model: typed on the command line, never in the
+            // GUI, which solves clips itself and copies a solve out as
+            // this option.
+            if !matches!(name, "cfa" | "overwrite" | "lateral_ca_model") {
                 assert_eq!(argument.is_hide_set(), shared.hidden, "{name} visibility");
             }
             // Help is written once, in the shared descriptor.

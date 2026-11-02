@@ -2086,16 +2086,13 @@ fn lateral_ca_is_a_checkbox_solving_each_sequence_on_its_first_frame() {
             .clone()
             .unwrap()
     };
+    // What the first frame's own develop measures in its sensor stage.
     let expected = {
         let frame = vkraw_core::raw::load(&first).unwrap();
-        lateral_ca::mosaic::solve(
-            &frame.mosaic,
-            frame.active_area,
-            frame.clipping,
-            lateral_ca::Settings::default(),
-        )
-        .unwrap()
-        .unwrap()
+        let develop = h.state().valid_effective().unwrap().develop.clone();
+        vkraw_core::develop::solve_lateral_ca(frame, &develop)
+            .unwrap()
+            .unwrap()
     };
     let shared = viewed(h.state());
     // Summation order differs between runs, in the last bits.
