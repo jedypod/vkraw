@@ -52,7 +52,7 @@ impl Group {
     ];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Sensor => "Sensor cleanup",
+            Self::Sensor => "Pre-demosaic",
             Self::Demosaic => "Demosaic",
             Self::Highlights => "Highlights",
             Self::WhiteBalance => "White balance",
@@ -349,9 +349,9 @@ fn lateral_ca_choice(mode: LateralCaMode) -> Choice {
         LateralCaMode::Auto => ("Each frame", "Measure every frame."),
         LateralCaMode::Sequence => (
             "Per sequence",
-            "Measure the first frame of each image sequence to reach the correction and apply \
-             its solve to the rest: one lens, one field, no frame-to-frame jitter. Frames \
-             outside a sequence are measured on their own.",
+            "Measure the first frame of each image sequence and apply its solve to the rest: \
+             one lens, one field, no frame-to-frame jitter. Frames outside a sequence are \
+             measured on their own.",
         ),
         LateralCaMode::Fixed => ("Fixed", "Apply the model below to every frame."),
     };
@@ -446,6 +446,45 @@ static FIELDS: &[Field] = &[
         },
     },
     Field {
+        id: "lateral-ca",
+        label: "Lateral CA",
+        group: Group::Sensor,
+        help: vkraw_core::lateral_ca::TOOLTIP,
+        kind: |_| Kind::Choice(LateralCaMode::ALL.map(lateral_ca_choice).to_vec()),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.lateral_ca.id().into()),
+        set: |s, v| {
+            find(&LateralCaMode::ALL, LateralCaMode::id, &v.choice()?).map(|m| s.lateral_ca = m)
+        },
+        inactive: raw_cfa,
+    },
+    Field {
+        id: "lateral-ca-model",
+        label: "Model",
+        group: Group::Sensor,
+        help: "The solve a fixed correction applies: ten numbers, red's k0 k1 k2 tx ty then \
+            blue's, as a render's lateral-ca-model metadata reports them, as vkraw \
+            --lateral-ca-solve prints them, or as the GUI's Copy solve button copies them. \
+            Dimensionless, about the sensor's centre, so one solve serves every frame shot \
+            with the lens whatever the crop.",
+        kind: |_| Kind::Floats(10),
+        unit: "",
+        advanced: false,
+        // Command line only: the GUI solves clips itself and copies a solve
+        // out as this option.
+        hidden: true,
+        get: |s| Value::Floats(s.lateral_ca_model.clone()),
+        set: |s, v| v.floats::<10>().map(|m| s.lateral_ca_model = m.to_vec()),
+        inactive: |s| {
+            raw_cfa(s).or_else(|| {
+                (s.lateral_ca != LateralCaMode::Fixed)
+                    .then_some("Applies to a fixed lateral CA solve")
+            })
+        },
+    },
+    Field {
         id: "mode",
         label: "Export CFA",
         group: Group::Cfa,
@@ -521,42 +560,6 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Choice(s.demosaic_transfer.clone()),
         set: |s, v| v.choice().map(|c| s.demosaic_transfer = c),
         inactive: demosaic_bypassed,
-    },
-    Field {
-        id: "lateral-ca",
-        label: "Lateral CA",
-        group: Group::Demosaic,
-        help: vkraw_core::lateral_ca::TOOLTIP,
-        kind: |_| Kind::Choice(LateralCaMode::ALL.map(lateral_ca_choice).to_vec()),
-        unit: "",
-        advanced: false,
-        hidden: false,
-        get: |s| Value::Choice(s.lateral_ca.id().into()),
-        set: |s, v| {
-            find(&LateralCaMode::ALL, LateralCaMode::id, &v.choice()?).map(|m| s.lateral_ca = m)
-        },
-        inactive: raw_cfa,
-    },
-    Field {
-        id: "lateral-ca-model",
-        label: "Model",
-        group: Group::Demosaic,
-        help: "The solve a fixed correction applies: ten numbers, red's k0 k1 k2 tx ty then \
-            blue's, as a render's lateral-ca-model metadata reports them, or as vkraw \
-            --lateral-ca-solve prints them. Dimensionless, about the sensor's centre, so one \
-            solve serves every frame shot with the lens whatever the crop.",
-        kind: |_| Kind::Floats(10),
-        unit: "",
-        advanced: false,
-        hidden: false,
-        get: |s| Value::Floats(s.lateral_ca_model.clone()),
-        set: |s, v| v.floats::<10>().map(|m| s.lateral_ca_model = m.to_vec()),
-        inactive: |s| {
-            raw_cfa(s).or_else(|| {
-                (s.lateral_ca != LateralCaMode::Fixed)
-                    .then_some("Applies to a fixed lateral CA solve")
-            })
-        },
     },
     Field {
         id: "highlight",

@@ -135,9 +135,20 @@ the command line (DMOD with the lowpass filter at sharpen 0.15, signed log trans
 camera-native gamut, active-area crop, half ZIPS EXR, skip existing).
 
 Settings that the command line hides (currently the demosaic interpolation
-transfer) are not shown; they keep their defaults. *Sensor cleanup* turns on
-hot and cold pixel repair and sets its threshold (see
-[HOT_PIXELS.md](HOT_PIXELS.md)); raw CFA exports bypass it. Custom gamut
+transfer and the typed lateral CA model) are not shown; they keep their
+defaults. *Pre-demosaic* holds what happens to the mosaic before it is
+demosaiced: hot and cold pixel repair with its threshold (see
+[HOT_PIXELS.md](HOT_PIXELS.md)) and lateral chromatic aberration correction;
+raw CFA exports bypass both. Lateral CA is a checkbox, *Correct lateral CA*;
+the solve is never typed. A frame outside a sequence is measured on its own.
+A sequence is solved once, on its first frame, whichever of its frames is
+viewed first, and the solve serves every frame of the clip in previews and
+exports alike, so the correction does not jitter from frame to frame. *Solve
+current frame* measures the frame in the viewer instead and holds that solve
+for the clip from then on. *Copy solve* puts the viewed image's solve on the
+clipboard as the `--lateral-ca fixed --lateral-ca-model "…"` options, under a
+comment saying what the ten numbers are, ready to paste into a command line.
+Held solves belong to the session, not to saved settings. Custom gamut
 primaries and matrices are typed as one list, as with `-g` on the command
 line: values separated by spaces or commas; a wrong count or a non-number is
 reported under the field, and an invalid gamut by the same validation the

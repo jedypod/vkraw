@@ -57,6 +57,7 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
             sequences: queue.sequences().to_vec(),
             directory: output.to_owned(),
             effective: settings.resolve(&Registries::BUILTIN).unwrap(),
+            lateral_ca_source: None,
         })
         .ok()
         .unwrap();

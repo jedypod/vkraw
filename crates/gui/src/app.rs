@@ -14,9 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_app::{
+    clip_solves::ClipSolves,
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
-        RunKind, RunSpec, RunSummary,
+        PreviewRequest, RunKind, RunSpec, RunSummary,
     },
     import::{ImportEvent, ImportKind, Importer},
     output::Action,
@@ -24,14 +25,27 @@ use vkraw_app::{
     queue::{Added, FrameId, NodeKey, Queue, Status},
     registry::Registries,
     sequence_name::{Naming, Template},
-    settings::{Effective, Issue, Settings},
+    settings::{Effective, Issue, LateralCaMode, Settings},
     units,
     viewer::ViewTarget,
 };
 use vkraw_core::{
+    lateral_ca::Solve,
     raw,
     source::{self, FrameSource},
 };
+
+/// The command-line options applying `solve`, measured on `name`, after a
+/// comment saying what they are: ready to paste into a shell.
+pub fn solve_clipboard_text(name: &str, solve: &Solve) -> String {
+    format!(
+        "# vkraw lateral CA solve measured on {name}: ten dimensionless numbers about the \
+         sensor centre\n\
+         # (red k0 k1 k2 tx ty, then blue), so it serves every frame shot with this lens, \
+         whatever the crop.\n\
+         --lateral-ca fixed --lateral-ca-model \"{solve}\"\n"
+    )
+}
 
 /// Outputs are replanned this long after the last queue or settings change.
 const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -203,6 +217,12 @@ pub struct VKrawApp {
     pub(crate) docked_viewer: Option<egui::Rect>,
     /// The frame last viewed in each sequence, to return to it.
     clip_frames: HashMap<vkraw_app::sequence::Key, FrameId>,
+    /// The lateral CA solve each sequence's frames share, filled by the
+    /// first preview or export of the clip and reset by *Solve current frame*.
+    pub clip_solves: ClipSolves,
+    /// A frame whose next preview measures its own lateral CA for its clip,
+    /// after a reset, instead of the clip's first frame.
+    measure_viewed: Option<FrameId>,
     /// The process settings column's width, which the output settings
     /// column below it follows.
     settings_width: f32,
@@ -282,6 +302,8 @@ impl VKrawApp {
             viewer_lut: None,
             docked_viewer: None,
             clip_frames: HashMap::new(),
+            clip_solves: ClipSolves::default(),
+            measure_viewed: None,
             settings_width: SETTINGS_WIDTH,
         };
         app.restore_session();
@@ -512,6 +534,14 @@ impl VKrawApp {
         }
         let id = self.next_run;
         self.next_run += 1;
+        let sequences = self.queue.sequences().to_vec();
+        // The export fills the session's clip slots and reads those the
+        // viewer filled, so previews and outputs share each clip's solve.
+        let lateral_ca_source = (self.settings.lateral_ca == LateralCaMode::Sequence).then(|| {
+            let queue = &self.queue;
+            self.clip_solves
+                .source(&sequences, |id| Some(queue.frame(id)?.source.clone()))
+        });
         let spec = RunSpec {
             id,
             kind: kind.clone(),
@@ -519,9 +549,10 @@ impl VKrawApp {
                 .iter()
                 .filter_map(|f| Some((*f, self.queue.input(*f)?)))
                 .collect(),
-            sequences: self.queue.sequences().to_vec(),
+            sequences,
             directory,
             effective: effective.clone(),
+            lateral_ca_source,
         };
         let mut captured = effective.processing.clone();
         captured.extend(effective.export.clone());
@@ -990,7 +1021,11 @@ impl VKrawApp {
     /// at once for a new frame or a finished edit, else after ~150 ms.
     fn update_preview(&mut self, ctx: &egui::Context, viewer: &mut ViewerShared) {
         self.sync_viewer_lut(viewer);
-        let effective = self.valid_effective().cloned();
+        let effective = viewer
+            .state
+            .target()
+            .map(|t| t.frame)
+            .and_then(|frame| self.view_effective(frame));
         let problem = self.settings_problem();
         let batch = self.coordinator.export_active().is_some();
         viewer.settings_error = problem;
@@ -1018,8 +1053,99 @@ impl VKrawApp {
         }
         if let Some(mut request) = viewer.state.request(&effective) {
             request.neighbours = self.neighbours(request.frame);
+            self.attach_clip_solves(&mut request);
             self.coordinator.request_preview(request);
         }
+    }
+
+    // ---- lateral CA solves per clip ---------------------------------------
+    /// The sequence the viewed frame belongs to, with the frame.
+    fn viewed_clip(&self) -> Option<(FrameId, Arc<vkraw_app::sequence::Sequence<FrameId>>)> {
+        let frame = self.viewer.lock().unwrap().state.target()?.frame;
+        Some((frame, self.queue.sequence_for(frame)?.clone()))
+    }
+    /// Whether sequences share lateral CA solves held by the session.
+    fn clip_solves_apply(&self) -> bool {
+        self.settings.lateral_ca == LateralCaMode::Sequence
+            && self.settings.inactive("lateral-ca").is_none()
+    }
+    /// Whether *Solve current frame* can act: the viewer shows a frame of a
+    /// sequence whose solve is shared.
+    pub fn can_solve_viewed_frame(&self) -> bool {
+        self.clip_solves_apply() && self.viewed_clip().is_some()
+    }
+    /// The effective settings a preview of `frame` runs under: with its
+    /// clip's solve revision recorded, so a clip solved anew reaches frames
+    /// the preview cache holds.
+    fn view_effective(&self, frame: FrameId) -> Option<Effective> {
+        let mut effective = self.valid_effective()?.clone();
+        if self.clip_solves_apply()
+            && let Some(sequence) = self.queue.sequence_for(frame)
+        {
+            effective.processing.push((
+                "lateral-ca-solve".into(),
+                self.clip_solves.revision(&sequence.key).to_string(),
+            ));
+        }
+        Some(effective)
+    }
+    /// Give a preview request the session's clip slots, and the clip's first
+    /// frame to solve it from unless this frame was asked to solve it.
+    fn attach_clip_solves(&mut self, request: &mut PreviewRequest) {
+        let measure_here = self.measure_viewed.take() == Some(request.frame);
+        if !self.clip_solves_apply() {
+            return;
+        }
+        let queue = &self.queue;
+        let sequences = queue.sequences();
+        request.effective.develop.lateral_ca_source = self
+            .clip_solves
+            .source(sequences, |id| Some(queue.frame(id)?.source.clone()));
+        let Some(sequence) = queue.sequence_for(request.frame) else {
+            return;
+        };
+        let slot = self.clip_solves.slot(&sequence.key);
+        if measure_here || slot.get().is_some() {
+            return;
+        }
+        let first = sequence
+            .members
+            .first()
+            .and_then(|m| queue.frame(m.id))
+            .map(|f| f.source.clone());
+        request.presolve = first.map(|first| (slot, first));
+    }
+    /// Measure the viewed frame's lateral CA and correct the rest of its
+    /// sequence with that solve, in place of the one the clip holds.
+    pub fn solve_viewed_frame(&mut self) {
+        let Some((frame, sequence)) = self.viewed_clip() else {
+            return;
+        };
+        self.clip_solves.reset(&sequence.key);
+        self.measure_viewed = Some(frame);
+        self.info(
+            Level::Info,
+            format!("Solving lateral CA on {}", sequence.label()),
+        );
+    }
+    /// The solve the viewed image was corrected with, and the frame's name.
+    pub fn viewed_solve(&self) -> Option<(String, Solve)> {
+        let viewer = self.viewer.lock().unwrap();
+        let image = viewer.state.image()?;
+        let name = viewer.state.image_target()?.name.clone();
+        Some((name, image.view.lateral_ca.clone()?))
+    }
+    /// Put the viewed image's solve on the clipboard as the command-line
+    /// options that apply it, with a note on what the numbers are.
+    pub fn copy_solve(&mut self, ctx: &egui::Context) {
+        let Some((name, solve)) = self.viewed_solve() else {
+            return;
+        };
+        ctx.copy_text(solve_clipboard_text(&name, &solve));
+        self.info(
+            Level::Info,
+            format!("Copied the lateral CA solve of {name}"),
+        );
     }
     fn viewer_commands(&mut self, ctx: &egui::Context) {
         let (requested, step, clip_step, current, drops) = {

@@ -86,25 +86,25 @@ struct Cli {
     #[arg(long, hide = true, default_value = "log", value_parser = choices("demosaic-transfer"),
         help_heading = "Demosaic", help = help("demosaic-transfer"))]
     demosaic_transfer: String,
-    #[arg(long, help_heading = "Sensor cleanup", help = help("hot-pixels"))]
+    #[arg(long, help_heading = "Pre-demosaic", help = help("hot-pixels"))]
     hot_pixels: bool,
     #[arg(long, value_name = "VALUE", requires = "hot_pixels", default_value_t = vkraw_core::hot_pixels::Settings::default().threshold,
-        help_heading = "Sensor cleanup", help = help("hot-pixel-threshold"))]
+        help_heading = "Pre-demosaic", help = help("hot-pixel-threshold"))]
     hot_pixel_threshold: f32,
     #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "auto",
-        value_parser = choices("lateral-ca"), help_heading = "Demosaic",
+        value_parser = choices("lateral-ca"), help_heading = "Pre-demosaic",
         help = format!("{} MODE: off; auto measures every frame; sequence measures the first frame of \
         each image sequence and applies its solve to the rest; fixed applies --lateral-ca-model. \
         --lateral-ca alone is auto.", vkraw_core::lateral_ca::TOOLTIP))]
     lateral_ca: Option<String>,
     #[arg(long, value_name = "MODEL", requires = "lateral_ca", allow_hyphen_values = true,
-        help_heading = "Demosaic",
+        help_heading = "Pre-demosaic",
         help = help("lateral-ca-model").to_string() + " Ten numbers separated by spaces or commas, or @FILE \
         holding them (such as the line --lateral-ca-solve prints).")]
     lateral_ca_model: Option<String>,
     #[arg(
         long,
-        help_heading = "Demosaic",
+        help_heading = "Pre-demosaic",
         conflicts_with = "output",
         help = "Measure each input's lateral CA solve on its Bayer mosaic and print it as a \
         --lateral-ca-model line, writing nothing."
@@ -638,6 +638,12 @@ fn convert(c: Cli) -> Result<()> {
             .iter()
             .map(|s| s.members.iter().map(|m| paths[m.id].source.clone())),
     );
+    vkraw_app::clip_solves::presolve_sequences(
+        &options,
+        sequences
+            .iter()
+            .filter_map(|s| Some(&paths[s.members.first()?.id].source)),
+    );
     let settings = effective.exr.clone();
     let schedule = effective.schedule(Default::default());
     let cancellation = schedule.cancellation.clone();
@@ -744,6 +750,13 @@ fn convert_movies(
         plan.movies
             .iter()
             .map(|m| m.members.iter().map(|&i| paths[i].source.clone())),
+    );
+    vkraw_app::clip_solves::presolve_sequences(
+        &develop,
+        plan.movies
+            .iter()
+            .filter(|m| m.action == output::Action::Write)
+            .filter_map(|m| Some(&paths[*m.members.first()?].source)),
     );
     let mut failures = 0;
     for movie in &plan.movies {

@@ -3,6 +3,7 @@
 //! frame queue, and coordination of exports and in-memory previews. Nothing
 //! here depends on a windowing toolkit.
 pub mod backend;
+pub mod clip_solves;
 pub mod coordinator;
 pub mod discovery;
 pub mod display;

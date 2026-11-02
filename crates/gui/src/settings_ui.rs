@@ -374,6 +374,10 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
     let Some(value) = app.settings.get(&app.registries, &d.id) else {
         return;
     };
+    if d.id == "lateral-ca" {
+        lateral_ca_control(app, ui, d, &value, inactive);
+        return;
+    }
     // Reconstruction is a checkbox; Off is not offered as a method.
     let highlight = d.id == "highlight";
     let highlight_on = value != Value::Choice(HIGHLIGHT_OFF.into());
@@ -651,14 +655,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
             }
         });
     });
-    if d.id == "lateral-ca-model" {
-        ui.horizontal(|ui| {
-            use_frame_solve(app, ui);
-            if let Some(reason) = inactive {
-                ui.label(RichText::new(reason).small().weak());
-            }
-        });
-    } else if let Some(reason) = inactive {
+    if let Some(reason) = inactive {
         ui.label(RichText::new(format!("   {reason}")).small().weak());
     }
     // A typed-text error for the field or one of its `id#index` parts,
@@ -684,32 +681,74 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
         ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {message}"));
     }
 }
-/// Fix the solve the viewed frame was corrected with. The button stays
-/// enabled while the model is not: the model applies only in the fixed mode
-/// the button sets.
-fn use_frame_solve(app: &mut VKrawApp, ui: &mut Ui) {
-    let solve = app
-        .viewer
-        .lock()
-        .unwrap()
-        .state
-        .image()
-        .and_then(|image| image.view.lateral_ca.clone());
-    let clicked = ui
+/// The lateral CA mode the checkbox sets when turned on: images are solved
+/// on their own and each sequence on its first frame.
+const LATERAL_CA_ON: &str = "sequence";
+/// Lateral CA is a checkbox; the solve is never typed. A frame outside a
+/// sequence is measured on its own; a sequence is solved on its first frame
+/// and the solve serves its other frames, until *Solve current frame*
+/// measures the viewed frame instead. *Copy solve* copies the viewed
+/// image's solve as command-line options.
+fn lateral_ca_control(
+    app: &mut VKrawApp,
+    ui: &mut Ui,
+    d: &Descriptor,
+    value: &Value,
+    inactive: Option<&'static str>,
+) {
+    let mut on = *value != Value::Choice("off".into());
+    let toggled = ui
         .add_enabled(
-            solve.is_some() && app.settings.inactive("lateral-ca").is_none(),
-            egui::Button::new("Use this frame's solve").small(),
+            inactive.is_none(),
+            egui::Checkbox::new(&mut on, "Correct lateral CA"),
         )
-        .on_hover_text(
-            "Apply the solve the viewed frame was corrected with to every frame, as a fixed model",
-        )
-        .clicked();
-    if let Some(solve) = solve.filter(|_| clicked) {
-        let prefix = "lateral-ca-model#";
-        app.settings_view.text.retain(|k, _| !k.starts_with(prefix));
-        app.field_errors.retain(|k, _| !k.starts_with(prefix));
-        app.settings.fix_lateral_ca(&solve);
-        app.settings_changed();
+        .on_hover_text(&d.help)
+        .changed();
+    if toggled {
+        let mode = if on { LATERAL_CA_ON } else { "off" };
+        set(app, &d.id, Value::Choice(mode.into()));
+    }
+    ui.add_enabled_ui(on && inactive.is_none(), |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    app.can_solve_viewed_frame(),
+                    egui::Button::new("Solve current frame").small(),
+                )
+                .on_hover_text(
+                    "Measure the frame in the viewer and correct the rest of its sequence with \
+                     that solve, in place of its first frame's. Needs a frame of a sequence in \
+                     the viewer.",
+                )
+                .clicked()
+            {
+                app.solve_viewed_frame();
+            }
+            if ui
+                .add_enabled(
+                    app.viewed_solve().is_some(),
+                    egui::Button::new("Copy solve").small(),
+                )
+                .on_hover_text(
+                    "Copy the solve the viewed image was corrected with to the clipboard, as \
+                     the --lateral-ca-model options for the command line",
+                )
+                .clicked()
+            {
+                app.copy_solve(ui.ctx());
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Images are solved on their own; a sequence on its first frame, shared by the \
+                 rest.",
+            )
+            .small()
+            .weak(),
+        );
+    });
+    if let Some(reason) = inactive {
+        ui.label(RichText::new(format!("   {reason}")).small().weak());
     }
 }
 /// An exact numeric entry. Incomplete or invalid text is kept with an

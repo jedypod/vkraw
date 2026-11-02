@@ -321,9 +321,19 @@ impl Keyed {
     pub fn new(
         key: impl Fn(&crate::source::FrameSource) -> Option<u64> + Send + Sync + 'static,
     ) -> Self {
+        Self::with_slots(key, HashMap::new())
+    }
+
+    /// Keyed to `slots` already held, such as a session's per-clip solves:
+    /// a slot filled here stays filled for its holder, and a key without one
+    /// gets a fresh slot.
+    pub fn with_slots(
+        key: impl Fn(&crate::source::FrameSource) -> Option<u64> + Send + Sync + 'static,
+        slots: HashMap<u64, Shared>,
+    ) -> Self {
         Self {
             key: Box::new(key),
-            slots: Mutex::new(HashMap::new()),
+            slots: Mutex::new(slots),
         }
     }
 

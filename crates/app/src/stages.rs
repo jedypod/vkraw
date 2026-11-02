@@ -62,8 +62,9 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
-        // Lateral CA corrects Bayer mosaics at the end of the highlight stage.
-        "lateral-ca" | "lateral-ca-model" => Stage::Tint,
+        // Lateral CA corrects Bayer mosaics at the end of the highlight stage;
+        // a preview records its clip's solve revision as lateral-ca-solve.
+        "lateral-ca" | "lateral-ca-model" | "lateral-ca-solve" => Stage::Tint,
         "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
         "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,
@@ -206,6 +207,9 @@ mod tests {
         ] {
             assert!(seen.contains(stem), "{stem} is never recorded");
         }
+        // Recorded by the GUI's previews, not by resolve: a clip's solve
+        // revision changes the mosaic the demosaic reads.
+        assert_eq!(processing_stage("lateral-ca-solve"), Some(Stage::Tint));
     }
 
     #[test]

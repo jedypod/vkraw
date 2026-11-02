@@ -65,6 +65,10 @@ pub struct RunSpec {
     /// The output folder; frames keep their source tree beneath it.
     pub directory: PathBuf,
     pub effective: Effective,
+    /// Where sequence-mode lateral CA solves come from: a session's held
+    /// per-clip slots ([`crate::clip_solves`]), or None for fresh slots per
+    /// sequence of this run.
+    pub lateral_ca_source: Option<vkraw_core::lateral_ca::Source>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FrameTimings {
@@ -157,6 +161,10 @@ pub struct PreviewRequest {
     pub effective: Effective,
     /// Images likely viewed next, in prefetch order.
     pub neighbours: Vec<FrameSource>,
+    /// The viewed frame's clip slot and the clip's first frame: the slot is
+    /// filled from that frame's mosaic before the develop, so the clip's
+    /// solve is its first frame's whichever frame is viewed first.
+    pub presolve: Option<(vkraw_core::lateral_ca::Shared, FrameSource)>,
 }
 /// A developed preview. Dropping the last reference releases its charge.
 pub struct PreviewImage {
@@ -726,6 +734,7 @@ fn run_preview(
         revision,
         effective,
         neighbours,
+        presolve,
     } = request;
     let processing_key = effective.processing_key();
     let fail = |message: String| {
@@ -815,6 +824,11 @@ fn run_preview(
     let schedule = effective.schedule(cancel.clone());
     let batch_active = || inner.batch_backend().is_some();
     let pool = shared.pool();
+    // The clip's first frame solves the clip; a failure to decode it leaves
+    // this frame to measure, and its own develop to report the file.
+    if let Some((slot, first)) = &presolve {
+        let _ = pool.install(|| crate::clip_solves::presolve(slot, first, &effective.develop));
+    }
     let result = scheduling::develop_preview(
         &source,
         &effective.develop,
@@ -1029,13 +1043,22 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
             .iter()
             .map(|(id, input)| (*id, &input.source))
             .collect();
-        let develop = spec
-            .effective
-            .export_develop(spec.sequences.iter().map(|s| {
-                s.members
-                    .iter()
-                    .filter_map(|m| sources.get(&m.id).map(|&source| source.clone()))
-            }));
+        let develop = match &spec.lateral_ca_source {
+            Some(source) => spec.effective.sequence_develop(|| source.clone()),
+            None => spec
+                .effective
+                .export_develop(spec.sequences.iter().map(|s| {
+                    s.members
+                        .iter()
+                        .filter_map(|m| sources.get(&m.id).map(|&source| source.clone()))
+                })),
+        };
+        crate::clip_solves::presolve_sequences(
+            &develop,
+            spec.sequences
+                .iter()
+                .filter_map(|s| sources.get(&s.members.first()?.id).copied()),
+        );
         let result = scheduling::run_with_events(
             &jobs,
             &develop,
@@ -1176,10 +1199,20 @@ fn run_movies(
     }
     if let Some((shared, backend, transform)) = resources {
         let schedule = spec.effective.schedule(cancel.clone());
-        let develop = spec.effective.export_develop(
+        let develop = match &spec.lateral_ca_source {
+            Some(source) => spec.effective.sequence_develop(|| source.clone()),
+            None => spec.effective.export_develop(
+                plan.movies
+                    .iter()
+                    .map(|m| m.members.iter().map(|&i| inputs[i].source.clone())),
+            ),
+        };
+        crate::clip_solves::presolve_sequences(
+            &develop,
             plan.movies
                 .iter()
-                .map(|m| m.members.iter().map(|&i| inputs[i].source.clone())),
+                .filter(|m| m.action == Action::Write)
+                .filter_map(|m| Some(&inputs[*m.members.first()?].source)),
         );
         for m in plan.movies.iter().filter(|m| m.action == Action::Write) {
             let frame = |index: usize| spec.frames[m.members[index]].0;

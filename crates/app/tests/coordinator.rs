@@ -116,6 +116,7 @@ fn spec(id: u64, queue: &Queue, frames: &[FrameId], directory: PathBuf, s: &Sett
         sequences: queue.sequences().to_vec(),
         directory,
         effective: s.resolve(&Registries::BUILTIN).unwrap(),
+        lateral_ca_source: None,
     }
 }
 fn files(dir: &Path) -> Vec<PathBuf> {
@@ -658,6 +659,7 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
             revision,
             effective: s.resolve(&Registries::BUILTIN).unwrap(),
             neighbours: vec![queue.frame(neighbour).unwrap().source.clone()],
+            presolve: None,
         });
         let events = h.until(|e| {
             matches!(
@@ -687,6 +689,7 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
         revision: 1,
         effective: s.resolve(&Registries::BUILTIN).unwrap(),
         neighbours: Vec::new(),
+        presolve: None,
     });
     let events = fresh.until(|e| matches!(e, Event::Preview(PreviewEvent::Ready(_))));
     let Some(Event::Preview(PreviewEvent::Ready(uncached))) = events.last() else {
@@ -743,6 +746,7 @@ fn toggling_a_setting_back_shows_the_previous_image() {
             revision,
             effective: s.resolve(&Registries::BUILTIN).unwrap(),
             neighbours: Vec::new(),
+            presolve: None,
         });
         let events = h.until(|e| {
             matches!(
@@ -789,6 +793,7 @@ fn a_correction_matches_the_develop_of_a_colour_edit() {
             revision,
             effective: s.resolve(&Registries::BUILTIN).unwrap(),
             neighbours: Vec::new(),
+            presolve: None,
         });
         let events = h.until(|e| {
             matches!(

@@ -559,10 +559,18 @@ impl Effective {
         &self,
         sequences: impl IntoIterator<Item = impl IntoIterator<Item = FrameSource>>,
     ) -> Cow<'_, DevelopOptions> {
+        self.sequence_develop(|| sequence_lateral_ca(sequences))
+    }
+    /// The develop options with the lateral CA source `source` makes, under
+    /// sequence mode alone: other modes have their source already.
+    pub fn sequence_develop(
+        &self,
+        source: impl FnOnce() -> vkraw_core::lateral_ca::Source,
+    ) -> Cow<'_, DevelopOptions> {
         match self.develop.lateral_ca {
             Some(s) if s.mode == vkraw_core::lateral_ca::Mode::Sequence => {
                 let mut develop = self.develop.clone();
-                develop.lateral_ca_source = sequence_lateral_ca(sequences);
+                develop.lateral_ca_source = source();
                 Cow::Owned(develop)
             }
             _ => Cow::Borrowed(&self.develop),
@@ -594,12 +602,6 @@ fn key(values: &[(String, String)]) -> u64 {
 pub type Inactive = Option<&'static str>;
 
 impl Settings {
-    /// Correct every frame with `solve`, such as one a frame was measured
-    /// with, instead of measuring.
-    pub fn fix_lateral_ca(&mut self, solve: &vkraw_core::lateral_ca::Solve) {
-        self.lateral_ca = LateralCaMode::Fixed;
-        self.lateral_ca_model = solve.numbers().to_vec();
-    }
     pub fn cfa(&self) -> Option<CfaMode> {
         (self.mode == Mode::Cfa).then(|| CfaMode::from_number(self.cfa_level))?
     }

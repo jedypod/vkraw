@@ -2014,61 +2014,140 @@ fn frame_details_describe_the_shot() {
     h.get_by_label("32×24");
 }
 
-/// A measured frame's solve becomes the fixed model at a click, and the
-/// preview develops again with it.
+/// Lateral CA is a checkbox. A sequence is solved on its first frame
+/// whichever frame is viewed, the solve is held for the clip, *Solve current
+/// frame* replaces it with the viewed frame's, and *Copy solve* puts the
+/// viewed image's solve on the clipboard as command-line options.
 #[test]
-fn the_viewed_frames_lateral_ca_solve_becomes_the_fixed_model() {
+fn lateral_ca_is_a_checkbox_solving_each_sequence_on_its_first_frame() {
     use egui::accesskit::Role;
     use vkraw_app::settings::LateralCaMode;
+    use vkraw_core::lateral_ca;
     let d = tempfile::tempdir().unwrap();
-    let file = d.path().join("frame.dng");
+    let root = d.path().join("shoot");
+    std::fs::create_dir_all(&root).unwrap();
+    let first = root.join("shot_0001.dng");
+    let second = root.join("shot_0002.dng");
     std::fs::write(
-        &file,
+        &first,
         dng::fixture_with_magnification(800, 600, 1.002, 0.9985),
+    )
+    .unwrap();
+    std::fs::write(
+        &second,
+        dng::fixture_with_magnification(800, 600, 1.004, 0.997),
     )
     .unwrap();
     let Some(mut h) = harness(&d.path().join("out")) else {
         return;
     };
     h.set_size(egui::vec2(1500., 2400.));
-    h.state_mut().settings.lateral_ca = LateralCaMode::Auto;
-    h.state_mut().settings_changed();
-    let button = "Use this frame's solve";
-    h.step();
+    h.state_mut().set_detect_sequences(true);
+    let checkbox = |h: &mut Harness<'static, VKrawApp>| {
+        h.get_by_role_and_label(Role::CheckBox, "Correct lateral CA")
+            .click();
+        h.step();
+        h.step();
+        h.state().settings.lateral_ca
+    };
+    assert_eq!(checkbox(&mut h), LateralCaMode::Sequence);
+    assert_eq!(checkbox(&mut h), LateralCaMode::Off);
+    assert_eq!(checkbox(&mut h), LateralCaMode::Sequence);
     assert!(
-        h.get_by_role_and_label(Role::Button, button)
-            .accesskit_node()
-            .is_disabled()
+        h.query_by_label("Model").is_none(),
+        "the solve is never typed in the GUI"
     );
-    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
-    add(&mut h, vec![file]);
-    until(&mut h, "measured preview", |a| {
+    for button in ["Solve current frame", "Copy solve"] {
+        assert!(
+            h.get_by_role_and_label(Role::Button, button)
+                .accesskit_node()
+                .is_disabled(),
+            "{button} needs a viewed frame"
+        );
+    }
+    // View the second frame first: the clip is still solved on its first.
+    h.state_mut().pending_view = Some(second.canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    let measured = |a: &VKrawApp| {
         viewer(a)
             .state
             .image()
             .is_some_and(|i| i.view.lateral_ca.is_some())
-    });
-    let (revision, solve) = {
-        let v = viewer(h.state());
-        let image = v.state.image().unwrap();
-        (image.revision, image.view.lateral_ca.clone().unwrap())
     };
-    assert_ne!(solve, Default::default());
-    h.get_by_role_and_label(Role::Button, button).click();
+    until(&mut h, "sequence preview", measured);
+    let key = h.state().queue.sequences()[0].key.clone();
+    let viewed = |a: &VKrawApp| {
+        viewer(a)
+            .state
+            .image()
+            .unwrap()
+            .view
+            .lateral_ca
+            .clone()
+            .unwrap()
+    };
+    let expected = {
+        let frame = vkraw_core::raw::load(&first).unwrap();
+        lateral_ca::mosaic::solve(
+            &frame.mosaic,
+            frame.active_area,
+            frame.clipping,
+            lateral_ca::Settings::default(),
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let shared = viewed(h.state());
+    // Summation order differs between runs, in the last bits.
+    let close = |a: &lateral_ca::Solve, b: &lateral_ca::Solve| {
+        a.numbers()
+            .iter()
+            .zip(b.numbers())
+            .all(|(a, b)| (a - b).abs() < 1e-9)
+    };
+    assert!(
+        close(&shared, &expected),
+        "{shared} is the first frame's solve {expected}"
+    );
+    assert_eq!(h.state().clip_solves.solve(&key), Some(shared.clone()));
+    // The viewed frame's own solve replaces the clip's.
+    let revision = revision(h.state());
+    h.get_by_role_and_label(Role::Button, "Solve current frame")
+        .click();
+    until(&mut h, "re-solved preview", |a| {
+        revision < self::revision(a) && measured(a)
+    });
+    let own = viewed(h.state());
+    assert_ne!(own, shared, "the second frame has its own aberration");
+    assert_eq!(h.state().clip_solves.solve(&key), Some(own.clone()));
+    // The copied text applies the viewed image's solve on the command line.
+    h.get_by_role_and_label(Role::Button, "Copy solve").click();
     h.step();
-    let settings = &h.state().settings;
-    assert_eq!(settings.lateral_ca, LateralCaMode::Fixed);
-    assert_eq!(settings.lateral_ca_model, solve.numbers());
-    let fixed = h.state().valid_effective().unwrap();
+    let copied = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("a copy command");
     assert_eq!(
-        fixed.develop.lateral_ca_source,
-        vkraw_core::lateral_ca::Source::Fixed(solve.clone())
+        copied,
+        crate::app::solve_clipboard_text("shot_0002.dng", &own)
     );
-    until(&mut h, "fixed preview", |a| revision < self::revision(a));
-    assert_eq!(
-        viewer(h.state()).state.image().unwrap().view.lateral_ca,
-        Some(solve)
-    );
+    assert!(copied.contains(&format!("--lateral-ca fixed --lateral-ca-model \"{own}\"")));
+    let model: lateral_ca::Solve = copied
+        .lines()
+        .last()
+        .unwrap()
+        .split('"')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(model, own);
 }
 
 /// Highlight reconstruction is a checkbox; Off is not a method to choose,
