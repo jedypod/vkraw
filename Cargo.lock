@@ -1392,7 +1392,7 @@ dependencies = [
 [[package]]
 name = "exr"
 version = "1.74.2"
-source = "git+https://github.com/jedypod/exrs?branch=exrs_optimizations#73fc420cee3eaab9c20da9e133d163b8ee0db1d4"
+source = "git+https://github.com/jedypod/exrs?branch=exrs_optimizations#bc15cd4130169c66ef32c4563f8e97d1217f4b0e"
 dependencies = [
  "bit_field",
  "half",
