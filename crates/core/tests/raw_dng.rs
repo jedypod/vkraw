@@ -246,13 +246,12 @@ fn xtrans_dng_loads_its_6x6_pattern_normalized_and_oriented() {
     let path = dir.path().join("xtrans.DNG");
     std::fs::write(&path, fixture_with_cfa(13, 11, [0, 0], [12, 10], 6, &tile)).unwrap();
     let sensor = sensor_layout(&path);
-    // The DNG pattern is relative to the active-area origin, (1, 1). rawler
-    // re-anchors it at the sensor origin by shifting it forwards rather than
-    // back, which only Bayer's period 2 cannot tell apart, so this checks the
-    // tile up to a translation.
+    // The DNG pattern is relative to the active-area origin, (1, 1); rawler
+    // re-anchors it at the sensor origin, so the tile is seen at (1, 1).
     let fuji = CfaPattern::XTrans(XTransPattern::from_name(FUJI).unwrap());
-    assert!((0..36).any(|i| sensor.mosaic.pattern.shifted(i % 6, i / 6) == fuji));
-    // Repeating 2x2 black levels anchored at the active area; no deltas.
+    assert_eq!(sensor.mosaic.pattern.shifted(1, 1), fuji);
+    // Repeating 2x2 black levels, relative to the active area in the file and
+    // re-anchored at the sensor origin by rawler; no deltas.
     let black = |x: usize, y: usize| [64., 65., 66., 67.][((y - 1) % 2) * 2 + (x - 1) % 2];
     let scale = 8191. - 67.;
     let mut clipping = [f32::INFINITY; 3];

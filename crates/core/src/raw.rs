@@ -304,8 +304,8 @@ pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Resul
     .map(Decoded::Cfa)
 }
 /// A CFA sensor's geometry and levels, independent of the decoder that read
-/// it. Black levels are anchored at the active-area origin; white levels and
-/// channel identities at the sensor's CFA origin.
+/// it. The black-level pattern, white levels and channel identities are
+/// anchored at the sensor origin; black deltas at the active-area origin.
 pub(crate) struct Sensor<'a> {
     pub size: Size,
     /// Camera default crop.
@@ -435,9 +435,7 @@ fn decode_rgb(
     );
     let black = &raw.blacklevel;
     let black_at = |x: usize, y: usize, c: usize| {
-        let bx = (x + black.width - active.x % black.width) % black.width;
-        let by = (y + black.height - active.y % black.height) % black.height;
-        black.levels[(by * black.width + bx) * 3 + c].as_f32()
+        black.levels[((y % black.height) * black.width + x % black.width) * 3 + c].as_f32()
     };
     let max_black = black
         .levels
@@ -606,7 +604,8 @@ impl White {
         }
     }
 }
-/// Black levels in sensor code values, repeating from the active-area origin.
+/// Black levels in sensor code values, repeating from the sensor origin like
+/// the CFA pattern. rawler rotates a DNG's active-area-relative pattern there.
 pub(crate) struct BlackPattern {
     pub width: usize,
     pub height: usize,
@@ -631,8 +630,8 @@ impl BlackPattern {
 }
 /// Black statistics over fewer sites than this are gathered on one thread.
 const SERIAL_SITES: usize = 4096;
-/// Black levels are anchored at the active-area origin, while white levels
-/// and channel identities are anchored at the sensor's CFA origin.
+/// The black-level pattern, white levels and channel identities are anchored
+/// at the sensor origin; the black deltas at the active-area origin.
 pub(crate) struct Normalization<'a> {
     pub active: Rect,
     pub pattern: CfaPattern,
@@ -677,8 +676,8 @@ impl Normalization<'_> {
         }
     }
     fn black_at(&self, x: usize, y: usize) -> f32 {
-        let bx = (x + self.black.width - self.active.x % self.black.width) % self.black.width;
-        let by = (y + self.black.height - self.active.y % self.black.height) % self.black.height;
+        let bx = x % self.black.width;
+        let by = y % self.black.height;
         let mut b = self.black.levels[by * self.black.width + bx];
         if x >= self.active.x && x < self.active.x + self.active.width {
             b += self.dh.map_or(0., |v| v[x - self.active.x] as f32);
@@ -793,9 +792,7 @@ mod tests {
                             dv: deltas.then_some(dv.as_slice()),
                         };
                         let reference_black = |x: usize, y: usize| {
-                            let bx = (x + bw - active.x % bw) % bw;
-                            let by = (y + bh - active.y % bh) % bh;
-                            let mut value = black.levels[by * bw + bx].as_f32();
+                            let mut value = black.levels[(y % bh) * bw + x % bw].as_f32();
                             if deltas && x >= active.x && x < active.x + active.width {
                                 value += dh[x - active.x] as f32;
                             }
@@ -930,11 +927,8 @@ mod tests {
                     dh: None,
                     dv: None,
                 };
-                let reference_black = |x: usize, y: usize| {
-                    let bx = (x + bw - active.x % bw) % bw;
-                    let by = (y + bh - active.y % bh) % bh;
-                    black.levels[by * bw + bx].as_f32()
-                };
+                let reference_black =
+                    |x: usize, y: usize| black.levels[(y % bh) * bw + x % bw].as_f32();
                 let mut max_black = f32::NEG_INFINITY;
                 let mut margins = [f32::INFINITY; 3];
                 for y in active.y..active.y + active.height {
