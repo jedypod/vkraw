@@ -1148,6 +1148,21 @@ impl VKrawApp {
         );
     }
     fn viewer_commands(&mut self, ctx: &egui::Context) {
+        let key = self.valid_effective().map(|e| e.processing_key());
+        let changed = self
+            .viewer
+            .lock()
+            .unwrap()
+            .process_snapshot(&mut self.settings, key);
+        if changed {
+            self.field_errors.clear();
+            self.settings_view.reset_text();
+            self.settings_changed();
+            // Apply the selected state's colour/LUT before drawing its first
+            // cached frame, including when a live-colour edit was pending.
+            let shared = self.viewer.clone();
+            self.update_preview(ctx, &mut shared.lock().unwrap());
+        }
         let (requested, step, clip_step, current, drops) = {
             let mut viewer = self.viewer.lock().unwrap();
             let current = viewer.state.target().map(|t| t.frame);

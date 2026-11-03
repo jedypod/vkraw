@@ -156,6 +156,23 @@ impl ViewerState {
         }
         false
     }
+    /// Restore an already completed preview for this target. Revisions remain
+    /// monotonic, so outstanding worker results cannot replace it.
+    pub fn restore_cached(&mut self, image: Arc<PreviewImage>, target: ViewTarget) {
+        if self.target.as_ref() != Some(&target) {
+            return;
+        }
+        self.next_revision = self.next_revision.max(image.revision);
+        self.requested = Some(Requested {
+            revision: image.revision,
+            frame: image.frame,
+            processing_key: image.processing_key,
+        });
+        self.image = Some(image);
+        self.image_target = Some(target);
+        self.stage = None;
+        self.error = None;
+    }
     /// The matrix showing the displayed image in `effective`'s colour while
     /// its develop runs. None once that develop arrives, or failed: the image
     /// is then shown as it was developed.

@@ -503,6 +503,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     }
     h.get_by_label("Toggle Snapshot").click_accesskit();
     h.step();
+    h.step();
     let v = viewer(h.state());
     assert!(Arc::ptr_eq(v.displayed_image().unwrap(), &original));
     assert_eq!(v.state.display.exposure, -1.);
@@ -523,6 +524,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
     let snapshot_at = sample_at(&h);
     h.get_by_label("Toggle Snapshot").click_accesskit();
     h.step();
+    h.step();
     let live = h.render().unwrap();
     let live_at = sample_at(&h);
     let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
@@ -532,23 +534,25 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         snapshot.get_pixel(snapshot_at.0, snapshot_at.1),
         live.get_pixel(live_at.0, live_at.1)
     );
-    // Holding T shows the snapshot, even if the button still has keyboard focus.
+    // Pressing T toggles even if the button still has keyboard focus.
     h.input_mut()
         .events
         .push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
     h.get_by_label("Toggle Snapshot").focus();
+    h.step();
     h.step();
     let shows_original = |h: &Harness<'static, VKrawApp>| {
         Arc::ptr_eq(viewer(h.state()).displayed_image().unwrap(), &original)
     };
     h.key_down(egui::Key::T);
     h.step();
+    h.step();
     let recalled = h.render().unwrap();
     {
         let v = viewer(h.state());
         assert!(
             Arc::ptr_eq(v.displayed_image().unwrap(), &original),
-            "holding T shows the stored float image; shown r{} live r{}",
+            "pressing T shows the stored float image; shown r{} live r{}",
             v.displayed_image().unwrap().revision,
             v.state.image().unwrap().revision
         );
@@ -563,7 +567,7 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         snapshot.get_pixel(snapshot_at.0, snapshot_at.1),
         recalled.get_pixel(recalled_at.0, recalled_at.1)
     );
-    // Key repeats keep the snapshot without flicker; release returns to live.
+    // Repeats, release and focus loss retain the selected settings state.
     for _ in 0..3 {
         h.event(egui::Event::Key {
             key: egui::Key::T,
@@ -573,173 +577,110 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
             modifiers: egui::Modifiers::NONE,
         });
         h.step();
-        assert!(shows_original(&h), "a key repeat keeps the snapshot");
+        h.step();
+        assert!(shows_original(&h));
     }
     h.key_up(egui::Key::T);
     h.step();
-    assert!(!shows_original(&h), "releasing T returns to the live image");
-    // Losing window focus while T is held also returns to the live image.
-    h.key_down(egui::Key::T);
     h.step();
     assert!(shows_original(&h));
     h.event(egui::Event::WindowFocused(false));
     h.step();
-    assert!(!shows_original(&h), "focus loss releases the held snapshot");
-    h.event(egui::Event::WindowFocused(true));
-    h.key_up(egui::Key::T);
-    h.step();
-    assert!(!shows_original(&h));
-    // From a clicked snapshot, releasing a held T also returns to live.
-    h.get_by_label("Toggle Snapshot").click_accesskit();
-    h.step();
-    h.get_by_label("Sequence frame").focus();
-    h.step();
-    h.key_press(egui::Key::Space);
-    h.step();
-    assert!(
-        shows_original(&h),
-        "Space is no longer the snapshot shortcut"
-    );
-    h.key_down(egui::Key::T);
     h.step();
     assert!(shows_original(&h));
-    h.key_up(egui::Key::T);
+    h.event(egui::Event::WindowFocused(true));
+    h.key_press(egui::Key::T);
     h.step();
-    assert!(!shows_original(&h), "releasing T returns to the live image");
+    h.step();
+    assert!(!shows_original(&h));
+    assert_eq!(h.state().settings.white_balance.gains, [0.1, 1., 0.1]);
+    // Text input owns T.
     h.query_all_by_value("1.80")
         .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
         .unwrap()
         .focus();
     h.step();
-    h.key_down(egui::Key::T);
     h.step();
-    assert!(
-        !shows_original(&h),
-        "T while editing does not show the snapshot"
-    );
-    h.key_up(egui::Key::T);
-    h.step();
-    // The button sits to the right of Reset display, when the row fits.
-    h.set_size(egui::vec2(2000., 950.));
+    h.key_press(egui::Key::T);
     h.step();
     h.step();
-    let reset = h.get_by_label("Reset display").rect();
+    assert!(!shows_original(&h));
+    h.key_press(egui::Key::Escape);
+    h.step();
+    h.step();
+    let heading = h.get_by_label("Process Settings").rect();
     let button = h.get_by_label("Toggle Snapshot").rect();
-    assert!(
-        button.left() > reset.right() && (button.center().y - reset.center().y).abs() < 1.,
-        "snapshot button {button:?} follows Reset display {reset:?}"
-    );
-    // Ctrl-click replaces the snapshot with the live image.
+    assert!(button.top() >= heading.bottom() && button.left() < heading.right());
+    // The saved settings follow navigation to a differently sized image.
+    let next = h
+        .state()
+        .queue
+        .frames()
+        .find(|f| f.id != original.frame)
+        .unwrap()
+        .id;
+    h.state_mut().queue_view.select_frame(next);
+    until(&mut h, "next live image", |a| {
+        viewer(a).state.image().is_some_and(|i| i.frame == next)
+    });
+    h.step();
+    h.step();
+    let live_next = viewer(h.state()).state.image().unwrap().clone();
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    h.step();
+    until(&mut h, "next snapshot image", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.frame == next && i.processing_key == original.processing_key)
+    });
+    assert_ne!(h.state().settings.white_balance.gains, [0.1, 1., 0.1]);
+    let saved_next = viewer(h.state()).state.image().unwrap().clone();
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    h.step();
+    assert!(Arc::ptr_eq(
+        viewer(h.state()).state.image().unwrap(),
+        &live_next
+    ));
+    h.get_by_label("Toggle Snapshot").click_accesskit();
+    h.step();
+    h.step();
+    assert!(Arc::ptr_eq(
+        viewer(h.state()).state.image().unwrap(),
+        &saved_next
+    ));
+    // Replacing and clearing use the existing modifier shortcuts.
     h.get_by_label("Toggle Snapshot")
         .click_modifiers(egui::Modifiers::CTRL);
     h.step();
     h.step();
-    h.get_by_label("Toggle Snapshot").click_accesskit();
-    h.step();
-    {
-        let v = viewer(h.state());
-        assert!(
-            Arc::ptr_eq(v.displayed_image().unwrap(), v.state.image().unwrap()),
-            "Ctrl-click takes a new snapshot of the live image"
-        );
-    }
-    assert!(!shows_original(&h));
-    h.get_by_label("Toggle Snapshot").click_accesskit();
-    h.step();
-    // Shift-click clears it.
     h.get_by_label("Toggle Snapshot")
         .click_modifiers(egui::Modifiers::SHIFT);
     h.step();
     h.step();
     h.get_by_label("Snapshot");
-    let cleared = h.render().unwrap();
-    let cleared_at = sample_at(&h);
-    assert_eq!(
-        live.get_pixel(live_at.0, live_at.1),
-        cleared.get_pixel(cleared_at.0, cleared_at.1)
-    );
-    assert!(!Arc::ptr_eq(
-        viewer(h.state()).state.image().unwrap(),
-        &original
-    ));
-    assert!(!d.path().join("out").exists());
-    let full = viewer(h.state()).state.image().unwrap().clone();
-    h.get_by_label("Snapshot").click_accesskit();
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
+    h.event(egui::Event::PointerMoved(egui::pos2(
+        (l + r) / 2.,
+        (t + b) / 2.,
+    )));
     h.step();
-    h.step();
-    h.get_by_label("Toggle Snapshot").click_accesskit();
-    h.step();
-    h.state_mut().settings.algorithm = "half".into();
-    h.state_mut().settings_changed();
-    until(&mut h, "half-sized live preview", |a| {
-        viewer(a)
-            .state
-            .image()
-            .is_some_and(|i| i.revision > full.revision)
-    });
-    assert!(
-        Arc::ptr_eq(viewer(h.state()).displayed_image().unwrap(), &full),
-        "processing continues while showing the snapshot"
-    );
-    viewer(h.state()).framing = Framing::Fit;
-    h.step();
-    let pose = {
-        let v = viewer(h.state());
-        (v.zoom, v.center)
-    };
-    h.get_by_label("Toggle Snapshot").click_accesskit();
-    h.step();
-    {
-        let v = viewer(h.state());
-        assert_eq!((v.zoom, v.center), pose);
-        assert!(!Arc::ptr_eq(v.displayed_image().unwrap(), &full));
-    }
-    h.get_by_label("Toggle Snapshot").click_accesskit();
-    h.step();
-    let v = viewer(h.state());
-    assert!(Arc::ptr_eq(v.displayed_image().unwrap(), &full));
-    assert_ne!(
-        v.displayed_image().unwrap().view.width,
-        v.state.image().unwrap().view.width
-    );
-    assert_eq!(
-        (v.zoom, v.center),
-        pose,
-        "Fit stays anchored to the live image when toggling a differently sized snapshot"
-    );
-    drop(v);
-    // Ctrl+T takes a new snapshot of the half-sized live image; Shift+T clears it.
-    h.get_by_label("Toggle Snapshot").click_accesskit();
-    h.step();
-    h.input_mut()
-        .events
-        .push(egui::Event::PointerMoved(egui::pos2(x as f32, y as f32)));
     h.step();
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::T);
     h.step();
-    h.key_down(egui::Key::T);
     h.step();
-    {
-        let v = viewer(h.state());
-        let shown = v.displayed_image().unwrap();
-        assert!(
-            Arc::ptr_eq(shown, v.state.image().unwrap()) && !Arc::ptr_eq(shown, &full),
-            "Ctrl+T replaces the snapshot with the live image"
-        );
-    }
-    h.key_up(egui::Key::T);
-    h.step();
+    h.get_by_label("Toggle Snapshot");
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::T);
     h.step();
+    h.step();
     h.get_by_label("Snapshot");
-    h.key_down(egui::Key::T);
+    h.key_press(egui::Key::T);
     h.step();
-    assert!(
-        h.query_by_label("Toggle Snapshot").is_none(),
-        "T without a snapshot does not take one"
-    );
-    h.key_up(egui::Key::T);
     h.step();
+    assert!(h.query_by_label("Toggle Snapshot").is_none());
+    assert!(!d.path().join("out").exists());
 }
 
 #[test]

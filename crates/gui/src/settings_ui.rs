@@ -100,6 +100,13 @@ impl SettingsView {
                 }
             });
         });
+        {
+            let mut viewer = app.viewer.lock().unwrap();
+            crate::viewer_ui::snapshot_button(ui, &mut viewer);
+            if over_panel {
+                crate::viewer_ui::snapshot_keys(ui, &mut viewer);
+            }
+        }
         egui::Frame::group(ui.style())
             .fill(ui.visuals().faint_bg_color)
             .show(ui, |ui| {

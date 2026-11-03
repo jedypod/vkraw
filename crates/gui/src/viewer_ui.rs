@@ -44,19 +44,22 @@ pub enum Framing {
 pub fn id() -> ViewportId {
     ViewportId::from_hash_of("vkraw-viewer")
 }
-/// An immutable float preview; its existing retention keeps memory accounted.
+/// The alternate settings state and its most recent matching float preview.
 struct Snapshot {
-    image: Arc<PreviewImage>,
-    target: ViewTarget,
-    /// The live colour on screen when it was taken.
-    correction: Option<Correction>,
+    settings: vkraw_app::settings::Settings,
+    cached: Option<(Arc<PreviewImage>, ViewTarget)>,
     showing: bool,
-    /// Shown because T is held; released when T is no longer down.
-    held: bool,
+}
+#[derive(Clone, Copy)]
+enum SnapshotCommand {
+    Capture,
+    Toggle,
+    Clear,
 }
 pub struct ViewerShared {
     pub state: ViewerState,
     snapshot: Option<Snapshot>,
+    snapshot_command: Option<SnapshotCommand>,
     pub framing: Framing,
     /// Zoom being typed, after a double-click on the zoom menu.
     pub(crate) zoom_text: Option<String>,
@@ -113,6 +116,7 @@ pub struct ViewerShared {
 #[derive(PartialEq)]
 struct Shown {
     title: String,
+    snapshot_showing: bool,
     presentation: Presentation,
     settings_error: Option<String>,
     import_note: Option<String>,
@@ -133,6 +137,7 @@ impl ViewerShared {
         let mut shared = Self {
             state: ViewerState::default(),
             snapshot: None,
+            snapshot_command: None,
             framing: Framing::Fit,
             zoom_text: None,
             zoom: 1.,
@@ -174,25 +179,54 @@ impl ViewerShared {
         self.snapshot.as_ref().filter(|snapshot| snapshot.showing)
     }
     pub fn displayed_image(&self) -> Option<&Arc<PreviewImage>> {
-        self.showing_snapshot()
-            .map(|snapshot| &snapshot.image)
-            .or_else(|| self.state.image())
+        self.state.image()
     }
     fn displayed_target(&self) -> Option<&ViewTarget> {
-        self.showing_snapshot()
-            .map(|snapshot| &snapshot.target)
-            .or_else(|| self.state.image_target())
+        self.state.image_target()
     }
-    fn capture_snapshot(&mut self) {
-        if let (Some(image), Some(target)) = (self.state.image(), self.state.image_target()) {
-            self.snapshot = Some(Snapshot {
-                image: image.clone(),
-                target: target.clone(),
-                correction: self.correction,
-                showing: false,
-                held: false,
-            });
+    /// Apply commands on the application thread, where settings are owned.
+    pub fn process_snapshot(
+        &mut self,
+        settings: &mut vkraw_app::settings::Settings,
+        key: Option<u64>,
+    ) -> bool {
+        let Some(command) = self.snapshot_command.take() else {
+            return false;
+        };
+        let cached = || {
+            self.state
+                .image()
+                .zip(self.state.image_target())
+                .filter(|(image, target)| {
+                    Some(image.processing_key) == key && self.state.target() == Some(*target)
+                })
+                .map(|(image, target)| (image.clone(), target.clone()))
+        };
+        match command {
+            SnapshotCommand::Capture => {
+                self.snapshot = Some(Snapshot {
+                    settings: settings.clone(),
+                    cached: cached(),
+                    showing: false,
+                });
+            }
+            SnapshotCommand::Clear => {
+                self.snapshot = None;
+            }
+            SnapshotCommand::Toggle => {
+                let current = cached();
+                if let Some(snapshot) = &mut self.snapshot {
+                    std::mem::swap(settings, &mut snapshot.settings);
+                    let saved = std::mem::replace(&mut snapshot.cached, current);
+                    snapshot.showing = !snapshot.showing;
+                    if let Some((image, target)) = saved {
+                        self.state.restore_cached(image, target);
+                    }
+                    return true;
+                }
+            }
         }
+        false
     }
     /// Keep the view transform when the next target belongs to this sequence.
     pub fn set_target(
@@ -200,6 +234,14 @@ impl ViewerShared {
         target: Option<ViewTarget>,
         sequence: Option<Arc<Sequence<FrameId>>>,
     ) {
+        if let Some(snapshot) = &mut self.snapshot
+            && snapshot
+                .cached
+                .as_ref()
+                .is_some_and(|(_, cached)| Some(cached) != target.as_ref())
+        {
+            snapshot.cached = None;
+        }
         let same_sequence = self.state.target().is_some()
             && self
                 .sequence
@@ -255,13 +297,18 @@ pub fn view(ui: &mut Ui, s: &mut ViewerShared, native: bool) {
 }
 /// Requests the main window handles at the start of its next frame.
 pub fn pending(s: &ViewerShared) -> bool {
-    s.step != 0 || s.clip_step != 0 || s.requested_frame.is_some() || !s.drops.is_empty()
+    s.snapshot_command.is_some()
+        || s.step != 0
+        || s.clip_step != 0
+        || s.requested_frame.is_some()
+        || !s.drops.is_empty()
 }
 /// Whether what the viewer draws from main window state changed since this
 /// last returned true.
 pub fn changed(s: &mut ViewerShared) -> bool {
     let shown = Shown {
         title: title(s),
+        snapshot_showing: s.showing_snapshot().is_some(),
         presentation: s.state.presentation(s.processing_key),
         settings_error: s.settings_error.clone(),
         import_note: s.import_note.clone(),
@@ -284,12 +331,6 @@ pub fn dock(s: &mut ViewerShared) {
     s.pending_fit = None;
 }
 fn title(s: &ViewerShared) -> String {
-    if let Some(snapshot) = s.showing_snapshot() {
-        return format!(
-            "vkraw viewer — Snapshot · {} · {} · r{}",
-            snapshot.target.name, snapshot.image.view.gamut, snapshot.image.revision
-        );
-    }
     let Some(target) = s.state.target() else {
         return "vkraw viewer — Select a RAW frame".into();
     };
@@ -383,44 +424,43 @@ fn body(ui: &mut Ui, s: &mut ViewerShared) {
         .frame(egui::Frame::NONE.fill(Color32::BLACK))
         .show_inside(ui, |ui| image_area(ui, s));
 }
-/// Holding T shows the snapshot until T is released (or the window loses
-/// focus, which clears held keys); Ctrl+T takes a new snapshot and Shift+T
-/// clears it. Keys work across viewer controls; text edits keep them for entry.
-fn snapshot_keys(ui: &Ui, s: &mut ViewerShared) {
+/// T toggles once per press; key repeats are ignored. Text edits keep T.
+pub(crate) fn snapshot_keys(ui: &Ui, s: &mut ViewerShared) {
     let typing = ui
         .memory(|m| m.focused())
         .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
-    let before = s.showing_snapshot().is_some();
     if (s.native || ui.rect_contains_pointer(ui.max_rect())) && !typing {
-        ui.input_mut(|i| {
-            let m = i.modifiers;
-            if m.matches_exact(egui::Modifiers::CTRL)
-                && i.consume_key(egui::Modifiers::CTRL, egui::Key::T)
-            {
-                s.capture_snapshot();
-            } else if m.matches_exact(egui::Modifiers::SHIFT)
-                && i.consume_key(egui::Modifiers::SHIFT, egui::Key::T)
-            {
-                s.snapshot = None;
-            } else if m.is_none()
-                && i.consume_key(egui::Modifiers::NONE, egui::Key::T)
-                && let Some(snapshot) = &mut s.snapshot
-            {
-                // Key repeats only re-assert the hold.
-                snapshot.showing = true;
-                snapshot.held = true;
-            }
+        let command = ui.input(|i| {
+            i.events.iter().find_map(|event| {
+                if let egui::Event::Key {
+                    key: egui::Key::T,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if modifiers.matches_exact(egui::Modifiers::CTRL) {
+                        Some(SnapshotCommand::Capture)
+                    } else if modifiers.matches_exact(egui::Modifiers::SHIFT) {
+                        Some(SnapshotCommand::Clear)
+                    } else if modifiers.is_none() {
+                        Some(SnapshotCommand::Toggle)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
         });
-    }
-    if let Some(snapshot) = &mut s.snapshot
-        && snapshot.held
-        && !ui.input(|i| i.key_down(egui::Key::T))
-    {
-        snapshot.held = false;
-        snapshot.showing = false;
-    }
-    if s.showing_snapshot().is_some() != before {
-        ui.ctx().request_repaint_of(ViewportId::ROOT);
+        if let Some(command) = command {
+            s.snapshot_command = Some(command);
+            ui.input_mut(|i| {
+                i.consume_key(i.modifiers, egui::Key::T);
+            });
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
     }
 }
 fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
@@ -625,8 +665,6 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         {
             s.reset_display();
         }
-        ui.separator();
-        snapshot_button(ui, s);
     });
     for error in [&s.exposure_error, &s.gamma_error].into_iter().flatten() {
         ui.colored_label(
@@ -721,34 +759,34 @@ fn parse_zoom(text: &str) -> Result<f32, String> {
 }
 /// Click captures, then toggles between the snapshot and the live preview;
 /// Ctrl-click takes a new snapshot and Shift-click clears it.
-fn snapshot_button(ui: &mut Ui, s: &mut ViewerShared) {
+pub(crate) fn snapshot_button(ui: &mut Ui, s: &mut ViewerShared) {
     let label = if s.snapshot.is_some() {
         "Toggle Snapshot"
     } else {
         "Snapshot"
     };
     let response = ui.add_enabled(
-        s.snapshot.is_some() || s.state.image().is_some(),
+        true,
         egui::Button::new(label)
             .min_size(vec2(120., 0.))
             .selected(s.showing_snapshot().is_some()),
     );
     if !response
-        .on_hover_text("Capture the current float image. Once stored, click to toggle between the snapshot and live preview, or hold T to show the snapshot until released; both use the current zoom, pan and display controls. Ctrl-click or Ctrl+T takes a new snapshot; Shift-click or Shift+T clears it. Kept in memory until cleared or the application exits.")
+        .on_hover_text("Store all current process settings and the matching preview. Click or press T to toggle settings states. The saved settings follow image navigation; their preview renders on demand. Display controls stay independent. Ctrl-click or Ctrl+T replaces the snapshot; Shift-click or Shift+T clears it. Kept until cleared or the application exits.")
         .clicked()
     {
         return;
     }
     let modifiers = ui.input(|i| i.modifiers);
-    if modifiers.ctrl {
-        s.capture_snapshot();
+    s.snapshot_command = Some(if modifiers.ctrl {
+        SnapshotCommand::Capture
     } else if modifiers.shift {
-        s.snapshot = None;
-    } else if let Some(snapshot) = &mut s.snapshot {
-        snapshot.showing = !snapshot.showing;
+        SnapshotCommand::Clear
+    } else if s.snapshot.is_some() {
+        SnapshotCommand::Toggle
     } else {
-        s.capture_snapshot();
-    }
+        SnapshotCommand::Capture
+    });
     ui.ctx().request_repaint_of(ViewportId::ROOT);
 }
 /// The exposure slider: u in [-1, 1] maps to stops with finer control near
@@ -1018,9 +1056,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         keys(ui, s);
     }
     let presentation = s.state.presentation(s.processing_key);
-    let image = if let Some(snapshot) = s.showing_snapshot() {
-        snapshot.image.clone()
-    } else {
+    let image = {
         match presentation {
             Presentation::Empty => {
                 message("Select a RAW frame", Color32::from_gray(230));
@@ -1047,10 +1083,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             Presentation::Image { .. } => s.state.image().cloned().unwrap(),
         }
     };
-    let correction = match s.showing_snapshot() {
-        Some(snapshot) => snapshot.correction,
-        None => s.correction,
-    };
+    let correction = s.correction;
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
     let view = &image.view;
@@ -1077,17 +1110,14 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         }
     }
     if s.framing != Framing::Manual {
-        // Toggling a differently sized snapshot must keep the live view's framing.
-        let reference = s.state.image().unwrap_or(&image);
-        let (fit_w, fit_h) = (reference.view.width as f32, reference.view.height as f32);
-        let (x, y) = ((right - left) / fit_w, (bottom - top) / fit_h);
+        let (x, y) = ((right - left) / w, (bottom - top) / h);
         let zoom = if s.framing == Framing::Fit {
             x.min(y)
         } else {
             x.max(y)
         };
         s.zoom = zoom.min(FIT_ZOOM_MAX);
-        s.center = [fit_w / 2., fit_h / 2.];
+        s.center = [w / 2., h / 2.];
     }
     // Zoom to cursor and pan.
     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -1188,15 +1218,10 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         rect,
         ImageCallback {
             image: image.clone(),
-            comparison_image: s.snapshot.as_ref().map(|snapshot| {
-                if snapshot.showing {
-                    s.state
-                        .image()
-                        .map_or(snapshot.image.revision, |live| live.revision)
-                } else {
-                    snapshot.image.revision
-                }
-            }),
+            comparison_image: s
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.cached.as_ref().map(|(image, _)| image.revision)),
             quads,
             display: s.state.display,
             lut: s.lut.clone(),
@@ -1218,12 +1243,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         .state
         .image_target()
         .filter(|shown| s.state.target().is_some_and(|t| t.frame != shown.frame));
-    let overlay = if let Some(snapshot) = s.showing_snapshot() {
-        Some(format!(
-            "Snapshot — {} · r{}",
-            snapshot.target.name, snapshot.image.revision
-        ))
-    } else {
+    let overlay = {
         match presentation {
             Presentation::Image { error: Some(e), .. } => Some(format!("Update failed: {e}")),
             Presentation::Image { .. } if previous_frame.is_some() => {
@@ -1242,6 +1262,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             Presentation::Image { current: false, .. } => {
                 Some("Showing previous settings".to_owned())
             }
+            _ if s.showing_snapshot().is_some() => Some("Snapshot settings".to_owned()),
             _ => None,
         }
     };
@@ -1407,5 +1428,30 @@ mod tests {
             vec2(50., 40.),
         );
         assert_eq!(size, vec2(420., 300.));
+    }
+
+    #[test]
+    fn snapshots_swap_complete_settings_without_an_image_and_clear_keeps_active() {
+        use vkraw_app::settings::Settings;
+        let mut v = ViewerShared::new();
+        let mut settings = Settings::default();
+        let original = settings.clone();
+        v.snapshot_command = Some(SnapshotCommand::Capture);
+        assert!(!v.process_snapshot(&mut settings, None));
+        settings.hot_pixel_color_difference = false;
+        settings.algorithm = "half".into();
+        settings.sharpen = 0.7;
+        let other = settings.clone();
+        v.snapshot_command = Some(SnapshotCommand::Toggle);
+        assert!(v.process_snapshot(&mut settings, None));
+        assert_eq!(settings, original);
+        v.snapshot_command = Some(SnapshotCommand::Toggle);
+        assert!(v.process_snapshot(&mut settings, None));
+        assert_eq!(settings, other);
+        v.snapshot_command = Some(SnapshotCommand::Clear);
+        assert!(!v.process_snapshot(&mut settings, None));
+        assert_eq!(settings, other);
+        v.snapshot_command = Some(SnapshotCommand::Toggle);
+        assert!(!v.process_snapshot(&mut settings, None));
     }
 }

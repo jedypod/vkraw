@@ -465,6 +465,27 @@ fn rapid_frame_changes_never_show_an_older_frame_under_a_newer_target() {
             ..
         }
     ));
+    // Restoring a completed comparison rejects the outstanding settings request.
+    let cached = viewer.image().unwrap().clone();
+    let target = viewer.image_target().unwrap().clone();
+    let obsolete = viewer.request(&changed).unwrap();
+    viewer.restore_cached(cached.clone(), target);
+    assert!(!viewer.needs_request(cached.processing_key));
+    assert!(!viewer.apply(PreviewEvent::Failed {
+        revision: obsolete.revision,
+        frame: obsolete.frame,
+        message: "stale".into()
+    }));
+    assert!(matches!(
+        viewer.presentation(Some(cached.processing_key)),
+        Presentation::Image {
+            current: true,
+            updating: false,
+            error: None,
+            ..
+        }
+    ));
+    assert!(viewer.request(&changed).unwrap().revision > obsolete.revision);
     // Removing the target clears the viewer.
     viewer.set_target(None);
     assert_eq!(viewer.presentation(None), Presentation::Empty);

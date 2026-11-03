@@ -240,36 +240,31 @@ do not re-render.
 
 ### Snapshot comparison
 
-Click **Snapshot** at the right end of the viewer toolbar, after **Reset
-display**, to store the currently displayed full float image. The button
-becomes **Toggle Snapshot**; click it to switch between that snapshot and the
-latest live preview. Hold **T** to show the snapshot; releasing T (or switching
-away from the window) returns to the live preview, and key repeat does not
-flicker. The button is highlighted and an overlay labels the snapshot when it
-is displayed. Comparison switches present the complete visible image,
-including when its textures need reloading. Live and snapshot textures share
-the existing display cache budget.
-**Ctrl+T** or **Ctrl-click** the button replaces the snapshot with the current
-image; **Shift+T** or **Shift-click** clears it and returns to live view. The
-tooltip explains these actions.
+Click **Snapshot** in **Process Settings** to store all current settings and
+retain the matching float preview. The button becomes **Toggle Snapshot**.
+Click it or press and release **T** to switch between the two settings states;
+the controls show the active state, and edits affect that state. Key repeat,
+release and window focus changes do not toggle again.
 
-The snapshot retains the original scene-linear pixels before exposure,
-tonescale, gamma and channel selection. Both views use the current display
-controls, zoom and pan, so adjustments apply equally while comparing. Toggling
-a differently sized snapshot also preserves the live image's Fit view. The
-status, source metadata and pixel inspector describe the image being displayed.
-T, Ctrl+T and Shift+T work over the viewer's controls, including the sequence
-slider, while text entry keeps its normal keyboard input.
+The saved settings follow image navigation. On the first toggle after changing
+images, the new image is rendered with those settings; subsequent toggles reuse
+the two cached previews. A previous image is never presented as a completed
+snapshot of the new target. While rendering, the usual updating/error overlays
+identify any retained pixels. Cached float buffers are shared without copying
+and remain charged to the processing memory budget; textures share the display
+cache budget.
 
-Processing and frame navigation continue while a snapshot is displayed. Only
-one snapshot is stored, in memory, until cleared or the application exits;
-closing and reopening the viewer keeps it. It is not saved with the session or
-written to exports. The immutable float preview is retained without copying
-its buffers, and stays charged against the existing processing memory budget.
-Capture is disabled until a completed preview is available; T without a
-snapshot has no effect, and Ctrl+T without a preview keeps any existing
-snapshot.
+**Ctrl+T** or **Ctrl-click** replaces the snapshot with the active settings;
+**Shift+T** or **Shift-click** clears the alternate state and keeps the active
+settings. Capture also works before a preview is available. T without a saved
+state does nothing. These shortcuts work over viewer controls and Process
+Settings, except during text entry.
 
+Exposure, tonescale, gamma and channel selection are independent display
+controls and apply equally to both states, as do zoom and pan. The status and
+pixel inspector describe the displayed pixels. The settings snapshot lasts until
+cleared or the application exits; it is not saved with the session. Exports use
+the active settings.
 
 ### Display contract
 
