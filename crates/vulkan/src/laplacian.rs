@@ -276,10 +276,10 @@ impl super::VulkanBackend {
         for request in &footprint.requests {
             if request.usage.contains(wgpu::BufferUsages::STORAGE) && request.bytes > binding_limit
             {
-                return Err(super::memory::AdmissionError(
-                    request.bytes as usize,
-                    binding_limit as usize,
-                )
+                return Err(crate::FrameError(format!(
+                    "{} of {} bytes exceeds the Vulkan binding limit {binding_limit}",
+                    request.label, request.bytes
+                ))
                 .into());
             }
         }
@@ -518,7 +518,9 @@ impl super::VulkanBackend {
         let (out, finite) = super::readback::copy_plane(&mapped);
         drop(mapped);
         pool.readback.unmap();
-        ensure!(finite, "nonfinite Vulkan Laplacian result");
+        if !finite {
+            return Err(crate::FrameError("nonfinite Vulkan Laplacian result".into()).into());
+        }
         Ok(out)
     }
 }

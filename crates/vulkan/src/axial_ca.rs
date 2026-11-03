@@ -706,7 +706,9 @@ impl super::VulkanBackend {
         let (samples, finite) = crate::readback::copy_plane(&mapped);
         drop(mapped);
         buffer.unmap();
-        ensure!(finite, "nonfinite Vulkan axial CA result");
+        if !finite {
+            return Err(crate::FrameError("nonfinite Vulkan axial CA result".into()).into());
+        }
         Ok(samples)
     }
 }

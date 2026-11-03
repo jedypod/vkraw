@@ -330,19 +330,35 @@ struct ResidualAdmission {
     fallback: bool,
 }
 #[test]
-fn allocation_error_classification_preserves_context_without_matching_messages() {
+fn allocation_failures_and_admission_declines_are_memory() {
     let memory = anyhow::Error::new(wgpu::Error::OutOfMemory {
         source: Box::new(std::io::Error::other("device allocation failed")),
     })
     .context("Vulkan execution failed")
     .context("tile interior (10, 20)");
-    assert!(is_gpu_memory_error(&memory));
+    assert_eq!(classify(&memory), Failure::Memory);
+    let declined = anyhow::Error::new(memory::AdmissionError(10, 5)).context("axial CA");
+    assert_eq!(classify(&declined), Failure::Memory);
+}
+#[test]
+fn nonfinite_results_are_the_frames() {
+    let error = anyhow::Error::new(FrameError("nonfinite Vulkan Laplacian result".into()))
+        .context("highlight solve");
+    assert_eq!(classify(&error), Failure::Frame);
+}
+/// Classification reads types, never messages.
+#[test]
+fn everything_else_is_the_gpus() {
     let validation = anyhow::Error::new(wgpu::Error::Validation {
         source: Box::new(std::io::Error::other("invalid binding")),
         description: "out of memory mentioned in a validation message".into(),
     });
-    assert!(!is_gpu_memory_error(&validation));
-    assert!(!is_gpu_memory_error(&anyhow::anyhow!("out of memory")));
+    assert_eq!(classify(&validation), Failure::Gpu);
+    assert_eq!(classify(&anyhow::anyhow!("out of memory")), Failure::Gpu);
+    assert_eq!(
+        classify(&anyhow::anyhow!("nonfinite").context("download timeout")),
+        Failure::Gpu
+    );
 }
 #[test]
 fn all_algorithms_admit_large_frames_with_tiling_and_cpu_fallback_under_4gib() {

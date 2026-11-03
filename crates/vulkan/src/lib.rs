@@ -939,10 +939,9 @@ impl Readback {
             {
                 frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
             }
-            ensure!(
-                flags & output::NONFINITE == 0,
-                "processing produced nonfinite RGB"
-            );
+            if flags & output::NONFINITE != 0 {
+                return Err(FrameError("processing produced nonfinite RGB".into()).into());
+            }
             if flags & output::OUT_OF_RANGE != 0 {
                 return Err(SampleRangeError.into());
             }
@@ -953,7 +952,9 @@ impl Readback {
             .map(|plane| {
                 let (samples, finite) = readback::copy_plane(plane);
                 // The message of `RgbImage::ensure_finite`.
-                ensure!(finite, "processing produced nonfinite RGB");
+                if !finite {
+                    return Err(FrameError("processing produced nonfinite RGB".into()).into());
+                }
                 Plane::new(size, samples)
             })
             .collect();
@@ -1190,7 +1191,7 @@ impl ComputeBackend for VulkanBackend {
         Ok(())
     }
     fn is_memory_error(&self, error: &anyhow::Error) -> bool {
-        is_gpu_memory_error(error)
+        classify(error) == Failure::Memory
     }
     fn demosaic(
         &self,
@@ -1215,12 +1216,42 @@ impl ComputeBackend for VulkanBackend {
     }
 }
 
-fn is_gpu_memory_error(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<memory::AdmissionError>().is_some()
+/// What a GPU failure means for the frame and the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// Out of GPU memory, or declined by admission: this frame retries
+    /// smaller or on the host.
+    Memory,
+    /// A failure of this frame's data: it falls back to the host and the GPU
+    /// stays enabled.
+    Frame,
+    /// Anything else (validation, a lost GPU, a readback timeout): the GPU
+    /// is disabled for the session.
+    Gpu,
+}
+/// A failure of one frame's data rather than of the GPU.
+#[derive(Debug)]
+pub(crate) struct FrameError(pub String);
+impl std::fmt::Display for FrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for FrameError {}
+/// Classify by the error's type, never its message.
+pub(crate) fn classify(error: &anyhow::Error) -> Failure {
+    if error.downcast_ref::<memory::AdmissionError>().is_some()
         || matches!(
             error.downcast_ref::<wgpu::Error>(),
             Some(wgpu::Error::OutOfMemory { .. })
         )
+    {
+        Failure::Memory
+    } else if error.downcast_ref::<FrameError>().is_some() {
+        Failure::Frame
+    } else {
+        Failure::Gpu
+    }
 }
 
 fn frame_working_bytes(

@@ -1,6 +1,6 @@
 //! Automatic backend selection: the device first, then device tiles, then
 //! the host.
-use crate::{SampleRangeError, VulkanBackend};
+use crate::{Failure, SampleRangeError, VulkanBackend, classify};
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use vkraw_core::{
@@ -65,13 +65,29 @@ impl AutoBackend {
             .as_ref()
             .filter(|gpu| !self.disabled.load(Ordering::Relaxed) && gpu.supports(algorithm))
     }
+    /// Leave this frame's `route` to the host after `error`: the one policy
+    /// for every route. Memory and frame failures keep the GPU; any other
+    /// disables it for the rest of the run.
+    fn fall_back(&self, route: &str, error: &anyhow::Error) {
+        match classify(error) {
+            Failure::Memory => {
+                eprintln!("Vulkan {route} out of memory ({error:#}); this frame uses CPU");
+            }
+            Failure::Frame => {
+                eprintln!("Vulkan {route} declined this frame ({error:#}); it uses CPU");
+            }
+            Failure::Gpu => {
+                self.disabled.store(true, Ordering::Relaxed);
+                eprintln!("Vulkan {route} failed ({error:#}); using CPU");
+            }
+        }
+    }
     /// Walk a frame's plans, cheapest first: the whole frame on the device,
     /// then device tiles, then the host. Out of memory replans tiles from a
-    /// fresh memory sample and, failing that, leaves this frame to the host;
-    /// any other device error disables the device for the rest of the run.
-    /// A frame error (a sample beyond binary16) is the frame's on every route
-    /// and is returned. `route` names the work in messages; `curve` selects
-    /// the tiles' transfer route.
+    /// fresh memory sample and, failing that, leaves this frame to the host,
+    /// as does any other failure by [`Self::fall_back`]. A sample beyond
+    /// binary16 is the frame's on every route and is returned. `route` names
+    /// the work in messages; `curve` selects the tiles' transfer route.
     fn run_plans<T>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -95,12 +111,8 @@ impl AutoBackend {
                 Err(error) => error,
             };
             gpu.release_workspace();
-            if !gpu.is_memory_error(&error) {
-                self.disabled.store(true, Ordering::Relaxed);
-                eprintln!("Vulkan {route} failed ({error:#}); using CPU");
-                break;
-            }
-            if whole && algorithm.descriptor().halo.is_some() {
+            if whole && classify(&error) == Failure::Memory && algorithm.descriptor().halo.is_some()
+            {
                 gpu.refresh_memory();
                 let plan = gpu.working_bytes(size, algorithm).and_then(|limit| {
                     MemoryLimitedBackend::new(gpu, limit).retry_plan(size, algorithm, curve)
@@ -110,7 +122,8 @@ impl AutoBackend {
                     continue;
                 }
             }
-            eprintln!("Vulkan {route} out of memory ({error:#}); this frame uses CPU");
+            self.fall_back(route, &error);
+            break;
         }
         host()
     }
@@ -133,12 +146,7 @@ impl ComputeBackend for AutoBackend {
         {
             match gpu.gpu_axial_ca_mosaic(mosaic, clipping, settings) {
                 Ok(corrected) => return Ok(corrected),
-                Err(error) => {
-                    if !gpu.is_memory_error(&error) {
-                        self.disabled.store(true, Ordering::Relaxed);
-                    }
-                    eprintln!("Vulkan axial CA unavailable ({error:#}); using the CPU pass");
-                }
+                Err(error) => self.fall_back("axial CA", &error),
             }
         }
         Ok(None)
@@ -163,12 +171,7 @@ impl ComputeBackend for AutoBackend {
         {
             match gpu.laplacian_solve(system, budget) {
                 Ok(ratios) => return Ok(ratios),
-                Err(error) => {
-                    if !gpu.is_memory_error(&error) {
-                        self.disabled.store(true, Ordering::Relaxed);
-                    }
-                    eprintln!("Vulkan highlight solve unavailable ({error:#}); using CPU solver");
-                }
+                Err(error) => self.fall_back("highlight solve", &error),
             }
         }
         system.solve_cpu(budget)
