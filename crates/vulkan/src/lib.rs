@@ -1,4 +1,5 @@
 //! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, the post-filter and lateral CA correction. Transfer definitions live in core; Vulkan executes them in-place.
+mod arena;
 mod auto;
 mod axial_ca;
 mod dmodx;
