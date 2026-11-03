@@ -113,6 +113,7 @@ fn main() -> anyhow::Result<()> {
     );
     let call = |settings: &Settings| -> anyhow::Result<Plane> {
         gpu.try_axial_ca_mosaic(&mosaic, clipping, settings)?
+            .map(|(plane, _)| plane)
             .ok_or_else(|| anyhow::anyhow!("the GPU declines this frame"))
     };
     let t = time(runs, || {

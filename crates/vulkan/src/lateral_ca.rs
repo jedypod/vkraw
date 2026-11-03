@@ -956,6 +956,7 @@ mod tests {
             white_level: 1.,
             lateral_ca: None,
             metadata: Default::default(),
+            gpu_resident: None,
         }
     }
 

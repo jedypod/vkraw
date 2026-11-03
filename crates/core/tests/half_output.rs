@@ -92,6 +92,7 @@ fn frame(size: Size) -> RawFrame {
         white_level: 1.,
         lateral_ca: None,
         metadata: CameraMetadata::default(),
+        gpu_resident: None,
     }
 }
 

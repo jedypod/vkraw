@@ -598,7 +598,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &crate::axial_ca::Settings,
-    ) -> Result<Option<crate::image::Plane>> {
+    ) -> Result<Option<(crate::image::Plane, Option<crate::backend::Resident>)>> {
         self.inner.try_axial_ca_mosaic(mosaic, clipping, settings)
     }
     fn axial_ca_bytes(&self, size: Size, settings: &crate::axial_ca::Settings) -> Option<usize> {
@@ -636,9 +636,6 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
             Err(error) => Err(error),
         }
     }
-    /// Whole frames use the inner backend's fused path, if any. Tiles finish
-    /// each tile's colour, and binary16 rounding for half tiles, as it
-    /// completes.
     fn try_develop(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -646,6 +643,20 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
         sample_type: ExrSampleType,
+    ) -> Result<Option<Developed>> {
+        self.try_develop_resident(algorithm, input, curve, color, sample_type, None)
+    }
+    /// Whole frames use the inner backend's fused path, if any, with the
+    /// GPU copy `resident` names. Tiles finish each tile's colour, and
+    /// binary16 rounding for half tiles, as it completes.
+    fn try_develop_resident(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        resident: Option<&crate::backend::Resident>,
     ) -> Result<Option<Developed>> {
         let half = sample_type == ExrSampleType::Half;
         // A device failure mid-frame changes the inner backend's costs; plan
@@ -661,9 +672,14 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
                     {
                         return Ok(None);
                     }
-                    return self
-                        .inner
-                        .try_develop(algorithm, input, curve, color, sample_type);
+                    return self.inner.try_develop_resident(
+                        algorithm,
+                        input,
+                        curve,
+                        color,
+                        sample_type,
+                        resident,
+                    );
                 }
                 Plan::Tiles(..) => match self.develop_tiles(algorithm, input, curve, color, plan) {
                     Err(error) if !retry && error.downcast_ref::<BackendChanged>().is_some() => {}

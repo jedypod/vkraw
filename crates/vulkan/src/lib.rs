@@ -12,6 +12,7 @@ mod output;
 mod postfilter;
 mod profile;
 mod readback;
+mod resident;
 mod residual;
 mod shader;
 mod staging;
@@ -51,6 +52,8 @@ pub(crate) struct Tail<'a> {
     pub lateral: Option<lateral_ca::Lateral>,
     /// Lateral CA correction of a Bayer mosaic, before the forward transfer.
     pub mosaic: Option<&'a lateral_ca::MosaicWarp>,
+    /// A copy of the input parked on the GPU, which the input plane claims.
+    pub resident: Option<&'a vkraw_core::backend::Resident>,
     pub epilogue: Epilogue<'a>,
 }
 /// The colour epilogue: white balance and the output matrix, which for
@@ -141,6 +144,7 @@ pub struct VulkanBackend {
     output: OnceLock<output::Pipelines>,
     lateral_ca: OnceLock<lateral_ca::Pipelines>,
     lateral_ca_mosaic: OnceLock<lateral_ca::MosaicPipelines>,
+    patch: OnceLock<resident::Pipelines>,
     axial_ca: OnceLock<axial_ca::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
@@ -274,6 +278,7 @@ impl VulkanBackend {
             output: OnceLock::new(),
             lateral_ca: OnceLock::new(),
             lateral_ca_mosaic: OnceLock::new(),
+            patch: OnceLock::new(),
             axial_ca: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
@@ -396,6 +401,7 @@ impl VulkanBackend {
         {
             frame.profile.upload_ms += start.elapsed().as_secs_f64() * 1000.;
             frame.profile.upload_bytes += data.len();
+            frame.profile.uploads += 1;
         }
         Ok(buffer)
     }
@@ -521,6 +527,7 @@ impl VulkanBackend {
         }
         Ok(bytes)
     }
+    #[allow(clippy::too_many_arguments)]
     fn execute<D>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -529,6 +536,7 @@ impl VulkanBackend {
         epilogue: Epilogue<'_>,
         correction: Option<vkraw_core::lateral_ca::Correction>,
         mosaic: Option<lateral_ca::MosaicWarp>,
+        resident: Option<&vkraw_core::backend::Resident>,
     ) -> Result<Output> {
         let guard = self.lock_state();
         let state: &State = &guard;
@@ -591,6 +599,7 @@ impl VulkanBackend {
                 post,
                 lateral,
                 mosaic: mosaic.as_ref(),
+                resident,
                 epilogue,
             };
             if kernel(algorithm) == Some(DeviceKernel::Dmodx) {
@@ -612,11 +621,12 @@ impl VulkanBackend {
                     .get_or_init(|| residual::ResidualPipelines::new(&self.device))
                     .execute(state, self, input, bytes, tail);
             }
-            let input_buffer = self.upload_plane(
+            let input_buffer = self.input_plane(
                 state,
                 "Bayer",
-                bytemuck::cast_slice(input.samples()),
+                input.samples(),
                 wgpu::BufferUsages::STORAGE,
+                tail.resident,
             )?;
             let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
                 self.workspace_buffer(
@@ -740,7 +750,7 @@ impl VulkanBackend {
         let state: &State = &guard;
         // A lease opened before a discard is dropped on return.
         if keeps_buffers(&output) {
-            self.restore_lease(state, lease);
+            self.restore_lease(state, lease, None);
             self.publish(state);
         } else {
             drop(lease);
@@ -751,10 +761,21 @@ impl VulkanBackend {
     }
     /// Return a lease after a complete run, and hold what it requested
     /// against what it declared: more fails the crate's tests and warns in
-    /// profiled runs; less than half is reported.
-    fn restore_lease(&self, state: &State, lease: arena::Lease<wgpu::Buffer>) {
+    /// profiled runs; less than half is reported. With `park`, the block of
+    /// its buffer keeps its contents under its tag.
+    fn restore_lease(
+        &self,
+        state: &State,
+        lease: arena::Lease<wgpu::Buffer>,
+        park: Option<(&wgpu::Buffer, arena::Tag)>,
+    ) {
         let owner = lease.owner();
-        let arena::Mark { declared, used } = state.borrow_mut().arena.restore(lease);
+        let mut held = state.borrow_mut();
+        let arena::Mark { declared, used } = match park {
+            Some((buffer, tag)) => held.arena.park(lease, buffer, tag),
+            None => held.arena.restore(lease),
+        };
+        drop(held);
         #[cfg(test)]
         assert!(
             used <= declared,
@@ -782,6 +803,7 @@ impl VulkanBackend {
             profile.workspace_reused = counts.allocations == 0;
             profile.allocations = counts.allocations;
             profile.reuses = counts.reuses;
+            profile.claims = counts.claims;
             profile.cached_bytes = counts.held;
             profile.free_bytes = report.free.iter().map(|entry| entry.bytes as usize).sum();
             profile.leased_bytes = report.leased;
@@ -921,6 +943,7 @@ impl VulkanBackend {
         sample_type: ExrSampleType,
         correction: Option<vkraw_core::lateral_ca::Correction>,
         mosaic: Option<&MosaicCorrection>,
+        resident: Option<&vkraw_core::backend::Resident>,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve)
             || input.pattern.kind() != algorithm.descriptor().cfa
@@ -942,7 +965,9 @@ impl VulkanBackend {
             .map(|mosaic| lateral_ca::MosaicWarp::new(mosaic, input))
             .transpose()?;
         Ok(Some(
-            match self.execute(algorithm, input, program, epilogue, correction, mosaic)? {
+            match self.execute(
+                algorithm, input, program, epilogue, correction, mosaic, resident,
+            )? {
                 Output::Half(half) => Developed::Half(half),
                 Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
             },
@@ -1051,7 +1076,7 @@ impl ComputeBackend for VulkanBackend {
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &vkraw_core::axial_ca::Settings,
-    ) -> Result<Option<Plane>> {
+    ) -> Result<Option<(Plane, Option<vkraw_core::backend::Resident>)>> {
         self.gpu_axial_ca_mosaic(mosaic, clipping, settings)
     }
     fn axial_ca_bytes(
@@ -1091,7 +1116,7 @@ impl ComputeBackend for VulkanBackend {
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         let output = self
-            .execute(algorithm, input, program, Epilogue::None, None, None)?
+            .execute(algorithm, input, program, Epilogue::None, None, None, None)?
             .rgb();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
@@ -1103,7 +1128,36 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        self.develop(algorithm, input, curve, color, sample_type, None, None)
+        self.develop(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            None,
+            None,
+            None,
+        )
+    }
+    fn try_develop_resident(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        resident: Option<&vkraw_core::backend::Resident>,
+    ) -> Result<Option<Developed>> {
+        self.develop(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            None,
+            None,
+            resident,
+        )
     }
     fn try_develop_lateral_ca(
         &self,
@@ -1127,6 +1181,7 @@ impl ComputeBackend for VulkanBackend {
             color,
             sample_type,
             Some(correction),
+            None,
             None,
         )
     }
@@ -1155,6 +1210,7 @@ impl ComputeBackend for VulkanBackend {
             sample_type,
             None,
             Some(correction),
+            None,
         )
     }
     /// Whenever the transfer route takes the whole frame: the correction is
@@ -1283,7 +1339,7 @@ impl ComputeBackend for VulkanBackend {
         );
         self.validate_frame(input.size(), algorithm)?;
         Ok(self
-            .execute(algorithm, input, None, Epilogue::None, None, None)?
+            .execute(algorithm, input, None, Epilogue::None, None, None, None)?
             .rgb())
     }
 }

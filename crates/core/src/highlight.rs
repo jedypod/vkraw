@@ -30,7 +30,7 @@ impl Repair {
     fn levels(&self) -> [f32; 3] {
         self.levels
     }
-    fn sites(&self) -> &[(usize, f32)] {
+    pub(crate) fn sites(&self) -> &[(usize, f32)] {
         &self.sites
     }
     pub(crate) fn bytes(&self) -> usize {

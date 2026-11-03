@@ -255,6 +255,7 @@ fn cpu_fallback_reuses_the_linear_mosaic_and_matches_a_cpu_run() {
         white_level: 1.,
         lateral_ca: None,
         metadata: Default::default(),
+        gpu_resident: None,
     };
     let options = DevelopOptions {
         white_balance: vkraw_core::color::camera::WhiteBalance::None,
@@ -1275,6 +1276,7 @@ fn a_fault_while_another_frame_is_read_back_falls_back_alone() {
         white_level: 1.,
         lateral_ca: None,
         metadata: Default::default(),
+        gpu_resident: None,
     };
     let options = DevelopOptions {
         white_balance: vkraw_core::color::camera::WhiteBalance::None,

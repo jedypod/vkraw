@@ -20,6 +20,7 @@ use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
 use vkraw_core::{
     axial_ca::{self, Settings},
+    backend::Resident,
     image::{BayerPattern, CfaImage, Linear, Plane, Size},
 };
 
@@ -758,15 +759,16 @@ impl super::VulkanBackend {
         (bytes <= limit).then_some(bytes)
     }
 
-    /// [`axial_ca::correct_mosaic`] on the GPU: the corrected mosaic, or None
-    /// when the frame is not one it takes (not Bayer, or declined by
+    /// [`axial_ca::correct_mosaic`] on the GPU: the corrected mosaic and the
+    /// token of its copy parked on the GPU, or None when the frame is not
+    /// one it takes (not Bayer, or declined by
     /// [`Self::gpu_axial_ca_bytes`]), which the host pass then handles.
     pub(crate) fn gpu_axial_ca_mosaic(
         &self,
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &Settings,
-    ) -> Result<Option<Plane>> {
+    ) -> Result<Option<(Plane, Option<Resident>)>> {
         let size = mosaic.size();
         let Some(pattern) = mosaic.pattern.bayer() else {
             return Ok(None);
@@ -799,11 +801,17 @@ impl super::VulkanBackend {
         let execution = self.run_axial_ca(&pool, pipelines, mosaic, pattern, clipping, settings);
         let validation = pollster::block_on(self.device.pop_error_scope());
         let allocation = pollster::block_on(self.device.pop_error_scope());
+        let corrected = pool.mosaic.clone();
         drop(pool);
+        let frame = crate::resident::next_frame();
         // A failed run may leave a download buffer mapped or map-pending: its
         // lease is dropped rather than restored, unless the frame's data failed.
         if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
-            self.restore_lease(state, lease);
+            // A complete run leaves the corrected mosaic in its block, which
+            // the frame's demosaic may claim.
+            let tag = crate::resident::tag(frame, size.pixels() as u64 * 4);
+            let park = execution.is_ok().then_some((&corrected, tag));
+            self.restore_lease(state, lease, park);
         } else {
             drop(lease);
         }
@@ -814,7 +822,7 @@ impl super::VulkanBackend {
         if let Some(error) = validation {
             return Err(error.into());
         }
-        execution.map(Some)
+        execution.map(|plane| Some((plane, Some(Resident::new(frame)))))
     }
 
     /// Upload the mosaic, correct red and blue each in at most two
@@ -1140,7 +1148,8 @@ mod tests {
         let device = gpu
             .gpu_axial_ca_mosaic(mosaic, clipping, settings)
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .0;
         let (mean, max) = stops(device.data(), host.data());
         let (moved, _) = stops(host.data(), mosaic.samples());
         eprintln!(
@@ -1257,7 +1266,8 @@ mod tests {
         let got = gpu
             .gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings)
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .0;
         let host = axial_ca::correct_mosaic(&mosaic, [1.; 3], &settings).unwrap();
         let (mean, max) = stops(got.data(), want.data());
         let (host_mean, host_max) = stops(host.data(), want.data());
@@ -1366,6 +1376,7 @@ mod tests {
             white_level: 1.,
             lateral_ca: None,
             metadata: Default::default(),
+            gpu_resident: None,
         }
     }
 

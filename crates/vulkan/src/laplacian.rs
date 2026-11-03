@@ -357,7 +357,7 @@ impl super::VulkanBackend {
         // A failed solve may leave its download mapped or map-pending: its
         // lease is dropped rather than restored, unless the frame's data failed.
         if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
-            self.restore_lease(state, lease);
+            self.restore_lease(state, lease, None);
         } else {
             drop(lease);
         }

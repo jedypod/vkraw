@@ -233,6 +233,7 @@ fn normalized_exports_filter_once_raw_exports_and_default_remain_unchanged() {
                 white_level: 1.,
                 lateral_ca: None,
                 metadata: CameraMetadata::default(),
+                gpu_resident: None,
             };
             let options = DevelopOptions {
                 cfa: Some(mode),

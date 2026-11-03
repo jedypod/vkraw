@@ -430,14 +430,15 @@ fn correct_cfa(
     // The demosaic then builds red and blue detail from green on corrected
     // samples. Clipped photosites are those at the estimated clip levels.
     if let (Some(settings), CfaKind::Bayer) = (options.axial_ca, kind) {
-        // The backend's GPU takes the pass when it can; the host does not
-        // otherwise.
-        frame.mosaic.plane =
+        // The backend's GPU takes the pass when it can, and may keep the
+        // corrected mosaic; the host does not otherwise.
+        (frame.mosaic.plane, frame.gpu_resident) =
             match backend.try_axial_ca_mosaic(&frame.mosaic, highlights.clipping, &settings)? {
-                Some(plane) => plane,
-                None => {
-                    crate::axial_ca::correct_mosaic(&frame.mosaic, highlights.clipping, &settings)?
-                }
+                Some(corrected) => corrected,
+                None => (
+                    crate::axial_ca::correct_mosaic(&frame.mosaic, highlights.clipping, &settings)?,
+                    None,
+                ),
             };
     }
     highlights.time += start.elapsed();
@@ -628,23 +629,63 @@ pub(crate) fn reconstruct_highlights(
         options.gamut.as_ref(),
     )?;
     let start = Instant::now();
-    let cfa_metadata = options.highlight.apply_cfa(
-        &mut frame.mosaic,
-        frame.active_area,
-        highlights.clipping,
-        color.gains,
-        backend,
-    )?;
+    let cfa_metadata = apply_cfa(frame, options, highlights.clipping, color.gains, backend)?;
     let time = start.elapsed() + highlights.time;
     if options.crop != CropMode::Full {
-        // The masked border is discarded; keep it out of the interpolation.
-        frame.mosaic.mirror_outside(frame.active_area);
+        mirror_outside(frame);
     }
     Ok(Reconstructed {
         highlights,
         cfa_metadata,
         time,
     })
+}
+
+/// The highlight method's CFA stage on `frame`'s mosaic. With a GPU copy of
+/// the mosaic, a method that can resume runs as its solve and finish, which
+/// equal its CFA stage and name the sites they rewrite for the copy's
+/// patch; any other CFA stage makes the copy stale.
+fn apply_cfa(
+    frame: &mut RawFrame,
+    options: &DevelopOptions,
+    clipping: [f32; 3],
+    gains: [f32; 3],
+    backend: &dyn ComputeBackend,
+) -> Result<Option<Vec<(String, String)>>> {
+    let (image, area) = (&mut frame.mosaic, frame.active_area);
+    let Some(resident) = &mut frame.gpu_resident else {
+        return options
+            .highlight
+            .apply_cfa(image, area, clipping, gains, backend);
+    };
+    if let Some(repair) = options
+        .highlight
+        .solve_cfa(image, area, clipping, backend)?
+    {
+        resident.record(repair.sites().iter().map(|&(site, _)| site));
+        return options
+            .highlight
+            .finish_cfa(image, area, clipping, gains, &repair);
+    }
+    let metadata = options
+        .highlight
+        .apply_cfa(image, area, clipping, gains, backend)?;
+    // None: the method has no CFA stage and wrote nothing.
+    if metadata.is_some() {
+        resident.bump();
+    }
+    Ok(metadata)
+}
+
+/// Mirror the mosaic outside the active area: the masked border is
+/// discarded, so keep it out of the interpolation. The GPU copy patches the
+/// rewritten sites.
+fn mirror_outside(frame: &mut RawFrame) {
+    if frame.mosaic.mirror_outside(frame.active_area)
+        && let Some(resident) = &mut frame.gpu_resident
+    {
+        resident.record(frame.mosaic.outside(frame.active_area));
+    }
 }
 
 /// The first part of [`reconstruct_highlights`] on a preview, when the method
@@ -673,6 +714,10 @@ pub(crate) fn solve_highlights(
         highlights.clipping,
         backend,
     )?;
+    if let (Some(repair), Some(resident)) = (&repair, &mut frame.gpu_resident) {
+        // The solve and its finish write only the repaired sites.
+        resident.record(repair.sites().iter().map(|&(site, _)| site));
+    }
     Ok(repair.map(|repair| Solved {
         highlights: highlights.clone(),
         repair,
@@ -702,8 +747,7 @@ pub(crate) fn finish_highlights(
     )?;
     let time = start.elapsed() + solved.time;
     if options.crop != CropMode::Full {
-        // The masked border is discarded; keep it out of the interpolation.
-        frame.mosaic.mirror_outside(frame.active_area);
+        mirror_outside(frame);
     }
     Ok(Reconstructed {
         highlights: solved.highlights,
@@ -865,6 +909,9 @@ pub(crate) fn develop_reconstructed(
             // lost): correct here, then take the ordinary routes.
             None => {
                 mosaic.apply(&mut frame.mosaic)?;
+                if let Some(resident) = &mut frame.gpu_resident {
+                    resident.bump();
+                }
                 backend.try_develop(
                     options.algorithm.as_ref(),
                     &frame.mosaic,
@@ -874,12 +921,13 @@ pub(crate) fn develop_reconstructed(
                 )?
             }
         },
-        (None, None) => backend.try_develop(
+        (None, None) => backend.try_develop_resident(
             options.algorithm.as_ref(),
             &frame.mosaic,
             options.transfer(),
             &pixel_color,
             sample_type,
+            frame.gpu_resident.as_ref(),
         )?,
     } {
         drop(frame.mosaic);
@@ -1783,7 +1831,7 @@ mod tests {
             _: &CfaImage<Linear>,
             _: [f32; 3],
             _: &crate::axial_ca::Settings,
-        ) -> Result<Option<Plane>> {
+        ) -> Result<Option<(Plane, Option<crate::backend::Resident>)>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(None)
         }
@@ -1833,6 +1881,7 @@ mod tests {
             white_level: 1.,
             lateral_ca: None,
             metadata: Default::default(),
+            gpu_resident: None,
         };
         let options = DevelopOptions {
             white_balance: WhiteBalance::None,
@@ -1879,6 +1928,119 @@ mod tests {
         );
     }
 
+    /// The host backend, as if its GPU kept the corrected mosaic: the axial
+    /// pass returns a token, and the demosaic records the token it gets.
+    #[derive(Default)]
+    struct KeepingAxial(std::sync::Mutex<Option<Option<crate::backend::Resident>>>);
+    impl ComputeBackend for KeepingAxial {
+        fn try_axial_ca_mosaic(
+            &self,
+            mosaic: &CfaImage<Linear>,
+            clipping: [f32; 3],
+            settings: &crate::axial_ca::Settings,
+        ) -> Result<Option<(Plane, Option<crate::backend::Resident>)>> {
+            let plane = crate::axial_ca::correct_mosaic(mosaic, clipping, settings)?;
+            Ok(Some((plane, Some(crate::backend::Resident::new(7)))))
+        }
+        fn try_develop_resident(
+            &self,
+            _: &dyn crate::backend::DemosaicAlgorithm,
+            _: &CfaImage<Linear>,
+            _: &dyn DemosaicTransfer,
+            _: &crate::color::processing::PixelColor,
+            _: ExrSampleType,
+            resident: Option<&crate::backend::Resident>,
+        ) -> Result<Option<crate::backend::Developed>> {
+            *self.0.lock().unwrap() = Some(resident.cloned());
+            Ok(None)
+        }
+        fn name(&self) -> &'static str {
+            "keeping"
+        }
+        fn supports(&self, algorithm: &dyn crate::backend::DemosaicAlgorithm) -> bool {
+            crate::backend::CpuBackend.supports(algorithm)
+        }
+        fn working_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        ) -> Result<usize> {
+            crate::backend::CpuBackend.working_bytes(size, algorithm)
+        }
+        fn demosaic(
+            &self,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+            input: &CfaImage<Interpolation>,
+        ) -> Result<RgbImage<Interpolation>> {
+            crate::backend::CpuBackend.demosaic(algorithm, input)
+        }
+    }
+
+    /// Every host write to the mosaic after the axial pass reaches the
+    /// demosaic's token: the highlight repairs and the mirrored border as
+    /// patch sites, a CFA stage that names no sites as a revision.
+    #[test]
+    fn host_writes_after_the_axial_pass_reach_the_gpu_token() {
+        let size = Size::new(96, 64).unwrap();
+        let inset = Rect {
+            x: 4,
+            y: 2,
+            width: 88,
+            height: 60,
+        };
+        let frame = |active: Rect| RawFrame {
+            mosaic: CfaImage::new(
+                Plane::from_fn(size, |x, y| {
+                    let (fx, fy) = (x as f32, y as f32);
+                    let bright = (fx - 40.).hypot(fy - 30.) < 9.;
+                    if bright {
+                        1.
+                    } else {
+                        0.3 + 0.2 * ((fx / 7.3).sin() * (fy / 5.1).sin())
+                    }
+                }),
+                BayerPattern::Rggb,
+            )
+            .unwrap(),
+            crop: active,
+            active_area: active,
+            source_orientation: Orientation(1),
+            applied_orientation: Orientation(1),
+            clipping: [1.; 3],
+            white_level: 1.,
+            lateral_ca: None,
+            metadata: Default::default(),
+            gpu_resident: None,
+        };
+        let outside = size.pixels() - inset.width * inset.height;
+        for (method, active, crop) in [
+            ("off", Rect::full(size), CropMode::Full),
+            ("off", inset, CropMode::ActiveArea),
+            ("rhi", Rect::full(size), CropMode::Full),
+            ("rhi", inset, CropMode::ActiveArea),
+            ("gainmatch", Rect::full(size), CropMode::Full),
+        ] {
+            let options = DevelopOptions {
+                white_balance: WhiteBalance::Gains([2., 1., 1.5]),
+                highlight: highlight::lookup(method).unwrap(),
+                axial_ca: Some(Default::default()),
+                crop,
+                ..Default::default()
+            };
+            let backend = KeepingAxial::default();
+            develop(frame(active), &options, &backend).unwrap();
+            let resident = backend.0.into_inner().unwrap().flatten().unwrap();
+            assert_eq!(resident.frame(), 7);
+            let patch = resident.patch();
+            let border = if crop == CropMode::Full { 0 } else { outside };
+            match method {
+                "off" => assert_eq!(patch.map(<[u32]>::len), Some(border), "{method}"),
+                "rhi" => assert!(patch.unwrap().len() > border, "{method} {crop:?}"),
+                _ => assert_eq!(patch, None, "{method}"),
+            }
+        }
+    }
+
     #[test]
     fn a_declined_mosaic_correction_is_applied_on_the_host() {
         let size = Size::new(320, 240).unwrap();
@@ -1907,6 +2069,7 @@ mod tests {
             white_level: 1.,
             lateral_ca: None,
             metadata: Default::default(),
+            gpu_resident: None,
         };
         let solve = crate::lateral_ca::Solve::from_numbers(&[
             -2e-3, 1e-3, 0., 1e-3, 0., 2e-3, 0., -1e-3, 0., 1e-3,

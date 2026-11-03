@@ -457,10 +457,11 @@ impl<D> CfaImage<D> {
     /// Replace every sample outside `active` by the same-colour reflection of
     /// an inside one ([`reflect_phase`]), so interpolation and filtering near
     /// the active area's edge never see the masked border. An active area
-    /// smaller than the pattern period is left alone.
-    pub(crate) fn mirror_outside(&mut self, active: Rect) {
+    /// smaller than the pattern period is left alone. Returns whether any
+    /// sample was rewritten.
+    pub(crate) fn mirror_outside(&mut self, active: Rect) -> bool {
         let Some([columns, rows]) = self.mirror_folds(active) else {
-            return;
+            return false;
         };
         let Size { width, height } = self.size();
         let (right, bottom) = (active.x + active.width, active.y + active.height);
@@ -476,6 +477,21 @@ impl<D> CfaImage<D> {
             let source = rows[y];
             data.copy_within(source * width..(source + 1) * width, y * width);
         }
+        true
+    }
+    /// The sample indices outside `active`: what [`Self::mirror_outside`]
+    /// rewrites.
+    pub(crate) fn outside(&self, active: Rect) -> impl Iterator<Item = usize> {
+        let Size { width, height } = self.size();
+        let (right, bottom) = (active.x + active.width, active.y + active.height);
+        (0..height).flat_map(move |y| {
+            let columns = if (active.y..bottom).contains(&y) {
+                (0..active.x).chain(right..width)
+            } else {
+                (0..width).chain(width..width)
+            };
+            columns.map(move |x| y * width + x)
+        })
     }
     /// The column inside `active` each column copies under
     /// [`Self::mirror_outside`], and the row each row copies, the same

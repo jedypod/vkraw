@@ -68,8 +68,6 @@ impl<const N: usize> Footprint<N> {
 }
 
 /// What a parked block holds.
-// The axial CA pass parks and the demosaic claims from the next commit on.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     /// The axial CA pass's corrected mosaic.
@@ -332,18 +330,24 @@ impl<A: Allocate> Arena<A> {
     pub fn restore(&mut self, lease: Lease<A::Buffer>) -> Mark {
         self.release(lease, None)
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     /// [`Self::restore`], tagging the block of `buffer` with `tag` unless
     /// the lease is dropped. A free block that held `tag` before loses it.
     pub fn park(&mut self, lease: Lease<A::Buffer>, buffer: &A::Buffer, tag: Tag) -> Mark {
         self.release(lease, Some((buffer, tag)))
     }
-    #[cfg_attr(not(test), allow(dead_code))]
     /// The free block tagged `tag`, taken into `lease` with its contents
     /// untouched since it was parked, or None when reuse, eviction or a
-    /// discard took it since.
-    pub fn claim(&mut self, lease: &mut Lease<A::Buffer>, tag: Tag) -> Option<A::Buffer> {
-        let i = self.free.iter().position(|block| block.tag == Some(tag))?;
+    /// discard took it since, or it lacks `usage`.
+    pub fn claim(
+        &mut self,
+        lease: &mut Lease<A::Buffer>,
+        tag: Tag,
+        usage: BufferUsages,
+    ) -> Option<A::Buffer> {
+        let i = self
+            .free
+            .iter()
+            .position(|block| block.tag == Some(tag) && block.usage.contains(usage))?;
         let block = Block {
             owner: lease.owner,
             tag: None,
@@ -639,7 +643,9 @@ mod tests {
                             .iter()
                             .position(|&(parked, _)| parked == tag)
                             .map(|i| parked.swap_remove(i).1);
-                        let claimed = arena.claim(&mut leases[at], tag).map(|b| b.0.id);
+                        let claimed = arena
+                            .claim(&mut leases[at], tag, BufferUsages::empty())
+                            .map(|b| b.0.id);
                         assert_eq!(claimed, expected, "{context}");
                         if let Some(claimed) = claimed {
                             assert_eq!(id(leases[at].blocks.last().unwrap()), claimed);

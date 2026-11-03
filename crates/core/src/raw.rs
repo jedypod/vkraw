@@ -57,6 +57,8 @@ pub struct RawFrame {
     /// metadata.
     pub lateral_ca: Option<crate::lateral_ca::Solve>,
     pub metadata: CameraMetadata,
+    /// The backend's GPU copy of `mosaic`, kept by the axial CA pass.
+    pub gpu_resident: Option<crate::backend::Resident>,
 }
 /// A source the camera stored already demosaiced (Canon sRAW/mRAW and
 /// LinearRaw DNG): one linear camera-RGB triple per pixel.
@@ -358,6 +360,7 @@ impl Sensor<'_> {
             white_level,
             lateral_ca: None,
             metadata,
+            gpu_resident: None,
         })
     }
 }

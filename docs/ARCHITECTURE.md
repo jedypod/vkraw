@@ -394,6 +394,19 @@ that is at least the request and at most twice it, or allocates a new one.
   so a reused block is idle. `queue.write_buffer`, which wgpu backs with a
   fresh staging buffer per call, is about six times slower for a 24 MP
   plane (`examples/bus.rs`); small uniforms keep it.
+- **Residency.** The axial CA pass *parks* its lease: its blocks return
+  to the free list, and the one holding the corrected mosaic keeps a tag
+  naming the frame. The host frame carries a matching token
+  (`RawFrame::gpu_resident`). Every host write to the mosaic after the
+  pass reaches the token: the highlight method's repairs and the mirrored
+  border record their sites, and any other write bumps its revision. The
+  demosaic then *claims* the tagged block into its own lease instead of
+  uploading the plane, and scatters the recorded sites' current values into
+  it (one small staged upload and one dispatch). A parked block is free
+  memory like any other: when reuse or eviction takes it, or the token's
+  revision moved, or the patch would cost more than a quarter of the
+  plane's sites, the demosaic uploads the plane as before. Either way the
+  output is the same, bit for bit.
 - **Declared versus used.** On return the arena records what each owner
   declared and requested. Requesting more than declared fails the Vulkan
   crate's GPU tests and prints a warning in profiled runs; using less than

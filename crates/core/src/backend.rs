@@ -243,6 +243,56 @@ impl Developed {
     }
 }
 
+/// A copy of a frame's mosaic that a backend kept on its GPU after an
+/// operation, which a later develop may claim instead of uploading the
+/// mosaic. It travels with the host frame ([`crate::raw::RawFrame`]): every
+/// host write to the mosaic after the operation either records the sites it
+/// rewrote, which the backend then patches on the GPU, or bumps the
+/// revision, after which the copy is stale and the mosaic is uploaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resident {
+    frame: u64,
+    revision: u32,
+    patch: Vec<u32>,
+}
+impl Resident {
+    /// The copy a backend kept under `frame`, which names it among all the
+    /// process's copies.
+    pub fn new(frame: u64) -> Self {
+        Self {
+            frame,
+            revision: 0,
+            patch: Vec::new(),
+        }
+    }
+    pub fn frame(&self) -> u64 {
+        self.frame
+    }
+    /// Unrecorded host writes since the copy was kept.
+    pub fn revision(&self) -> u32 {
+        self.revision
+    }
+    /// Record a host write the patch does not cover.
+    pub fn bump(&mut self) {
+        self.revision += 1;
+    }
+    /// Record host writes to `sites`, sample indices of the mosaic, whose
+    /// current values the GPU copy needs. A site beyond `u32` bumps instead.
+    pub fn record(&mut self, sites: impl IntoIterator<Item = usize>) {
+        for site in sites {
+            match u32::try_from(site) {
+                Ok(site) => self.patch.push(site),
+                Err(_) => self.bump(),
+            }
+        }
+    }
+    /// The sites to patch, or None when an unrecorded write made the copy
+    /// stale.
+    pub fn patch(&self) -> Option<&[u32]> {
+        (self.revision == 0).then_some(&self.patch)
+    }
+}
+
 pub trait ComputeBackend: Send + Sync {
     /// Solve a prepared graph-Laplacian hierarchy (image-wide highlight
     /// infill). CPU is the default; devices execute the same flat layout.
@@ -254,15 +304,15 @@ pub trait ComputeBackend: Send + Sync {
         system.solve_cpu(budget)
     }
     /// [`crate::axial_ca::correct_mosaic`] on this backend's GPU: the
-    /// corrected mosaic, or None when it takes no such frame, which the host
-    /// pass then corrects. A GPU error is an error: falling back is the
-    /// caller's policy.
+    /// corrected mosaic and, when the GPU kept it, its [`Resident`] copy; or
+    /// None when it takes no such frame, which the host pass then corrects.
+    /// A GPU error is an error: falling back is the caller's policy.
     fn try_axial_ca_mosaic(
         &self,
         _: &CfaImage<Linear>,
         _: [f32; 3],
         _: &crate::axial_ca::Settings,
-    ) -> Result<Option<Plane>> {
+    ) -> Result<Option<(Plane, Option<Resident>)>> {
         Ok(None)
     }
     /// GPU bytes [`Self::try_axial_ca_mosaic`] needs for a frame of `size`,
@@ -304,6 +354,19 @@ pub trait ComputeBackend: Send + Sync {
         _: crate::encoding::ExrSampleType,
     ) -> Result<Option<Developed>> {
         Ok(None)
+    }
+    /// [`Self::try_develop`] of a mosaic of which `resident` names a copy
+    /// on this backend's GPU, which it may use instead of uploading `input`.
+    fn try_develop_resident(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn crate::transfer::DemosaicTransfer,
+        color: &crate::color::processing::PixelColor,
+        sample_type: crate::encoding::ExrSampleType,
+        _resident: Option<&Resident>,
+    ) -> Result<Option<Developed>> {
+        self.try_develop(algorithm, input, curve, color, sample_type)
     }
     /// [`Self::try_develop`] with lateral CA correction between the
     /// post-filter's lowpass and its sharpen term (after the demosaic when

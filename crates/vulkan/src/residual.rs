@@ -167,11 +167,12 @@ impl ResidualPipelines {
             &arena,
             wgpu::BufferUsages::UNIFORM,
         );
-        let mosaic = backend.upload_plane(
+        let mosaic = backend.input_plane(
             state,
             "RI Bayer",
-            bytemuck::cast_slice(input.samples()),
+            input.samples(),
             wgpu::BufferUsages::STORAGE,
+            tail.resident,
         )?;
         let buffer = |label, length| {
             backend.workspace_buffer(

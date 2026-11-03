@@ -169,7 +169,7 @@ impl ComputeBackend for AutoBackend {
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &vkraw_core::axial_ca::Settings,
-    ) -> Result<Option<Plane>> {
+    ) -> Result<Option<(Plane, Option<vkraw_core::backend::Resident>)>> {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
         {
@@ -260,6 +260,18 @@ impl ComputeBackend for AutoBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
+        self.try_develop_resident(algorithm, input, curve, color, sample_type, None)
+    }
+    /// A whole frame claims the GPU copy `resident` names; tiles upload.
+    fn try_develop_resident(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        resident: Option<&vkraw_core::backend::Resident>,
+    ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
@@ -270,7 +282,9 @@ impl ComputeBackend for AutoBackend {
             Some(curve),
             "develop",
             |gpu, step| match step {
-                Step::Device => gpu.try_develop(algorithm, input, curve, color, sample_type),
+                Step::Device => {
+                    gpu.try_develop_resident(algorithm, input, curve, color, sample_type, resident)
+                }
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {

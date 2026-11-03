@@ -1,0 +1,452 @@
+//! A frame's mosaic kept on the GPU between operations: the axial CA pass
+//! parks its corrected mosaic in the arena, and the demosaic claims it
+//! instead of uploading the plane, patched with the sites the host rewrote
+//! since ([`vkraw_core::backend::Resident`]).
+use crate::{State, arena, gpu, staging};
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use vkraw_core::backend::Resident;
+
+/// Names every parked mosaic in the process, so a token never matches a
+/// block of another backend.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// A name for the next parked mosaic.
+pub(crate) fn next_frame() -> u64 {
+    FRAMES.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The tag of a parked mosaic of `bytes` named `frame`.
+pub(crate) fn tag(frame: u64, bytes: u64) -> arena::Tag {
+    arena::Tag {
+        frame,
+        stage: arena::Stage::AxialMosaic,
+        bytes,
+    }
+}
+
+pub(crate) struct Pipelines {
+    layout: wgpu::BindGroupLayout,
+    scatter: wgpu::ComputePipeline,
+}
+impl Pipelines {
+    fn new(device: &wgpu::Device) -> Self {
+        use gpu::Binding::{Read, Uniform, Write};
+        let layout = gpu::layout(device, "patch", &[Write, Read, Read, Uniform]);
+        let [scatter] = gpu::pipelines(
+            device,
+            &layout,
+            "patch",
+            include_str!("patch.wgsl"),
+            ["scatter"],
+        );
+        Self { layout, scatter }
+    }
+}
+
+const WORKGROUP: u32 = 256;
+
+impl super::VulkanBackend {
+    /// The frame's input plane in the recording frame's lease: the parked
+    /// mosaic `resident` names, patched, when it is still there and its
+    /// patch costs at most the staged upload it replaces; else `samples`
+    /// uploaded.
+    pub(crate) fn input_plane(
+        &self,
+        state: &State,
+        label: &'static str,
+        samples: &[f32],
+        usage: wgpu::BufferUsages,
+        resident: Option<&Resident>,
+    ) -> Result<wgpu::Buffer> {
+        let bytes = (samples.len() * 4) as u64;
+        // The patch's sites and values, staged and on the GPU, take 16
+        // bytes per site: within the staging block the frame declares.
+        if let Some(resident) = resident
+            && let Some(patch) = resident.patch()
+            && patch.len() * 4 <= samples.len()
+        {
+            let claimed = {
+                let mut held = state.borrow_mut();
+                let crate::DeviceState { arena, frame } = &mut *held;
+                // Invariant: as for `workspace_buffer`.
+                let lease = frame.as_mut().expect("no frame lease is open");
+                arena.claim(lease, tag(resident.frame(), bytes), usage)
+            };
+            if let Some(mosaic) = claimed {
+                self.patch(state, &mosaic, samples, patch)?;
+                return Ok(mosaic);
+            }
+        }
+        self.upload_plane(state, label, bytemuck::cast_slice(samples), usage)
+    }
+
+    /// Write `samples` at `sites` into `mosaic`: one staged upload of the
+    /// sites and their values, and one dispatch.
+    fn patch(
+        &self,
+        state: &State,
+        mosaic: &wgpu::Buffer,
+        samples: &[f32],
+        sites: &[u32],
+    ) -> Result<()> {
+        if sites.is_empty() {
+            return Ok(());
+        }
+        let values: Vec<u32> = sites
+            .par_iter()
+            .map(|&site| samples.get(site as usize).map(|v| v.to_bits()))
+            .collect::<Option<_>>()
+            .context("GPU patch site outside the mosaic")?;
+        let bytes = (sites.len() * 4) as u64;
+        let input = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let site_buffer = self.workspace_buffer(state, "patch sites", bytes, input);
+        let value_buffer = self.workspace_buffer(state, "patch values", bytes, input);
+        let mut block =
+            staging::Block::new(self.workspace_buffer(state, "staging", bytes * 2, staging::USAGE));
+        self.upload(
+            &mut block,
+            &[
+                staging::Write {
+                    buffer: &site_buffer,
+                    offset: 0,
+                    data: bytemuck::cast_slice(sites),
+                },
+                staging::Write {
+                    buffer: &value_buffer,
+                    offset: 0,
+                    data: bytemuck::cast_slice(&values),
+                },
+            ],
+        )?;
+        let count = u32::try_from(sites.len()).context("GPU patch too large")?;
+        let groups = count.div_ceil(WORKGROUP);
+        let gx = groups.min(self.limits.max_compute_workgroups_per_dimension);
+        let gy = groups.div_ceil(gx);
+        let parameters = self.workspace_upload(
+            state,
+            "patch parameters",
+            bytemuck::cast_slice(&[count, gx * WORKGROUP, 0, 0]),
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let pipelines = self.patch.get_or_init(|| Pipelines::new(&self.device));
+        let bindings = gpu::group(
+            self,
+            state,
+            &pipelines.layout,
+            "patch",
+            &[mosaic, &site_buffer, &value_buffer, &parameters],
+        );
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("patch"),
+            });
+        gpu::dispatch(
+            &mut encoder,
+            "patch",
+            &pipelines.scatter,
+            &bindings,
+            &[],
+            [gx, gy],
+        );
+        self.queue.submit([encoder.finish()]);
+        if self.profiling
+            && let Some(frame) = self.profile().as_mut()
+        {
+            frame.profile.upload_bytes += bytes as usize * 2;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::VulkanBackend;
+    use vkraw_core::{
+        axial_ca::Settings,
+        backend::{ComputeBackend, DemosaicAlgorithm, Developed, Resident},
+        color::processing::PixelColor,
+        develop::{CropMode, DevelopOptions, DevelopedPixels},
+        encoding::ExrSampleType,
+        image::{BayerPattern, CfaImage, Linear, Plane, Rect, Size},
+        raw::RawFrame,
+        transfer::{DemosaicTransfer, LOG},
+    };
+
+    fn gpu() -> Option<VulkanBackend> {
+        match VulkanBackend::new_profiled() {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                assert!(
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+                    "{error:#}"
+                );
+                None
+            }
+        }
+    }
+
+    const PATTERN: BayerPattern = BayerPattern::Rggb;
+
+    /// An RGGB mosaic with coloured edges for the axial pass, and a disc
+    /// clipped at 1 for the highlight method.
+    fn mosaic(size: Size) -> CfaImage<Linear> {
+        let plane = Plane::from_fn(size, |x, y| {
+            let c = PATTERN.channel(x, y);
+            let (fx, fy) = (x as f32, y as f32);
+            let edge = 0.5 + 0.5 * ((fx.rem_euclid(41.) - 20.) / [2., 1., 3.][c]).tanh();
+            let disc = (fx - 90.).hypot(fy - 70.) < 18.;
+            let noise = ((x * 7919 + y * 104_729) % 97) as f32 * 1e-4;
+            if disc {
+                1.
+            } else {
+                0.05 + [0.5, 0.6, 0.4][c] * edge + noise
+            }
+        });
+        CfaImage::new(plane, PATTERN).unwrap()
+    }
+
+    fn color() -> PixelColor {
+        PixelColor::new([1.8, 1., 1.4], vkraw_core::color::matrix::IDENTITY)
+    }
+
+    /// The f32 RGB bits of a develop of `input`, and the profile's claims
+    /// and uploads.
+    fn develop(
+        gpu: &VulkanBackend,
+        input: &CfaImage<Linear>,
+        resident: Option<&Resident>,
+    ) -> (Vec<u32>, usize, usize) {
+        let algorithm = vkraw_core::algorithms::default_bayer();
+        let developed = gpu
+            .try_develop_resident(
+                algorithm.as_ref(),
+                input,
+                &LOG,
+                &color(),
+                ExrSampleType::Float,
+                resident,
+            )
+            .unwrap()
+            .unwrap();
+        let Developed::Rgb(rgb) = developed else {
+            panic!("float output")
+        };
+        let bits = rgb
+            .planes()
+            .iter()
+            .flat_map(|plane| plane.data().iter().map(|v| v.to_bits()))
+            .collect();
+        let profile = gpu.last_benchmark_profile().unwrap();
+        (bits, profile.claims, profile.uploads)
+    }
+
+    /// The axial pass's corrected mosaic and its token.
+    fn park(gpu: &VulkanBackend, input: &CfaImage<Linear>) -> (Plane, Resident) {
+        let (plane, resident) = gpu
+            .gpu_axial_ca_mosaic(input, [1.; 3], &Settings::default())
+            .unwrap()
+            .unwrap();
+        (plane, resident.unwrap())
+    }
+    fn cfa(plane: Plane) -> CfaImage<Linear> {
+        CfaImage::new(plane, PATTERN).unwrap()
+    }
+
+    #[test]
+    fn a_parked_mosaic_is_claimed_once_and_develops_as_its_upload() {
+        let Some(gpu) = gpu() else { return };
+        let (corrected, resident) = park(&gpu, &mosaic(Size::new(192, 144).unwrap()));
+        let corrected = cfa(corrected);
+        let (claimed, claims, uploads) = develop(&gpu, &corrected, Some(&resident));
+        assert_eq!((claims, uploads), (1, 0));
+        let (uploaded, claims, uploads) = develop(&gpu, &corrected, None);
+        assert_eq!((claims, uploads), (0, 1));
+        assert!(
+            claimed == uploaded,
+            "the claimed mosaic develops differently"
+        );
+        // The claim took the block: the token claims nothing more.
+        assert_eq!(develop(&gpu, &corrected, Some(&resident)).1, 0);
+    }
+
+    #[test]
+    fn a_patched_claim_develops_as_the_upload_of_the_rewritten_mosaic() {
+        let Some(gpu) = gpu() else { return };
+        let (mut corrected, mut resident) = park(&gpu, &mosaic(Size::new(192, 144).unwrap()));
+        let sites: Vec<usize> = (0..corrected.size().pixels()).step_by(37).collect();
+        for &site in &sites {
+            let sample = &mut corrected.data_mut()[site];
+            *sample = *sample * 1.5 + 1e-3;
+        }
+        resident.record(sites);
+        let corrected = cfa(corrected);
+        let (patched, claims, uploads) = develop(&gpu, &corrected, Some(&resident));
+        assert_eq!((claims, uploads), (1, 0));
+        let (uploaded, _, _) = develop(&gpu, &corrected, None);
+        assert!(
+            patched == uploaded,
+            "the patched mosaic develops differently"
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_host_write_after_the_park_prevents_the_claim() {
+        let Some(gpu) = gpu() else { return };
+        let (mut corrected, mut resident) = park(&gpu, &mosaic(Size::new(192, 144).unwrap()));
+        corrected.data_mut()[1000] += 0.25;
+        resident.bump();
+        let corrected = cfa(corrected);
+        let (developed, claims, uploads) = develop(&gpu, &corrected, Some(&resident));
+        assert_eq!((claims, uploads), (0, 1));
+        assert!(developed == develop(&gpu, &corrected, None).0);
+    }
+
+    #[test]
+    fn a_parked_mosaic_evicted_under_a_tight_limit_falls_back_to_the_upload() {
+        let size = Size::new(192, 144).unwrap();
+        let Some(probe) = gpu() else { return };
+        let algorithm = vkraw_core::algorithms::default_bayer();
+        let axial = probe
+            .gpu_axial_ca_bytes(size, &Settings::default())
+            .unwrap();
+        let frame = probe.working_bytes(size, algorithm.as_ref()).unwrap();
+        drop(probe);
+        let tight = VulkanBackend::new_profiled()
+            .unwrap()
+            .with_memory_limit(axial.max(frame))
+            .unwrap();
+        let (corrected, resident) = park(&tight, &mosaic(size));
+        let corrected = cfa(corrected);
+        // Admitting the frame's lease evicts the free blocks the pass left,
+        // the parked mosaic first.
+        let (developed, claims, uploads) = develop(&tight, &corrected, Some(&resident));
+        assert_eq!((claims, uploads), (0, 1));
+        assert!(developed == develop(&tight, &corrected, None).0);
+    }
+
+    /// The upload route of a backend: everything a develop calls, except
+    /// that the parked mosaic is never claimed.
+    struct Uploading<'a>(&'a VulkanBackend);
+    impl ComputeBackend for Uploading<'_> {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool {
+            self.0.supports(algorithm)
+        }
+        fn working_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn DemosaicAlgorithm,
+        ) -> anyhow::Result<usize> {
+            self.0.working_bytes(size, algorithm)
+        }
+        fn demosaic(
+            &self,
+            algorithm: &dyn DemosaicAlgorithm,
+            input: &CfaImage<vkraw_core::image::Interpolation>,
+        ) -> anyhow::Result<vkraw_core::image::RgbImage<vkraw_core::image::Interpolation>> {
+            self.0.demosaic(algorithm, input)
+        }
+        fn solve_laplacian(
+            &self,
+            system: &vkraw_core::laplacian::Hierarchy,
+            budget: vkraw_core::laplacian::Budget,
+        ) -> anyhow::Result<Vec<f32>> {
+            self.0.solve_laplacian(system, budget)
+        }
+        fn try_axial_ca_mosaic(
+            &self,
+            mosaic: &CfaImage<Linear>,
+            clipping: [f32; 3],
+            settings: &Settings,
+        ) -> anyhow::Result<Option<(Plane, Option<Resident>)>> {
+            self.0.try_axial_ca_mosaic(mosaic, clipping, settings)
+        }
+        fn supports_transfer(
+            &self,
+            algorithm: &dyn DemosaicAlgorithm,
+            curve: &dyn DemosaicTransfer,
+        ) -> bool {
+            self.0.supports_transfer(algorithm, curve)
+        }
+        fn try_develop(
+            &self,
+            algorithm: &dyn DemosaicAlgorithm,
+            input: &CfaImage<Linear>,
+            curve: &dyn DemosaicTransfer,
+            color: &PixelColor,
+            sample_type: ExrSampleType,
+        ) -> anyhow::Result<Option<Developed>> {
+            self.0
+                .try_develop(algorithm, input, curve, color, sample_type)
+        }
+    }
+
+    /// The whole develop with the axial pass on the GPU, highlights off or
+    /// RHI, whole or with the border mirrored: the demosaic claims the
+    /// parked mosaic, patched with what the host rewrote, and develops
+    /// what the upload route develops.
+    #[test]
+    fn developing_with_the_parked_mosaic_matches_the_upload_route() {
+        let Some(gpu) = gpu() else { return };
+        let size = Size::new(192, 144).unwrap();
+        let inset = Rect {
+            x: 6,
+            y: 4,
+            width: 178,
+            height: 132,
+        };
+        for (highlight, active, crop) in [
+            ("off", Rect::full(size), CropMode::Full),
+            ("off", inset, CropMode::ActiveArea),
+            ("rhi", inset, CropMode::ActiveArea),
+            ("rhi", Rect::full(size), CropMode::Full),
+        ] {
+            let frame = RawFrame {
+                mosaic: mosaic(size),
+                crop: active,
+                active_area: active,
+                source_orientation: vkraw_core::image::Orientation(1),
+                applied_orientation: vkraw_core::image::Orientation(1),
+                clipping: [1.; 3],
+                white_level: 1.,
+                lateral_ca: None,
+                metadata: Default::default(),
+                gpu_resident: None,
+            };
+            let options = DevelopOptions {
+                axial_ca: Some(Settings::default()),
+                highlight: vkraw_core::highlight::lookup(highlight).unwrap(),
+                crop,
+                white_balance: vkraw_core::color::camera::WhiteBalance::Gains([1.8, 1., 1.4]),
+                ..Default::default()
+            };
+            let bits = |backend: &dyn ComputeBackend| {
+                let developed =
+                    vkraw_core::develop::develop(frame.clone(), &options, backend).unwrap();
+                let DevelopedPixels::Rgb(rgb) = developed.pixels else {
+                    panic!("float output")
+                };
+                let profile = gpu.last_benchmark_profile().unwrap();
+                let bits: Vec<u32> = rgb
+                    .planes()
+                    .iter()
+                    .flat_map(|plane| plane.data().iter().map(|v| v.to_bits()))
+                    .collect();
+                (bits, profile.claims, profile.uploads, profile.upload_bytes)
+            };
+            let context = format!("{highlight} {crop:?}");
+            let (claimed, claims, uploads, patched) = bits(&gpu);
+            assert_eq!((claims, uploads), (1, 0), "{context}");
+            // Only a whole frame without highlight repairs needs no patch.
+            assert_eq!(patched == 0, (highlight, crop) == ("off", CropMode::Full));
+            let (uploaded, claims, uploads, _) = bits(&Uploading(&gpu));
+            assert_eq!((claims, uploads), (0, 1), "{context}");
+            assert!(claimed == uploaded, "{context}: the routes differ");
+        }
+    }
+}
