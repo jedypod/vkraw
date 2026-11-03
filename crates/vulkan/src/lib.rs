@@ -1326,11 +1326,17 @@ impl ComputeBackend for VulkanBackend {
                 .is_ok_and(|bytes| bytes.checked_mul(2).is_some_and(|both| both <= limit));
         if overlaps { 2 } else { 1 }
     }
+    /// Evict free blocks, the longest released first, until the retained
+    /// bytes fit `limit` beside a frame of `size`'s host buffers: the most
+    /// recent workspace, and a mosaic parked for the next develop, stay.
     fn trim_workspace(&self, limit: usize, size: Size) {
-        if self.retained_bytes()
-            > limit.saturating_sub(size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL)
-        {
-            self.release_workspace();
+        let keep = limit.saturating_sub(size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL);
+        if self.retained_bytes() > keep {
+            let guard = self.lock_state();
+            guard.borrow_mut().arena.evict_to(keep);
+            self.publish(&guard);
+            // Completed submissions can leave resource destruction deferred.
+            let _ = self.device.poll(wgpu::PollType::Poll);
         }
     }
     fn release_workspace(&self) {

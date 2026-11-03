@@ -385,7 +385,10 @@ that is at least the request and at most twice it, or allocates a new one.
   blocks, so a buffer left mapped by a failed download is never handed out
   again. Discarding the arena (a memory
   retry, `release_workspace`) frees every free block, and a lease opened
-  before then is dropped when it returns.
+  before then is dropped when it returns. Before each develop the
+  scheduler trims the arena to the frame's allowance by evicting free
+  blocks, the longest released first, so the latest workspace and a
+  parked mosaic stay.
 - **Staging.** A whole plane — the demosaic input, the axial CA mosaic,
   the arrays of a highlight solve — reaches the GPU through a staging
   block of the uploading operation's own lease, declared with its other
