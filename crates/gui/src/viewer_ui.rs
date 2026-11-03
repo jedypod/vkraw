@@ -34,7 +34,7 @@ Double-click to type a zoom.";
 /// How the frame is scaled to the view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Framing {
-    /// The whole frame shows; set for each newly targeted frame.
+    /// The whole frame shows.
     Fit,
     /// The frame covers the view.
     Fill,
@@ -60,6 +60,8 @@ pub struct ViewerShared {
     pub state: ViewerState,
     snapshot: Option<Snapshot>,
     snapshot_command: Option<SnapshotCommand>,
+    /// The image size `zoom` and `center` were last laid out for.
+    image_dimensions: Option<[f32; 2]>,
     pub framing: Framing,
     /// Zoom being typed, after a double-click on the zoom menu.
     pub(crate) zoom_text: Option<String>,
@@ -138,6 +140,7 @@ impl ViewerShared {
             state: ViewerState::default(),
             snapshot: None,
             snapshot_command: None,
+            image_dimensions: None,
             framing: Framing::Fit,
             zoom_text: None,
             zoom: 1.,
@@ -228,7 +231,7 @@ impl ViewerShared {
         }
         false
     }
-    /// Keep the view transform when the next target belongs to this sequence.
+    /// Navigation retains the view; the next displayed dimensions rescale it.
     pub fn set_target(
         &mut self,
         target: Option<ViewTarget>,
@@ -242,16 +245,20 @@ impl ViewerShared {
         {
             snapshot.cached = None;
         }
-        let same_sequence = self.state.target().is_some()
-            && self
-                .sequence
-                .as_ref()
-                .zip(sequence.as_ref())
-                .is_some_and(|(a, b)| a.key == b.key);
-        if self.state.set_target(target) && !same_sequence && self.framing == Framing::Manual {
-            self.framing = Framing::Fit;
-        }
+        self.state.set_target(target);
         self.sequence = sequence;
+    }
+    fn rescale_view(&mut self, dimensions: [f32; 2]) {
+        if let Some(old) = self.image_dimensions
+            && old != dimensions
+        {
+            self.center = [
+                self.center[0] * dimensions[0] / old[0],
+                self.center[1] * dimensions[1] / old[1],
+            ];
+            self.zoom *= old[0] / dimensions[0];
+        }
+        self.image_dimensions = Some(dimensions);
     }
     /// Default display controls; with a LUT shown, gamma 1 as loading it sets.
     fn reset_display(&mut self) {
@@ -1088,6 +1095,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let ppp = ctx.pixels_per_point();
     let view = &image.view;
     let (w, h) = (view.width as f32, view.height as f32);
+    s.rescale_view([w, h]);
     let px = |p: egui::Pos2| [p.x * ppp, p.y * ppp];
     let [left, top] = px(rect.min);
     let [right, bottom] = px(rect.max);
@@ -1428,6 +1436,41 @@ mod tests {
             vec2(50., 40.),
         );
         assert_eq!(size, vec2(420., 300.));
+    }
+
+    #[test]
+    fn changing_stills_preserves_manual_framing() {
+        let mut viewer = ViewerShared::new();
+        viewer.framing = Framing::Manual;
+        viewer.zoom = 3.;
+        viewer.center = [120., 240.];
+        viewer.set_target(
+            Some(vkraw_app::viewer::ViewTarget {
+                frame: 1,
+                name: "test.dng".into(),
+                source: vkraw_core::source::FrameSource::still("test.dng"),
+            }),
+            None,
+        );
+        assert_eq!(viewer.framing, Framing::Manual);
+        assert_eq!((viewer.zoom, viewer.center), (3., [120., 240.]));
+    }
+
+    #[test]
+    fn resolution_changes_preserve_fractional_center_and_screen_extent() {
+        let mut v = ViewerShared::new();
+        v.rescale_view([6000., 4000.]);
+        v.framing = Framing::Manual;
+        v.zoom = 2.;
+        v.center = [4200., 1200.];
+        v.rescale_view([3000., 2000.]);
+        assert_eq!((v.zoom, v.center), (4., [2100., 600.]));
+        v.rescale_view([6000., 4000.]);
+        assert_eq!((v.zoom, v.center), (2., [4200., 1200.]));
+        v.rescale_view([1200., 1600.]);
+        assert_eq!((v.zoom, v.center), (10., [840., 480.]));
+        v.rescale_view([1200., 1600.]);
+        assert_eq!((v.zoom, v.center), (10., [840., 480.]));
     }
 
     #[test]

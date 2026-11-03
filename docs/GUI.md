@@ -261,8 +261,9 @@ state does nothing. These shortcuts work over viewer controls and Process
 Settings, except during text entry.
 
 Exposure, tonescale, gamma and channel selection are independent display
-controls and apply equally to both states, as do zoom and pan. The status and
-pixel inspector describe the displayed pixels. The settings snapshot lasts until
+controls and apply equally to both states. Zoom and pan preserve the inspected
+area, including full/half resolution comparisons. The status and pixel
+inspector describe the displayed pixels. The settings snapshot lasts until
 cleared or the application exits; it is not saved with the session. Exports use
 the active settings.
 
@@ -329,8 +330,13 @@ correcting once if the toolbar or status line rewraps at the new width.
 Left and Right show the previous or next frame in the queue's listed order,
 continuing into the next folder; **Shift+Left/Right** moves ten frames, clamped
 at the ends. The shortcut also works when the sequence slider has focus.
-Zoom, pan and Fit mode are preserved while navigating within the same detected
-sequence; switching to an unrelated frame or sequence resets to Fit.
+Zoom, pan and Fit/Fill mode remain across image navigation. The centre keeps
+its fractional horizontal and vertical position; manual zoom scales inversely
+with image width. Matching aspect ratios therefore show the same relative
+area at different resolutions. Full-to-half processing doubles the native
+pixel zoom and halves the centre coordinates, preserving the displayed area.
+For differing aspect ratios, width determines magnification and each centre
+coordinate scales with its own dimension.
 The queue selection follows the viewer, and
 the queue scrolls to it when it is off screen. At 100% one image pixel covers one physical display pixel on
 HiDPI displays, sampled nearest-neighbour; zoomed-out views filter the linear

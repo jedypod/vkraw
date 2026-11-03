@@ -2224,3 +2224,69 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
     h.step();
     assert!(h.state().settings.prores.lut.is_none());
 }
+
+#[test]
+fn full_half_and_different_stills_keep_the_inspected_area() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    std::fs::write(root.join("f1.dng"), dng::fixture_with_size(80, 60)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().pending_view = Some(root.join("f0.dng").canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    h.step();
+    let first = viewer(h.state()).state.image().unwrap().clone();
+    let (w, height) = (first.view.width as f32, first.view.height as f32);
+    {
+        let mut v = viewer(h.state());
+        v.framing = Framing::Manual;
+        v.zoom = 3.;
+        v.center = [w * 0.7, height * 0.3];
+    }
+    h.state_mut().settings.algorithm = "half".into();
+    h.state_mut().settings_changed();
+    until(&mut h, "half preview", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.view.width < first.view.width)
+    });
+    h.step();
+    {
+        let v = viewer(h.state());
+        let i = v.state.image().unwrap();
+        assert!((v.zoom * i.view.width as f32 - 3. * w).abs() < 0.001);
+        assert!((v.center[0] / i.view.width as f32 - 0.7).abs() < 0.00001);
+        assert!((v.center[1] / i.view.height as f32 - 0.3).abs() < 0.00001);
+    }
+    h.state_mut().settings.algorithm = "dmod".into();
+    h.state_mut().settings_changed();
+    until(&mut h, "full preview", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.view.width == first.view.width)
+    });
+    h.step();
+    assert_eq!(viewer(h.state()).zoom, 3.);
+    let next = h
+        .state()
+        .queue
+        .frames()
+        .find(|f| f.id != first.frame)
+        .unwrap()
+        .id;
+    h.state_mut().queue_view.select_frame(next);
+    until(&mut h, "next preview", |a| {
+        viewer(a).state.image().is_some_and(|i| i.frame == next)
+    });
+    h.step();
+    let v = viewer(h.state());
+    let i = v.state.image().unwrap();
+    assert_eq!(v.framing, Framing::Manual);
+    assert!((v.zoom * i.view.width as f32 - 3. * w).abs() < 0.001);
+    assert!((v.center[0] / i.view.width as f32 - 0.7).abs() < 0.00001);
+    assert!((v.center[1] / i.view.height as f32 - 0.3).abs() < 0.00001);
+}
