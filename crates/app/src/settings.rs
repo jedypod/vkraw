@@ -396,6 +396,7 @@ pub struct Settings {
     pub hot_pixels: bool,
     /// Square-root sensor difference before a photosite is repaired.
     pub hot_pixel_threshold: f32,
+    pub hot_pixel_color_difference: bool,
     /// Correct lateral chromatic aberration, and how its solve is found.
     pub lateral_ca: LateralCaMode,
     /// The solve [`LateralCaMode::Fixed`] applies: ten numbers, red's
@@ -460,6 +461,7 @@ impl Default for Settings {
         Self {
             hot_pixels: develop.hot_pixels.is_some(),
             hot_pixel_threshold: vkraw_core::hot_pixels::Settings::default().threshold,
+            hot_pixel_color_difference: true,
             lateral_ca: LateralCaMode::default(),
             lateral_ca_model: vec![0.; 10],
             axial_ca: develop.axial_ca.is_some(),
@@ -687,11 +689,16 @@ impl Settings {
         if self.hot_pixels && cfa != Some(CfaMode::Raw) {
             let settings = vkraw_core::hot_pixels::Settings {
                 threshold: self.hot_pixel_threshold,
+                color_difference: self.hot_pixel_color_difference,
             };
             match settings.validate() {
                 Ok(()) => hot_pixels = Some(settings),
                 Err(e) => issue("hot-pixel-threshold", format!("{e:#}")),
             }
+            record(
+                "hot-pixel-color-difference",
+                self.hot_pixel_color_difference.to_string(),
+            );
             record(
                 "hot-pixels",
                 vkraw_core::backend::widen(self.hot_pixel_threshold).to_string(),

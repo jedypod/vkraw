@@ -8,6 +8,14 @@ Bayer and X-Trans sensors are supported; X-Trans uses its own neighbourhoods
 stars, sharp glints and saturated coloured points can resemble defective
 photosites.
 
+**Use color difference** is enabled by default when repair is on. Disable it
+in the GUI or with `--hot-pixel-color-difference false` to use only same-colour
+neighbour bounds for red and blue. This can repair nearby cold photosites when
+defects in other planes mislead the green guide. It can also remove genuine
+small coloured features that the guide would preserve. Green repair is
+unchanged. This option applies to Bayer and X-Trans, and to CPU and Vulkan
+processing (both use the shared CPU sensor-cleanup pass).
+
 This is the tested `HotPixel4_Guided` algorithm from the highlight-reconstruction
 experiments (`experiments/hot-pixel/HotPixelFilter_v4.cpp`, `hot_pixel_v3.h`):
 

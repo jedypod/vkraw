@@ -177,12 +177,13 @@ pub(super) fn filter(
     stride: usize,
     area: Rect,
     pattern: XTransPattern,
-    threshold: f32,
+    settings: super::Settings,
     output: &mut [f32],
 ) -> Result<()> {
     if area.width < 6 || area.height < 6 {
         return Ok(());
     }
+    let threshold = settings.threshold;
     let sites = sites(pattern)?;
     let width = area.width;
     output
@@ -217,7 +218,7 @@ pub(super) fn filter(
                     }
                     let v = rows[REACH][x];
                     let baseline = outside(v, lo, hi, threshold);
-                    row[x] = if site.lines.is_some() && baseline != v {
+                    row[x] = if settings.color_difference && site.lines.is_some() && baseline != v {
                         let at = |dx, dy| row_at(dy)[inward(x, dx, width)];
                         guided(&sites, (x, y), at, (lo, hi), threshold)
                     } else {

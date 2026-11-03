@@ -113,6 +113,18 @@ fn quincunx_green_and_green_supported_rb_features_survive() {
                     hot_pixels::filter(&input, Rect::full(input.size()), Settings::default())
                         .unwrap();
                 assert_eq!(output.get(x, y), 0.3, "{pattern:?} ({x},{y}) green={green}");
+                if !green {
+                    let unguided = hot_pixels::filter(
+                        &input,
+                        Rect::full(input.size()),
+                        Settings {
+                            color_difference: false,
+                            ..Settings::default()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(unguided.get(x, y), 0.1);
+                }
             }
         }
     }
@@ -123,7 +135,14 @@ fn threshold_validation_and_passthrough_contracts() {
     assert!(DevelopOptions::default().hot_pixels.is_none());
     assert_eq!(Settings::default().threshold, 0.02);
     for threshold in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(Settings { threshold }.validate().is_err());
+        assert!(
+            Settings {
+                threshold,
+                ..Settings::default()
+            }
+            .validate()
+            .is_err()
+        );
     }
     for (w, h) in [(2, 2), (7, 13), (13, 7)] {
         let input = image(Size::new(w, h).unwrap(), BayerPattern::Gbrg, |x, y| {
@@ -153,7 +172,10 @@ fn threshold_validation_and_passthrough_contracts() {
         hot_pixels::filter(
             &input,
             Rect::full(input.size()),
-            Settings { threshold: 0.1 }
+            Settings {
+                threshold: 0.1,
+                color_difference: true
+            }
         )
         .unwrap()
         .get(8, 8),
@@ -501,4 +523,45 @@ fn xtrans_matches_the_python_reference_in_every_layout() {
     );
     assert_eq!(images, 20);
     eprintln!("largest difference from the reference {worst:e}");
+}
+
+#[test]
+fn disabling_color_difference_removes_cross_plane_dependence() {
+    let patterns = BayerPattern::ALL
+        .map(CfaPattern::from)
+        .into_iter()
+        .chain(xtrans_phases().map(CfaPattern::from));
+    for pattern in patterns {
+        let size = Size::new(24, 24).unwrap();
+        let make = |green: f32| {
+            CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| {
+                    if pattern.channel(x, y) == 1 {
+                        green
+                    } else if (x * 7 + y * 11) % 13 == 0 {
+                        0.
+                    } else {
+                        0.3
+                    }
+                }),
+                pattern,
+            )
+            .unwrap()
+        };
+        let a = make(0.);
+        let b = make(1.);
+        let settings = Settings {
+            color_difference: false,
+            ..Settings::default()
+        };
+        let a = hot_pixels::filter(&a, Rect::full(size), settings).unwrap();
+        let b = hot_pixels::filter(&b, Rect::full(size), settings).unwrap();
+        for y in 0..size.height {
+            for x in 0..size.width {
+                if pattern.channel(x, y) != 1 {
+                    assert_eq!(a.get(x, y), b.get(x, y));
+                }
+            }
+        }
+    }
 }

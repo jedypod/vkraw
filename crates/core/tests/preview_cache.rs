@@ -62,6 +62,7 @@ impl Edit {
             },
             hot_pixels: Some(hot_pixels::Settings {
                 threshold: self.hot_pixel_threshold,
+                color_difference: true,
             }),
             highlight: self.method(),
             white_balance: WhiteBalance::Gains(self.gains),

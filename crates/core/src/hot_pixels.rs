@@ -15,10 +15,14 @@ pub(crate) const BYTES_PER_PIXEL: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Settings {
     pub threshold: f32,
+    pub color_difference: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { threshold: 0.02 }
+        Self {
+            threshold: 0.02,
+            color_difference: true,
+        }
     }
 }
 impl Settings {
@@ -164,7 +168,7 @@ pub fn filter(input: &CfaImage<Linear>, area: Rect, settings: Settings) -> Resul
             size.width,
             area,
             pattern,
-            settings.threshold,
+            settings,
             &mut output,
         )?,
         CfaPattern::Bayer(pattern) if area.width >= 8 && area.height >= 8 => {
@@ -174,7 +178,7 @@ pub fn filter(input: &CfaImage<Linear>, area: Rect, settings: Settings) -> Resul
                 size.width,
                 area,
                 phase,
-                settings.threshold,
+                settings,
                 &mut output,
             )
         }
@@ -189,9 +193,10 @@ fn bayer(
     stride: usize,
     area: Rect,
     phase: usize,
-    threshold: f32,
+    settings: Settings,
     output: &mut [f32],
 ) {
+    let threshold = settings.threshold;
     let width = area.width;
     output
         .par_chunks_mut(stride)
@@ -215,6 +220,9 @@ fn bayer(
             }
             // The guide can only widen bounds. Check the rare R/B candidates in
             // a separate loop, keeping the common neighbour pass vectorizable.
+            if !settings.color_difference {
+                return;
+            }
             for x in (((y + phase) & 1)..width).step_by(2) {
                 if row[x] != rows[3][x] {
                     row[x] = if x >= 3 && x < width - 3 {

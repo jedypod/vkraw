@@ -91,6 +91,9 @@ struct Cli {
     #[arg(long, value_name = "VALUE", requires = "hot_pixels", default_value_t = vkraw_core::hot_pixels::Settings::default().threshold,
         help_heading = "Pre-demosaic", help = help("hot-pixel-threshold"))]
     hot_pixel_threshold: f32,
+    /// Use green-guided colour differences for hot/cold pixel repair.
+    #[arg(long, action = clap::ArgAction::Set, default_value_t = true, help_heading = "Pre-demosaic", help = help("hot-pixel-color-difference"))]
+    hot_pixel_color_difference: bool,
     #[arg(long, value_name = "MODE", num_args = 0..=1, default_missing_value = "auto",
         value_parser = choices("lateral-ca"), help_heading = "Pre-demosaic",
         help = format!("{} MODE: off; auto measures every frame; sequence measures the first frame of \
@@ -400,6 +403,10 @@ fn settings(c: &Cli) -> Result<Settings> {
     let choice = |id: &str| Value::Choice(id.into());
     let mut values = vec![
         ("hot-pixels", Value::Bool(c.hot_pixels)),
+        (
+            "hot-pixel-color-difference",
+            Value::Bool(c.hot_pixel_color_difference),
+        ),
         (
             "hot-pixel-threshold",
             Value::Float(widen(c.hot_pixel_threshold)),

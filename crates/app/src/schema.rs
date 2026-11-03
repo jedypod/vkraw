@@ -429,6 +429,21 @@ static FIELDS: &[Field] = &[
         inactive: raw_cfa,
     },
     Field {
+        id: "hot-pixel-color-difference",
+        label: "Use color difference",
+        group: Group::Sensor,
+        help: "Use neighbouring green samples to protect red/blue detail. Enabled by default. Turn off to repair nearby cold photosites whose defects in other colour planes can hide them from the guide; fine coloured detail may also be removed.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.hot_pixel_color_difference),
+        set: |s, v| v.bool().map(|b| s.hot_pixel_color_difference = b),
+        inactive: |s| {
+            raw_cfa(s).or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
+        },
+    },
+    Field {
         id: "hot-pixel-threshold",
         label: "Hot pixel threshold",
         group: Group::Sensor,

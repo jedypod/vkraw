@@ -562,6 +562,28 @@ mod tests {
         assert_eq!(loaded.value.1, s);
     }
     #[test]
+    fn hot_pixel_guide_round_trips_and_older_presets_keep_it_enabled() {
+        let s = Settings {
+            hot_pixel_color_difference: false,
+            ..Settings::default()
+        };
+        let text = preset_text("unguided", &s).unwrap();
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        assert_eq!(loaded.value.1, s);
+        let old = text
+            .lines()
+            .filter(|line| !line.starts_with("hot-pixel-color-difference"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            parse_preset(&old, &Registries::BUILTIN)
+                .unwrap()
+                .value
+                .1
+                .hot_pixel_color_difference
+        );
+    }
+    #[test]
     fn prores_settings_round_trip_and_old_presets_export_exr() {
         let mut s = Settings {
             format: crate::settings::Format::ProRes,

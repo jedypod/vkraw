@@ -101,6 +101,7 @@ fn command_line_and_gui_exports_decode_identically() {
     developed.set_highlight_value("rhi", "extrapolate", 2.);
     developed.hot_pixels = true;
     developed.hot_pixel_threshold = 0.03;
+    developed.hot_pixel_color_difference = false;
     let mut cfa = base.clone();
     cfa.mode = Mode::Cfa;
     cfa.cfa_level = 3;
@@ -122,6 +123,8 @@ fn command_line_and_gui_exports_decode_identically() {
                 "--rhi-extrapolate",
                 "2",
                 "--hot-pixels",
+                "--hot-pixel-color-difference",
+                "false",
                 "--hot-pixel-threshold",
                 "0.03",
             ],

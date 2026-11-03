@@ -59,9 +59,12 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         // the repaired mosaic here, though applied at the end of the
         // highlight stage; a preview records its clip's solve revision as
         // lateral-ca-solve.
-        "hot-pixels" | "crop" | "lateral-ca" | "lateral-ca-model" | "lateral-ca-solve" => {
-            Stage::Sensor
-        }
+        "hot-pixels"
+        | "hot-pixel-color-difference"
+        | "crop"
+        | "lateral-ca"
+        | "lateral-ca-model"
+        | "lateral-ca-solve" => Stage::Sensor,
         // Reconstruction solves on the backend; clip normalization reads the
         // analysis.
         "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
@@ -254,6 +257,13 @@ mod tests {
         assert_eq!(hot.decoded, before.decoded);
         assert_ne!(hot.sensor, before.sensor);
         assert_ne!(hot.highlighted, before.highlighted);
+        let unguided = keys(&|s| {
+            s.hot_pixels = true;
+            s.hot_pixel_color_difference = false;
+        });
+        assert_eq!(unguided.decoded, hot.decoded);
+        assert_ne!(unguided.sensor, hot.sensor);
+        assert_eq!(keys(&|s| s.hot_pixel_color_difference = false), before);
         let solve = keys(&|s| s.highlight = "gainmatch".into());
         assert_eq!(solve.sensor, before.sensor);
         assert_ne!(solve.solved, before.solved);

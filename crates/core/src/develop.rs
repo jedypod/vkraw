@@ -433,8 +433,10 @@ fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: C
     let value = match options.hot_pixels {
         Some(s) if options.cfa != Some(CfaMode::Raw) => {
             let form = match kind {
-                CfaKind::Bayer => "guided-quincunx",
-                CfaKind::XTrans => "guided-xtrans",
+                CfaKind::Bayer if s.color_difference => "guided-quincunx",
+                CfaKind::Bayer => "quincunx",
+                CfaKind::XTrans if s.color_difference => "guided-xtrans",
+                CfaKind::XTrans => "xtrans",
             };
             format!("{form}; threshold={}", s.threshold)
         }
