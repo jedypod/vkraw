@@ -9,9 +9,6 @@
 //!
 //! Admission evicts free blocks, the longest released first, until the
 //! leased and free blocks and the declared bytes fit the limit.
-// The ledger and the per-lease counts are read by tests until the profile
-// reports them.
-#![cfg_attr(not(test), allow(dead_code))]
 use crate::memory::AdmissionError;
 use std::{
     collections::HashMap,
@@ -68,7 +65,6 @@ struct Block<B> {
     bytes: u64,
     usage: BufferUsages,
     owner: &'static str,
-    label: &'static str,
 }
 
 /// A bind group's layout and buffer bindings (buffer, offset, size).
@@ -96,18 +92,24 @@ pub(crate) struct Lease<B> {
     /// restored or dropped.
     leased: Arc<AtomicUsize>,
 }
+/// What a lease took: buffers created and free blocks reused, and the bytes
+/// of its blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub allocations: usize,
+    pub reuses: usize,
+    pub held: usize,
+}
 impl<B> Lease<B> {
-    /// The bytes requested so far.
-    pub fn requested(&self) -> u64 {
-        self.requested
+    pub fn owner(&self) -> &'static str {
+        self.owner
     }
-    /// Buffers created, rather than reused, for this lease.
-    pub fn allocations(&self) -> usize {
-        self.allocations
-    }
-    /// Free blocks this lease reused.
-    pub fn reuses(&self) -> usize {
-        self.reuses
+    pub fn counts(&self) -> Counts {
+        Counts {
+            allocations: self.allocations,
+            reuses: self.reuses,
+            held: self.held(),
+        }
     }
     /// A bind group of `bindings`, binding `i` to `bindings[i]`; the same
     /// layout and bindings get the same group for the life of the lease.
@@ -143,8 +145,7 @@ impl<B> Lease<B> {
             })
             .clone()
     }
-    /// Bytes of the lease's blocks.
-    pub fn held(&self) -> usize {
+    fn held(&self) -> usize {
         self.blocks.iter().map(|block| block.bytes as usize).sum()
     }
 }
@@ -164,7 +165,6 @@ pub(crate) struct Mark {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub owner: &'static str,
-    pub label: &'static str,
     pub bytes: u64,
 }
 /// The arena's ledger.
@@ -257,7 +257,6 @@ impl<A: Allocate> Arena<A> {
                 lease.reuses += 1;
                 Block {
                     owner: lease.owner,
-                    label,
                     ..self.free.remove(i)
                 }
             }
@@ -272,7 +271,6 @@ impl<A: Allocate> Arena<A> {
                     bytes,
                     usage,
                     owner: lease.owner,
-                    label,
                 }
             }
         };
@@ -285,19 +283,18 @@ impl<A: Allocate> Arena<A> {
     /// Take back the blocks of a lease whose run completed, as the most
     /// recently released. They are dropped instead when the arena was
     /// discarded since the lease was opened. Free blocks of the lease's owner
-    /// that it outgrew are dropped.
-    pub fn restore(&mut self, mut lease: Lease<A::Buffer>) {
-        self.marks.insert(
-            lease.owner,
-            Mark {
-                declared: lease.budget,
-                used: lease.requested,
-            },
-        );
+    /// that it outgrew are dropped. Returns what the lease declared and
+    /// requested, which the arena also records for its owner.
+    pub fn restore(&mut self, mut lease: Lease<A::Buffer>) -> Mark {
+        let mark = Mark {
+            declared: lease.budget,
+            used: lease.requested,
+        };
+        self.marks.insert(lease.owner, mark);
         self.leased.fetch_sub(lease.held(), Ordering::Relaxed);
         let blocks = std::mem::take(&mut lease.blocks);
         if lease.generation != self.generation {
-            return;
+            return mark;
         }
         self.free.retain(|block| {
             block.owner != lease.owner
@@ -307,6 +304,7 @@ impl<A: Allocate> Arena<A> {
                     .any(|&(usage, bytes)| usage == block.usage && block.bytes < bytes)
         });
         self.free.extend(blocks);
+        mark
     }
     /// Drop every free block; leases opened before are dropped on return.
     pub fn discard(&mut self) {
@@ -343,7 +341,6 @@ impl<A: Allocate> Arena<A> {
                 .iter()
                 .map(|block| Entry {
                     owner: block.owner,
-                    label: block.label,
                     bytes: block.bytes,
                 })
                 .collect(),
@@ -553,10 +550,10 @@ mod tests {
         // Another usage, or a block more than twice the request, is not reused.
         arena.buffer(&mut lease, "x", 100, READ);
         arena.buffer(&mut lease, "x", 49, STORAGE);
-        assert_eq!((lease.allocations(), lease.reuses()), (2, 0));
+        assert_eq!((lease.counts().allocations, lease.counts().reuses), (2, 0));
         arena.buffer(&mut lease, "x", 50, STORAGE);
-        assert_eq!((lease.allocations(), lease.reuses()), (2, 1));
-        assert_eq!(lease.requested(), 199);
+        assert_eq!((lease.counts().allocations, lease.counts().reuses), (2, 1));
+        assert_eq!(lease.requested, 199);
         arena.restore(lease);
         assert_eq!(arena.retained(), 249);
         let report = arena.report();

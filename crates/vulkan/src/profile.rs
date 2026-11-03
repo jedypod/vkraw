@@ -32,7 +32,21 @@ pub struct BenchmarkProfile {
     pub workspace_reused: bool,
     pub allocations: usize,
     pub reuses: usize,
+    /// Bytes of the frame's own buffers.
     pub cached_bytes: usize,
+    /// Bytes of the GPU arena's free blocks once the frame returned.
+    pub free_bytes: usize,
+    /// Bytes other operations' leases held then.
+    pub leased_bytes: usize,
+    /// Each owner's last returned lease, by owner.
+    pub leases: Vec<LeaseMark>,
+}
+/// What an owner's last returned lease declared and requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseMark {
+    pub owner: &'static str,
+    pub declared: u64,
+    pub used: u64,
 }
 
 pub(crate) struct Frame {

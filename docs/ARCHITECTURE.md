@@ -281,7 +281,8 @@ each frame (or tile) vkraw does **one upload, one batch of GPU work, and one
 download**.
 
 In a batch, the download of one frame overlaps the next frame's upload and GPU
-work. Each frame records into its own of two workspaces:
+work. Each frame records into its own lease of GPU buffers (see
+[GPU memory](#gpu-memory-one-arena) below):
 
 ```mermaid
 sequenceDiagram
@@ -290,13 +291,13 @@ sequenceDiagram
     participant B as Frame N+1 (host)
     participant GPU as GPU (device)
     Note over A: Frame is decoded, highlight-repaired, linear mosaic
-    A->>GPU: Under the device lock: upload mosaic (4 bytes/pixel)<br/>+ tiny parameter block into workspace 1, record, submit
-    Note over A: Release the lock; workspace 1 is lent to frame N
+    A->>GPU: Under the device lock: upload mosaic (4 bytes/pixel)<br/>+ tiny parameter block into lease 1, record, submit
+    Note over A: Release the lock; frame N keeps lease 1
     Note over GPU: Frame N, all in ONE submission:<br/>forward transfer → demosaic passes → inverse transfer<br/>(+ WB, gamut, half-float rounding for half EXRs)<br/>→ copy into readback 1
-    B->>GPU: Under the device lock: upload, record and<br/>submit into workspace 2
+    B->>GPU: Under the device lock: upload, record and<br/>submit into lease 2
     GPU-->>A: Readback 1 mapped: RGB<br/>12 bytes/pixel (float) or 6 bytes/pixel (half)
     Note over GPU: Frame N+1's submission runs
-    Note over A: Parallel copy out of mapped memory, then encode EXR;<br/>workspace 1 comes back as the spare
+    Note over A: Parallel copy out of mapped memory, then encode EXR;<br/>lease 1's buffers return to the arena
     GPU-->>B: Readback 2 mapped
     Note over B: Copy out, encode
 ```
@@ -328,8 +329,9 @@ Design choices on the GPU side:
 - **One frame records at a time; the next overlaps the last download.** A
   single device lock serialises uploading, recording and submitting. The GPU
   runs submissions in order, so two frames never split it. A frame waits for
-  its download and copies it out *without* the lock, from a workspace lent to
-  it, while the next frame takes the lock and fills the second workspace. For
+  its download and copies it out *without* the lock, from buffers its lease
+  still holds, while the next frame takes the lock and records into a lease
+  of its own. For
   `dwi` on 8 MP this raises the develop stage's throughput about 1.7×
   ([PERFORMANCE.md](PERFORMANCE.md)). Two frames only overlap when two
   workspaces fit the GPU memory limit and the memory budget; a profiled run
@@ -338,10 +340,10 @@ Design choices on the GPU side:
 - **Why this cannot deadlock.** There is one device lock and no other lock is
   taken under it. It is never held while waiting for another frame or while
   using the CPU worker pool; the only waits under it are for the GPU itself.
-  A frame copying its download holds no lock, and returns its workspace with
-  one brief lock. A frame never waits for another frame's workspace: if the
-  spare is missing it allocates one, which the scheduler only allows after
-  checking that both fit.
+  A frame copying its download holds no lock, and returns its lease with one
+  brief lock. A frame never waits for another frame's buffers: what the arena
+  has free it reuses, and what it lacks it allocates, which the scheduler only
+  allows after checking that both frames fit.
 - **Faults belong to the frame that sees them.** Error scopes are device-wide,
   so they open and close under the lock: allocation and validation errors are
   the recording frame's. Mapping failures and device loss arrive through each
@@ -356,6 +358,37 @@ Design choices on the GPU side:
 - **Shaders are compiled on demand.** The quick algorithms' shaders compile at
   start-up. The large `ri` shader set compiles only when first used, so
   `dwi` users do not pay for them.
+
+### GPU memory: one arena
+
+Every GPU buffer kept between operations lives in one arena
+(`crates/vulkan/src/arena.rs`). A buffer is a *block*, either free (kept,
+and evictable) or leased (held by an operation in flight). Each GPU
+operation — a frame's demosaic and its epilogue, the axial CA pass, a
+highlight solve — opens a *lease* that declares the bytes it will use, the
+same number planning reserved for it, and takes its buffers through the
+lease on demand. A request reuses the smallest free block of the same usage
+that is at least the request and at most twice it, or allocates a new one.
+
+- **Admission** happens when a lease opens: the leased and free blocks plus
+  the declared bytes must fit the GPU memory limit, and free blocks are
+  evicted, the longest released first, until they do. Only a declaration
+  larger than the limit by itself is declined. Within a frame the stages
+  release and lease in turn, so they reuse each other's blocks; under
+  pressure the stage released longest ago is rebuilt.
+- **Release.** After a complete run the lease returns its blocks to the
+  free list, and drops the blocks of its own kind it outgrew. After any
+  failure the lease is dropped with its blocks, so a buffer left mapped by a
+  failed download is never handed out again. Discarding the arena (a memory
+  retry, `release_workspace`) frees every free block, and a lease opened
+  before then is dropped when it returns.
+- **Declared versus used.** On return the arena records what each owner
+  declared and requested. Requesting more than declared fails the Vulkan
+  crate's GPU tests and prints a warning in profiled runs; using less than
+  half is reported, so declarations stay honest as operations change. The
+  profile (`last_benchmark_profile`, printed by the `benchmark` example)
+  carries the free and leased bytes, these marks per owner and the frame's
+  allocation and reuse counts.
 
 ### How much faster is the GPU?
 
@@ -397,6 +430,7 @@ flowchart TD
     TL --> OK2{Succeeded?}
     OK2 -- yes --> Done
     OK2 -- "out of memory again" --> CPU
+    OK1 -- "frame error" --> CPU
     OK1 -- "other device error" --> DIS[Disable GPU for the<br/>rest of the batch]
     OK2 -- "other device error" --> DIS
     DIS --> CPU
@@ -407,8 +441,15 @@ flowchart TD
   measurement of free GPU memory (tiles also shrink further if an allocation
   still fails). If nothing fits, only that frame runs on the CPU; the GPU stays
   on for the next one.
-- Any other device error (driver fault, unsupported limit) turns the GPU off for
-  the rest of the run, so it does not fail again on every frame.
+- A failure of the frame's own data (a nonfinite GPU result, a highlight
+  system too large for one GPU binding) sends that frame to the CPU and keeps
+  the GPU on.
+- Any other device error (driver fault, unsupported limit, a lost device or
+  a download that timed out) turns the GPU off for the rest of the run, so it
+  does not fail again on every frame.
+- One classification decides between these three for every GPU route
+  (develop, transfer, demosaic, axial CA, highlight solve), by the error's
+  type, never its message.
 - A frame error, such as a value too bright for half-float output, is reported
   on every route rather than retried.
 - A method with no GPU implementation (such as `half`) simply runs on the CPU.
@@ -456,6 +497,10 @@ How the estimate is built:
   once across the batch, not once per queued frame. While two GPU frames
   overlap, it is charged twice; the second frame enters only if that fits,
   and otherwise waits its turn.
+- **Retained GPU memory is the arena's.** Its free and leased blocks are
+  the cached bytes the budget charges. Each GPU operation's lease declares
+  the bytes planning reserved for it, so the two numbers come from one
+  function per operation.
 - **Sizes come from metadata.** For DNG, CR3, CR2, NEF, ARW, RW2, ORF and RAF,
   vkraw reads the sensor dimensions from the file header before decoding, so
   several frames can queue together safely. Unrecognised layouts take the whole budget
@@ -573,8 +618,7 @@ flowchart TB
         POOL["CPU worker pool"]
     end
     subgraph Frames["Kept between compatible frames"]
-        WS["GPU workspace:<br/>buffers, upload/readback areas,<br/>bind groups"]
-        LP["Highlight-solver buffer pool"]
+        WS["GPU arena: free buffers of every<br/>GPU operation (demosaic, axial CA,<br/>highlight solve)"]
     end
     subgraph Never["Rebuilt per frame"]
         PIX["Pixel data, EXR blocks"]
@@ -584,23 +628,19 @@ flowchart TB
 - **Compiled pipelines** are built once per run. Shader compilation is one of
   the larger start-up costs, which is why one long batch beats many separate
   `vkraw` invocations.
-- **The GPU workspace** is kept after a frame finishes. If the next frame uses
-  the same algorithm and is no larger, vkraw reuses every buffer and only updates
-  a small parameter block. A larger or different frame (another algorithm, or
-  a wider X-Trans frame that needs longer padded rows) releases the old workspace
-  before allocating a new one, so the two never coexist. Overlapping frames
-  keep a second, spare workspace: one is lent to the frame copying out its
-  download while the next records into the other. Both are retained and
-  charged, and the spare is the first storage evicted under pressure.
+- **GPU buffers** are kept in the arena after an operation finishes. A frame
+  like the last one reuses every buffer and only updates its small parameter
+  blocks; a larger one allocates what no free block serves and drops the
+  smaller blocks it outgrew. Overlapping frames hold a lease each, so two
+  sets of buffers are retained and charged.
 - **Cached memory is charged to the budget.** Retained buffers count against
   the memory limit even when idle. If a new frame needs the space, the idle
   cache is evicted first. When the limit is tight, the cache yields to the
   frame.
-- **Highlight-solver buffers** are pooled across the three colour fields and
-  across frames. When memory is short, the solver takes priority over the
-  retained demosaic workspace: a solve releases the idle workspace and keeps
-  a pool it can reuse, and a demosaic releases the solver pool before its own
-  workspace. Each step releases only what is needed to fit.
+- **Under pressure the longest released buffers go first.** The highlight
+  solve, the axial CA pass and the demosaic release and lease in turn, so
+  each evicts only what the others released longest ago, and only as much
+  as it needs to fit.
 
 ---
 

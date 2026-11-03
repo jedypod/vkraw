@@ -306,7 +306,7 @@ impl super::VulkanBackend {
         // A failed solve may leave its download mapped or map-pending: its
         // lease is dropped rather than restored.
         if allocation.is_none() && validation.is_none() && execution.is_ok() {
-            state.borrow_mut().arena.restore(lease);
+            self.restore_lease(state, lease);
         } else {
             drop(lease);
         }

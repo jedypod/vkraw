@@ -18,7 +18,7 @@ mod transfer;
 use anyhow::{Context, Result, ensure};
 pub use auto::AutoBackend;
 pub use output::SampleRangeError;
-pub use profile::{BenchmarkProfile, StageTiming};
+pub use profile::{BenchmarkProfile, LeaseMark, StageTiming};
 use rayon::prelude::*;
 use std::{
     collections::HashMap,
@@ -120,6 +120,9 @@ impl DeviceState {
 }
 /// The owner of demosaic frames' leases.
 const DEMOSAIC: &str = "demosaic";
+/// A frame's parameter uniforms (dimensions, CFA, transfer and output
+/// blocks), beyond the planes its descriptor counts.
+const PARAMETER_BYTES: usize = 256;
 
 pub struct VulkanBackend {
     device: wgpu::Device,
@@ -678,7 +681,7 @@ impl VulkanBackend {
             (Ok(readback), Some(lease)) => (readback, lease),
             (submitted, lease) => {
                 if let Some(lease) = &lease {
-                    self.finish_profile(lease);
+                    self.finish_profile(state, lease.counts());
                 }
                 drop(lease);
                 self.discard_workspace(state);
@@ -698,30 +701,65 @@ impl VulkanBackend {
         let output = readback.finish(self);
         #[cfg(test)]
         let output = output.and_then(|output| self.hooks.fault().map(|()| output));
-        self.finish_profile(&lease);
+        let counts = lease.counts();
         let guard = self.lock_state();
         let state: &State = &guard;
         // A lease opened before a discard is dropped on return.
         if output.is_ok() {
-            state.borrow_mut().arena.restore(lease);
+            self.restore_lease(state, lease);
             self.publish(state);
         } else {
             drop(lease);
             self.discard_workspace(state);
         }
+        self.finish_profile(state, counts);
         output
     }
-    /// Publish the profiled frame, with `lease`'s reuse counters: it reused
-    /// its workspace when it allocated no buffer.
-    fn finish_profile(&self, lease: &arena::Lease<wgpu::Buffer>) {
+    /// Return a lease after a complete run, and hold what it requested
+    /// against what it declared: more fails the crate's tests and warns in
+    /// profiled runs; less than half is reported.
+    fn restore_lease(&self, state: &State, lease: arena::Lease<wgpu::Buffer>) {
+        let owner = lease.owner();
+        let arena::Mark { declared, used } = state.borrow_mut().arena.restore(lease);
+        #[cfg(test)]
+        assert!(
+            used <= declared,
+            "GPU lease {owner} requested {used} bytes, more than the {declared} it declared"
+        );
+        if self.profiling || cfg!(test) {
+            if used > declared {
+                eprintln!(
+                    "warning: GPU lease {owner} requested {used} bytes, more than the {declared} it declared"
+                );
+            } else if used < declared / 2 {
+                eprintln!("GPU lease {owner} requested {used} of the {declared} bytes it declared");
+            }
+        }
+    }
+    /// Publish the profiled frame with its lease's `counts` (it reused its
+    /// workspace when it allocated no buffer) and the arena's ledger.
+    fn finish_profile(&self, state: &State, counts: arena::Counts) {
         if self.profiling
             && let Some(mut frame) = self.profile().take()
         {
-            frame.profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
-            frame.profile.workspace_reused = lease.allocations() == 0;
-            frame.profile.allocations = lease.allocations();
-            frame.profile.reuses = lease.reuses();
-            frame.profile.cached_bytes = lease.held();
+            let report = state.borrow().arena.report();
+            let profile = &mut frame.profile;
+            profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
+            profile.workspace_reused = counts.allocations == 0;
+            profile.allocations = counts.allocations;
+            profile.reuses = counts.reuses;
+            profile.cached_bytes = counts.held;
+            profile.free_bytes = report.free.iter().map(|entry| entry.bytes as usize).sum();
+            profile.leased_bytes = report.leased;
+            profile.leases = report
+                .marks
+                .iter()
+                .map(|&(owner, mark)| LeaseMark {
+                    owner,
+                    declared: mark.declared,
+                    used: mark.used,
+                })
+                .collect();
             *lock(&self.last_profile) = Some(frame.profile);
         }
     }
@@ -1283,7 +1321,7 @@ fn device_working_bytes(
     };
     layout
         .bytes(size)
-        .and_then(|n| n.checked_add(profile_bytes))
+        .and_then(|n| n.checked_add(PARAMETER_BYTES + profile_bytes))
         .context("GPU workspace overflow")
 }
 /// Lock `mutex`, recovering from a panicked holder: every value guarded in

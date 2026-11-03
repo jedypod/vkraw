@@ -119,8 +119,8 @@ cancel; the measured noise stays a host scalar, and the spill pass's noise,
 which is that of the transfer's result, comes from a small download between
 the two. It takes about 15 ms per megapixel on an RTX 3060 (0.37 s at 24 MP,
 0.73 s at 52.7 MP), about half of it the upload and download, and holds 46
-bytes of GPU memory per mosaic pixel, kept between frames and released before
-the Laplacian pool when something else needs the room. The result differs
+bytes of GPU memory per mosaic pixel, leased from the GPU memory arena and
+kept there between frames until something else needs the room. The result differs
 from the host pass by 6e-6 stops on average over the active area of a real
 52.7 MP frame and 0.07 at the worst sample; where fit windows are
 noise-dominated the host itself moves by such amounts when its input changes
