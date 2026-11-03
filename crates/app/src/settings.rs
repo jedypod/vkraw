@@ -401,6 +401,14 @@ pub struct Settings {
     /// The solve [`LateralCaMode::Fixed`] applies: ten numbers, red's
     /// `k0 k1 k2 tx ty` then blue's, as a render's metadata reports them.
     pub lateral_ca_model: Vec<f64>,
+    /// Correct axial chromatic aberration (purple/green edge halos).
+    pub axial_ca: bool,
+    /// Widest fringe half-width in pixels.
+    pub axial_ca_radius: f32,
+    /// Axial CA pass id: transfer, spill or both.
+    pub axial_ca_mode: String,
+    /// Correct a channel only where it is softer than green.
+    pub axial_ca_sharp_gate: bool,
     pub mode: Mode,
     /// CFA export level 1–4, retained while developing.
     pub cfa_level: u8,
@@ -454,6 +462,10 @@ impl Default for Settings {
             hot_pixel_threshold: vkraw_core::hot_pixels::Settings::default().threshold,
             lateral_ca: LateralCaMode::default(),
             lateral_ca_model: vec![0.; 10],
+            axial_ca: develop.axial_ca.is_some(),
+            axial_ca_radius: vkraw_core::axial_ca::Settings::default().radius,
+            axial_ca_mode: vkraw_core::axial_ca::Settings::default().mode.id().into(),
+            axial_ca_sharp_gate: vkraw_core::axial_ca::Settings::default().sharp_gate,
             mode: Mode::Developed,
             cfa_level: CfaMode::Normalized.number(),
             algorithm: develop.algorithm.name().into(),
@@ -713,6 +725,27 @@ impl Settings {
             }
             _ => vkraw_core::lateral_ca::Source::Measure,
         };
+        let mut axial_ca = None;
+        if self.axial_ca && cfa != Some(CfaMode::Raw) {
+            match vkraw_core::axial_ca::Mode::from_id(&self.axial_ca_mode) {
+                Some(mode) => {
+                    let settings = vkraw_core::axial_ca::Settings {
+                        radius: self.axial_ca_radius,
+                        mode,
+                        sharp_gate: self.axial_ca_sharp_gate,
+                    };
+                    match settings.validate() {
+                        Ok(()) => axial_ca = Some(settings),
+                        Err(e) => issue("axial-ca-radius", format!("{e:#}")),
+                    }
+                    record("axial-ca", settings.describe());
+                }
+                None => issue(
+                    "axial-ca-mode",
+                    format!("unknown axial CA mode {:?}", self.axial_ca_mode),
+                ),
+            }
+        }
         let mut algorithm = defaults.algorithm;
         let mut demosaic_transfer = defaults.demosaic_transfer;
         let mut highlight = defaults.highlight.clone();
@@ -1067,6 +1100,7 @@ impl Settings {
                 hot_pixels,
                 lateral_ca,
                 lateral_ca_source,
+                axial_ca,
                 cfa,
                 cfa_layout,
                 cfa_clip_normalize,

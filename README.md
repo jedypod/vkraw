@@ -7,6 +7,13 @@ Optional [hot/cold pixel repair](docs/HOT_PIXELS.md) may help older sensors with
 hot pixels. Enable it with `--hot-pixels`; adjust sensitivity with
 `--hot-pixel-threshold` (default 0.02). It is disabled by default.
 
+Optional [axial chromatic aberration correction](docs/AXIAL_CA.md) removes the
+purple and green halos that a channel focused less sharply than the others
+leaves on high-contrast edges, and gives that channel the sharper edge back.
+Enable it with `--axial-ca`; `--axial-ca-radius` (default 4 px) is the widest
+fringe it corrects. Bayer frames are corrected on the mosaic before demosaicing,
+X-Trans and RGB sources after it. It is disabled by default.
+
 ```sh
 cargo build --release --locked
 vkraw frame.DNG -o frame.exr

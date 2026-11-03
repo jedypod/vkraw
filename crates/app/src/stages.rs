@@ -18,7 +18,7 @@ pub enum Stage {
     /// Read, decode, normalization and orientation, and any other
     /// preparation that depends on the file alone.
     Decode,
-    /// Sensor cleanup: hot pixel repair.
+    /// Pre-demosaic: hot pixel repair and the lateral CA measurement.
     Sensor,
     /// Clipping analysis and the camera-space part of highlight
     /// reconstruction.
@@ -67,7 +67,9 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
-        "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
+        // The axial CA pass runs on the reconstructed, lateral-corrected
+        // mosaic at the start of the demosaic stage.
+        "algorithm" | "demosaic-transfer" | "cfa-layout" | "axial-ca" => Stage::Demosaic,
         "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,
     })
@@ -133,6 +135,13 @@ mod tests {
             s.lateral_ca = LateralCaMode::Fixed;
             s.lateral_ca_model = vec![0.001; 10];
         });
+        for mode in vkraw_core::axial_ca::Mode::ALL {
+            with(&|s| {
+                s.axial_ca = true;
+                s.axial_ca_mode = mode.id().into();
+                s.axial_ca_sharp_gate = true;
+            });
+        }
         with(&|s| s.lowpass = !s.lowpass);
         with(&|s| s.crop = Crop::Full);
         with(&|s| s.orientation.ignore_metadata = true);
@@ -191,6 +200,7 @@ mod tests {
             "hot-pixels",
             "lateral-ca",
             "lateral-ca-model",
+            "axial-ca",
             "crop",
             "highlight",
             "white-balance",

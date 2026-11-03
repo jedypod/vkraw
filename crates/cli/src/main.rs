@@ -111,6 +111,18 @@ struct Cli {
         it as a --lateral-ca-model line, writing nothing."
     )]
     lateral_ca_solve: bool,
+    #[arg(long, help_heading = "Pre-demosaic", help = help("axial-ca"))]
+    axial_ca: bool,
+    #[arg(long, value_name = "PX", requires = "axial_ca", default_value_t = vkraw_core::axial_ca::Settings::default().radius,
+        help_heading = "Pre-demosaic", help = help("axial-ca-radius"))]
+    axial_ca_radius: f32,
+    #[arg(long, value_name = "MODE", requires = "axial_ca", default_value = "both",
+        value_parser = choices("axial-ca-mode"), help_heading = "Pre-demosaic",
+        help = help("axial-ca-mode"))]
+    axial_ca_mode: String,
+    #[arg(long, requires = "axial_ca", help_heading = "Pre-demosaic",
+        help = help("axial-ca-sharp-gate"))]
+    axial_ca_sharp_gate: bool,
     #[arg(short = 'h', long, default_value = "rhi", value_parser = choices("highlight"),
         help_heading = "Color", help = help("highlight"))]
     highlight: String,
@@ -396,6 +408,10 @@ fn settings(c: &Cli) -> Result<Settings> {
             "lateral-ca",
             choice(c.lateral_ca.as_deref().unwrap_or("off")),
         ),
+        ("axial-ca", Value::Bool(c.axial_ca)),
+        ("axial-ca-radius", Value::Float(widen(c.axial_ca_radius))),
+        ("axial-ca-mode", choice(&c.axial_ca_mode)),
+        ("axial-ca-sharp-gate", Value::Bool(c.axial_ca_sharp_gate)),
         ("mode", Value::Bool(c.cfa.is_some())),
         ("algorithm", choice(&spec.name)),
         ("lowpass", Value::Bool(c.lowpass)),

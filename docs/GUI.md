@@ -148,7 +148,10 @@ current frame* measures the frame in the viewer instead and holds that solve
 for the clip from then on. *Copy solve* puts the viewed image's solve on the
 clipboard as the `--lateral-ca fixed --lateral-ca-model "…"` options, under a
 comment saying what the ten numbers are, ready to paste into a command line.
-Held solves belong to the session, not to saved settings. Custom gamut
+Held solves belong to the session, not to saved settings. *Axial CA*, listed
+after lateral CA because it runs after it, is a checkbox with its radius, its
+mode (both passes, transfer or spill removal) and, among the advanced
+settings, a sharpness gate (see [AXIAL_CA.md](AXIAL_CA.md)). Custom gamut
 primaries and matrices are typed as one list, as with `-g` on the command
 line: values separated by spaces or commas; a wrong count or a non-number is
 reported under the field, and an invalid gamut by the same validation the

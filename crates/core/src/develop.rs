@@ -125,6 +125,9 @@ pub struct DevelopOptions {
     /// Where lateral CA solves come from: measured per frame, given, or
     /// shared by the frames of a sequence.
     pub lateral_ca_source: crate::lateral_ca::Source,
+    /// Optional axial chromatic aberration correction; None leaves channels
+    /// as interpolated.
+    pub axial_ca: Option<crate::axial_ca::Settings>,
     /// The configured algorithm, wrapped in the post-filter when it is on.
     pub algorithm: crate::backend::Algorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
@@ -232,6 +235,7 @@ impl Default for DevelopOptions {
             hot_pixels: None,
             lateral_ca: None,
             lateral_ca_source: Default::default(),
+            axial_ca: None,
             algorithm: algorithms::default_bayer(),
             demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
@@ -379,7 +383,10 @@ fn correct_mosaic(
     let Some(solve) = frame.lateral_ca.clone() else {
         return Ok(None);
     };
+    // The axial CA pass that follows reads the host's mosaic, so it needs
+    // the warp here rather than in the device's demosaic submit.
     let on_device = options.cfa.is_none()
+        && options.axial_ca.is_none()
         && backend.is_some_and(|backend| {
             backend
                 .mosaic_lateral_ca_bytes(
@@ -434,6 +441,15 @@ fn hot_pixel_metadata(metadata: &mut Metadata, options: &DevelopOptions, kind: C
         _ => "off".into(),
     };
     metadata.insert("hot-pixels".into(), value);
+}
+
+/// The axial CA correction's stage and settings, or off.
+fn axial_ca_metadata(metadata: &mut Metadata, options: &DevelopOptions, stage: &str) {
+    let value = match options.axial_ca {
+        Some(s) if options.cfa != Some(CfaMode::Raw) => format!("{stage}; {}", s.describe()),
+        _ => "off".into(),
+    };
+    metadata.insert("axial-ca".into(), value);
 }
 
 /// Prepare once, before scheduler scratch measurement, and reuse for processing.
@@ -679,6 +695,17 @@ pub(crate) fn develop_reconstructed(
     let kind = frame.mosaic.pattern.kind();
     let configured = options;
     let options = &*configured.for_cfa(kind)?;
+    // Axial CA on a Bayer mosaic: after the highlight stage and the lateral
+    // CA warp (the host's, when this pass is on), before the demosaic or the
+    // CFA export; the demosaic then builds red and blue detail from green on
+    // corrected samples. Clipped photosites are those at the sensor's clip
+    // levels.
+    if let (Some(settings), CfaKind::Bayer) = (options.axial_ca, kind)
+        && options.cfa != Some(CfaMode::Raw)
+    {
+        frame.mosaic.plane =
+            crate::axial_ca::correct_mosaic(&frame.mosaic, frame.clipping, &settings)?;
+    }
     let crop = output_crop(
         options.crop,
         frame.mosaic.size(),
@@ -744,21 +771,37 @@ pub(crate) fn develop_reconstructed(
         Some(c) => crate::lateral_ca::correct(rgb, options.transfer(), c),
         None => Ok(rgb),
     };
-    // The post-filter, with lateral CA correction between its lowpass and
-    // its sharpen term when it is on: the lowpass settles the Bayer grid
-    // before the analysis, and sharpening follows the resampling.
+    // X-Trans frames get the axial CA correction after the demosaic, after
+    // the lateral correction when that is on too. It runs on the host.
+    let axial = options.axial_ca.filter(|_| kind == CfaKind::XTrans);
+    let clipping = frame.clipping;
+    let corrected = |rgb: RgbImage<Interpolation>| -> Result<RgbImage<Interpolation>> {
+        let rgb = lateral_ca(rgb)?;
+        match axial {
+            Some(settings) => {
+                crate::axial_ca::correct(rgb, options.transfer(), Some(clipping), &settings)
+            }
+            None => Ok(rgb),
+        }
+    };
+    // The post-filter, with the CA corrections between its lowpass and its
+    // sharpen term when one is on: the lowpass settles the Bayer grid before
+    // the analysis, and sharpening follows the resampling.
     let filtered = |rgb: RgbImage<Interpolation>| -> Result<RgbImage<Interpolation>> {
-        match (options.algorithm.post_filter(), &correction) {
-            (Some(filter), Some(_)) => {
+        match (
+            options.algorithm.post_filter(),
+            correction.is_some() || axial.is_some(),
+        ) {
+            (Some(filter), true) => {
                 let (lowpass, sharpen) = filter.split();
-                let rgb = lateral_ca(lowpass.apply_rgb(rgb))?;
+                let rgb = corrected(lowpass.apply_rgb(rgb))?;
                 Ok(match sharpen {
                     Some(taps) => crate::postfilter::PostFilter::apply_taps_rgb(&taps, rgb),
                     None => rgb,
                 })
             }
-            (Some(filter), None) => Ok(filter.apply_rgb(rgb)),
-            (None, _) => lateral_ca(rgb),
+            (Some(filter), false) => Ok(filter.apply_rgb(rgb)),
+            (None, _) => corrected(rgb),
         }
     };
     // Colour is a fixed epilogue of develop: the backend applies white
@@ -771,6 +814,9 @@ pub(crate) fn develop_reconstructed(
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
         (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
     } else if let Some(developed) = match (&correction, &mosaic_lateral_ca) {
+        // The X-Trans axial pass runs on the host, between the demosaic and
+        // the sharpen term, so the frame keeps off the device's fused route.
+        _ if axial.is_some() => None,
         (Some(correction), _) => backend.try_develop_lateral_ca(
             options.algorithm.as_ref(),
             &frame.mosaic,
@@ -828,7 +874,7 @@ pub(crate) fn develop_reconstructed(
                 keep(&rgb);
                 filtered(rgb)?
             }
-            _ if correction.is_some() => {
+            _ if correction.is_some() || axial.is_some() => {
                 let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
                 filtered(backend.demosaic(unfiltered.as_ref(), &encoded)?)?
             }
@@ -864,6 +910,14 @@ pub(crate) fn develop_reconstructed(
         options,
         kind,
         slot.get().or(mosaic_solve.as_ref()),
+    );
+    axial_ca_metadata(
+        &mut metadata,
+        options,
+        match kind {
+            CfaKind::Bayer => "mosaic",
+            CfaKind::XTrans => "demosaiced",
+        },
     );
     metadata.extend(options.highlight.metadata());
     metadata.extend(cfa_highlights.into_iter().flatten());
@@ -1047,6 +1101,14 @@ fn develop_cfa(
     let mut metadata = frame.metadata.exif;
     hot_pixel_metadata(&mut metadata, options, kind);
     lateral_ca_metadata(&mut metadata, options, kind, frame.lateral_ca.as_ref());
+    axial_ca_metadata(
+        &mut metadata,
+        options,
+        match kind {
+            CfaKind::Bayer => "mosaic",
+            CfaKind::XTrans => "demosaiced",
+        },
+    );
     if let Some(native) = &native {
         camera_metadata(&mut metadata, native);
     }
@@ -1285,6 +1347,16 @@ pub(crate) fn develop_rgb_prepared(
     };
     let highlight_time = start.elapsed() + prepared.time;
     let start = Instant::now();
+    if let (Some(settings), None) = (options.axial_ca, options.cfa) {
+        let clipping = prepared.clipping.map(|c| c.unwrap_or(1.));
+        frame.rgb = crate::axial_ca::correct(
+            frame.rgb.into_domain(),
+            &transfer::LINEAR,
+            Some(clipping),
+            &settings,
+        )?
+        .into_domain();
+    }
     crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;
     let color_time = start.elapsed();
     let mut metadata = frame.metadata.exif;
@@ -1292,6 +1364,7 @@ pub(crate) fn develop_rgb_prepared(
         camera_metadata(&mut metadata, native);
     }
     metadata.extend(highlight_metadata);
+    axial_ca_metadata(&mut metadata, options, "demosaiced");
     Common {
         make: frame.metadata.make,
         model: frame.metadata.model,

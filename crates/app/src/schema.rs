@@ -314,6 +314,9 @@ fn demosaic_bypassed(s: &Settings) -> Inactive {
     (s.mode != Mode::Developed)
         .then_some("CFA export bypasses demosaicing and highlight reconstruction")
 }
+fn axial_ca_off(s: &Settings) -> Inactive {
+    raw_cfa(s).or_else(|| (!s.axial_ca).then_some("Enable axial CA correction to use"))
+}
 fn raw_cfa(s: &Settings) -> Inactive {
     (s.cfa() == Some(CfaMode::Raw))
         .then_some("CFA level 1 keeps raw sensor values, so repair is bypassed")
@@ -483,6 +486,70 @@ static FIELDS: &[Field] = &[
                     .then_some("Applies to a fixed lateral CA solve")
             })
         },
+    },
+    Field {
+        id: "axial-ca",
+        label: "Axial CA",
+        group: Group::Sensor,
+        help: vkraw_core::axial_ca::TOOLTIP,
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.axial_ca),
+        set: |s, v| v.bool().map(|b| s.axial_ca = b),
+        inactive: raw_cfa,
+    },
+    Field {
+        id: "axial-ca-radius",
+        label: "Axial CA radius",
+        group: Group::Sensor,
+        help: vkraw_core::axial_ca::RADIUS_TOOLTIP,
+        kind: |_| Kind::Float {
+            min: 1.,
+            max: 16.,
+            log: false,
+            slider: Some((1., 16.)),
+        },
+        unit: "px",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(vkraw_core::backend::widen(s.axial_ca_radius)),
+        set: |s, v| v.float().map(|v| s.axial_ca_radius = v as f32),
+        inactive: axial_ca_off,
+    },
+    Field {
+        id: "axial-ca-mode",
+        label: "Axial CA mode",
+        group: Group::Sensor,
+        help: vkraw_core::axial_ca::MODE_TOOLTIP,
+        kind: |_| {
+            Kind::Choice(
+                vkraw_core::axial_ca::Mode::ALL
+                    .iter()
+                    .map(|m| choice(m.id(), m.label(), ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.axial_ca_mode.clone()),
+        set: |s, v| v.choice().map(|c| s.axial_ca_mode = c),
+        inactive: axial_ca_off,
+    },
+    Field {
+        id: "axial-ca-sharp-gate",
+        label: "Axial CA sharpness gate",
+        group: Group::Sensor,
+        help: vkraw_core::axial_ca::SHARP_GATE_TOOLTIP,
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Bool(s.axial_ca_sharp_gate),
+        set: |s, v| v.bool().map(|b| s.axial_ca_sharp_gate = b),
+        inactive: axial_ca_off,
     },
     Field {
         id: "mode",

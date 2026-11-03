@@ -35,7 +35,7 @@ saves the result as an OpenEXR file.
 ```mermaid
 flowchart LR
     A["RAW file<br/>(DNG, CR3, NEF, ARW…)"] --> B["Decode, normalize<br/>& orient"]
-    B --> C["Sensor cleanup<br/>(optional hot pixels)"]
+    B --> C["Pre-demosaic<br/>(optional hot pixels, lateral CA solve)"]
     C --> D["Highlight<br/>reconstruction"]
     D --> E["Demosaic<br/>(mosaic → RGB)"]
     E --> F["White balance<br/>& output gamut"]
@@ -66,8 +66,11 @@ produces the same pixels in either.
 | 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV, through `mlvio`), and unpacks sensor values | CPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
+| 3b | **Lateral CA measurement** *(off by default)* | Solves the radial shift of red and blue against green on the repaired mosaic; the solve is applied after reconstruction (5b) | CPU |
 | 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
 | 5 | **Highlight reconstruction** | Fills clipped photosites with plausible colour (default `rhi`) | CPU builds the problem; GPU or CPU solves it |
+| 5b | **Lateral CA correction** *(off by default)* | Resamples red and blue photosites by the solve of 3b, on reconstructed data so that clipped sites stay consistent | GPU with the demosaic, or CPU |
+| 5c | **Axial CA correction** *(off by default)* | Rewrites red and blue photosites near edges as locally affine functions of green at their sites and removes one-sided colour spill, on the lateral-corrected mosaic ([details](AXIAL_CA.md)). X-Trans and RGB sources run it after the demosaic, between the lowpass and the sharpen term | CPU |
 | 6 | **Forward transfer** | Bends values onto a signed log curve so interpolation behaves better | GPU or CPU |
 | 7 | **Demosaic** | Estimates the two missing colours at every photosite (default `dmod`) | GPU or CPU |
 | 7b | **Post-filter** *(on by default)* | Separable lowpass/sharpen on every channel: removes the Bayer-grid frequency, gives the mid band back | GPU or CPU, with the demosaic |
@@ -95,10 +98,12 @@ Some details that affect the result:
 flowchart TD
     subgraph Bayer["Single-channel mosaic (one value per photosite)"]
         N[Normalized mosaic] --> HP{Hot pixels on?}
-        HP -- yes --> HPR[Repair defects] --> CL
-        HP -- no --> CL[Estimate clip levels]
+        HP -- yes --> HPR[Repair defects] --> LM
+        HP -- no --> LM[Measure lateral CA]
+        LM --> CL[Estimate clip levels]
         CL --> HL[Highlight reconstruction]
-        HL --> FT[Forward transfer]
+        HL --> LA[Lateral CA warp] --> AX[Axial CA correction]
+        AX --> FT[Forward transfer]
     end
     subgraph RGB["Three-channel image"]
         FT --> DM[Demosaic] --> IT[Inverse transfer]
