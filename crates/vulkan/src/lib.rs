@@ -92,7 +92,6 @@ pub(crate) struct Readback {
 
 /// Device storage retained between executions, behind [`VulkanBackend`]'s
 /// single lock.
-#[derive(Default)]
 pub(crate) struct DeviceState {
     /// The workspace the next execution records into.
     pub workspace: workspace::Workspace,
@@ -101,8 +100,8 @@ pub(crate) struct DeviceState {
     pub spare: workspace::Workspace,
     /// Pooled Laplacian solve buffers, counted as retained device storage.
     pub laplacian: Option<laplacian::Pool>,
-    /// The axial CA pass's planes, counted as retained device storage.
-    pub axial_ca: Option<axial_ca::Pool>,
+    /// The GPU buffers operations lease: the axial CA pass's.
+    pub arena: arena::Arena<wgpu::Device>,
     /// Bytes of workspaces lent to executions copying out their download.
     /// They come back when the copy ends: retained, but not evictable.
     pub lent: usize,
@@ -114,16 +113,35 @@ pub(crate) struct DeviceState {
 /// it through closures and each helper borrows it only for its own call.
 pub(crate) type State = std::cell::RefCell<DeviceState>;
 impl DeviceState {
+    fn new(device: wgpu::Device) -> Self {
+        Self {
+            workspace: Default::default(),
+            spare: Default::default(),
+            laplacian: None,
+            arena: arena::Arena::new(device),
+            lent: 0,
+            generation: 0,
+        }
+    }
     fn retained(&self) -> usize {
         let evictable: usize = Retained::ORDER.iter().map(|&entry| self.bytes(entry)).sum();
-        evictable + self.lent
+        evictable + self.lent + self.arena.leased_bytes()
     }
+    /// Evictable bytes outside the arena.
+    fn outside_arena(&self) -> usize {
+        Retained::ORDER
+            .iter()
+            .filter(|&&entry| entry != Retained::Arena)
+            .map(|&entry| self.bytes(entry))
+            .sum()
+    }
+    /// Evictable bytes of `entry`: the arena's free blocks for the arena.
     fn bytes(&self, entry: Retained) -> usize {
         match entry {
             Retained::Spare => self.spare.reserved,
             Retained::Workspace => self.workspace.reserved,
             Retained::Laplacian => self.laplacian.as_ref().map_or(0, laplacian::Pool::bytes),
-            Retained::AxialCa => self.axial_ca.as_ref().map_or(0, axial_ca::Pool::bytes),
+            Retained::Arena => self.arena.free_bytes(),
         }
     }
     fn evict(&mut self, entry: Retained) {
@@ -131,7 +149,7 @@ impl DeviceState {
             Retained::Spare => self.spare = workspace::Workspace::default(),
             Retained::Workspace => self.workspace = workspace::Workspace::default(),
             Retained::Laplacian => self.laplacian = None,
-            Retained::AxialCa => self.axial_ca = None,
+            Retained::Arena => self.arena.discard(),
         }
     }
     /// Record into the spare when the current workspace is empty, as it is
@@ -163,7 +181,8 @@ impl DeviceState {
             self.spare = lent;
         }
     }
-    /// Drop all evictable storage; lent workspaces are dropped on return.
+    /// Drop all evictable storage; lent workspaces and leases are dropped on
+    /// return.
     fn discard(&mut self) {
         for entry in Retained::ORDER {
             self.evict(entry);
@@ -177,15 +196,17 @@ pub(crate) enum Retained {
     Spare,
     Workspace,
     Laplacian,
-    AxialCa,
+    /// The arena's free blocks.
+    Arena,
 }
 impl Retained {
     /// Eviction priority, first evicted first: the spare workspace only lets
     /// frames overlap, an idle demosaic workspace is rebuilt cheaply by the
     /// next frame, while the solver pool is sized by the largest solve seen
-    /// and only reused when it still fits. The axial CA planes are larger and
-    /// as cheap to allocate again, so they go before it.
-    const ORDER: [Self; 4] = [Self::Spare, Self::Workspace, Self::AxialCa, Self::Laplacian];
+    /// and only reused when it still fits. The arena's free blocks, the axial
+    /// CA planes, are larger and as cheap to allocate again, so they go
+    /// before it.
+    const ORDER: [Self; 4] = [Self::Spare, Self::Workspace, Self::Arena, Self::Laplacian];
     /// The entries to evict so that `keep` can hold `demand` bytes within
     /// `limit`: others in priority order until the rest fits, then `keep`
     /// itself only when its demand alone does not.
@@ -340,6 +361,7 @@ impl VulkanBackend {
             .await?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let layout = gpu::frame_layout(&device, "demosaic buffers", 5);
+        let state = Mutex::new(State::new(DeviceState::new(device.clone())));
         let basic = OnceLock::new();
         let _ = basic.set(shader::BasicPipelines::new(&device, &layout));
         if let Some(e) = device.pop_error_scope().await {
@@ -363,7 +385,7 @@ impl VulkanBackend {
             axial_ca: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
-            state: Mutex::new(State::default()),
+            state,
             retained: AtomicUsize::new(0),
             memory: memory::DeviceMemory::new(&info),
             memory_policy: Default::default(),
@@ -472,19 +494,33 @@ impl VulkanBackend {
             .store(state.borrow().retained(), Ordering::Relaxed);
     }
     /// Evict retained storage, lowest priority first, until `keep` can hold
-    /// `demand` bytes within `limit`. Lent workspaces stay until their
-    /// copies end, so they take their share of `limit` first.
+    /// `demand` bytes within `limit`. Lent workspaces and leases stay until
+    /// their runs end, so they take their share of `limit` first. The arena
+    /// evicts its free blocks, the longest released first, only until the
+    /// rest fits.
     fn make_room(&self, state: &State, keep: Retained, demand: usize, limit: usize) {
         let evicted = {
             let held = state.borrow();
-            let limit = limit.saturating_sub(held.lent);
+            let limit = limit.saturating_sub(held.lent + held.arena.leased_bytes());
             Retained::evictions(|entry| held.bytes(entry), keep, demand, limit)
         };
         if evicted.is_empty() {
             return;
         }
-        for entry in evicted {
-            state.borrow_mut().evict(entry);
+        {
+            let mut held = state.borrow_mut();
+            for &entry in &evicted {
+                if entry != Retained::Arena {
+                    held.evict(entry);
+                }
+            }
+            let others: usize = Retained::ORDER
+                .into_iter()
+                .filter(|&entry| entry != Retained::Arena && entry != keep)
+                .map(|entry| held.bytes(entry))
+                .sum();
+            let room = limit.saturating_sub(held.lent + others + demand);
+            held.arena.evict_to(room);
         }
         self.publish(state);
         // Completed submissions can leave resource destruction deferred.

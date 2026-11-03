@@ -9,9 +9,12 @@
 //! host measures stay host scalars, uploaded in the passes' parameters.
 //!
 //! The planes live in two arenas, scalar planes and planes of four lanes, in
-//! a pool kept between frames. One bind group and one dynamic-offset
-//! parameter buffer serve every pass.
-use crate::gpu;
+//! buffers each call leases from the GPU's [`crate::arena`]. One bind group
+//! and one dynamic-offset parameter buffer serve every pass.
+use crate::{
+    arena::{self, Footprint, Lease, Request},
+    gpu,
+};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
@@ -22,7 +25,7 @@ use vkraw_core::{
 
 /// Largest window radius the workgroup tiles hold: the tile is 16 + 2·radius.
 pub(crate) const MAX_RADIUS: usize = 16;
-/// Parameter slots of a pool: the passes of one call.
+/// Parameter slots of a call: its passes.
 const SLOTS: u64 = 512;
 
 /// The thresholds of the host's passes, as WGSL constants, so that the
@@ -505,7 +508,7 @@ impl Pipelines {
     }
 }
 
-/// Byte sizes of a pool.
+/// The planes' dimensions in a pool.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sizes {
     /// Mosaic samples.
@@ -539,20 +542,39 @@ impl Sizes {
     fn params(self) -> u64 {
         SLOTS * self.stride
     }
-    /// The mosaic and its download, the planes, the subsample and the
-    /// parameters.
-    pub fn total(self) -> u64 {
-        2 * self.mosaic() + self.scalars() + self.lanes() + self.subsample * 4 + self.params()
-    }
-    pub fn fits(self, other: Self) -> bool {
-        self.pixels <= other.pixels
-            && self.plane <= other.plane
-            && self.subsample <= other.subsample
-            && self.stride == other.stride
-    }
 }
 
-/// Reused storage of one call; replaced whenever a larger frame arrives.
+/// What a call takes for a frame of `size`, its parameter slots `stride`
+/// bytes apart: the mosaic, the planes, the parameters, the mosaic's download
+/// and the noise subsample, in [`Pool`]'s order.
+pub(crate) fn footprint(size: Size, stride: u64) -> Footprint<6> {
+    use wgpu::BufferUsages as U;
+    let sizes = Sizes::new(size, stride);
+    let working = U::STORAGE | U::COPY_SRC | U::COPY_DST;
+    let download = U::COPY_DST | U::MAP_READ;
+    let request = |label, bytes, usage| Request {
+        label,
+        bytes,
+        usage,
+    };
+    Footprint::new([
+        request("axial CA mosaic", sizes.mosaic(), working),
+        request("axial CA scalar planes", sizes.scalars(), working),
+        request("axial CA lane planes", sizes.lanes(), working),
+        request("axial CA passes", sizes.params(), U::UNIFORM | U::COPY_DST),
+        request("axial CA download", sizes.mosaic(), download),
+        request(
+            "axial CA noise subsample",
+            (sizes.subsample * 4).max(4),
+            download,
+        ),
+    ])
+}
+
+/// The owner of the pass's leases.
+const OWNER: &str = "axial CA";
+
+/// The buffers of one call, taken through its lease.
 pub(crate) struct Pool {
     pub sizes: Sizes,
     pub mosaic: wgpu::Buffer,
@@ -566,58 +588,41 @@ pub(crate) struct Pool {
     bindings: wgpu::BindGroup,
 }
 impl Pool {
-    pub fn bytes(&self) -> usize {
-        self.sizes.total() as usize
-    }
-    pub fn new(device: &wgpu::Device, pipelines: &Pipelines, sizes: Sizes) -> Self {
-        use wgpu::BufferUsages as U;
-        let buffer = |label, size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let working = U::STORAGE | U::COPY_SRC | U::COPY_DST;
-        let mosaic = buffer("axial CA mosaic", sizes.mosaic(), working);
-        let scalars = buffer("axial CA scalar planes", sizes.scalars(), working);
-        let lanes = buffer("axial CA lane planes", sizes.lanes(), working);
-        let params = buffer("axial CA passes", sizes.params(), U::UNIFORM | U::COPY_DST);
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("axial CA"),
-            layout: &pipelines.layout,
-            entries: &[
-                mosaic.as_entire_binding(),
-                scalars.as_entire_binding(),
-                lanes.as_entire_binding(),
-                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+    /// The buffers of a frame of `size` through `lease`, and their bind group.
+    pub fn take(
+        arena: &mut arena::Arena<wgpu::Device>,
+        lease: &mut Lease<wgpu::Buffer>,
+        device: &wgpu::Device,
+        pipelines: &Pipelines,
+        size: Size,
+        stride: u64,
+    ) -> Self {
+        let [mosaic, scalars, lanes, params, download, subsample] = footprint(size, stride)
+            .requests
+            .map(|request| arena.buffer(lease, request.label, request.bytes, request.usage));
+        let bindings = lease.group(
+            device,
+            &pipelines.layout,
+            "axial CA",
+            &[
+                mosaic.as_entire_buffer_binding(),
+                scalars.as_entire_buffer_binding(),
+                lanes.as_entire_buffer_binding(),
+                wgpu::BufferBinding {
                     buffer: &params,
                     offset: 0,
                     size: Some(PARAMS_BYTES),
-                }),
-            ]
-            .into_iter()
-            .zip(0..)
-            .map(|(resource, binding)| wgpu::BindGroupEntry { binding, resource })
-            .collect::<Vec<_>>(),
-        });
+                },
+            ],
+        );
         Self {
-            sizes,
+            sizes: Sizes::new(size, stride),
             mosaic,
             scalars,
             lanes,
             params,
-            download: buffer(
-                "axial CA download",
-                sizes.mosaic(),
-                U::COPY_DST | U::MAP_READ,
-            ),
-            subsample: buffer(
-                "axial CA noise subsample",
-                (sizes.subsample * 4).max(4),
-                U::COPY_DST | U::MAP_READ,
-            ),
+            download,
+            subsample,
             bindings,
         }
     }
@@ -706,39 +711,41 @@ impl super::VulkanBackend {
     }
 }
 
-/// The adapter's limits the planes must fit: one binding of each arena, and the
-/// dispatch of the grid.
-fn within_limits(sizes: Sizes, size: Size, limits: &wgpu::Limits) -> bool {
+/// The adapter's limits the planes must fit: one binding of each storage
+/// buffer, and the dispatch of the grid.
+fn within_limits(footprint: &Footprint<6>, size: Size, limits: &wgpu::Limits) -> bool {
     let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
     let tiles = u64::from(limits.max_compute_workgroups_per_dimension);
-    [sizes.mosaic(), sizes.scalars(), sizes.lanes()]
-        .into_iter()
-        .all(|bytes| bytes <= binding)
+    footprint
+        .requests
+        .iter()
+        .filter(|request| request.usage.contains(wgpu::BufferUsages::STORAGE))
+        .all(|request| request.bytes <= binding)
         && (size.width.div_ceil(32) as u64) <= tiles
         && (size.height.div_ceil(32) as u64) <= tiles
 }
 
 impl super::VulkanBackend {
-    fn axial_ca_sizes(&self, size: Size) -> Sizes {
-        let stride = (std::mem::size_of::<Params>() as u64)
-            .next_multiple_of(u64::from(self.limits.min_uniform_buffer_offset_alignment));
-        Sizes::new(size, stride)
+    /// Bytes between parameter slots.
+    fn axial_ca_stride(&self) -> u64 {
+        (std::mem::size_of::<Params>() as u64)
+            .next_multiple_of(u64::from(self.limits.min_uniform_buffer_offset_alignment))
     }
 
-    /// Bytes [`Self::gpu_axial_ca_mosaic`] holds for a frame of `size`, or
+    /// Bytes [`Self::gpu_axial_ca_mosaic`] leases for a frame of `size`, or
     /// None when it would decline the frame: settings or a mosaic the host
-    /// pass rejects, planes beyond the adapter's limits, or a pool that does
-    /// not fit its memory.
+    /// pass rejects, planes beyond the adapter's limits, or a footprint that
+    /// does not fit its memory.
     pub(crate) fn gpu_axial_ca_bytes(&self, size: Size, settings: &Settings) -> Option<usize> {
         settings.validate().ok()?;
         if size.width < 16 || size.height < 16 {
             return None;
         }
-        let sizes = self.axial_ca_sizes(size);
-        if !within_limits(sizes, size, &self.limits) {
+        let footprint = footprint(size, self.axial_ca_stride());
+        if !within_limits(&footprint, size, &self.limits) {
             return None;
         }
-        let bytes = usize::try_from(sizes.total()).ok()?;
+        let bytes = usize::try_from(footprint.bytes).ok()?;
         let limit = self
             .memory
             .limit(self.memory_policy, self.retained_bytes(), false);
@@ -763,49 +770,45 @@ impl super::VulkanBackend {
         }
         let guard = self.lock_state();
         let state: &crate::State = &guard;
-        let sizes = self.axial_ca_sizes(size);
-        // Keep the retained pool when it fits, and other storage only while
-        // it leaves the pool room.
-        let (retained, bytes) = {
-            let held = state.borrow();
-            let reusable = held.axial_ca.as_ref().filter(|p| sizes.fits(p.sizes));
-            let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
-            (held.retained(), bytes)
-        };
-        let limit = self.memory.limit(self.memory_policy, retained, false);
-        self.make_room(state, super::Retained::AxialCa, bytes, limit);
-        if bytes > limit {
-            return Err(super::memory::AdmissionError(bytes, limit).into());
-        }
-        // The pool leaves the GPU state while it is used.
-        let mut pool = state.borrow_mut().axial_ca.take();
         if self.axial_ca.get().is_none() {
             let _ = self.axial_ca.set(Pipelines::new(&self.device)?);
         }
         let pipelines = self.axial_ca.get().context("axial CA pipelines")?;
+        let stride = self.axial_ca_stride();
+        let budget = footprint(size, stride).bytes;
+        let retained = state.borrow().retained();
+        let limit = self.memory.limit(self.memory_policy, retained, false);
+        // Keep other storage only while it leaves the lease room.
+        self.make_room(state, super::Retained::Arena, budget as usize, limit);
+        let mut lease = {
+            let mut held = state.borrow_mut();
+            let limit = limit.saturating_sub(held.outside_arena());
+            held.arena.open(OWNER, budget, limit)?
+        };
         // Admission cannot prevent another process consuming VRAM between the
         // check and the allocation: balance both scopes on every return path
         // so the caller receives an error instead of a panic.
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        if !pool.as_ref().is_some_and(|p| sizes.fits(p.sizes)) {
-            // Release the smaller pool before allocating its replacement.
-            drop(pool.take());
-            pool = Some(Pool::new(&self.device, pipelines, sizes));
-        }
-        let execution = match pool.as_ref() {
-            Some(pool) => self.run_axial_ca(pool, pipelines, mosaic, pattern, clipping, settings),
-            None => Err(anyhow::anyhow!("axial CA pool missing")),
-        };
+        let pool = Pool::take(
+            &mut state.borrow_mut().arena,
+            &mut lease,
+            &self.device,
+            pipelines,
+            size,
+            stride,
+        );
+        let execution = self.run_axial_ca(&pool, pipelines, mosaic, pattern, clipping, settings);
         let validation = pollster::block_on(self.device.pop_error_scope());
         let allocation = pollster::block_on(self.device.pop_error_scope());
-        // A failed run may leave a download buffer mapped or map-pending,
-        // which the next frame's copy into it would trip over: keep the pool
-        // only after a complete run.
-        if allocation.is_some() || validation.is_some() || execution.is_err() {
-            pool = None;
+        drop(pool);
+        // A failed run may leave a download buffer mapped or map-pending: its
+        // lease is dropped rather than restored.
+        if allocation.is_none() && validation.is_none() && execution.is_ok() {
+            state.borrow_mut().arena.restore(lease);
+        } else {
+            drop(lease);
         }
-        state.borrow_mut().axial_ca = pool;
         self.publish(state);
         if let Some(error) = allocation {
             return Err(error.into());
@@ -930,7 +933,16 @@ mod tests {
             let stride = (std::mem::size_of::<Params>() as u64)
                 .next_multiple_of(u64::from(gpu.limits.min_uniform_buffer_offset_alignment));
             let pipelines = Pipelines::new(&gpu.device).unwrap();
-            let pool = Pool::new(&gpu.device, &pipelines, Sizes::new(size, stride));
+            let mut arena = crate::arena::Arena::new(gpu.device.clone());
+            let mut lease = arena.open("axial CA test", 0, usize::MAX).unwrap();
+            let pool = Pool::take(
+                &mut arena,
+                &mut lease,
+                &gpu.device,
+                &pipelines,
+                size,
+                stride,
+            );
             Self {
                 gpu,
                 pipelines,
@@ -1261,15 +1273,17 @@ mod tests {
         }
     }
 
-    /// The pool is retained between frames, serves smaller ones, is replaced
-    /// by a larger one and is counted and released with the other storage.
+    /// The pool's blocks are retained between frames, serve smaller ones
+    /// that need at least half of each, are replaced by a larger one and are
+    /// counted and released with the other storage. The larger frame is one
+    /// none of whose buffers an old block can serve.
     #[test]
     fn the_pool_is_kept_resized_and_released() {
         let Some(gpu) = gpu() else { return };
         let settings = Settings::default();
         assert_eq!(gpu.cached_workspace_bytes(), 0);
         let mut kept = 0;
-        for (w, h) in [(320, 240), (160, 120), (480, 360)] {
+        for (w, h) in [(320, 240), (256, 192), (800, 600)] {
             let mosaic = blurred_mosaic(w, h, BayerPattern::Rggb);
             let (mean, max, _) = against_host(&gpu, &mosaic, [1.; 3], &settings);
             assert!(mean < BLURRED[0] && max < BLURRED[1], "{w}x{h}");

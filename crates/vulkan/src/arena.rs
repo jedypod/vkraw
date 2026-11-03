@@ -9,7 +9,7 @@
 //!
 //! Admission evicts free blocks, the longest released first, until the
 //! leased and free blocks and the declared bytes fit the limit.
-#![allow(dead_code)]
+#![cfg_attr(not(test), allow(dead_code))]
 use crate::memory::AdmissionError;
 use std::{
     collections::HashMap,
@@ -95,13 +95,6 @@ pub(crate) struct Lease<B> {
     leased: Arc<AtomicUsize>,
 }
 impl<B> Lease<B> {
-    pub fn owner(&self) -> &'static str {
-        self.owner
-    }
-    /// The bytes the lease was opened with.
-    pub fn budget(&self) -> u64 {
-        self.budget
-    }
     /// The bytes requested so far.
     pub fn requested(&self) -> u64 {
         self.requested
