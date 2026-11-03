@@ -1144,6 +1144,9 @@ mod tests {
     /// input changes by 2e-7, and the GPU, whose variances are compensated,
     /// differs from the host by as much as that and no more (up to 0.25;
     /// mean 3.3e-4). Only the mean can be tight there.
+    /// The develop comparison's bound in linear output values: the pass moved
+    /// the worst sample by 2.4e-4 against the host, the demosaic alone by 1.5e-5.
+    const DEVELOP_BOUND: f32 = 1e-3;
     const BLURRED: [f32; 2] = [1e-4, 5e-3];
     const FRINGED: [f32; 2] = [1e-3, 0.5];
 
@@ -1325,6 +1328,95 @@ mod tests {
         // the gather and the scatter.
         let call = 2 * (3 * sharp + spill + 3);
         assert!(call <= SLOTS as usize, "{call} passes");
+    }
+
+    /// A raw frame around `mosaic`, its active area `active`.
+    fn raw_frame(
+        mosaic: CfaImage<Linear>,
+        active: vkraw_core::image::Rect,
+    ) -> vkraw_core::raw::RawFrame {
+        vkraw_core::raw::RawFrame {
+            mosaic,
+            crop: active,
+            active_area: active,
+            source_orientation: vkraw_core::image::Orientation(1),
+            applied_orientation: vkraw_core::image::Orientation(1),
+            clipping: [1.; 3],
+            white_level: 1.,
+            lateral_ca: None,
+            metadata: Default::default(),
+        }
+    }
+
+    /// Developing with the pass on through the GPU backend matches the host
+    /// backend, with and without highlight reconstruction, whole and inset.
+    #[test]
+    fn developing_with_axial_ca_on_the_gpu_matches_the_cpu() {
+        use vkraw_core::{
+            backend::CpuBackend,
+            develop::{DevelopOptions, DevelopedPixels, develop},
+            highlight,
+            image::Rect,
+        };
+        let Some(gpu) = gpu() else { return };
+        let size = Size::new(640, 480).unwrap();
+        let inset = Rect {
+            x: 9,
+            y: 6,
+            width: 620,
+            height: 465,
+        };
+        let mosaic = blurred_mosaic(640, 480, BayerPattern::Rggb);
+        let rhi: std::sync::Arc<dyn highlight::HighlightReconstruction> =
+            std::sync::Arc::new(highlight::RHI);
+        let off: std::sync::Arc<dyn highlight::HighlightReconstruction> =
+            std::sync::Arc::new(highlight::OFF);
+        for (active, highlight, sharp_gate) in [
+            (Rect::full(size), off.clone(), false),
+            (Rect::full(size), off.clone(), true),
+            (inset, off, false),
+            (Rect::full(size), rhi.clone(), false),
+            (inset, rhi, true),
+        ] {
+            let options = DevelopOptions {
+                white_balance: vkraw_core::color::camera::WhiteBalance::None,
+                highlight,
+                axial_ca: Some(Settings {
+                    sharp_gate,
+                    ..Settings::default()
+                }),
+                ..Default::default()
+            };
+            let on_gpu = develop(raw_frame(mosaic.clone(), active), &options, &gpu).unwrap();
+            // The pass ran on the GPU: its pool is held.
+            assert!(gpu.cached_workspace_bytes() > 0);
+            let on_cpu = develop(raw_frame(mosaic.clone(), active), &options, &CpuBackend).unwrap();
+            assert_eq!(
+                on_gpu.metadata.get("axial-ca"),
+                on_cpu.metadata.get("axial-ca")
+            );
+            assert!(on_gpu.metadata["axial-ca"].starts_with("mosaic"));
+            assert_eq!(
+                on_gpu.metadata.get("highlight"),
+                on_cpu.metadata.get("highlight")
+            );
+            let (DevelopedPixels::Rgb(a), DevelopedPixels::Rgb(b)) =
+                (&on_gpu.pixels, &on_cpu.pixels)
+            else {
+                panic!("float output")
+            };
+            let worst = a
+                .planes()
+                .iter()
+                .zip(b.planes())
+                .flat_map(|(a, b)| a.data().iter().zip(b.data()).map(|(a, b)| (a - b).abs()))
+                .fold(0f32, f32::max);
+            eprintln!(
+                "develop with axial CA, {} highlights, {active:?}, sharp gate {sharp_gate}: worst {worst:e}",
+                options.highlight.name()
+            );
+            assert!(worst < DEVELOP_BOUND, "worst {worst}");
+        }
     }
 
     #[test]
