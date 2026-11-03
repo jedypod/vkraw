@@ -220,65 +220,79 @@ fn map(a: &[f32], f: impl Fn(f32) -> f32 + Sync) -> Vec<f32> {
 fn zip2(a: &[f32], b: &[f32], f: impl Fn(f32, f32) -> f32 + Sync) -> Vec<f32> {
     a.par_iter().zip(b).map(|(&x, &y)| f(x, y)).collect()
 }
-fn zip3(a: &[f32], b: &[f32], c: &[f32], f: impl Fn(f32, f32, f32) -> f32 + Sync) -> Vec<f32> {
-    a.par_iter()
-        .zip(b)
-        .zip(c)
-        .map(|((&x, &y), &z)| f(x, y, z))
-        .collect()
-}
 
 /// Mean over a (2r+1)² window, edges replicated. Separable; sums in f64.
 fn box_mean(src: &[f32], g: Grid, r: usize) -> Vec<f32> {
-    if r == 0 {
-        return src.to_vec();
-    }
-    let (w, h) = (g.w, g.h);
+    box_lanes::<1>(g, r, rows(src.as_chunks().0, g.w)).into_flattened()
+}
+/// [`box_mean`] of `C` planes at once, interleaved: `fill(y, row)` writes row
+/// `y` of the planes, so products of planes need no plane of their own.
+fn box_lanes<const C: usize>(
+    g: Grid,
+    r: usize,
+    fill: impl Fn(usize, &mut [[f32; C]]) + Sync,
+) -> Vec<[f32; C]> {
+    let (w, h, r) = (g.w, g.h, r as isize);
     let inv = 1. / (2 * r + 1) as f64;
     // Horizontal pass.
-    let mut tmp = vec![0f32; g.n()];
-    tmp.par_chunks_mut(w)
-        .zip(src.par_chunks(w))
-        .for_each(|(dst, row)| {
-            let at = |x: isize| row[x.clamp(0, w as isize - 1) as usize] as f64;
-            let mut sum = 0f64;
-            for x in -(r as isize)..=(r as isize) {
-                sum += at(x);
+    let mut tmp = vec![[0f32; C]; g.n()];
+    tmp.par_chunks_mut(w).enumerate().for_each_init(
+        || vec![[0f32; C]; w],
+        |row, (y, dst)| {
+            fill(y, row);
+            let at = |x: isize| row[x.clamp(0, w as isize - 1) as usize];
+            let mut sum = [0f64; C];
+            for x in -r..=r {
+                for (s, v) in sum.iter_mut().zip(at(x)) {
+                    *s += v as f64;
+                }
             }
             for (x, d) in dst.iter_mut().enumerate() {
-                *d = (sum * inv) as f32;
-                sum += at(x as isize + r as isize + 1) - at(x as isize - r as isize);
+                let x = x as isize;
+                let (after, leaving) = (at(x + r + 1), at(x - r));
+                for c in 0..C {
+                    d[c] = (sum[c] * inv) as f32;
+                    sum[c] += after[c] as f64 - leaving[c] as f64;
+                }
             }
-        });
+        },
+    );
     // Vertical pass over row bands: each band starts its running sum from the
     // rows around its first row and then slides down, a whole row at a time.
+    // The lanes are interleaved, so a row is `w·C` independent sums.
     const BAND: usize = 64;
-    let mut out = vec![0f32; g.n()];
+    let wc = w * C;
+    let tmp = tmp.as_flattened();
     let row = |y: isize| {
         let y = y.clamp(0, h as isize - 1) as usize;
-        &tmp[y * w..(y + 1) * w]
+        &tmp[y * wc..(y + 1) * wc]
     };
-    out.par_chunks_mut(w * BAND)
+    let mut out = vec![[0f32; C]; g.n()];
+    out.as_flattened_mut()
+        .par_chunks_mut(wc * BAND)
         .enumerate()
         .for_each(|(band, dst)| {
-            let y0 = band * BAND;
-            let mut sum = vec![0f64; w];
-            for y in (y0 as isize - r as isize)..=(y0 + r) as isize {
+            let y0 = (band * BAND) as isize;
+            let mut sum = vec![0f64; wc];
+            for y in y0 - r..=y0 + r {
                 for (s, v) in sum.iter_mut().zip(row(y)) {
                     *s += *v as f64;
                 }
             }
-            for (dy, dst) in dst.chunks_mut(w).enumerate() {
-                let y = y0 + dy;
-                let add = row(y as isize + r as isize + 1);
-                let sub = row(y as isize - r as isize);
-                for i in 0..w {
+            for (dy, dst) in dst.chunks_mut(wc).enumerate() {
+                let y = y0 + dy as isize;
+                let (after, leaving) = (row(y + r + 1), row(y - r));
+                for i in 0..wc {
                     dst[i] = (sum[i] * inv) as f32;
-                    sum[i] += add[i] as f64 - sub[i] as f64;
+                    sum[i] += after[i] as f64 - leaving[i] as f64;
                 }
             }
         });
     out
+}
+/// A fill for [`box_lanes`] that copies rows of interleaved planes.
+fn rows<const C: usize>(src: &[[f32; C]], w: usize) -> impl Fn(usize, &mut [[f32; C]]) + Sync {
+    move |y, row| row.copy_from_slice(&src[y * w..(y + 1) * w])
 }
 
 /// Radius of each of the three box passes that approximate a Gaussian of sigma.
@@ -287,12 +301,17 @@ fn box_radius(sigma: f32) -> usize {
         .round()
         .max(1.)) as usize
 }
-/// Approximate Gaussian blur: three box passes.
-fn blur(src: &[f32], g: Grid, sigma: f32) -> Vec<f32> {
+/// Approximate Gaussian blur of `C` interleaved planes, filled as in
+/// [`box_lanes`]: three box passes.
+fn blur<const C: usize>(
+    g: Grid,
+    sigma: f32,
+    fill: impl Fn(usize, &mut [[f32; C]]) + Sync,
+) -> Vec<[f32; C]> {
     let r = box_radius(sigma);
-    let a = box_mean(src, g, r);
-    let b = box_mean(&a, g, r);
-    box_mean(&b, g, r)
+    let a = box_lanes(g, r, fill);
+    let b = box_lanes(g, r, rows(&a, g.w));
+    box_lanes(g, r, rows(&b, g.w))
 }
 
 /// Standard deviation that unit white noise shows in the window-variance
@@ -381,11 +400,16 @@ fn gradient_energy(l: &[f32], g: Grid) -> Vec<f32> {
 /// Gradient energy over variance in a window: about 1/width² of the edges,
 /// independent of contrast.
 fn sharpness(l: &[f32], g: Grid, r: usize) -> Vec<f32> {
-    let g2 = box_mean(&gradient_energy(l, g), g, r);
-    let m = box_mean(l, g, r);
-    let sq = map(l, |v| v * v);
-    let m2 = box_mean(&sq, g, r);
-    zip3(&g2, &m, &m2, |e, m, m2| e / ((m2 - m * m).max(0.) + 1e-4))
+    let e = gradient_energy(l, g);
+    box_lanes::<3>(g, r, |y, row| {
+        let span = y * g.w..(y + 1) * g.w;
+        for ((d, &e), &v) in row.iter_mut().zip(&e[span.clone()]).zip(&l[span]) {
+            *d = [e, v, v * v];
+        }
+    })
+    .par_iter()
+    .map(|&[e, m, m2]| e / ((m2 - m * m).max(0.) + 1e-4))
+    .collect()
 }
 
 /// Separable min (erode) or max (dilate) over a (2r+1)² window, edges
@@ -467,34 +491,41 @@ fn spill(
 }
 
 /// Weighted window means, variances and covariance of two planes.
-struct Stats {
-    mk: Vec<f32>,
-    mg: Vec<f32>,
-    vk: Vec<f32>,
-    vg: Vec<f32>,
-    ckg: Vec<f32>,
+#[derive(Clone, Copy)]
+struct Moments {
+    mk: f32,
+    mg: f32,
+    vk: f32,
+    vg: f32,
+    ckg: f32,
 }
-fn weighted_stats(k: &[f32], gp: &[f32], s: &[f32], g: Grid, r: usize) -> Stats {
-    let n = map(&box_mean(s, g, r), |v| v + EPS);
-    let mean = |x: &[f32]| -> Vec<f32> {
-        let sx = zip2(s, x, |s, x| s * x);
-        zip2(&box_mean(&sx, g, r), &n, |a, n| a / n)
-    };
-    let mk = mean(k);
-    let mg = mean(gp);
-    let kk = zip2(k, k, |a, b| a * b);
-    let gg = zip2(gp, gp, |a, b| a * b);
-    let kg = zip2(k, gp, |a, b| a * b);
-    let vk = zip2(&mean(&kk), &mk, |a, m| (a - m * m).max(0.));
-    let vg = zip2(&mean(&gg), &mg, |a, m| (a - m * m).max(0.));
-    let ckg = zip3(&mean(&kg), &mk, &mg, |a, m1, m2| a - m1 * m2);
-    Stats {
-        mk,
-        mg,
-        vk,
-        vg,
-        ckg,
-    }
+/// The [`Moments`] of `k` and `gp` weighted by `s`, from the six weighted
+/// window sums taken in one pass.
+fn weighted_stats(k: &[f32], gp: &[f32], s: &[f32], g: Grid, r: usize) -> Vec<Moments> {
+    box_lanes::<6>(g, r, |y, row| {
+        let span = y * g.w..(y + 1) * g.w;
+        for (((d, &k), &gv), &s) in row
+            .iter_mut()
+            .zip(&k[span.clone()])
+            .zip(&gp[span.clone()])
+            .zip(&s[span])
+        {
+            *d = [s, s * k, s * gv, s * (k * k), s * (gv * gv), s * (k * gv)];
+        }
+    })
+    .par_iter()
+    .map(|&[n, sk, sg, skk, sgg, skg]| {
+        let n = n + EPS;
+        let (mk, mg) = (sk / n, sg / n);
+        Moments {
+            mk,
+            mg,
+            vk: (skk / n - mk * mk).max(0.),
+            vg: (sgg / n - mg * mg).max(0.),
+            ckg: skg / n - mk * mg,
+        }
+    })
+    .collect()
 }
 
 /// Rewrite linear plane `lin_k` as a locally affine (in log) function of the
@@ -513,10 +544,20 @@ fn transfer(
 ) -> Vec<f32> {
     let sigma = radius;
     let rw = ((2. * radius).round() as usize).max(1);
+    let ts = sigma * TEST_SCALE;
     let l_k = map(lin_k, toe_log);
     let l_g = map(lin_g, toe_log);
-    let lkc = map(&blur(lin_k, g, sigma), toe_log);
-    let lgc = map(&blur(lin_g, g, sigma), toe_log);
+    let coarse_lin = blur::<2>(g, sigma, |y, row| {
+        let span = y * g.w..(y + 1) * g.w;
+        for ((d, &k), &gv) in row.iter_mut().zip(&lin_k[span.clone()]).zip(&lin_g[span]) {
+            *d = [k, gv];
+        }
+    });
+    let (lkc, lgc): (Vec<f32>, Vec<f32>) = coarse_lin
+        .par_iter()
+        .map(|&[k, gv]| (toe_log(k), toe_log(gv)))
+        .unzip();
+    drop(coarse_lin);
     let noise_c = noise_g * coarse_noise_factor(sigma, rw);
     let g_sharp = sharp_gate.then(|| {
         let sg = sharpness(&l_g, g, rw);
@@ -527,99 +568,110 @@ fn transfer(
     // rewritten themselves; a window is trusted in proportion to its unclipped
     // share, so edges next to a clipped area are still corrected from the
     // samples the window does have.
-    let valid: Vec<f32> = (0..g.n())
-        .into_par_iter()
-        .map(|i| {
-            let clipped = |c: Option<&[bool]>| c.is_some_and(|c| c[i]);
-            if clipped(clipped_k) || clipped(clipped_g) {
-                0.
-            } else {
-                1.
-            }
-        })
-        .collect();
-    let g_clip = (clipped_k.is_some() || clipped_g.is_some()).then(|| {
-        map(&box_mean(&valid, g, rw), |f| {
-            smoothstep(f, VALID_LO, VALID_HI)
-        })
-    });
-    let mut s = valid.clone();
-    let mut pred = Vec::new();
-    let mut wsum = Vec::new();
+    let valid = |i: usize| {
+        let clipped = |c: Option<&[bool]>| c.is_some_and(|c| c[i]);
+        if clipped(clipped_k) || clipped(clipped_g) {
+            0.
+        } else {
+            1.
+        }
+    };
+    let mut s: Vec<f32> = (0..g.n()).into_par_iter().map(valid).collect();
+    let g_clip = (clipped_k.is_some() || clipped_g.is_some())
+        .then(|| map(&box_mean(&s, g, rw), |f| smoothstep(f, VALID_LO, VALID_HI)));
+    // The averaged coefficients and their weight: [a, b, Σw].
+    let mut coef = Vec::new();
     for round in 0..2 {
         let st = weighted_stats(&lkc, &lgc, &s, g, rw);
-        let a = zip2(&st.ckg, &st.vg, |c, v| c / (v + EPS));
-        let b = zip3(&st.mk, &a, &st.mg, |mk, a, mg| mk - a * mg);
-        let mut w: Vec<f32> = st
-            .ckg
+        // Each window's fit and confidence, averaged over the windows
+        // containing a pixel in one pass: [Σw, Σw·a, Σw·b].
+        let fit = box_lanes::<3>(g, rw, |y, row| {
+            for (x, d) in row.iter_mut().enumerate() {
+                let i = y * g.w + x;
+                let m = st[i];
+                let a = m.ckg / (m.vg + EPS);
+                let b = m.mk - a * m.mg;
+                let r2 = m.ckg * m.ckg / ((m.vg + EPS) * (m.vk + EPS));
+                let mut w = smoothstep(r2, FIT_LO, FIT_HI)
+                    * smoothstep(m.vg.sqrt(), EDGE_LO * noise_c, EDGE_HI * noise_c);
+                if let Some(gs) = &g_sharp {
+                    w *= gs[i];
+                }
+                if let Some(gc) = &g_clip {
+                    w *= gc[i];
+                }
+                *d = [w, w * a, w * b];
+            }
+        });
+        coef = fit
             .par_iter()
-            .zip(&st.vg)
-            .zip(&st.vk)
-            .map(|((&c, &vg), &vk)| {
-                let r2 = c * c / ((vg + EPS) * (vk + EPS));
-                smoothstep(r2, FIT_LO, FIT_HI)
-                    * smoothstep(vg.sqrt(), EDGE_LO * noise_c, EDGE_HI * noise_c)
-            })
+            .map(|&[n, wa, wb]| [wa / (n + EPS), wb / (n + EPS), n])
             .collect();
-        if let Some(gs) = &g_sharp {
-            w = zip2(&w, gs, |a, b| a * b);
-        }
-        if let Some(gc) = &g_clip {
-            w = zip2(&w, gc, |a, b| a * b);
-        }
-        wsum = box_mean(&w, g, rw);
-        let wa = zip2(&w, &a, |w, a| w * a);
-        let wb = zip2(&w, &b, |w, b| w * b);
-        let a_bar = zip2(&box_mean(&wa, g, rw), &wsum, |x, n| x / (n + EPS));
-        let b_bar = zip2(&box_mean(&wb, g, rw), &wsum, |x, n| x / (n + EPS));
-        pred = zip3(&a_bar, &l_g, &b_bar, |a, s, b| a * s + b);
         if round == 0 {
             // One-signedness of the linear residual over the test scale: a blur
             // mismatch integrates to zero, a structure the model cannot
             // describe does not.
-            let ts = sigma * TEST_SCALE;
-            let res = zip3(lin_k, &pred, &valid, |k, p, v| v * (k - toe_exp(p)));
-            let num = map(&blur(&res, g, ts), f32::abs);
-            let den = blur(&map(&res, f32::abs), g, ts);
             let nt = noise_g * coarse_noise_factor(ts, rw);
-            let q = zip2(&num, &den, |n, d| {
-                n / (d + EPS) * smoothstep(d / (nt * 4.), 0., 1.)
-            });
+            let q: Vec<f32> = blur::<2>(g, ts, |y, row| {
+                for (x, d) in row.iter_mut().enumerate() {
+                    let i = y * g.w + x;
+                    let [a, b, _] = coef[i];
+                    let r = valid(i) * (lin_k[i] - toe_exp(a * l_g[i] + b));
+                    *d = [r, r.abs()];
+                }
+            })
+            .par_iter()
+            .map(|&[num, den]| num.abs() / (den + EPS) * smoothstep(den / (nt * 4.), 0., 1.))
+            .collect();
             // Per-window robust reweighting against the window's own residual level.
-            let rc = zip3(&lkc, &a_bar, &lgc, |k, a, g| k - a * g);
-            let rc = zip2(&rc, &b_bar, |r, b| r - b);
+            let rc: Vec<f32> = lkc
+                .par_iter()
+                .zip(&lgc)
+                .zip(&coef)
+                .map(|((&k, &gv), &[a, b, _])| k - a * gv - b)
+                .collect();
             let level = map(&box_mean(&map(&rc, f32::abs), g, rw), |v| v + noise_c);
             s = q
                 .par_iter()
                 .zip(&rc)
                 .zip(&level)
-                .zip(&valid)
-                .map(|(((&q, &rc), &lv), &v)| {
+                .enumerate()
+                .map(|(i, ((&q, &rc), &lv))| {
                     let s = 1. - smoothstep(q, OUTLIER_LO, OUTLIER_HI);
                     let t = rc / (ROBUST * lv);
-                    v * s / (1. + t * t)
+                    valid(i) * s / (1. + t * t)
                 })
                 .collect();
         }
     }
-    let w_pix = zip3(&wsum, &s, &valid, |a, b, v| a * b * v);
-    let out: Vec<f32> = l_k
-        .par_iter()
-        .zip(&pred)
-        .zip(&w_pix)
-        .map(|((&l, &p), &w)| toe_exp(l + w * (p - l)))
-        .collect();
     // A blur mismatch moves no light across the test scale, so the coarse
     // part of the change is never fringe: remove it. The removal is a gain,
     // not an offset, so that a dark pixel next to a bright edge gives back
     // its share of the light and not the edge's.
-    let delta = zip2(&out, lin_k, |o, k| o - k);
-    let coarse = zip2(
-        &blur(&delta, g, sigma * TEST_SCALE),
-        &blur(lin_k, g, sigma * TEST_SCALE),
-        |d, k| d / (k + EPS),
-    );
-    zip3(lin_k, &delta, &coarse, |k, d, c| k + d - k * c)
+    let delta: Vec<f32> = coef
+        .par_iter()
+        .zip(&s)
+        .enumerate()
+        .map(|(i, (&[a, b, n], &s))| {
+            let (l, w) = (l_k[i], n * s * valid(i));
+            toe_exp(l + w * (a * l_g[i] + b - l)) - lin_k[i]
+        })
+        .collect();
+    let ratio: Vec<f32> = blur::<2>(g, ts, |y, row| {
+        let span = y * g.w..(y + 1) * g.w;
+        for ((d, &dv), &k) in row.iter_mut().zip(&delta[span.clone()]).zip(&lin_k[span]) {
+            *d = [dv, k];
+        }
+    })
+    .par_iter()
+    .map(|&[d, k]| d / (k + EPS))
+    .collect();
+    lin_k
+        .par_iter()
+        .zip(&delta)
+        .zip(&ratio)
+        .map(|((&k, &d), &c)| k + d - k * c)
+        .collect()
 }
 
 // ----------------------------------------------------------- pre-demosaic
