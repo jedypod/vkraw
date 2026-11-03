@@ -480,20 +480,37 @@ fn navigation_keys(ui: &Ui, s: &mut ViewerShared) {
         return;
     }
     ui.input_mut(|i| {
-        let modifiers = i.modifiers;
-        let single = modifiers.matches_exact(egui::Modifiers::SHIFT);
-        let ten = modifiers.matches_exact(egui::Modifiers::ALT | egui::Modifiers::SHIFT);
-        if !single && !(ten && s.sequence.is_some()) {
-            return;
-        }
-        let direction = i32::from(i.consume_key(modifiers, egui::Key::F))
-            - i32::from(i.consume_key(modifiers, egui::Key::D));
+        let shift = egui::Modifiers::SHIFT;
+        let jump = egui::Modifiers::ALT | egui::Modifiers::SHIFT;
+        let mut steps = |modifiers| {
+            consume_presses(i, modifiers, egui::Key::F)
+                - consume_presses(i, modifiers, egui::Key::D)
+        };
+        // Ten-frame jumps are consumed without a sequence too, so they
+        // never reach the plain-key handlers.
+        let (one, ten) = (steps(shift), steps(jump));
         if s.sequence.is_some() {
-            s.step += direction * if ten { 10 } else { 1 };
+            s.step += one + 10 * ten;
         } else {
-            s.clip_step += direction;
+            s.clip_step += one;
         }
     });
+}
+/// Consume the presses of `key` made with exactly `modifiers`, as recorded
+/// on each key event. A frame's input can end after a modifier is released,
+/// so `InputState::modifiers` may no longer show the one held at the press.
+fn consume_presses(i: &mut egui::InputState, modifiers: egui::Modifiers, key: egui::Key) -> i32 {
+    let mut count = 0;
+    i.events.retain(|event| {
+        let matched = matches!(
+            event,
+            egui::Event::Key { key: k, pressed: true, modifiers: m, .. }
+                if *k == key && m.matches_exact(modifiers)
+        );
+        count += i32::from(matched);
+        !matched
+    });
+    count
 }
 fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
     let Some(sequence) = &s.sequence else {
@@ -1526,5 +1543,55 @@ mod tests {
         assert_eq!(settings, other);
         v.snapshot_command = Some(SnapshotCommand::Toggle);
         assert!(!v.process_snapshot(&mut settings, None));
+    }
+
+    /// A frame's input can end after Shift is released: the F/D presses keep
+    /// their own Shift and must step, not reach plain F (fit) or be dropped.
+    #[test]
+    fn shift_f_and_d_step_after_shift_is_released_within_a_frame() {
+        use egui::{Key, Modifiers};
+        let (shift, jump) = (Modifiers::SHIFT, Modifiers::SHIFT | Modifiers::ALT);
+        for sequence in [false, true] {
+            for (modifiers, key, steps) in [
+                (shift, Key::F, 1),
+                (shift, Key::D, -1),
+                (jump, Key::F, 10),
+                (jump, Key::D, -10),
+            ] {
+                let mut v = ViewerShared::new();
+                v.native = true;
+                v.framing = Framing::Manual;
+                if sequence {
+                    let paths = ["take_001.dng", "take_002.dng"].map(std::path::Path::new);
+                    let found =
+                        vkraw_app::sequence::detect([(1, paths[0], None), (2, paths[1], None)]);
+                    v.sequence = found.into_iter().next().map(Arc::new);
+                    assert!(v.sequence.is_some());
+                }
+                let press = |pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                };
+                let input = egui::RawInput {
+                    modifiers: Modifiers::NONE,
+                    events: vec![press(true), press(false)],
+                    ..Default::default()
+                };
+                let _ = egui::Context::default().run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| body(ui, &mut v));
+                });
+                let label = format!("{modifiers:?} {key:?} sequence={sequence}");
+                assert_eq!(v.framing, Framing::Manual, "{label}");
+                match (sequence, modifiers.alt) {
+                    (true, _) => assert_eq!((v.step, v.clip_step), (steps, 0), "{label}"),
+                    (false, false) => assert_eq!((v.step, v.clip_step), (0, steps), "{label}"),
+                    // Ten-frame jumps only apply within a sequence.
+                    (false, true) => assert_eq!((v.step, v.clip_step), (0, 0), "{label}"),
+                }
+            }
+        }
     }
 }
