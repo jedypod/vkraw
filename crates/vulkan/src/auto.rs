@@ -7,7 +7,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
     color::processing::PixelColor,
     encoding::ExrSampleType,
-    image::{CfaImage, Interpolation, Linear, RgbImage, Size},
+    image::{CfaImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, Plan},
 };
 /// Automatic fallback also handles device loss and oversized GPU bindings.
@@ -121,6 +121,38 @@ impl Default for AutoBackend {
     }
 }
 impl ComputeBackend for AutoBackend {
+    /// As the highlight solve: an unavailable GPU leaves the pass to the host.
+    fn try_axial_ca_mosaic(
+        &self,
+        mosaic: &CfaImage<Linear>,
+        clipping: [f32; 3],
+        settings: &vkraw_core::axial_ca::Settings,
+    ) -> Result<Option<Plane>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.gpu_axial_ca_mosaic(mosaic, clipping, settings) {
+                Ok(corrected) => return Ok(corrected),
+                Err(error) => {
+                    if !gpu.is_memory_error(&error) {
+                        self.disabled.store(true, Ordering::Relaxed);
+                    }
+                    eprintln!("Vulkan axial CA unavailable ({error:#}); using the CPU pass");
+                }
+            }
+        }
+        Ok(None)
+    }
+    fn axial_ca_bytes(
+        &self,
+        size: Size,
+        settings: &vkraw_core::axial_ca::Settings,
+    ) -> Option<usize> {
+        if self.disabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.gpu.as_ref()?.gpu_axial_ca_bytes(size, settings)
+    }
     fn solve_laplacian(
         &self,
         system: &vkraw_core::laplacian::Hierarchy,

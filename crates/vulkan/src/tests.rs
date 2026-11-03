@@ -1296,6 +1296,7 @@ fn held(entry: Retained) -> usize {
         Retained::Spare => 0,
         Retained::Workspace => 40,
         Retained::Laplacian => 30,
+        Retained::AxialCa => 0,
     }
 }
 #[test]

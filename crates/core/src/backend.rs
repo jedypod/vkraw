@@ -1,5 +1,5 @@
 //! Backend contracts: algorithms declare their working set before admission.
-use crate::image::{CfaImage, CfaKind, Interpolation, Linear, RgbImage, Size};
+use crate::image::{CfaImage, CfaKind, Interpolation, Linear, Plane, RgbImage, Size};
 use anyhow::Result;
 use std::sync::Arc;
 
@@ -252,6 +252,24 @@ pub trait ComputeBackend: Send + Sync {
         budget: crate::laplacian::Budget,
     ) -> Result<Vec<f32>> {
         system.solve_cpu(budget)
+    }
+    /// [`crate::axial_ca::correct_mosaic`] on this backend's GPU: the
+    /// corrected mosaic, or None when it takes no such frame, which the host
+    /// pass then corrects. A GPU error is an error: falling back is the
+    /// caller's policy.
+    fn try_axial_ca_mosaic(
+        &self,
+        _: &CfaImage<Linear>,
+        _: [f32; 3],
+        _: &crate::axial_ca::Settings,
+    ) -> Result<Option<Plane>> {
+        Ok(None)
+    }
+    /// GPU bytes [`Self::try_axial_ca_mosaic`] needs for a frame of `size`,
+    /// or None when this backend would decline it, so planning reserves
+    /// nothing for it.
+    fn axial_ca_bytes(&self, _: Size, _: &crate::axial_ca::Settings) -> Option<usize> {
+        None
     }
     fn supports_transfer(
         &self,

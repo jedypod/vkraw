@@ -11,15 +11,13 @@
 //! The planes live in two arenas, scalar planes and planes of four lanes, in
 //! a pool kept between frames. One bind group and one dynamic-offset
 //! parameter buffer serve every pass.
-// Passes and kernels are used by the sequences of the next commit.
-#![allow(dead_code)]
 use crate::gpu;
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
 use vkraw_core::{
-    axial_ca,
-    image::{BayerPattern, Size},
+    axial_ca::{self, Settings},
+    image::{BayerPattern, CfaImage, Linear, Plane, Size},
 };
 
 /// Largest window radius the workgroup tiles hold: the tile is 16 + 2·radius.
@@ -97,7 +95,7 @@ kernels! {
 }
 
 /// A plane of an arena, by index.
-trait Plane: Copy {
+trait Arena: Copy {
     fn index(self) -> u32;
 }
 /// Scalar planes. `Abar`, `Bbar` and `Wsum` are the coefficient planes the
@@ -121,13 +119,14 @@ enum S {
     /// The sharpness and clipped-share gates.
     Gate,
     Abar,
+    #[allow(dead_code)] // addressed as the plane after `Abar`
     Bbar,
     Wsum,
     Rc,
     Delta,
 }
 const SCALARS: u64 = 14;
-impl Plane for S {
+impl Arena for S {
     fn index(self) -> u32 {
         self as u32
     }
@@ -138,13 +137,15 @@ impl Plane for S {
 enum L {
     A0,
     A1,
+    #[allow(dead_code)] // addressed as the plane after `A1`
     A2,
     T0,
     T1,
+    #[allow(dead_code)] // addressed as the plane after `T1`
     T2,
 }
 const LANES: u64 = 6;
-impl Plane for L {
+impl Arena for L {
     fn index(self) -> u32 {
         self as u32
     }
@@ -215,7 +216,7 @@ pub(crate) struct Program {
 macro_rules! planes {
     ($($plane:expr),* $(,)?) => {{
         let mut p = [0u32; 12];
-        for (slot, index) in p.iter_mut().zip([$(Plane::index($plane)),*]) {
+        for (slot, index) in p.iter_mut().zip([$(Arena::index($plane)),*]) {
             *slot = index;
         }
         p
@@ -328,6 +329,148 @@ impl Program {
     }
 }
 
+/// The sequences below follow the host's functions pass for pass
+/// (crates/core/src/axial_ca.rs), so a reader can line the two up.
+impl Program {
+    /// Three window means of `radius`: the host's approximate Gaussian blur of
+    /// lane plane `A0`.
+    fn blur(&mut self, g: Grid, radius: usize) {
+        for _ in 0..3 {
+            self.blur_box(g, L::A0, L::T0, radius, Window::Mean);
+        }
+    }
+    /// The sharpness sums of plane `level` over the `rw` window, in `A0`, `A1`.
+    fn sharpness(&mut self, g: Grid, level: S, rw: usize) {
+        self.gradient(g, level, S::Delta);
+        self.each(
+            Kernel::SharpFill,
+            g,
+            planes!(level, S::Delta, L::A0),
+            |_| {},
+        );
+        self.window(g, [L::A0, L::T0], 2, rw, Window::Pairs);
+    }
+
+    /// One stage of the host's `transfer` of the sample plane against green:
+    /// `radius` in grid pixels, `noise_g` green's log-domain noise.
+    pub fn transfer(&mut self, g: Grid, radius: f32, noise_g: f32, sharp_gate: bool) {
+        let rw = ((2. * radius).round() as usize).max(1);
+        let ts = radius * axial_ca::TEST_SCALE;
+        let noise_c = noise_g * axial_ca::coarse_noise_factor(radius, rw);
+        let noise_t = noise_g * axial_ca::coarse_noise_factor(ts, rw);
+        self.log1(g, S::Ck, S::Lk);
+        self.pack2(g, L::A0, S::Ck, S::Green);
+        self.blur(g, axial_ca::box_radius(radius));
+        self.unpack_log(g, L::A0, S::Lkc, S::Lgc);
+        // The gates: sharpness against the reference, and the unclipped share
+        // of the window.
+        if sharp_gate {
+            self.sharpness(g, S::Lg, rw);
+            self.each(Kernel::SharpValue, g, planes!(L::A0, S::Rc), |p| {
+                p.radius = rw as u32;
+            });
+            self.sharpness(g, S::Lk, rw);
+            self.each(Kernel::SharpGate, g, planes!(L::A0, S::Rc, S::Gate), |p| {
+                p.radius = rw as u32;
+            });
+        }
+        self.pack2(g, L::A0, S::Valid, S::Valid);
+        self.blur_box(g, L::A0, L::T0, rw, Window::Mean);
+        self.each(Kernel::ClipGate, g, planes!(L::A0, S::Gate), |p| {
+            p.mode = u32::from(sharp_gate);
+        });
+        for round in 0..2 {
+            let weight = if round == 0 { S::Valid } else { S::Weight };
+            self.each(
+                Kernel::StatsFill,
+                g,
+                planes!(weight, S::Lkc, S::Lgc, L::A0),
+                |_| {},
+            );
+            self.window(g, [L::A0, L::T0], 3, rw, Window::Pairs);
+            self.each(Kernel::Fit, g, planes!(L::A0, S::Gate, L::A0), |p| {
+                p.radius = rw as u32;
+                p.f0[0] = noise_c;
+            });
+            self.blur_box(g, L::A0, L::T0, rw, Window::Mean);
+            self.each(Kernel::Coef, g, planes!(L::A0, S::Abar), |_| {});
+            if round == 0 {
+                // One-signedness of the linear residual over the test scale,
+                // and the per-window robust reweighting.
+                self.each(
+                    Kernel::Resid,
+                    g,
+                    planes!(S::Ck, S::Lg, S::Abar, S::Valid, L::A0),
+                    |_| {},
+                );
+                self.blur(g, axial_ca::box_radius(ts));
+                self.each(
+                    Kernel::CoarseResidual,
+                    g,
+                    planes!(S::Lkc, S::Lgc, S::Abar, S::Rc, L::A1),
+                    |_| {},
+                );
+                self.blur_box(g, L::A1, L::T1, rw, Window::Mean);
+                self.each(
+                    Kernel::Reweight,
+                    g,
+                    planes!(L::A0, L::A1, S::Rc, S::Valid, S::Weight),
+                    |p| p.f0[..2].copy_from_slice(&[noise_c, noise_t]),
+                );
+            }
+        }
+        // The change, less its component at the test scale.
+        self.each(
+            Kernel::Delta,
+            g,
+            planes!(
+                S::Ck,
+                S::Lk,
+                S::Lg,
+                S::Abar,
+                S::Weight,
+                S::Valid,
+                S::Delta,
+                L::A0
+            ),
+            |_| {},
+        );
+        self.blur(g, axial_ca::box_radius(ts));
+        self.each(Kernel::Apply, g, planes!(S::Ck, S::Delta, L::A0), |_| {});
+    }
+
+    /// The host's `spill` of the sample plane: `radius` in grid pixels,
+    /// `noise_k` the noise of the plane as it enters.
+    pub fn spill(&mut self, g: Grid, radius: f32, noise_k: f32) {
+        let rad = (radius.round() as usize).max(1);
+        let rw = ((2. * radius).round() as usize).max(1);
+        // The log ratio's plane is `Lkc` and the edge weight's `Lgc`: the
+        // transfer's coarse planes are free by now.
+        let (ratio, edge) = (S::Lkc, S::Lgc);
+        self.log1(g, S::Ck, S::Lk);
+        self.each(
+            Kernel::SpillRatio,
+            g,
+            planes!(S::Lk, S::Lg, ratio, L::A0),
+            |_| {},
+        );
+        self.blur_box(g, L::A0, L::T0, 1, Window::Mean);
+        self.blur_box(g, L::A0, L::T0, rad, Window::Min);
+        self.blur_box(g, L::A0, L::T0, rad, Window::Max);
+        self.blur_box(g, L::A0, L::T0, (rad / 2).max(1), Window::Mean);
+        self.gradient(g, S::Lg, S::Delta);
+        self.pack2(g, L::A1, S::Delta, S::Delta);
+        self.blur_box(g, L::A1, L::T1, rw, Window::Mean);
+        self.each(Kernel::SpillEdge, g, planes!(L::A1, edge), |_| {});
+        self.each(
+            Kernel::SpillApply,
+            g,
+            planes!(S::Ck, S::Lk, ratio, L::A0, edge, S::Valid),
+            |p| p.f0[0] = noise_k,
+        );
+    }
+}
+
 /// The mosaic's width and height and the offset of the colour's first site.
 fn mosaic_dims(size: Size, ox: usize, oy: usize) -> [u32; 4] {
     [size.width, size.height, ox, oy].map(|v| v as u32)
@@ -414,6 +557,8 @@ pub(crate) struct Pool {
     pub sizes: Sizes,
     pub mosaic: wgpu::Buffer,
     pub scalars: wgpu::Buffer,
+    /// Read by tests; the bind group keeps the buffer alive.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub lanes: wgpu::Buffer,
     params: wgpu::Buffer,
     pub download: wgpu::Buffer,
@@ -561,10 +706,190 @@ impl super::VulkanBackend {
     }
 }
 
+/// The adapter's limits the planes must fit: one binding of each arena, and the
+/// dispatch of the grid.
+fn within_limits(sizes: Sizes, size: Size, limits: &wgpu::Limits) -> bool {
+    let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    let tiles = u64::from(limits.max_compute_workgroups_per_dimension);
+    [sizes.mosaic(), sizes.scalars(), sizes.lanes()]
+        .into_iter()
+        .all(|bytes| bytes <= binding)
+        && (size.width.div_ceil(32) as u64) <= tiles
+        && (size.height.div_ceil(32) as u64) <= tiles
+}
+
+impl super::VulkanBackend {
+    fn axial_ca_sizes(&self, size: Size) -> Sizes {
+        let stride = (std::mem::size_of::<Params>() as u64)
+            .next_multiple_of(u64::from(self.limits.min_uniform_buffer_offset_alignment));
+        Sizes::new(size, stride)
+    }
+
+    /// Bytes [`Self::gpu_axial_ca_mosaic`] holds for a frame of `size`, or
+    /// None when it would decline the frame: settings or a mosaic the host
+    /// pass rejects, planes beyond the adapter's limits, or a pool that does
+    /// not fit its memory.
+    pub(crate) fn gpu_axial_ca_bytes(&self, size: Size, settings: &Settings) -> Option<usize> {
+        settings.validate().ok()?;
+        if size.width < 16 || size.height < 16 {
+            return None;
+        }
+        let sizes = self.axial_ca_sizes(size);
+        if !within_limits(sizes, size, &self.limits) {
+            return None;
+        }
+        let bytes = usize::try_from(sizes.total()).ok()?;
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        (bytes <= limit).then_some(bytes)
+    }
+
+    /// [`axial_ca::correct_mosaic`] on the GPU: the corrected mosaic, or None
+    /// when the frame is not one it takes (not Bayer, or declined by
+    /// [`Self::gpu_axial_ca_bytes`]), which the host pass then handles.
+    pub(crate) fn gpu_axial_ca_mosaic(
+        &self,
+        mosaic: &CfaImage<Linear>,
+        clipping: [f32; 3],
+        settings: &Settings,
+    ) -> Result<Option<Plane>> {
+        let size = mosaic.size();
+        let Some(pattern) = mosaic.pattern.bayer() else {
+            return Ok(None);
+        };
+        if self.gpu_axial_ca_bytes(size, settings).is_none() {
+            return Ok(None);
+        }
+        let guard = self.lock_state();
+        let state: &crate::State = &guard;
+        let sizes = self.axial_ca_sizes(size);
+        // Keep the retained pool when it fits, and other storage only while
+        // it leaves the pool room.
+        let (retained, bytes) = {
+            let held = state.borrow();
+            let reusable = held.axial_ca.as_ref().filter(|p| sizes.fits(p.sizes));
+            let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
+            (held.retained(), bytes)
+        };
+        let limit = self.memory.limit(self.memory_policy, retained, false);
+        self.make_room(state, super::Retained::AxialCa, bytes, limit);
+        if bytes > limit {
+            return Err(super::memory::AdmissionError(bytes, limit).into());
+        }
+        // The pool leaves the GPU state while it is used.
+        let mut pool = state.borrow_mut().axial_ca.take();
+        if self.axial_ca.get().is_none() {
+            let _ = self.axial_ca.set(Pipelines::new(&self.device)?);
+        }
+        let pipelines = self.axial_ca.get().context("axial CA pipelines")?;
+        // Admission cannot prevent another process consuming VRAM between the
+        // check and the allocation: balance both scopes on every return path
+        // so the caller receives an error instead of a panic.
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        if !pool.as_ref().is_some_and(|p| sizes.fits(p.sizes)) {
+            // Release the smaller pool before allocating its replacement.
+            drop(pool.take());
+            pool = Some(Pool::new(&self.device, pipelines, sizes));
+        }
+        let execution = match pool.as_ref() {
+            Some(pool) => self.run_axial_ca(pool, pipelines, mosaic, pattern, clipping, settings),
+            None => Err(anyhow::anyhow!("axial CA pool missing")),
+        };
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let allocation = pollster::block_on(self.device.pop_error_scope());
+        if allocation.is_some() || validation.is_some() {
+            pool = None;
+        }
+        state.borrow_mut().axial_ca = pool;
+        self.publish(state);
+        if let Some(error) = allocation {
+            return Err(error.into());
+        }
+        if let Some(error) = validation {
+            return Err(error.into());
+        }
+        execution.map(Some)
+    }
+
+    /// Upload the mosaic, correct red and blue each in at most two
+    /// submissions, and download it. The spill pass needs the noise of the
+    /// transfer's result, which the host measures from a small download, so a
+    /// channel with both passes is submitted in two parts.
+    fn run_axial_ca(
+        &self,
+        pool: &Pool,
+        pipelines: &Pipelines,
+        mosaic: &CfaImage<Linear>,
+        pattern: BayerPattern,
+        clipping: [f32; 3],
+        settings: &Settings,
+    ) -> Result<Plane> {
+        let size = mosaic.size();
+        self.queue
+            .write_buffer(&pool.mosaic, 0, bytemuck::cast_slice(mosaic.samples()));
+        let program = || Program::new(pool.sizes.plane as usize);
+        let radius = settings.radius / 2.;
+        let mut slot = 0;
+        for colour in [0, 2] {
+            let offset = site_offset(pattern, colour)?;
+            let g = Grid::of(size, offset[0], offset[1]);
+            let noise_g = axial_ca::green_noise(mosaic.samples(), size, offset[0], offset[1]);
+            let clip = [clipping[colour], clipping[1]].map(|level| level * axial_ca::CLIP_FRACTION);
+            let mut first = program();
+            first.extract(g, size, offset, clip);
+            if settings.mode.transfer() {
+                for &stage in settings.stages() {
+                    first.transfer(g, radius * stage, noise_g, settings.sharp_gate);
+                }
+            }
+            if !settings.mode.spill() {
+                first.scatter(g, size, offset);
+                slot = self
+                    .submit_axial_ca(pool, pipelines, &first, slot, |_| {})?
+                    .1;
+                continue;
+            }
+            first.gather(g, S::Ck, S::Wsum);
+            let sub = g.subsample();
+            let bytes = (sub.w * sub.h * 4) as u64;
+            let (submission, next) =
+                self.submit_axial_ca(pool, pipelines, &first, slot, |encoder| {
+                    encoder.copy_buffer_to_buffer(
+                        &pool.scalars,
+                        pool.scalar_offset(S::Wsum.index()),
+                        &pool.subsample,
+                        0,
+                        bytes,
+                    );
+                })?;
+            let noise_k = axial_ca::noise_of_subsample(
+                self.read_axial_ca(&pool.subsample, bytes, submission)?,
+                g.w,
+                g.h,
+            )?;
+            let mut second = program();
+            second.spill(g, radius, noise_k);
+            second.scatter(g, size, offset);
+            slot = self
+                .submit_axial_ca(pool, pipelines, &second, next, |_| {})?
+                .1;
+        }
+        let bytes = (size.pixels() * 4) as u64;
+        let (submission, _) =
+            self.submit_axial_ca(pool, pipelines, &program(), slot, |encoder| {
+                encoder.copy_buffer_to_buffer(&pool.mosaic, 0, &pool.download, 0, bytes);
+            })?;
+        Plane::new(size, self.read_axial_ca(&pool.download, bytes, submission)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::VulkanBackend;
+    use vkraw_core::backend::ComputeBackend;
 
     fn gpu() -> Option<VulkanBackend> {
         match VulkanBackend::new() {
@@ -714,6 +1039,292 @@ mod tests {
             }
         }
         out
+    }
+
+    // ------------------------------------------------------------ parity
+
+    /// Soft edges in two directions plus texture, as in the lateral CA tests;
+    /// `sharp` scales the edges' steepness, so a channel with a smaller one
+    /// is blurrier.
+    fn scene(x: f32, y: f32, sharp: f32) -> f32 {
+        let texture = (x / 7.3).sin() * (y / 5.1).sin();
+        let e1 = ((x / 23. + y / 31.).sin() * sharp).tanh();
+        let e2 = ((x / 29. - y / 19.).sin() * sharp).tanh();
+        0.42 + 0.06 * texture + 0.12 * e1 + 0.12 * e2
+    }
+
+    /// An RGGB mosaic in which green is the sharpest channel, red and blue
+    /// are softer, a bright blob clips every channel and noise of about half
+    /// a percent rides on all of it.
+    fn blurred_mosaic(w: usize, h: usize, pattern: BayerPattern) -> CfaImage<Linear> {
+        let plane = Plane::from_fn(Size::new(w, h).unwrap(), |x, y| {
+            let sharp = [2.5, 9., 4.][pattern.channel(x, y)];
+            let (dx, dy) = (x as f32 - 0.35 * w as f32, y as f32 - 0.3 * h as f32);
+            let blob = 0.9 * (-(dx * dx + dy * dy) / (2. * 25. * 25.)).exp();
+            let v = scene(x as f32, y as f32, sharp) + blob;
+            let h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+            let h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+            let n = (h >> 8) as f32 / (1 << 24) as f32 - 0.5;
+            (v * (1. + 0.01 * n)).min(1.)
+        });
+        CfaImage::new(plane, pattern).unwrap()
+    }
+
+    /// Mean and maximum absolute difference in toe-log stops.
+    fn stops(a: &[f32], b: &[f32]) -> (f32, f32) {
+        let log = |x: f32| x.signum() * (1. + x.abs() * 1024.).log2();
+        let (mut sum, mut max) = (0f64, 0f32);
+        for (&a, &b) in a.iter().zip(b) {
+            let d = (log(a) - log(b)).abs();
+            sum += f64::from(d);
+            max = max.max(d);
+        }
+        ((sum / a.len() as f64) as f32, max)
+    }
+
+    /// Vertical stripes of green, bright then dark, with red and blue at
+    /// half of it and a spill on each stripe's dark side: red three times and
+    /// blue twice as bright over eight pixels before the edge, and a deficit
+    /// over the eight after it.
+    fn fringed_mosaic(w: usize, h: usize) -> CfaImage<Linear> {
+        let pattern = BayerPattern::Rggb;
+        let plane = Plane::from_fn(Size::new(w, h).unwrap(), |x, y| {
+            let colour = pattern.channel(x, y);
+            let stripe = (x / 64) % 2 == 1;
+            let green = if stripe { 0.8 } else { 0.05 };
+            let into = x % 64;
+            let mut v = [0.5, 1., 0.5][colour] * green * (1. + 0.1 * (y as f32 / 17.).sin());
+            if colour != 1 {
+                if !stripe && into >= 56 {
+                    v *= [3., 1., 2.][colour];
+                }
+                if stripe && into < 8 {
+                    v *= 0.5;
+                }
+            }
+            let h = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+            let h = (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D);
+            v * (1. + 0.04 * ((h >> 8) as f32 / (1 << 24) as f32 - 0.5))
+        });
+        CfaImage::new(plane, pattern).unwrap()
+    }
+
+    /// GPU against host in toe-log stops over the whole mosaic, and how far the
+    /// host pass moves the mosaic: (mean, maximum, moved).
+    fn against_host(
+        gpu: &VulkanBackend,
+        mosaic: &CfaImage<Linear>,
+        clipping: [f32; 3],
+        settings: &Settings,
+    ) -> (f32, f32, f32) {
+        let host = axial_ca::correct_mosaic(mosaic, clipping, settings).unwrap();
+        let device = gpu
+            .gpu_axial_ca_mosaic(mosaic, clipping, settings)
+            .unwrap()
+            .unwrap();
+        let (mean, max) = stops(device.data(), host.data());
+        let (moved, _) = stops(host.data(), mosaic.samples());
+        eprintln!(
+            "{} radius {} sharp gate {}: GPU against host mean {mean:e} max {max:e} stops \
+             (the host pass moves the mosaic by {moved:e} on average)",
+            settings.mode.id(),
+            settings.radius,
+            settings.sharp_gate
+        );
+        (mean, max, moved)
+    }
+
+    /// Mean and maximum difference in stops that the GPU may show against the
+    /// host, set from the first measurements: on the blurred scene the
+    /// largest were 3.4e-6 and 5.5e-4, ten to a hundred times below.
+    ///
+    /// The fringed scene is stripes of flat levels with noise, where the
+    /// fit's windows sit at the edge of what the host's f32 variances resolve:
+    /// the host pass moves by up to 0.13 stops (0.3 at 1 % noise) when its
+    /// input changes by 2e-7, and the GPU, whose variances are compensated,
+    /// differs from the host by as much as that and no more (up to 0.25;
+    /// mean 3.3e-4). Only the mean can be tight there.
+    const BLURRED: [f32; 2] = [1e-4, 5e-3];
+    const FRINGED: [f32; 2] = [1e-3, 0.5];
+
+    #[test]
+    fn the_gpu_axial_pass_matches_the_host() {
+        let Some(gpu) = gpu() else { return };
+        let blurred = blurred_mosaic(640, 480, BayerPattern::Rggb);
+        let fringed = fringed_mosaic(640, 480);
+        let clipping = [1., 1., 0.9];
+        for mode in [
+            axial_ca::Mode::Both,
+            axial_ca::Mode::Transfer,
+            axial_ca::Mode::Spill,
+        ] {
+            for radius in [4., 12.] {
+                for sharp_gate in [false, true] {
+                    let settings = Settings {
+                        radius,
+                        mode,
+                        sharp_gate,
+                    };
+                    for (name, mosaic, clipping, [mean_bound, max_bound]) in [
+                        ("blurred", &blurred, clipping, BLURRED),
+                        ("fringed", &fringed, [1.; 3], FRINGED),
+                    ] {
+                        let (mean, max, moved) = against_host(&gpu, mosaic, clipping, &settings);
+                        assert!(
+                            mean < mean_bound && max < max_bound,
+                            "{name} {settings:?}: mean {mean} max {max}"
+                        );
+                        // The comparison must not be of two unchanged mosaics.
+                        let moves = match (name, mode) {
+                            ("blurred", axial_ca::Mode::Spill) => 0.,
+                            ("blurred", _) => 0.005,
+                            (_, axial_ca::Mode::Transfer) => 0.,
+                            _ => 0.002,
+                        };
+                        assert!(moved >= moves, "{name} {settings:?}: moved {moved}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// All four patterns, odd sizes: grids of unequal size and every offset.
+    #[test]
+    fn the_gpu_pass_handles_every_pattern_and_odd_sizes() {
+        let Some(gpu) = gpu() else { return };
+        let settings = Settings {
+            radius: 6.,
+            mode: axial_ca::Mode::Both,
+            sharp_gate: true,
+        };
+        for pattern in BayerPattern::ALL {
+            let mosaic = blurred_mosaic(301, 227, pattern);
+            let (mean, max, moved) = against_host(&gpu, &mosaic, [1.; 3], &settings);
+            assert!(
+                mean < BLURRED[0] && max < BLURRED[1] && moved > 0.005,
+                "{pattern:?}: mean {mean} max {max} moved {moved}"
+            );
+        }
+    }
+
+    /// The 128x128 fixture of the core's `axial_ca_reference` test, from the
+    /// numpy prototype, through the GPU route, with the prototype's bound.
+    #[test]
+    fn the_numpy_fixture_holds_on_the_gpu() {
+        let Some(gpu) = gpu() else { return };
+        let plane = |text: &str| {
+            let samples = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .flat_map(|line| line.split(',').map(|v| v.trim().parse::<f32>().unwrap()))
+                .collect();
+            Plane::new(Size::new(128, 128).unwrap(), samples).unwrap()
+        };
+        let input = plane(include_str!(
+            "../../core/tests/reference/axial_ca_mosaic_in.csv"
+        ));
+        let want = plane(include_str!(
+            "../../core/tests/reference/axial_ca_mosaic_out.csv"
+        ));
+        let mosaic = CfaImage::<Linear>::new(input.clone(), BayerPattern::Rggb).unwrap();
+        // The prototype has the edge transfer only.
+        let settings = Settings {
+            mode: axial_ca::Mode::Transfer,
+            ..Settings::default()
+        };
+        let got = gpu
+            .gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings)
+            .unwrap()
+            .unwrap();
+        let host = axial_ca::correct_mosaic(&mosaic, [1.; 3], &settings).unwrap();
+        let (mean, max) = stops(got.data(), want.data());
+        let (host_mean, host_max) = stops(host.data(), want.data());
+        let (before, _) = stops(input.data(), want.data());
+        eprintln!(
+            "numpy fixture: GPU mean {mean:e} max {max:e} stops, host mean {host_mean:e} \
+             max {host_max:e}, uncorrected {before:e}"
+        );
+        assert!(mean < 0.01 && max < 0.2, "mean {mean} max {max}");
+        // Green sites are untouched.
+        for y in 0..128 {
+            for x in 0..128 {
+                if (x + y) % 2 == 1 {
+                    assert_eq!(got.get(x, y), input.get(x, y));
+                }
+            }
+        }
+    }
+
+    /// The pool is retained between frames, serves smaller ones, is replaced
+    /// by a larger one and is counted and released with the other storage.
+    #[test]
+    fn the_pool_is_kept_resized_and_released() {
+        let Some(gpu) = gpu() else { return };
+        let settings = Settings::default();
+        assert_eq!(gpu.cached_workspace_bytes(), 0);
+        let mut kept = 0;
+        for (w, h) in [(320, 240), (160, 120), (480, 360)] {
+            let mosaic = blurred_mosaic(w, h, BayerPattern::Rggb);
+            let (mean, max, _) = against_host(&gpu, &mosaic, [1.; 3], &settings);
+            assert!(mean < BLURRED[0] && max < BLURRED[1], "{w}x{h}");
+            let bytes = gpu.cached_workspace_bytes();
+            let needed = gpu
+                .gpu_axial_ca_bytes(Size::new(w, h).unwrap(), &settings)
+                .unwrap();
+            // A larger frame replaces the pool, a smaller one keeps it.
+            assert_eq!(bytes, needed.max(kept), "{w}x{h}");
+            kept = bytes;
+        }
+        gpu.release_workspace();
+        assert_eq!(gpu.cached_workspace_bytes(), 0);
+    }
+
+    #[test]
+    fn frames_the_gpu_does_not_take_are_left_to_the_host() {
+        let Some(gpu) = gpu() else { return };
+        let mosaic = blurred_mosaic(640, 480, BayerPattern::Rggb);
+        let radius = |radius| Settings {
+            radius,
+            ..Settings::default()
+        };
+        // Settings the host rejects, and a mosaic too small for the pass.
+        for settings in [radius(0.5), radius(17.), radius(f32::NAN)] {
+            assert!(
+                gpu.gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(axial_ca::correct_mosaic(&mosaic, [1.; 3], &settings).is_err());
+        }
+        let small = blurred_mosaic(15, 40, BayerPattern::Rggb);
+        let settings = Settings::default();
+        assert!(
+            gpu.gpu_axial_ca_mosaic(&small, [1.; 3], &settings)
+                .unwrap()
+                .is_none()
+        );
+        assert!(axial_ca::correct_mosaic(&small, [1.; 3], &settings).is_err());
+    }
+
+    /// The widest settings still record within the pool's parameter slots and
+    /// the tiles' window.
+    #[test]
+    fn the_longest_call_fits_the_pool() {
+        let g = Grid { w: 100, h: 100 };
+        let count = |record: &dyn Fn(&mut Program)| {
+            let mut program = Program::new(1);
+            record(&mut program);
+            assert!(program.widest <= MAX_RADIUS);
+            program.len()
+        };
+        let stage = count(&|p| p.transfer(g, 8., 0.01, false));
+        let sharp = count(&|p| p.transfer(g, 8., 0.01, true));
+        let spill = count(&|p| p.spill(g, 8., 0.01));
+        eprintln!("passes: transfer stage {stage}, with sharp gate {sharp}, spill {spill}");
+        // Three stages and a spill for each of two channels, with the extract,
+        // the gather and the scatter.
+        let call = 2 * (3 * sharp + spill + 3);
+        assert!(call <= SLOTS as usize, "{call} passes");
     }
 
     #[test]

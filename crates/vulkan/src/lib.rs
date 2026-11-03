@@ -100,6 +100,8 @@ pub(crate) struct DeviceState {
     pub spare: workspace::Workspace,
     /// Pooled Laplacian solve buffers, counted as retained device storage.
     pub laplacian: Option<laplacian::Pool>,
+    /// The axial CA pass's planes, counted as retained device storage.
+    pub axial_ca: Option<axial_ca::Pool>,
     /// Bytes of workspaces lent to executions copying out their download.
     /// They come back when the copy ends: retained, but not evictable.
     pub lent: usize,
@@ -120,6 +122,7 @@ impl DeviceState {
             Retained::Spare => self.spare.reserved,
             Retained::Workspace => self.workspace.reserved,
             Retained::Laplacian => self.laplacian.as_ref().map_or(0, laplacian::Pool::bytes),
+            Retained::AxialCa => self.axial_ca.as_ref().map_or(0, axial_ca::Pool::bytes),
         }
     }
     fn evict(&mut self, entry: Retained) {
@@ -127,6 +130,7 @@ impl DeviceState {
             Retained::Spare => self.spare = workspace::Workspace::default(),
             Retained::Workspace => self.workspace = workspace::Workspace::default(),
             Retained::Laplacian => self.laplacian = None,
+            Retained::AxialCa => self.axial_ca = None,
         }
     }
     /// Record into the spare when the current workspace is empty, as it is
@@ -172,13 +176,15 @@ pub(crate) enum Retained {
     Spare,
     Workspace,
     Laplacian,
+    AxialCa,
 }
 impl Retained {
     /// Eviction priority, first evicted first: the spare workspace only lets
     /// frames overlap, an idle demosaic workspace is rebuilt cheaply by the
     /// next frame, while the solver pool is sized by the largest solve seen
-    /// and only reused when it still fits.
-    const ORDER: [Self; 3] = [Self::Spare, Self::Workspace, Self::Laplacian];
+    /// and only reused when it still fits. The axial CA planes are larger and
+    /// as cheap to allocate again, so they go before it.
+    const ORDER: [Self; 4] = [Self::Spare, Self::Workspace, Self::AxialCa, Self::Laplacian];
     /// The entries to evict so that `keep` can hold `demand` bytes within
     /// `limit`: others in priority order until the rest fits, then `keep`
     /// itself only when its demand alone does not.
@@ -221,6 +227,7 @@ pub struct VulkanBackend {
     output: OnceLock<output::Pipelines>,
     lateral_ca: OnceLock<lateral_ca::Pipelines>,
     lateral_ca_mosaic: OnceLock<lateral_ca::MosaicPipelines>,
+    axial_ca: OnceLock<axial_ca::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
@@ -352,6 +359,7 @@ impl VulkanBackend {
             output: OnceLock::new(),
             lateral_ca: OnceLock::new(),
             lateral_ca_mosaic: OnceLock::new(),
+            axial_ca: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state: Mutex::new(State::default()),
@@ -1069,6 +1077,21 @@ impl Readback {
     }
 }
 impl ComputeBackend for VulkanBackend {
+    fn try_axial_ca_mosaic(
+        &self,
+        mosaic: &CfaImage<Linear>,
+        clipping: [f32; 3],
+        settings: &vkraw_core::axial_ca::Settings,
+    ) -> Result<Option<Plane>> {
+        self.gpu_axial_ca_mosaic(mosaic, clipping, settings)
+    }
+    fn axial_ca_bytes(
+        &self,
+        size: Size,
+        settings: &vkraw_core::axial_ca::Settings,
+    ) -> Option<usize> {
+        self.gpu_axial_ca_bytes(size, settings)
+    }
     fn solve_laplacian(
         &self,
         system: &vkraw_core::laplacian::Hierarchy,

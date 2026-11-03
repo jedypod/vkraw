@@ -591,6 +591,19 @@ impl<'a> MemoryLimitedBackend<'a> {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
+    /// The axial CA pass is a standalone call on the whole mosaic, outside the
+    /// demosaic's tiles and allowance.
+    fn try_axial_ca_mosaic(
+        &self,
+        mosaic: &CfaImage<Linear>,
+        clipping: [f32; 3],
+        settings: &crate::axial_ca::Settings,
+    ) -> Result<Option<crate::image::Plane>> {
+        self.inner.try_axial_ca_mosaic(mosaic, clipping, settings)
+    }
+    fn axial_ca_bytes(&self, size: Size, settings: &crate::axial_ca::Settings) -> Option<usize> {
+        self.inner.axial_ca_bytes(size, settings)
+    }
     fn solve_laplacian(
         &self,
         system: &crate::laplacian::Hierarchy,
