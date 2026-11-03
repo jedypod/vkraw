@@ -21,6 +21,9 @@ pub struct StageTiming {
 #[derive(Clone, Debug, Default)]
 pub struct BenchmarkProfile {
     pub host_allocation_upload_ms: f64,
+    /// Of that, staging and submitting the frame's whole-plane uploads.
+    pub upload_ms: f64,
+    pub upload_bytes: usize,
     pub host_encode_submit_ms: f64,
     pub mapping_wait_ms: f64,
     pub host_copy_ms: f64,

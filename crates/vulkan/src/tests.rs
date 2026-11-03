@@ -12,20 +12,21 @@ use vkraw_core::{
 };
 use vkraw_core::{backend::CpuBackend, tiling::MemoryLimitedBackend};
 
-/// Every per-algorithm estimate, pinned before the descriptor refactor:
-/// halo, then (CPU working, GPU device, GPU frame) bytes for 1x1, 241x233
-/// and 6064x4042 frames.
+/// Every per-algorithm estimate, pinned before the descriptor refactor and
+/// moved since by the staged input plane (4 B/px of GPU bytes): halo, then
+/// (CPU working, GPU device, GPU frame) bytes for 1x1, 241x233 and
+/// 6064x4042 frames.
 #[test]
 fn per_algorithm_estimates_are_pinned() {
     let sizes = [(1, 1), (241, 233), (6064, 4042)];
     type Bytes = [(usize, usize, usize); 3];
     #[rustfmt::skip]
     let expected: [(&str, usize, Bytes); 5] = [
-        ("dmod", 9, [(28, 324, 340), (1572284, 2021796, 2920244), (686299264, 882385056, 1274556064)]),
-        ("dwi", 6, [(24, 324, 340), (1347672, 2021796, 2920244), (588256512, 882385056, 1274556064)]),
-        ("gdwi", 7, [(24, 324, 340), (1347672, 2021796, 2920244), (588256512, 882385056, 1274556064)]),
-        ("mlri", 27, [(240, 2460, 2476), (13476720, 7863740, 8762188), (5882565120, 3431498640, 3823669648)]),
-        ("ri", 28, [(240, 8596, 8612), (13476720, 7420660, 8319108), (5882565120, 3235419280, 3627590288)]),
+        ("dmod", 9, [(28, 328, 344), (1572284, 2246408, 3144856), (686299264, 980427808, 1372598816)]),
+        ("dwi", 6, [(24, 328, 344), (1347672, 2246408, 3144856), (588256512, 980427808, 1372598816)]),
+        ("gdwi", 7, [(24, 328, 344), (1347672, 2246408, 3144856), (588256512, 980427808, 1372598816)]),
+        ("mlri", 27, [(240, 2464, 2480), (13476720, 8088352, 8986800), (5882565120, 3529541392, 3921712400)]),
+        ("ri", 28, [(240, 8600, 8616), (13476720, 7645272, 8543720), (5882565120, 3333462032, 3725633040)]),
     ];
     for (name, halo, bytes) in expected {
         let algorithm = vkraw_core::algorithms::lookup(name).unwrap();
@@ -554,7 +555,7 @@ fn ri_24mp_admission_fits_explicit_vulkan_but_preserves_auto_fallback_budget() {
     };
     let limit = vkraw_core::memory::FALLBACK_BYTES;
     let explicit = estimate(size, 38_723_482, false);
-    assert_eq!(explicit, 3_635_978_896);
+    assert_eq!(explicit, 3_734_021_648);
     assert!(explicit <= limit);
     let auto = estimate(size, 38_723_482, true);
     assert_eq!(auto, 5_890_953_728);

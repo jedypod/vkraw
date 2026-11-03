@@ -146,9 +146,24 @@ impl Pipelines {
     }
 }
 
+/// The arrays of `system` a solve uploads, in the order of their
+/// destinations in [`VulkanBackend::execute_laplacian`].
+fn uploads(system: &Hierarchy) -> [&[u8]; 9] {
+    [
+        bytemuck::cast_slice(&system.diagonal),
+        bytemuck::cast_slice(&system.inverse),
+        bytemuck::cast_slice(&system.column),
+        bytemuck::cast_slice(&system.weight),
+        bytemuck::cast_slice(&system.column_hi),
+        bytemuck::cast_slice(&system.weight_hi),
+        bytemuck::cast_slice(&system.children),
+        bytemuck::cast_slice(&system.rhs),
+        bytemuck::cast_slice(&system.start),
+    ]
+}
 /// Every buffer one solve of `system` takes, in [`Pool`]'s order, with its
 /// level parameters `params_stride` bytes apart.
-fn footprint(system: &Hierarchy, params_stride: u64) -> Footprint<11> {
+fn footprint(system: &Hierarchy, params_stride: u64) -> Footprint<12> {
     use wgpu::BufferUsages as U;
     let rows = system.rows() as u64;
     let n = system.rhs.len() as u64;
@@ -201,6 +216,14 @@ fn footprint(system: &Hierarchy, params_stride: u64) -> Footprint<11> {
             U::UNIFORM | U::COPY_DST,
         ),
         request("laplacian download", n * 4, U::COPY_DST | U::MAP_READ),
+        request(
+            "laplacian staging",
+            uploads(system)
+                .into_iter()
+                .map(|write| write.len() as u64)
+                .sum(),
+            crate::staging::USAGE,
+        ),
     ])
 }
 /// The owner of the solve's leases.
@@ -218,12 +241,13 @@ struct Pool {
     status: wgpu::Buffer,
     params: wgpu::Buffer,
     readback: wgpu::Buffer,
+    staging: wgpu::Buffer,
 }
 impl Pool {
     fn take(
         arena: &mut arena::Arena<wgpu::Device>,
         lease: &mut Lease<wgpu::Buffer>,
-        footprint: &Footprint<11>,
+        footprint: &Footprint<12>,
     ) -> Self {
         let [
             scalars,
@@ -237,6 +261,7 @@ impl Pool {
             status,
             params,
             readback,
+            staging,
         ] = footprint
             .requests
             .map(|request| arena.buffer(lease, request.label, request.bytes, request.usage));
@@ -252,6 +277,7 @@ impl Pool {
             status,
             params,
             readback,
+            staging,
         }
     }
 }
@@ -344,25 +370,30 @@ impl super::VulkanBackend {
                 self.queue.write_buffer(buffer, offset, data);
             }
         };
-        write(&pool.scalars, 0, bytemuck::cast_slice(&system.diagonal));
-        write(
-            &pool.scalars,
-            total as u64 * 4,
-            bytemuck::cast_slice(&system.inverse),
-        );
-        write(&pool.column, 0, bytemuck::cast_slice(&system.column));
-        write(&pool.weight, 0, bytemuck::cast_slice(&system.weight));
-        write(&pool.column_hi, 0, bytemuck::cast_slice(&system.column_hi));
-        write(&pool.weight_hi, 0, bytemuck::cast_slice(&system.weight_hi));
-        write(&pool.children, 0, bytemuck::cast_slice(&system.children));
+        let row = total as u64 * 4;
         // The right-hand side is uploaded, and x when the system has a per-row
         // start; `init` seeds x (unless uploaded), best and p.
-        write(&pool.state, 0, bytemuck::cast_slice(&system.rhs));
-        write(
-            &pool.state,
-            total as u64 * 4,
-            bytemuck::cast_slice(&system.start),
-        );
+        let destinations = [
+            (&pool.scalars, 0),
+            (&pool.scalars, row),
+            (&pool.column, 0),
+            (&pool.weight, 0),
+            (&pool.column_hi, 0),
+            (&pool.weight_hi, 0),
+            (&pool.children, 0),
+            (&pool.state, 0),
+            (&pool.state, row),
+        ];
+        let writes: Vec<_> = destinations
+            .into_iter()
+            .zip(uploads(system))
+            .map(|((buffer, offset), data)| crate::staging::Write {
+                buffer,
+                offset,
+                data,
+            })
+            .collect();
+        self.upload(&pool.staging, &writes)?;
         let status = Status {
             tolerance: budget.tolerance * system.scale,
             initial: system.initial,

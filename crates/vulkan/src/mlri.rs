@@ -68,12 +68,12 @@ impl MlriPipelines {
         let size = input.size();
         let width = size.width as u32;
         let height = size.height as u32;
-        let mosaic = backend.workspace_upload(
+        let mosaic = backend.upload_plane(
             state,
             "MLRI Bayer",
             bytemuck::cast_slice(input.samples()),
             wgpu::BufferUsages::STORAGE,
-        );
+        )?;
         let buffer = |multiple| {
             backend.workspace_buffer(
                 state,

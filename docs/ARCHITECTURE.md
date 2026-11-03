@@ -386,6 +386,14 @@ that is at least the request and at most twice it, or allocates a new one.
   again. Discarding the arena (a memory
   retry, `release_workspace`) frees every free block, and a lease opened
   before then is dropped when it returns.
+- **Staging.** A whole plane — the demosaic input, the axial CA mosaic,
+  the arrays of a highlight solve — reaches the GPU through a staging
+  block of the uploading operation's own lease, declared with its other
+  buffers: mapped for writing, filled by a parallel chunked copy, unmapped
+  and copied on the GPU. The lease returns only after its last submission,
+  so a reused block is idle. `queue.write_buffer`, which wgpu backs with a
+  fresh staging buffer per call, is about six times slower for a 24 MP
+  plane (`examples/bus.rs`); small uniforms keep it.
 - **Declared versus used.** On return the arena records what each owner
   declared and requested. Requesting more than declared fails the Vulkan
   crate's GPU tests and prints a warning in profiled runs; using less than

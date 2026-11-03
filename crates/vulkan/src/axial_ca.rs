@@ -545,9 +545,9 @@ impl Sizes {
 }
 
 /// What a call takes for a frame of `size`, its parameter slots `stride`
-/// bytes apart: the mosaic, the planes, the parameters, the mosaic's download
-/// and the noise subsample, in [`Pool`]'s order.
-pub(crate) fn footprint(size: Size, stride: u64) -> Footprint<6> {
+/// bytes apart: the mosaic, the planes, the parameters, the mosaic's download,
+/// the noise subsample and the mosaic's staging, in [`Pool`]'s order.
+pub(crate) fn footprint(size: Size, stride: u64) -> Footprint<7> {
     use wgpu::BufferUsages as U;
     let sizes = Sizes::new(size, stride);
     let working = U::STORAGE | U::COPY_SRC | U::COPY_DST;
@@ -568,6 +568,7 @@ pub(crate) fn footprint(size: Size, stride: u64) -> Footprint<6> {
             (sizes.subsample * 4).max(4),
             download,
         ),
+        request("axial CA staging", sizes.mosaic(), crate::staging::USAGE),
     ])
 }
 
@@ -585,6 +586,7 @@ pub(crate) struct Pool {
     params: wgpu::Buffer,
     pub download: wgpu::Buffer,
     pub subsample: wgpu::Buffer,
+    staging: wgpu::Buffer,
     bindings: wgpu::BindGroup,
 }
 impl Pool {
@@ -597,9 +599,10 @@ impl Pool {
         size: Size,
         stride: u64,
     ) -> Self {
-        let [mosaic, scalars, lanes, params, download, subsample] = footprint(size, stride)
-            .requests
-            .map(|request| arena.buffer(lease, request.label, request.bytes, request.usage));
+        let [mosaic, scalars, lanes, params, download, subsample, staging] =
+            footprint(size, stride)
+                .requests
+                .map(|request| arena.buffer(lease, request.label, request.bytes, request.usage));
         let bindings = lease.group(
             device,
             &pipelines.layout,
@@ -623,6 +626,7 @@ impl Pool {
             params,
             download,
             subsample,
+            staging,
             bindings,
         }
     }
@@ -715,7 +719,7 @@ impl super::VulkanBackend {
 
 /// The adapter's limits the planes must fit: one binding of each storage
 /// buffer, and the dispatch of the grid.
-fn within_limits(footprint: &Footprint<6>, size: Size, limits: &wgpu::Limits) -> bool {
+fn within_limits(footprint: &Footprint<7>, size: Size, limits: &wgpu::Limits) -> bool {
     let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
     let tiles = u64::from(limits.max_compute_workgroups_per_dimension);
     footprint
@@ -827,8 +831,14 @@ impl super::VulkanBackend {
         settings: &Settings,
     ) -> Result<Plane> {
         let size = mosaic.size();
-        self.queue
-            .write_buffer(&pool.mosaic, 0, bytemuck::cast_slice(mosaic.samples()));
+        self.upload(
+            &pool.staging,
+            &[crate::staging::Write {
+                buffer: &pool.mosaic,
+                offset: 0,
+                data: bytemuck::cast_slice(mosaic.samples()),
+            }],
+        )?;
         let program = || Program::new(pool.sizes.plane as usize);
         let radius = settings.radius / 2.;
         let mut slot = 0;

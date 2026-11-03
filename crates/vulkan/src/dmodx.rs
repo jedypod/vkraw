@@ -86,13 +86,13 @@ impl Pipelines {
         let (pw, ph) = ((size.width + border) as u32, (size.height + border) as u32);
         let plane = Self::plane_bytes(size).ok_or_else(|| anyhow::anyhow!("GPU size overflow"))?;
         let allocating = backend.profile_allocation_started();
-        let raw = backend.workspace_upload(
+        let raw = backend.upload_plane(
             state,
             "X-Trans",
             bytemuck::cast_slice(input.samples()),
             // Blue is read back from it.
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        );
+        )?;
         let table = backend.workspace_upload(
             state,
             "DMODX tables",

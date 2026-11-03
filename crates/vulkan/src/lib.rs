@@ -14,6 +14,7 @@ mod profile;
 mod readback;
 mod residual;
 mod shader;
+mod staging;
 mod transfer;
 use anyhow::{Context, Result, ensure};
 pub use auto::AutoBackend;
@@ -367,6 +368,36 @@ impl VulkanBackend {
         self.queue.write_buffer(&buffer, 0, data);
         buffer
     }
+    /// A buffer of the recording frame's lease holding the plane `data`,
+    /// uploaded through a staging block of the same lease.
+    fn upload_plane(
+        &self,
+        state: &State,
+        label: &'static str,
+        data: &[u8],
+        usage: wgpu::BufferUsages,
+    ) -> Result<wgpu::Buffer> {
+        let start = Instant::now();
+        let bytes = data.len() as u64;
+        let buffer =
+            self.workspace_buffer(state, label, bytes, usage | wgpu::BufferUsages::COPY_DST);
+        let staging = self.workspace_buffer(state, "staging", bytes, staging::USAGE);
+        self.upload(
+            &staging,
+            &[staging::Write {
+                buffer: &buffer,
+                offset: 0,
+                data,
+            }],
+        )?;
+        if self.profiling
+            && let Some(frame) = self.profile().as_mut()
+        {
+            frame.profile.upload_ms += start.elapsed().as_secs_f64() * 1000.;
+            frame.profile.upload_bytes += data.len();
+        }
+        Ok(buffer)
+    }
     /// A bind group of the recording frame's lease, binding `i` to
     /// `bindings[i]`.
     fn workspace_group(
@@ -580,12 +611,12 @@ impl VulkanBackend {
                     .get_or_init(|| residual::ResidualPipelines::new(&self.device))
                     .execute(state, self, input, bytes, tail);
             }
-            let input_buffer = self.workspace_upload(
+            let input_buffer = self.upload_plane(
                 state,
                 "Bayer",
                 bytemuck::cast_slice(input.samples()),
                 wgpu::BufferUsages::STORAGE,
-            );
+            )?;
             let planes: [wgpu::Buffer; 5] = std::array::from_fn(|_| {
                 self.workspace_buffer(
                     state,
@@ -1330,9 +1361,17 @@ fn device_working_bytes(
     } else {
         0
     };
+    // The input plane is uploaded through a staging block of its own size.
+    let staged = size
+        .pixels()
+        .checked_mul(4)
+        .context("GPU workspace overflow")?;
     layout
         .bytes(size)
-        .and_then(|n| n.checked_add(PARAMETER_BYTES + profile_bytes))
+        .and_then(|n| {
+            n.checked_add(staged)?
+                .checked_add(PARAMETER_BYTES + profile_bytes)
+        })
         .context("GPU workspace overflow")
 }
 /// Lock `mutex`, recovering from a panicked holder: every value guarded in

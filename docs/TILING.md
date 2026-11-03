@@ -68,7 +68,9 @@ and its device layout (storage per pixel including the readback, fixed bytes,
 padded buffers and shader set). Admission, tile planning and GPU workspace are
 derived from it, and a test checks this table against the descriptors. The
 lowpass/sharpen post-filter (on by default) wraps the algorithm and adds 4 to its
-halo and 4 B/px to both working sets. DMOD's X-Trans form also pads its
+halo and 4 B/px to both working sets. The Vulkan backend adds 4 B/px to the
+GPU figure for the staging block its input plane is uploaded through. DMOD's
+X-Trans form also pads its
 24 B/px of planes by 12. An algorithm without
 a proven halo declares none and remains untiled. Selections and blending are
 per-pixel rather than whole-image reductions. Do not assume a single-pass window
