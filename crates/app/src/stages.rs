@@ -56,7 +56,7 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         // A level-1 CFA export decodes raw codes; orientation applies at decode.
         "mode" | "ignore-orientation" => Stage::Decode,
         // Repair is bounded by the crop's area. Lateral CA is measured on
-        // the repaired mosaic here, though applied at the end of the
+        // the repaired mosaic here, though applied at the start of the
         // highlight stage; a preview records its clip's solve revision as
         // lateral-ca-solve.
         "hot-pixels"
@@ -66,13 +66,13 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         | "lateral-ca-model"
         | "lateral-ca-solve" => Stage::Sensor,
         // Reconstruction solves on the backend; clip normalization reads the
-        // analysis.
-        "highlight" | "backend" | "cfa-clip-normalize" => Stage::Solve,
+        // analysis. The axial CA pass corrects a Bayer mosaic at the start
+        // of the highlight stage, before the solve (X-Trans frames run it
+        // after the demosaic, which this earlier stage also covers).
+        "highlight" | "backend" | "cfa-clip-normalize" | "axial-ca" => Stage::Solve,
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
-        // The axial CA pass runs on the reconstructed, lateral-corrected
-        // mosaic at the start of the demosaic stage.
-        "algorithm" | "demosaic-transfer" | "cfa-layout" | "axial-ca" => Stage::Demosaic,
+        "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
         "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
         _ => return None,
     })
@@ -273,6 +273,11 @@ mod tests {
         });
         assert_eq!(neutralize.solved, before.solved);
         assert_ne!(neutralize.highlighted, before.highlighted);
+        // The axial pass corrects the mosaic at the start of the highlight
+        // stage, so a stored solve carries it: an axial edit redoes the solve.
+        let axial = keys(&|s| s.axial_ca = true);
+        assert_eq!(axial.sensor, before.sensor);
+        assert_ne!(axial.solved, before.solved);
         let algorithm = keys(&|s| s.algorithm = "dwi".into());
         assert_eq!(algorithm.highlighted, before.highlighted);
         assert_ne!(algorithm.demosaiced, before.demosaiced);
