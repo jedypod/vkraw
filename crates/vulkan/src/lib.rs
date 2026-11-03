@@ -109,6 +109,9 @@ pub(crate) struct DeviceState {
     /// The lease of the frame being recorded, which the workspace helpers
     /// take buffers through. Its download keeps it until the copy ends.
     pub frame: Option<arena::Lease<wgpu::Buffer>>,
+    /// The parked block the recording frame claimed and left as it found
+    /// it, to park again under its tag when the frame's lease returns.
+    pub repark: Option<(wgpu::Buffer, arena::Tag)>,
 }
 /// The device state as seen by the holder of the device lock: kernels share
 /// it through closures and each helper borrows it only for its own call.
@@ -118,6 +121,7 @@ impl DeviceState {
         Self {
             arena: arena::Arena::new(device),
             frame: None,
+            repark: None,
         }
     }
     fn retained(&self) -> usize {
@@ -358,7 +362,7 @@ impl VulkanBackend {
         usage: wgpu::BufferUsages,
     ) -> wgpu::Buffer {
         let mut held = state.borrow_mut();
-        let DeviceState { arena, frame } = &mut *held;
+        let DeviceState { arena, frame, .. } = &mut *held;
         // Invariant: the workspace helpers run only inside `execute`, which
         // opens the frame's lease before recording, or inside a test frame
         // (`open_test_frame`).
@@ -592,6 +596,7 @@ impl VulkanBackend {
                 Some(_) => bytes.checked_add(lateral_ca::mosaic_device_bytes(size)?),
                 None => Some(bytes),
             })
+            .and_then(|bytes| bytes.checked_add(resident::patch_bytes(resident, size.pixels())))
             .context("GPU workspace overflow")?;
         let lease = self.open_lease(state, DEMOSAIC, required as u64)?;
         state.borrow_mut().frame = Some(lease);
@@ -740,6 +745,7 @@ impl VulkanBackend {
             None => operation,
         };
         let lease = state.borrow_mut().frame.take();
+        let repark = state.borrow_mut().repark.take();
         let (readback, lease) = match (submitted, lease) {
             (Ok(readback), Some(lease)) => (readback, lease),
             (submitted, lease) => {
@@ -770,7 +776,13 @@ impl VulkanBackend {
         let state: &State = &guard;
         // A lease opened before a discard is dropped on return.
         if keeps_buffers(&output) {
-            self.restore_lease(state, lease, None);
+            // A complete develop leaves a claimed parked block as it found
+            // it: park it again for the next develop of the same frame.
+            let park = repark
+                .as_ref()
+                .filter(|_| output.is_ok())
+                .map(|(buffer, tag)| (buffer, *tag));
+            self.restore_lease(state, lease, park);
             self.publish(state);
         } else {
             drop(lease);

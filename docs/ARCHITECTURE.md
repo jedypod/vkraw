@@ -401,8 +401,15 @@ that is at least the request and at most twice it, or allocates a new one.
   pass reaches the token: the highlight method's repairs and the mirrored
   border record their sites, and any other write bumps its revision. The
   demosaic then *claims* the tagged block into its own lease instead of
-  uploading the plane, and scatters the recorded sites' current values into
-  it (one small staged upload and one dispatch). A parked block is free
+  uploading the plane, copies it into a working plane (the demosaic
+  transforms its input in place) and scatters the recorded sites' current
+  values into the copy (one small staged upload and one dispatch). The
+  claimed block still holds the axial pass's mosaic, so it is parked again
+  under the same tag when the frame's lease returns: every develop of the
+  same frame, such as a preview edit resumed from the cache, claims it and
+  sends its own patch, which a white balance edit changes through RHI's
+  finish. The patch's bytes are added to the frame's lease when it opens;
+  the working plane takes the place of the upload's staging block. A parked block is free
   memory like any other: when reuse or eviction takes it, or the token's
   revision moved, or the patch would cost more than a quarter of the
   plane's sites, the demosaic uploads the plane as before. Reuse takes an

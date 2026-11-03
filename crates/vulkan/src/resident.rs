@@ -47,6 +47,20 @@ impl Pipelines {
 
 const WORKGROUP: u32 = 256;
 
+/// The patch of `resident` when it may be claimed for a plane of `pixels`:
+/// no unrecorded write since the park, and at most a quarter of the sites.
+fn claimable_patch(resident: &Resident, pixels: usize) -> Option<&[u32]> {
+    resident.patch().filter(|patch| patch.len() * 4 <= pixels)
+}
+
+/// The bytes a claim's patch adds to the frame's declaration: its sites
+/// and values, staged and on the GPU, 16 per site.
+pub(crate) fn patch_bytes(resident: Option<&Resident>, pixels: usize) -> usize {
+    resident
+        .and_then(|resident| claimable_patch(resident, pixels))
+        .map_or(0, |patch| patch.len() * 16)
+}
+
 /// The bits of `samples` at `sites`, and how many: the patch the host
 /// rewrote, checked against the plane before the GPU sees it.
 fn patch_values(samples: &[f32], sites: &[u32]) -> Result<(Vec<u32>, u32)> {
@@ -60,10 +74,13 @@ fn patch_values(samples: &[f32], sites: &[u32]) -> Result<(Vec<u32>, u32)> {
 }
 
 impl super::VulkanBackend {
-    /// The frame's input plane in the recording frame's lease: the parked
-    /// mosaic `resident` names, patched, when it is still there and its
-    /// patch costs at most the staged upload it replaces; else `samples`
-    /// uploaded.
+    /// The frame's input plane in the recording frame's lease. When
+    /// `resident` names a parked block that is still there and its patch is
+    /// at most a quarter of the plane's sites, that block is claimed, copied
+    /// into a working plane and the patch scattered into the copy: the
+    /// demosaic transforms its input in place, and the claimed block, left
+    /// as it was parked, is parked again when the frame's lease returns.
+    /// Otherwise `samples` are uploaded.
     pub(crate) fn input_plane(
         &self,
         state: &State,
@@ -73,30 +90,48 @@ impl super::VulkanBackend {
         resident: Option<&Resident>,
     ) -> Result<wgpu::Buffer> {
         let bytes = (samples.len() * 4) as u64;
-        // The patch's sites and values, staged and on the GPU, take 16
-        // bytes per site: within the staging block the frame declares.
         if let Some(resident) = resident
-            && let Some(patch) = resident.patch()
-            && patch.len() * 4 <= samples.len()
+            && let Some(patch) = claimable_patch(resident, samples.len())
         {
+            let tag = tag(resident.frame(), bytes);
             let claimed = {
                 let mut held = state.borrow_mut();
-                let crate::DeviceState { arena, frame } = &mut *held;
+                let crate::DeviceState { arena, frame, .. } = &mut *held;
                 // Invariant: as for `workspace_buffer`.
                 let lease = frame.as_mut().expect("no frame lease is open");
-                arena.claim(lease, tag(resident.frame(), bytes), usage)
+                arena.claim(lease, tag, usage | wgpu::BufferUsages::COPY_SRC)
             };
-            if let Some(mosaic) = claimed {
-                match patch_values(samples, patch) {
-                    Ok((values, count)) => self.patch(state, &mosaic, patch, &values, count)?,
+            if let Some(parked) = claimed {
+                return match patch_values(samples, patch) {
+                    Ok((values, count)) => {
+                        // The working plane takes the place of the upload's
+                        // staging block in the frame's declaration.
+                        let input = self.workspace_buffer(
+                            state,
+                            label,
+                            bytes,
+                            usage | wgpu::BufferUsages::COPY_DST,
+                        );
+                        let mut encoder =
+                            self.device
+                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("resident copy"),
+                                });
+                        encoder.copy_buffer_to_buffer(&parked, 0, &input, 0, bytes);
+                        self.queue.submit([encoder.finish()]);
+                        self.patch(state, &input, patch, &values, count)?;
+                        state.borrow_mut().repark = Some((parked, tag));
+                        Ok(input)
+                    }
                     // A patch the plane cannot take is the token's fault, not
-                    // the GPU's: overwrite the claimed block with the plane.
+                    // the GPU's: overwrite the claimed block with the plane,
+                    // which then no longer holds what was parked.
                     Err(error) => {
                         eprintln!("warning: {error:#}; uploading the plane instead");
-                        self.upload_into(state, &mosaic, bytemuck::cast_slice(samples))?;
+                        self.upload_into(state, &parked, bytemuck::cast_slice(samples))?;
+                        Ok(parked)
                     }
-                }
-                return Ok(mosaic);
+                };
             }
         }
         self.upload_plane(state, label, bytemuck::cast_slice(samples), usage)
@@ -271,20 +306,50 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_mosaic_is_claimed_once_and_develops_as_its_upload() {
+    fn every_develop_of_a_parked_mosaic_claims_it_until_it_is_evicted() {
         let Some(gpu) = gpu() else { return };
         let (corrected, resident) = park(&gpu, &mosaic(Size::new(192, 144).unwrap()));
         let corrected = cfa(corrected);
-        let (claimed, claims, uploads) = develop(&gpu, &corrected, Some(&resident));
-        assert_eq!((claims, uploads), (1, 0));
         let (uploaded, claims, uploads) = develop(&gpu, &corrected, None);
         assert_eq!((claims, uploads), (0, 1));
-        assert!(
-            claimed == uploaded,
-            "the claimed mosaic develops differently"
-        );
-        // The claim took the block: the token claims nothing more.
-        assert_eq!(develop(&gpu, &corrected, Some(&resident)).1, 0);
+        for _ in 0..3 {
+            let (claimed, claims, uploads) = develop(&gpu, &corrected, Some(&resident));
+            assert_eq!((claims, uploads), (1, 0));
+            assert!(
+                claimed == uploaded,
+                "the claimed mosaic develops differently"
+            );
+        }
+        // Evicted between develops, the copy is gone: the next upload.
+        gpu.release_workspace();
+        let (developed, claims, uploads) = develop(&gpu, &corrected, Some(&resident));
+        assert_eq!((claims, uploads), (0, 1));
+        assert!(developed == uploaded);
+    }
+
+    /// The parked block keeps the axial pass's mosaic, so each develop
+    /// patches its own copy: frames that rewrote the same sites with
+    /// different values, as RHI's finish does under another white balance,
+    /// each develop what their upload develops, in either order.
+    #[test]
+    fn frames_with_different_values_at_the_patched_sites_each_develop_their_own() {
+        let Some(gpu) = gpu() else { return };
+        let (corrected, mut resident) = park(&gpu, &mosaic(Size::new(192, 144).unwrap()));
+        let sites: Vec<usize> = (0..corrected.size().pixels()).step_by(41).collect();
+        resident.record(sites.iter().copied());
+        let rewritten = |scale: f32| {
+            let mut plane = corrected.clone();
+            for &site in &sites {
+                plane.data_mut()[site] *= scale;
+            }
+            cfa(plane)
+        };
+        let frames = [rewritten(1.5), rewritten(0.7), rewritten(1.5)];
+        for frame in &frames {
+            let (patched, claims, uploads) = develop(&gpu, frame, Some(&resident));
+            assert_eq!((claims, uploads), (1, 0));
+            assert!(patched == develop(&gpu, frame, None).0);
+        }
     }
 
     #[test]
