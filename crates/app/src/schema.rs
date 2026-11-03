@@ -1326,8 +1326,9 @@ impl<'a> Owned<'a> {
     }
 }
 
-/// Every setting: the fixed ones in table order, then each registered
-/// algorithm's and highlight method's own settings.
+/// Every setting: the fixed ones in table order, with each registered
+/// algorithm's settings before the post-filter (lowpass, sharpen) that runs
+/// after demosaicing, then each highlight method's own settings.
 pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
     let defaults = Settings::default();
     let mut list: Vec<_> = FIELDS
@@ -1364,6 +1365,12 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
                 setting,
                 Group::Demosaic,
             ));
+        }
+    }
+    for id in ["lowpass", "sharpen"] {
+        if let Some(index) = list.iter().position(|d| d.id == id) {
+            let descriptor = list.remove(index);
+            list.push(descriptor);
         }
     }
     for method in registries.highlights {
