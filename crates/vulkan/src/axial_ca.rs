@@ -799,7 +799,10 @@ impl super::VulkanBackend {
         };
         let validation = pollster::block_on(self.device.pop_error_scope());
         let allocation = pollster::block_on(self.device.pop_error_scope());
-        if allocation.is_some() || validation.is_some() {
+        // A failed run may leave a download buffer mapped or map-pending,
+        // which the next frame's copy into it would trip over: keep the pool
+        // only after a complete run.
+        if allocation.is_some() || validation.is_some() || execution.is_err() {
             pool = None;
         }
         state.borrow_mut().axial_ca = pool;
