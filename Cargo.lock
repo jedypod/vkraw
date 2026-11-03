@@ -4233,6 +4233,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "exr",
+ "mimalloc",
  "mlvio",
  "oxideav-core",
  "oxideav-prores",

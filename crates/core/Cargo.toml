@@ -21,6 +21,11 @@ mlvio.workspace = true
 
 [dev-dependencies]
 peak_alloc.workspace = true
+mimalloc.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "axial_ca"
+harness = false
