@@ -232,10 +232,23 @@ fn box_lanes<const C: usize>(
     r: usize,
     fill: impl Fn(usize, &mut [[f32; C]]) + Sync,
 ) -> Vec<[f32; C]> {
+    let mut out = Vec::new();
+    box_lanes_into(g, r, fill, &mut Vec::new(), &mut out);
+    out
+}
+/// [`box_lanes`] into `out`, with `tmp` for the horizontal pass: both are
+/// resized to the grid, so buffers passed again are reused.
+fn box_lanes_into<const C: usize>(
+    g: Grid,
+    r: usize,
+    fill: impl Fn(usize, &mut [[f32; C]]) + Sync,
+    tmp: &mut Vec<[f32; C]>,
+    out: &mut Vec<[f32; C]>,
+) {
     let (w, h, r) = (g.w, g.h, r as isize);
     let inv = 1. / (2 * r + 1) as f64;
     // Horizontal pass.
-    let mut tmp = vec![[0f32; C]; g.n()];
+    tmp.resize(g.n(), [0.; C]);
     tmp.par_chunks_mut(w).enumerate().for_each_init(
         || vec![[0f32; C]; w],
         |row, (y, dst)| {
@@ -267,7 +280,7 @@ fn box_lanes<const C: usize>(
         let y = y.clamp(0, h as isize - 1) as usize;
         &tmp[y * wc..(y + 1) * wc]
     };
-    let mut out = vec![[0f32; C]; g.n()];
+    out.resize(g.n(), [0.; C]);
     out.as_flattened_mut()
         .par_chunks_mut(wc * BAND)
         .enumerate()
@@ -288,7 +301,6 @@ fn box_lanes<const C: usize>(
                 }
             }
         });
-    out
 }
 /// A fill for [`box_lanes`] that copies rows of interleaved planes.
 fn rows<const C: usize>(src: &[[f32; C]], w: usize) -> impl Fn(usize, &mut [[f32; C]]) + Sync {
@@ -309,9 +321,11 @@ fn blur<const C: usize>(
     fill: impl Fn(usize, &mut [[f32; C]]) + Sync,
 ) -> Vec<[f32; C]> {
     let r = box_radius(sigma);
-    let a = box_lanes(g, r, fill);
-    let b = box_lanes(g, r, rows(&a, g.w));
-    box_lanes(g, r, rows(&b, g.w))
+    let (mut tmp, mut a, mut b) = (Vec::new(), Vec::new(), Vec::new());
+    box_lanes_into(g, r, fill, &mut tmp, &mut a);
+    box_lanes_into(g, r, rows(&a, g.w), &mut tmp, &mut b);
+    box_lanes_into(g, r, rows(&b, g.w), &mut tmp, &mut a);
+    a
 }
 
 /// Standard deviation that unit white noise shows in the window-variance
@@ -843,12 +857,13 @@ pub fn correct(
     let logs: [Vec<f32>; 3] = std::array::from_fn(|k| map(&planes[k], toe_log));
     let noise: [f32; 3] = std::array::from_fn(|k| noise_level(&logs[k], g));
     if settings.mode.transfer() {
+        // Green is never rewritten, so each channel reads its own plane and
+        // green as they were at the start of the stage without a copy.
         for &stage in settings.stages() {
-            let src = planes.clone();
             for k in [0, 2] {
                 planes[k] = transfer(
-                    &src[k],
-                    &src[1],
+                    &planes[k],
+                    &planes[1],
                     g,
                     settings.radius * stage,
                     noise[1],
@@ -860,11 +875,10 @@ pub fn correct(
         }
     }
     if settings.mode.spill() {
-        let src = planes.clone();
         for k in [0, 2] {
             planes[k] = spill(
-                &src[k],
-                &src[1],
+                &planes[k],
+                &planes[1],
                 g,
                 settings.radius,
                 Some(&clipped[k]),
