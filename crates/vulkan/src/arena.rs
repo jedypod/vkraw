@@ -11,6 +11,11 @@
 //! leased and free blocks and the declared bytes fit the limit. An open
 //! lease is charged its declared bytes from the start, or its blocks once
 //! they exceed them, so a second lease is admitted against both.
+//!
+//! A lease can also be parked: restored with one of its blocks tagged, so a
+//! later operation can claim that block with its contents instead of
+//! uploading them again. A tagged block is free like any other: reuse or
+//! eviction takes it, and the claim then finds nothing.
 use crate::memory::AdmissionError;
 use std::{
     collections::HashMap,
@@ -23,7 +28,7 @@ use wgpu::BufferUsages;
 
 /// Creates the arena's buffers: the GPU, or a mock in tests.
 pub(crate) trait Allocate {
-    type Buffer: Clone;
+    type Buffer: Clone + PartialEq;
     fn allocate(&self, label: &str, bytes: u64, usage: BufferUsages) -> Self::Buffer;
 }
 impl Allocate for wgpu::Device {
@@ -62,11 +67,30 @@ impl<const N: usize> Footprint<N> {
     }
 }
 
+/// What a parked block holds.
+// The axial CA pass parks and the demosaic claims from the next commit on.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// The axial CA pass's corrected mosaic.
+    AxialMosaic,
+}
+/// The name of a parked block's contents: whose frame, after which stage,
+/// and how many bytes of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tag {
+    pub frame: u64,
+    pub stage: Stage,
+    pub bytes: u64,
+}
+
 struct Block<B> {
     buffer: B,
     bytes: u64,
     usage: BufferUsages,
     owner: &'static str,
+    /// Set while the block is free and holds what a parked lease left.
+    tag: Option<Tag>,
 }
 
 /// A bind group's layout and buffer bindings (buffer, offset, size).
@@ -90,6 +114,7 @@ pub(crate) struct Lease<B> {
     groups: HashMap<GroupKey, wgpu::BindGroup>,
     allocations: usize,
     reuses: usize,
+    claims: usize,
     /// The bytes this lease adds to the arena's leased total: its budget, or
     /// its blocks once they exceed it. They leave the total when the lease
     /// is restored or dropped.
@@ -102,6 +127,7 @@ pub(crate) struct Lease<B> {
 pub(crate) struct Counts {
     pub allocations: usize,
     pub reuses: usize,
+    pub claims: usize,
     pub held: usize,
 }
 impl<B> Lease<B> {
@@ -112,6 +138,7 @@ impl<B> Lease<B> {
         Counts {
             allocations: self.allocations,
             reuses: self.reuses,
+            claims: self.claims,
             held: self.held(),
         }
     }
@@ -246,12 +273,14 @@ impl<A: Allocate> Arena<A> {
             groups: HashMap::new(),
             allocations: 0,
             reuses: 0,
+            claims: 0,
             charged: demand,
             leased: self.leased.clone(),
         })
     }
     /// A buffer of at least `bytes` for `lease`: the smallest free block of
-    /// `usage` that is at most twice `bytes`, or a new one.
+    /// `usage` that is at most twice `bytes`, untagged before tagged, or a
+    /// new one. A reused block loses its tag.
     pub fn buffer(
         &mut self,
         lease: &mut Lease<A::Buffer>,
@@ -265,12 +294,13 @@ impl<A: Allocate> Arena<A> {
                 let block = &self.free[i];
                 block.usage == usage && (bytes..=bytes.saturating_mul(2)).contains(&block.bytes)
             })
-            .min_by_key(|&i| self.free[i].bytes);
+            .min_by_key(|&i| (self.free[i].bytes, self.free[i].tag.is_some()));
         let block = match fit {
             Some(i) => {
                 lease.reuses += 1;
                 Block {
                     owner: lease.owner,
+                    tag: None,
                     ..self.free.remove(i)
                 }
             }
@@ -285,6 +315,7 @@ impl<A: Allocate> Arena<A> {
                     bytes,
                     usage,
                     owner: lease.owner,
+                    tag: None,
                 }
             }
         };
@@ -298,7 +329,34 @@ impl<A: Allocate> Arena<A> {
     /// discarded since the lease was opened. Free blocks of the lease's owner
     /// that it outgrew are dropped. Returns what the lease declared and
     /// requested, which the arena also records for its owner.
-    pub fn restore(&mut self, mut lease: Lease<A::Buffer>) -> Mark {
+    pub fn restore(&mut self, lease: Lease<A::Buffer>) -> Mark {
+        self.release(lease, None)
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// [`Self::restore`], tagging the block of `buffer` with `tag` unless
+    /// the lease is dropped. A free block that held `tag` before loses it.
+    pub fn park(&mut self, lease: Lease<A::Buffer>, buffer: &A::Buffer, tag: Tag) -> Mark {
+        self.release(lease, Some((buffer, tag)))
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// The free block tagged `tag`, taken into `lease` with its contents
+    /// untouched since it was parked, or None when reuse, eviction or a
+    /// discard took it since.
+    pub fn claim(&mut self, lease: &mut Lease<A::Buffer>, tag: Tag) -> Option<A::Buffer> {
+        let i = self.free.iter().position(|block| block.tag == Some(tag))?;
+        let block = Block {
+            owner: lease.owner,
+            tag: None,
+            ..self.free.remove(i)
+        };
+        lease.requested += tag.bytes;
+        lease.claims += 1;
+        let buffer = block.buffer.clone();
+        lease.blocks.push(block);
+        lease.charge();
+        Some(buffer)
+    }
+    fn release(&mut self, mut lease: Lease<A::Buffer>, park: Option<(&A::Buffer, Tag)>) -> Mark {
         let mark = Mark {
             declared: lease.budget,
             used: lease.requested,
@@ -306,9 +364,19 @@ impl<A: Allocate> Arena<A> {
         self.marks.insert(lease.owner, mark);
         self.leased.fetch_sub(lease.charged, Ordering::Relaxed);
         lease.charged = 0;
-        let blocks = std::mem::take(&mut lease.blocks);
+        let mut blocks = std::mem::take(&mut lease.blocks);
         if lease.generation != self.generation {
             return mark;
+        }
+        if let Some((buffer, tag)) = park {
+            for block in &mut self.free {
+                if block.tag == Some(tag) {
+                    block.tag = None;
+                }
+            }
+            if let Some(block) = blocks.iter_mut().find(|block| block.buffer == *buffer) {
+                block.tag = Some(tag);
+            }
         }
         self.free.retain(|block| {
             block.owner != lease.owner
@@ -378,6 +446,11 @@ mod tests {
     /// A buffer: an id, live until its last clone drops.
     #[derive(Clone)]
     struct Buffer(Rc<Token>);
+    impl PartialEq for Buffer {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.id == other.0.id
+        }
+    }
     struct Token {
         id: u64,
         live: Live,
@@ -429,12 +502,14 @@ mod tests {
         }
     }
 
-    /// Random sequences of open, buffer, restore, drop (a failed run) and
-    /// discard, checked after every step against the blocks the test holds:
-    /// admission never exceeds the limit and evicts the longest released
-    /// first, every live buffer is one block exactly once, the leased total
-    /// is the leases' blocks, and no block of a failed or stale lease is
-    /// free again.
+    /// Random sequences of open, buffer, restore, drop (a failed run),
+    /// discard, park and claim, checked after every step against the blocks
+    /// the test holds: admission never exceeds the limit and evicts the
+    /// longest released first, every live buffer is one block exactly once,
+    /// the leased total is the leases' blocks, no block of a failed or stale
+    /// lease is free again, and the tagged free blocks are exactly the parked
+    /// blocks that stayed free since, so a claim returns the parked block
+    /// and a block reused, evicted or discarded since never claims.
     #[test]
     fn random_sequences_keep_the_arena_consistent() {
         const OWNERS: [&str; 3] = ["axial", "solve", "demosaic"];
@@ -444,9 +519,12 @@ mod tests {
             let (mut arena, live) = arena();
             let mut leases: Vec<Lease<Buffer>> = Vec::new();
             let mut dropped: HashSet<u64> = HashSet::new();
+            // Every tag parked, and the parked blocks still free since.
+            let mut tags: Vec<Tag> = Vec::new();
+            let mut parked: Vec<(Tag, u64)> = Vec::new();
             for step in 0..300 {
                 let context = format!("seed {seed} step {step}");
-                match rng.below(16) {
+                match rng.below(20) {
                     0..=2 => {
                         let owner = OWNERS[rng.below(3) as usize];
                         let budget = rng.below(96);
@@ -533,8 +611,54 @@ mod tests {
                         arena.discard();
                         assert!(arena.free.is_empty(), "{context}");
                     }
+                    16..=17 if leases.iter().any(|lease| !lease.blocks.is_empty()) => {
+                        let full: Vec<usize> = (0..leases.len())
+                            .filter(|&i| !leases[i].blocks.is_empty())
+                            .collect();
+                        let lease = leases.swap_remove(full[rng.below(full.len() as u64) as usize]);
+                        let block = &lease.blocks[rng.below(lease.blocks.len() as u64) as usize];
+                        let (buffer, picked) = (block.buffer.clone(), id(block));
+                        let tag = Tag {
+                            frame: tags.len() as u64,
+                            stage: Stage::AxialMosaic,
+                            bytes: block.bytes,
+                        };
+                        tags.push(tag);
+                        let ids: Vec<u64> = lease.blocks.iter().map(id).collect();
+                        if lease.generation == arena.generation {
+                            parked.push((tag, picked));
+                        } else {
+                            dropped.extend(ids);
+                        }
+                        arena.park(lease, &buffer, tag);
+                    }
+                    18..=19 if !tags.is_empty() && !leases.is_empty() => {
+                        let tag = tags[rng.below(tags.len() as u64) as usize];
+                        let at = rng.below(leases.len() as u64) as usize;
+                        let expected = parked
+                            .iter()
+                            .position(|&(parked, _)| parked == tag)
+                            .map(|i| parked.swap_remove(i).1);
+                        let claimed = arena.claim(&mut leases[at], tag).map(|b| b.0.id);
+                        assert_eq!(claimed, expected, "{context}");
+                        if let Some(claimed) = claimed {
+                            assert_eq!(id(leases[at].blocks.last().unwrap()), claimed);
+                        }
+                    }
                     _ => {}
                 }
+                // A parked block stays claimable only while it stays free.
+                let free_now = free_ids(&arena);
+                parked.retain(|(_, i)| free_now.contains(i));
+                let mut tagged: Vec<(Tag, u64)> = arena
+                    .free
+                    .iter()
+                    .filter_map(|b| b.tag.map(|tag| (tag, id(b))))
+                    .collect();
+                let mut model = parked.clone();
+                tagged.sort_by_key(|&(tag, _)| tag.frame);
+                model.sort_by_key(|&(tag, _)| tag.frame);
+                assert_eq!(tagged, model, "{context}: tagged blocks");
                 let free = free_ids(&arena);
                 let held: Vec<u64> = leases
                     .iter()
