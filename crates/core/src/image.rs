@@ -457,11 +457,11 @@ impl<D> CfaImage<D> {
     /// Replace every sample outside `active` by the same-colour reflection of
     /// an inside one ([`reflect_phase`]), so interpolation and filtering near
     /// the active area's edge never see the masked border. An active area
-    /// smaller than the pattern period is left alone. Returns whether any
-    /// sample was rewritten.
-    pub(crate) fn mirror_outside(&mut self, active: Rect) -> bool {
+    /// smaller than the pattern period is left alone. `wrote` receives the
+    /// index of every sample rewritten.
+    pub(crate) fn mirror_outside(&mut self, active: Rect, mut wrote: impl FnMut(usize)) {
         let Some([columns, rows]) = self.mirror_folds(active) else {
-            return false;
+            return;
         };
         let Size { width, height } = self.size();
         let (right, bottom) = (active.x + active.width, active.y + active.height);
@@ -470,28 +470,15 @@ impl<D> CfaImage<D> {
             let row = &mut data[y * width..(y + 1) * width];
             for x in (0..active.x).chain(right..width) {
                 row[x] = row[columns[x]];
+                wrote(y * width + x);
             }
         }
         // Whole rows copy from active rows, whose columns are now complete.
         for y in (0..active.y).chain(bottom..height) {
             let source = rows[y];
             data.copy_within(source * width..(source + 1) * width, y * width);
+            (y * width..(y + 1) * width).for_each(&mut wrote);
         }
-        true
-    }
-    /// The sample indices outside `active`: what [`Self::mirror_outside`]
-    /// rewrites.
-    pub(crate) fn outside(&self, active: Rect) -> impl Iterator<Item = usize> {
-        let Size { width, height } = self.size();
-        let (right, bottom) = (active.x + active.width, active.y + active.height);
-        (0..height).flat_map(move |y| {
-            let columns = if (active.y..bottom).contains(&y) {
-                (0..active.x).chain(right..width)
-            } else {
-                (0..width).chain(width..width)
-            };
-            columns.map(move |x| y * width + x)
-        })
     }
     /// The column inside `active` each column copies under
     /// [`Self::mirror_outside`], and the row each row copies, the same
@@ -783,7 +770,7 @@ mod tests {
             let period = pattern.period();
             let plane = Plane::from_fn(size, |x, y| (x + 100 * y) as f32);
             let mut image = CfaImage::<Linear>::new(plane, pattern).unwrap();
-            image.mirror_outside(active);
+            image.mirror_outside(active, |_| {});
             for y in 0..size.height {
                 for x in 0..size.width {
                     let v = image.samples()[y * size.width + x] as usize;

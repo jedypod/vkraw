@@ -681,11 +681,12 @@ fn apply_cfa(
 /// discarded, so keep it out of the interpolation. The GPU copy patches the
 /// rewritten sites.
 fn mirror_outside(frame: &mut RawFrame) {
-    if frame.mosaic.mirror_outside(frame.active_area)
-        && let Some(resident) = &mut frame.gpu_resident
-    {
-        resident.record(frame.mosaic.outside(frame.active_area));
-    }
+    let resident = &mut frame.gpu_resident;
+    frame.mosaic.mirror_outside(frame.active_area, |site| {
+        if let Some(resident) = resident {
+            resident.record([site]);
+        }
+    });
 }
 
 /// The first part of [`reconstruct_highlights`] on a preview, when the method

@@ -806,15 +806,17 @@ impl super::VulkanBackend {
         let frame = crate::resident::next_frame();
         // A failed run may leave a download buffer mapped or map-pending: its
         // lease is dropped rather than restored, unless the frame's data failed.
-        if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
-            // A complete run leaves the corrected mosaic in its block, which
-            // the frame's demosaic may claim.
-            let tag = crate::resident::tag(frame, size.pixels() as u64 * 4);
-            let park = execution.is_ok().then_some((&corrected, tag));
-            self.restore_lease(state, lease, park);
-        } else {
-            drop(lease);
-        }
+        let parked =
+            if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
+                // A complete run leaves the corrected mosaic in its block,
+                // which the frame's demosaic may claim.
+                let tag = crate::resident::tag(frame, size.pixels() as u64 * 4);
+                let park = execution.is_ok().then_some((&corrected, tag));
+                self.restore_lease(state, lease, park)
+            } else {
+                drop(lease);
+                false
+            };
         self.publish(state);
         if let Some(error) = allocation {
             return Err(error.into());
@@ -822,7 +824,8 @@ impl super::VulkanBackend {
         if let Some(error) = validation {
             return Err(error.into());
         }
-        execution.map(|plane| Some((plane, Some(Resident::new(frame)))))
+        let resident = parked.then(|| Resident::new(frame));
+        execution.map(|plane| Some((plane, resident)))
     }
 
     /// Upload the mosaic, correct red and blue each in at most two

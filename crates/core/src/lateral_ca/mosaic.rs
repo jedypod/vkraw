@@ -349,7 +349,7 @@ impl MosaicCorrection {
     pub fn apply(&self, mosaic: &mut CfaImage<Linear>) -> Result<()> {
         mosaic.plane = warp(mosaic, self.area, &self.solve, None)?;
         if self.mirrored {
-            mosaic.mirror_outside(self.area);
+            mosaic.mirror_outside(self.area, |_| {});
         }
         Ok(())
     }

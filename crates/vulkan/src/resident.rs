@@ -47,6 +47,18 @@ impl Pipelines {
 
 const WORKGROUP: u32 = 256;
 
+/// The bits of `samples` at `sites`, and how many: the patch the host
+/// rewrote, checked against the plane before the GPU sees it.
+fn patch_values(samples: &[f32], sites: &[u32]) -> Result<(Vec<u32>, u32)> {
+    let count = u32::try_from(sites.len()).context("GPU patch too large")?;
+    let values = sites
+        .par_iter()
+        .map(|&site| samples.get(site as usize).map(|v| v.to_bits()))
+        .collect::<Option<_>>()
+        .context("GPU patch site outside the mosaic")?;
+    Ok((values, count))
+}
+
 impl super::VulkanBackend {
     /// The frame's input plane in the recording frame's lease: the parked
     /// mosaic `resident` names, patched, when it is still there and its
@@ -75,30 +87,34 @@ impl super::VulkanBackend {
                 arena.claim(lease, tag(resident.frame(), bytes), usage)
             };
             if let Some(mosaic) = claimed {
-                self.patch(state, &mosaic, samples, patch)?;
+                match patch_values(samples, patch) {
+                    Ok((values, count)) => self.patch(state, &mosaic, patch, &values, count)?,
+                    // A patch the plane cannot take is the token's fault, not
+                    // the GPU's: overwrite the claimed block with the plane.
+                    Err(error) => {
+                        eprintln!("warning: {error:#}; uploading the plane instead");
+                        self.upload_into(state, &mosaic, bytemuck::cast_slice(samples))?;
+                    }
+                }
                 return Ok(mosaic);
             }
         }
         self.upload_plane(state, label, bytemuck::cast_slice(samples), usage)
     }
 
-    /// Write `samples` at `sites` into `mosaic`: one staged upload of the
-    /// sites and their values, and one dispatch.
+    /// Write `values` at `sites`, `count` of each, into `mosaic`: one staged
+    /// upload of both, and one dispatch.
     fn patch(
         &self,
         state: &State,
         mosaic: &wgpu::Buffer,
-        samples: &[f32],
         sites: &[u32],
+        values: &[u32],
+        count: u32,
     ) -> Result<()> {
-        if sites.is_empty() {
+        if count == 0 {
             return Ok(());
         }
-        let values: Vec<u32> = sites
-            .par_iter()
-            .map(|&site| samples.get(site as usize).map(|v| v.to_bits()))
-            .collect::<Option<_>>()
-            .context("GPU patch site outside the mosaic")?;
         let bytes = (sites.len() * 4) as u64;
         let input = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let site_buffer = self.workspace_buffer(state, "patch sites", bytes, input);
@@ -116,11 +132,10 @@ impl super::VulkanBackend {
                 staging::Write {
                     buffer: &value_buffer,
                     offset: 0,
-                    data: bytemuck::cast_slice(&values),
+                    data: bytemuck::cast_slice(values),
                 },
             ],
         )?;
-        let count = u32::try_from(sites.len()).context("GPU patch too large")?;
         let groups = count.div_ceil(WORKGROUP);
         let gx = groups.min(self.limits.max_compute_workgroups_per_dimension);
         let gy = groups.div_ceil(gx);
@@ -290,6 +305,17 @@ mod tests {
             patched == uploaded,
             "the patched mosaic develops differently"
         );
+    }
+
+    #[test]
+    fn a_patch_outside_the_mosaic_uploads_the_plane_into_the_claimed_block() {
+        let Some(gpu) = gpu() else { return };
+        let (corrected, mut resident) = park(&gpu, &mosaic(Size::new(192, 144).unwrap()));
+        resident.record([0, corrected.size().pixels() + 5]);
+        let corrected = cfa(corrected);
+        let (developed, claims, uploads) = develop(&gpu, &corrected, Some(&resident));
+        assert_eq!((claims, uploads), (1, 1));
+        assert!(developed == develop(&gpu, &corrected, None).0);
     }
 
     #[test]

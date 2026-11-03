@@ -276,9 +276,9 @@ impl<A: Allocate> Arena<A> {
             leased: self.leased.clone(),
         })
     }
-    /// A buffer of at least `bytes` for `lease`: the smallest free block of
-    /// `usage` that is at most twice `bytes`, untagged before tagged, or a
-    /// new one. A reused block loses its tag.
+    /// A buffer of at least `bytes` for `lease`: a free block of `usage`
+    /// that is at most twice `bytes`, untagged blocks before tagged ones and
+    /// then the smallest, or a new one. A reused block loses its tag.
     pub fn buffer(
         &mut self,
         lease: &mut Lease<A::Buffer>,
@@ -292,7 +292,7 @@ impl<A: Allocate> Arena<A> {
                 let block = &self.free[i];
                 block.usage == usage && (bytes..=bytes.saturating_mul(2)).contains(&block.bytes)
             })
-            .min_by_key(|&i| (self.free[i].bytes, self.free[i].tag.is_some()));
+            .min_by_key(|&i| (self.free[i].tag.is_some(), self.free[i].bytes));
         let block = match fit {
             Some(i) => {
                 lease.reuses += 1;
@@ -328,11 +328,12 @@ impl<A: Allocate> Arena<A> {
     /// that it outgrew are dropped. Returns what the lease declared and
     /// requested, which the arena also records for its owner.
     pub fn restore(&mut self, lease: Lease<A::Buffer>) -> Mark {
-        self.release(lease, None)
+        self.release(lease, None).0
     }
-    /// [`Self::restore`], tagging the block of `buffer` with `tag` unless
-    /// the lease is dropped. A free block that held `tag` before loses it.
-    pub fn park(&mut self, lease: Lease<A::Buffer>, buffer: &A::Buffer, tag: Tag) -> Mark {
+    /// [`Self::restore`], tagging the block of `buffer` with `tag`, and
+    /// whether it did: not when the lease is dropped or lacks the block. A
+    /// free block that held `tag` before loses it.
+    pub fn park(&mut self, lease: Lease<A::Buffer>, buffer: &A::Buffer, tag: Tag) -> (Mark, bool) {
         self.release(lease, Some((buffer, tag)))
     }
     /// The free block tagged `tag`, taken into `lease` with its contents
@@ -360,7 +361,11 @@ impl<A: Allocate> Arena<A> {
         lease.charge();
         Some(buffer)
     }
-    fn release(&mut self, mut lease: Lease<A::Buffer>, park: Option<(&A::Buffer, Tag)>) -> Mark {
+    fn release(
+        &mut self,
+        mut lease: Lease<A::Buffer>,
+        park: Option<(&A::Buffer, Tag)>,
+    ) -> (Mark, bool) {
         let mark = Mark {
             declared: lease.budget,
             used: lease.requested,
@@ -370,8 +375,9 @@ impl<A: Allocate> Arena<A> {
         lease.charged = 0;
         let mut blocks = std::mem::take(&mut lease.blocks);
         if lease.generation != self.generation {
-            return mark;
+            return (mark, false);
         }
+        let mut parked = false;
         if let Some((buffer, tag)) = park {
             for block in &mut self.free {
                 if block.tag == Some(tag) {
@@ -380,6 +386,7 @@ impl<A: Allocate> Arena<A> {
             }
             if let Some(block) = blocks.iter_mut().find(|block| block.buffer == *buffer) {
                 block.tag = Some(tag);
+                parked = true;
             }
         }
         self.free.retain(|block| {
@@ -390,7 +397,7 @@ impl<A: Allocate> Arena<A> {
                     .any(|&(usage, bytes)| usage == block.usage && block.bytes < bytes)
         });
         self.free.extend(blocks);
-        mark
+        (mark, parked)
     }
     /// Drop every free block; leases opened before are dropped on return.
     pub fn discard(&mut self) {
@@ -560,13 +567,14 @@ mod tests {
                         let at = rng.below(leases.len() as u64) as usize;
                         let bytes = 1 + rng.below(40);
                         let usage = USAGES[rng.below(3) as usize];
-                        let candidates: Vec<(u64, u64)> = arena
+                        // Untagged blocks first, then the smallest.
+                        let candidates: Vec<(u64, (bool, u64))> = arena
                             .free
                             .iter()
                             .filter(|b| {
                                 b.usage == usage && b.bytes >= bytes && b.bytes <= 2 * bytes
                             })
-                            .map(|b| (id(b), b.bytes))
+                            .map(|b| (id(b), (b.tag.is_some(), b.bytes)))
                             .collect();
                         let lease = &mut leases[at];
                         drop(arena.buffer(lease, "test", bytes, usage));
@@ -577,7 +585,7 @@ mod tests {
                             "{context}"
                         );
                         match candidates.iter().map(|&(_, b)| b).min() {
-                            Some(smallest) => {
+                            Some((_, smallest)) => {
                                 assert_eq!(block.bytes, smallest, "{context}");
                                 assert!(candidates.iter().any(|&(i, _)| i == id(block)));
                             }
@@ -629,12 +637,13 @@ mod tests {
                         };
                         tags.push(tag);
                         let ids: Vec<u64> = lease.blocks.iter().map(id).collect();
-                        if lease.generation == arena.generation {
+                        let current = lease.generation == arena.generation;
+                        if current {
                             parked.push((tag, picked));
                         } else {
                             dropped.extend(ids);
                         }
-                        arena.park(lease, &buffer, tag);
+                        assert_eq!(arena.park(lease, &buffer, tag).1, current, "{context}");
                     }
                     18..=19 if !tags.is_empty() && !leases.is_empty() => {
                         let tag = tags[rng.below(tags.len() as u64) as usize];
@@ -729,6 +738,29 @@ mod tests {
                     }
                 )
             ]
+        );
+    }
+
+    #[test]
+    fn reuse_takes_an_untagged_block_before_a_smaller_tagged_one() {
+        let (mut arena, _) = arena();
+        let mut lease = arena.open("a", 0, 1000).unwrap();
+        let parked = arena.buffer(&mut lease, "x", 100, STORAGE);
+        let tag = Tag {
+            frame: 1,
+            stage: Stage::AxialMosaic,
+            bytes: 100,
+        };
+        assert!(arena.park(lease, &parked, tag).1);
+        let mut lease = arena.open("b", 0, 1000).unwrap();
+        let spare = arena.buffer(&mut lease, "y", 150, STORAGE);
+        arena.restore(lease);
+        let mut lease = arena.open("c", 0, 1000).unwrap();
+        let taken = arena.buffer(&mut lease, "z", 100, STORAGE);
+        assert_eq!(taken.0.id, spare.0.id);
+        assert_eq!(
+            arena.claim(&mut lease, tag, STORAGE).map(|b| b.0.id),
+            Some(parked.0.id)
         );
     }
 

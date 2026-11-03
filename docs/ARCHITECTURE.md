@@ -405,7 +405,8 @@ that is at least the request and at most twice it, or allocates a new one.
   it (one small staged upload and one dispatch). A parked block is free
   memory like any other: when reuse or eviction takes it, or the token's
   revision moved, or the patch would cost more than a quarter of the
-  plane's sites, the demosaic uploads the plane as before. Either way the
+  plane's sites, the demosaic uploads the plane as before. Reuse takes an
+  untagged block before a tagged one. Either way the
   output is the same, bit for bit.
 - **Declared versus used.** On return the arena records what each owner
   declared and requested. Requesting more than declared fails the Vulkan

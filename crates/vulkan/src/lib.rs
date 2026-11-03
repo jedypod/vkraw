@@ -56,6 +56,14 @@ pub(crate) struct Tail<'a> {
     pub resident: Option<&'a vkraw_core::backend::Resident>,
     pub epilogue: Epilogue<'a>,
 }
+/// What a develop adds to a frame's demosaic: lateral CA correction of the
+/// planes or of the mosaic, and a copy of the input parked on the GPU.
+#[derive(Default)]
+pub(crate) struct Extras<'a> {
+    pub correction: Option<vkraw_core::lateral_ca::Correction>,
+    pub mosaic: Option<lateral_ca::MosaicWarp>,
+    pub resident: Option<&'a vkraw_core::backend::Resident>,
+}
 /// The colour epilogue: white balance and the output matrix, which for
 /// half-float output also packs binary16.
 #[derive(Clone, Copy)]
@@ -382,16 +390,26 @@ impl VulkanBackend {
         data: &[u8],
         usage: wgpu::BufferUsages,
     ) -> Result<wgpu::Buffer> {
+        let buffer = self.workspace_buffer(
+            state,
+            label,
+            data.len() as u64,
+            usage | wgpu::BufferUsages::COPY_DST,
+        );
+        self.upload_into(state, &buffer, data)?;
+        Ok(buffer)
+    }
+    /// Upload the plane `data` into `buffer` through a staging block of the
+    /// recording frame's lease.
+    fn upload_into(&self, state: &State, buffer: &wgpu::Buffer, data: &[u8]) -> Result<()> {
         let start = Instant::now();
         let bytes = data.len() as u64;
-        let buffer =
-            self.workspace_buffer(state, label, bytes, usage | wgpu::BufferUsages::COPY_DST);
         let mut block =
             staging::Block::new(self.workspace_buffer(state, "staging", bytes, staging::USAGE));
         self.upload(
             &mut block,
             &[staging::Write {
-                buffer: &buffer,
+                buffer,
                 offset: 0,
                 data,
             }],
@@ -403,7 +421,7 @@ impl VulkanBackend {
             frame.profile.upload_bytes += data.len();
             frame.profile.uploads += 1;
         }
-        Ok(buffer)
+        Ok(())
     }
     /// A bind group of the recording frame's lease, binding `i` to
     /// `bindings[i]`.
@@ -527,17 +545,19 @@ impl VulkanBackend {
         }
         Ok(bytes)
     }
-    #[allow(clippy::too_many_arguments)]
     fn execute<D>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<D>,
         curve: Option<vkraw_core::transfer::BuiltinTransfer>,
         epilogue: Epilogue<'_>,
-        correction: Option<vkraw_core::lateral_ca::Correction>,
-        mosaic: Option<lateral_ca::MosaicWarp>,
-        resident: Option<&vkraw_core::backend::Resident>,
+        extras: Extras<'_>,
     ) -> Result<Output> {
+        let Extras {
+            correction,
+            mosaic,
+            resident,
+        } = extras;
         let guard = self.lock_state();
         let state: &State = &guard;
         ensure!(
@@ -762,18 +782,18 @@ impl VulkanBackend {
     /// Return a lease after a complete run, and hold what it requested
     /// against what it declared: more fails the crate's tests and warns in
     /// profiled runs; less than half is reported. With `park`, the block of
-    /// its buffer keeps its contents under its tag.
+    /// its buffer keeps its contents under its tag; returns whether it does.
     fn restore_lease(
         &self,
         state: &State,
         lease: arena::Lease<wgpu::Buffer>,
         park: Option<(&wgpu::Buffer, arena::Tag)>,
-    ) {
+    ) -> bool {
         let owner = lease.owner();
         let mut held = state.borrow_mut();
-        let arena::Mark { declared, used } = match park {
+        let (arena::Mark { declared, used }, parked) = match park {
             Some((buffer, tag)) => held.arena.park(lease, buffer, tag),
-            None => held.arena.restore(lease),
+            None => (held.arena.restore(lease), false),
         };
         drop(held);
         #[cfg(test)]
@@ -790,6 +810,7 @@ impl VulkanBackend {
                 eprintln!("GPU lease {owner} requested {used} of the {declared} bytes it declared");
             }
         }
+        parked
     }
     /// Publish the profiled frame with its lease's `counts` (it reused its
     /// workspace when it allocated no buffer) and the arena's ledger.
@@ -964,10 +985,13 @@ impl VulkanBackend {
         let mosaic = mosaic
             .map(|mosaic| lateral_ca::MosaicWarp::new(mosaic, input))
             .transpose()?;
+        let extras = Extras {
+            correction,
+            mosaic,
+            resident,
+        };
         Ok(Some(
-            match self.execute(
-                algorithm, input, program, epilogue, correction, mosaic, resident,
-            )? {
+            match self.execute(algorithm, input, program, epilogue, extras)? {
                 Output::Half(half) => Developed::Half(half),
                 Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
             },
@@ -1116,7 +1140,7 @@ impl ComputeBackend for VulkanBackend {
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         let output = self
-            .execute(algorithm, input, program, Epilogue::None, None, None, None)?
+            .execute(algorithm, input, program, Epilogue::None, Extras::default())?
             .rgb();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
@@ -1339,7 +1363,7 @@ impl ComputeBackend for VulkanBackend {
         );
         self.validate_frame(input.size(), algorithm)?;
         Ok(self
-            .execute(algorithm, input, None, Epilogue::None, None, None, None)?
+            .execute(algorithm, input, None, Epilogue::None, Extras::default())?
             .rgb())
     }
 }
