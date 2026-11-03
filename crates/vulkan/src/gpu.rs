@@ -108,14 +108,11 @@ pub(crate) fn group(
     label: &str,
     buffers: &[&wgpu::Buffer],
 ) -> wgpu::BindGroup {
-    backend.workspace_group(
-        state,
-        &wgpu::BindGroupDescriptor {
-            label: Some(label),
-            layout,
-            entries: &entries(buffers),
-        },
-    )
+    let bindings: Vec<_> = buffers
+        .iter()
+        .map(|buffer| buffer.as_entire_buffer_binding())
+        .collect();
+    backend.workspace_group(state, layout, label, &bindings)
 }
 /// One compute pass of a single dispatch of `[x, y]` workgroups.
 pub(crate) fn dispatch(

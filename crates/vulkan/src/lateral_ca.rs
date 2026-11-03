@@ -36,17 +36,6 @@ pub(crate) struct Lateral {
     /// only other built-in curve is linear.
     pub native_log: bool,
 }
-impl Lateral {
-    /// What changes the workspace's slot sequence besides the algorithm.
-    pub fn key(&self, post: Option<PostFilter>) -> String {
-        format!(
-            "lateral-ca:{}:{}",
-            self.rect.is_some(),
-            post.is_some_and(|filter| filter.sharpen > 0.)
-        )
-    }
-}
-
 const TABLE_BYTES: usize = (lateral_ca::LANCZOS_PHASES + 1) * lateral_ca::LANCZOS_TAPS * 4;
 
 /// Device bytes beyond the demosaic's own: the low band, the analysis planes
@@ -672,6 +661,7 @@ mod tests {
             let rgb: RgbImage<Interpolation> = RgbImage::from_planes(planes).unwrap();
             let guard = gpu.lock_state();
             let state: &crate::State = &guard;
+            state.borrow_mut().open_test_frame();
             let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
             let upload = |plane: &Plane| {
                 gpu.workspace_upload(state, "plane", bytemuck::cast_slice(plane.data()), usage)
@@ -805,6 +795,7 @@ mod tests {
             let warp = MosaicWarp::new(&correction, &input).unwrap();
             let guard = gpu.lock_state();
             let state: &crate::State = &guard;
+            state.borrow_mut().open_test_frame();
             let buffer = gpu.workspace_upload(
                 state,
                 "mosaic",

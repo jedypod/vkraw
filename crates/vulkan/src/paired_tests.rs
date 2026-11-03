@@ -32,6 +32,7 @@ fn paired_flat_guide_statistics() {
     }
     let guard = gpu.lock_state();
     let state: &crate::State = &guard;
+    state.borrow_mut().open_test_frame();
     let input = gpu.workspace_upload(
         state,
         "paired moments",

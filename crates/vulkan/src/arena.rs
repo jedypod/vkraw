@@ -143,7 +143,8 @@ impl<B> Lease<B> {
             })
             .clone()
     }
-    fn held(&self) -> usize {
+    /// Bytes of the lease's blocks.
+    pub fn held(&self) -> usize {
         self.blocks.iter().map(|block| block.bytes as usize).sum()
     }
 }

@@ -195,23 +195,16 @@ impl ResidualPipelines {
         let ri_differences = buffer("RI persistent differences", bytes * 4);
         let rgb: [wgpu::Buffer; 3] = std::array::from_fn(|_| buffer("RI RGB", bytes));
         let group = |buffers: [&wgpu::Buffer; 8]| {
-            let mut entries = gpu::entries(&buffers);
-            entries.push(wgpu::BindGroupEntry {
-                binding: 8,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform,
-                    offset: 0,
-                    size: Some(PARAMS_BYTES),
-                }),
+            let mut bindings: Vec<_> = buffers
+                .iter()
+                .map(|buffer| buffer.as_entire_buffer_binding())
+                .collect();
+            bindings.push(wgpu::BufferBinding {
+                buffer: &uniform,
+                offset: 0,
+                size: Some(PARAMS_BYTES),
             });
-            backend.workspace_group(
-                state,
-                &wgpu::BindGroupDescriptor {
-                    label: Some("RI frame"),
-                    layout: &self.layout,
-                    entries: &entries,
-                },
-            )
+            backend.workspace_group(state, &self.layout, "RI frame", &bindings)
         };
         let filters = group([
             &mosaic,

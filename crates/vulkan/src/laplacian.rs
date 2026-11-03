@@ -283,21 +283,7 @@ impl super::VulkanBackend {
                 .into());
             }
         }
-        // Keep a retained demosaic workspace unless this solve needs its
-        // storage: the frame's demosaic follows and would rebuild it.
-        let retained = state.borrow().retained();
-        let limit = self.memory.limit(self.memory_policy, retained, false);
-        self.make_room(
-            state,
-            super::Retained::Arena,
-            footprint.bytes as usize,
-            limit,
-        );
-        let mut lease = {
-            let mut held = state.borrow_mut();
-            let limit = limit.saturating_sub(held.outside_arena());
-            held.arena.open(OWNER, footprint.bytes, limit)?
-        };
+        let mut lease = self.open_lease(state, OWNER, footprint.bytes)?;
         let cache = if system.directional() {
             &self.laplacian_diagonal_pipelines
         } else {

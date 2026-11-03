@@ -776,15 +776,7 @@ impl super::VulkanBackend {
         let pipelines = self.axial_ca.get().context("axial CA pipelines")?;
         let stride = self.axial_ca_stride();
         let budget = footprint(size, stride).bytes;
-        let retained = state.borrow().retained();
-        let limit = self.memory.limit(self.memory_policy, retained, false);
-        // Keep other storage only while it leaves the lease room.
-        self.make_room(state, super::Retained::Arena, budget as usize, limit);
-        let mut lease = {
-            let mut held = state.borrow_mut();
-            let limit = limit.saturating_sub(held.outside_arena());
-            held.arena.open(OWNER, budget, limit)?
-        };
+        let mut lease = self.open_lease(state, OWNER, budget)?;
         // Admission cannot prevent another process consuming VRAM between the
         // check and the allocation: balance both scopes on every return path
         // so the caller receives an error instead of a panic.

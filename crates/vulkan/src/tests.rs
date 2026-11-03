@@ -87,8 +87,7 @@ fn device_allocations_match_algorithm_descriptors() {
                 .unwrap();
             let held = gpu.lock_state();
             let held = held.borrow();
-            let allocated: u64 = held.workspace.buffers.iter().map(wgpu::Buffer::size).sum();
-            let allocated = allocated as usize;
+            let allocated = held.arena.free_bytes();
             // Parameter uniforms may exceed the fixed allowance by a few
             // bytes; the half readback is smaller than the float one.
             assert!(
@@ -745,15 +744,9 @@ fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32,
     };
     let zeros = vec![0f32; red.len()];
     let planes = [plane(red), plane(&zeros), plane(&zeros)];
-    // Fresh slots per call: cached bind groups refer to these buffers.
-    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
     let guard = gpu.lock_state();
     let state: &State = &guard;
-    state
-        .borrow_mut()
-        .workspace
-        .begin(&format!("output test {call}"), red.len(), 0, 0);
+    state.borrow_mut().open_test_frame();
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
@@ -1066,7 +1059,7 @@ fn cache_accounting_never_waits_for_the_device() {
 #[test]
 fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
     use vkraw_core::highlight::{HighlightReconstruction, RHI};
-    let gpu = match VulkanBackend::new() {
+    let gpu = match VulkanBackend::new_profiled() {
         Ok(g) => g.with_memory_limit(256 * 1024 * 1024).unwrap(),
         Err(e) => {
             assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
@@ -1097,14 +1090,28 @@ fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
     };
     gpu.demosaic(&DWI, &CfaImage::new(raw.clone(), pattern).unwrap())
         .unwrap();
-    let reserved = || gpu.lock_state().borrow().workspace.reserved;
-    let workspace = reserved();
+    // Free bytes in the arena by owner.
+    let owned = |owner| {
+        let report = gpu.lock_state().borrow().arena.report();
+        report
+            .free
+            .iter()
+            .filter(|entry| entry.owner == owner)
+            .map(|entry| entry.bytes as usize)
+            .sum::<usize>()
+    };
+    let workspace = owned("demosaic");
     assert!(workspace > 0);
     let first = restore();
-    let pooled = gpu.lock_state().borrow().arena.free_bytes();
+    // The solves may take free demosaic blocks in turn; nothing is evicted.
+    let pooled = owned("laplacian");
     assert!(pooled > 0);
-    assert_eq!(reserved(), workspace);
-    assert_eq!(gpu.cached_workspace_bytes(), workspace + pooled);
+    assert!(gpu.cached_workspace_bytes() >= workspace);
+    assert_eq!(gpu.cached_workspace_bytes(), owned("demosaic") + pooled);
+    // The next demosaic finds its workspace again.
+    gpu.demosaic(&DWI, &CfaImage::new(raw.clone(), pattern).unwrap())
+        .unwrap();
+    assert_eq!(gpu.last_benchmark_profile().unwrap().allocations, 0);
     // Pooled buffers produce the same bits as freshly allocated ones.
     assert_eq!(restore(), first);
     gpu.release_workspace();
@@ -1182,10 +1189,13 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
             .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         {
-            // The first frame's workspace is lent: retained, not evictable.
+            // The first frame's workspace is leased: retained, not evictable.
             let held = gpu.lock_state();
             let held = held.borrow();
-            assert_eq!((held.lent, held.workspace.reserved), (one, 0));
+            assert_eq!(
+                (held.arena.leased_bytes(), held.arena.free_bytes()),
+                (one, 0)
+            );
         }
         assert_eq!(gpu.cached_workspace_bytes(), one);
         let second = develop();
@@ -1202,12 +1212,12 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
         let held = gpu.lock_state();
         let held = held.borrow();
         assert_eq!(
-            (held.lent, held.workspace.reserved, held.spare.reserved),
-            (0, one, one)
+            (held.arena.leased_bytes(), held.arena.free_bytes()),
+            (0, 2 * one)
         );
     }
     assert_eq!(gpu.cached_workspace_bytes(), 2 * one);
-    // A frame alone reuses one workspace; the spare stays charged.
+    // A frame alone reuses one workspace; the other stays charged.
     develop();
     assert_eq!(gpu.cached_workspace_bytes(), 2 * one);
     gpu.release_workspace();
@@ -1283,59 +1293,8 @@ fn a_fault_while_another_frame_is_read_back_falls_back_alone() {
     });
     assert!(same(&first, &on_device));
     assert!(same(&second, &on_host));
-    // Storage was discarded meanwhile: the lent workspace is not kept.
+    // Storage was discarded meanwhile: the leased workspace is not kept.
     assert_eq!(gpu.cached_workspace_bytes(), 0);
-}
-fn held(entry: Retained) -> usize {
-    match entry {
-        Retained::Spare => 0,
-        Retained::Workspace => 40,
-        Retained::Arena => 30,
-    }
-}
-#[test]
-fn the_spare_workspace_is_evicted_first() {
-    let with_spare = |entry| match entry {
-        Retained::Spare => 40,
-        entry => held(entry),
-    };
-    assert_eq!(
-        Retained::evictions(with_spare, Retained::Workspace, 40, 70),
-        [Retained::Spare]
-    );
-    assert_eq!(
-        Retained::evictions(with_spare, Retained::Arena, 30, 60),
-        [Retained::Spare, Retained::Workspace]
-    );
-    assert!(Retained::evictions(with_spare, Retained::Workspace, 40, 110).is_empty());
-}
-#[test]
-fn eviction_keeps_everything_that_fits() {
-    assert!(Retained::evictions(held, Retained::Workspace, 40, 70).is_empty());
-    assert!(Retained::evictions(held, Retained::Arena, 30, 70).is_empty());
-}
-#[test]
-fn solves_evict_the_idle_workspace_before_their_own_pool() {
-    assert_eq!(
-        Retained::evictions(held, Retained::Arena, 30, 60),
-        [Retained::Workspace]
-    );
-    // A solve whose own pool cannot fit loses everything.
-    assert_eq!(
-        Retained::evictions(held, Retained::Arena, 80, 60),
-        [Retained::Workspace, Retained::Arena]
-    );
-}
-#[test]
-fn demosaics_evict_the_solver_pool_before_their_own_workspace() {
-    assert_eq!(
-        Retained::evictions(held, Retained::Workspace, 50, 60),
-        [Retained::Arena]
-    );
-    assert_eq!(
-        Retained::evictions(held, Retained::Workspace, 70, 60),
-        [Retained::Arena, Retained::Workspace]
-    );
 }
 #[test]
 fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {
