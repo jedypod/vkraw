@@ -2,12 +2,15 @@
 //! structure-of-arrays vectors upload as they are. All capped PCG steps are
 //! one compute pass in one submission; convergence flags and reductions stay
 //! on the GPU, avoiding a queue fence/readback on each iteration. Buffers are
-//! pooled across solves and counted as retained device storage.
+//! leased from the GPU's [`crate::arena`] and kept between solves.
 //!
 //! Directional (X-Trans) hierarchies add four diagonal neighbor slots: a
 //! second pipeline set reads them from two more bindings. Structured (Bayer)
 //! solves keep the original shader and bindings unchanged.
-use crate::gpu;
+use crate::{
+    arena::{self, Footprint, Lease, Request},
+    gpu,
+};
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use std::time::Duration;
@@ -143,69 +146,67 @@ impl Pipelines {
     }
 }
 
-/// Byte sizes of every device buffer one solve needs.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Sizes {
-    scalars: u64,
-    column: u64,
-    weight: u64,
-    /// Diagonal slots; one placeholder vec4 for structured systems.
-    column_hi: u64,
-    weight_hi: u64,
-    children: u64,
-    state: u64,
-    partial: u64,
-    params: u64,
-    readback: u64,
+/// Every buffer one solve of `system` takes, in [`Pool`]'s order, with its
+/// level parameters `params_stride` bytes apart.
+fn footprint(system: &Hierarchy, params_stride: u64) -> Footprint<11> {
+    use wgpu::BufferUsages as U;
+    let rows = system.rows() as u64;
+    let n = system.rhs.len() as u64;
+    // Zero-length bindings are invalid; keep one placeholder element.
+    let at_least = |bytes: u64, unit: u64| bytes.max(unit);
+    let input = U::STORAGE | U::COPY_DST;
+    let request = |label, bytes, usage| Request {
+        label,
+        bytes,
+        usage,
+    };
+    Footprint::new([
+        request(
+            "laplacian diagonal/inverse",
+            (rows + system.inverse.len() as u64) * 4,
+            input,
+        ),
+        request("laplacian columns", rows * 16, input),
+        request("laplacian weights", rows * 16, input),
+        // Diagonal slots; one placeholder vec4 for structured systems.
+        request(
+            "laplacian diagonal columns",
+            at_least(system.column_hi.len() as u64 * 16, 16),
+            input,
+        ),
+        request(
+            "laplacian diagonal weights",
+            at_least(system.weight_hi.len() as u64 * 16, 16),
+            input,
+        ),
+        request(
+            "laplacian children",
+            at_least(system.children.len() as u64 * 16, 16),
+            input,
+        ),
+        request("laplacian state", FIELDS * rows * 4, input | U::COPY_SRC),
+        request(
+            "laplacian reductions",
+            n.div_ceil(WORKGROUP as u64) * 4,
+            U::STORAGE,
+        ),
+        request(
+            "laplacian convergence",
+            std::mem::size_of::<Status>() as u64,
+            input,
+        ),
+        request(
+            "laplacian levels",
+            system.levels() as u64 * params_stride,
+            U::UNIFORM | U::COPY_DST,
+        ),
+        request("laplacian download", n * 4, U::COPY_DST | U::MAP_READ),
+    ])
 }
-impl Sizes {
-    fn new(system: &Hierarchy, params_stride: u64) -> Self {
-        let rows = system.rows() as u64;
-        let n = system.rhs.len() as u64;
-        // Zero-length bindings are invalid; keep one placeholder element.
-        let at_least = |bytes: u64, unit: u64| bytes.max(unit);
-        Self {
-            scalars: (rows + system.inverse.len() as u64) * 4,
-            column: rows * 16,
-            weight: rows * 16,
-            column_hi: at_least(system.column_hi.len() as u64 * 16, 16),
-            weight_hi: at_least(system.weight_hi.len() as u64 * 16, 16),
-            children: at_least(system.children.len() as u64 * 16, 16),
-            state: FIELDS * rows * 4,
-            partial: n.div_ceil(WORKGROUP as u64) * 4,
-            params: system.levels() as u64 * params_stride,
-            readback: n * 4,
-        }
-    }
-    fn total(self) -> u64 {
-        self.scalars
-            + self.column
-            + self.weight
-            + self.column_hi
-            + self.weight_hi
-            + self.children
-            + self.state
-            + self.partial
-            + self.params
-            + self.readback
-            + std::mem::size_of::<Status>() as u64
-    }
-    fn fits(self, other: Self) -> bool {
-        self.scalars <= other.scalars
-            && self.column <= other.column
-            && self.weight <= other.weight
-            && self.column_hi <= other.column_hi
-            && self.weight_hi <= other.weight_hi
-            && self.children <= other.children
-            && self.state <= other.state
-            && self.partial <= other.partial
-            && self.params <= other.params
-            && self.readback <= other.readback
-    }
-}
-/// Reused solve storage; replaced whenever a larger solve arrives.
-pub(crate) struct Pool {
-    sizes: Sizes,
+/// The owner of the solve's leases.
+const OWNER: &str = "laplacian";
+/// The buffers of one solve, taken through its lease.
+struct Pool {
     scalars: wgpu::Buffer,
     column: wgpu::Buffer,
     weight: wgpu::Buffer,
@@ -219,41 +220,38 @@ pub(crate) struct Pool {
     readback: wgpu::Buffer,
 }
 impl Pool {
-    pub fn bytes(&self) -> usize {
-        self.sizes.total() as usize
-    }
-    fn new(device: &wgpu::Device, sizes: Sizes) -> Self {
-        use wgpu::BufferUsages as U;
-        let buffer = |label, size, usage| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let input = U::STORAGE | U::COPY_DST;
+    fn take(
+        arena: &mut arena::Arena<wgpu::Device>,
+        lease: &mut Lease<wgpu::Buffer>,
+        footprint: &Footprint<11>,
+    ) -> Self {
+        let [
+            scalars,
+            column,
+            weight,
+            column_hi,
+            weight_hi,
+            children,
+            state,
+            partial,
+            status,
+            params,
+            readback,
+        ] = footprint
+            .requests
+            .map(|request| arena.buffer(lease, request.label, request.bytes, request.usage));
         Self {
-            sizes,
-            scalars: buffer("laplacian diagonal/inverse", sizes.scalars, input),
-            column: buffer("laplacian columns", sizes.column, input),
-            weight: buffer("laplacian weights", sizes.weight, input),
-            column_hi: buffer("laplacian diagonal columns", sizes.column_hi, input),
-            weight_hi: buffer("laplacian diagonal weights", sizes.weight_hi, input),
-            children: buffer("laplacian children", sizes.children, input),
-            state: buffer("laplacian state", sizes.state, input | U::COPY_SRC),
-            partial: buffer("laplacian reductions", sizes.partial, U::STORAGE),
-            status: buffer(
-                "laplacian convergence",
-                std::mem::size_of::<Status>() as u64,
-                input,
-            ),
-            params: buffer("laplacian levels", sizes.params, U::UNIFORM | U::COPY_DST),
-            readback: buffer(
-                "laplacian download",
-                sizes.readback,
-                U::COPY_DST | U::MAP_READ,
-            ),
+            scalars,
+            column,
+            weight,
+            column_hi,
+            weight_hi,
+            children,
+            state,
+            partial,
+            status,
+            params,
+            readback,
         }
     }
 }
@@ -272,20 +270,14 @@ impl super::VulkanBackend {
         let limits = &self.limits;
         let stride = (std::mem::size_of::<Params>() as u64)
             .next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
-        let sizes = Sizes::new(system, stride);
+        let footprint = footprint(system, stride);
         let binding_limit =
             u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
-        for allocation in [
-            sizes.scalars,
-            sizes.column,
-            sizes.weight,
-            sizes.column_hi,
-            sizes.weight_hi,
-            sizes.state,
-        ] {
-            if allocation > binding_limit {
+        for request in &footprint.requests {
+            if request.usage.contains(wgpu::BufferUsages::STORAGE) && request.bytes > binding_limit
+            {
                 return Err(super::memory::AdmissionError(
-                    allocation as usize,
+                    request.bytes as usize,
                     binding_limit as usize,
                 )
                 .into());
@@ -293,19 +285,19 @@ impl super::VulkanBackend {
         }
         // Keep a retained demosaic workspace unless this solve needs its
         // storage: the frame's demosaic follows and would rebuild it.
-        let (retained, bytes) = {
-            let held = state.borrow();
-            let reusable = held.laplacian.as_ref().filter(|p| sizes.fits(p.sizes));
-            let bytes = reusable.map_or(sizes.total(), |p| p.sizes.total()) as usize;
-            (held.retained(), bytes)
-        };
+        let retained = state.borrow().retained();
         let limit = self.memory.limit(self.memory_policy, retained, false);
-        self.make_room(state, super::Retained::Laplacian, bytes, limit);
-        // The pool leaves the device state while it is used.
-        let mut pool = state.borrow_mut().laplacian.take();
-        if bytes > limit {
-            return Err(super::memory::AdmissionError(bytes, limit).into());
-        }
+        self.make_room(
+            state,
+            super::Retained::Arena,
+            footprint.bytes as usize,
+            limit,
+        );
+        let mut lease = {
+            let mut held = state.borrow_mut();
+            let limit = limit.saturating_sub(held.outside_arena());
+            held.arena.open(OWNER, footprint.bytes, limit)?
+        };
         let cache = if system.directional() {
             &self.laplacian_diagonal_pipelines
         } else {
@@ -320,18 +312,18 @@ impl super::VulkanBackend {
         // return path so auto fallback receives errors instead of a panic.
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        if !pool.as_ref().is_some_and(|p| sizes.fits(p.sizes)) {
-            // Release the smaller pool before allocating its replacement.
-            drop(pool.take());
-            pool = Some(Pool::new(&self.device, sizes));
-        }
-        let execution = self.execute_laplacian(pool.as_ref().unwrap(), system, budget, stride);
+        let pool = Pool::take(&mut state.borrow_mut().arena, &mut lease, &footprint);
+        let execution = self.execute_laplacian(&pool, system, budget, stride);
         let validation = pollster::block_on(self.device.pop_error_scope());
         let allocation = pollster::block_on(self.device.pop_error_scope());
-        if allocation.is_some() || validation.is_some() {
-            pool = None;
+        drop(pool);
+        // A failed solve may leave its download mapped or map-pending: its
+        // lease is dropped rather than restored.
+        if allocation.is_none() && validation.is_none() && execution.is_ok() {
+            state.borrow_mut().arena.restore(lease);
+        } else {
+            drop(lease);
         }
-        state.borrow_mut().laplacian = pool;
         self.publish(state);
         if let Some(error) = allocation {
             return Err(error.into());

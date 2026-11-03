@@ -1101,15 +1101,10 @@ fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
     let workspace = reserved();
     assert!(workspace > 0);
     let first = restore();
-    let pooled = gpu
-        .lock_state()
-        .borrow()
-        .laplacian
-        .as_ref()
-        .map(|p| p.bytes());
-    assert!(pooled.is_some_and(|b| b > 0));
+    let pooled = gpu.lock_state().borrow().arena.free_bytes();
+    assert!(pooled > 0);
     assert_eq!(reserved(), workspace);
-    assert_eq!(gpu.cached_workspace_bytes(), workspace + pooled.unwrap());
+    assert_eq!(gpu.cached_workspace_bytes(), workspace + pooled);
     // Pooled buffers produce the same bits as freshly allocated ones.
     assert_eq!(restore(), first);
     gpu.release_workspace();
@@ -1295,8 +1290,7 @@ fn held(entry: Retained) -> usize {
     match entry {
         Retained::Spare => 0,
         Retained::Workspace => 40,
-        Retained::Laplacian => 30,
-        Retained::Arena => 0,
+        Retained::Arena => 30,
     }
 }
 #[test]
@@ -1310,7 +1304,7 @@ fn the_spare_workspace_is_evicted_first() {
         [Retained::Spare]
     );
     assert_eq!(
-        Retained::evictions(with_spare, Retained::Laplacian, 30, 60),
+        Retained::evictions(with_spare, Retained::Arena, 30, 60),
         [Retained::Spare, Retained::Workspace]
     );
     assert!(Retained::evictions(with_spare, Retained::Workspace, 40, 110).is_empty());
@@ -1318,29 +1312,29 @@ fn the_spare_workspace_is_evicted_first() {
 #[test]
 fn eviction_keeps_everything_that_fits() {
     assert!(Retained::evictions(held, Retained::Workspace, 40, 70).is_empty());
-    assert!(Retained::evictions(held, Retained::Laplacian, 30, 70).is_empty());
+    assert!(Retained::evictions(held, Retained::Arena, 30, 70).is_empty());
 }
 #[test]
 fn solves_evict_the_idle_workspace_before_their_own_pool() {
     assert_eq!(
-        Retained::evictions(held, Retained::Laplacian, 30, 60),
+        Retained::evictions(held, Retained::Arena, 30, 60),
         [Retained::Workspace]
     );
     // A solve whose own pool cannot fit loses everything.
     assert_eq!(
-        Retained::evictions(held, Retained::Laplacian, 80, 60),
-        [Retained::Workspace, Retained::Laplacian]
+        Retained::evictions(held, Retained::Arena, 80, 60),
+        [Retained::Workspace, Retained::Arena]
     );
 }
 #[test]
 fn demosaics_evict_the_solver_pool_before_their_own_workspace() {
     assert_eq!(
         Retained::evictions(held, Retained::Workspace, 50, 60),
-        [Retained::Laplacian]
+        [Retained::Arena]
     );
     assert_eq!(
         Retained::evictions(held, Retained::Workspace, 70, 60),
-        [Retained::Laplacian, Retained::Workspace]
+        [Retained::Arena, Retained::Workspace]
     );
 }
 #[test]

@@ -9,6 +9,8 @@
 //!
 //! Admission evicts free blocks, the longest released first, until the
 //! leased and free blocks and the declared bytes fit the limit.
+// The ledger and the per-lease counts are read by tests until the profile
+// reports them.
 #![cfg_attr(not(test), allow(dead_code))]
 use crate::memory::AdmissionError;
 use std::{

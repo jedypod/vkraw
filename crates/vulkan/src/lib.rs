@@ -98,9 +98,8 @@ pub(crate) struct DeviceState {
     /// A second idle workspace: while one frame's download is copied out of
     /// its lent workspace, the next frame records into this one.
     pub spare: workspace::Workspace,
-    /// Pooled Laplacian solve buffers, counted as retained device storage.
-    pub laplacian: Option<laplacian::Pool>,
-    /// The GPU buffers operations lease: the axial CA pass's.
+    /// The GPU buffers operations lease: the axial CA pass's and the
+    /// Laplacian solve's.
     pub arena: arena::Arena<wgpu::Device>,
     /// Bytes of workspaces lent to executions copying out their download.
     /// They come back when the copy ends: retained, but not evictable.
@@ -117,7 +116,6 @@ impl DeviceState {
         Self {
             workspace: Default::default(),
             spare: Default::default(),
-            laplacian: None,
             arena: arena::Arena::new(device),
             lent: 0,
             generation: 0,
@@ -140,7 +138,6 @@ impl DeviceState {
         match entry {
             Retained::Spare => self.spare.reserved,
             Retained::Workspace => self.workspace.reserved,
-            Retained::Laplacian => self.laplacian.as_ref().map_or(0, laplacian::Pool::bytes),
             Retained::Arena => self.arena.free_bytes(),
         }
     }
@@ -148,7 +145,6 @@ impl DeviceState {
         match entry {
             Retained::Spare => self.spare = workspace::Workspace::default(),
             Retained::Workspace => self.workspace = workspace::Workspace::default(),
-            Retained::Laplacian => self.laplacian = None,
             Retained::Arena => self.arena.discard(),
         }
     }
@@ -195,18 +191,15 @@ impl DeviceState {
 pub(crate) enum Retained {
     Spare,
     Workspace,
-    Laplacian,
     /// The arena's free blocks.
     Arena,
 }
 impl Retained {
     /// Eviction priority, first evicted first: the spare workspace only lets
-    /// frames overlap, an idle demosaic workspace is rebuilt cheaply by the
-    /// next frame, while the solver pool is sized by the largest solve seen
-    /// and only reused when it still fits. The arena's free blocks, the axial
-    /// CA planes, are larger and as cheap to allocate again, so they go
-    /// before it.
-    const ORDER: [Self; 4] = [Self::Spare, Self::Workspace, Self::Arena, Self::Laplacian];
+    /// frames overlap and an idle demosaic workspace is rebuilt cheaply by
+    /// the next frame. The arena evicts its own free blocks, the longest
+    /// released first.
+    const ORDER: [Self; 3] = [Self::Spare, Self::Workspace, Self::Arena];
     /// The entries to evict so that `keep` can hold `demand` bytes within
     /// `limit`: others in priority order until the rest fits, then `keep`
     /// itself only when its demand alone does not.
