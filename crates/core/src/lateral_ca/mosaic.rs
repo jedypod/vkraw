@@ -21,22 +21,24 @@
 //! The model is in sensor coordinates, centred on `area` with half its
 //! diagonal as the radius, so one solve describes the lens whatever the
 //! crop. Site `(X, Y)` of a channel reads its half plane at `(X, Y) + d / 2`
-//! with Lanczos-3 in the signed log domain; nothing is clipped. The solve
-//! is measured in the sensor stage, on the repaired raw mosaic, so it
-//! depends on the real sites alone; the resampling runs after highlight
-//! reconstruction, since resampling clipped sites first hands
-//! reconstruction inconsistent values and leaves colour blotches in what it
-//! rebuilds, while resampling reconstructed data is harmless. X-Trans
-//! mosaics have no regular red or blue lattice and keep the post-demosaic
-//! correction.
+//! with Lanczos-3 in the signed log domain. The solve is measured in the
+//! sensor stage, on the repaired raw mosaic, so it depends on the real
+//! sites alone; the resampling runs at the start of the highlight stage,
+//! before reconstruction, so that the reconstruction reads aligned,
+//! defringed donors. Resampled across clipped sites, Lanczos rings above
+//! and below a plateau and smears its edge into the band the reconstruction
+//! reads as unclipped, which left colour blotches in what it rebuilt; so
+//! ahead of a highlight method the warp keeps the clipped set as a set
+//! ([`Frame::warp`]). X-Trans mosaics have no regular red or blue lattice
+//! and keep the post-demosaic correction.
 //!
 //! Measuring ([`resolve`]) and resampling ([`warp`]) are apart so that a
 //! backend that demosaics on a device can resample there, at the front of
 //! its demosaic submit, from the same model and lattices
 //! ([`MosaicCorrection`]); [`correct`] runs both here.
 use super::{
-    CLIP_LEVEL, Grid, MIN_SIDE, Model, PARAMS, Settings, Solve, Source, Warp, blur5, fit_planes,
-    lanczos_table, toe_log,
+    CLIP_LEVEL, Grid, LANCZOS_LOBES, MIN_SIDE, Model, PARAMS, Settings, Solve, Source, Warp, blur5,
+    fit_planes, lanczos_table, toe_log,
 };
 use crate::{
     image::{BayerPattern, CfaImage, Linear, Plane, Rect},
@@ -124,8 +126,14 @@ impl<'a> Frame<'a> {
         Solve::from_model(&model)
     }
 
-    /// The red and blue sites of the area resampled by `solve`.
-    fn warp(&self, solve: &Solve) -> Result<Plane> {
+    /// The red and blue sites of the area resampled by `solve`. With `clip`,
+    /// the per-colour level from which a sample is clipped, the clipped set
+    /// moves with the model and nothing is resampled across it: a site whose
+    /// nearest source is clipped takes that source's value, and a site with a
+    /// clipped sample under its Lanczos taps is interpolated bilinearly, so
+    /// no sample rings above a plateau into the band a highlight method
+    /// reads as unclipped.
+    fn warp(&self, solve: &Solve, clip: Option<[f32; 3]>) -> Result<Plane> {
         let model = solve.model(self.centre, self.radius);
         let size = self.mosaic.size();
         let mut out = self.mosaic.samples().to_vec();
@@ -134,12 +142,18 @@ impl<'a> Frame<'a> {
             let Some((lattice, plane, _)) = self.lattice(colour) else {
                 continue;
             };
+            let (w, h) = (lattice.w, lattice.h);
+            let guard = clip.map(|clip| {
+                let clipped: Vec<bool> = plane.iter().map(|&v| v >= clip[colour]).collect();
+                let near = dilate(&clipped, w, h, LANCZOS_LOBES);
+                (clipped, near)
+            });
             let mut encoded = plane;
             transfer::LOG.forward(&mut encoded);
             let warp = Warp {
                 low: &encoded,
-                w: lattice.w,
-                h: lattice.h,
+                w,
+                h,
                 model: &model,
                 channel,
                 table: &table,
@@ -156,9 +170,21 @@ impl<'a> Frame<'a> {
                         for (i, v) in row.iter_mut().enumerate() {
                             let x = lattice.x0 + 2 * i;
                             let [dx, dy] = model.shift(channel, x as f32, y as f32);
-                            let sx = (i as f32 + dx / 2.).clamp(0., (lattice.w - 1) as f32);
-                            let sy = (j as f32 + dy / 2.).clamp(0., (lattice.h - 1) as f32);
-                            *v = warp.sample(sx, sy);
+                            let sx = (i as f32 + dx / 2.).clamp(0., (w - 1) as f32);
+                            let sy = (j as f32 + dy / 2.).clamp(0., (h - 1) as f32);
+                            *v = match &guard {
+                                Some((clipped, near)) => {
+                                    let n = sy.round() as usize * w + sx.round() as usize;
+                                    if clipped[n] {
+                                        encoded[n]
+                                    } else if near[n] {
+                                        bilinear(&encoded, w, h, sx, sy)
+                                    } else {
+                                        warp.sample(sx, sy)
+                                    }
+                                }
+                                None => warp.sample(sx, sy),
+                            };
                         }
                         transfer::LOG.inverse_chunk(row);
                         let line = &mut rows[(y % 2) * stride..(y % 2 + 1) * stride];
@@ -174,6 +200,39 @@ impl<'a> Frame<'a> {
 
 /// Red and blue: the mosaic colour and the model channel of each.
 const CHANNELS: [(usize, usize); 2] = [(0, 0), (2, 1)];
+
+/// Whether a set site lies within `r` of each site, along both axes.
+fn dilate(mask: &[bool], w: usize, h: usize, r: usize) -> Vec<bool> {
+    let mut rows = vec![false; w * h];
+    rows.par_chunks_mut(w)
+        .zip(mask.par_chunks(w))
+        .for_each(|(dst, src)| {
+            for (x, d) in dst.iter_mut().enumerate() {
+                *d = src[x.saturating_sub(r)..(x + r + 1).min(w)].contains(&true);
+            }
+        });
+    let mut out = vec![false; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        for yy in y.saturating_sub(r)..(y + r + 1).min(h) {
+            for (d, &v) in dst.iter_mut().zip(&rows[yy * w..(yy + 1) * w]) {
+                *d |= v;
+            }
+        }
+    });
+    out
+}
+
+/// Bilinear interpolation of `plane` at `(x, y)`, taps clamped to the plane.
+fn bilinear(plane: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let (x0, y0) = (x.floor(), y.floor());
+    let (fx, fy) = (x - x0, y - y0);
+    let (x0, y0) = (x0 as usize, y0 as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let at = |x: usize, y: usize| plane[y * w + x];
+    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+    let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+    top + (bottom - top) * fy
+}
 
 /// The sensor centre and half diagonal of `area`, which a solve is about.
 fn centre_and_radius(area: Rect) -> ([f32; 2], f32) {
@@ -213,12 +272,20 @@ pub fn resolve(
 }
 
 /// The red and blue sites of `area` resampled onto green by `solve`; every
-/// other site as it was. Fails when the mosaic is not Bayer or `area` is too
-/// small to correct, which [`resolve`] reports as None.
-pub fn warp(mosaic: &CfaImage<Linear>, area: Rect, solve: &Solve) -> Result<Plane> {
+/// other site as it was. `clip` is the per-colour level from which samples
+/// are clipped when a highlight method reads the result (see
+/// [`Frame::warp`]); None resamples everything alike. Fails when the mosaic
+/// is not Bayer or `area` is too small to correct, which [`resolve`] reports
+/// as None.
+pub fn warp(
+    mosaic: &CfaImage<Linear>,
+    area: Rect,
+    solve: &Solve,
+    clip: Option<[f32; 3]>,
+) -> Result<Plane> {
     let frame = Frame::new(mosaic, area)?
         .context("lateral CA correction needs a Bayer mosaic of at least 64x64 sites")?;
-    frame.warp(solve)
+    frame.warp(solve, clip)
 }
 
 /// The red and blue sites of `area` resampled onto green by the source's
@@ -234,7 +301,7 @@ pub fn correct(
     let Some(solve) = resolve(mosaic, area, clipping, settings, source)? else {
         return Ok(None);
     };
-    Ok(Some((warp(mosaic, area, &solve)?, solve)))
+    Ok(Some((warp(mosaic, area, &solve, None)?, solve)))
 }
 
 /// A frame's correction left for its demosaic backend to apply, which a
@@ -277,9 +344,10 @@ impl MosaicCorrection {
     }
 
     /// The correction on the host, for a frame its backend declined to
-    /// correct: the warp, then the mirror again.
+    /// correct: the warp, then the mirror again. A device corrects only
+    /// frames no highlight method reads, so nothing is clipped.
     pub fn apply(&self, mosaic: &mut CfaImage<Linear>) -> Result<()> {
-        mosaic.plane = warp(mosaic, self.area, &self.solve)?;
+        mosaic.plane = warp(mosaic, self.area, &self.solve, None)?;
         if self.mirrored {
             mosaic.mirror_outside(self.area);
         }
@@ -482,6 +550,50 @@ mod tests {
             }
         }
         assert_ne!(plane.get(800, 600), input.plane.get(800, 600));
+    }
+
+    /// Ahead of a highlight method the clipped set moves with the model as a
+    /// set: no sample rings above the clip, the set keeps its size, and away
+    /// from it the warp is the plain one.
+    #[test]
+    fn clipped_sites_stay_a_set_ahead_of_reconstruction() {
+        let (dx0, dy0, r) = (1300f32, 300f32, 60f32);
+        let input = mosaic(1.002, 0.998, [1., 1.]);
+        let disc = |x: usize, y: usize| (x as f32 - dx0).hypot(y as f32 - dy0) < r;
+        let plane = Plane::from_fn(input.size(), |x, y| {
+            if disc(x, y) && BayerPattern::Rggb.channel(x, y) == 0 {
+                1.
+            } else {
+                input.plane.get(x, y)
+            }
+        });
+        let input = CfaImage::new(plane, BayerPattern::Rggb).unwrap();
+        let solve =
+            Solve::from_numbers(&[-2e-3, 1e-3, 0., 1e-3, 0., 2e-3, 0., -1e-3, 0., 1e-3]).unwrap();
+        let area = Rect::full(input.size());
+        let plain = warp(&input, area, &solve, None).unwrap();
+        let guarded = warp(&input, area, &solve, Some([1.; 3])).unwrap();
+        fn red(p: &Plane) -> impl Iterator<Item = (usize, usize, f32)> + '_ {
+            (0..H)
+                .flat_map(move |y| (0..W).map(move |x| (x, y)))
+                .filter(|&(x, y)| BayerPattern::Rggb.channel(x, y) == 0)
+                .map(move |(x, y)| (x, y, p.get(x, y)))
+        }
+        assert!(red(&plain).any(|(_, _, v)| v > 1.), "Lanczos rang nowhere");
+        // Within the log transfer's round trip of the clip.
+        let max = red(&guarded).map(|(_, _, v)| v).fold(0f32, f32::max);
+        assert!(max <= 1. + 1e-6, "{max} above the clip");
+        let count = |p: &Plane| red(p).filter(|&(_, _, v)| v >= 1.).count() as f32;
+        let (before, after) = (count(&input.plane), count(&guarded));
+        assert!(
+            (after / before - 1.).abs() < 0.05,
+            "{before} became {after}"
+        );
+        for (x, y, v) in red(&guarded) {
+            if (x as f32 - dx0).hypot(y as f32 - dy0) > r + 12. {
+                assert_eq!(v, plain.get(x, y), "({x}, {y})");
+            }
+        }
     }
 
     #[test]

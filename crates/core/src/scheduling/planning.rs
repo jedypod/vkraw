@@ -466,7 +466,10 @@ fn device_lateral_ca(
     let (algorithm, curve) = (options.algorithm.as_ref(), options.transfer());
     match (
         backend.lateral_ca_bytes(frame.size, algorithm, curve),
-        backend.mosaic_lateral_ca_bytes(frame.size, algorithm, curve),
+        options
+            .device_mosaic_lateral_ca()
+            .then(|| backend.mosaic_lateral_ca_bytes(frame.size, algorithm, curve))
+            .flatten(),
     ) {
         (Some(demosaiced), Some(mosaic)) => Some(demosaiced.max(mosaic)),
         (demosaiced, mosaic) => demosaiced.or(mosaic),

@@ -94,19 +94,23 @@ plane of the scene and so are the blue ones; green at a red or blue site is the
 mean of its four axial green neighbours. The two plane pairs are corrected with
 half the radius, green photosites are untouched, and the demosaic then builds
 red's and blue's detail from green on corrected rather than fringed samples.
-The pass runs on the host after highlight reconstruction and after the
-lateral CA correction, whose resampling then happens on the host too rather
-than in the device's demosaic submit: lateral CA aligns the channels' edges
-before the axial fit reads them. Clipped photosites are those at the sensor's
-clip levels. CFA exports (`--cfa 2` and above) carry it too and the GPU
-demosaic route is otherwise unchanged. About 80 ms per megapixel of the mosaic
-on the CPU at the default radius (32-thread EPYC 7302P; the demosaiced route
-below takes about 390). The window sums of a group share one multi-lane box
-filter pass and the buffers are reused between operations.
-Running it before reconstruction instead, so the reconstruction reads
-defringed neighbours, would need the lateral warp before reconstruction as
-well; on the Sigma frame that order left the reconstructed sky 0.04 stops
-less red.
+The pass runs on the host at the start of the highlight stage, after the clip
+estimate and the lateral CA warp and before the reconstruction, which then
+fills clipped photosites from defringed donors instead of carrying the fringe
+into its infill; afterwards the infill would count as clipped and keep its
+tint. Lateral CA aligns the channels' edges before the axial fit reads them,
+and its warp happens on the host too rather than in the device's demosaic
+submit. Clipped photosites are those at the estimated clip levels. CFA
+exports (`--cfa 2` and above) carry it too and the GPU demosaic route is
+otherwise unchanged. About 80 ms per megapixel of the mosaic on the CPU at
+the default radius (32-thread EPYC 7302P; the demosaiced route below takes
+about 390). The window sums of a group share one multi-lane box filter pass
+and the buffers are reused between operations. A plain Lanczos warp ahead of
+the reconstruction rang above clip plateaus and smeared their edges into the
+reconstruction's donor band, which left colour blotches and a sky 0.04 stops
+less red on the Sigma frame; the warp therefore keeps the clipped set as a
+set when a highlight method follows (nearest-neighbour inside it, bilinear
+beside it; see `lateral_ca::mosaic`).
 
 **X-Trans and RGB sources, after demosaicing.** Green is the reference, and the
 transfer always applies the sharpness gate. The pass sits between the lowpass

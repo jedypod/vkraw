@@ -94,6 +94,10 @@ impl HighlightReconstruction for GainMatch {
     fn name(&self) -> &'static str {
         "gainmatch"
     }
+    /// The repair reads photosites at their clip level.
+    fn cfa_clip_fraction(&self) -> Option<f32> {
+        Some(1.)
+    }
     fn label(&self) -> &'static str {
         "GainMatch"
     }

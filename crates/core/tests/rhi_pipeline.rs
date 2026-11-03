@@ -319,3 +319,52 @@ fn bayer_rhi_records_no_saturation_levels() {
     assert_eq!(developed.metadata["highlight-stage"], "linear-bayer");
     assert!(!developed.metadata.contains_key("highlight-saturation"));
 }
+
+/// On a Bayer frame the lateral warp and the axial pass run at the start of
+/// the highlight stage, before RHI, with the clipped set held for it.
+#[test]
+fn ca_corrections_precede_rhi_on_the_mosaic() {
+    use vkraw_core::{axial_ca, lateral_ca};
+    let size = Size::new(160, 144).unwrap();
+    let solve =
+        lateral_ca::Solve::from_numbers(&[-2e-3, 1e-3, 0., 1e-3, 0., 2e-3, 0., -1e-3, 0., 1e-3])
+            .unwrap();
+    let axial = axial_ca::Settings::default();
+    let mut reference = frame(size);
+    let threshold = RHI.cfa_clip_fraction().unwrap();
+    let pattern = reference.mosaic.pattern;
+    let warped = lateral_ca::mosaic::warp(
+        &reference.mosaic,
+        Rect::full(size),
+        &solve,
+        Some([threshold; 3]),
+    )
+    .unwrap();
+    reference.mosaic = CfaImage::new(warped, pattern).unwrap();
+    let corrected = axial_ca::correct_mosaic(&reference.mosaic, [1.; 3], &axial).unwrap();
+    reference.mosaic = CfaImage::new(corrected, pattern).unwrap();
+    RHI.apply_cfa(
+        &mut reference.mosaic,
+        Rect::full(size),
+        [1.; 3],
+        [2., 1., 1.5],
+        &CpuBackend,
+    )
+    .unwrap()
+    .unwrap();
+    let backend = ObservingBackend {
+        expected: reference.mosaic.samples().to_vec(),
+        device_transfer: false,
+    };
+    let options = DevelopOptions {
+        highlight: std::sync::Arc::new(RHI),
+        white_balance: WhiteBalance::Gains([2., 1., 1.5]),
+        lateral_ca: Some(Default::default()),
+        lateral_ca_source: lateral_ca::Source::Fixed(solve),
+        axial_ca: Some(axial),
+        ..Default::default()
+    };
+    let developed = develop::develop(frame(size), &options, &backend).unwrap();
+    assert!(developed.metadata["lateral-ca"].starts_with("mosaic;"));
+    assert!(developed.metadata["axial-ca"].starts_with("mosaic;"));
+}

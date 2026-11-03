@@ -1266,8 +1266,8 @@ fn develop_resumed(
         }
     };
     let solved = match prepared {
-        Prepared::Cfa(highlights) => {
-            match develop::solve_highlights(&mut frame, options, backend, &highlights)? {
+        Prepared::Cfa(mut highlights) => {
+            match develop::solve_highlights(&mut frame, options, backend, &mut highlights)? {
                 Some(solved) => {
                     store(Boundary::Solved, &frame, Resume::Solved(solved.clone()));
                     Ok(solved)
@@ -1303,7 +1303,7 @@ fn develop_resumed(
         Prepared::Rgb(_) => unreachable!("an RGB frame's highlights prepared for a mosaic"),
     };
     let reconstructed = match solved {
-        Ok(solved) => develop::finish_highlights(&mut frame, options, backend, solved)?,
+        Ok(solved) => develop::finish_highlights(&mut frame, options, solved)?,
         Err(highlights) => {
             develop::reconstruct_highlights(&mut frame, options, backend, highlights)?
         }

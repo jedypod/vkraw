@@ -185,6 +185,16 @@ impl DevelopOptions {
         self.lateral_ca
             .filter(|_| kind == CfaKind::Bayer && self.cfa != Some(CfaMode::Raw))
     }
+    /// Whether a backend may warp a Bayer mosaic in its demosaic submit
+    /// instead of the host at the start of the highlight stage: only when
+    /// nothing reads the warped mosaic before the demosaic, that is no
+    /// highlight method with a CFA stage, no axial pass and no CFA export.
+    pub fn device_mosaic_lateral_ca(&self) -> bool {
+        self.lateral_ca.is_some()
+            && self.cfa.is_none()
+            && self.axial_ca.is_none()
+            && self.highlight.cfa_clip_fraction().is_none()
+    }
     /// Lateral CA correction of a `kind` frame after demosaicing: X-Trans
     /// frames, which have no regular red or blue lattice.
     pub fn lateral_ca_demosaiced(&self, kind: CfaKind) -> Option<crate::lateral_ca::Settings> {
@@ -313,7 +323,7 @@ pub fn solve_lateral_ca(
 /// The scheduler invokes this once, under the decode reservation, before
 /// clipping analysis and scratch measurement: hot pixel repair, then the
 /// lateral CA measurement of the repaired Bayer mosaic, whose solve the
-/// frame carries to the end of the highlight stage ([`correct_mosaic`]).
+/// frame carries to the start of the highlight stage ([`correct_cfa`]).
 /// Measured here, the solve depends on the raw sites alone: not on the
 /// highlight method, which later fills clipped sites with values it invents,
 /// nor on the backend. Raw CFA exports bypass both. It always runs on the
@@ -361,51 +371,70 @@ pub(crate) fn prepare_sensor(
     Ok(())
 }
 
-/// The lateral CA correction of a Bayer mosaic, at the end of the highlight
-/// stage, with the solve the sensor stage measured ([`prepare_sensor`]):
-/// resampling clipped sites before reconstruction hands it inconsistent
-/// values, resampling reconstructed data is harmless.
+/// The CA corrections of a Bayer mosaic, at the start of the highlight stage
+/// after the clip estimate ([`prepare_highlights`]) and before the
+/// reconstruction, which then reads aligned, defringed donors beside each
+/// clip: the lateral warp with the solve the sensor stage measured
+/// ([`prepare_sensor`]), then the axial pass on the warped mosaic. Both keep
+/// the photosites the highlight method reads as clipped (at its fraction of
+/// the estimated levels) clipped, and rewrite none of them. Raw CFA exports
+/// bypass both.
 ///
-/// When `backend` corrects the mosaic itself in its demosaic submit, the
-/// correction is returned for it instead: the host's resampling and its
-/// plane copy are most of the stage's cost.
-fn correct_mosaic(
+/// When no highlight method reads the mosaic and `backend` can warp it in
+/// its demosaic submit, the warp is left to it in `highlights` instead: the
+/// host's resampling and its plane copy are most of the stage's cost.
+///
+/// [`solve_highlights`] and [`reconstruct_highlights`] both call it; it runs
+/// once per frame, whichever comes first.
+fn correct_cfa(
     frame: &mut RawFrame,
     options: &DevelopOptions,
-    backend: Option<&dyn ComputeBackend>,
-) -> Result<Option<crate::lateral_ca::mosaic::MosaicCorrection>> {
-    if options
-        .lateral_ca_on_mosaic(frame.mosaic.pattern.kind())
-        .is_none()
-    {
-        return Ok(None);
+    backend: &dyn ComputeBackend,
+    highlights: &mut PreparedHighlights,
+) -> Result<()> {
+    if std::mem::replace(&mut highlights.corrected, true) {
+        return Ok(());
     }
-    let Some(solve) = frame.lateral_ca.clone() else {
-        return Ok(None);
-    };
-    // The axial CA pass that follows reads the host's mosaic, so it needs
-    // the warp here rather than in the device's demosaic submit.
-    let on_device = options.cfa.is_none()
-        && options.axial_ca.is_none()
-        && backend.is_some_and(|backend| {
-            backend
+    let kind = frame.mosaic.pattern.kind();
+    let options = &*options.for_cfa(kind)?;
+    if options.cfa == Some(CfaMode::Raw) {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let clip = options
+        .highlight
+        .cfa_clip_fraction()
+        .filter(|_| options.cfa.is_none())
+        .map(|fraction| highlights.clipping.map(|level| level * fraction));
+    if let (Some(_), Some(solve)) = (options.lateral_ca_on_mosaic(kind), frame.lateral_ca.clone()) {
+        let area = frame.active_area;
+        let on_device = options.device_mosaic_lateral_ca()
+            && backend
                 .mosaic_lateral_ca_bytes(
                     frame.mosaic.size(),
                     options.algorithm.as_ref(),
                     options.transfer(),
                 )
-                .is_some()
-        });
-    let area = frame.active_area;
-    if on_device {
-        return Ok(Some(crate::lateral_ca::mosaic::MosaicCorrection {
-            area,
-            solve,
-            mirrored: options.crop != CropMode::Full,
-        }));
+                .is_some();
+        if on_device {
+            highlights.mosaic_lateral_ca = Some(crate::lateral_ca::mosaic::MosaicCorrection {
+                area,
+                solve,
+                mirrored: options.crop != CropMode::Full,
+            });
+        } else {
+            frame.mosaic.plane =
+                crate::lateral_ca::mosaic::warp(&frame.mosaic, area, &solve, clip)?;
+        }
     }
-    frame.mosaic.plane = crate::lateral_ca::mosaic::warp(&frame.mosaic, area, &solve)?;
-    Ok(None)
+    // The demosaic then builds red and blue detail from green on corrected
+    // samples. Clipped photosites are those at the estimated clip levels.
+    if let (Some(settings), CfaKind::Bayer) = (options.axial_ca, kind) {
+        frame.mosaic.plane =
+            crate::axial_ca::correct_mosaic(&frame.mosaic, highlights.clipping, &settings)?;
+    }
+    highlights.time += start.elapsed();
+    Ok(())
 }
 
 /// The correction's stage, mode and settings, and the solve it applied.
@@ -459,6 +488,12 @@ fn axial_ca_metadata(metadata: &mut Metadata, options: &DevelopOptions, stage: &
 pub(crate) struct PreparedHighlights {
     pub clipping: [f32; 3],
     analysis: Option<highlight::clipping::Estimate>,
+    /// Whether [`correct_cfa`] has run on the frame.
+    corrected: bool,
+    /// The mosaic's lateral CA correction when [`correct_cfa`] left it to
+    /// the backend.
+    mosaic_lateral_ca: Option<crate::lateral_ca::mosaic::MosaicCorrection>,
+    /// Clipping analysis and the CA corrections.
     time: Duration,
 }
 impl PreparedHighlights {
@@ -495,6 +530,8 @@ pub(crate) fn prepare_highlights(
             Duration::ZERO
         },
         analysis,
+        corrected: false,
+        mosaic_lateral_ca: None,
     })
 }
 
@@ -515,9 +552,7 @@ pub(crate) fn develop_prepared(
 pub(crate) struct Reconstructed {
     highlights: PreparedHighlights,
     cfa_metadata: Option<Vec<(String, String)>>,
-    /// The mosaic's lateral CA correction when it was left to the backend.
-    mosaic_lateral_ca: Option<crate::lateral_ca::mosaic::MosaicCorrection>,
-    /// Clipping analysis and the CFA stage.
+    /// Clipping analysis, the CA corrections and the CFA stage.
     time: Duration,
 }
 /// A frame's highlight stage after the solve, before its colour stage and the
@@ -555,23 +590,22 @@ impl Reconstructed {
     }
 }
 
-/// The CFA highlight stage of [`develop_prepared`]: reconstruction on the
-/// linear mosaic and, for cropped output, mirroring outside the active area.
-/// CFA exports bypass both.
+/// The CFA highlight stage of [`develop_prepared`]: the CA corrections
+/// ([`correct_cfa`]), reconstruction on the linear mosaic and, for cropped
+/// output, mirroring outside the active area. CFA exports bypass the last
+/// two.
 pub(crate) fn reconstruct_highlights(
     frame: &mut RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    highlights: PreparedHighlights,
+    mut highlights: PreparedHighlights,
 ) -> Result<Reconstructed> {
+    correct_cfa(frame, options, backend, &mut highlights)?;
     let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
     if options.cfa.is_some() {
-        // CFA exports write the mosaic itself, so the host corrects it.
-        correct_mosaic(frame, options, None)?;
         return Ok(Reconstructed {
             highlights,
             cfa_metadata: None,
-            mosaic_lateral_ca: None,
             time: Duration::ZERO,
         });
     }
@@ -594,7 +628,6 @@ pub(crate) fn reconstruct_highlights(
         color.gains,
         backend,
     )?;
-    let mosaic_lateral_ca = correct_mosaic(frame, options, Some(backend))?;
     let time = start.elapsed() + highlights.time;
     if options.crop != CropMode::Full {
         // The masked border is discarded; keep it out of the interpolation.
@@ -603,7 +636,6 @@ pub(crate) fn reconstruct_highlights(
     Ok(Reconstructed {
         highlights,
         cfa_metadata,
-        mosaic_lateral_ca,
         time,
     })
 }
@@ -614,8 +646,9 @@ pub(crate) fn solve_highlights(
     frame: &mut RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    highlights: &PreparedHighlights,
+    highlights: &mut PreparedHighlights,
 ) -> Result<Option<Solved>> {
+    correct_cfa(frame, options, backend, highlights)?;
     let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
     if options.cfa.is_some() {
         return Ok(None);
@@ -640,12 +673,10 @@ pub(crate) fn solve_highlights(
     }))
 }
 
-/// The rest of [`reconstruct_highlights`] after [`solve_highlights`];
-/// `backend` is the one the frame will develop on.
+/// The rest of [`reconstruct_highlights`] after [`solve_highlights`].
 pub(crate) fn finish_highlights(
     frame: &mut RawFrame,
     options: &DevelopOptions,
-    backend: &dyn ComputeBackend,
     solved: Solved,
 ) -> Result<Reconstructed> {
     let options = &*options.for_cfa(frame.mosaic.pattern.kind())?;
@@ -662,7 +693,6 @@ pub(crate) fn finish_highlights(
         color.gains,
         &solved.repair,
     )?;
-    let mosaic_lateral_ca = correct_mosaic(frame, options, Some(backend))?;
     let time = start.elapsed() + solved.time;
     if options.crop != CropMode::Full {
         // The masked border is discarded; keep it out of the interpolation.
@@ -671,7 +701,6 @@ pub(crate) fn finish_highlights(
     Ok(Reconstructed {
         highlights: solved.highlights,
         cfa_metadata,
-        mosaic_lateral_ca,
         time,
     })
 }
@@ -697,17 +726,6 @@ pub(crate) fn develop_reconstructed(
     let kind = frame.mosaic.pattern.kind();
     let configured = options;
     let options = &*configured.for_cfa(kind)?;
-    // Axial CA on a Bayer mosaic: after the highlight stage and the lateral
-    // CA warp (the host's, when this pass is on), before the demosaic or the
-    // CFA export; the demosaic then builds red and blue detail from green on
-    // corrected samples. Clipped photosites are those at the sensor's clip
-    // levels.
-    if let (Some(settings), CfaKind::Bayer) = (options.axial_ca, kind)
-        && options.cfa != Some(CfaMode::Raw)
-    {
-        frame.mosaic.plane =
-            crate::axial_ca::correct_mosaic(&frame.mosaic, frame.clipping, &settings)?;
-    }
     let crop = output_crop(
         options.crop,
         frame.mosaic.size(),
@@ -717,9 +735,9 @@ pub(crate) fn develop_reconstructed(
     let Reconstructed {
         highlights,
         cfa_metadata: cfa_highlights,
-        mosaic_lateral_ca,
         time: bayer_highlight_time,
     } = reconstructed;
+    let mosaic_lateral_ca = highlights.mosaic_lateral_ca.clone();
     if let Some(mode) = options.cfa {
         return develop_cfa(frame, options, mode, crop, highlights);
     }

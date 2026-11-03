@@ -72,6 +72,13 @@ pub trait HighlightReconstruction: Send + Sync {
     fn uses_white_balance(&self) -> bool {
         true
     }
+    /// The fraction of a colour's clip level from which the CFA stage treats
+    /// a photosite as clipped and may rewrite it; None when the method has no
+    /// CFA stage. Corrections that resample the mosaic ahead of the stage
+    /// keep such photosites clipped and never raise others across the level.
+    fn cfa_clip_fraction(&self) -> Option<f32> {
+        None
+    }
     /// Host scratch per photosite that admission reserves for
     /// [`Self::apply_cfa`] before the frame is decoded.
     fn scratch_bytes_per_pixel(&self) -> usize {

@@ -253,6 +253,10 @@ impl HighlightReconstruction for Rhi {
     fn uses_white_balance(&self) -> bool {
         self.settings.neutralize > 0.
     }
+    /// Samples above the threshold are unknowns the solve rewrites.
+    fn cfa_clip_fraction(&self) -> Option<f32> {
+        Some(self.settings.threshold)
+    }
     fn settings(&self) -> &'static [crate::backend::Setting] {
         &SETTINGS
     }
