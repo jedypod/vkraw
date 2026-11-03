@@ -36,7 +36,7 @@ pub struct BenchmarkProfile {
     pub cached_bytes: usize,
     /// Bytes of the GPU arena's free blocks once the frame returned.
     pub free_bytes: usize,
-    /// Bytes other operations' leases held then.
+    /// Bytes charged then to other operations' open leases.
     pub leased_bytes: usize,
     /// Each owner's last returned lease, by owner.
     pub leases: Vec<LeaseMark>,

@@ -1,6 +1,6 @@
 use super::*;
 use crate::auto::fallback_working_bytes;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use vkraw_core::{
     algorithms::{DWI, GDWI, MLRI, RI},
     develop::DevelopOptions,
@@ -106,6 +106,7 @@ fn cpu_only_algorithms_do_not_disable_the_gpu() {
     let auto = AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     };
     let input = CfaImage::<Interpolation>::new(
         Plane::from_fn(Size::new(9, 7).unwrap(), |x, y| (x + y) as f32 / 16.),
@@ -131,6 +132,7 @@ fn auto(gpu: VulkanBackend) -> AutoBackend {
     AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     }
 }
 fn rgb(developed: Developed) -> RgbImage<Linear> {
@@ -291,6 +293,7 @@ fn transfer_admission_failure_keeps_original_input() {
     let auto = AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     };
     let size = Size::new(35, 31).unwrap();
     let input = CfaImage::new(
@@ -416,6 +419,7 @@ fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
     let mut auto = AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     };
     for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
         if !auto.gpu.as_ref().unwrap().supports(algorithm) {
@@ -591,6 +595,7 @@ fn residual_backend_admission_selects_explicit_and_automatic_workspaces() {
     let auto = AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     };
     let size = Size::new(6064, 4042).unwrap();
     let algorithm = &RI;
@@ -687,6 +692,7 @@ fn xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host() {
     let auto = AutoBackend {
         gpu: test_gpu(),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     };
     if let Some(gpu) = &auto.gpu {
         assert!(!gpu.supports(&Mono));
@@ -857,6 +863,7 @@ fn half_tiles_match_the_whole_frame_device_readback() {
     let auto = AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     };
     let gpu = auto.gpu.as_ref().unwrap();
     let color = PixelColor::new(
@@ -1038,6 +1045,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
     let auto = AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
+        frame_failures: AtomicUsize::new(0),
     };
     let error = auto
         .try_develop(&DWI, &bright, &LINEAR, &color, ExrSampleType::Half)
@@ -1197,6 +1205,9 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
     let reference = develop();
     let one = gpu.cached_workspace_bytes();
     assert!(one > 0);
+    // A leased frame is charged its declaration, or its buffers if larger.
+    let declared = device_working_bytes(input.size(), &DWI, false).unwrap();
+    let charged = one.max(declared);
     assert_eq!(gpu.develop_lanes(input.size(), &DWI), 2);
     let (reached, resume) = hold_next_download(&gpu);
     let (first, second) = std::thread::scope(|scope| {
@@ -1210,12 +1221,12 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
             let held = held.borrow();
             assert_eq!(
                 (held.arena.leased_bytes(), held.arena.free_bytes()),
-                (one, 0)
+                (charged, 0)
             );
         }
-        assert_eq!(gpu.cached_workspace_bytes(), one);
+        assert_eq!(gpu.cached_workspace_bytes(), charged);
         let second = develop();
-        assert_eq!(gpu.cached_workspace_bytes(), 2 * one);
+        assert_eq!(gpu.cached_workspace_bytes(), charged + one);
         resume.send(()).unwrap();
         (first.join().unwrap(), second)
     });
@@ -1560,6 +1571,7 @@ fn gpu_limit_failure_retries_and_disables_vulkan() {
         let auto = AutoBackend {
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
+            frame_failures: AtomicUsize::new(0),
         };
         let size = Size::new(5, 5).unwrap();
         let input = CfaImage::new(
@@ -1579,4 +1591,57 @@ fn gpu_limit_failure_retries_and_disables_vulkan() {
             assert_eq!(a.data(), b.data());
         }
     }
+}
+/// A nonfinite result is the frame's: the GPU's buffers survive it.
+#[test]
+fn a_nonfinite_frame_keeps_the_gpu_buffers() {
+    let Some(gpu) = test_gpu() else { return };
+    let size = Size::new(64, 48).unwrap();
+    let frame = |value: f32| {
+        let plane = Plane::from_fn(size, |x, _| if x % 2 == 0 { value } else { 0.3 });
+        CfaImage::new(plane, BayerPattern::Rggb).unwrap()
+    };
+    gpu.demosaic(&DWI, &frame(0.3)).unwrap();
+    let kept = gpu.cached_workspace_bytes();
+    assert!(kept > 0);
+    // Finite samples whose interpolation overflows.
+    let error = gpu.demosaic(&DWI, &frame(f32::MAX)).unwrap_err();
+    assert_eq!(classify(&error), Failure::Frame, "{error:#}");
+    assert_eq!(gpu.cached_workspace_bytes(), kept);
+}
+/// `n` unconnected rows of a Laplacian system.
+fn isolated_rows(n: usize) -> vkraw_core::laplacian::Hierarchy {
+    let row = vkraw_core::laplacian::Row::<4> {
+        diagonal: 1.,
+        ..Default::default()
+    };
+    let xy = (0..n as i32).map(|x| [x, 0]).collect();
+    vkraw_core::laplacian::Hierarchy::from_rows(vec![row; n], xy, vec![1.; n], 0., 1.).unwrap()
+}
+const SOLVE: vkraw_core::laplacian::Budget = vkraw_core::laplacian::Budget {
+    max_iterations: 4,
+    tolerance: 1e-3,
+    guard: false,
+};
+/// The solve's declines as it raises them: a system beyond one binding is
+/// the frame's, one beyond the memory limit is memory.
+#[test]
+fn laplacian_declines_classify_as_frame_and_memory() {
+    let narrow = match pollster::block_on(VulkanBackend::initialize(Some(1024))) {
+        Ok(g) => g,
+        Err(e) => {
+            assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
+            return;
+        }
+    };
+    let error = narrow
+        .laplacian_solve(&isolated_rows(128), SOLVE)
+        .unwrap_err();
+    assert_eq!(classify(&error), Failure::Frame, "{error:#}");
+    let Some(gpu) = test_gpu() else { return };
+    let small = gpu.with_memory_limit(1024).unwrap();
+    let error = small
+        .laplacian_solve(&isolated_rows(128), SOLVE)
+        .unwrap_err();
+    assert_eq!(classify(&error), Failure::Memory, "{error:#}");
 }

@@ -372,14 +372,18 @@ that is at least the request and at most twice it, or allocates a new one.
 
 - **Admission** happens when a lease opens: the leased and free blocks plus
   the declared bytes must fit the GPU memory limit, and free blocks are
-  evicted, the longest released first, until they do. Only a declaration
+  evicted, the longest released first, until they do. An open lease counts
+  as its declared bytes from the start (or its buffers, once larger), so a
+  second lease, and planning, see the memory the first is about to take. Only a declaration
   larger than the limit by itself is declined. Within a frame the stages
   release and lease in turn, so they reuse each other's blocks; under
   pressure the stage released longest ago is rebuilt.
-- **Release.** After a complete run the lease returns its blocks to the
-  free list, and drops the blocks of its own kind it outgrew. After any
-  failure the lease is dropped with its blocks, so a buffer left mapped by a
-  failed download is never handed out again. Discarding the arena (a memory
+- **Release.** After a complete run, or a failure of the frame's own data
+  (such as a nonfinite result, which leaves every buffer unmapped), the
+  lease returns its blocks to the free list and drops the blocks of its own
+  kind it outgrew. After any other failure the lease is dropped with its
+  blocks, so a buffer left mapped by a failed download is never handed out
+  again. Discarding the arena (a memory
   retry, `release_workspace`) frees every free block, and a lease opened
   before then is dropped when it returns.
 - **Declared versus used.** On return the arena records what each owner
@@ -443,7 +447,8 @@ flowchart TD
   on for the next one.
 - A failure of the frame's own data (a nonfinite GPU result, a highlight
   system too large for one GPU binding) sends that frame to the CPU and keeps
-  the GPU on.
+  the GPU on, with its cached buffers. Three such failures in a row with no
+  GPU success between turn the GPU off for the rest of the run.
 - Any other device error (driver fault, unsupported limit, a lost device or
   a download that timed out) turns the GPU off for the rest of the run, so it
   does not fail again on every frame.

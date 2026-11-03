@@ -8,7 +8,9 @@
 //! buffer a failed run left mapped or map-pending is never handed out again.
 //!
 //! Admission evicts free blocks, the longest released first, until the
-//! leased and free blocks and the declared bytes fit the limit.
+//! leased and free blocks and the declared bytes fit the limit. An open
+//! lease is charged its declared bytes from the start, or its blocks once
+//! they exceed them, so a second lease is admitted against both.
 use crate::memory::AdmissionError;
 use std::{
     collections::HashMap,
@@ -88,8 +90,10 @@ pub(crate) struct Lease<B> {
     groups: HashMap<GroupKey, wgpu::BindGroup>,
     allocations: usize,
     reuses: usize,
-    /// The arena's leased total, which this lease's blocks leave when it is
-    /// restored or dropped.
+    /// The bytes this lease adds to the arena's leased total: its budget, or
+    /// its blocks once they exceed it. They leave the total when the lease
+    /// is restored or dropped.
+    charged: usize,
     leased: Arc<AtomicUsize>,
 }
 /// What a lease took: buffers created and free blocks reused, and the bytes
@@ -148,10 +152,17 @@ impl<B> Lease<B> {
     fn held(&self) -> usize {
         self.blocks.iter().map(|block| block.bytes as usize).sum()
     }
+    /// Charge the larger of the budget and the blocks' bytes.
+    fn charge(&mut self) {
+        let charge = self.held().max(self.budget as usize);
+        self.leased
+            .fetch_add(charge - self.charged, Ordering::Relaxed);
+        self.charged = charge;
+    }
 }
 impl<B> Drop for Lease<B> {
     fn drop(&mut self) {
-        self.leased.fetch_sub(self.held(), Ordering::Relaxed);
+        self.leased.fetch_sub(self.charged, Ordering::Relaxed);
     }
 }
 
@@ -172,7 +183,8 @@ pub(crate) struct Entry {
 pub(crate) struct Report {
     /// Free blocks, the longest released first.
     pub free: Vec<Entry>,
-    /// Bytes of the blocks leases hold.
+    /// Bytes charged to open leases: each its budget, or its blocks once
+    /// they exceed it.
     pub leased: usize,
     /// Each owner's last restored lease, by owner.
     pub marks: Vec<(&'static str, Mark)>,
@@ -223,6 +235,7 @@ impl<A: Allocate> Arena<A> {
             return Err(AdmissionError(demand, limit));
         }
         self.evict_to(limit - demand);
+        self.leased.fetch_add(demand, Ordering::Relaxed);
         Ok(Lease {
             owner,
             budget,
@@ -233,6 +246,7 @@ impl<A: Allocate> Arena<A> {
             groups: HashMap::new(),
             allocations: 0,
             reuses: 0,
+            charged: demand,
             leased: self.leased.clone(),
         })
     }
@@ -274,10 +288,9 @@ impl<A: Allocate> Arena<A> {
                 }
             }
         };
-        self.leased
-            .fetch_add(block.bytes as usize, Ordering::Relaxed);
         let buffer = block.buffer.clone();
         lease.blocks.push(block);
+        lease.charge();
         buffer
     }
     /// Take back the blocks of a lease whose run completed, as the most
@@ -291,7 +304,8 @@ impl<A: Allocate> Arena<A> {
             used: lease.requested,
         };
         self.marks.insert(lease.owner, mark);
-        self.leased.fetch_sub(lease.held(), Ordering::Relaxed);
+        self.leased.fetch_sub(lease.charged, Ordering::Relaxed);
+        lease.charged = 0;
         let blocks = std::mem::take(&mut lease.blocks);
         if lease.generation != self.generation {
             return mark;
@@ -441,9 +455,10 @@ mod tests {
                         let sizes: Vec<u64> = arena.free.iter().map(|b| b.bytes).collect();
                         match arena.open(owner, budget, limit) {
                             Ok(lease) => {
+                                // The new lease is charged its budget at once.
                                 // Only leases outlive admission: free blocks
                                 // never keep the limit exceeded.
-                                let retained = arena.retained() + budget as usize;
+                                let retained = arena.retained();
                                 assert!(retained <= limit || arena.free.is_empty(), "{context}");
                                 let after = free_ids(&arena);
                                 assert!(before.ends_with(&after), "{context}");
@@ -530,7 +545,14 @@ mod tests {
                 assert_eq!(unique.len(), all.len(), "{context}: a block twice");
                 assert_eq!(unique, *live.borrow(), "{context}: leaked or lost");
                 assert!(free.iter().all(|i| !dropped.contains(i)), "{context}");
-                let leased: usize = leases.iter().map(Lease::held).sum();
+                // Every open lease is charged its budget, or its blocks once
+                // they exceed it.
+                let budgets: usize = leases.iter().map(|lease| lease.budget as usize).sum();
+                let leased: usize = leases
+                    .iter()
+                    .map(|lease| lease.held().max(lease.budget as usize))
+                    .sum();
+                assert!(arena.leased_bytes() >= budgets, "{context}");
                 assert_eq!(arena.leased_bytes(), leased, "{context}");
             }
             leases.clear();
@@ -629,8 +651,11 @@ mod tests {
     fn failed_and_stale_leases_are_not_kept() {
         let (mut arena, live) = arena();
         let mut failed = arena.open("a", 10, 100).unwrap();
-        arena.buffer(&mut failed, "x", 10, STORAGE);
         assert_eq!(arena.leased_bytes(), 10);
+        arena.buffer(&mut failed, "x", 4, STORAGE);
+        assert_eq!(arena.leased_bytes(), 10);
+        arena.buffer(&mut failed, "y", 8, STORAGE);
+        assert_eq!(arena.leased_bytes(), 12);
         drop(failed);
         assert_eq!((arena.retained(), live.borrow().len()), (0, 0));
         let mut stale = arena.open("a", 10, 100).unwrap();

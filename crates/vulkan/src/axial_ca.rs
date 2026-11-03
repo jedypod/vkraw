@@ -797,8 +797,8 @@ impl super::VulkanBackend {
         let allocation = pollster::block_on(self.device.pop_error_scope());
         drop(pool);
         // A failed run may leave a download buffer mapped or map-pending: its
-        // lease is dropped rather than restored.
-        if allocation.is_none() && validation.is_none() && execution.is_ok() {
+        // lease is dropped rather than restored, unless the frame's data failed.
+        if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
             self.restore_lease(state, lease);
         } else {
             drop(lease);
@@ -1428,6 +1428,39 @@ mod tests {
             );
             assert!(worst < DEVELOP_BOUND, "worst {worst}");
         }
+    }
+
+    /// The pass's declines: a frame beyond the adapter's bindings is not
+    /// taken, so the host runs it; a lease beyond the memory limit is
+    /// memory, raised as the pass opens it.
+    #[test]
+    fn axial_declines_classify_as_memory_or_leave_the_frame_to_the_host() {
+        let narrow = match pollster::block_on(VulkanBackend::initialize(Some(1 << 16))) {
+            Ok(g) => g,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+                    "{error:#}"
+                );
+                return;
+            }
+        };
+        let mosaic = blurred_mosaic(640, 480, BayerPattern::Rggb);
+        let settings = Settings::default();
+        assert!(
+            narrow
+                .gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings)
+                .unwrap()
+                .is_none()
+        );
+        let Some(gpu) = gpu() else { return };
+        let small = gpu.with_memory_limit(1024).unwrap();
+        let budget = footprint(mosaic.size(), small.axial_ca_stride()).bytes;
+        let guard = small.lock_state();
+        let Err(error) = small.open_lease(&guard, OWNER, budget) else {
+            panic!("a lease beyond the memory limit was admitted");
+        };
+        assert_eq!(crate::classify(&error), crate::Failure::Memory, "{error:#}");
     }
 
     #[test]

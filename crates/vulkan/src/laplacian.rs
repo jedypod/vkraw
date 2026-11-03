@@ -304,8 +304,8 @@ impl super::VulkanBackend {
         let allocation = pollster::block_on(self.device.pop_error_scope());
         drop(pool);
         // A failed solve may leave its download mapped or map-pending: its
-        // lease is dropped rather than restored.
-        if allocation.is_none() && validation.is_none() && execution.is_ok() {
+        // lease is dropped rather than restored, unless the frame's data failed.
+        if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
             self.restore_lease(state, lease);
         } else {
             drop(lease);

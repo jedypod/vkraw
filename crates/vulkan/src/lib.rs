@@ -345,8 +345,9 @@ impl VulkanBackend {
     ) -> wgpu::Buffer {
         let mut held = state.borrow_mut();
         let DeviceState { arena, frame } = &mut *held;
-        // Invariant: kernels record only inside an execution, which opens
-        // the frame's lease first.
+        // Invariant: the workspace helpers run only inside `execute`, which
+        // opens the frame's lease before recording, or inside a test frame
+        // (`open_test_frame`).
         let lease = frame.as_mut().expect("no frame lease is open");
         arena.buffer(lease, label, bytes, usage)
     }
@@ -695,6 +696,7 @@ impl VulkanBackend {
         // own. This frame keeps its lease until then. Map and device-loss
         // errors arrive through this frame's own map and poll, so they stay
         // this frame's.
+        self.publish(state);
         drop(guard);
         #[cfg(test)]
         self.hooks.submitted();
@@ -705,7 +707,7 @@ impl VulkanBackend {
         let guard = self.lock_state();
         let state: &State = &guard;
         // A lease opened before a discard is dropped on return.
-        if output.is_ok() {
+        if keeps_buffers(&output) {
             self.restore_lease(state, lease);
             self.publish(state);
         } else {
@@ -1276,6 +1278,15 @@ impl std::fmt::Display for FrameError {
     }
 }
 impl std::error::Error for FrameError {}
+/// Whether a run's lease keeps its buffers: after success, or a failure of
+/// the frame's data, which completed its downloads and left every buffer
+/// unmapped. Any other failure may leave one mapped or map-pending.
+pub(crate) fn keeps_buffers<T>(result: &Result<T>) -> bool {
+    result
+        .as_ref()
+        .err()
+        .is_none_or(|error| classify(error) == Failure::Frame)
+}
 /// Classify by the error's type, never its message.
 pub(crate) fn classify(error: &anyhow::Error) -> Failure {
     if error.downcast_ref::<memory::AdmissionError>().is_some()

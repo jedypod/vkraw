@@ -2,7 +2,7 @@
 //! the host.
 use crate::{Failure, SampleRangeError, VulkanBackend, classify};
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
     color::processing::PixelColor,
@@ -15,12 +15,18 @@ use vkraw_core::{
 pub struct AutoBackend {
     pub gpu: Option<VulkanBackend>,
     pub(crate) disabled: AtomicBool,
+    /// Frame failures since the GPU last succeeded: a GPU that fails every
+    /// frame's data is disabled after [`FRAME_FAILURE_LIMIT`].
+    pub(crate) frame_failures: AtomicUsize,
 }
+/// Consecutive frame failures that disable the GPU for the run.
+const FRAME_FAILURE_LIMIT: usize = 3;
 impl AutoBackend {
     pub fn cpu_only() -> Self {
         Self {
             gpu: None,
             disabled: AtomicBool::new(true),
+            frame_failures: AtomicUsize::new(0),
         }
     }
     pub fn new() -> Self {
@@ -37,6 +43,7 @@ impl AutoBackend {
                 Self {
                     gpu: Some(gpu),
                     disabled: AtomicBool::new(false),
+                    frame_failures: AtomicUsize::new(0),
                 },
                 None,
             ),
@@ -44,6 +51,7 @@ impl AutoBackend {
                 Self {
                     gpu: None,
                     disabled: AtomicBool::new(true),
+                    frame_failures: AtomicUsize::new(0),
                 },
                 Some(e),
             ),
@@ -65,16 +73,29 @@ impl AutoBackend {
             .as_ref()
             .filter(|gpu| !self.disabled.load(Ordering::Relaxed) && gpu.supports(algorithm))
     }
+    /// The GPU completed a route: frame failures are no longer consecutive.
+    fn succeeded(&self) {
+        self.frame_failures.store(0, Ordering::Relaxed);
+    }
     /// Leave this frame's `route` to the host after `error`: the one policy
-    /// for every route. Memory and frame failures keep the GPU; any other
-    /// disables it for the rest of the run.
+    /// for every route. Memory and frame failures keep the GPU, unless frame
+    /// failures repeat [`FRAME_FAILURE_LIMIT`] times with no success between;
+    /// any other failure disables it for the rest of the run.
     fn fall_back(&self, route: &str, error: &anyhow::Error) {
         match classify(error) {
             Failure::Memory => {
                 eprintln!("Vulkan {route} out of memory ({error:#}); this frame uses CPU");
             }
             Failure::Frame => {
-                eprintln!("Vulkan {route} declined this frame ({error:#}); it uses CPU");
+                let failures = self.frame_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                if failures >= FRAME_FAILURE_LIMIT {
+                    self.disabled.store(true, Ordering::Relaxed);
+                    eprintln!(
+                        "Vulkan {route} failed {failures} frames in a row ({error:#}); using CPU"
+                    );
+                } else {
+                    eprintln!("Vulkan {route} declined this frame ({error:#}); it uses CPU");
+                }
             }
             Failure::Gpu => {
                 self.disabled.store(true, Ordering::Relaxed);
@@ -104,13 +125,21 @@ impl AutoBackend {
         while let Some(step) = steps.pop_front() {
             let whole = matches!(step, Step::Device);
             let error = match attempt(gpu, step) {
-                Ok(output) => return Ok(output),
+                Ok(output) => {
+                    if output.is_some() {
+                        self.succeeded();
+                    }
+                    return Ok(output);
+                }
                 Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => {
                     return Err(error);
                 }
                 Err(error) => error,
             };
-            gpu.release_workspace();
+            // A frame failure leaves the GPU's buffers intact.
+            if classify(&error) != Failure::Frame {
+                gpu.release_workspace();
+            }
             if whole && classify(&error) == Failure::Memory && algorithm.descriptor().halo.is_some()
             {
                 gpu.refresh_memory();
@@ -145,7 +174,12 @@ impl ComputeBackend for AutoBackend {
             && let Some(gpu) = &self.gpu
         {
             match gpu.gpu_axial_ca_mosaic(mosaic, clipping, settings) {
-                Ok(corrected) => return Ok(corrected),
+                Ok(corrected) => {
+                    if corrected.is_some() {
+                        self.succeeded();
+                    }
+                    return Ok(corrected);
+                }
                 Err(error) => self.fall_back("axial CA", &error),
             }
         }
@@ -170,7 +204,10 @@ impl ComputeBackend for AutoBackend {
             && let Some(gpu) = &self.gpu
         {
             match gpu.laplacian_solve(system, budget) {
-                Ok(ratios) => return Ok(ratios),
+                Ok(ratios) => {
+                    self.succeeded();
+                    return Ok(ratios);
+                }
                 Err(error) => self.fall_back("highlight solve", &error),
             }
         }
@@ -468,4 +505,28 @@ pub(crate) fn fallback_working_bytes(
     gpu_bytes: usize,
 ) -> Result<usize> {
     Ok(gpu_bytes.max(CpuBackend.working_bytes(size, algorithm)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Frame failures keep the GPU until three come with no success between.
+    #[test]
+    fn three_frame_failures_in_a_row_disable_the_gpu() {
+        let auto = AutoBackend {
+            gpu: None,
+            disabled: AtomicBool::new(false),
+            frame_failures: AtomicUsize::new(0),
+        };
+        let frame = anyhow::Error::new(crate::FrameError("nonfinite".into())).context("route");
+        auto.fall_back("test", &frame);
+        auto.fall_back("test", &frame);
+        auto.succeeded();
+        auto.fall_back("test", &frame);
+        auto.fall_back("test", &frame);
+        assert!(!auto.disabled.load(Ordering::Relaxed));
+        auto.fall_back("test", &frame);
+        assert!(auto.disabled.load(Ordering::Relaxed));
+    }
 }
