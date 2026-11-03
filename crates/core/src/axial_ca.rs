@@ -101,10 +101,10 @@ impl Mode {
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.id() == id)
     }
-    fn transfer(self) -> bool {
+    pub fn transfer(self) -> bool {
         self != Self::Spill
     }
-    fn spill(self) -> bool {
+    pub fn spill(self) -> bool {
         self != Self::Transfer
     }
 }
@@ -147,7 +147,7 @@ impl Settings {
     }
     /// The transfer stages, as multiples of the radius, fine to coarse: a
     /// third, finer stage keeps thin lines ahead of wide windows.
-    fn stages(&self) -> &'static [f32] {
+    pub fn stages(&self) -> &'static [f32] {
         if self.radius > 8. {
             &[0.25, 0.5, 1.0]
         } else {
@@ -158,34 +158,34 @@ impl Settings {
 
 /// Edge presence: the reference's coarse standard deviation in the window,
 /// in multiples of what white noise gives, that starts (fully) trusting it.
-const EDGE_LO: f32 = 4.;
-const EDGE_HI: f32 = 12.;
+pub const EDGE_LO: f32 = 4.;
+pub const EDGE_HI: f32 = 12.;
 /// R² of the coarse fit that starts (fully) trusting a window.
-const FIT_LO: f32 = 0.3;
-const FIT_HI: f32 = 0.8;
+pub const FIT_LO: f32 = 0.3;
+pub const FIT_HI: f32 = 0.8;
 /// One-signedness of the linear residual over the test scale that starts
 /// (fully) rejecting a sample.
-const OUTLIER_LO: f32 = 0.3;
-const OUTLIER_HI: f32 = 0.7;
+pub const OUTLIER_LO: f32 = 0.3;
+pub const OUTLIER_HI: f32 = 0.7;
 /// The residual tests and the fine-scale constraint use this multiple of sigma.
-const TEST_SCALE: f32 = 2.;
+pub const TEST_SCALE: f32 = 2.;
 /// Cauchy scale of the per-window robust reweighting, in window residual levels.
-const ROBUST: f32 = 2.5;
+pub const ROBUST: f32 = 2.5;
 /// Samples at or above this fraction of the clip level count as clipped.
-const CLIP_FRACTION: f32 = 0.98;
+pub const CLIP_FRACTION: f32 = 0.98;
 /// Unclipped share of a window's samples that starts (fully) trusting its fit.
-const VALID_LO: f32 = 0.3;
-const VALID_HI: f32 = 0.6;
+pub const VALID_LO: f32 = 0.3;
+pub const VALID_HI: f32 = 0.6;
 /// Spill removal: RMS gradient of the reference over the window, in stops
 /// per pixel, that starts (fully) counting as an edge.
-const SPILL_EDGE_LO: f32 = 0.1;
-const SPILL_EDGE_HI: f32 = 0.3;
+pub const SPILL_EDGE_LO: f32 = 0.1;
+pub const SPILL_EDGE_HI: f32 = 0.3;
 /// Spill removal: the light the excess over the plateau bound amounts to
 /// starts (fully) counting at this multiple of the plane's noise.
-const SPILL_SNR_LO: f32 = 2.;
-const SPILL_SNR_HI: f32 = 4.;
-const TOE: f32 = 1. / 1024.;
-const EPS: f32 = 1e-6;
+pub const SPILL_SNR_LO: f32 = 2.;
+pub const SPILL_SNR_HI: f32 = 4.;
+pub const TOE: f32 = 1. / 1024.;
+pub const EPS: f32 = 1e-6;
 
 #[derive(Clone, Copy)]
 struct Grid {
@@ -308,7 +308,7 @@ fn rows<const C: usize>(src: &[[f32; C]], w: usize) -> impl Fn(usize, &mut [[f32
 }
 
 /// Radius of each of the three box passes that approximate a Gaussian of sigma.
-fn box_radius(sigma: f32) -> usize {
+pub fn box_radius(sigma: f32) -> usize {
     (((sigma * sigma * 12. / 3. + 1.).sqrt() / 2. - 0.5)
         .round()
         .max(1.)) as usize
@@ -332,7 +332,7 @@ fn blur<const C: usize>(
 /// estimate after the coarse blur and a (2r+1)² window: `c(0)² − m²` with
 /// `c` the 1-D autocovariance of the blurred noise and `m = Σ_d t(d) c(d)`,
 /// `t(d) = (2r+1−|d|)/(2r+1)²` the fraction of sample pairs at lag d.
-fn coarse_noise_factor(sigma: f32, r: usize) -> f32 {
+pub fn coarse_noise_factor(sigma: f32, r: usize) -> f32 {
     let b = box_radius(sigma);
     let box1 = vec![1f64 / (2 * b + 1) as f64; 2 * b + 1];
     let conv = |p: &[f64], q: &[f64]| {
@@ -361,19 +361,57 @@ fn coarse_noise_factor(sigma: f32, r: usize) -> f32 {
 /// Noise standard deviation of a log-domain plane: 1.4826 × the MAD of the
 /// fine high-pass (plane minus its 3×3 mean) over a 4× subsample.
 fn noise_level(l: &[f32], g: Grid) -> f32 {
-    let sg = Grid {
-        w: g.w.div_ceil(4),
-        h: g.h.div_ceil(4),
-    };
+    let sg = subsample_grid(g);
     let sub: Vec<f32> = (0..sg.h)
         .flat_map(|y| (0..sg.w).map(move |x| (x, y)))
         .map(|(x, y)| l[4 * y * g.w + 4 * x])
         .collect();
+    subsample_noise(sub, sg)
+}
+fn subsample_grid(g: Grid) -> Grid {
+    Grid {
+        w: g.w.div_ceil(4),
+        h: g.h.div_ceil(4),
+    }
+}
+fn subsample_noise(sub: Vec<f32>, sg: Grid) -> f32 {
     let mean = box_mean(&sub, sg, 1);
     let mut hp: Vec<f32> = sub.iter().zip(&mean).map(|(a, b)| a - b).collect();
     let med = median(&mut hp);
     let mut dev: Vec<f32> = hp.iter().map(|v| (v - med).abs()).collect();
     1.4826 * median(&mut dev) * (9f32 / 8.).sqrt()
+}
+/// [`noise_level`] of a plane of `width` × `height` from its 4× subsample
+/// alone, as a GPU pass gathers it: `sub` holds `ceil(width/4)` ×
+/// `ceil(height/4)` samples, row by row.
+pub fn noise_of_subsample(sub: Vec<f32>, width: usize, height: usize) -> Result<f32> {
+    let sg = subsample_grid(Grid {
+        w: width,
+        h: height,
+    });
+    ensure!(
+        sub.len() == sg.n() && sg.n() > 0,
+        "noise subsample has {} samples, expected {}",
+        sub.len(),
+        sg.n()
+    );
+    Ok(subsample_noise(sub, sg))
+}
+/// The [`noise_level`] of `toe_log` of green at the sites of the colour at
+/// offset (`ox`, `oy`) of a Bayer mosaic, which [`correct_mosaic`] measures on
+/// the whole half-resolution plane, from the samples it reads only.
+pub fn green_noise(mosaic: &[f32], size: Size, ox: usize, oy: usize) -> f32 {
+    let (w, h) = (size.width, size.height);
+    let g = half_grid(size, ox, oy);
+    let sg = subsample_grid(g);
+    let sub: Vec<f32> = (0..sg.h)
+        .flat_map(|j| (0..sg.w).map(move |i| (i, j)))
+        .map(|(i, j)| {
+            let n = green_neighbours(mosaic, w, h, ox + 8 * i, oy + 8 * j);
+            toe_log((n[0] + n[1] + n[2] + n[3]) * 0.25)
+        })
+        .collect();
+    subsample_noise(sub, sg)
 }
 fn median(v: &mut [f32]) -> f32 {
     if v.is_empty() {
@@ -701,21 +739,39 @@ struct HalfPlanes {
     /// clipped when any of them is.
     green_max: Vec<f32>,
 }
+/// The half-resolution grid of the photosites at (`ox`, `oy`) of a mosaic.
+fn half_grid(size: Size, ox: usize, oy: usize) -> Grid {
+    Grid {
+        w: (size.width - ox).div_ceil(2),
+        h: (size.height - oy).div_ceil(2),
+    }
+}
+/// Index `i` of `n` samples with the edge sample's neighbour mirrored.
+fn reflect(i: isize, n: usize) -> usize {
+    if i < 0 {
+        (-i) as usize
+    } else if i >= n as isize {
+        2 * n - 2 - i as usize
+    } else {
+        i as usize
+    }
+}
+/// The four axial neighbours of the sample at (`x`, `y`): left, right, up, down.
+fn green_neighbours(plane: &[f32], w: usize, h: usize, x: usize, y: usize) -> [f32; 4] {
+    let up = reflect(y as isize - 1, h);
+    let down = reflect(y as isize + 1, h);
+    let left = reflect(x as isize - 1, w);
+    let right = reflect(x as isize + 1, w);
+    [
+        plane[y * w + left],
+        plane[y * w + right],
+        plane[up * w + x],
+        plane[down * w + x],
+    ]
+}
 fn half_planes(plane: &[f32], size: Size, ox: usize, oy: usize) -> HalfPlanes {
-    let (w, h) = (size.width, size.height);
-    let grid = Grid {
-        w: (w - ox).div_ceil(2),
-        h: (h - oy).div_ceil(2),
-    };
-    let reflect = |i: isize, n: usize| -> usize {
-        if i < 0 {
-            (-i) as usize
-        } else if i >= n as isize {
-            2 * n - 2 - i as usize
-        } else {
-            i as usize
-        }
-    };
+    let w = size.width;
+    let grid = half_grid(size, ox, oy);
     let mut sites = vec![0f32; grid.n()];
     let mut green = vec![0f32; grid.n()];
     let mut green_max = vec![0f32; grid.n()];
@@ -726,8 +782,6 @@ fn half_planes(plane: &[f32], size: Size, ox: usize, oy: usize) -> HalfPlanes {
         .enumerate()
         .for_each(|(j, ((s, gr), gm))| {
             let y = oy + 2 * j;
-            let up = reflect(y as isize - 1, h);
-            let down = reflect(y as isize + 1, h);
             for (i, ((s, gr), gm)) in s
                 .iter_mut()
                 .zip(gr.iter_mut())
@@ -735,15 +789,8 @@ fn half_planes(plane: &[f32], size: Size, ox: usize, oy: usize) -> HalfPlanes {
                 .enumerate()
             {
                 let x = ox + 2 * i;
-                let left = reflect(x as isize - 1, w);
-                let right = reflect(x as isize + 1, w);
                 *s = plane[y * w + x];
-                let n = [
-                    plane[y * w + left],
-                    plane[y * w + right],
-                    plane[up * w + x],
-                    plane[down * w + x],
-                ];
+                let n = green_neighbours(plane, w, size.height, x, y);
                 *gr = (n[0] + n[1] + n[2] + n[3]) * 0.25;
                 *gm = n[0].max(n[1]).max(n[2]).max(n[3]);
             }
@@ -969,6 +1016,33 @@ mod tests {
         let a = [3., 1., 4., 1., 5.];
         assert_eq!(minmax(&a, g, 1, false), vec![1., 1., 1., 1., 1.]);
         assert_eq!(minmax(&a, g, 1, true), vec![3., 4., 4., 5., 5.]);
+    }
+
+    /// The GPU route measures noise from samples it gathers, not from the
+    /// half-resolution planes: the numbers must be the same.
+    #[test]
+    fn subsampled_noise_matches_the_plane_noise() {
+        let size = Size::new(70, 54).unwrap();
+        let plane: Vec<f32> = (0..size.pixels())
+            .map(|i| {
+                let h = (i as u32).wrapping_mul(0x9E37_79B1);
+                0.2 + 0.1 * ((h >> 8) as f32 / (1 << 24) as f32)
+            })
+            .collect();
+        for (ox, oy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let hp = half_planes(&plane, size, ox, oy);
+            let l_g = map(&hp.green, toe_log);
+            let want = noise_level(&l_g, hp.grid);
+            assert!(want > 0.);
+            assert_eq!(green_noise(&plane, size, ox, oy), want, "({ox}, {oy})");
+            let (sw, sh) = (hp.grid.w.div_ceil(4), hp.grid.h.div_ceil(4));
+            let sub = (0..sh)
+                .flat_map(|y| (0..sw).map(move |x| (x, y)))
+                .map(|(x, y)| hp.sites[4 * y * hp.grid.w + 4 * x])
+                .collect();
+            let want = noise_level(&hp.sites, hp.grid);
+            assert_eq!(noise_of_subsample(sub, hp.grid.w, hp.grid.h).unwrap(), want);
+        }
     }
 
     #[test]
