@@ -381,9 +381,10 @@ impl VulkanBackend {
         let bytes = data.len() as u64;
         let buffer =
             self.workspace_buffer(state, label, bytes, usage | wgpu::BufferUsages::COPY_DST);
-        let staging = self.workspace_buffer(state, "staging", bytes, staging::USAGE);
+        let mut block =
+            staging::Block::new(self.workspace_buffer(state, "staging", bytes, staging::USAGE));
         self.upload(
-            &staging,
+            &mut block,
             &[staging::Write {
                 buffer: &buffer,
                 offset: 0,

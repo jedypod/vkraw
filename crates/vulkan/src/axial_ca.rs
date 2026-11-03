@@ -832,7 +832,7 @@ impl super::VulkanBackend {
     ) -> Result<Plane> {
         let size = mosaic.size();
         self.upload(
-            &pool.staging,
+            &mut crate::staging::Block::new(pool.staging.clone()),
             &[crate::staging::Write {
                 buffer: &pool.mosaic,
                 offset: 0,

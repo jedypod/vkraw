@@ -4,7 +4,7 @@
 //! staging buffer for every call and fills it on one thread, which costs
 //! about six times as much for a 24 MP plane (`examples/bus.rs`). Small
 //! uniforms keep `write_buffer`.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use std::time::Duration;
 
@@ -22,6 +22,35 @@ pub(crate) struct Write<'a> {
     pub data: &'a [u8],
 }
 
+/// A staging buffer and the submission of the copies it last fed, if this
+/// holder submitted any: a reused block waits for exactly that.
+pub(crate) struct Block {
+    buffer: wgpu::Buffer,
+    copy: Option<wgpu::SubmissionIndex>,
+}
+impl Block {
+    /// A block taken from a lease. The lease that held it before returned
+    /// after its last submission, so no copy of it is pending.
+    pub fn new(buffer: wgpu::Buffer) -> Self {
+        Self { buffer, copy: None }
+    }
+}
+
+/// The staging bytes `writes` take. Copies need their lengths and offsets
+/// aligned, which a misaligned slice would otherwise fail inside wgpu.
+pub(crate) fn staged_bytes(writes: &[Write<'_>]) -> Result<u64> {
+    let align = wgpu::COPY_BUFFER_ALIGNMENT;
+    writes.iter().try_fold(0, |at, write| {
+        let bytes = write.data.len() as u64;
+        ensure!(
+            bytes.is_multiple_of(align) && write.offset.is_multiple_of(align),
+            "GPU upload of {bytes} bytes at offset {} is not aligned to {align} bytes",
+            write.offset
+        );
+        Ok(at + bytes)
+    })
+}
+
 /// Copy `source` into the equally long `destination` in parallel chunks.
 fn fill(destination: &mut [u8], source: &[u8]) {
     destination
@@ -36,26 +65,38 @@ impl super::VulkanBackend {
     /// the copies, which every later submission follows. The block must
     /// stay leased until the copies complete; an operation's lease, restored
     /// only after its last submission, guarantees that.
-    pub(crate) fn upload(&self, staging: &wgpu::Buffer, writes: &[Write<'_>]) -> Result<()> {
-        let total: usize = writes.iter().map(|write| write.data.len()).sum();
+    ///
+    /// An error leaves the block mapped or its map pending. None is a
+    /// [`crate::FrameError`], so [`crate::keeps_buffers`] drops the lease
+    /// that holds the block instead of returning it to the free list.
+    pub(crate) fn upload(&self, staging: &mut Block, writes: &[Write<'_>]) -> Result<()> {
+        let total = staged_bytes(writes)?;
+        ensure!(
+            total <= staging.buffer.size(),
+            "GPU upload of {total} bytes exceeds its {}-byte staging block",
+            staging.buffer.size()
+        );
         if total == 0 {
             return Ok(());
         }
-        let slice = staging.slice(..total as u64);
+        let slice = staging.buffer.slice(..total);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Write, move |result| {
             let _ = tx.send(result);
         });
-        // An idle block maps on the next poll. Waiting on the queue, which
-        // may hold another frame's work, is only for a block still copying.
+        // An idle block maps in this poll, or in another thread's poll that
+        // took it first and is about to call back. A block still copying
+        // waits for its own copy's submission, not for later frames' work.
         self.device.poll(wgpu::PollType::Poll)?;
         let mapped = match rx.try_recv() {
             Ok(mapped) => mapped,
             Err(_) => {
-                self.device.poll(wgpu::PollType::Wait {
-                    submission_index: None,
-                    timeout: Some(Duration::from_secs(60)),
-                })?;
+                if let Some(copy) = staging.copy.take() {
+                    self.device.poll(wgpu::PollType::Wait {
+                        submission_index: Some(copy),
+                        timeout: Some(Duration::from_secs(60)),
+                    })?;
+                }
                 rx.recv_timeout(Duration::from_secs(1))
                     .context("GPU staging map timeout")?
             }
@@ -70,7 +111,7 @@ impl super::VulkanBackend {
                 rest = tail;
             }
         }
-        staging.unmap();
+        staging.buffer.unmap();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -79,10 +120,10 @@ impl super::VulkanBackend {
         let mut at = 0;
         for write in writes.iter().filter(|write| !write.data.is_empty()) {
             let bytes = write.data.len() as u64;
-            encoder.copy_buffer_to_buffer(staging, at, write.buffer, write.offset, bytes);
+            encoder.copy_buffer_to_buffer(&staging.buffer, at, write.buffer, write.offset, bytes);
             at += bytes;
         }
-        self.queue.submit([encoder.finish()]);
+        staging.copy = Some(self.queue.submit([encoder.finish()]));
         Ok(())
     }
 }
@@ -98,6 +139,43 @@ mod tests {
             let mut destination = vec![0; length];
             fill(&mut destination, &source);
             assert_eq!(destination, source);
+        }
+    }
+
+    /// A misaligned write fails at the boundary, and as a GPU failure, so the
+    /// lease holding the block is dropped rather than restored.
+    #[test]
+    fn misaligned_writes_are_rejected_before_the_gpu_sees_them() {
+        let gpu = match crate::VulkanBackend::new() {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+                    "{error:#}"
+                );
+                return;
+            }
+        };
+        let buffer = |usage| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let destination = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let mut staging = Block::new(buffer(USAGE));
+        for (offset, data) in [(0, &[1u8, 2, 3][..]), (2, &[1, 2, 3, 4][..])] {
+            let write = Write {
+                buffer: &destination,
+                offset,
+                data,
+            };
+            let result = gpu.upload(&mut staging, &[write]);
+            let error = result.as_ref().unwrap_err().to_string();
+            assert!(error.contains("not aligned"), "{error}");
+            assert!(!crate::keeps_buffers(&result));
         }
     }
 
@@ -127,7 +205,7 @@ mod tests {
         use wgpu::BufferUsages as U;
         let destination = buffer(U::STORAGE | U::COPY_DST | U::COPY_SRC);
         let download = buffer(U::COPY_DST | U::MAP_READ);
-        let staging = buffer(USAGE);
+        let mut staging = Block::new(buffer(USAGE));
         let first: Vec<f32> = (0..samples).map(|i| i as f32).collect();
         let second: Vec<f32> = (0..samples).map(|i| -(i as f32)).collect();
         fn write<'a>(buffer: &'a wgpu::Buffer, offset: u64, data: &'a [f32]) -> Write<'a> {
@@ -142,8 +220,8 @@ mod tests {
             write(&destination, 0, &first),
             write(&destination, half, &[]),
         ];
-        gpu.upload(&staging, &written).unwrap();
-        gpu.upload(&staging, &[write(&destination, half, &second)])
+        gpu.upload(&mut staging, &written).unwrap();
+        gpu.upload(&mut staging, &[write(&destination, half, &second)])
             .unwrap();
         let mut encoder = gpu
             .device
