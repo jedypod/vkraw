@@ -94,18 +94,39 @@ plane of the scene and so are the blue ones; green at a red or blue site is the
 mean of its four axial green neighbours. The two plane pairs are corrected with
 half the radius, green photosites are untouched, and the demosaic then builds
 red's and blue's detail from green on corrected rather than fringed samples.
-The pass runs on the host at the start of the highlight stage, after the clip
-estimate and the lateral CA warp and before the reconstruction, which then
-fills clipped photosites from defringed donors instead of carrying the fringe
-into its infill; afterwards the infill would count as clipped and keep its
-tint. Lateral CA aligns the channels' edges before the axial fit reads them,
-and its warp happens on the host too rather than in the device's demosaic
-submit. Clipped photosites are those at the estimated clip levels. CFA
-exports (`--cfa 2` and above) carry it too and the GPU demosaic route is
-otherwise unchanged. About 80 ms per megapixel of the mosaic on the CPU at
-the default radius (32-thread EPYC 7302P; the demosaiced route below takes
-about 390). The window sums of a group share one multi-lane box filter pass
-and the buffers are reused between operations. A plain Lanczos warp ahead of
+The pass runs at the start of the highlight stage, after the clip estimate
+and the lateral CA warp and before the reconstruction, which then fills
+clipped photosites from defringed donors instead of carrying the fringe into
+its infill; afterwards the infill would count as clipped and keep its tint.
+Lateral CA aligns the channels' edges before the axial fit reads them, and
+its warp happens on the host too rather than in the GPU's demosaic submit.
+Clipped photosites are those at the estimated clip levels. CFA exports
+(`--cfa 2` and above) carry it too and the GPU demosaic route is otherwise
+unchanged.
+
+On the host it takes about 80 ms per megapixel of the mosaic at the default
+radius (32-thread EPYC 7302P; the demosaiced route below takes about 390).
+The window sums of a group share one multi-lane box filter pass and the
+buffers are reused between operations.
+
+With the GPU backend the pass runs on the GPU instead, as a standalone call
+like the highlight stage's Laplacian solve: the mosaic is uploaded, red and
+blue are corrected on their half-resolution grids, and the mosaic comes back.
+The passes are the host's, in the host's order (about 220 dispatches at the
+default radius), with the window sums that feed a variance kept in
+compensated pairs so that `E[k²] − E[k]²` on log values near 10 does not
+cancel; the measured noise stays a host scalar, and the spill pass's noise,
+which is that of the transfer's result, comes from a small download between
+the two. It takes about 15 ms per megapixel on an RTX 3060 (0.37 s at 24 MP,
+0.73 s at 52.7 MP), about half of it the upload and download, and holds 46
+bytes of GPU memory per mosaic pixel, kept between frames and released before
+the Laplacian pool when something else needs the room. The result differs
+from the host pass by 6e-6 stops on average over the active area of a real
+52.7 MP frame and 0.07 at the worst sample; where fit windows are
+noise-dominated the host itself moves by such amounts when its input changes
+in the seventh digit. X-Trans and
+RGB sources, a mosaic the GPU cannot hold, and any frame the GPU declines or
+fails on take the host pass, which is also the CPU backend's only route. A plain Lanczos warp ahead of
 the reconstruction rang above clip plateaus and smeared their edges into the
 reconstruction's donor band, which left colour blotches and a sky 0.04 stops
 less red on the Sigma frame; the warp therefore keeps the clipped set as a
@@ -129,7 +150,9 @@ level count as clipped and are left alone.
 ## Validation
 
 `crates/core/tests/axial_ca_reference.rs` checks both routes against the numpy
-prototype on a 128×128 synthetic scene (mean difference under 0.01 stops). On
+prototype on a 128×128 synthetic scene (mean difference under 0.01 stops); the
+GPU route's tests (`crates/vulkan/src/axial_ca.rs`) hold it to the same fixture
+and to the host pass. On
 the prototype's synthetic scene with channels blurred by σ = 1.8 / 0.8 / 2.6,
 the RMSE against the target in which every channel carries the sharpest
 channel's blur falls from 0.60 to 0.26 stops at edges, disc interiors change by

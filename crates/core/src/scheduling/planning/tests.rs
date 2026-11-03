@@ -982,3 +982,48 @@ fn half_tiles_hold_binary16_rgb_and_skip_the_colour_pass() {
     options.highlight = std::sync::Arc::new(crate::highlight::RHI);
     assert!(half_tiles(&options, &settings));
 }
+
+/// A backend that runs the axial CA pass on its GPU adds the bytes it holds to
+/// the shared workspace, once the pass is on and for mosaics only.
+#[test]
+fn the_axial_pass_reserves_its_gpu_bytes_in_the_shared_workspace() {
+    struct Axial;
+    impl ComputeBackend for Axial {
+        fn axial_ca_bytes(&self, _: Size, _: &crate::axial_ca::Settings) -> Option<usize> {
+            Some(1 << 20)
+        }
+        fn name(&self) -> &'static str {
+            "axial"
+        }
+        fn supports(&self, algorithm: &dyn crate::backend::DemosaicAlgorithm) -> bool {
+            CpuBackend.supports(algorithm)
+        }
+        fn working_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        ) -> Result<usize> {
+            CpuBackend.working_bytes(size, algorithm)
+        }
+        fn demosaic(
+            &self,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+            input: &crate::image::CfaImage<crate::image::Interpolation>,
+        ) -> Result<crate::image::RgbImage<crate::image::Interpolation>> {
+            CpuBackend.demosaic(algorithm, input)
+        }
+    }
+    let size = Size::new(64, 48).unwrap();
+    let frame = Probed::mosaic(size);
+    let off = DevelopOptions::default();
+    let on = DevelopOptions {
+        axial_ca: Some(Default::default()),
+        ..DevelopOptions::default()
+    };
+    let shared =
+        |options: &DevelopOptions| shared_workspace(frame, options, &Axial, Output::F32).unwrap();
+    assert_eq!(shared(&on), shared(&off) + (1 << 20));
+    assert_eq!(gpu_axial_ca(frame, &off, &Axial), None);
+    assert_eq!(gpu_axial_ca(frame, &on, &CpuBackend), None);
+    assert_eq!(gpu_axial_ca(frame, &on, &Axial), Some(1 << 20));
+}

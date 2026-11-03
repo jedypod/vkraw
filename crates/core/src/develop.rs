@@ -430,8 +430,15 @@ fn correct_cfa(
     // The demosaic then builds red and blue detail from green on corrected
     // samples. Clipped photosites are those at the estimated clip levels.
     if let (Some(settings), CfaKind::Bayer) = (options.axial_ca, kind) {
+        // The backend's GPU takes the pass when it can; the host does not
+        // otherwise.
         frame.mosaic.plane =
-            crate::axial_ca::correct_mosaic(&frame.mosaic, highlights.clipping, &settings)?;
+            match backend.try_axial_ca_mosaic(&frame.mosaic, highlights.clipping, &settings)? {
+                Some(plane) => plane,
+                None => {
+                    crate::axial_ca::correct_mosaic(&frame.mosaic, highlights.clipping, &settings)?
+                }
+            };
     }
     highlights.time += start.elapsed();
     Ok(())
@@ -1765,6 +1772,111 @@ mod tests {
         ) -> Result<RgbImage<Interpolation>> {
             crate::backend::CpuBackend.demosaic(algorithm, input)
         }
+    }
+
+    /// The host backend, claiming the axial CA pass and declining it when
+    /// asked to run it.
+    struct DecliningAxial(std::sync::atomic::AtomicUsize);
+    impl ComputeBackend for DecliningAxial {
+        fn try_axial_ca_mosaic(
+            &self,
+            _: &CfaImage<Linear>,
+            _: [f32; 3],
+            _: &crate::axial_ca::Settings,
+        ) -> Result<Option<Plane>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(None)
+        }
+        fn axial_ca_bytes(&self, _: Size, _: &crate::axial_ca::Settings) -> Option<usize> {
+            Some(0)
+        }
+        fn name(&self) -> &'static str {
+            "cpu"
+        }
+        fn supports(&self, algorithm: &dyn crate::backend::DemosaicAlgorithm) -> bool {
+            crate::backend::CpuBackend.supports(algorithm)
+        }
+        fn working_bytes(
+            &self,
+            size: Size,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        ) -> Result<usize> {
+            crate::backend::CpuBackend.working_bytes(size, algorithm)
+        }
+        fn demosaic(
+            &self,
+            algorithm: &dyn crate::backend::DemosaicAlgorithm,
+            input: &CfaImage<Interpolation>,
+        ) -> Result<RgbImage<Interpolation>> {
+            crate::backend::CpuBackend.demosaic(algorithm, input)
+        }
+    }
+
+    #[test]
+    fn a_declined_axial_correction_is_applied_on_the_host() {
+        let size = Size::new(96, 64).unwrap();
+        let frame = || RawFrame {
+            mosaic: CfaImage::new(
+                Plane::from_fn(size, |x, y| {
+                    let (x, y) = (x as f32, y as f32);
+                    0.4 + 0.2 * ((x / 7.3).sin() * (y / 5.1).sin())
+                        + 0.1 * ((x / 23. + y / 31.).sin() * 6.).tanh()
+                }),
+                BayerPattern::Rggb,
+            )
+            .unwrap(),
+            crop: Rect::full(size),
+            active_area: Rect::full(size),
+            source_orientation: Orientation(1),
+            applied_orientation: Orientation(1),
+            clipping: [1.; 3],
+            white_level: 1.,
+            lateral_ca: None,
+            metadata: Default::default(),
+        };
+        let options = DevelopOptions {
+            white_balance: WhiteBalance::None,
+            highlight: std::sync::Arc::new(highlight::OFF),
+            axial_ca: Some(Default::default()),
+            ..Default::default()
+        };
+        let declining = DecliningAxial(Default::default());
+        let declined = develop(frame(), &options, &declining).unwrap();
+        let host = develop(frame(), &options, &crate::backend::CpuBackend).unwrap();
+        assert_eq!(declining.0.into_inner(), 1);
+        let (DevelopedPixels::Rgb(a), DevelopedPixels::Rgb(b)) = (&declined.pixels, &host.pixels)
+        else {
+            panic!("float output")
+        };
+        assert!(
+            a.planes()
+                .iter()
+                .zip(b.planes())
+                .all(|(a, b)| a.data() == b.data())
+        );
+        assert_eq!(
+            declined.metadata.get("axial-ca"),
+            host.metadata.get("axial-ca")
+        );
+        // The pass did something to this frame.
+        let uncorrected = develop(
+            frame(),
+            &DevelopOptions {
+                axial_ca: None,
+                ..options.clone()
+            },
+            &crate::backend::CpuBackend,
+        )
+        .unwrap();
+        let DevelopedPixels::Rgb(c) = &uncorrected.pixels else {
+            panic!("float output")
+        };
+        assert!(
+            a.planes()
+                .iter()
+                .zip(c.planes())
+                .any(|(a, c)| a.data() != c.data())
+        );
     }
 
     #[test]

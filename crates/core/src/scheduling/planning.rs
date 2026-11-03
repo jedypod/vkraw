@@ -447,6 +447,7 @@ fn shared_workspace(
     Ok(backend
         .working_bytes(frame.size, options.algorithm.as_ref())?
         .saturating_add(device_lateral_ca(frame, options, backend).unwrap_or(0))
+        .saturating_add(gpu_axial_ca(frame, options, backend).unwrap_or(0))
         .saturating_sub(output.frame_buffers(frame.size)?))
 }
 
@@ -474,6 +475,24 @@ fn device_lateral_ca(
         (Some(demosaiced), Some(mosaic)) => Some(demosaiced.max(mosaic)),
         (demosaiced, mosaic) => demosaiced.or(mosaic),
     }
+}
+
+/// The GPU workspace the axial CA pass holds when `backend` runs it on its
+/// GPU, beside the demosaic's; None when the frame is not corrected that way,
+/// or is a CFA export, which reserves no demosaic workspace. The host pass
+/// keeps the mosaic it already holds and needs no more. A probe does not tell
+/// Bayer from X-Trans, so X-Trans frames, which the GPU does not take, are
+/// reserved for as well.
+fn gpu_axial_ca(
+    frame: Probed,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> Option<usize> {
+    let settings = options.axial_ca?;
+    if options.cfa.is_some() || frame.layout != Layout::Mosaic {
+        return None;
+    }
+    backend.axial_ca_bytes(frame.size, &settings)
 }
 
 /// A frame's own reservation, excluding the shared demosaic workspace: its
