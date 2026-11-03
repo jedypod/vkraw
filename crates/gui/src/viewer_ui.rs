@@ -421,6 +421,7 @@ pub fn drop_overlay(ctx: &egui::Context) {
 }
 fn body(ui: &mut Ui, s: &mut ViewerShared) {
     snapshot_keys(ui, s);
+    navigation_keys(ui, s);
     egui::TopBottomPanel::top("viewer-controls").show_inside(ui, |ui| controls(ui, s));
     egui::TopBottomPanel::bottom("viewer-status").show_inside(ui, |ui| status(ui, s));
     if s.sequence.is_some() {
@@ -469,6 +470,30 @@ pub(crate) fn snapshot_keys(ui: &Ui, s: &mut ViewerShared) {
             ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
     }
+}
+/// Modified navigation keys also work with a focused timeline or button.
+fn navigation_keys(ui: &Ui, s: &mut ViewerShared) {
+    let typing = ui
+        .memory(|m| m.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+    if typing || !(s.native || ui.rect_contains_pointer(ui.max_rect())) {
+        return;
+    }
+    ui.input_mut(|i| {
+        let modifiers = i.modifiers;
+        let single = modifiers.matches_exact(egui::Modifiers::SHIFT);
+        let ten = modifiers.matches_exact(egui::Modifiers::ALT | egui::Modifiers::SHIFT);
+        if !single && !(ten && s.sequence.is_some()) {
+            return;
+        }
+        let direction = i32::from(i.consume_key(modifiers, egui::Key::F))
+            - i32::from(i.consume_key(modifiers, egui::Key::D));
+        if s.sequence.is_some() {
+            s.step += direction * if ten { 10 } else { 1 };
+        } else {
+            s.clip_step += direction;
+        }
+    });
 }
 fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
     let Some(sequence) = &s.sequence else {
@@ -869,10 +894,11 @@ fn fit_geometry(
     )
 }
 /// Viewer keys: R/G/B toggle a channel, Shift+R resets exposure, gamma and
-/// channels, Ctrl+Shift+R (Cmd on macOS) fits the window to the image, Left/Right step
-/// through a sequence (Shift jumps ten), Up/Down step through the queue's clips,
-/// Space toggles full frame, F or 0 fits, H fills, 1–5 zoom to 100–500% and
-/// Alt+1–5 to 100–20%, +/− double or halve.
+/// channels, Ctrl+Shift+R (Cmd on macOS) fits the window to the image,
+/// Left/Right step through a sequence (Shift jumps ten) or between stills,
+/// Up/Down step through the queue's clips, Space toggles full frame, F or 0
+/// fits, H fills, 1–5 zoom to 100–500% and Alt+1–5 to 100–20%, +/− double or
+/// halve. Shift+F/D and Alt+Shift+F/D are handled by [`navigation_keys`].
 const ZOOM_KEYS: [(egui::Key, f32); 5] = [
     (egui::Key::Num1, 1.),
     (egui::Key::Num2, 2.),
@@ -908,6 +934,10 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
             if i.key_pressed(egui::Key::ArrowRight) {
                 s.step += step;
             }
+        }
+        if s.sequence.is_none() && i.modifiers.is_none() {
+            s.clip_step += i32::from(i.key_pressed(egui::Key::ArrowRight))
+                - i32::from(i.key_pressed(egui::Key::ArrowLeft));
         }
         if i.modifiers.matches_exact(egui::Modifiers::ALT) {
             for (key, zoom) in ZOOM_KEYS {

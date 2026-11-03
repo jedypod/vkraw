@@ -1150,10 +1150,12 @@ fn viewer_keys_and_gestures() {
     hover(&mut h, centre);
 
     // Up/Down follow the tree order: subfolder b (f1, f3), then f0, f2;
-    // Left/Right only step within a sequence.
+    // Left/Right also step between individual stills.
     let name =
         |h: &Harness<'static, VKrawApp>| viewer(h.state()).state.target().unwrap().name.clone();
     tap(&mut h, egui::Key::ArrowRight);
+    assert_eq!(name(&h), "f3.dng");
+    tap(&mut h, egui::Key::ArrowLeft);
     assert_eq!(name(&h), "f1.dng");
     let mut seen = vec![name(&h)];
     for _ in 0..4 {
@@ -1623,7 +1625,8 @@ fn the_viewer_docks_and_floats() {
 }
 
 /// Up/Down step clips in the tree order and return to the frame last viewed
-/// in a sequence; Left/Right stay within the sequence.
+/// in a sequence; Left/Right stay within the sequence, and Shift+F/D and
+/// Alt+Shift+F/D step one or ten frames, also over the focused slider.
 #[test]
 fn up_and_down_step_clips_left_and_right_step_sequence_frames() {
     let d = tempfile::tempdir().unwrap();
@@ -1687,6 +1690,24 @@ fn up_and_down_step_clips_left_and_right_step_sequence_frames() {
         press(&mut h, shift, egui::Key::ArrowLeft),
         "take_000000.DNG"
     );
+    assert_eq!(press(&mut h, shift, egui::Key::F), "take_000001.DNG");
+    assert_eq!(press(&mut h, shift, egui::Key::D), "take_000000.DNG");
+    let jump = shift | egui::Modifiers::ALT;
+    assert_eq!(press(&mut h, jump, egui::Key::F), "take_000004.DNG");
+    assert_eq!(press(&mut h, jump, egui::Key::D), "take_000000.DNG");
+    assert_eq!(press(&mut h, none, egui::Key::ArrowUp), "solo.DNG");
+    assert_eq!(
+        press(&mut h, none, egui::Key::ArrowRight),
+        "take_000000.DNG"
+    );
+    assert_eq!(press(&mut h, none, egui::Key::ArrowUp), "solo.DNG");
+    assert_eq!(press(&mut h, shift, egui::Key::F), "take_000000.DNG");
+    assert_eq!(press(&mut h, none, egui::Key::ArrowDown), "last.DNG");
+    assert_eq!(press(&mut h, shift, egui::Key::D), "take_000000.DNG");
+    h.get_by_label("Sequence frame").focus();
+    h.step();
+    assert_eq!(press(&mut h, shift, egui::Key::F), "take_000001.DNG");
+    assert_eq!(press(&mut h, jump, egui::Key::D), "take_000000.DNG");
 }
 
 /// Space over the viewer shows it alone, docked or floating.

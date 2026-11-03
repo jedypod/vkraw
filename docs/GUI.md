@@ -327,9 +327,13 @@ drag started. Any other left drag pans, with or without Alt.
 **Fit window** (Ctrl+Shift+R; Cmd+Shift+R on macOS) resizes the viewer window
 to the image at the current zoom, keeping it within the monitor and
 correcting once if the toolbar or status line rewraps at the new width.
-Left and Right show the previous or next frame in the queue's listed order,
-continuing into the next folder; **Shift+Left/Right** moves ten frames, clamped
-at the ends. The shortcut also works when the sequence slider has focus.
+**Left/Right** move between still images, or within the current sequence.
+**Shift+F/D** move forward/back one still or sequence frame;
+**Alt+Shift+F/D** move forward/back ten sequence frames. The existing
+**Shift+Left/Right** ten-frame sequence shortcut remains available, including
+when the sequence slider has focus. Steps stop at the ends and skip gaps.
+**Up/Down** move between clips (sequences or standalone images).
+
 Zoom, pan and Fit/Fill mode remain across image navigation. The centre keeps
 its fractional horizontal and vertical position; manual zoom scales inversely
 with image width. Matching aspect ratios therefore show the same relative
