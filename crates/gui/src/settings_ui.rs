@@ -707,7 +707,7 @@ fn lateral_ca_control(
     let toggled = ui
         .add_enabled(
             inactive.is_none(),
-            egui::Checkbox::new(&mut on, "Correct lateral CA"),
+            egui::Checkbox::new(&mut on, "Lateral CA"),
         )
         .on_hover_text(&d.help)
         .changed();

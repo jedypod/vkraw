@@ -2006,7 +2006,7 @@ fn lateral_ca_is_a_checkbox_solving_each_sequence_on_its_first_frame() {
     h.set_size(egui::vec2(1500., 2400.));
     h.state_mut().set_detect_sequences(true);
     let checkbox = |h: &mut Harness<'static, VKrawApp>| {
-        h.get_by_role_and_label(Role::CheckBox, "Correct lateral CA")
+        h.get_by_role_and_label(Role::CheckBox, "Lateral CA")
             .click();
         h.step();
         h.step();
