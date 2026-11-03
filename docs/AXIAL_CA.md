@@ -99,7 +99,10 @@ lateral CA correction, whose resampling then happens on the host too rather
 than in the device's demosaic submit: lateral CA aligns the channels' edges
 before the axial fit reads them. Clipped photosites are those at the sensor's
 clip levels. CFA exports (`--cfa 2` and above) carry it too and the GPU
-demosaic route is otherwise unchanged. About 10 ms per megapixel on the CPU.
+demosaic route is otherwise unchanged. About 80 ms per megapixel of the mosaic
+on the CPU at the default radius (32-thread EPYC 7302P; the demosaiced route
+below takes about 390). The window sums of a group share one multi-lane box
+filter pass and the buffers are reused between operations.
 Running it before reconstruction instead, so the reconstruction reads
 defringed neighbours, would need the lateral warp before reconstruction as
 well; on the Sigma frame that order left the reconstructed sky 0.04 stops
