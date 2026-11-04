@@ -161,8 +161,8 @@ impl Route {
         self.note = None;
     }
     /// One step from two of its parts: on the CPU if either part was, else
-    /// in GPU tiles if either part was. The first note is kept, and the GPU
-    /// details add up.
+    /// in GPU tiles if either part was. The first note and request are kept,
+    /// and the GPU details add up.
     pub fn join(self, other: Route) -> Route {
         let rank = |ran| match ran {
             Ran::Gpu => 0,
@@ -176,7 +176,7 @@ impl Route {
                 self.ran
             },
             note: self.note.or(other.note),
-            timing: self.timing || other.timing,
+            timing: self.timing,
             gpu: match (self.gpu, other.gpu) {
                 (Some(a), Some(b)) => Some(a + b),
                 (a, b) => a.or(b),
