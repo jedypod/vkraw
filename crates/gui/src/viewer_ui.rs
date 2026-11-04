@@ -98,6 +98,8 @@ pub struct ViewerShared {
     pub clip_step: i32,
     /// Hide the main window's other panes and the settings column.
     pub full_frame: bool,
+    /// The processing details panel is open ([`crate::details_ui`]).
+    pub details_open: bool,
     pub sequence: Option<Arc<Sequence<FrameId>>>,
     pub requested_frame: Option<FrameId>,
     /// The movie LUT shown in place of the tonescale.
@@ -164,6 +166,7 @@ impl ViewerShared {
             step: 0,
             clip_step: 0,
             full_frame: false,
+            details_open: false,
             sequence: None,
             requested_frame: None,
             lut: None,
@@ -1061,6 +1064,7 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
         );
     }
     let image = s.displayed_image();
+    let mut open_details = false;
     if let Some(target) = s.displayed_target().or_else(|| s.state.target()) {
         ui.horizontal_wrapped(|ui| {
             // Metadata and inspector values describe the displayed pixels.
@@ -1073,7 +1077,17 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
                 image.view.width, image.view.height, image.revision,
             ));
             ui.label("|");
-            ui.label(RichText::new(timing_summary(&image.timings, image.start)).strong());
+            let timing = egui::Label::new(
+                RichText::new(timing_summary(&image.timings, image.start)).strong(),
+            )
+            .sense(Sense::click());
+            if ui
+                .add(timing)
+                .on_hover_text(format!("{}: where each step ran", crate::details_ui::TITLE))
+                .clicked()
+            {
+                open_details = true;
+            }
             if image.view.nonfinite > 0 {
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
@@ -1090,6 +1104,7 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
     } else {
         ui.strong("Select a RAW frame");
     }
+    s.details_open |= open_details;
 }
 fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let rect = ui.max_rect();

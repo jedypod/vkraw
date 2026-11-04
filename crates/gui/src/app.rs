@@ -1764,6 +1764,10 @@ impl VKrawApp {
                 ui.close();
             }
             ui.separator();
+            if ui.button(crate::details_ui::TITLE).clicked() {
+                self.viewer.lock().unwrap().details_open = true;
+                ui.close();
+            }
             if ui.button("About and diagnostics").clicked() {
                 self.about = true;
                 ui.close();
@@ -1988,6 +1992,7 @@ impl VKrawApp {
         });
     }
     fn windows(&mut self, ctx: &egui::Context) {
+        crate::details_ui::window(ctx, &mut self.viewer.lock().unwrap());
         if let Some(text) = &mut self.glob_entry {
             let mut open = true;
             let mut submit = None;

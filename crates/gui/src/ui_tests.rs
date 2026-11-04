@@ -866,6 +866,42 @@ fn an_unchanged_viewer_requests_exactly_one_preview() {
     assert!(!h.state().coordinator.preview_busy());
 }
 
+/// The processing details panel shows the displayed preview's steps. Its
+/// detailed GPU timing starts off, asks for the frame again when turned on,
+/// and turns off when the panel closes.
+#[test]
+fn processing_details_time_previews_only_while_open() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 1);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let file = root.join("f0.dng");
+    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
+    add(&mut h, vec![file]);
+    until(&mut h, "first preview", |a| {
+        viewer(a).state.image().is_some()
+    });
+    h.get_by_label("☰ Menu").click_accesskit();
+    h.step();
+    h.get_by_label(crate::details_ui::TITLE).click_accesskit();
+    h.step();
+    h.get_by_label("This frame");
+    h.get_by_label("demosaic");
+    // The CPU backend of the tests has no GPU sections.
+    assert!(h.query_by_label("GPU memory").is_none());
+    h.get_by_label_contains("No GPU: CPU");
+    assert!(!viewer(h.state()).state.gpu_timing());
+    let first = revision(h.state());
+    h.get_by_label(crate::details_ui::TIMING).click_accesskit();
+    until(&mut h, "a timed preview", |a| revision(a) > first);
+    assert!(viewer(h.state()).state.gpu_timing());
+    h.get_by_label("Close window").click_accesskit();
+    h.step();
+    let v = viewer(h.state());
+    assert!(!v.details_open && !v.state.gpu_timing());
+}
+
 /// X-Trans frames look like any other in the settings; the viewer's status
 /// bar warns while the selected algorithm is not the one that ran.
 #[test]

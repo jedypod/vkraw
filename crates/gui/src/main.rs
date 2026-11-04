@@ -2,6 +2,7 @@
 //! in the float viewer, and export one frame or the whole queue.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
+mod details_ui;
 mod dialogs;
 mod numeric;
 mod queue_ui;
