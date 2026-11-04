@@ -8,7 +8,8 @@
 //! both wall times: the develop stage's throughput when one frame's download
 //! is copied out while the next frame records and computes. With
 //! `--preview`, time decode and develop of the RAW file through the
-//! scheduler's preview path instead, timed on the GPU with `--profile`.
+//! scheduler's preview path instead, timed on the GPU with `--profile`,
+//! which also prints the last preview's trace.
 use anyhow::Context;
 use std::{
     path::Path,
@@ -48,9 +49,10 @@ fn preview_latency(
             ..Default::default()
         };
         let mut times = Vec::new();
+        let mut trace = None;
         for _ in 0..=repeats {
             let start = Instant::now();
-            scheduling::develop_preview(
+            let preview = scheduling::develop_preview(
                 &source.into(),
                 &options,
                 &ExrSettings::default(),
@@ -63,6 +65,10 @@ fn preview_latency(
                 |_| {},
             )?;
             times.push(start.elapsed().as_secs_f64() * 1000.);
+            trace = Some(preview.timings.trace);
+        }
+        if gpu_timing && let Some(trace) = trace {
+            eprintln!("TRACE {name} {trace:#?}");
         }
         // The first preview compiles and allocates; report warm ones.
         let mut warm = times.split_off(1);
