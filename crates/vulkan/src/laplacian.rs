@@ -556,7 +556,7 @@ impl super::VulkanBackend {
         rx.recv_timeout(Duration::from_secs(1))
             .context("Laplacian download timeout")??;
         let mapped = pool.readback.slice(..bytes).get_mapped_range();
-        let (out, finite) = super::readback::copy_plane(&mapped);
+        let (out, finite) = self.host(|| super::readback::copy_plane(&mapped));
         drop(mapped);
         pool.readback.unmap();
         if !finite {

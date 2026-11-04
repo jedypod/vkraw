@@ -104,12 +104,15 @@ impl super::VulkanBackend {
         mapped?;
         {
             let mut view = slice.get_mapped_range_mut();
-            let mut rest: &mut [u8] = &mut view;
-            for write in writes {
-                let (head, tail) = std::mem::take(&mut rest).split_at_mut(write.data.len());
-                fill(head, write.data);
-                rest = tail;
-            }
+            let view: &mut [u8] = &mut view;
+            self.host(|| {
+                let mut rest = view;
+                for write in writes {
+                    let (head, tail) = std::mem::take(&mut rest).split_at_mut(write.data.len());
+                    fill(head, write.data);
+                    rest = tail;
+                }
+            });
         }
         staging.buffer.unmap();
         let mut encoder = self

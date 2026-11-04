@@ -708,7 +708,7 @@ impl super::VulkanBackend {
         rx.recv_timeout(Duration::from_secs(1))
             .context("axial CA download timeout")??;
         let mapped = buffer.slice(..bytes).get_mapped_range();
-        let (samples, finite) = crate::readback::copy_plane(&mapped);
+        let (samples, finite) = self.host(|| crate::readback::copy_plane(&mapped));
         drop(mapped);
         buffer.unmap();
         if !finite {
@@ -856,7 +856,8 @@ impl super::VulkanBackend {
         for colour in [0, 2] {
             let offset = site_offset(pattern, colour)?;
             let g = Grid::of(size, offset[0], offset[1]);
-            let noise_g = axial_ca::green_noise(mosaic.samples(), size, offset[0], offset[1]);
+            let noise_g =
+                self.host(|| axial_ca::green_noise(mosaic.samples(), size, offset[0], offset[1]));
             let clip = [clipping[colour], clipping[1]].map(|level| level * axial_ca::CLIP_FRACTION);
             let mut first = program();
             first.extract(g, size, offset, clip);
@@ -885,11 +886,8 @@ impl super::VulkanBackend {
                         bytes,
                     );
                 })?;
-            let noise_k = axial_ca::noise_of_subsample(
-                self.read_axial_ca(&pool.subsample, bytes, submission)?,
-                g.w,
-                g.h,
-            )?;
+            let subsample = self.read_axial_ca(&pool.subsample, bytes, submission)?;
+            let noise_k = self.host(|| axial_ca::noise_of_subsample(subsample, g.w, g.h))?;
             let mut second = program();
             second.spill(g, radius, noise_k);
             second.scatter(g, size, offset);

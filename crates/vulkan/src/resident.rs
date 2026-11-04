@@ -102,7 +102,7 @@ impl super::VulkanBackend {
                 arena.claim(lease, tag, usage | wgpu::BufferUsages::COPY_SRC)
             };
             if let Some(parked) = claimed {
-                return match patch_values(samples, patch) {
+                return match self.host(|| patch_values(samples, patch)) {
                     Ok((values, count)) => {
                         // The working plane takes the place of the upload's
                         // staging block in the frame's declaration.

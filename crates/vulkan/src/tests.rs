@@ -1671,3 +1671,50 @@ fn lock_stats_charge_holds_to_holders_and_waits_to_waiters() {
     assert!(waiter.wait >= Duration::from_millis(40) && waiter.held < Duration::from_millis(40));
     assert_eq!(waiter.longest_wait, waiter.wait);
 }
+
+/// Taking the GPU lock again on the thread that holds it would hang: it
+/// panics instead, naming the holder, and leaves the lock usable.
+#[test]
+fn relocking_on_the_holding_thread_panics_instead_of_hanging() {
+    let Some(gpu) = test_gpu() else { return };
+    let held = gpu.lock_state("outer");
+    let relock = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(gpu.lock_state("inner"));
+    }));
+    let message = relock.expect_err("relocking must panic");
+    let message = message.downcast_ref::<String>().unwrap();
+    assert!(
+        message.contains("taken again") && message.contains("inner"),
+        "{message}"
+    );
+    drop(held);
+    drop(gpu.lock_state("after"));
+}
+
+/// Host work under the GPU lock runs outside the caller's pool, and the
+/// caller runs none of its pool's other jobs meanwhile: on a one-thread
+/// pool, a job queued before the work cannot run until the work returns.
+#[test]
+fn host_work_keeps_the_callers_pool_jobs_waiting() {
+    let Some(gpu) = test_gpu() else { return };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let queued = Arc::new(AtomicBool::new(false));
+    let ran_during = pool.install(|| {
+        let flag = queued.clone();
+        pool.spawn(move || flag.store(true, Ordering::SeqCst));
+        gpu.host(|| {
+            use rayon::prelude::*;
+            let total: u64 = (0..1_000_000u64).into_par_iter().sum();
+            assert_eq!(total, 499_999_500_000);
+            std::thread::sleep(Duration::from_millis(20));
+            queued.load(Ordering::SeqCst)
+        })
+    });
+    assert!(
+        !ran_during,
+        "a job of the caller's pool ran during host work"
+    );
+}

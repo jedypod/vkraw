@@ -307,19 +307,24 @@ impl super::VulkanBackend {
         })?;
         rx.recv_timeout(Duration::from_secs(1))??;
         let mapped = download.slice(..used).get_mapped_range();
-        let planes: [Vec<f32>; 3] = std::array::from_fn(|c| {
-            readback::copy_plane(&mapped[c * sites * 4..(c + 1) * sites * 4]).0
+        let planes: [Vec<f32>; 3] = self.host(|| {
+            std::array::from_fn(|c| {
+                readback::copy_plane(&mapped[c * sites * 4..(c + 1) * sites * 4]).0
+            })
         });
         drop(mapped);
         download.unmap();
-        Ok(lateral.correction.resolve(rect, |centre, radius| {
-            lateral_ca::estimate_from_downsampled(
-                planes,
-                rect,
-                lateral.correction.settings,
-                centre,
-                radius,
-            )
+        let correction = &lateral.correction;
+        Ok(self.host(|| {
+            correction.resolve(rect, |centre, radius| {
+                lateral_ca::estimate_from_downsampled(
+                    planes,
+                    rect,
+                    correction.settings,
+                    centre,
+                    radius,
+                )
+            })
         }))
     }
 

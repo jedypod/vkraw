@@ -175,6 +175,9 @@ pub struct VulkanBackend {
     last_profile: Mutex<Option<BenchmarkProfile>>,
     /// Waits for and holds of `state`, by holder.
     lock_stats: Mutex<Vec<LockStat>>,
+    /// Runs the host work of operations that hold `state`: see
+    /// [`Self::host`].
+    host_pool: rayon::ThreadPool,
     #[cfg(test)]
     hooks: tests::Hooks,
 }
@@ -305,6 +308,10 @@ impl VulkanBackend {
             profile_frame: Mutex::new(None),
             last_profile: Mutex::new(None),
             lock_stats: Mutex::new(Vec::new()),
+            host_pool: rayon::ThreadPoolBuilder::new()
+                .thread_name(|i| format!("vkraw-gpu-host-{i}"))
+                .build()
+                .context("GPU host thread pool")?,
             #[cfg(test)]
             hooks: Default::default(),
         })
@@ -447,16 +454,50 @@ impl VulkanBackend {
     /// The device lock for `holder`, recovering from a panicked holder: a
     /// discarded or partly built workspace is safe to reuse or rebuild. The
     /// wait and the hold are added to [`Self::lock_stats`] on release.
+    ///
+    /// # Panics
+    ///
+    /// When this thread already holds it. The lock is not reentrant, so that
+    /// would hang the thread: it happens when host work under the lock waits
+    /// in a rayon join and the waiting thread picks up another GPU job.
     fn lock_state(&self, holder: &'static str) -> Held<'_> {
+        let id = &self.state as *const Mutex<State> as usize;
+        HELD.with_borrow_mut(|held| {
+            assert!(
+                !held.contains(&id),
+                "the GPU lock was taken again by the thread that holds it ({holder})"
+            );
+            held.push(id);
+        });
         let asked = Instant::now();
         let guard = lock(&self.state);
         Held {
             guard,
+            id,
             stats: &self.lock_stats,
             holder,
             asked,
             acquired: Instant::now(),
         }
+    }
+    /// Run `work`, host computation of an operation that holds the GPU lock,
+    /// on the backend's own thread pool, entered from a new thread outside
+    /// every pool.
+    ///
+    /// Rayon work run from the lock holder's own thread could deadlock. A
+    /// thread waiting in a rayon join runs other jobs of its pool meanwhile,
+    /// and a pool worker that helps with the work can do the same. Such a job
+    /// may be another frame's develop, which then waits for the lock forever:
+    /// on the holder's own thread, or on a worker the holder waits for. Here
+    /// the holder waits in a plain thread join, and only lock holders, one
+    /// at a time, give work to the pool, so no job there takes the lock.
+    fn host<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| self.host_pool.install(work))
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
     /// Each holder's waits for and holds of the GPU lock since the backend
     /// was created, in order of first acquisition.
@@ -1493,6 +1534,8 @@ fn device_working_bytes(
 /// The GPU lock held by one operation, timed for [`VulkanBackend::lock_stats`].
 struct Held<'a> {
     guard: MutexGuard<'a, State>,
+    /// The lock's address, for [`HELD`].
+    id: usize,
     stats: &'a Mutex<Vec<LockStat>>,
     holder: &'static str,
     asked: Instant,
@@ -1504,8 +1547,14 @@ impl std::ops::Deref for Held<'_> {
         &self.guard
     }
 }
+thread_local! {
+    /// The GPU locks this thread holds, by address: see
+    /// [`VulkanBackend::lock_state`].
+    static HELD: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 impl Drop for Held<'_> {
     fn drop(&mut self) {
+        HELD.with_borrow_mut(|held| held.retain(|&id| id != self.id));
         let (wait, held) = (self.acquired - self.asked, self.acquired.elapsed());
         let mut stats = lock(self.stats);
         let index = match stats.iter().position(|stat| stat.holder == self.holder) {
