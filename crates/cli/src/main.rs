@@ -220,6 +220,12 @@ struct Cli {
         help_heading = "Performance",
         help = format!("{} Same units as --memory-limit.", help("gpu-memory-limit")))]
     gpu_memory_limit: Option<vkraw_core::memory::MemoryPolicy>,
+    #[arg(
+        long,
+        help_heading = "Performance",
+        help = "Print each frame's processing steps: where each ran (GPU, GPU tiles or CPU), its wall time, and why it fell back"
+    )]
+    trace: bool,
 }
 /// A shared setting description; each processing option's help starts with
 /// its setting's help, so the command line and the GUI explain it alike.
@@ -701,7 +707,7 @@ fn convert(c: Cli) -> Result<()> {
         &settings,
         &schedule,
         backend.as_ref(),
-        |frame| print_frame(frame, &mut reported),
+        |frame| print_frame(frame, &mut reported, c.trace),
     )?;
     let failures = report
         .frames
@@ -834,7 +840,7 @@ fn convert_movies(
             None,
             |event| {
                 if let scheduling::Event::Frame(frame) = event {
-                    print_frame(frame, &mut reported)
+                    print_frame(frame, &mut reported, c.trace)
                 }
             },
         );
@@ -954,9 +960,14 @@ fn format_duration(duration: Duration) -> String {
         format!("{:.3}s", duration.as_secs_f64())
     }
 }
-/// Print a completed frame. A warning already `reported` in this run is not
-/// repeated, so one about the batch's settings appears once.
-fn print_frame(frame: &scheduling::FrameReport, reported: &mut std::collections::HashSet<String>) {
+/// Print a completed frame, and its steps when `trace` is on. A warning
+/// already `reported` in this run is not repeated, so one about the batch's
+/// settings appears once.
+fn print_frame(
+    frame: &scheduling::FrameReport,
+    reported: &mut std::collections::HashSet<String>,
+    trace: bool,
+) {
     if let Ok(t) = &frame.result {
         for warning in &t.warnings {
             if reported.insert(warning.clone()) {
@@ -981,6 +992,33 @@ fn print_frame(frame: &scheduling::FrameReport, reported: &mut std::collections:
         ),
         Err(e) => eprintln!("warning: {}: {e:#}", frame.job.input),
     }
+    if let (true, Ok(t)) = (trace, &frame.result) {
+        eprint!("{}", trace_table(&t.trace));
+    }
+}
+/// One line per step: name, where it ran, wall time and note, in columns.
+fn trace_table(trace: &vkraw_core::trace::Trace) -> String {
+    let rows: Vec<[String; 4]> = std::iter::once(["step", "ran", "time", "note"].map(String::from))
+        .chain(trace.steps.iter().map(|step| {
+            [
+                step.name.into(),
+                step.ran.label().into(),
+                format_duration(step.time),
+                step.note.clone().unwrap_or_default(),
+            ]
+        }))
+        .collect();
+    let width = |column: usize| rows.iter().map(|r| r[column].len()).max().unwrap_or(0);
+    let widths = [width(0), width(1), width(2)];
+    rows.iter()
+        .map(|[name, ran, time, note]| {
+            let line = format!(
+                "\t{name:<0$}  {ran:<1$}  {time:>2$}  {note}",
+                widths[0], widths[1], widths[2]
+            );
+            format!("{}\n", line.trim_end())
+        })
+        .collect()
 }
 // Accept unquoted numeric lists without consuming a following positional input
 // after a named gamut. Quoted/comma-separated definitions are already one value.
@@ -1265,7 +1303,8 @@ mod tests {
             let name = argument.get_id().as_str();
             let descriptor = match name {
                 // Command-line adapter concerns, not processing settings.
-                "help" | "version" | "paths" | "output" | "no_sequences" | "lateral_ca_solve" => {
+                "help" | "version" | "paths" | "output" | "no_sequences" | "lateral_ca_solve"
+                | "trace" => {
                     continue;
                 }
                 "overwrite" => "existing",
@@ -1300,6 +1339,27 @@ mod tests {
                 assert!(help.unwrap().contains(&super::help("mode")));
             }
         }
+    }
+    #[test]
+    fn trace_table_lists_each_step_in_columns() {
+        use vkraw_core::trace::{Ran, Route, Trace};
+        let mut trace = Trace::default();
+        trace.cpu("decode", Duration::from_millis(12));
+        trace.cache();
+        trace.push(
+            "demosaic + colour",
+            Route {
+                ran: Ran::GpuTiles,
+                note: Some("whole frame out of GPU memory".into()),
+            },
+            Duration::from_millis(3),
+        );
+        assert_eq!(
+            trace_table(&trace),
+            "\tstep               ran            time  note\n\
+             \tdecode             cached     12.000ms\n\
+             \tdemosaic + colour  GPU tiles   3.000ms  whole frame out of GPU memory\n"
+        );
     }
     #[test]
     fn duration_units_change_at_one_second() {

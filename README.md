@@ -289,7 +289,9 @@ approaches, advantages, limitations, paper authors and source links.
 
 `--backend auto` selects GPU when available and falls back to CPU after device
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
-uses CPU. All seven algorithms support bounded halo tiling. GPU processing uses
+uses CPU. `--trace` prints each frame's steps: where each ran (GPU, GPU tiles
+or CPU), its wall time, and why a step fell back. All seven algorithms support
+bounded halo tiling. GPU processing uses
 one Bayer upload and one RGB readback per frame or tile. GPU transfers share
 that submission. With a Bayer highlight method or none, white balance and gamut
 conversion are a fixed epilogue of GPU development, whole frame or tile, half or
