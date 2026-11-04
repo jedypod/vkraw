@@ -54,12 +54,18 @@ fn rhi_actual_device_matches_cpu_and_preserves_measured_samples() {
                     Rect::full(raw.size()),
                     [1.; 3],
                     [1.; 3],
-                    &CpuBackend,
+                    &vkraw_core::highlight::Solver::new(&CpuBackend),
                 )
                 .unwrap()
                 .unwrap();
             Rhi { settings }
-                .apply_cfa(&mut device, Rect::full(raw.size()), [1.; 3], [1.; 3], &gpu)
+                .apply_cfa(
+                    &mut device,
+                    Rect::full(raw.size()),
+                    [1.; 3],
+                    [1.; 3],
+                    &vkraw_core::highlight::Solver::new(&gpu),
+                )
                 .unwrap()
                 .unwrap();
             let error = cpu
@@ -132,12 +138,18 @@ fn rhi_xtrans_directional_solves_on_the_device_match_cpu() {
                     Rect::full(raw.size()),
                     [1.; 3],
                     [1.; 3],
-                    &CpuBackend,
+                    &vkraw_core::highlight::Solver::new(&CpuBackend),
                 )
                 .unwrap()
                 .unwrap();
             Rhi { settings }
-                .apply_cfa(&mut device, Rect::full(raw.size()), [1.; 3], [1.; 3], &gpu)
+                .apply_cfa(
+                    &mut device,
+                    Rect::full(raw.size()),
+                    [1.; 3],
+                    [1.; 3],
+                    &vkraw_core::highlight::Solver::new(&gpu),
+                )
                 .unwrap()
                 .unwrap();
             let error = cpu

@@ -13,10 +13,7 @@
 //! red and two blue, red and blue see five green and three of the other), so
 //! the window means need no layout tables.
 use super::HighlightReconstruction;
-use crate::{
-    backend::ComputeBackend,
-    image::{CfaImage, CfaKind, Linear, Plane, Rect, RgbImage},
-};
+use crate::image::{CfaImage, CfaKind, Linear, Plane, Rect, RgbImage};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
@@ -148,7 +145,7 @@ impl HighlightReconstruction for GainMatch {
         _: Rect,
         clipping: [f32; 3],
         gains: [f32; 3],
-        _: &dyn ComputeBackend,
+        _: &super::Solver<'_>,
     ) -> Result<Option<Vec<(String, String)>>> {
         self.repair(image, clipping, gains)?;
         Ok(Some(Vec::new()))
@@ -161,7 +158,7 @@ impl HighlightReconstruction for GainMatch {
         _: Rect,
         clipping: [Option<f32>; 3],
         gains: [f32; 3],
-        _: &dyn ComputeBackend,
+        _: &super::Solver<'_>,
     ) -> Result<Option<Vec<(String, String)>>> {
         if let [Some(r), Some(g), Some(b)] = clipping {
             self.repair_rgb(image, [r, g, b], gains)?;

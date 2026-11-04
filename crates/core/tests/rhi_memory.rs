@@ -43,9 +43,15 @@ fn measure_here(image: &CfaImage<Linear>, area: Rect, clipping: [f32; 3]) -> (us
     )
     .unwrap();
     let used = peak(|| {
-        RHI.apply_cfa(&mut work, area, clipping, [1.; 3], &CpuBackend)
-            .unwrap()
-            .unwrap();
+        RHI.apply_cfa(
+            &mut work,
+            area,
+            clipping,
+            [1.; 3],
+            &vkraw_core::highlight::Solver::new(&CpuBackend),
+        )
+        .unwrap()
+        .unwrap();
     });
     (used, bound)
 }

@@ -272,7 +272,6 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
         atomic::{AtomicUsize, Ordering},
     };
     use vkraw_core::{
-        backend::ComputeBackend,
         encoding::ExrSettings,
         highlight::{self, HighlightReconstruction},
         scheduling,
@@ -306,7 +305,7 @@ fn scheduler_filters_once_before_highlight_scratch_measurement_and_processing() 
             _: Rect,
             c: [f32; 3],
             _: [f32; 3],
-            _: &dyn ComputeBackend,
+            _: &vkraw_core::highlight::Solver<'_>,
         ) -> anyhow::Result<Option<Vec<(String, String)>>> {
             assert_eq!(i.samples(), self.expected);
             assert_eq!(c, self.clipping);

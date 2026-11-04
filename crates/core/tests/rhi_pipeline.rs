@@ -97,7 +97,7 @@ fn rhi_precedes_host_and_device_demosaic_transfer_and_wb_stays_after() {
         Rect::full(size),
         reference.clipping,
         [2., 1., 1.5],
-        &CpuBackend,
+        &vkraw_core::highlight::Solver::new(&CpuBackend),
     )
     .unwrap()
     .unwrap();
@@ -186,7 +186,7 @@ impl HighlightReconstruction for CheckingClipping {
         _: Rect,
         clipping: [f32; 3],
         gains: [f32; 3],
-        _: &dyn ComputeBackend,
+        _: &vkraw_core::highlight::Solver<'_>,
     ) -> anyhow::Result<Option<Vec<(String, String)>>> {
         assert_eq!(clipping, self.0);
         assert_eq!(gains, [2., 1., 1.5]);
@@ -350,7 +350,7 @@ fn ca_corrections_precede_rhi_on_the_mosaic() {
         Rect::full(size),
         [1.; 3],
         [2., 1., 1.5],
-        &CpuBackend,
+        &vkraw_core::highlight::Solver::new(&CpuBackend),
     )
     .unwrap()
     .unwrap();

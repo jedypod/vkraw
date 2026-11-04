@@ -26,7 +26,13 @@ impl<T: HighlightReconstruction> ApplyFull for T {
     ) -> anyhow::Result<bool> {
         let area = Rect::full(image.size());
         Ok(self
-            .apply_cfa(image, area, clipping, gains, backend)?
+            .apply_cfa(
+                image,
+                area,
+                clipping,
+                gains,
+                &vkraw_core::highlight::Solver::new(backend),
+            )?
             .is_some())
     }
 }
@@ -230,9 +236,15 @@ fn only_the_active_area_informs_or_receives_repairs() {
             pattern,
         )
         .unwrap();
-        RHI.apply_cfa(&mut within, area, [1.; 3], [1.; 3], &CpuBackend)
-            .unwrap()
-            .unwrap();
+        RHI.apply_cfa(
+            &mut within,
+            area,
+            [1.; 3],
+            [1.; 3],
+            &vkraw_core::highlight::Solver::new(&CpuBackend),
+        )
+        .unwrap()
+        .unwrap();
         let mut cropped = CfaImage::<Linear>::new(
             Plane::from_fn(Size::new(area.width, area.height).unwrap(), |x, y| {
                 full.samples()[(area.y + y) * w + area.x + x]

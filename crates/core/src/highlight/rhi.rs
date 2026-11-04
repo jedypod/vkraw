@@ -21,7 +21,6 @@
 //! blend (see [`xtrans`]).
 use super::{HighlightReconstruction, Repair};
 use crate::{
-    backend::ComputeBackend,
     image::{self, CfaImage, CfaKind, Linear, RgbImage},
     laplacian::{self, Hierarchy, Row, SLOTS},
 };
@@ -302,9 +301,9 @@ impl HighlightReconstruction for Rhi {
         area: image::Rect,
         clipping: [f32; 3],
         gains: [f32; 3],
-        backend: &dyn ComputeBackend,
+        solver: &super::Solver<'_>,
     ) -> Result<Option<Vec<(String, String)>>> {
-        let levels = restore(image, area, clipping, gains, backend, self.settings)?;
+        let levels = restore(image, area, clipping, gains, solver, self.settings)?;
         Ok(Some(level_metadata(image, levels)))
     }
     /// Only the tint depends on what [`Self::finish_cfa`] receives.
@@ -313,9 +312,9 @@ impl HighlightReconstruction for Rhi {
         image: &mut CfaImage<Linear>,
         area: image::Rect,
         clipping: [f32; 3],
-        backend: &dyn ComputeBackend,
+        solver: &super::Solver<'_>,
     ) -> Result<Option<Repair>> {
-        solve(image, area, clipping, backend, self.settings, true).map(Some)
+        solve(image, area, clipping, solver, self.settings, true).map(Some)
     }
     fn finish_cfa(
         &self,
@@ -335,9 +334,9 @@ impl HighlightReconstruction for Rhi {
         area: image::Rect,
         clipping: [Option<f32>; 3],
         gains: [f32; 3],
-        backend: &dyn ComputeBackend,
+        solver: &super::Solver<'_>,
     ) -> Result<Option<Vec<(String, String)>>> {
-        restore_rgb(image, area, clipping, gains, backend, self.settings)?;
+        restore_rgb(image, area, clipping, gains, solver, self.settings)?;
         Ok(Some(Vec::new()))
     }
     fn measures_scratch(&self) -> bool {
@@ -1023,16 +1022,6 @@ impl Tint {
     }
 }
 
-/// One Laplacian solve on `backend`. Where it ran is the develop's to
-/// record: the backend the pipeline passes a method keeps it for the frame.
-fn solve_on(
-    backend: &dyn ComputeBackend,
-    system: &Hierarchy,
-    budget: laplacian::Budget,
-) -> Result<Vec<f32>> {
-    backend.solve_laplacian(system, budget, &mut Default::default())
-}
-
 /// Repair `image` in place. Returns where each colour's blend ends: the
 /// references, or on X-Trans the measured saturation plateaus.
 fn restore(
@@ -1040,11 +1029,11 @@ fn restore(
     area: image::Rect,
     clipping: [f32; 3],
     gains: [f32; 3],
-    backend: &dyn ComputeBackend,
+    solver: &super::Solver<'_>,
     settings: Settings,
 ) -> Result<[f32; 3]> {
     let tint = Tint::new(clipping, gains, settings.neutralize)?;
-    let repair = solve(image, area, clipping, backend, settings, tint.is_some())?;
+    let repair = solve(image, area, clipping, solver, settings, tint.is_some())?;
     settle(image, area, tint.as_ref(), repair.sites())?;
     Ok(repair.levels())
 }
@@ -1086,7 +1075,7 @@ fn solve(
     image: &mut CfaImage<Linear>,
     area: image::Rect,
     clipping: [f32; 3],
-    backend: &dyn ComputeBackend,
+    solver: &super::Solver<'_>,
     settings: Settings,
     record: bool,
 ) -> Result<Repair> {
@@ -1129,7 +1118,7 @@ fn solve(
         xtrans::notch(&view, &mut minimum, thresholds);
     }
     // MIN for the prediction only; graph, guide and donors keep plain MIN.
-    let predict = dome(&view, &minimum, thresholds, settings, backend)?;
+    let predict = dome(&view, &minimum, thresholds, settings, solver)?;
     let budget = settings.budget();
     let field = |view: &View<'_>, color: usize| -> Result<Option<Field>> {
         windows[color].map_or(Ok(None), |window| match &tables {
@@ -1163,7 +1152,7 @@ fn solve(
                 pending
                     .take()
                     .map(|f| match &f.system {
-                        Some(system) => solve_on(backend, system, budget).map(|q| (f, q)),
+                        Some(system) => solver.solve(system, budget).map(|q| (f, q)),
                         None => Ok((f, Vec::new())),
                     })
                     .transpose()
@@ -1215,7 +1204,7 @@ fn restore_rgb(
     area: image::Rect,
     clipping: [Option<f32>; 3],
     gains: [f32; 3],
-    backend: &dyn ComputeBackend,
+    solver: &super::Solver<'_>,
     settings: Settings,
 ) -> Result<()> {
     settings.validate()?;
@@ -1250,7 +1239,7 @@ fn restore_rgb(
     }
     let view = View::rgb_field(image, area, 0);
     let minimum = Minimum::sparse(&view, union.grow(reach, w, h), &tiles);
-    let predict = dome(&view, &minimum, thresholds, settings, backend)?;
+    let predict = dome(&view, &minimum, thresholds, settings, solver)?;
     let budget = settings.budget();
     let field = |image: &RgbImage<Linear>, color: usize| -> Result<Option<Field>> {
         windows[color].map_or(Ok(None), |window| {
@@ -1270,7 +1259,7 @@ fn restore_rgb(
                 pending
                     .take()
                     .map(|f| match &f.system {
-                        Some(system) => solve_on(backend, system, budget).map(|q| (f, q)),
+                        Some(system) => solver.solve(system, budget).map(|q| (f, q)),
                         None => Ok((f, Vec::new())),
                     })
                     .transpose()
@@ -1765,7 +1754,7 @@ fn dome(
     minimum: &Minimum,
     thresholds: [f32; 3],
     settings: Settings,
-    backend: &dyn ComputeBackend,
+    solver: &super::Solver<'_>,
 ) -> Result<Option<Vec<f32>>> {
     if settings.dome_peak <= 0. {
         return Ok(None);
@@ -1885,10 +1874,10 @@ fn dome(
         .sum::<f64>()
         / contacts.len().max(1) as f64;
     let mut system = Hierarchy::from_rows(rows, coords, vec![1.; points.len()], 0., 1.)?;
-    let tau = solve_on(backend, &system, DOME_BUDGET)?;
+    let tau = solver.solve(&system, DOME_BUDGET)?;
     system.rhs = ring_rhs;
     system.initial = ring_mean as f32;
-    let hu = solve_on(backend, &system, DOME_BUDGET)?;
+    let hu = solver.solve(&system, DOME_BUDGET)?;
     let mut slope_rhs = vec![0f32; points.len()];
     for c in &contacts {
         if let Some((ox, oy)) = c.outer {
@@ -1898,7 +1887,7 @@ fn dome(
     }
     system.rhs = slope_rhs;
     system.initial = 0.;
-    let hk = solve_on(backend, &system, DOME_BUDGET)?;
+    let hk = solver.solve(&system, DOME_BUDGET)?;
     // Natural dome per core, scaled as a whole so its peak is at most
     // `dome_peak`: smooth everywhere, no flat top.
     let natural: Vec<f32> = points
@@ -2148,8 +2137,14 @@ mod tests {
         let clipped = before[1].data().iter().filter(|&&v| v >= 1.).count();
         assert!((20..=EXACT_MAX).contains(&clipped), "{clipped}");
         let area = image::Rect::full(size);
-        RHI.apply_rgb(&mut image, area, [Some(1.); 3], [1.; 3], &CpuBackend)
-            .unwrap();
+        RHI.apply_rgb(
+            &mut image,
+            area,
+            [Some(1.); 3],
+            [1.; 3],
+            &crate::highlight::Solver::new(&CpuBackend),
+        )
+        .unwrap();
         let after = image.planes();
         // Red and blue stay below their thresholds: untouched.
         assert_eq!(after[0].data(), before[0].data());
@@ -2174,7 +2169,7 @@ mod tests {
             area,
             [Some(1.), None, Some(1.)],
             [1.; 3],
-            &CpuBackend,
+            &crate::highlight::Solver::new(&CpuBackend),
         )
         .unwrap();
         for (after, before) in image.planes().iter().zip(&before) {
@@ -2363,7 +2358,7 @@ mod tests {
             area,
             [1.; 3],
             [1.; 3],
-            &crate::backend::CpuBackend,
+            &crate::highlight::Solver::new(&crate::backend::CpuBackend),
             settings,
         )
         .unwrap();

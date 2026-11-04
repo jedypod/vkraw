@@ -1108,9 +1108,15 @@ fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
                 .unwrap();
         let area = vkraw_core::image::Rect::full(image.size());
         assert!(
-            RHI.apply_cfa(&mut image, area, [1.; 3], [1.; 3], &gpu)
-                .unwrap()
-                .is_some()
+            RHI.apply_cfa(
+                &mut image,
+                area,
+                [1.; 3],
+                [1.; 3],
+                &vkraw_core::highlight::Solver::new(&gpu)
+            )
+            .unwrap()
+            .is_some()
         );
         image.samples().to_vec()
     };

@@ -3,14 +3,52 @@
 use crate::{
     backend::{ComputeBackend, Setting},
     image::{CfaImage, CfaKind, Linear, Rect, RgbImage},
+    laplacian::{Budget, Hierarchy},
+    trace::Route,
 };
 use anyhow::Result;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 pub mod clipping;
 mod gainmatch;
 pub use gainmatch::{GAINMATCH, GainMatch};
 pub mod rhi;
 pub use rhi::{RHI, Rhi};
+/// The image-wide Laplacian solves of one highlight stage, on the develop's
+/// backend. It joins where its solves ran, for the frame's highlight step:
+/// a method solves from inside its stage, so the route cannot come back
+/// through the method. One per stage call, never shared between frames.
+pub struct Solver<'a> {
+    backend: &'a dyn ComputeBackend,
+    /// Every solve's route joined; None before the first.
+    route: Mutex<Option<Route>>,
+}
+impl<'a> Solver<'a> {
+    pub fn new(backend: &'a dyn ComputeBackend) -> Self {
+        Self {
+            backend,
+            route: Mutex::new(None),
+        }
+    }
+    /// Solve `system` on the backend ([`ComputeBackend::solve_laplacian`]).
+    pub fn solve(&self, system: &Hierarchy, budget: Budget) -> Result<Vec<f32>> {
+        let mut route = Route::default();
+        let solution = self.backend.solve_laplacian(system, budget, &mut route)?;
+        let mut joined = self.route.lock().unwrap_or_else(PoisonError::into_inner);
+        *joined = Some(match joined.take() {
+            Some(earlier) => earlier.join(route),
+            None => route,
+        });
+        Ok(solution)
+    }
+    /// Where the solves so far ran; a stage without one ran on the CPU.
+    pub fn route(&self) -> Route {
+        self.route
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+}
 /// What [`HighlightReconstruction::solve_cfa`] leaves for
 /// [`HighlightReconstruction::finish_cfa`].
 #[derive(Clone)]
@@ -92,7 +130,7 @@ pub trait HighlightReconstruction: Send + Sync {
     /// sensor's active area: photosites outside it are not image and must not
     /// inform repairs; methods that work per photosite may ignore it.
     /// `clipping` is in camera space; `gains` are the selected downstream
-    /// white balance. `backend` may execute image-wide solves. Returns
+    /// white balance. `solver` executes image-wide solves. Returns
     /// metadata measured from this frame (such as levels the method
     /// estimated), or None when the method has no CFA stage.
     fn apply_cfa(
@@ -101,7 +139,7 @@ pub trait HighlightReconstruction: Send + Sync {
         _area: Rect,
         _clipping: [f32; 3],
         _gains: [f32; 3],
-        _backend: &dyn ComputeBackend,
+        _solver: &Solver<'_>,
     ) -> Result<Option<Vec<(String, String)>>> {
         Ok(None)
     }
@@ -113,7 +151,7 @@ pub trait HighlightReconstruction: Send + Sync {
         _image: &mut CfaImage<Linear>,
         _area: Rect,
         _clipping: [f32; 3],
-        _backend: &dyn ComputeBackend,
+        _solver: &Solver<'_>,
     ) -> Result<Option<Repair>> {
         Ok(None)
     }
@@ -139,7 +177,7 @@ pub trait HighlightReconstruction: Send + Sync {
         _area: Rect,
         _clipping: [Option<f32>; 3],
         _gains: [f32; 3],
-        _backend: &dyn ComputeBackend,
+        _solver: &Solver<'_>,
     ) -> Result<Option<Vec<(String, String)>>> {
         Ok(None)
     }
@@ -251,7 +289,7 @@ mod tests {
             .unwrap();
             let area = Rect::full(size);
             method
-                .apply_cfa(&mut image, area, [1.; 3], gains, &CpuBackend)
+                .apply_cfa(&mut image, area, [1.; 3], gains, &Solver::new(&CpuBackend))
                 .unwrap();
             image.samples().to_vec()
         };
@@ -308,7 +346,7 @@ mod tests {
             };
             let mut solved = mosaic();
             let repair = rhi(0.)
-                .solve_cfa(&mut solved, area, [1.; 3], &CpuBackend)
+                .solve_cfa(&mut solved, area, [1.; 3], &Solver::new(&CpuBackend))
                 .unwrap()
                 .unwrap();
             for (neutralize, gains) in [
@@ -319,7 +357,13 @@ mod tests {
                 let method = rhi(neutralize);
                 let mut applied = mosaic();
                 let metadata = method
-                    .apply_cfa(&mut applied, area, [1.; 3], gains, &CpuBackend)
+                    .apply_cfa(
+                        &mut applied,
+                        area,
+                        [1.; 3],
+                        gains,
+                        &Solver::new(&CpuBackend),
+                    )
                     .unwrap();
                 let mut finished = solved.clone();
                 let finished_metadata = method
@@ -342,7 +386,7 @@ mod tests {
                     .unwrap(),
                     area,
                     [1.; 3],
-                    &CpuBackend
+                    &Solver::new(&CpuBackend)
                 )
                 .unwrap()
                 .is_none()

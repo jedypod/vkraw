@@ -517,9 +517,10 @@ never kept on the shared backend, because frames overlap on the GPU.
   automatic backend's fallback puts its printed reason (out of memory,
   declined for this frame, GPU disabled) in the route's note; tiles after a
   whole frame ran out of memory say so too.
-- A highlight method calls the backend from inside its own stage, so the
-  develop hands it a frame-scoped wrapper that joins the routes of its
-  Laplacian solves into the highlight step.
+- A highlight method solves from inside its own stage, so it takes a
+  `highlight::Solver` rather than the backend: one per stage call, which
+  runs its Laplacian solves on the develop's backend and joins where they
+  ran into the highlight step.
 - The GPU's fused route is one step, "demosaic + colour". A lateral CA warp
   it applies inside that submit is recorded at zero time, "in the demosaic".
 - A preview resumed from a cached boundary keeps the cached frame's steps,

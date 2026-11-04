@@ -437,7 +437,7 @@ fn bayer_highlight_cli_reconstructs_before_demosaic_and_saves_stage_metadata() {
             vkraw_core::image::Rect::full(size),
             frame.clipping,
             gains,
-            &vkraw_core::backend::CpuBackend,
+            &vkraw_core::highlight::Solver::new(&vkraw_core::backend::CpuBackend),
         )
         .unwrap()
         .unwrap();

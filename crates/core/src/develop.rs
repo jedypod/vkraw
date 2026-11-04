@@ -684,7 +684,7 @@ fn apply_cfa(
         &mut frame.metadata.trace,
     );
     let start = Instant::now();
-    let solves = Solves::new(backend);
+    let solves = highlight::Solver::new(backend);
     let apply = |image: &mut CfaImage<Linear>, trace: &mut Trace, start: Instant| {
         let metadata = options
             .highlight
@@ -750,7 +750,7 @@ pub(crate) fn solve_highlights(
         frame.crop,
     )?;
     let start = Instant::now();
-    let solves = Solves::new(backend);
+    let solves = highlight::Solver::new(backend);
     let repair = options.highlight.solve_cfa(
         &mut frame.mosaic,
         frame.active_area,
@@ -1657,7 +1657,7 @@ fn rgb_highlights(
         return Ok((method.name().into(), Vec::new()));
     }
     let start = Instant::now();
-    let solves = Solves::new(backend);
+    let solves = highlight::Solver::new(backend);
     let applied = method.apply_rgb(&mut frame.rgb, frame.active_area, clipping, gains, &solves)?;
     if applied.is_some() {
         frame
@@ -1871,237 +1871,6 @@ fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
     );
     if let Some(primaries) = gamut.chromaticities() {
         metadata.insert("camera-gamut_primaries".into(), numbers(primaries));
-    }
-}
-
-/// The backend as a highlight method sees it, which records where the
-/// method's Laplacian solves ran for this frame's highlight step: a method
-/// calls the backend from inside its own stage, so the route cannot come
-/// back through it. Frame-scoped: one per highlight call, never shared.
-struct Solves<'a> {
-    inner: &'a dyn ComputeBackend,
-    /// Every solve's route joined; None before the first.
-    route: std::sync::Mutex<Option<Route>>,
-}
-impl<'a> Solves<'a> {
-    fn new(inner: &'a dyn ComputeBackend) -> Self {
-        Self {
-            inner,
-            route: Default::default(),
-        }
-    }
-    /// Where the solves so far ran; a method without one ran on the CPU.
-    fn route(&self) -> Route {
-        self.route
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            .unwrap_or_default()
-    }
-}
-impl ComputeBackend for Solves<'_> {
-    fn solve_laplacian(
-        &self,
-        system: &crate::laplacian::Hierarchy,
-        budget: crate::laplacian::Budget,
-        route: &mut Route,
-    ) -> Result<Vec<f32>> {
-        let solution = self.inner.solve_laplacian(system, budget, route)?;
-        let mut joined = self
-            .route
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *joined = Some(match joined.take() {
-            Some(earlier) => earlier.join(route.clone()),
-            None => route.clone(),
-        });
-        Ok(solution)
-    }
-    fn try_axial_ca_mosaic(
-        &self,
-        mosaic: &CfaImage<Linear>,
-        clipping: [f32; 3],
-        settings: &crate::axial_ca::Settings,
-        route: &mut Route,
-    ) -> Result<Option<(Plane, Option<crate::backend::Resident>)>> {
-        self.inner
-            .try_axial_ca_mosaic(mosaic, clipping, settings, route)
-    }
-    fn axial_ca_bytes(&self, size: Size, settings: &crate::axial_ca::Settings) -> Option<usize> {
-        self.inner.axial_ca_bytes(size, settings)
-    }
-    fn supports_transfer(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        curve: &dyn DemosaicTransfer,
-    ) -> bool {
-        self.inner.supports_transfer(algorithm, curve)
-    }
-    fn try_demosaic_with_transfer(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        input: &CfaImage<Linear>,
-        curve: &dyn DemosaicTransfer,
-        route: &mut Route,
-    ) -> Result<Option<RgbImage<Linear>>> {
-        self.inner
-            .try_demosaic_with_transfer(algorithm, input, curve, route)
-    }
-    fn try_develop(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        input: &CfaImage<Linear>,
-        curve: &dyn DemosaicTransfer,
-        color: &crate::color::processing::PixelColor,
-        sample_type: ExrSampleType,
-    ) -> Result<Option<Developed>> {
-        self.inner
-            .try_develop(algorithm, input, curve, color, sample_type)
-    }
-    fn try_develop_resident(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        input: &CfaImage<Linear>,
-        curve: &dyn DemosaicTransfer,
-        color: &crate::color::processing::PixelColor,
-        sample_type: ExrSampleType,
-        resident: Option<&crate::backend::Resident>,
-        route: &mut Route,
-    ) -> Result<Option<Developed>> {
-        self.inner.try_develop_resident(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            resident,
-            route,
-        )
-    }
-    fn try_develop_lateral_ca(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        input: &CfaImage<Linear>,
-        curve: &dyn DemosaicTransfer,
-        color: &crate::color::processing::PixelColor,
-        sample_type: ExrSampleType,
-        correction: crate::lateral_ca::Correction,
-        route: &mut Route,
-    ) -> Result<Option<Developed>> {
-        self.inner.try_develop_lateral_ca(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            correction,
-            route,
-        )
-    }
-    fn lateral_ca_bytes(
-        &self,
-        size: Size,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        curve: &dyn DemosaicTransfer,
-    ) -> Option<usize> {
-        self.inner.lateral_ca_bytes(size, algorithm, curve)
-    }
-    fn try_develop_mosaic_lateral_ca(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        input: &CfaImage<Linear>,
-        curve: &dyn DemosaicTransfer,
-        color: &crate::color::processing::PixelColor,
-        sample_type: ExrSampleType,
-        correction: &crate::lateral_ca::mosaic::MosaicCorrection,
-        route: &mut Route,
-    ) -> Result<Option<Developed>> {
-        self.inner.try_develop_mosaic_lateral_ca(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            correction,
-            route,
-        )
-    }
-    fn mosaic_lateral_ca_bytes(
-        &self,
-        size: Size,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        curve: &dyn DemosaicTransfer,
-    ) -> Option<usize> {
-        self.inner.mosaic_lateral_ca_bytes(size, algorithm, curve)
-    }
-    fn name(&self) -> &'static str {
-        self.inner.name()
-    }
-    fn supports(&self, algorithm: &dyn crate::backend::DemosaicAlgorithm) -> bool {
-        self.inner.supports(algorithm)
-    }
-    fn working_bytes(
-        &self,
-        size: Size,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-    ) -> Result<usize> {
-        self.inner.working_bytes(size, algorithm)
-    }
-    fn transfer_working_bytes(
-        &self,
-        size: Size,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        curve: &dyn DemosaicTransfer,
-    ) -> Result<usize> {
-        self.inner.transfer_working_bytes(size, algorithm, curve)
-    }
-    fn resources(
-        &self,
-        size: Size,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-    ) -> Result<crate::backend::ResourceEstimate> {
-        self.inner.resources(size, algorithm)
-    }
-    fn cached_workspace_bytes(&self) -> usize {
-        self.inner.cached_workspace_bytes()
-    }
-    fn develop_lanes(
-        &self,
-        size: Size,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-    ) -> usize {
-        self.inner.develop_lanes(size, algorithm)
-    }
-    fn trim_workspace(&self, limit: usize, size: Size) {
-        self.inner.trim_workspace(limit, size)
-    }
-    fn release_workspace(&self) {
-        self.inner.release_workspace()
-    }
-    fn validate_frame(
-        &self,
-        size: Size,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-    ) -> Result<()> {
-        self.inner.validate_frame(size, algorithm)
-    }
-    fn is_memory_error(&self, error: &anyhow::Error) -> bool {
-        self.inner.is_memory_error(error)
-    }
-    fn demosaic(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        input: &CfaImage<Interpolation>,
-    ) -> Result<RgbImage<Interpolation>> {
-        self.inner.demosaic(algorithm, input)
-    }
-    fn demosaic_routed(
-        &self,
-        algorithm: &dyn crate::backend::DemosaicAlgorithm,
-        input: &CfaImage<Interpolation>,
-        route: &mut Route,
-    ) -> Result<RgbImage<Interpolation>> {
-        self.inner.demosaic_routed(algorithm, input, route)
     }
 }
 
