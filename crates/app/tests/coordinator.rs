@@ -696,6 +696,7 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
             effective: s.resolve(&Registries::BUILTIN).unwrap(),
             neighbours: vec![queue.frame(neighbour).unwrap().source.clone()],
             presolve: None,
+            gpu_timing: false,
         });
         let events = h.until(|e| {
             matches!(
@@ -726,6 +727,7 @@ fn previews_restart_from_cached_frames_and_prefetch_neighbours() {
         effective: s.resolve(&Registries::BUILTIN).unwrap(),
         neighbours: Vec::new(),
         presolve: None,
+        gpu_timing: false,
     });
     let events = fresh.until(|e| matches!(e, Event::Preview(PreviewEvent::Ready(_))));
     let Some(Event::Preview(PreviewEvent::Ready(uncached))) = events.last() else {
@@ -783,6 +785,7 @@ fn toggling_a_setting_back_shows_the_previous_image() {
             effective: s.resolve(&Registries::BUILTIN).unwrap(),
             neighbours: Vec::new(),
             presolve: None,
+            gpu_timing: false,
         });
         let events = h.until(|e| {
             matches!(
@@ -847,6 +850,7 @@ fn a_correction_matches_the_develop_of_a_colour_edit() {
             effective: s.resolve(&Registries::BUILTIN).unwrap(),
             neighbours: Vec::new(),
             presolve: None,
+            gpu_timing: false,
         });
         let events = h.until(|e| {
             matches!(

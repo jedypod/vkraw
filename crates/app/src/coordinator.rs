@@ -168,6 +168,10 @@ pub struct PreviewRequest {
     /// filled from that frame's mosaic before the develop, so the clip's
     /// solve is its first frame's whichever frame is viewed first.
     pub presolve: Option<(vkraw_core::lateral_ca::Shared, FrameSource)>,
+    /// Time this frame's GPU steps on the GPU itself
+    /// ([`vkraw_core::develop::DevelopOptions::gpu_timing`]); never its
+    /// neighbours' prefetches.
+    pub gpu_timing: bool,
 }
 /// A developed preview. Dropping the last reference releases its charge.
 pub struct PreviewImage {
@@ -740,6 +744,7 @@ fn run_preview(
         effective,
         neighbours,
         presolve,
+        gpu_timing,
     } = request;
     let processing_key = effective.processing_key();
     let fail = |message: String| {
@@ -840,9 +845,13 @@ fn run_preview(
     if let Some((slot, first)) = &presolve {
         let _ = pool.install(|| crate::clip_solves::presolve(slot, first, &effective.develop));
     }
+    let develop = vkraw_core::develop::DevelopOptions {
+        gpu_timing,
+        ..effective.develop.clone()
+    };
     let result = scheduling::develop_preview(
         &source,
-        &effective.develop,
+        &develop,
         &effective.exr,
         &schedule,
         backend.compute.as_ref(),

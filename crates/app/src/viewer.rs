@@ -118,6 +118,7 @@ impl ViewerState {
             effective: effective.clone(),
             neighbours: Vec::new(),
             presolve: None,
+            gpu_timing: false,
         })
     }
     fn latest(&self, revision: u64, frame: FrameId) -> bool {
