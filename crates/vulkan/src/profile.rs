@@ -2,13 +2,10 @@
 //! that asked for timing; every other call allocates no timing resources.
 use std::time::Instant;
 
+/// Timestamps of a timed demosaic. Its query set and buffers (32 KiB) are
+/// created outside the GPU arena and are not part of the frame's declared
+/// workspace, so timing never changes the frame's route.
 pub(crate) const QUERY_CAPACITY: u32 = 2048;
-/// Untracked profiling storage: the query set and driver-side allocations
-/// (224 KiB).
-const QUERY_SET_ALLOWANCE: usize = 7 * 32 * 1024;
-/// GPU bytes a timed demosaic adds to its lease: the resolve and readback
-/// buffers (8 bytes per query each) and the query set allowance.
-pub(crate) const RESERVED_BYTES: usize = QUERY_CAPACITY as usize * 16 + QUERY_SET_ALLOWANCE;
 
 /// Stage names encode phase, filter, direction, iteration and color.
 #[derive(Clone, Debug)]

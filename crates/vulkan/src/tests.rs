@@ -2241,3 +2241,37 @@ fn a_failed_timestamp_read_leaves_the_frame_untimed() {
     assert!(steps.iter().all(|(_, d)| d.execution.is_none()));
     assert_eq!(auto.name(), "gpu");
 }
+/// A timed frame takes the route an untimed one takes: its timestamp
+/// buffers are not part of its declared workspace, so at a limit the
+/// untimed frame just fits, the timed one runs whole too.
+#[test]
+fn timing_does_not_change_a_frames_route() {
+    if test_gpu().is_none() {
+        return;
+    }
+    let untimed = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let whole = device_working_bytes(plan_input().size(), untimed.algorithm.as_ref()).unwrap();
+    let ran = |options: &DevelopOptions| {
+        let fitted = auto(
+            VulkanBackend::new()
+                .unwrap()
+                .with_memory_limit(whole)
+                .unwrap(),
+        );
+        ran(
+            &trace_of(trace_frame(), options, &fitted),
+            "demosaic + colour",
+        )
+        .0
+    };
+    assert_eq!(ran(&untimed), Ran::Gpu);
+    let timed = DevelopOptions {
+        gpu_timing: true,
+        ..untimed.clone()
+    };
+    assert_eq!(ran(&timed), Ran::Gpu);
+}

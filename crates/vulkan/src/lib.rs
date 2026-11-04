@@ -645,18 +645,12 @@ impl VulkanBackend {
                 })
             })
             .transpose()?;
-        let timestamps = if frame.timestamps.is_some() {
-            profile::RESERVED_BYTES
-        } else {
-            0
-        };
         let required = device_working_bytes(size, algorithm)?
             .checked_add(match lateral {
                 Some(_) => lateral_ca::device_bytes(size, post.is_some())
                     .context("GPU workspace overflow")?,
                 None => 0,
             })
-            .and_then(|bytes| bytes.checked_add(timestamps))
             .and_then(|bytes| match mosaic {
                 Some(_) => bytes.checked_add(lateral_ca::mosaic_device_bytes(size)?),
                 None => Some(bytes),

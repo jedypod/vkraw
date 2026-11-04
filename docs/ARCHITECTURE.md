@@ -553,8 +553,11 @@ asked per frame, never per backend:
   and only a timed call creates a query set. The demosaic times its whole
   submission and its stages; the axial CA pass and the Laplacian solve time
   their compute passes, summed over the pass's submissions.
-- A timed demosaic adds its query buffers to its lease's declaration, and
-  publishes its full profile (per-stage times, host intervals, the arena's
+- The timestamp buffers are created outside the arena and are not declared
+  in any lease, so a timed frame takes the route an untimed one would. A
+  failed or late timestamp read loses only the execution time, with a
+  warning; the call's results stand. A timed demosaic publishes its full
+  profile (per-stage times, host intervals, the arena's
   ledger) for the `benchmark` example's `--profile`.
 
 ---
