@@ -334,9 +334,8 @@ Design choices on the GPU side:
   of its own. For
   `dwi` on 8 MP this raises the develop stage's throughput about 1.7×
   ([PERFORMANCE.md](PERFORMANCE.md)). Two frames only overlap when two
-  workspaces fit the GPU memory limit and the memory budget; a profiled run
-  (`new_profiled`) also keeps them serial. A frame's tiles run one after
-  another.
+  workspaces fit the GPU memory limit and the memory budget. A frame's
+  tiles run one after another.
 - **Why this cannot deadlock.** There is one device lock and no other lock is
   taken under it. It is never held while waiting for another frame or while
   using the CPU worker pool; the only waits under it are for the GPU itself.
@@ -420,11 +419,11 @@ that is at least the request and at most twice it, or allocates a new one.
   output is the same, bit for bit.
 - **Declared versus used.** On return the arena records what each owner
   declared and requested. Requesting more than declared fails the Vulkan
-  crate's GPU tests and prints a warning in profiled runs; using less than
-  half is reported, so declarations stay honest as operations change. The
-  profile (`last_benchmark_profile`, printed by the `benchmark` example)
-  carries the free and leased bytes, these marks per owner and the frame's
-  allocation and reuse counts.
+  crate's GPU tests; using less than half is reported in them, so
+  declarations stay honest as operations change. The profile of the last
+  demosaic that asked for GPU timing (`last_benchmark_profile`, printed by
+  the `benchmark` example with `--profile`) carries the free and leased
+  bytes, these marks per owner and the frame's allocation and reuse counts.
 
 ### How much faster is the GPU?
 
@@ -526,6 +525,37 @@ never kept on the shared backend, because frames overlap on the GPU.
 - A preview resumed from a cached boundary keeps the cached frame's steps,
   marked cached with the time they took then; cached steps leave the sum,
   which stays within the frame's total.
+- A step the GPU ran carries a `GpuDetail`, which the GPU backend puts in
+  the route: bytes uploaded or claimed (a parked copy) and the upload's
+  time, the wait for the GPU, the host copy of the results, and the step's
+  own waits for the GPU lock, measured by each acquisition and handed to
+  the call that made it. Parts of one step (tiles, solves) add up.
+  `vkraw --trace` prints it in a column.
+
+#### Detailed GPU timing
+
+The GPU's own execution time of a step needs timestamp queries, which cost
+query sets, a resolve and a readback per call. It is off by default and
+asked per frame, never per backend:
+
+- `DevelopOptions::gpu_timing` asks for it; the develop puts it in each
+  route it passes (`Route::timing`, `Solver::timed`), and the wrapping
+  backends (automatic, memory-limited tiles) pass it to each attempt or
+  tile (`Route::part`). Only a preview sets it: the app's `PreviewRequest`
+  carries it for the viewed frame, not its prefetched neighbours, and the
+  scheduler's batch path clears it, so a batch export is never timed. The
+  CLI's runs are batches.
+- The Vulkan backend enables `TIMESTAMP_QUERY` (and inside-encoder
+  timestamps) whenever the adapter has them; that allocates nothing. Each
+  GPU call keeps its own record (`profile::Frame`), created when it takes
+  the lock and moved with the call through its unlocked wait and copy: a
+  timed preview overlapping an untimed export frame keeps its own record,
+  and only a timed call creates a query set. The demosaic times its whole
+  submission and its stages; the axial CA pass and the Laplacian solve time
+  their compute passes, summed over the pass's submissions.
+- A timed demosaic adds its query buffers to its lease's declaration, and
+  publishes its full profile (per-stage times, host intervals, the arena's
+  ledger) for the `benchmark` example's `--profile`.
 
 ---
 
