@@ -202,6 +202,8 @@ pub(crate) struct Mark {
 pub(crate) struct Entry {
     pub owner: &'static str,
     pub bytes: u64,
+    /// The frame whose data the block holds, when it is parked.
+    pub frame: Option<u64>,
 }
 /// The arena's ledger.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,6 +437,7 @@ impl<A: Allocate> Arena<A> {
                 .map(|block| Entry {
                     owner: block.owner,
                     bytes: block.bytes,
+                    frame: block.tag.map(|tag| tag.frame),
                 })
                 .collect(),
             leased: self.leased_bytes(),

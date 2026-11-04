@@ -6,6 +6,7 @@ pub mod backend;
 pub mod color;
 pub mod develop;
 pub mod encoding;
+pub mod gpu_status;
 pub mod highlight;
 pub mod hot_pixels;
 pub mod image;

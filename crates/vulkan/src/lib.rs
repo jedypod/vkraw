@@ -170,7 +170,11 @@ pub struct VulkanBackend {
     /// Retained device bytes, mirrored from `state` whenever they change, so
     /// cache accounting never waits for a running execution.
     retained: AtomicUsize,
+    /// The arena's ledger, mirrored with `retained` for display.
+    ledger: Mutex<vkraw_core::gpu_status::GpuMemory>,
     adapter_name: String,
+    /// The driver's name and version.
+    driver: String,
     memory_policy: vkraw_core::memory::MemoryPolicy,
     memory: memory::DeviceMemory,
     /// The profile of the last demosaic that asked for timing, for the
@@ -294,8 +298,12 @@ impl VulkanBackend {
             laplacian_diagonal_pipelines: OnceLock::new(),
             state,
             retained: AtomicUsize::new(0),
+            ledger: Default::default(),
             memory: memory::DeviceMemory::new(&info),
             memory_policy: Default::default(),
+            driver: format!("{} {}", info.driver, info.driver_info)
+                .trim()
+                .to_owned(),
             adapter_name: info.name,
             last_profile: Mutex::new(None),
             lock_stats: Mutex::new(Vec::new()),
@@ -506,10 +514,35 @@ impl VulkanBackend {
     pub fn lock_stats(&self) -> Vec<LockStat> {
         lock(&self.lock_stats).clone()
     }
-    /// Mirror the retained bytes for lock-free cache accounting.
+    /// Mirror the retained bytes for lock-free cache accounting, and the
+    /// ledger for display.
     fn publish(&self, state: &State) {
-        self.retained
-            .store(state.borrow().retained(), Ordering::Relaxed);
+        let held = state.borrow();
+        self.retained.store(held.retained(), Ordering::Relaxed);
+        let report = held.arena.report();
+        drop(held);
+        *lock(&self.ledger) = vkraw_core::gpu_status::GpuMemory {
+            limit: 0,
+            in_use: report.leased,
+            free: report
+                .free
+                .iter()
+                .map(|entry| vkraw_core::gpu_status::FreeBlock {
+                    owner: entry.owner,
+                    bytes: entry.bytes,
+                    parked_frame: entry.frame,
+                })
+                .collect(),
+            owners: report
+                .marks
+                .iter()
+                .map(|&(owner, mark)| vkraw_core::gpu_status::OwnerUse {
+                    owner,
+                    declared: mark.declared,
+                    used: mark.used,
+                })
+                .collect(),
+        };
     }
     /// A lease for `owner`, which declares `budget` bytes, once the arena's
     /// free blocks, the longest released first, leave it room within the
@@ -1335,6 +1368,21 @@ impl ComputeBackend for VulkanBackend {
             return None;
         }
         lateral_ca::device_bytes(size, algorithm.post_filter().is_some())
+    }
+    /// The adapter and the ledger of the last operation, with the memory
+    /// limit now; never waits for the GPU lock.
+    fn gpu_status(&self) -> Option<vkraw_core::gpu_status::GpuStatus> {
+        let mut memory = lock(&self.ledger).clone();
+        memory.limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        Some(vkraw_core::gpu_status::GpuStatus {
+            name: self.adapter_name.clone(),
+            driver: self.driver.clone(),
+            disabled: None,
+            fallbacks: 0,
+            memory,
+        })
     }
     fn name(&self) -> &'static str {
         "gpu"

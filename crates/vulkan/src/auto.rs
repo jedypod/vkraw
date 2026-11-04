@@ -24,16 +24,23 @@ pub struct AutoBackend {
     pub(crate) frame_failures: AtomicUsize,
     /// Why [`Self::fall_back`] disabled the GPU, for the frames after.
     pub(crate) disabled_reason: Mutex<Option<String>>,
+    /// Routes [`Self::fall_back`] left to the host this session.
+    fallbacks: AtomicUsize,
 }
 /// Consecutive frame failures that disable the GPU for the run.
 const FRAME_FAILURE_LIMIT: usize = 3;
 impl AutoBackend {
     pub fn cpu_only() -> Self {
+        Self::with_gpu(None)
+    }
+    /// Automatic selection over `gpu`, enabled when there is one.
+    pub(crate) fn with_gpu(gpu: Option<VulkanBackend>) -> Self {
         Self {
-            gpu: None,
-            disabled: AtomicBool::new(true),
+            disabled: AtomicBool::new(gpu.is_none()),
+            gpu,
             frame_failures: AtomicUsize::new(0),
             disabled_reason: Default::default(),
+            fallbacks: AtomicUsize::new(0),
         }
     }
     pub fn new() -> Self {
@@ -46,24 +53,8 @@ impl AutoBackend {
     /// [`Self::new`] without printing: also returns why Vulkan is unavailable.
     pub fn detect() -> (Self, Option<anyhow::Error>) {
         match VulkanBackend::new() {
-            Ok(gpu) => (
-                Self {
-                    gpu: Some(gpu),
-                    disabled: AtomicBool::new(false),
-                    frame_failures: AtomicUsize::new(0),
-                    disabled_reason: Default::default(),
-                },
-                None,
-            ),
-            Err(e) => (
-                Self {
-                    gpu: None,
-                    disabled: AtomicBool::new(true),
-                    frame_failures: AtomicUsize::new(0),
-                    disabled_reason: Default::default(),
-                },
-                Some(e),
-            ),
+            Ok(gpu) => (Self::with_gpu(Some(gpu)), None),
+            Err(e) => (Self::with_gpu(None), Some(e)),
         }
     }
 }
@@ -114,6 +105,7 @@ impl AutoBackend {
     /// any other failure disables it for the rest of the run. Prints the
     /// decision and returns it, for the frame's trace.
     fn fall_back(&self, route: &str, error: &anyhow::Error) -> String {
+        self.fallbacks.fetch_add(1, Ordering::Relaxed);
         // The reason, and whether it disables the GPU for the run.
         let (reason, disables) = match classify(error) {
             Failure::Memory => (format!("out of memory ({error:#})"), false),
@@ -479,6 +471,22 @@ impl ComputeBackend for AutoBackend {
         self.device_for(algorithm)
             .and_then(|gpu| gpu.mosaic_lateral_ca_bytes(size, algorithm, curve))
     }
+    /// The GPU's own status, with whether this backend switched it off and
+    /// how often it fell back.
+    fn gpu_status(&self) -> Option<vkraw_core::gpu_status::GpuStatus> {
+        let mut status = self.gpu.as_ref()?.gpu_status()?;
+        if self.disabled.load(Ordering::Relaxed) {
+            status.disabled = Some(
+                self.disabled_reason
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+                    .unwrap_or_else(|| "switched off".into()),
+            );
+        }
+        status.fallbacks = self.fallbacks.load(Ordering::Relaxed);
+        Some(status)
+    }
     fn name(&self) -> &'static str {
         if self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed) {
             "gpu"
@@ -636,12 +644,8 @@ mod tests {
     /// Frame failures keep the GPU until three come with no success between.
     #[test]
     fn three_frame_failures_in_a_row_disable_the_gpu() {
-        let auto = AutoBackend {
-            gpu: None,
-            disabled: AtomicBool::new(false),
-            frame_failures: AtomicUsize::new(0),
-            disabled_reason: Default::default(),
-        };
+        let auto = AutoBackend::with_gpu(None);
+        auto.disabled.store(false, Ordering::Relaxed);
         let frame = anyhow::Error::new(crate::FrameError("nonfinite".into())).context("route");
         auto.fall_back("test", &frame);
         auto.fall_back("test", &frame);

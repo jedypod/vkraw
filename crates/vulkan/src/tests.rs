@@ -104,12 +104,7 @@ fn device_allocations_match_algorithm_descriptors() {
 #[test]
 fn cpu_only_algorithms_do_not_disable_the_gpu() {
     let Some(gpu) = test_gpu() else { return };
-    let auto = AutoBackend {
-        gpu: Some(gpu),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    };
+    let auto = AutoBackend::with_gpu(Some(gpu));
     let input = CfaImage::<Interpolation>::new(
         Plane::from_fn(Size::new(9, 7).unwrap(), |x, y| (x + y) as f32 / 16.),
         BayerPattern::Rggb,
@@ -131,12 +126,7 @@ fn plan_input() -> CfaImage<Linear> {
     .unwrap()
 }
 fn auto(gpu: VulkanBackend) -> AutoBackend {
-    AutoBackend {
-        gpu: Some(gpu),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    }
+    AutoBackend::with_gpu(Some(gpu))
 }
 fn rgb(developed: Developed) -> RgbImage<Linear> {
     match developed {
@@ -231,6 +221,8 @@ fn device_errors_disable_the_gpu_for_the_run() {
     let input = plan_input();
     let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
     assert_eq!(broken.name(), "gpu");
+    let status = broken.gpu_status().unwrap();
+    assert_eq!((status.disabled, status.fallbacks), (None, 0));
     assert!(
         broken
             .try_develop(&GDWI, &input, &LOG, &color, ExrSampleType::Half)
@@ -239,6 +231,32 @@ fn device_errors_disable_the_gpu_for_the_run() {
     );
     assert_eq!(broken.name(), "cpu");
     assert!(!broken.supports_transfer(&GDWI, &LOG));
+    let status = broken.gpu_status().unwrap();
+    assert_eq!(status.fallbacks, 1);
+    assert!(status.disabled.unwrap().contains("failed"));
+}
+/// The status names the GPU and shows the memory of its last operation,
+/// with the limit, without the GPU lock.
+#[test]
+fn gpu_status_shows_the_last_operations_memory() {
+    let Some(gpu) = test_gpu() else { return };
+    assert!(CpuBackend.gpu_status().is_none());
+    let empty = gpu.gpu_status().unwrap();
+    assert!(!empty.name.is_empty());
+    assert_eq!(empty.memory.limit, 1 << 30);
+    assert!(empty.memory.free.is_empty());
+    let input = CfaImage::<Interpolation>::new(
+        Plane::from_fn(Size::new(64, 48).unwrap(), |x, y| (x + y) as f32 / 128.),
+        BayerPattern::Rggb,
+    )
+    .unwrap();
+    gpu.demosaic(&DWI, &input).unwrap();
+    let _held = gpu.lock_state("test");
+    let memory = gpu.gpu_status().unwrap().memory;
+    assert_eq!(memory.in_use, 0);
+    assert!(memory.free.iter().any(|block| block.owner == "demosaic"));
+    assert!(memory.free_bytes() > 0);
+    assert!(memory.owners.iter().any(|owner| owner.owner == "demosaic"));
 }
 /// CPU fallback develops the retained linear mosaic exactly as a CPU-only
 /// run does, through the whole develop pipeline.
@@ -295,12 +313,7 @@ fn transfer_admission_failure_keeps_original_input() {
             return;
         }
     };
-    let auto = AutoBackend {
-        gpu: Some(gpu),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    };
+    let auto = AutoBackend::with_gpu(Some(gpu));
     let size = Size::new(35, 31).unwrap();
     let input = CfaImage::new(
         Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 10. - 0.2),
@@ -422,12 +435,7 @@ fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
             return;
         }
     };
-    let mut auto = AutoBackend {
-        gpu: Some(gpu),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    };
+    let mut auto = AutoBackend::with_gpu(Some(gpu));
     for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
         if !auto.gpu.as_ref().unwrap().supports(algorithm) {
             assert!(
@@ -595,12 +603,7 @@ fn residual_backend_admission_selects_explicit_and_automatic_workspaces() {
             return;
         }
     };
-    let auto = AutoBackend {
-        gpu: Some(gpu),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    };
+    let auto = AutoBackend::with_gpu(Some(gpu));
     let size = Size::new(6064, 4042).unwrap();
     let algorithm = &RI;
     let gpu = auto.gpu.as_ref().unwrap();
@@ -700,12 +703,7 @@ fn xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host() {
     )
     .unwrap();
     let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
-    let auto = AutoBackend {
-        gpu: test_gpu(),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    };
+    let auto = AutoBackend::with_gpu(test_gpu());
     if let Some(gpu) = &auto.gpu {
         assert!(!gpu.supports(&Mono));
         let dwi = vkraw_core::algorithms::configure(&DWI, &[]).unwrap();
@@ -872,12 +870,7 @@ fn device_binary16_rounding_matches_the_exr_writer_for_every_representable_input
 #[test]
 fn half_tiles_match_the_whole_frame_device_readback() {
     let Some(gpu) = test_gpu() else { return };
-    let auto = AutoBackend {
-        gpu: Some(gpu),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    };
+    let auto = AutoBackend::with_gpu(Some(gpu));
     let gpu = auto.gpu.as_ref().unwrap();
     let color = PixelColor::new(
         [2.1, 1., 1.6],
@@ -1055,12 +1048,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
         .err()
         .expect("out of range");
     assert!(error.downcast_ref::<SampleRangeError>().is_some());
-    let auto = AutoBackend {
-        gpu: Some(gpu),
-        disabled: AtomicBool::new(false),
-        frame_failures: AtomicUsize::new(0),
-        disabled_reason: Default::default(),
-    };
+    let auto = AutoBackend::with_gpu(Some(gpu));
     let error = auto
         .try_develop(&DWI, &bright, &LINEAR, &color, ExrSampleType::Half)
         .err()
@@ -1607,12 +1595,7 @@ fn gpu_limit_failure_retries_and_disables_vulkan() {
                 return;
             }
         };
-        let auto = AutoBackend {
-            gpu: Some(gpu),
-            disabled: AtomicBool::new(false),
-            frame_failures: AtomicUsize::new(0),
-            disabled_reason: Default::default(),
-        };
+        let auto = AutoBackend::with_gpu(Some(gpu));
         let size = Size::new(5, 5).unwrap();
         let input = CfaImage::new(
             Plane::from_fn(size, |x, y| (x + y) as f32 / 13.),

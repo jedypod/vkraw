@@ -439,6 +439,10 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
     fn name(&self) -> &'static str;
+    /// The GPU's state for display, or None for a backend without one.
+    fn gpu_status(&self) -> Option<crate::gpu_status::GpuStatus> {
+        None
+    }
     fn supports(&self, algorithm: &dyn DemosaicAlgorithm) -> bool;
     /// Working set of the route [`Self::demosaic`] takes, including any
     /// fallback it runs on the same input.
