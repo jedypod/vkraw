@@ -996,29 +996,55 @@ fn print_frame(
         eprint!("{}", trace_table(&t.trace));
     }
 }
-/// One line per step: name, where it ran, wall time and note, in columns.
+/// One line per step: name, where it ran, wall time, what the GPU measured
+/// and note, in columns.
 fn trace_table(trace: &vkraw_core::trace::Trace) -> String {
-    let rows: Vec<[String; 4]> = std::iter::once(["step", "ran", "time", "note"].map(String::from))
-        .chain(trace.steps.iter().map(|step| {
-            [
-                step.name.into(),
-                step.ran.label().into(),
-                format_duration(step.time),
-                step.note.clone().unwrap_or_default(),
-            ]
-        }))
-        .collect();
+    let rows: Vec<[String; 5]> =
+        std::iter::once(["step", "ran", "time", "GPU", "note"].map(String::from))
+            .chain(trace.steps.iter().map(|step| {
+                [
+                    step.name.into(),
+                    step.ran.label().into(),
+                    format_duration(step.time),
+                    step.gpu.as_ref().map(gpu_detail).unwrap_or_default(),
+                    step.note.clone().unwrap_or_default(),
+                ]
+            }))
+            .collect();
     let width = |column: usize| rows.iter().map(|r| r[column].len()).max().unwrap_or(0);
-    let widths = [width(0), width(1), width(2)];
+    let widths = [width(0), width(1), width(2), width(3)];
     rows.iter()
-        .map(|[name, ran, time, note]| {
+        .map(|[name, ran, time, gpu, note]| {
             let line = format!(
-                "\t{name:<0$}  {ran:<1$}  {time:>2$}  {note}",
-                widths[0], widths[1], widths[2]
+                "\t{name:<0$}  {ran:<1$}  {time:>2$}  {gpu:<3$}  {note}",
+                widths[0], widths[1], widths[2], widths[3]
             );
             format!("{}\n", line.trim_end())
         })
         .collect()
+}
+/// A step's GPU detail in one cell: uploaded or claimed bytes, the waits
+/// and the copy, and the GPU's time when it was measured.
+fn gpu_detail(detail: &vkraw_core::trace::GpuDetail) -> String {
+    let mib = |bytes: u64| format!("{:.1} MiB", bytes as f64 / 1024f64.powi(2));
+    let mut parts = Vec::new();
+    if detail.uploaded > 0 {
+        parts.push(format!(
+            "up {} {}",
+            mib(detail.uploaded),
+            format_duration(detail.upload)
+        ));
+    }
+    if detail.claimed > 0 {
+        parts.push(format!("claimed {}", mib(detail.claimed)));
+    }
+    parts.push(format!("wait {}", format_duration(detail.wait)));
+    parts.push(format!("copy {}", format_duration(detail.copy)));
+    parts.push(format!("lock {}", format_duration(detail.lock_wait)));
+    if let Some(execution) = detail.execution {
+        parts.push(format!("exec {}", format_duration(execution)));
+    }
+    parts.join(", ")
 }
 // Accept unquoted numeric lists without consuming a following positional input
 // after a named gamut. Quoted/comma-separated definitions are already one value.
@@ -1342,7 +1368,7 @@ mod tests {
     }
     #[test]
     fn trace_table_lists_each_step_in_columns() {
-        use vkraw_core::trace::{Ran, Route, Trace};
+        use vkraw_core::trace::{GpuDetail, Ran, Route, Trace};
         let mut trace = Trace::default();
         trace.cpu("decode", Duration::from_millis(12));
         trace.cache();
@@ -1351,15 +1377,21 @@ mod tests {
             Route {
                 ran: Ran::GpuTiles,
                 note: Some("whole frame out of GPU memory".into()),
+                gpu: Some(GpuDetail {
+                    uploaded: 3 << 20,
+                    upload: Duration::from_millis(1),
+                    wait: Duration::from_millis(2),
+                    ..GpuDetail::default()
+                }),
                 ..Route::default()
             },
             Duration::from_millis(3),
         );
         assert_eq!(
             trace_table(&trace),
-            "\tstep               ran            time  note\n\
+            "\tstep               ran            time  GPU                                                           note\n\
              \tdecode             cached     12.000ms\n\
-             \tdemosaic + colour  GPU tiles   3.000ms  whole frame out of GPU memory\n"
+             \tdemosaic + colour  GPU tiles   3.000ms  up 3.0 MiB 1.000ms, wait 2.000ms, copy 0.000ms, lock 0.000ms  whole frame out of GPU memory\n"
         );
     }
     #[test]
