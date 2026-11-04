@@ -30,7 +30,7 @@ fn paired_flat_guide_statistics() {
             values.extend([hi, (moment - f64::from(hi)) as f32]);
         }
     }
-    let guard = gpu.lock_state();
+    let guard = gpu.lock_state("test");
     let state: &crate::State = &guard;
     state.borrow_mut().open_test_frame();
     let input = gpu.workspace_upload(

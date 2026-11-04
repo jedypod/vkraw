@@ -131,3 +131,24 @@ impl Frame {
         }
     }
 }
+
+/// Time spent waiting for and holding the GPU lock by one holder, summed
+/// since the backend was created: what an operation costs the others.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LockStat {
+    pub holder: &'static str,
+    pub acquisitions: u64,
+    pub wait: std::time::Duration,
+    pub longest_wait: std::time::Duration,
+    pub held: std::time::Duration,
+    pub longest_hold: std::time::Duration,
+}
+impl LockStat {
+    pub(crate) fn record(&mut self, wait: std::time::Duration, held: std::time::Duration) {
+        self.acquisitions += 1;
+        self.wait += wait;
+        self.longest_wait = self.longest_wait.max(wait);
+        self.held += held;
+        self.longest_hold = self.longest_hold.max(held);
+    }
+}

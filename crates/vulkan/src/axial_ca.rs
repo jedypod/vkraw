@@ -776,7 +776,7 @@ impl super::VulkanBackend {
         if self.gpu_axial_ca_bytes(size, settings).is_none() {
             return Ok(None);
         }
-        let guard = self.lock_state();
+        let guard = self.lock_state(OWNER);
         let state: &crate::State = &guard;
         if self.axial_ca.get().is_none() {
             let _ = self.axial_ca.set(Pipelines::new(&self.device)?);
@@ -1480,7 +1480,7 @@ mod tests {
         let Some(gpu) = gpu() else { return };
         let small = gpu.with_memory_limit(1024).unwrap();
         let budget = footprint(mosaic.size(), small.axial_ca_stride()).bytes;
-        let guard = small.lock_state();
+        let guard = small.lock_state("test");
         let Err(error) = small.open_lease(&guard, OWNER, budget) else {
             panic!("a lease beyond the memory limit was admitted");
         };

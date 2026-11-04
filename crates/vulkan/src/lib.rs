@@ -20,7 +20,7 @@ mod transfer;
 use anyhow::{Context, Result, ensure};
 pub use auto::AutoBackend;
 pub use output::SampleRangeError;
-pub use profile::{BenchmarkProfile, LeaseMark, StageTiming};
+pub use profile::{BenchmarkProfile, LeaseMark, LockStat, StageTiming};
 use rayon::prelude::*;
 use std::{
     collections::HashMap,
@@ -173,6 +173,8 @@ pub struct VulkanBackend {
     memory: memory::DeviceMemory,
     profile_frame: Mutex<Option<profile::Frame>>,
     last_profile: Mutex<Option<BenchmarkProfile>>,
+    /// Waits for and holds of `state`, by holder.
+    lock_stats: Mutex<Vec<LockStat>>,
     #[cfg(test)]
     hooks: tests::Hooks,
 }
@@ -302,6 +304,7 @@ impl VulkanBackend {
             profiling,
             profile_frame: Mutex::new(None),
             last_profile: Mutex::new(None),
+            lock_stats: Mutex::new(Vec::new()),
             #[cfg(test)]
             hooks: Default::default(),
         })
@@ -441,10 +444,24 @@ impl VulkanBackend {
         let lease = held.frame.as_mut().expect("no frame lease is open");
         lease.group(&self.device, layout, label, bindings)
     }
-    /// The device lock, recovering from a panicked holder: a discarded or
-    /// partly built workspace is safe to reuse or rebuild.
-    fn lock_state(&self) -> MutexGuard<'_, State> {
-        lock(&self.state)
+    /// The device lock for `holder`, recovering from a panicked holder: a
+    /// discarded or partly built workspace is safe to reuse or rebuild. The
+    /// wait and the hold are added to [`Self::lock_stats`] on release.
+    fn lock_state(&self, holder: &'static str) -> Held<'_> {
+        let asked = Instant::now();
+        let guard = lock(&self.state);
+        Held {
+            guard,
+            stats: &self.lock_stats,
+            holder,
+            asked,
+            acquired: Instant::now(),
+        }
+    }
+    /// Each holder's waits for and holds of the GPU lock since the backend
+    /// was created, in order of first acquisition.
+    pub fn lock_stats(&self) -> Vec<LockStat> {
+        lock(&self.lock_stats).clone()
     }
     /// The frame being profiled, if any.
     fn profile(&self) -> MutexGuard<'_, Option<profile::Frame>> {
@@ -562,7 +579,7 @@ impl VulkanBackend {
             mosaic,
             resident,
         } = extras;
-        let guard = self.lock_state();
+        let guard = self.lock_state(DEMOSAIC);
         let state: &State = &guard;
         ensure!(
             self.supports(algorithm),
@@ -772,7 +789,7 @@ impl VulkanBackend {
         #[cfg(test)]
         let output = output.and_then(|output| self.hooks.fault().map(|()| output));
         let counts = lease.counts();
-        let guard = self.lock_state();
+        let guard = self.lock_state("demosaic return");
         let state: &State = &guard;
         // A lease opened before a discard is dropped on return.
         if keeps_buffers(&output) {
@@ -1332,7 +1349,7 @@ impl ComputeBackend for VulkanBackend {
     fn trim_workspace(&self, limit: usize, size: Size) {
         let keep = limit.saturating_sub(size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL);
         if self.retained_bytes() > keep {
-            let guard = self.lock_state();
+            let guard = self.lock_state("trim");
             guard.borrow_mut().arena.evict_to(keep);
             self.publish(&guard);
             // Completed submissions can leave resource destruction deferred.
@@ -1340,7 +1357,7 @@ impl ComputeBackend for VulkanBackend {
         }
     }
     fn release_workspace(&self) {
-        self.discard_workspace(&self.lock_state());
+        self.discard_workspace(&self.lock_state("discard"));
     }
     fn validate_frame(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<()> {
         ensure!(
@@ -1472,6 +1489,37 @@ fn device_working_bytes(
                 .checked_add(PARAMETER_BYTES + profile_bytes)
         })
         .context("GPU workspace overflow")
+}
+/// The GPU lock held by one operation, timed for [`VulkanBackend::lock_stats`].
+struct Held<'a> {
+    guard: MutexGuard<'a, State>,
+    stats: &'a Mutex<Vec<LockStat>>,
+    holder: &'static str,
+    asked: Instant,
+    acquired: Instant,
+}
+impl std::ops::Deref for Held<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.guard
+    }
+}
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let (wait, held) = (self.acquired - self.asked, self.acquired.elapsed());
+        let mut stats = lock(self.stats);
+        let index = match stats.iter().position(|stat| stat.holder == self.holder) {
+            Some(index) => index,
+            None => {
+                stats.push(LockStat {
+                    holder: self.holder,
+                    ..LockStat::default()
+                });
+                stats.len() - 1
+            }
+        };
+        stats[index].record(wait, held);
+    }
 }
 /// Lock `mutex`, recovering from a panicked holder: every value guarded in
 /// this crate stays valid if its update is cut short.

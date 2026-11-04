@@ -659,7 +659,7 @@ mod tests {
                 plane
             });
             let rgb: RgbImage<Interpolation> = RgbImage::from_planes(planes).unwrap();
-            let guard = gpu.lock_state();
+            let guard = gpu.lock_state("test");
             let state: &crate::State = &guard;
             state.borrow_mut().open_test_frame();
             let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
@@ -793,7 +793,7 @@ mod tests {
             let mut host = input.clone();
             correction.apply(&mut host).unwrap();
             let warp = MosaicWarp::new(&correction, &input).unwrap();
-            let guard = gpu.lock_state();
+            let guard = gpu.lock_state("test");
             let state: &crate::State = &guard;
             state.borrow_mut().open_test_frame();
             let buffer = gpu.workspace_upload(

@@ -86,7 +86,7 @@ fn device_allocations_match_algorithm_descriptors() {
             gpu.try_develop(algorithm, &input, &LOG, &color, sample_type)
                 .unwrap()
                 .unwrap();
-            let held = gpu.lock_state();
+            let held = gpu.lock_state("test");
             let held = held.borrow();
             let allocated = held.arena.free_bytes();
             // Parameter uniforms may exceed the fixed allowance by a few
@@ -768,7 +768,7 @@ fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32,
     };
     let zeros = vec![0f32; red.len()];
     let planes = [plane(red), plane(&zeros), plane(&zeros)];
-    let guard = gpu.lock_state();
+    let guard = gpu.lock_state("test");
     let state: &State = &guard;
     state.borrow_mut().open_test_frame();
     let mut encoder = gpu
@@ -1069,7 +1069,7 @@ fn cache_accounting_never_waits_for_the_device() {
     // A highlight solve or demosaic holds the one device lock. The
     // scheduler's cache accounting must still answer at once, so it can
     // never take part in a lock cycle with the device's holder.
-    let held = gpu.lock_state();
+    let held = gpu.lock_state("test");
     std::thread::scope(|scope| {
         let (done_tx, done_rx) = mpsc::channel();
         let gpu = &gpu;
@@ -1118,7 +1118,7 @@ fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
         .unwrap();
     // Free bytes in the arena by owner.
     let owned = |owner| {
-        let report = gpu.lock_state().borrow().arena.report();
+        let report = gpu.lock_state("test").borrow().arena.report();
         report
             .free
             .iter()
@@ -1219,7 +1219,7 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
             .unwrap();
         {
             // The first frame's workspace is leased: retained, not evictable.
-            let held = gpu.lock_state();
+            let held = gpu.lock_state("test");
             let held = held.borrow();
             assert_eq!(
                 (held.arena.leased_bytes(), held.arena.free_bytes()),
@@ -1238,7 +1238,7 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
         }
     }
     {
-        let held = gpu.lock_state();
+        let held = gpu.lock_state("test");
         let held = held.borrow();
         assert_eq!(
             (held.arena.leased_bytes(), held.arena.free_bytes()),
@@ -1647,4 +1647,27 @@ fn laplacian_declines_classify_as_frame_and_memory() {
         .laplacian_solve(&isolated_rows(128), SOLVE)
         .unwrap_err();
     assert_eq!(classify(&error), Failure::Memory, "{error:#}");
+}
+
+/// The lock counter charges a holder's hold to it and the time another
+/// spent waiting behind it to the waiter.
+#[test]
+fn lock_stats_charge_holds_to_holders_and_waits_to_waiters() {
+    let Some(gpu) = test_gpu() else { return };
+    let before = gpu.lock_stats();
+    let held = gpu.lock_state("holder");
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| drop(gpu.lock_state("waiter")));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(held);
+        waiter.join().unwrap();
+    });
+    let stats = gpu.lock_stats();
+    let of = |holder| *stats.iter().find(|stat| stat.holder == holder).unwrap();
+    let (holder, waiter) = (of("holder"), of("waiter"));
+    assert!(before.iter().all(|stat| stat.holder != "holder"));
+    assert_eq!((holder.acquisitions, waiter.acquisitions), (1, 1));
+    assert!(holder.held >= Duration::from_millis(50) && holder.wait < Duration::from_millis(50));
+    assert!(waiter.wait >= Duration::from_millis(40) && waiter.held < Duration::from_millis(40));
+    assert_eq!(waiter.longest_wait, waiter.wait);
 }

@@ -316,7 +316,7 @@ impl super::VulkanBackend {
         if system.rhs.is_empty() {
             return Ok(Vec::new());
         }
-        let guard = self.lock_state();
+        let guard = self.lock_state(OWNER);
         let state: &crate::State = &guard;
         let limits = &self.limits;
         let stride = (std::mem::size_of::<Params>() as u64)
