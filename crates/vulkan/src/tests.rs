@@ -1813,16 +1813,20 @@ fn a_frame_records_where_its_demosaic_ran() {
     assert!(note.contains("out of memory"), "{note}");
     assert_eq!(ran(&trace, "colour").0, Ran::Cpu);
 
-    let Some(gpu) = roomy.gpu.as_ref() else {
+    // A fresh backend: the fused route and the host demosaic each decline,
+    // two consecutive frame failures, one short of disabling the GPU.
+    let declining = auto(VulkanBackend::new().unwrap());
+    let Some(gpu) = declining.gpu.as_ref() else {
         unreachable!()
     };
     *lock(&gpu.hooks.decline) = Some(std::thread::current().id());
-    let trace = trace_of(trace_frame(), &options, &roomy);
+    let trace = trace_of(trace_frame(), &options, &declining);
     *lock(&gpu.hooks.decline) = None;
     let (where_, note) = ran(&trace, "demosaic");
     assert_eq!(where_, Ran::Cpu);
     assert!(note.contains("declined this frame"), "{note}");
-    assert_eq!(roomy.name(), "gpu");
+    assert_eq!(declining.frame_failures.load(Ordering::Relaxed), 2);
+    assert_eq!(declining.name(), "gpu");
 
     let trace = trace_of(trace_frame(), &options, &AutoBackend::cpu_only());
     assert_eq!(ran(&trace, "demosaic"), (Ran::Cpu, String::new()));
