@@ -71,7 +71,7 @@ impl super::VulkanBackend {
         scratch: &wgpu::Buffer,
         stage: &str,
     ) {
-        let allocation = self.profile_allocation_started();
+        let allocation = self.profile_allocation_started(state);
         let pipelines = self.post.get_or_init(|| Pipelines::new(&self.device));
         let params = Params {
             width: size.width as u32,
@@ -100,14 +100,14 @@ impl super::VulkanBackend {
             .iter()
             .map(|plane| [group(plane, scratch), group(scratch, plane)])
             .collect();
-        self.record_profile_allocation(allocation);
-        let stage = self.profile_stage_started(encoder, || stage.into());
+        self.record_profile_allocation(state, allocation);
+        let stage = self.profile_stage_started(state, encoder, || stage.into());
         for pair in &groups {
             for (pipeline, bindings) in pipelines.passes.iter().zip(pair) {
                 let groups = gpu::tiles(size.width, size.height);
                 gpu::dispatch(encoder, "post-filter", pipeline, bindings, &[], groups);
             }
         }
-        self.profile_stage_finished(encoder, stage);
+        self.profile_stage_finished(state, encoder, stage);
     }
 }

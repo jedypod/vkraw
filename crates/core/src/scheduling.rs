@@ -1767,6 +1767,17 @@ fn run_with_events_and_probe<O: Send>(
     encode: impl Fn(&Job, &mut develop::DevelopedFrame, &ExrSettings, usize) -> Result<O> + Sync,
     mut finalize: impl FnMut(usize, O) -> Result<()> + Send,
 ) -> Result<BatchReport> {
+    // Batch frames are never timed on the GPU, whatever the options ask.
+    let untimed;
+    let options = if options.gpu_timing {
+        untimed = DevelopOptions {
+            gpu_timing: false,
+            ..options.clone()
+        };
+        &untimed
+    } else {
+        options
+    };
     if let Some(settings) = options.hot_pixels {
         settings.validate()?;
     }

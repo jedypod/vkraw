@@ -308,7 +308,14 @@ impl Pool {
 }
 
 impl super::VulkanBackend {
-    pub(crate) fn laplacian_solve(&self, system: &Hierarchy, budget: Budget) -> Result<Vec<f32>> {
+    /// Solve `system` on the GPU. Its measures go in `route`'s GPU detail
+    /// when it succeeds, with its GPU time when `route` asks for timing.
+    pub(crate) fn laplacian_solve(
+        &self,
+        system: &Hierarchy,
+        budget: Budget,
+        route: &mut vkraw_core::trace::Route,
+    ) -> Result<Vec<f32>> {
         ensure!(
             budget.tolerance.is_finite() && budget.tolerance > 0.,
             "Laplacian tolerance must be finite and positive"
@@ -318,6 +325,8 @@ impl super::VulkanBackend {
         }
         let guard = self.lock_state(OWNER);
         let state: &crate::State = &guard;
+        let mut frame = crate::profile::Frame::new(self, route.timing, 2);
+        frame.lock_wait(guard.wait());
         let limits = &self.limits;
         let stride = (std::mem::size_of::<Params>() as u64)
             .next_multiple_of(u64::from(limits.min_uniform_buffer_offset_alignment));
@@ -350,7 +359,7 @@ impl super::VulkanBackend {
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pool = Pool::take(&mut state.borrow_mut().arena, &mut lease, &footprint);
-        let execution = self.execute_laplacian(&pool, system, budget, stride);
+        let execution = self.execute_laplacian(&pool, system, budget, stride, &mut frame);
         let validation = pollster::block_on(self.device.pop_error_scope());
         let allocation = pollster::block_on(self.device.pop_error_scope());
         drop(pool);
@@ -368,7 +377,9 @@ impl super::VulkanBackend {
         if let Some(error) = validation {
             return Err(error.into());
         }
-        execution
+        let solution = execution?;
+        route.gpu = Some(frame.detail());
+        Ok(solution)
     }
 
     fn execute_laplacian(
@@ -377,6 +388,7 @@ impl super::VulkanBackend {
         system: &Hierarchy,
         budget: Budget,
         stride: u64,
+        frame: &mut crate::profile::Frame,
     ) -> Result<Vec<f32>> {
         let pipelines = if system.directional() {
             &self.laplacian_diagonal_pipelines
@@ -400,10 +412,12 @@ impl super::VulkanBackend {
             offset,
             data,
         });
+        let start = std::time::Instant::now();
         self.upload(
             &mut crate::staging::Block::new(pool.staging.clone()),
             &writes,
         )?;
+        frame.uploaded(start, writes.iter().map(|write| write.data.len()).sum());
         let status = Status {
             tolerance: budget.tolerance * system.scale,
             initial: system.initial,
@@ -478,7 +492,7 @@ impl super::VulkanBackend {
             // wgpu orders and synchronizes successive dispatches in a pass.
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("laplacian PCG"),
-                timestamp_writes: None,
+                timestamp_writes: frame.timestamps.as_ref().map(|t| t.pass(0)),
             });
             let mut dispatch = |stage: Stage, k: usize, finish: bool| {
                 pass.set_pipeline(&pipelines.stages[stage as usize]);
@@ -542,7 +556,12 @@ impl super::VulkanBackend {
             0,
             bytes,
         );
+        if let Some(timestamps) = &frame.timestamps {
+            timestamps.resolve(&mut encoder, 2);
+        }
         let submission = self.queue.submit([encoder.finish()]);
+        let waiting = std::time::Instant::now();
+        let ticks = frame.timestamps.as_ref().map(|t| t.map());
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         pool.readback
             .slice(..bytes)
@@ -555,10 +574,18 @@ impl super::VulkanBackend {
         })?;
         rx.recv_timeout(Duration::from_secs(1))
             .context("Laplacian download timeout")??;
+        if let (Some(rx), Some(timestamps)) = (ticks, &frame.timestamps) {
+            rx.recv_timeout(Duration::from_secs(1))
+                .context("Laplacian timestamp timeout")??;
+            frame.profile.gpu_execution_ms = Some(timestamps.read(&self.queue).span(0, 1));
+        }
+        let copying = std::time::Instant::now();
+        frame.profile.mapping_wait_ms += (copying - waiting).as_secs_f64() * 1000.;
         let mapped = pool.readback.slice(..bytes).get_mapped_range();
         let (out, finite) = self.host(|| super::readback::copy_plane(&mapped));
         drop(mapped);
         pool.readback.unmap();
+        frame.profile.host_copy_ms += copying.elapsed().as_secs_f64() * 1000.;
         if !finite {
             return Err(crate::FrameError("nonfinite Vulkan Laplacian result".into()).into());
         }

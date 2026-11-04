@@ -246,7 +246,7 @@ impl ResidualPipelines {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("RI stages"),
         });
-        backend.begin_profiled_encoder(&mut encoder);
+        backend.begin_profiled_encoder(state, &mut encoder);
         backend.correct_mosaic(state, &mut encoder, &mosaic, size, tail.mosaic)?;
         backend.forward_transfer(state, &mut encoder, &mosaic, size, tail.transfer);
         // Off-line estimates are read before every site has been evaluated.
@@ -280,7 +280,7 @@ impl ResidualPipelines {
                 ),
             };
             let p = blocks[block];
-            let stamp = backend.profile_stage_started(&mut encoder, || {
+            let stamp = backend.profile_stage_started(state, &mut encoder, || {
                 format!(
                     "{}/ri/{}/{}/{name}",
                     if p.chroma == 0 { "green" } else { "chroma" },
@@ -300,7 +300,7 @@ impl ResidualPipelines {
                 &[(block * stride) as u32],
                 groups,
             );
-            backend.profile_stage_finished(&mut encoder, stamp);
+            backend.profile_stage_finished(state, &mut encoder, stamp);
         }
         backend.read_rgb(
             state,

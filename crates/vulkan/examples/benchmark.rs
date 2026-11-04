@@ -1,11 +1,14 @@
 //! cargo run --release -p vkraw-vulkan --example benchmark -- dwi,mlri synthetic 5 --profile
 //!
+//! With `--profile`, each GPU demosaic asks for GPU timing and its profile
+//! is printed: per-stage GPU times, host intervals and the arena's ledger.
+//!
 //! With `--lanes N`, develop the frame `repeats` times (half output with the
 //! colour epilogue), first one at a time and then from N threads, and report
 //! both wall times: the develop stage's throughput when one frame's download
 //! is copied out while the next frame records and computes. With
 //! `--preview`, time decode and develop of the RAW file through the
-//! scheduler's preview path instead.
+//! scheduler's preview path instead, timed on the GPU with `--profile`.
 use anyhow::Context;
 use std::{
     path::Path,
@@ -14,7 +17,7 @@ use std::{
 };
 use vkraw_core::{
     algorithms,
-    backend::{ComputeBackend, CpuBackend},
+    backend::{ComputeBackend, CpuBackend, Route},
     color::processing::PixelColor,
     develop::DevelopOptions,
     encoding::{ExrSampleType, ExrSettings},
@@ -31,6 +34,7 @@ fn preview_latency(
     names: &str,
     source: &Path,
     repeats: usize,
+    gpu_timing: bool,
 ) -> anyhow::Result<()> {
     let schedule = scheduling::ScheduleOptions::default();
     let shared = scheduling::SharedResources::new(&schedule)?;
@@ -40,6 +44,7 @@ fn preview_latency(
         let algorithm = algorithms::lookup(name)?;
         let options = DevelopOptions {
             algorithm: algorithms::configure(algorithm, &algorithm.setting_values())?,
+            gpu_timing,
             ..Default::default()
         };
         let mut times = Vec::new();
@@ -130,14 +135,12 @@ fn main() -> anyhow::Result<()> {
         .find(|v| v[0] == "--dump")
         .map(|v| Path::new(&v[1]));
     let mut reference = None;
-    let gpu = if profiling {
-        VulkanBackend::new_profiled()?
-    } else {
-        VulkanBackend::new()?
-    };
+    let gpu = VulkanBackend::new()?;
     if args.iter().any(|s| s == "--preview") {
-        return preview_latency(&gpu, names, Path::new(source), repeats);
+        return preview_latency(&gpu, names, Path::new(source), repeats, profiling);
     }
+    let demosaic =
+        |algorithm, input| gpu.demosaic_routed(algorithm, input, &mut Route::timed(profiling));
     let input = if source == "synthetic" {
         let pattern = BayerPattern::Rggb;
         CfaImage::new(
@@ -185,7 +188,7 @@ fn main() -> anyhow::Result<()> {
             start.elapsed().as_secs_f64() * 1000.
         };
         let start = Instant::now();
-        let cold = gpu.demosaic(algorithm, &input)?;
+        let cold = demosaic(algorithm, &input)?;
         let gpu_cold = start.elapsed().as_secs_f64() * 1000.;
         if gpu_only {
             let linear = transfer::decode_rgb(cold, &LOG);
@@ -217,7 +220,7 @@ fn main() -> anyhow::Result<()> {
                 start.elapsed().as_secs_f64() * 1000.
             });
             let start = Instant::now();
-            let actual = gpu.demosaic(algorithm, &input)?;
+            let actual = demosaic(algorithm, &input)?;
             gpu_times.push(start.elapsed().as_secs_f64() * 1000.);
             if let Some(profile) = gpu.last_benchmark_profile() {
                 eprintln!("PROFILE warm {name} {profile:?}");

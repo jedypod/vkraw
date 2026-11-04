@@ -118,7 +118,7 @@ impl MlriPipelines {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("MLRI stages"),
             });
-        backend.begin_profiled_encoder(&mut encoder);
+        backend.begin_profiled_encoder(state, &mut encoder);
         backend.correct_mosaic(state, &mut encoder, &mosaic, size, tail.mosaic)?;
         backend.forward_transfer(state, &mut encoder, &mosaic, size, tail.transfer);
         let filter = |encoder: &mut wgpu::CommandEncoder,
@@ -127,7 +127,7 @@ impl MlriPipelines {
                       sample_green,
                       radius,
                       output: &wgpu::Buffer| {
-            let allocating = backend.profile_allocation_started();
+            let allocating = backend.profile_allocation_started(state);
             let uniform = uniform(direction, color, sample_green, radius);
             let bindings = group(
                 backend,
@@ -146,7 +146,7 @@ impl MlriPipelines {
                     &uniform,
                 ],
             );
-            backend.record_profile_allocation(allocating);
+            backend.record_profile_allocation(state, allocating);
             for pipeline in &self.filter {
                 dispatch(encoder, "MLRI", pipeline, &bindings, &[], groups);
             }
@@ -164,7 +164,7 @@ impl MlriPipelines {
                     &tentative[slot],
                 );
             }
-            let allocating = backend.profile_allocation_started();
+            let allocating = backend.profile_allocation_started(state);
             let uniform = uniform(direction, 0, 0, 3);
             let bindings = group(
                 backend,
@@ -181,7 +181,7 @@ impl MlriPipelines {
                     &uniform,
                 ],
             );
-            backend.record_profile_allocation(allocating);
+            backend.record_profile_allocation(state, allocating);
             dispatch(
                 &mut encoder,
                 "MLRI",
@@ -191,7 +191,7 @@ impl MlriPipelines {
                 groups,
             );
         }
-        let allocating = backend.profile_allocation_started();
+        let allocating = backend.profile_allocation_started(state);
         let parameters = uniform(0, 0, 0, 3);
         let bindings = group(
             backend,
@@ -208,7 +208,7 @@ impl MlriPipelines {
                 &parameters,
             ],
         );
-        backend.record_profile_allocation(allocating);
+        backend.record_profile_allocation(state, allocating);
         dispatch(
             &mut encoder,
             "MLRI",
@@ -227,7 +227,7 @@ impl MlriPipelines {
         );
         for (color, output) in [(0, &red), (2, &blue)] {
             filter(&mut encoder, 2, color, 0, 5, &tentative[0]);
-            let allocating = backend.profile_allocation_started();
+            let allocating = backend.profile_allocation_started(state);
             let uniform = uniform(2, color, 0, 5);
             let bindings = group(
                 backend,
@@ -244,7 +244,7 @@ impl MlriPipelines {
                     &uniform,
                 ],
             );
-            backend.record_profile_allocation(allocating);
+            backend.record_profile_allocation(state, allocating);
             dispatch(
                 &mut encoder,
                 "MLRI",

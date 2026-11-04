@@ -66,7 +66,7 @@ impl super::VulkanBackend {
         size: vkraw_core::image::Size,
         inverse: bool,
     ) {
-        let allocation = self.profile_allocation_started();
+        let allocation = self.profile_allocation_started(state);
         let pipelines = crate::lock(&self.transfer)
             .entry(parameters.curve)
             .or_insert_with(|| Arc::new(Pipelines::new(&self.device, parameters.curve)))
@@ -78,8 +78,8 @@ impl super::VulkanBackend {
             "demosaic transfer",
             &[data, &parameters.parameters],
         );
-        self.record_profile_allocation(allocation);
-        let stage = self.profile_stage_started(encoder, || {
+        self.record_profile_allocation(state, allocation);
+        let stage = self.profile_stage_started(state, encoder, || {
             format!(
                 "transfer/{}/{:?}",
                 if inverse { "inverse" } else { "forward" },
@@ -94,7 +94,7 @@ impl super::VulkanBackend {
             &[],
             gpu::tiles(size.width, size.height),
         );
-        self.profile_stage_finished(encoder, stage);
+        self.profile_stage_finished(state, encoder, stage);
     }
 }
 

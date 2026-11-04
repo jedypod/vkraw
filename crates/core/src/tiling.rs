@@ -544,8 +544,9 @@ impl<'a> MemoryLimitedBackend<'a> {
             TileOutput::Half => ExrSampleType::Half,
         };
         let tiles = Tiles::default();
+        let timing = route.timing;
         let render = |tile: CfaImage<Linear>| -> Result<Developed> {
-            let mut fused = trace::Route::default();
+            let mut fused = trace::Route::timed(timing);
             if let Some(developed) = self.inner.try_develop_resident(
                 algorithm,
                 &tile,
@@ -558,7 +559,7 @@ impl<'a> MemoryLimitedBackend<'a> {
                 tiles.add(fused);
                 return Ok(developed);
             }
-            let mut transfer = trace::Route::default();
+            let mut transfer = trace::Route::timed(timing);
             Ok(Developed::Rgb(
                 match self.inner.try_demosaic_with_transfer(
                     algorithm,
@@ -577,7 +578,7 @@ impl<'a> MemoryLimitedBackend<'a> {
                             BackendChanged
                         );
                         let encoded = crate::transfer::encode_bayer(tile, curve);
-                        let mut host = trace::Route::default();
+                        let mut host = trace::Route::timed(timing);
                         let rgb = self.inner.demosaic_routed(algorithm, &encoded, &mut host)?;
                         tiles.add(host.after(transfer.after(fused)));
                         color.apply_encoded(rgb, curve)?
@@ -917,6 +918,7 @@ impl MemoryLimitedBackend<'_> {
     ) -> Result<RgbImage<Linear>> {
         let tiles = Tiles::default();
         let mut whole = None;
+        let timing = route.timing;
         let rgb = self.run_plan(
             algorithm,
             input.size(),
@@ -925,7 +927,7 @@ impl MemoryLimitedBackend<'_> {
             |layout| {
                 tiles.reset();
                 let render = |tile: &CfaImage<Linear>| {
-                    let mut part = trace::Route::default();
+                    let mut part = trace::Route::timed(timing);
                     let rgb = self
                         .inner
                         .try_demosaic_with_transfer(algorithm, tile, curve, &mut part)?
@@ -935,7 +937,7 @@ impl MemoryLimitedBackend<'_> {
                 };
                 match layout {
                     None => {
-                        let mut part = trace::Route::default();
+                        let mut part = trace::Route::timed(timing);
                         let rgb = self
                             .inner
                             .try_demosaic_with_transfer(algorithm, input, curve, &mut part)?
@@ -960,6 +962,7 @@ impl MemoryLimitedBackend<'_> {
     ) -> Result<RgbImage<Interpolation>> {
         let tiles = Tiles::default();
         let mut whole = None;
+        let timing = route.timing;
         let rgb =
             self.run_plan(
                 algorithm,
@@ -968,7 +971,7 @@ impl MemoryLimitedBackend<'_> {
                 Route::Generic,
                 |layout| match layout {
                     None => {
-                        let mut part = trace::Route::default();
+                        let mut part = trace::Route::timed(timing);
                         let rgb = self.inner.demosaic_routed(algorithm, input, &mut part)?;
                         whole = Some(part);
                         Ok(rgb)
@@ -976,7 +979,7 @@ impl MemoryLimitedBackend<'_> {
                     Some(layout) => {
                         tiles.reset();
                         layout.render(input, |tile| {
-                            let mut part = trace::Route::default();
+                            let mut part = trace::Route::timed(timing);
                             let rgb = self.inner.demosaic_routed(algorithm, tile, &mut part)?;
                             tiles.add(part);
                             Ok(rgb)

@@ -39,12 +39,12 @@ fn per_algorithm_estimates_are_pinned() {
                 "{name}"
             );
             assert_eq!(
-                device_working_bytes(size, algorithm, false).unwrap(),
+                device_working_bytes(size, algorithm).unwrap(),
                 device,
                 "{name}"
             );
             assert_eq!(
-                frame_working_bytes(size, algorithm, false).unwrap(),
+                frame_working_bytes(size, algorithm).unwrap(),
                 frame,
                 "{name}"
             );
@@ -80,7 +80,7 @@ fn device_allocations_match_algorithm_descriptors() {
             ),
         }
         .unwrap();
-        let estimate = device_working_bytes(size, algorithm, false).unwrap();
+        let estimate = device_working_bytes(size, algorithm).unwrap();
         for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
             gpu.release_workspace();
             gpu.try_develop(algorithm, &input, &LOG, &color, sample_type)
@@ -155,7 +155,7 @@ fn out_of_memory_replans_device_tiles_and_stays_on_the_gpu() {
         .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
         .unwrap()
         .unwrap());
-    let whole = device_working_bytes(input.size(), &DWI, false).unwrap();
+    let whole = device_working_bytes(input.size(), &DWI).unwrap();
     let tight = auto(
         VulkanBackend::new()
             .unwrap()
@@ -518,7 +518,7 @@ impl ComputeBackend for ResidualAdmission {
         true
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
-        let gpu = frame_working_bytes(size, algorithm, false)?;
+        let gpu = frame_working_bytes(size, algorithm)?;
         if self.fallback {
             fallback_working_bytes(size, algorithm, gpu)
         } else {
@@ -573,15 +573,11 @@ fn ri_24mp_admission_fits_explicit_vulkan_but_preserves_auto_fallback_budget() {
 fn residual_admission_covers_fixed_buffers_and_each_sequential_fallback() {
     let algorithm = &RI;
     for size in [Size::new(1, 1).unwrap(), Size::new(6064, 4042).unwrap()] {
-        let gpu = frame_working_bytes(size, algorithm, false).unwrap();
+        let gpu = frame_working_bytes(size, algorithm).unwrap();
         let cpu = CpuBackend.working_bytes(size, algorithm).unwrap();
         let auto = fallback_working_bytes(size, algorithm, gpu).unwrap();
         assert!(auto >= gpu && auto >= cpu);
         assert!(gpu >= 16 * size.pixels() + 8192);
-        assert_eq!(
-            frame_working_bytes(size, algorithm, true).unwrap(),
-            gpu + profile::RESERVED_BYTES
-        );
         if size.pixels() == 1 {
             assert_eq!(auto, gpu); // Fixed allocations dominate tiny frames.
         } else {
@@ -609,19 +605,26 @@ fn residual_backend_admission_selects_explicit_and_automatic_workspaces() {
     let algorithm = &RI;
     let gpu = auto.gpu.as_ref().unwrap();
     let explicit = gpu.working_bytes(size, algorithm).unwrap();
-    assert_eq!(
-        explicit,
-        frame_working_bytes(size, algorithm, false).unwrap()
-    );
+    assert_eq!(explicit, frame_working_bytes(size, algorithm).unwrap());
     assert!(explicit < CpuBackend.working_bytes(size, algorithm).unwrap());
     assert_eq!(
         auto.working_bytes(size, algorithm).unwrap(),
         CpuBackend.working_bytes(size, algorithm).unwrap()
     );
 }
+/// [`ComputeBackend::demosaic`], asking for GPU timing, which publishes
+/// the frame's profile ([`VulkanBackend::last_benchmark_profile`]).
+fn timed_demosaic(
+    gpu: &VulkanBackend,
+    algorithm: &dyn DemosaicAlgorithm,
+    input: &CfaImage<Interpolation>,
+) -> RgbImage<Interpolation> {
+    gpu.demosaic_routed(algorithm, input, &mut Route::timed(true))
+        .unwrap()
+}
 #[test]
 fn benchmark_profile_reports_each_execution() {
-    let gpu = match VulkanBackend::new_profiled() {
+    let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
             assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
@@ -636,7 +639,7 @@ fn benchmark_profile_reports_each_execution() {
         )
         .unwrap();
         let expected = CpuBackend.demosaic(&DWI, &input).unwrap();
-        let actual = gpu.demosaic(&DWI, &input).unwrap();
+        let actual = timed_demosaic(&gpu, &DWI, &input);
         for (a, b) in actual
             .planes()
             .iter()
@@ -1094,7 +1097,7 @@ fn cache_accounting_never_waits_for_the_device() {
 #[test]
 fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
     use vkraw_core::highlight::{HighlightReconstruction, RHI};
-    let gpu = match VulkanBackend::new_profiled() {
+    let gpu = match VulkanBackend::new() {
         Ok(g) => g.with_memory_limit(256 * 1024 * 1024).unwrap(),
         Err(e) => {
             assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
@@ -1150,8 +1153,7 @@ fn highlight_solves_keep_the_demosaic_workspace_and_reuse_pooled_buffers() {
     assert!(gpu.cached_workspace_bytes() >= workspace);
     assert_eq!(gpu.cached_workspace_bytes(), owned("demosaic") + pooled);
     // The next demosaic finds its workspace again.
-    gpu.demosaic(&DWI, &CfaImage::new(raw.clone(), pattern).unwrap())
-        .unwrap();
+    timed_demosaic(&gpu, &DWI, &CfaImage::new(raw.clone(), pattern).unwrap());
     assert_eq!(gpu.last_benchmark_profile().unwrap().allocations, 0);
     // Pooled buffers produce the same bits as freshly allocated ones.
     assert_eq!(restore(), first);
@@ -1168,8 +1170,19 @@ pub(crate) struct Hooks {
     fault: Mutex<Option<std::thread::ThreadId>>,
     /// The thread whose downloads fail as a frame's data would, until reset.
     decline: Mutex<Option<std::thread::ThreadId>>,
+    /// Called once, by the next caller about to wait for the GPU lock.
+    asking: Mutex<Option<Hook>>,
+    /// Timestamp query sets created.
+    pub(crate) query_sets: AtomicUsize,
 }
 impl Hooks {
+    /// Called by [`VulkanBackend::lock_state`] before it waits for the lock.
+    pub(crate) fn asking(&self) {
+        let hook = lock(&self.asking).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     /// Called after an execution submits and releases the device lock.
     pub(crate) fn submitted(&self) {
         let hook = lock(&self.submitted).clone();
@@ -1228,7 +1241,7 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
     let one = gpu.cached_workspace_bytes();
     assert!(one > 0);
     // A leased frame is charged its declaration, or its buffers if larger.
-    let declared = device_working_bytes(input.size(), &DWI, false).unwrap();
+    let declared = device_working_bytes(input.size(), &DWI).unwrap();
     let charged = one.max(declared);
     assert_eq!(gpu.develop_lanes(input.size(), &DWI), 2);
     let (reached, resume) = hold_next_download(&gpu);
@@ -1350,7 +1363,7 @@ fn a_fault_while_another_frame_is_read_back_falls_back_alone() {
 #[test]
 fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {
     {
-        let gpu = match VulkanBackend::new_profiled() {
+        let gpu = match VulkanBackend::new() {
             Ok(g) => g,
             Err(e) => {
                 assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
@@ -1377,7 +1390,7 @@ fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {
                         pattern,
                     )
                     .unwrap();
-                    let actual = gpu.demosaic(algorithm, &input).unwrap();
+                    let actual = timed_demosaic(&gpu, algorithm, &input);
                     // Compare reused buffers with a fresh allocation in the
                     // fixed float32 arithmetic.
                     let profile = gpu.last_benchmark_profile().unwrap();
@@ -1400,7 +1413,7 @@ fn retained_workspace_handles_shapes_patterns_algorithms_and_pressure() {
 }
 #[test]
 fn float32_wide_hdr_keeps_requested_arithmetic_and_workspace() {
-    let gpu = match VulkanBackend::new_profiled() {
+    let gpu = match VulkanBackend::new() {
         Ok(g) => g,
         Err(e) => {
             assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
@@ -1417,7 +1430,7 @@ fn float32_wide_hdr_keeps_requested_arithmetic_and_workspace() {
             BayerPattern::Gbrg,
         )
         .unwrap();
-        let actual = gpu.demosaic(&RI, &input).unwrap();
+        let actual = timed_demosaic(&gpu, &RI, &input);
         let expected = CpuBackend.demosaic(&RI, &input).unwrap();
         for (a, b) in actual
             .planes()
@@ -1528,7 +1541,7 @@ fn compensated_products_keep_the_rounding_residual_on_device() {
 }
 #[test]
 fn ri_profiling_covers_all_stages_without_changing_output() {
-    let gpu = match VulkanBackend::new_profiled() {
+    let gpu = match VulkanBackend::new() {
         Ok(gpu) => gpu,
         Err(error) => {
             assert!(
@@ -1552,7 +1565,7 @@ fn ri_profiling_covers_all_stages_without_changing_output() {
     )
     .unwrap();
     let expected = CpuBackend.demosaic(&RI, &input).unwrap();
-    let actual = gpu.demosaic(&RI, &input).unwrap();
+    let actual = timed_demosaic(&gpu, &RI, &input);
     for (a, b) in actual
         .planes()
         .iter()
@@ -1660,13 +1673,13 @@ fn laplacian_declines_classify_as_frame_and_memory() {
         }
     };
     let error = narrow
-        .laplacian_solve(&isolated_rows(128), SOLVE)
+        .laplacian_solve(&isolated_rows(128), SOLVE, &mut Route::default())
         .unwrap_err();
     assert_eq!(classify(&error), Failure::Frame, "{error:#}");
     let Some(gpu) = test_gpu() else { return };
     let small = gpu.with_memory_limit(1024).unwrap();
     let error = small
-        .laplacian_solve(&isolated_rows(128), SOLVE)
+        .laplacian_solve(&isolated_rows(128), SOLVE, &mut Route::default())
         .unwrap_err();
     assert_eq!(classify(&error), Failure::Memory, "{error:#}");
 }
@@ -1787,7 +1800,7 @@ fn a_frame_records_where_its_demosaic_ran() {
         ..Default::default()
     };
     let algorithm = options.algorithm.clone();
-    let whole = device_working_bytes(plan_input().size(), algorithm.as_ref(), false).unwrap();
+    let whole = device_working_bytes(plan_input().size(), algorithm.as_ref()).unwrap();
     let roomy = auto(gpu);
     let trace = trace_of(trace_frame(), &options, &roomy);
     assert_eq!(ran(&trace, "demosaic + colour"), (Ran::Gpu, String::new()));
@@ -1948,7 +1961,7 @@ fn an_untiled_route_out_of_memory_keeps_the_reason() {
         return;
     }
     let input = plan_input();
-    let whole = device_working_bytes(input.size(), &DWI, false).unwrap();
+    let whole = device_working_bytes(input.size(), &DWI).unwrap();
     let tight = auto(
         VulkanBackend::new()
             .unwrap()
@@ -1981,4 +1994,204 @@ fn an_untiled_route_out_of_memory_keeps_the_reason() {
     let note = route.note.unwrap_or_default();
     assert!(note.starts_with("GPU out of memory ("), "{note}");
     assert_eq!(tight.name(), "gpu");
+}
+
+/// The steps of `trace` that ran on the GPU, each with its detail.
+fn gpu_steps(
+    trace: &vkraw_core::trace::Trace,
+) -> Vec<(&'static str, vkraw_core::trace::GpuDetail)> {
+    trace
+        .steps
+        .iter()
+        .filter(|step| step.ran == Ran::Gpu)
+        .map(|step| {
+            let detail = step
+                .gpu
+                .unwrap_or_else(|| panic!("{} ran on the GPU without detail", step.name));
+            (step.name, detail)
+        })
+        .collect()
+}
+fn query_sets(gpu: &AutoBackend) -> usize {
+    gpu.gpu
+        .as_ref()
+        .unwrap()
+        .hooks
+        .query_sets
+        .load(Ordering::Relaxed)
+}
+/// A frame that asked for GPU timing carries the GPU's execution time on
+/// the axial pass, the highlight solve and the demosaic; one that did not
+/// creates no query set and carries none. Both carry the always-on detail:
+/// the axial pass uploads the mosaic, which the demosaic claims.
+#[test]
+fn only_a_frame_that_asks_for_gpu_timing_is_timed() {
+    let Some(gpu) = test_gpu() else { return };
+    let supported = gpu
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY);
+    let size = Size::new(241, 233).unwrap();
+    let frame = || vkraw_core::raw::RawFrame {
+        mosaic: CfaImage::new(
+            Plane::from_fn(size, |x, y| {
+                let (dx, dy) = (x as f32 - 120., y as f32 - 116.);
+                let level = 1.4 - (dx * dx + dy * dy).sqrt() / 60.;
+                level.clamp(0.05, 1.) * (0.6 + 0.4 * ((x + y) % 2) as f32)
+            }),
+            BayerPattern::Grbg,
+        )
+        .unwrap(),
+        ..trace_frame()
+    };
+    let untimed = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        axial_ca: Some(vkraw_core::axial_ca::Settings::default()),
+        ..Default::default()
+    };
+    let auto = auto(gpu);
+    let trace = trace_of(frame(), &untimed, &auto);
+    let steps = gpu_steps(&trace);
+    let names: Vec<_> = steps.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        ["axial CA", "highlight solve", "demosaic + colour"],
+        "{trace:#?}"
+    );
+    assert!(steps.iter().all(|(_, d)| d.execution.is_none()));
+    assert_eq!(query_sets(&auto), 0);
+    let plane = size.pixels() as u64 * 4;
+    let [(_, axial), (_, solve), (_, demosaic)] = steps[..] else {
+        unreachable!()
+    };
+    assert_eq!((axial.uploaded, axial.claimed), (plane, 0));
+    assert!(solve.uploaded > 0 && solve.claimed == 0);
+    // The demosaic claims the corrected mosaic and uploads the repairs.
+    assert_eq!(demosaic.claimed, plane);
+    assert!(demosaic.uploaded < plane);
+
+    let timed = DevelopOptions {
+        gpu_timing: true,
+        ..untimed
+    };
+    let trace = trace_of(frame(), &timed, &auto);
+    let steps = gpu_steps(&trace);
+    assert_eq!(steps.len(), 3, "{trace:#?}");
+    for (name, detail) in steps {
+        assert_eq!(detail.execution.is_some(), supported, "{name}");
+    }
+    // A query set for each timed GPU call: the step's solves may be several.
+    assert_eq!(query_sets(&auto) >= 3, supported);
+}
+#[path = "../../../tests/support/dng.rs"]
+#[allow(dead_code)]
+mod dng;
+/// A batch asked for GPU timing is never timed: its frames create no query
+/// set while a timed preview on the same backend is between its submission
+/// and its download, and their details stay their own, untimed, while the
+/// preview's is timed.
+#[test]
+fn a_batch_is_never_timed_beside_a_timed_preview() {
+    let Some(gpu) = test_gpu() else { return };
+    let supported = gpu
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY);
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        gpu_timing: true,
+        ..Default::default()
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "vkraw-gpu-timing-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let jobs: Vec<_> = (0..3)
+        .map(|i| {
+            let input = directory.join(format!("{i}.dng"));
+            std::fs::write(&input, dng::fixture_with_size(64, 48)).unwrap();
+            scheduling::Job {
+                input: input.as_path().into(),
+                output: directory.join(format!("{i}.exr")),
+            }
+        })
+        .collect();
+    let auto = auto(gpu);
+    let Some(gpu) = auto.gpu.as_ref() else {
+        unreachable!()
+    };
+    let (reached, resume) = hold_next_download(gpu);
+    let (preview, batch) = std::thread::scope(|scope| {
+        let preview = scope.spawn(|| trace_of(trace_frame(), &options, &auto));
+        reached
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let batch = scheduling::run(
+            &jobs,
+            &options,
+            &ExrSettings::default(),
+            &scheduling::ScheduleOptions::default(),
+            &auto,
+        )
+        .unwrap();
+        // The preview's query set alone, while it is still held.
+        assert_eq!(query_sets(&auto), usize::from(supported));
+        resume.send(()).unwrap();
+        (preview.join().unwrap(), batch)
+    });
+    std::fs::remove_dir_all(&directory).unwrap();
+    assert_eq!(query_sets(&auto), usize::from(supported));
+    for frame in &batch.frames {
+        let timings = frame.result.as_ref().unwrap();
+        let steps = gpu_steps(&timings.trace);
+        assert!(!steps.is_empty(), "{:#?}", timings.trace);
+        assert!(
+            steps
+                .iter()
+                .all(|(_, d)| d.execution.is_none() && d.uploaded > 0)
+        );
+    }
+    let steps = gpu_steps(&preview);
+    assert_eq!(steps.len(), 1, "{preview:#?}");
+    assert_eq!(steps[0].1.execution.is_some(), supported);
+}
+/// A frame's lock wait is its own: a develop that waited for a lock held
+/// elsewhere reports at least that wait, and the next, uncontended one
+/// reports a shorter wait.
+#[test]
+fn a_frame_reports_its_own_lock_wait() {
+    let Some(gpu) = test_gpu() else { return };
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let auto = auto(gpu);
+    let Some(gpu) = auto.gpu.as_ref() else {
+        unreachable!()
+    };
+    let held = std::time::Duration::from_millis(50);
+    let lock_wait = |trace: &vkraw_core::trace::Trace| {
+        let steps = gpu_steps(trace);
+        assert_eq!(steps.len(), 1, "{trace:#?}");
+        steps[0].1.lock_wait
+    };
+    let waited = std::thread::scope(|scope| {
+        let guard = gpu.lock_state("test");
+        let (asking_tx, asking) = std::sync::mpsc::channel();
+        *lock(&gpu.hooks.asking) = Some(Arc::new(move || asking_tx.send(()).unwrap()));
+        let develop = scope.spawn(|| trace_of(trace_frame(), &options, &auto));
+        asking
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        std::thread::sleep(held);
+        drop(guard);
+        develop.join().unwrap()
+    });
+    let alone = trace_of(trace_frame(), &options, &auto);
+    assert!(lock_wait(&waited) >= held, "{waited:#?}");
+    assert!(lock_wait(&alone) < held, "{alone:#?}");
 }

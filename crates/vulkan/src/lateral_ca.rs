@@ -282,7 +282,8 @@ impl super::VulkanBackend {
             "lateral CA analysis",
             &[planes[0], planes[1], planes[2], &analysis, &uniform],
         );
-        let stage = self.profile_stage_started(&mut encoder, || "lateral-ca/analysis".into());
+        let stage =
+            self.profile_stage_started(state, &mut encoder, || "lateral-ca/analysis".into());
         gpu::dispatch(
             &mut encoder,
             "lateral CA analysis",
@@ -291,7 +292,7 @@ impl super::VulkanBackend {
             &[],
             gpu::tiles(w, h),
         );
-        self.profile_stage_finished(&mut encoder, stage);
+        self.profile_stage_finished(state, &mut encoder, stage);
         let used = (sites * 12) as u64;
         encoder.copy_buffer_to_buffer(&analysis, 0, &download, 0, used);
         let submission = self.queue.submit([encoder.finish()]);
@@ -343,7 +344,7 @@ impl super::VulkanBackend {
         lateral: Lateral,
         model: &Model,
     ) {
-        let allocation = self.profile_allocation_started();
+        let allocation = self.profile_allocation_started(state);
         let table: Vec<f32> = lateral_ca::lanczos_table().into_iter().flatten().collect();
         let table = self.workspace_upload(
             state,
@@ -379,8 +380,8 @@ impl super::VulkanBackend {
                 ]
             })
             .collect();
-        self.record_profile_allocation(allocation);
-        let stage = self.profile_stage_started(encoder, || "lateral-ca/warp".into());
+        self.record_profile_allocation(state, allocation);
+        let stage = self.profile_stage_started(state, encoder, || "lateral-ca/warp".into());
         for groups in &passes {
             let extents = [rect, rect, area];
             for ((pipeline, bindings), extent) in pipelines.warp.iter().zip(groups).zip(extents) {
@@ -388,7 +389,7 @@ impl super::VulkanBackend {
                 gpu::dispatch(encoder, "lateral CA warp", pipeline, bindings, &[], tiles);
             }
         }
-        self.profile_stage_finished(encoder, stage);
+        self.profile_stage_finished(state, encoder, stage);
     }
 }
 
@@ -509,7 +510,7 @@ impl super::VulkanBackend {
         let pipelines = self
             .lateral_ca_mosaic
             .get_or_init(|| MosaicPipelines::new(&self.device));
-        let allocation = self.profile_allocation_started();
+        let allocation = self.profile_allocation_started(state);
         let encoded = self.workspace_buffer(
             state,
             "lateral CA encoded mosaic",
@@ -542,8 +543,8 @@ impl super::VulkanBackend {
             "lateral CA mosaic",
             &[mosaic, &encoded, &table, &folds, &uniform],
         );
-        self.record_profile_allocation(allocation);
-        let stage = self.profile_stage_started(encoder, || "lateral-ca/mosaic".into());
+        self.record_profile_allocation(state, allocation);
+        let stage = self.profile_stage_started(state, encoder, || "lateral-ca/mosaic".into());
         for pipeline in &pipelines.passes {
             let tiles = gpu::tiles(size.width, size.height);
             gpu::dispatch(
@@ -555,7 +556,7 @@ impl super::VulkanBackend {
                 tiles,
             );
         }
-        self.profile_stage_finished(encoder, stage);
+        self.profile_stage_finished(state, encoder, stage);
         Ok(())
     }
 }

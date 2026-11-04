@@ -84,7 +84,7 @@ impl Output {
         }
     }
 }
-type Mapped = Receiver<Result<(), wgpu::BufferAsyncError>>;
+pub(crate) type Mapped = Receiver<Result<(), wgpu::BufferAsyncError>>;
 /// A frame's download, submitted with its device work. [`Readback::finish`]
 /// waits for it and copies it out without holding the device lock.
 pub(crate) struct Readback {
@@ -112,6 +112,9 @@ pub(crate) struct DeviceState {
     /// The parked block the recording frame claimed and left as it found
     /// it, to park again under its tag when the frame's lease returns.
     pub repark: Option<(wgpu::Buffer, arena::Tag)>,
+    /// The record of the frame being recorded, which the workspace helpers
+    /// add to. The frame takes it back before it releases the lock.
+    pub profile: Option<profile::Frame>,
 }
 /// The device state as seen by the holder of the device lock: kernels share
 /// it through closures and each helper borrows it only for its own call.
@@ -122,6 +125,7 @@ impl DeviceState {
             arena: arena::Arena::new(device),
             frame: None,
             repark: None,
+            profile: None,
         }
     }
     fn retained(&self) -> usize {
@@ -168,10 +172,10 @@ pub struct VulkanBackend {
     /// cache accounting never waits for a running execution.
     retained: AtomicUsize,
     adapter_name: String,
-    profiling: bool,
     memory_policy: vkraw_core::memory::MemoryPolicy,
     memory: memory::DeviceMemory,
-    profile_frame: Mutex<Option<profile::Frame>>,
+    /// The profile of the last demosaic that asked for timing, for the
+    /// benchmark, which runs one at a time.
     last_profile: Mutex<Option<BenchmarkProfile>>,
     /// Waits for and holds of `state`, by holder.
     lock_stats: Mutex<Vec<LockStat>>,
@@ -198,15 +202,7 @@ impl VulkanBackend {
     pub fn new() -> Result<Self> {
         pollster::block_on(Self::initialize(None))
     }
-    /// Request available timestamp features and collect per-frame benchmark
-    /// intervals. Unsupported GPU measurements remain `None`.
-    pub fn new_profiled() -> Result<Self> {
-        pollster::block_on(Self::initialize_profiled(None, true))
-    }
     async fn initialize(binding_limit: Option<u32>) -> Result<Self> {
-        Self::initialize_profiled(binding_limit, false).await
-    }
-    async fn initialize_profiled(binding_limit: Option<u32>, profiling: bool) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN,
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
@@ -257,12 +253,10 @@ impl VulkanBackend {
             limits.max_storage_buffers_per_shader_stage >= 8,
             "Vulkan adapter needs eight storage bindings"
         );
-        let mut required_features = wgpu::Features::empty();
-        if profiling {
-            required_features |= adapter.features()
-                & (wgpu::Features::TIMESTAMP_QUERY
-                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        }
+        // Timestamps for calls that ask for GPU timing. Enabling the
+        // features allocates nothing; only a timed call creates queries.
+        let required_features = adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("vkraw"),
@@ -304,8 +298,6 @@ impl VulkanBackend {
             memory: memory::DeviceMemory::new(&info),
             memory_policy: Default::default(),
             adapter_name: info.name,
-            profiling,
-            profile_frame: Mutex::new(None),
             last_profile: Mutex::new(None),
             lock_stats: Mutex::new(Vec::new()),
             host_pool: rayon::ThreadPoolBuilder::new()
@@ -319,48 +311,63 @@ impl VulkanBackend {
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
+    /// The profile of the last demosaic that asked for GPU timing
+    /// ([`Route::timing`]): its stages' GPU times, its host intervals and
+    /// the arena's ledger once it returned.
     pub fn last_benchmark_profile(&self) -> Option<BenchmarkProfile> {
-        self.last_profile.lock().ok()?.clone()
+        lock(&self.last_profile).clone()
     }
-    fn begin_profiled_encoder(&self, encoder: &mut wgpu::CommandEncoder) {
-        if !self.profiling {
-            return;
-        }
-        if let Some(frame) = self.profile().as_mut() {
+    /// `update` the record of the frame being recorded, if any.
+    fn profile<T>(
+        &self,
+        state: &State,
+        update: impl FnOnce(&mut profile::Frame) -> T,
+    ) -> Option<T> {
+        state.borrow_mut().profile.as_mut().map(update)
+    }
+    /// The record of the frame being recorded, when it asked for timing.
+    fn timed<T>(&self, state: &State, update: impl FnOnce(&mut profile::Frame) -> T) -> Option<T> {
+        self.profile(state, |frame| frame.timing.then(|| update(frame)))
+            .flatten()
+    }
+    fn begin_profiled_encoder(&self, state: &State, encoder: &mut wgpu::CommandEncoder) {
+        self.timed(state, |frame| {
             frame.profile.host_allocation_upload_ms = frame.start.elapsed().as_secs_f64() * 1000.;
             frame.encode = Some(Instant::now());
             frame.stamp(encoder, 0);
-        }
+        });
     }
-    fn profile_allocation_started(&self) -> Option<Instant> {
-        self.profiling.then(Instant::now)
+    fn profile_allocation_started(&self, state: &State) -> Option<Instant> {
+        self.timed(state, |_| Instant::now())
     }
     fn profile_stage_started(
         &self,
+        state: &State,
         encoder: &mut wgpu::CommandEncoder,
         name: impl FnOnce() -> String,
     ) -> Option<u32> {
-        if !self.profiling {
-            return None;
-        }
-        self.profile().as_mut()?.stage(encoder, name())
+        self.timed(state, |frame| frame.stage(encoder, name()))
+            .flatten()
     }
-    fn profile_stage_finished(&self, encoder: &mut wgpu::CommandEncoder, end: Option<u32>) {
-        if let Some(end) = end
-            && let Some(frame) = self.profile().as_ref()
-        {
-            frame.stamp(encoder, end);
+    fn profile_stage_finished(
+        &self,
+        state: &State,
+        encoder: &mut wgpu::CommandEncoder,
+        end: Option<u32>,
+    ) {
+        if let Some(end) = end {
+            self.profile(state, |frame| frame.stamp(encoder, end));
         }
     }
-    fn record_profile_allocation(&self, start: Option<Instant>) {
+    fn record_profile_allocation(&self, state: &State, start: Option<Instant>) {
         if let Some(start) = start {
             let ms = start.elapsed().as_secs_f64() * 1000.;
-            if let Some(frame) = self.profile().as_mut() {
+            self.profile(state, |frame| {
                 frame.profile.host_allocation_upload_ms += ms;
                 if frame.encode.is_some() {
                     frame.encoded_allocation_ms += ms;
                 }
-            }
+            });
         }
     }
     /// A buffer of the recording frame's lease.
@@ -428,13 +435,7 @@ impl VulkanBackend {
                 data,
             }],
         )?;
-        if self.profiling
-            && let Some(frame) = self.profile().as_mut()
-        {
-            frame.profile.upload_ms += start.elapsed().as_secs_f64() * 1000.;
-            frame.profile.upload_bytes += data.len();
-            frame.profile.uploads += 1;
-        }
+        self.profile(state, |frame| frame.uploaded(start, data.len()));
         Ok(())
     }
     /// A bind group of the recording frame's lease, binding `i` to
@@ -470,6 +471,8 @@ impl VulkanBackend {
             held.push(id);
         });
         let asked = Instant::now();
+        #[cfg(test)]
+        self.hooks.asking();
         let guard = lock(&self.state);
         Held {
             guard,
@@ -503,10 +506,6 @@ impl VulkanBackend {
     /// was created, in order of first acquisition.
     pub fn lock_stats(&self) -> Vec<LockStat> {
         lock(&self.lock_stats).clone()
-    }
-    /// The frame being profiled, if any.
-    fn profile(&self) -> MutexGuard<'_, Option<profile::Frame>> {
-        lock(&self.profile_frame)
     }
     /// Mirror the retained bytes for lock-free cache accounting.
     fn publish(&self, state: &State) {
@@ -614,6 +613,7 @@ impl VulkanBackend {
         curve: Option<vkraw_core::transfer::BuiltinTransfer>,
         epilogue: Epilogue<'_>,
         extras: Extras<'_>,
+        route: &mut Route,
     ) -> Result<Output> {
         let Extras {
             correction,
@@ -622,6 +622,8 @@ impl VulkanBackend {
         } = extras;
         let guard = self.lock_state(DEMOSAIC);
         let state: &State = &guard;
+        let mut frame = profile::Frame::new(self, route.timing, profile::QUERY_CAPACITY);
+        frame.lock_wait(guard.wait());
         ensure!(
             self.supports(algorithm),
             "GPU algorithm is unavailable: {}",
@@ -644,12 +646,18 @@ impl VulkanBackend {
                 })
             })
             .transpose()?;
-        let required = device_working_bytes(size, algorithm, self.profiling)?
+        let timestamps = if frame.timestamps.is_some() {
+            profile::RESERVED_BYTES
+        } else {
+            0
+        };
+        let required = device_working_bytes(size, algorithm)?
             .checked_add(match lateral {
                 Some(_) => lateral_ca::device_bytes(size, post.is_some())
                     .context("GPU workspace overflow")?,
                 None => 0,
             })
+            .and_then(|bytes| bytes.checked_add(timestamps))
             .and_then(|bytes| match mosaic {
                 Some(_) => bytes.checked_add(lateral_ca::mosaic_device_bytes(size)?),
                 None => Some(bytes),
@@ -657,14 +665,13 @@ impl VulkanBackend {
             .and_then(|bytes| bytes.checked_add(resident::patch_bytes(resident, size.pixels())))
             .context("GPU workspace overflow")?;
         let lease = self.open_lease(state, DEMOSAIC, required as u64)?;
-        state.borrow_mut().frame = Some(lease);
-        self.publish(state);
-        if self.profiling {
-            *lock(&self.last_profile) = None;
-            let mut frame = profile::Frame::new(&self.device);
-            frame.profile.processed_pixels = size.pixels();
-            *self.profile() = Some(frame);
+        frame.profile.processed_pixels = size.pixels();
+        {
+            let mut held = state.borrow_mut();
+            held.frame = Some(lease);
+            held.profile = Some(frame);
         }
+        self.publish(state);
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<Readback> {
@@ -753,7 +760,7 @@ impl VulkanBackend {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("demosaic stages"),
                 });
-            self.begin_profiled_encoder(&mut encoder);
+            self.begin_profiled_encoder(state, &mut encoder);
             self.correct_mosaic(state, &mut encoder, &input_buffer, size, tail.mosaic)?;
             self.forward_transfer(state, &mut encoder, &input_buffer, size, tail.transfer);
             let pipelines: &[wgpu::ComputePipeline] =
@@ -804,11 +811,17 @@ impl VulkanBackend {
         };
         let lease = state.borrow_mut().frame.take();
         let repark = state.borrow_mut().repark.take();
+        // Invariant: put in place above, before the operation.
+        let mut frame = state
+            .borrow_mut()
+            .profile
+            .take()
+            .expect("the frame's record is in place");
         let (readback, lease) = match (submitted, lease) {
             (Ok(readback), Some(lease)) => (readback, lease),
             (submitted, lease) => {
                 if let Some(lease) = &lease {
-                    self.finish_profile(state, lease.counts());
+                    self.finish_profile(state, lease.counts(), frame);
                 }
                 drop(lease);
                 self.discard_workspace(state);
@@ -826,11 +839,12 @@ impl VulkanBackend {
         drop(guard);
         #[cfg(test)]
         self.hooks.submitted();
-        let output = readback.finish(self);
+        let output = readback.finish(self, &mut frame);
         #[cfg(test)]
         let output = output.and_then(|output| self.hooks.fault().map(|()| output));
         let counts = lease.counts();
         let guard = self.lock_state("demosaic return");
+        frame.lock_wait(guard.wait());
         let state: &State = &guard;
         // A lease opened before a discard is dropped on return.
         if keeps_buffers(&output) {
@@ -846,12 +860,15 @@ impl VulkanBackend {
             drop(lease);
             self.discard_workspace(state);
         }
-        self.finish_profile(state, counts);
+        if output.is_ok() {
+            route.gpu = Some(frame.detail());
+        }
+        self.finish_profile(state, counts, frame);
         output
     }
     /// Return a lease after a complete run, and hold what it requested
-    /// against what it declared: more fails the crate's tests and warns in
-    /// profiled runs; less than half is reported. With `park`, the block of
+    /// against what it declared: more fails the crate's tests; less than
+    /// half is reported in them. With `park`, the block of
     /// its buffer keeps its contents under its tag; returns whether it does.
     fn restore_lease(
         &self,
@@ -871,7 +888,7 @@ impl VulkanBackend {
             used <= declared,
             "GPU lease {owner} requested {used} bytes, more than the {declared} it declared"
         );
-        if self.profiling || cfg!(test) {
+        if cfg!(test) {
             if used > declared {
                 eprintln!(
                     "warning: GPU lease {owner} requested {used} bytes, more than the {declared} it declared"
@@ -882,12 +899,11 @@ impl VulkanBackend {
         }
         parked
     }
-    /// Publish the profiled frame with its lease's `counts` (it reused its
-    /// workspace when it allocated no buffer) and the arena's ledger.
-    fn finish_profile(&self, state: &State, counts: arena::Counts) {
-        if self.profiling
-            && let Some(mut frame) = self.profile().take()
-        {
+    /// Publish a timed frame's profile, with its lease's `counts` (it
+    /// reused its workspace when it allocated no buffer) and the arena's
+    /// ledger, for [`Self::last_benchmark_profile`].
+    fn finish_profile(&self, state: &State, counts: arena::Counts, mut frame: profile::Frame) {
+        if frame.timing {
             let report = state.borrow().arena.report();
             let profile = &mut frame.profile;
             profile.total_ms = frame.start.elapsed().as_secs_f64() * 1000.;
@@ -956,13 +972,11 @@ impl VulkanBackend {
             wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         );
         let allocation_ms = allocation.elapsed().as_secs_f64() * 1000.;
-        if self.profiling
-            && let Some(frame) = self.profile().as_mut()
-        {
+        self.timed(state, |frame| {
             frame.profile.host_allocation_upload_ms += allocation_ms;
             frame.stamp(&mut encoder, 1);
             frame.stamp(&mut encoder, 2);
-        }
+        });
         if let Some(packed) = &packed {
             encoder.copy_buffer_to_buffer(packed, 0, readback, 0, download);
         } else {
@@ -970,37 +984,24 @@ impl VulkanBackend {
                 encoder.copy_buffer_to_buffer(p, 0, readback, bytes * i as u64, bytes);
             }
         }
-        if self.profiling
-            && let Some(frame) = self.profile().as_mut()
-        {
+        self.profile(state, |frame| {
             frame.stamp(&mut encoder, 3);
-            if let Some((queries, resolved, mapped)) = &frame.timestamps {
-                let count = frame.query_count();
-                encoder.resolve_query_set(queries, 0..count, resolved, 0);
-                encoder.copy_buffer_to_buffer(resolved, 0, mapped, 0, u64::from(count) * 8);
+            if let Some(timestamps) = &frame.timestamps {
+                timestamps.resolve(&mut encoder, frame.query_count());
             }
-        }
+        });
         let submission = self.queue.submit([encoder.finish()]);
         let mapping = Instant::now();
-        let mut timestamp_rx = None;
-        if self.profiling
-            && let Some(frame) = self.profile().as_mut()
-        {
-            frame.profile.host_encode_submit_ms = frame
-                .encode
-                .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.)
-                - allocation_ms
-                - frame.encoded_allocation_ms;
-            if let Some((_, _, mapped)) = &frame.timestamps {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                mapped
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |result| {
-                        let _ = tx.send(result);
-                    });
-                timestamp_rx = Some(rx);
-            }
-        }
+        let timestamp_rx = self
+            .timed(state, |frame| {
+                frame.profile.host_encode_submit_ms = frame
+                    .encode
+                    .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.)
+                    - allocation_ms
+                    - frame.encoded_allocation_ms;
+                frame.timestamps.as_ref().map(profile::Timestamps::map)
+            })
+            .flatten();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         readback
             .slice(..download)
@@ -1035,6 +1036,7 @@ impl VulkanBackend {
         correction: Option<vkraw_core::lateral_ca::Correction>,
         mosaic: Option<&MosaicCorrection>,
         resident: Option<&vkraw_core::backend::Resident>,
+        route: &mut Route,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve)
             || input.pattern.kind() != algorithm.descriptor().cfa
@@ -1061,7 +1063,7 @@ impl VulkanBackend {
             resident,
         };
         Ok(Some(
-            match self.execute(algorithm, input, program, epilogue, extras)? {
+            match self.execute(algorithm, input, program, epilogue, extras, route)? {
                 Output::Half(half) => Developed::Half(half),
                 Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
             },
@@ -1072,7 +1074,7 @@ impl Readback {
     /// Wait for the submitted download and copy it out of mapped memory.
     /// Needs no device lock: the buffer belongs to this frame's lease,
     /// which no other execution records into.
-    fn finish(self, backend: &VulkanBackend) -> Result<Output> {
+    fn finish(self, backend: &VulkanBackend, frame: &mut profile::Frame) -> Result<Output> {
         let Self {
             buffer: readback,
             download,
@@ -1092,26 +1094,15 @@ impl Readback {
         if let Some(rx) = timestamp_rx {
             rx.recv_timeout(Duration::from_secs(1))??;
         }
-        if backend.profiling
-            && let Some(frame) = backend.profile().as_mut()
-        {
-            frame.profile.mapping_wait_ms = mapping.elapsed().as_secs_f64() * 1000.;
-            if let Some((_, _, readback)) = &frame.timestamps {
-                let mapped = readback.slice(..).get_mapped_range();
-                let ticks = bytemuck::cast_slice::<u8, u64>(&mapped);
-                let period = backend.queue.get_timestamp_period() as f64 / 1e6;
-                frame.profile.gpu_execution_ms =
-                    Some(ticks[1].wrapping_sub(ticks[0]) as f64 * period);
-                for (i, stage) in frame.profile.stages.iter_mut().enumerate() {
-                    stage.gpu_ms =
-                        Some(ticks[5 + 2 * i].wrapping_sub(ticks[4 + 2 * i]) as f64 * period);
-                }
-                if frame.encoder_timestamps {
-                    frame.profile.gpu_copies_ms =
-                        Some(ticks[3].wrapping_sub(ticks[2]) as f64 * period);
-                }
-                drop(mapped);
-                readback.unmap();
+        frame.profile.mapping_wait_ms = mapping.elapsed().as_secs_f64() * 1000.;
+        if let Some(timestamps) = &frame.timestamps {
+            let ticks = timestamps.read(&backend.queue);
+            frame.profile.gpu_execution_ms = Some(ticks.span(0, 1));
+            for (i, stage) in frame.profile.stages.iter_mut().enumerate() {
+                stage.gpu_ms = Some(ticks.span(4 + 2 * i, 5 + 2 * i));
+            }
+            if timestamps.inside_encoders {
+                frame.profile.gpu_copies_ms = Some(ticks.span(2, 3));
             }
         }
         let copying = Instant::now();
@@ -1125,11 +1116,7 @@ impl Readback {
             });
             drop(mapped);
             readback.unmap();
-            if backend.profiling
-                && let Some(frame) = backend.profile().as_mut()
-            {
-                frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
-            }
+            frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
             if flags & output::NONFINITE != 0 {
                 return Err(FrameError("processing produced nonfinite RGB".into()).into());
             }
@@ -1151,11 +1138,7 @@ impl Readback {
             .collect();
         drop(mapped);
         readback.unmap();
-        if backend.profiling
-            && let Some(frame) = backend.profile().as_mut()
-        {
-            frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
-        }
+        frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
         let image = RgbImage::from_planes(
             output?
                 .try_into()
@@ -1172,7 +1155,8 @@ impl ComputeBackend for VulkanBackend {
         settings: &vkraw_core::axial_ca::Settings,
         route: &mut Route,
     ) -> Result<Option<(Plane, Option<vkraw_core::backend::Resident>)>> {
-        on_gpu(self.gpu_axial_ca_mosaic(mosaic, clipping, settings), route)
+        let corrected = self.gpu_axial_ca_mosaic(mosaic, clipping, settings, route);
+        on_gpu(corrected, route)
     }
     fn axial_ca_bytes(
         &self,
@@ -1187,8 +1171,8 @@ impl ComputeBackend for VulkanBackend {
         budget: vkraw_core::laplacian::Budget,
         route: &mut Route,
     ) -> Result<Vec<f32>> {
-        let ratios = self.laplacian_solve(system, budget)?;
-        *route = Route::gpu();
+        let ratios = self.laplacian_solve(system, budget, route)?;
+        route.ran_on_gpu();
         Ok(ratios)
     }
     fn supports_transfer(
@@ -1215,9 +1199,16 @@ impl ComputeBackend for VulkanBackend {
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
         let output = self
-            .execute(algorithm, input, program, Epilogue::None, Extras::default())?
+            .execute(
+                algorithm,
+                input,
+                program,
+                Epilogue::None,
+                Extras::default(),
+                route,
+            )?
             .rgb();
-        *route = Route::gpu();
+        route.ran_on_gpu();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
     fn try_develop(
@@ -1237,6 +1228,7 @@ impl ComputeBackend for VulkanBackend {
             None,
             None,
             None,
+            &mut Route::default(),
         )
     }
     fn try_develop_resident(
@@ -1249,19 +1241,18 @@ impl ComputeBackend for VulkanBackend {
         resident: Option<&vkraw_core::backend::Resident>,
         route: &mut Route,
     ) -> Result<Option<Developed>> {
-        on_gpu(
-            self.develop(
-                algorithm,
-                input,
-                curve,
-                color,
-                sample_type,
-                None,
-                None,
-                resident,
-            ),
+        let developed = self.develop(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            None,
+            None,
+            resident,
             route,
-        )
+        );
+        on_gpu(developed, route)
     }
     fn try_develop_lateral_ca(
         &self,
@@ -1279,19 +1270,18 @@ impl ComputeBackend for VulkanBackend {
         {
             return Ok(None);
         }
-        on_gpu(
-            self.develop(
-                algorithm,
-                input,
-                curve,
-                color,
-                sample_type,
-                Some(correction),
-                None,
-                None,
-            ),
+        let developed = self.develop(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            Some(correction),
+            None,
+            None,
             route,
-        )
+        );
+        on_gpu(developed, route)
     }
     /// The whole frame, the mosaic corrected at the front of its submit.
     fn try_develop_mosaic_lateral_ca(
@@ -1311,19 +1301,18 @@ impl ComputeBackend for VulkanBackend {
         {
             return Ok(None);
         }
-        on_gpu(
-            self.develop(
-                algorithm,
-                input,
-                curve,
-                color,
-                sample_type,
-                None,
-                Some(correction),
-                None,
-            ),
+        let developed = self.develop(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            None,
+            Some(correction),
+            None,
             route,
-        )
+        );
+        on_gpu(developed, route)
     }
     /// Whenever the transfer route takes the whole frame: the correction is
     /// two passes over the uploaded mosaic.
@@ -1342,7 +1331,7 @@ impl ComputeBackend for VulkanBackend {
         let limit = self
             .memory
             .limit(self.memory_policy, self.retained_bytes(), false);
-        device_working_bytes(size, algorithm, self.profiling)
+        device_working_bytes(size, algorithm)
             .ok()?
             .checked_add(extra)
             .is_some_and(|bytes| bytes <= limit)
@@ -1368,7 +1357,7 @@ impl ComputeBackend for VulkanBackend {
         kernel(algorithm).is_some()
     }
     fn working_bytes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
-        frame_working_bytes(size, algorithm, self.profiling)
+        frame_working_bytes(size, algorithm)
     }
 
     fn resources(
@@ -1376,7 +1365,7 @@ impl ComputeBackend for VulkanBackend {
         size: Size,
         algorithm: &dyn DemosaicAlgorithm,
     ) -> Result<vkraw_core::backend::ResourceEstimate> {
-        let device_bytes = device_working_bytes(size, algorithm, self.profiling)?;
+        let device_bytes = device_working_bytes(size, algorithm)?;
         // The frame's working set is the host frame plus the device workspace.
         let frame = self.working_bytes(size, algorithm)?;
         Ok(vkraw_core::backend::ResourceEstimate {
@@ -1390,15 +1379,13 @@ impl ComputeBackend for VulkanBackend {
     }
     /// Two when two whole-frame workspaces fit the device limit, so one
     /// frame's download is copied out while the next records and computes.
-    /// A profiled backend times one frame at a time.
     fn develop_lanes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> usize {
         let limit = self
             .memory
             .limit(self.memory_policy, self.retained_bytes(), false);
-        let overlaps = !self.profiling
-            && self.supports(algorithm)
+        let overlaps = self.supports(algorithm)
             && self.validate_algorithm_size(size, algorithm).is_ok()
-            && device_working_bytes(size, algorithm, false)
+            && device_working_bytes(size, algorithm)
                 .is_ok_and(|bytes| bytes.checked_mul(2).is_some_and(|both| both <= limit));
         if overlaps { 2 } else { 1 }
     }
@@ -1429,7 +1416,7 @@ impl ComputeBackend for VulkanBackend {
             let limit = self
                 .memory
                 .limit(self.memory_policy, self.retained_bytes(), false);
-            let bytes = device_working_bytes(size, algorithm, self.profiling)?;
+            let bytes = device_working_bytes(size, algorithm)?;
             if bytes > limit {
                 return Err(memory::AdmissionError(bytes, limit).into());
             }
@@ -1444,6 +1431,14 @@ impl ComputeBackend for VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
+        self.demosaic_routed(algorithm, input, &mut Route::default())
+    }
+    fn demosaic_routed(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+        route: &mut Route,
+    ) -> Result<RgbImage<Interpolation>> {
         ensure!(
             self.supports(algorithm),
             "Vulkan does not support {}",
@@ -1456,25 +1451,24 @@ impl ComputeBackend for VulkanBackend {
             input.pattern.kind()
         );
         self.validate_frame(input.size(), algorithm)?;
-        Ok(self
-            .execute(algorithm, input, None, Epilogue::None, Extras::default())?
-            .rgb())
-    }
-    fn demosaic_routed(
-        &self,
-        algorithm: &dyn DemosaicAlgorithm,
-        input: &CfaImage<Interpolation>,
-        route: &mut Route,
-    ) -> Result<RgbImage<Interpolation>> {
-        let rgb = self.demosaic(algorithm, input)?;
-        *route = Route::gpu();
+        let rgb = self
+            .execute(
+                algorithm,
+                input,
+                None,
+                Epilogue::None,
+                Extras::default(),
+                route,
+            )?
+            .rgb();
+        route.ran_on_gpu();
         Ok(rgb)
     }
 }
 /// `result`, recording in `route` that a returned value ran on the GPU.
 fn on_gpu<T>(result: Result<Option<T>>, route: &mut Route) -> Result<Option<T>> {
     if let Ok(Some(_)) = &result {
-        *route = Route::gpu();
+        route.ran_on_gpu();
     }
     result
 }
@@ -1526,12 +1520,8 @@ pub(crate) fn classify(error: &anyhow::Error) -> Failure {
     }
 }
 
-fn frame_working_bytes(
-    size: Size,
-    algorithm: &dyn DemosaicAlgorithm,
-    profiling: bool,
-) -> Result<usize> {
-    let gpu = device_working_bytes(size, algorithm, profiling)?;
+fn frame_working_bytes(size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
+    let gpu = device_working_bytes(size, algorithm)?;
     let host = size
         .pixels()
         .checked_mul(FRAME_BUFFER_BYTES_PER_PIXEL)
@@ -1539,20 +1529,11 @@ fn frame_working_bytes(
     gpu.checked_add(host).context("GPU workspace overflow")
 }
 
-fn device_working_bytes(
-    size: Size,
-    algorithm: &dyn DemosaicAlgorithm,
-    profiling: bool,
-) -> Result<usize> {
+fn device_working_bytes(size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result<usize> {
     let layout = algorithm
         .descriptor()
         .device
         .with_context(|| format!("GPU algorithm is unavailable: {}", algorithm.name()))?;
-    let profile_bytes = if profiling {
-        profile::RESERVED_BYTES
-    } else {
-        0
-    };
     // The input plane is uploaded through a staging block of its own size.
     let staged = size
         .pixels()
@@ -1560,10 +1541,7 @@ fn device_working_bytes(
         .context("GPU workspace overflow")?;
     layout
         .bytes(size)
-        .and_then(|n| {
-            n.checked_add(staged)?
-                .checked_add(PARAMETER_BYTES + profile_bytes)
-        })
+        .and_then(|n| n.checked_add(staged)?.checked_add(PARAMETER_BYTES))
         .context("GPU workspace overflow")
 }
 /// The GPU lock held by one operation, timed for [`VulkanBackend::lock_stats`].
@@ -1575,6 +1553,12 @@ struct Held<'a> {
     holder: &'static str,
     asked: Instant,
     acquired: Instant,
+}
+impl Held<'_> {
+    /// How long this acquisition waited for the lock.
+    fn wait(&self) -> Duration {
+        self.acquired - self.asked
+    }
 }
 impl std::ops::Deref for Held<'_> {
     type Target = State;
@@ -1590,7 +1574,7 @@ thread_local! {
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         HELD.with_borrow_mut(|held| held.retain(|&id| id != self.id));
-        let (wait, held) = (self.acquired - self.asked, self.acquired.elapsed());
+        let (wait, held) = (self.wait(), self.acquired.elapsed());
         let mut stats = lock(self.stats);
         let index = match stats.iter().position(|stat| stat.holder == self.holder) {
             Some(index) => index,

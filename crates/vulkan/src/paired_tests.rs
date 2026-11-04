@@ -14,7 +14,12 @@ fn paired_flat_guide_statistics() {
             return;
         }
     };
-    assert_eq!(gpu.device.features(), wgpu::Features::empty());
+    // Only the timestamp features are requested, never shader f64.
+    assert!(
+        (gpu.device.features()
+            - (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS))
+            .is_empty()
+    );
     let guides = [0.03_f32, 0.3, -0.13, 0.5, 4.0];
     let mut expected = Vec::new();
     let mut values = Vec::new();

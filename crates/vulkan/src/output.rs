@@ -123,7 +123,7 @@ impl super::VulkanBackend {
             "float output",
             &[planes[0], planes[1], planes[2], &uniform],
         );
-        let stage = self.profile_stage_started(encoder, || "output/float".into());
+        let stage = self.profile_stage_started(state, encoder, || "output/float".into());
         gpu::dispatch(
             encoder,
             "float output",
@@ -132,7 +132,7 @@ impl super::VulkanBackend {
             &[],
             [gx, gy],
         );
-        self.profile_stage_finished(encoder, stage);
+        self.profile_stage_finished(state, encoder, stage);
         Ok(())
     }
     /// Record the fused colour/pack stage over linear output planes. Returns
@@ -186,7 +186,7 @@ impl super::VulkanBackend {
             &[planes[0], planes[1], planes[2], &packed, &uniform],
         );
         encoder.clear_buffer(&packed, 0, Some(4));
-        let stage = self.profile_stage_started(encoder, || "output/half".into());
+        let stage = self.profile_stage_started(state, encoder, || "output/half".into());
         gpu::dispatch(
             encoder,
             "half output",
@@ -195,7 +195,7 @@ impl super::VulkanBackend {
             &[],
             [gx, gy],
         );
-        self.profile_stage_finished(encoder, stage);
+        self.profile_stage_finished(state, encoder, stage);
         Ok(packed)
     }
 }

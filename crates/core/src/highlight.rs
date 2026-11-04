@@ -19,19 +19,27 @@ pub use rhi::{RHI, Rhi};
 /// through the method. One per stage call, never shared between frames.
 pub struct Solver<'a> {
     backend: &'a dyn ComputeBackend,
+    /// Whether solves ask for GPU timing.
+    timing: bool,
     /// Every solve's route joined; None before the first.
     route: Mutex<Option<Route>>,
 }
 impl<'a> Solver<'a> {
     pub fn new(backend: &'a dyn ComputeBackend) -> Self {
+        Self::timed(backend, false)
+    }
+    /// A solver whose solves ask the backend for GPU timing when `timing`
+    /// is set ([`Route::timing`]).
+    pub fn timed(backend: &'a dyn ComputeBackend, timing: bool) -> Self {
         Self {
             backend,
+            timing,
             route: Mutex::new(None),
         }
     }
     /// Solve `system` on the backend ([`ComputeBackend::solve_laplacian`]).
     pub fn solve(&self, system: &Hierarchy, budget: Budget) -> Result<Vec<f32>> {
-        let mut route = Route::default();
+        let mut route = Route::timed(self.timing);
         let solution = self.backend.solve_laplacian(system, budget, &mut route)?;
         let mut joined = self.route.lock().unwrap_or_else(PoisonError::into_inner);
         *joined = Some(match joined.take() {

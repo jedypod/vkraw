@@ -231,7 +231,14 @@ mod tests {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         encoder.copy_buffer_to_buffer(&destination, 0, &download, 0, half * 2);
         let submission = gpu.queue.submit([encoder.finish()]);
-        let actual = gpu.read_axial_ca(&download, half * 2, submission).unwrap();
+        let actual = gpu
+            .read_axial_ca(
+                &download,
+                half * 2,
+                submission,
+                &mut crate::profile::Frame::new(&gpu, false, 0),
+            )
+            .unwrap();
         assert_eq!(actual, [first, second].concat());
     }
 }

@@ -1118,6 +1118,8 @@ impl Settings {
                 gamut,
                 crop: self.crop.core(),
                 orient: self.orientation.core(),
+                // A setting of one preview request, never of the settings.
+                gpu_timing: false,
             },
             exr: ExrSettings {
                 sample_type,

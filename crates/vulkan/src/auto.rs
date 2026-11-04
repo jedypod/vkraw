@@ -159,7 +159,7 @@ impl AutoBackend {
         tiles: bool,
         name: &str,
         route: &mut Route,
-        mut attempt: impl FnMut(&VulkanBackend, Step) -> Result<Option<T>>,
+        mut attempt: impl FnMut(&VulkanBackend, Step, &mut Route) -> Result<Option<T>>,
         host: impl FnOnce() -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let Some(gpu) = self.device_for(algorithm) else {
@@ -171,14 +171,14 @@ impl AutoBackend {
         let mut note = None;
         while let Some(step) = steps.pop_front() {
             let whole = matches!(step, Step::Device);
-            let error = match attempt(gpu, step) {
+            let mut part = route.part();
+            let error = match attempt(gpu, step, &mut part) {
                 Ok(output) => {
                     if output.is_some() {
                         self.succeeded();
-                        *route = Route {
-                            ran: if whole { Ran::Gpu } else { Ran::GpuTiles },
-                            note,
-                        };
+                        route.ran = if whole { Ran::Gpu } else { Ran::GpuTiles };
+                        route.note = note;
+                        route.gpu = part.gpu;
                     }
                     return Ok(output);
                 }
@@ -229,11 +229,11 @@ impl ComputeBackend for AutoBackend {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
         {
-            match gpu.gpu_axial_ca_mosaic(mosaic, clipping, settings) {
+            match gpu.gpu_axial_ca_mosaic(mosaic, clipping, settings, route) {
                 Ok(corrected) => {
                     if corrected.is_some() {
                         self.succeeded();
-                        *route = Route::gpu();
+                        route.ran_on_gpu();
                     }
                     return Ok(corrected);
                 }
@@ -263,10 +263,10 @@ impl ComputeBackend for AutoBackend {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
         {
-            match gpu.laplacian_solve(system, budget) {
+            match gpu.laplacian_solve(system, budget, route) {
                 Ok(ratios) => {
                     self.succeeded();
-                    *route = Route::gpu();
+                    route.ran_on_gpu();
                     return Ok(ratios);
                 }
                 Err(error) => route.note = Some(self.fall_back("highlight solve", &error)),
@@ -306,20 +306,13 @@ impl ComputeBackend for AutoBackend {
             true,
             "transfer",
             route,
-            |gpu, step| match step {
-                Step::Device => {
-                    gpu.try_demosaic_with_transfer(algorithm, input, curve, &mut Route::default())
-                }
+            |gpu, step, part| match step {
+                Step::Device => gpu.try_demosaic_with_transfer(algorithm, input, curve, part),
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {
-                        MemoryLimitedBackend::new(gpu, limit).transfer_with(
-                            plan,
-                            algorithm,
-                            input,
-                            curve,
-                            &mut Route::default(),
-                        )
+                        MemoryLimitedBackend::new(gpu, limit)
+                            .transfer_with(plan, algorithm, input, curve, part)
                     })
                     .map(Some),
             },
@@ -367,7 +360,7 @@ impl ComputeBackend for AutoBackend {
             true,
             "develop",
             route,
-            |gpu, step| match step {
+            |gpu, step, part| match step {
                 Step::Device => gpu.try_develop_resident(
                     algorithm,
                     input,
@@ -375,19 +368,13 @@ impl ComputeBackend for AutoBackend {
                     color,
                     sample_type,
                     resident,
-                    &mut Route::default(),
+                    part,
                 ),
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {
-                        MemoryLimitedBackend::new(gpu, limit).develop_with(
-                            plan,
-                            algorithm,
-                            input,
-                            curve,
-                            color,
-                            &mut Route::default(),
-                        )
+                        MemoryLimitedBackend::new(gpu, limit)
+                            .develop_with(plan, algorithm, input, curve, color, part)
                     })
                     .map(Some),
             },
@@ -418,7 +405,7 @@ impl ComputeBackend for AutoBackend {
             false,
             "lateral CA",
             route,
-            |gpu, step| match step {
+            |gpu, step, part| match step {
                 Step::Device => gpu.try_develop_lateral_ca(
                     algorithm,
                     input,
@@ -426,7 +413,7 @@ impl ComputeBackend for AutoBackend {
                     color,
                     sample_type,
                     correction.clone(),
-                    &mut Route::default(),
+                    part,
                 ),
                 // Never planned: the route has no tiles.
                 Step::DeviceTiles(_) => Ok(None),
@@ -467,7 +454,7 @@ impl ComputeBackend for AutoBackend {
             false,
             "lateral CA",
             route,
-            |gpu, step| match step {
+            |gpu, step, part| match step {
                 Step::Device => gpu.try_develop_mosaic_lateral_ca(
                     algorithm,
                     input,
@@ -475,7 +462,7 @@ impl ComputeBackend for AutoBackend {
                     color,
                     sample_type,
                     correction,
-                    &mut Route::default(),
+                    part,
                 ),
                 // Never planned: the route has no tiles.
                 Step::DeviceTiles(_) => Ok(None),
@@ -616,17 +603,13 @@ impl ComputeBackend for AutoBackend {
             true,
             "demosaic",
             route,
-            |gpu, step| match step {
-                Step::Device => gpu.demosaic(algorithm, input).map(Some),
+            |gpu, step, part| match step {
+                Step::Device => gpu.demosaic_routed(algorithm, input, part).map(Some),
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {
-                        MemoryLimitedBackend::new(gpu, limit).demosaic_with(
-                            plan,
-                            algorithm,
-                            input,
-                            &mut Route::default(),
-                        )
+                        MemoryLimitedBackend::new(gpu, limit)
+                            .demosaic_with(plan, algorithm, input, part)
                     })
                     .map(Some),
             },

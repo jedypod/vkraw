@@ -140,6 +140,11 @@ pub struct DevelopOptions {
     pub crop: CropMode,
     /// How the recorded orientation is applied at decode.
     pub orient: OrientOptions,
+    /// Measure the GPU's own execution time of this frame's GPU steps
+    /// ([`crate::trace::GpuDetail::execution`]), which costs timestamp
+    /// queries. Off by default; a preview may ask for it, and the
+    /// scheduler clears it for batch frames.
+    pub gpu_timing: bool,
 }
 impl DevelopOptions {
     /// These options as a frame with a `kind` CFA runs them. Every registered
@@ -255,6 +260,7 @@ impl Default for DevelopOptions {
             gamut: None,
             crop: CropMode::ActiveArea,
             orient: OrientOptions::default(),
+            gpu_timing: false,
         }
     }
 }
@@ -443,7 +449,7 @@ fn correct_cfa(
         // The backend's GPU takes the pass when it can, and may keep the
         // corrected mosaic; the host does not otherwise.
         let start = Instant::now();
-        let mut route = Route::default();
+        let mut route = Route::timed(options.gpu_timing);
         (frame.mosaic.plane, frame.gpu_resident) = match backend.try_axial_ca_mosaic(
             &frame.mosaic,
             highlights.clipping,
@@ -674,7 +680,7 @@ fn apply_cfa(
 ) -> Result<Option<Vec<(String, String)>>> {
     let (image, area, trace) = (&mut frame.mosaic, frame.active_area, &mut frame.trace);
     let start = Instant::now();
-    let solves = highlight::Solver::new(backend);
+    let solves = highlight::Solver::timed(backend, options.gpu_timing);
     let apply = |image: &mut CfaImage<Linear>, trace: &mut Trace, start: Instant| {
         let metadata = options
             .highlight
@@ -740,7 +746,7 @@ pub(crate) fn solve_highlights(
         frame.crop,
     )?;
     let start = Instant::now();
-    let solves = highlight::Solver::new(backend);
+    let solves = highlight::Solver::timed(backend, options.gpu_timing);
     let repair = options.highlight.solve_cfa(
         &mut frame.mosaic,
         frame.active_area,
@@ -952,7 +958,7 @@ pub(crate) fn develop_reconstructed(
     // readback, or per tile.
     // Where the fused route ran, or why it did not; a lateral warp of the
     // mosaic it declined runs on the host for `warp_time`.
-    let mut fused = Route::default();
+    let mut fused = Route::timed(options.gpu_timing);
     let mut warp_time = Duration::ZERO;
     let (pixels, demosaic_time, color_time) = if let Some(HostDemosaic::Resume(rgb)) = host {
         let encoded_rgb = filtered(rgb)?;
@@ -1004,7 +1010,9 @@ pub(crate) fn develop_reconstructed(
                     resident.bump();
                 }
                 warp_time = start.elapsed();
-                trace.push("lateral CA warp", std::mem::take(&mut fused), warp_time);
+                let fresh = fused.part();
+                let declined = std::mem::replace(&mut fused, fresh);
+                trace.push("lateral CA warp", declined, warp_time);
                 backend.try_develop_resident(
                     options.algorithm.as_ref(),
                     &frame.mosaic,
@@ -1044,7 +1052,7 @@ pub(crate) fn develop_reconstructed(
         )
     } else {
         let encoded = transfer::encode_bayer(frame.mosaic, options.transfer());
-        let mut route = Route::default();
+        let mut route = Route::timed(options.gpu_timing);
         let encoded_rgb = match host {
             Some(HostDemosaic::Keep(keep)) if backend.name() == "cpu" => {
                 let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
@@ -1220,6 +1228,7 @@ fn in_the_demosaic(fused: &Route) -> Route {
     Route {
         ran: fused.ran,
         note: Some("in the demosaic".into()),
+        ..Route::default()
     }
 }
 /// Export the linear mosaic in a CFA mode: no demosaic or highlight
@@ -1646,7 +1655,7 @@ fn rgb_highlights(
         return Ok((method.name().into(), Vec::new()));
     }
     let start = Instant::now();
-    let solves = highlight::Solver::new(backend);
+    let solves = highlight::Solver::timed(backend, options.gpu_timing);
     let applied = method.apply_rgb(&mut frame.rgb, frame.active_area, clipping, gains, &solves)?;
     if applied.is_some() {
         frame

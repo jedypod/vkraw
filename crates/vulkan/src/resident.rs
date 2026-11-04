@@ -102,6 +102,7 @@ impl super::VulkanBackend {
                 arena.claim(lease, tag, usage | wgpu::BufferUsages::COPY_SRC)
             };
             if let Some(parked) = claimed {
+                self.profile(state, |frame| frame.profile.claim_bytes += bytes as usize);
                 return match self.host(|| patch_values(samples, patch)) {
                     Ok((values, count)) => {
                         // The working plane takes the place of the upload's
@@ -156,6 +157,7 @@ impl super::VulkanBackend {
         let value_buffer = self.workspace_buffer(state, "patch values", bytes, input);
         let mut block =
             staging::Block::new(self.workspace_buffer(state, "staging", bytes * 2, staging::USAGE));
+        let start = std::time::Instant::now();
         self.upload(
             &mut block,
             &[
@@ -171,6 +173,11 @@ impl super::VulkanBackend {
                 },
             ],
         )?;
+        // Uploaded bytes, though the plane counts as claimed.
+        self.profile(state, |frame| {
+            frame.profile.upload_ms += start.elapsed().as_secs_f64() * 1000.;
+            frame.profile.upload_bytes += bytes as usize * 2;
+        });
         let groups = count.div_ceil(WORKGROUP);
         let gx = groups.min(self.limits.max_compute_workgroups_per_dimension);
         let gy = groups.div_ceil(gx);
@@ -202,11 +209,6 @@ impl super::VulkanBackend {
             [gx, gy],
         );
         self.queue.submit([encoder.finish()]);
-        if self.profiling
-            && let Some(frame) = self.profile().as_mut()
-        {
-            frame.profile.upload_bytes += bytes as usize * 2;
-        }
         Ok(())
     }
 }
@@ -226,7 +228,7 @@ mod tests {
     };
 
     fn gpu() -> Option<VulkanBackend> {
-        match VulkanBackend::new_profiled() {
+        match VulkanBackend::new() {
             Ok(gpu) => Some(gpu),
             Err(error) => {
                 assert!(
@@ -262,8 +264,8 @@ mod tests {
         PixelColor::new([1.8, 1., 1.4], vkraw_core::color::matrix::IDENTITY)
     }
 
-    /// The f32 RGB bits of a develop of `input`, and the profile's claims
-    /// and uploads.
+    /// The f32 RGB bits of a timed develop of `input`, and the profile's
+    /// claims and uploads.
     fn develop(
         gpu: &VulkanBackend,
         input: &CfaImage<Linear>,
@@ -278,7 +280,7 @@ mod tests {
                 &color(),
                 ExrSampleType::Float,
                 resident,
-                &mut Default::default(),
+                &mut vkraw_core::trace::Route::timed(true),
             )
             .unwrap()
             .unwrap();
@@ -297,7 +299,12 @@ mod tests {
     /// The axial pass's corrected mosaic and its token.
     fn park(gpu: &VulkanBackend, input: &CfaImage<Linear>) -> (Plane, Resident) {
         let (plane, resident) = gpu
-            .gpu_axial_ca_mosaic(input, [1.; 3], &Settings::default())
+            .gpu_axial_ca_mosaic(
+                input,
+                [1.; 3],
+                &Settings::default(),
+                &mut Default::default(),
+            )
             .unwrap()
             .unwrap();
         (plane, resident.unwrap())
@@ -406,7 +413,7 @@ mod tests {
             .unwrap();
         let frame = probe.working_bytes(size, algorithm.as_ref()).unwrap();
         drop(probe);
-        let tight = VulkanBackend::new_profiled()
+        let tight = VulkanBackend::new()
             .unwrap()
             .with_memory_limit(axial.max(frame))
             .unwrap();
@@ -468,16 +475,19 @@ mod tests {
         ) -> bool {
             self.0.supports_transfer(algorithm, curve)
         }
-        fn try_develop(
+        /// Uploads: the parked copy is never named.
+        fn try_develop_resident(
             &self,
             algorithm: &dyn DemosaicAlgorithm,
             input: &CfaImage<Linear>,
             curve: &dyn DemosaicTransfer,
             color: &PixelColor,
             sample_type: ExrSampleType,
+            _: Option<&Resident>,
+            route: &mut vkraw_core::trace::Route,
         ) -> anyhow::Result<Option<Developed>> {
             self.0
-                .try_develop(algorithm, input, curve, color, sample_type)
+                .try_develop_resident(algorithm, input, curve, color, sample_type, None, route)
         }
     }
 
@@ -519,6 +529,7 @@ mod tests {
                 highlight: vkraw_core::highlight::lookup(highlight).unwrap(),
                 crop,
                 white_balance: vkraw_core::color::camera::WhiteBalance::Gains([1.8, 1., 1.4]),
+                gpu_timing: true,
                 ..Default::default()
             };
             let bits = |backend: &dyn ComputeBackend| {

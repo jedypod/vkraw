@@ -575,6 +575,8 @@ pub(crate) fn footprint(size: Size, stride: u64) -> Footprint<7> {
 
 /// The owner of the pass's leases.
 const OWNER: &str = "axial CA";
+/// Timestamps of a timed pass: two for each of at most five submissions.
+const QUERIES: u32 = 10;
 
 /// The buffers of one call, taken through its lease.
 pub(crate) struct Pool {
@@ -639,14 +641,15 @@ impl Pool {
 
 impl super::VulkanBackend {
     /// Record `program` into one compute pass after parameter slot `slot`,
-    /// run `after` on the encoder, and submit. Returns the submission and the
-    /// slot after the program's.
+    /// timed by `timestamps` when given, run `after` on the encoder, and
+    /// submit. Returns the submission and the slot after the program's.
     pub(crate) fn submit_axial_ca(
         &self,
         pool: &Pool,
         pipelines: &Pipelines,
         program: &Program,
         slot: u64,
+        timestamps: Option<wgpu::ComputePassTimestampWrites<'_>>,
         after: impl FnOnce(&mut wgpu::CommandEncoder),
     ) -> Result<(wgpu::SubmissionIndex, u64)> {
         ensure!(
@@ -674,7 +677,7 @@ impl super::VulkanBackend {
         {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("axial CA"),
-                timestamp_writes: None,
+                timestamp_writes: timestamps,
             });
             for (k, pass) in program.passes.iter().enumerate() {
                 compute.set_pipeline(&pipelines.kernels[pass.kernel as usize]);
@@ -688,13 +691,15 @@ impl super::VulkanBackend {
     }
 
     /// Wait for `submission`, then the samples of `buffer`'s first `bytes`,
-    /// which `submission` filled.
+    /// which `submission` filled. The wait and the copy go in `frame`.
     pub(crate) fn read_axial_ca(
         &self,
         buffer: &wgpu::Buffer,
         bytes: u64,
         submission: wgpu::SubmissionIndex,
+        frame: &mut crate::profile::Frame,
     ) -> Result<Vec<f32>> {
+        let waiting = std::time::Instant::now();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         buffer
             .slice(..bytes)
@@ -707,15 +712,29 @@ impl super::VulkanBackend {
         })?;
         rx.recv_timeout(Duration::from_secs(1))
             .context("axial CA download timeout")??;
+        let copying = std::time::Instant::now();
+        frame.profile.mapping_wait_ms += (copying - waiting).as_secs_f64() * 1000.;
         let mapped = buffer.slice(..bytes).get_mapped_range();
         let (samples, finite) = self.host(|| crate::readback::copy_plane(&mapped));
         drop(mapped);
         buffer.unmap();
+        frame.profile.host_copy_ms += copying.elapsed().as_secs_f64() * 1000.;
         if !finite {
             return Err(crate::FrameError("nonfinite Vulkan axial CA result".into()).into());
         }
         Ok(samples)
     }
+}
+
+/// The timestamps of the next pass of a timed `frame`, which has written
+/// `stamps` so far.
+fn timed<'a>(
+    frame: &'a crate::profile::Frame,
+    stamps: &mut u32,
+) -> Option<wgpu::ComputePassTimestampWrites<'a>> {
+    let pass = frame.timestamps.as_ref().map(|t| t.pass(*stamps));
+    *stamps += 2;
+    pass
 }
 
 /// The adapter's limits the planes must fit: one binding of each storage
@@ -763,11 +782,15 @@ impl super::VulkanBackend {
     /// token of its copy parked on the GPU, or None when the frame is not
     /// one it takes (not Bayer, or declined by
     /// [`Self::gpu_axial_ca_bytes`]), which the host pass then handles.
+    ///
+    /// The pass's measures go in `route`'s GPU detail when it returns a
+    /// mosaic, with its GPU time when `route` asks for timing.
     pub(crate) fn gpu_axial_ca_mosaic(
         &self,
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &Settings,
+        route: &mut vkraw_core::trace::Route,
     ) -> Result<Option<(Plane, Option<Resident>)>> {
         let size = mosaic.size();
         let Some(pattern) = mosaic.pattern.bayer() else {
@@ -778,6 +801,8 @@ impl super::VulkanBackend {
         }
         let guard = self.lock_state(OWNER);
         let state: &crate::State = &guard;
+        let mut frame = crate::profile::Frame::new(self, route.timing, QUERIES);
+        frame.lock_wait(guard.wait());
         if self.axial_ca.get().is_none() {
             let _ = self.axial_ca.set(Pipelines::new(&self.device)?);
         }
@@ -798,19 +823,21 @@ impl super::VulkanBackend {
             size,
             stride,
         );
-        let execution = self.run_axial_ca(&pool, pipelines, mosaic, pattern, clipping, settings);
+        let execution = self.run_axial_ca(
+            &pool, pipelines, mosaic, pattern, clipping, settings, &mut frame,
+        );
         let validation = pollster::block_on(self.device.pop_error_scope());
         let allocation = pollster::block_on(self.device.pop_error_scope());
         let corrected = pool.mosaic.clone();
         drop(pool);
-        let frame = crate::resident::next_frame();
+        let frame_id = crate::resident::next_frame();
         // A failed run may leave a download buffer mapped or map-pending: its
         // lease is dropped rather than restored, unless the frame's data failed.
         let parked =
             if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
                 // A complete run leaves the corrected mosaic in its block,
                 // which the frame's demosaic may claim.
-                let tag = crate::resident::tag(frame, size.pixels() as u64 * 4);
+                let tag = crate::resident::tag(frame_id, size.pixels() as u64 * 4);
                 let park = execution.is_ok().then_some((&corrected, tag));
                 self.restore_lease(state, lease, park)
             } else {
@@ -824,14 +851,18 @@ impl super::VulkanBackend {
         if let Some(error) = validation {
             return Err(error.into());
         }
-        let resident = parked.then(|| Resident::new(frame));
-        execution.map(|plane| Some((plane, resident)))
+        let resident = parked.then(|| Resident::new(frame_id));
+        let plane = execution?;
+        route.gpu = Some(frame.detail());
+        Ok(Some((plane, resident)))
     }
 
     /// Upload the mosaic, correct red and blue each in at most two
     /// submissions, and download it. The spill pass needs the noise of the
     /// transfer's result, which the host measures from a small download, so a
-    /// channel with both passes is submitted in two parts.
+    /// channel with both passes is submitted in two parts. A timed `frame`
+    /// gets the GPU time of the submissions' passes.
+    #[allow(clippy::too_many_arguments)]
     fn run_axial_ca(
         &self,
         pool: &Pool,
@@ -840,8 +871,10 @@ impl super::VulkanBackend {
         pattern: BayerPattern,
         clipping: [f32; 3],
         settings: &Settings,
+        frame: &mut crate::profile::Frame,
     ) -> Result<Plane> {
         let size = mosaic.size();
+        let start = std::time::Instant::now();
         self.upload(
             &mut crate::staging::Block::new(pool.staging.clone()),
             &[crate::staging::Write {
@@ -850,6 +883,9 @@ impl super::VulkanBackend {
                 data: bytemuck::cast_slice(mosaic.samples()),
             }],
         )?;
+        frame.uploaded(start, size.pixels() * 4);
+        // Timestamps of the passes submitted so far, two each.
+        let mut stamps = 0;
         let program = || Program::new(pool.sizes.plane as usize);
         let radius = settings.radius / 2.;
         let mut slot = 0;
@@ -869,15 +905,27 @@ impl super::VulkanBackend {
             if !settings.mode.spill() {
                 first.scatter(g, size, offset);
                 slot = self
-                    .submit_axial_ca(pool, pipelines, &first, slot, |_| {})?
+                    .submit_axial_ca(
+                        pool,
+                        pipelines,
+                        &first,
+                        slot,
+                        timed(frame, &mut stamps),
+                        |_| {},
+                    )?
                     .1;
                 continue;
             }
             first.gather(g, S::Ck, S::Wsum);
             let sub = g.subsample();
             let bytes = (sub.w * sub.h * 4) as u64;
-            let (submission, next) =
-                self.submit_axial_ca(pool, pipelines, &first, slot, |encoder| {
+            let (submission, next) = self.submit_axial_ca(
+                pool,
+                pipelines,
+                &first,
+                slot,
+                timed(frame, &mut stamps),
+                |encoder| {
                     encoder.copy_buffer_to_buffer(
                         &pool.scalars,
                         pool.scalar_offset(S::Wsum.index()),
@@ -885,22 +933,43 @@ impl super::VulkanBackend {
                         0,
                         bytes,
                     );
-                })?;
-            let subsample = self.read_axial_ca(&pool.subsample, bytes, submission)?;
+                },
+            )?;
+            let subsample = self.read_axial_ca(&pool.subsample, bytes, submission, frame)?;
             let noise_k = self.host(|| axial_ca::noise_of_subsample(subsample, g.w, g.h))?;
             let mut second = program();
             second.spill(g, radius, noise_k);
             second.scatter(g, size, offset);
             slot = self
-                .submit_axial_ca(pool, pipelines, &second, next, |_| {})?
+                .submit_axial_ca(
+                    pool,
+                    pipelines,
+                    &second,
+                    next,
+                    timed(frame, &mut stamps),
+                    |_| {},
+                )?
                 .1;
         }
         let bytes = (size.pixels() * 4) as u64;
+        let last = timed(frame, &mut stamps);
         let (submission, _) =
-            self.submit_axial_ca(pool, pipelines, &program(), slot, |encoder| {
+            self.submit_axial_ca(pool, pipelines, &program(), slot, last, |encoder| {
                 encoder.copy_buffer_to_buffer(&pool.mosaic, 0, &pool.download, 0, bytes);
+                if let Some(timestamps) = &frame.timestamps {
+                    timestamps.resolve(encoder, stamps);
+                }
             })?;
-        Plane::new(size, self.read_axial_ca(&pool.download, bytes, submission)?)
+        let ticks = frame.timestamps.as_ref().map(|t| t.map());
+        let samples = self.read_axial_ca(&pool.download, bytes, submission, frame)?;
+        if let (Some(rx), Some(timestamps)) = (ticks, &frame.timestamps) {
+            rx.recv_timeout(Duration::from_secs(1))
+                .context("axial CA timestamp timeout")??;
+            let ticks = timestamps.read(&self.queue);
+            let passes = (0..stamps as usize / 2).map(|pass| ticks.span(2 * pass, 2 * pass + 1));
+            frame.profile.gpu_execution_ms = Some(passes.sum());
+        }
+        Plane::new(size, samples)
     }
 }
 
@@ -985,7 +1054,7 @@ mod tests {
         fn run(&self, program: &Program) {
             let (submission, _) = self
                 .gpu
-                .submit_axial_ca(&self.pool, &self.pipelines, program, 0, |_| {})
+                .submit_axial_ca(&self.pool, &self.pipelines, program, 0, None, |_| {})
                 .unwrap();
             self.gpu
                 .device
@@ -1009,8 +1078,9 @@ mod tests {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
             encoder.copy_buffer_to_buffer(source, offset, &readback, 0, bytes);
             let submission = self.gpu.queue.submit([encoder.finish()]);
+            let frame = &mut crate::profile::Frame::new(self.gpu, false, 0);
             self.gpu
-                .read_axial_ca(&readback, bytes, submission)
+                .read_axial_ca(&readback, bytes, submission, frame)
                 .unwrap()
         }
         fn scalar(&self, plane: S, n: usize) -> Vec<f32> {
@@ -1147,7 +1217,7 @@ mod tests {
     ) -> (f32, f32, f32) {
         let host = axial_ca::correct_mosaic(mosaic, clipping, settings).unwrap();
         let device = gpu
-            .gpu_axial_ca_mosaic(mosaic, clipping, settings)
+            .gpu_axial_ca_mosaic(mosaic, clipping, settings, &mut Default::default())
             .unwrap()
             .unwrap()
             .0;
@@ -1265,7 +1335,7 @@ mod tests {
             ..Settings::default()
         };
         let got = gpu
-            .gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings)
+            .gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings, &mut Default::default())
             .unwrap()
             .unwrap()
             .0;
@@ -1325,7 +1395,7 @@ mod tests {
         // Settings the host rejects, and a mosaic too small for the pass.
         for settings in [radius(0.5), radius(17.), radius(f32::NAN)] {
             assert!(
-                gpu.gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings)
+                gpu.gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings, &mut Default::default())
                     .unwrap()
                     .is_none()
             );
@@ -1334,7 +1404,7 @@ mod tests {
         let small = blurred_mosaic(15, 40, BayerPattern::Rggb);
         let settings = Settings::default();
         assert!(
-            gpu.gpu_axial_ca_mosaic(&small, [1.; 3], &settings)
+            gpu.gpu_axial_ca_mosaic(&small, [1.; 3], &settings, &mut Default::default())
                 .unwrap()
                 .is_none()
         );
@@ -1472,7 +1542,7 @@ mod tests {
         let settings = Settings::default();
         assert!(
             narrow
-                .gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings)
+                .gpu_axial_ca_mosaic(&mosaic, [1.; 3], &settings, &mut Default::default())
                 .unwrap()
                 .is_none()
         );

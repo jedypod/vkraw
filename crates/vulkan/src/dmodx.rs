@@ -85,7 +85,7 @@ impl Pipelines {
         let border = 2 * DeviceTables::PAD;
         let (pw, ph) = ((size.width + border) as u32, (size.height + border) as u32);
         let plane = Self::plane_bytes(size).ok_or_else(|| anyhow::anyhow!("GPU size overflow"))?;
-        let allocating = backend.profile_allocation_started();
+        let allocating = backend.profile_allocation_started(state);
         let raw = backend.upload_plane(
             state,
             "X-Trans",
@@ -129,19 +129,19 @@ impl Pipelines {
                 &table, &raw, mosaic, &x[0], &x[1], &x[2], &x[3], &x[4], &uniform,
             ],
         );
-        backend.record_profile_allocation(allocating);
+        backend.record_profile_allocation(state, allocating);
         let mut encoder = backend
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("DMODX stages"),
             });
-        backend.begin_profiled_encoder(&mut encoder);
+        backend.begin_profiled_encoder(state, &mut encoder);
         backend.forward_transfer(state, &mut encoder, &raw, size, tail.transfer);
         let encoder_ref = &mut encoder;
         let mut run = |name: &str, pipeline, group, groups| {
-            let stage = backend.profile_stage_started(encoder_ref, || name.to_owned());
+            let stage = backend.profile_stage_started(state, encoder_ref, || name.to_owned());
             dispatch(encoder_ref, "DMODX", pipeline, group, &[], groups);
-            backend.profile_stage_finished(encoder_ref, stage);
+            backend.profile_stage_finished(state, encoder_ref, stage);
         };
         let padded = [pw.div_ceil(16), ph.div_ceil(16)];
         run("pad", &self.pad, &frame, padded);

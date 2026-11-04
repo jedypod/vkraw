@@ -1351,6 +1351,7 @@ mod tests {
             Route {
                 ran: Ran::GpuTiles,
                 note: Some("whole frame out of GPU memory".into()),
+                ..Route::default()
             },
             Duration::from_millis(3),
         );
