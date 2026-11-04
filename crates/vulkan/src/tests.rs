@@ -258,6 +258,7 @@ fn cpu_fallback_reuses_the_linear_mosaic_and_matches_a_cpu_run() {
         lateral_ca: None,
         metadata: Default::default(),
         gpu_resident: None,
+        trace: Default::default(),
     };
     let options = DevelopOptions {
         white_balance: vkraw_core::color::camera::WhiteBalance::None,
@@ -1296,6 +1297,7 @@ fn a_fault_while_another_frame_is_read_back_falls_back_alone() {
         lateral_ca: None,
         metadata: Default::default(),
         gpu_resident: None,
+        trace: Default::default(),
     };
     let options = DevelopOptions {
         white_balance: vkraw_core::color::camera::WhiteBalance::None,
@@ -1753,6 +1755,7 @@ fn trace_frame() -> vkraw_core::raw::RawFrame {
         lateral_ca: None,
         metadata: Default::default(),
         gpu_resident: None,
+        trace: Default::default(),
     }
 }
 /// The developed frame's trace under `options` on `backend`.

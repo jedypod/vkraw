@@ -236,6 +236,7 @@ fn cfa_clip_normalize_divides_by_the_lowest_estimated_clip_level() {
         lateral_ca: None,
         metadata: raw::CameraMetadata::default(),
         gpu_resident: None,
+        trace: Default::default(),
     };
     let gains = [2., 1., 1.5];
     for (mode, white_balance) in [

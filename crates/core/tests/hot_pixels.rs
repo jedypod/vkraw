@@ -234,6 +234,7 @@ fn normalized_exports_filter_once_raw_exports_and_default_remain_unchanged() {
                 lateral_ca: None,
                 metadata: CameraMetadata::default(),
                 gpu_resident: None,
+                trace: Default::default(),
             };
             let options = DevelopOptions {
                 cfa: Some(mode),

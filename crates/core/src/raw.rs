@@ -36,8 +36,6 @@ pub struct CameraMetadata {
     pub exif: crate::encoding::Metadata,
     /// Conditions the decoder found, reported with the developed frame.
     pub warnings: Vec<String>,
-    /// The steps run on the frame so far, reported with the developed frame.
-    pub trace: crate::trace::Trace,
 }
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.
@@ -61,6 +59,8 @@ pub struct RawFrame {
     pub metadata: CameraMetadata,
     /// The backend's GPU copy of `mosaic`, kept by the axial CA pass.
     pub gpu_resident: Option<crate::backend::Resident>,
+    /// The steps run on the frame so far, reported with the developed frame.
+    pub trace: crate::trace::Trace,
 }
 /// A source the camera stored already demosaiced (Canon sRAW/mRAW and
 /// LinearRaw DNG): one linear camera-RGB triple per pixel.
@@ -75,6 +75,8 @@ pub struct RgbFrame {
     /// Largest decoded white level, in sensor code values.
     pub white_level: f32,
     pub metadata: CameraMetadata,
+    /// The steps run on the frame so far, reported with the developed frame.
+    pub trace: crate::trace::Trace,
 }
 #[derive(Clone)]
 pub enum Decoded {
@@ -97,8 +99,8 @@ impl Decoded {
     /// The steps run on the frame so far.
     pub fn trace_mut(&mut self) -> &mut crate::trace::Trace {
         match self {
-            Self::Cfa(frame) => &mut frame.metadata.trace,
-            Self::Rgb(frame) => &mut frame.metadata.trace,
+            Self::Cfa(frame) => &mut frame.trace,
+            Self::Rgb(frame) => &mut frame.trace,
         }
     }
 }
@@ -370,6 +372,7 @@ impl Sensor<'_> {
             lateral_ca: None,
             metadata,
             gpu_resident: None,
+            trace: Default::default(),
         })
     }
 }
@@ -487,6 +490,7 @@ fn decode_rgb(
         applied_orientation: applied,
         white_level,
         metadata,
+        trace: Default::default(),
     })
 }
 /// Sensor size with the active area and default crop, in pixels.

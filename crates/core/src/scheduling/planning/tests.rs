@@ -717,6 +717,7 @@ fn rgb_frame(size: Size, clipped: usize) -> crate::raw::RgbFrame {
         applied_orientation: Orientation(1),
         white_level: 65535.,
         metadata: Default::default(),
+        trace: Default::default(),
     }
 }
 

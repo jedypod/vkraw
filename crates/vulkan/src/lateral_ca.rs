@@ -972,6 +972,7 @@ mod tests {
             lateral_ca: None,
             metadata: Default::default(),
             gpu_resident: None,
+            trace: Default::default(),
         }
     }
 

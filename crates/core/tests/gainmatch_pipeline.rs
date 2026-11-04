@@ -25,6 +25,7 @@ fn frame_with(size: Size, value: f32, pattern: CfaPattern) -> RawFrame {
         lateral_ca: None,
         metadata: CameraMetadata::default(),
         gpu_resident: None,
+        trace: Default::default(),
     }
 }
 

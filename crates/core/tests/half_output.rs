@@ -93,6 +93,7 @@ fn frame(size: Size) -> RawFrame {
         lateral_ca: None,
         metadata: CameraMetadata::default(),
         gpu_resident: None,
+        trace: Default::default(),
     }
 }
 

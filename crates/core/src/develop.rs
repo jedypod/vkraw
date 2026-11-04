@@ -354,7 +354,7 @@ pub(crate) fn prepare_sensor(
                 Some(pool) => pool.install(filter),
                 None => filter(),
             }?;
-            frame.metadata.trace.cpu("hot pixels", start.elapsed());
+            frame.trace.cpu("hot pixels", start.elapsed());
         }
     }
     if let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) {
@@ -374,10 +374,7 @@ pub(crate) fn prepare_sensor(
             Some(pool) => pool.install(measure),
             None => measure(),
         }?;
-        frame
-            .metadata
-            .trace
-            .cpu("lateral CA measure", start.elapsed());
+        frame.trace.cpu("lateral CA measure", start.elapsed());
     }
     Ok(())
 }
@@ -437,7 +434,7 @@ fn correct_cfa(
             let start = Instant::now();
             frame.mosaic.plane =
                 crate::lateral_ca::mosaic::warp(&frame.mosaic, area, &solve, clip)?;
-            frame.metadata.trace.cpu("lateral CA warp", start.elapsed());
+            frame.trace.cpu("lateral CA warp", start.elapsed());
         }
     }
     // The demosaic then builds red and blue detail from green on corrected
@@ -459,10 +456,7 @@ fn correct_cfa(
                 None,
             ),
         };
-        frame
-            .metadata
-            .trace
-            .push("axial CA", route, start.elapsed());
+        frame.trace.push("axial CA", route, start.elapsed());
     }
     highlights.time += start.elapsed();
     Ok(())
@@ -555,7 +549,7 @@ pub(crate) fn prepare_highlights(
     };
     let time = if analysis.is_some() {
         let time = start.elapsed();
-        frame.metadata.trace.cpu("clip estimate", time);
+        frame.trace.cpu("clip estimate", time);
         time
     } else {
         Duration::ZERO
@@ -678,11 +672,7 @@ fn apply_cfa(
     gains: [f32; 3],
     backend: &dyn ComputeBackend,
 ) -> Result<Option<Vec<(String, String)>>> {
-    let (image, area, trace) = (
-        &mut frame.mosaic,
-        frame.active_area,
-        &mut frame.metadata.trace,
-    );
+    let (image, area, trace) = (&mut frame.mosaic, frame.active_area, &mut frame.trace);
     let start = Instant::now();
     let solves = highlight::Solver::new(backend);
     let apply = |image: &mut CfaImage<Linear>, trace: &mut Trace, start: Instant| {
@@ -759,7 +749,6 @@ pub(crate) fn solve_highlights(
     )?;
     if repair.is_some() {
         frame
-            .metadata
             .trace
             .push("highlight solve", solves.route(), start.elapsed());
     }
@@ -795,7 +784,7 @@ pub(crate) fn finish_highlights(
         &solved.repair,
     )?;
     let finish = start.elapsed();
-    frame.metadata.trace.cpu("highlight finish", finish);
+    frame.trace.cpu("highlight finish", finish);
     let time = finish + solved.time;
     if options.crop != CropMode::Full {
         mirror_outside(frame);
@@ -855,7 +844,7 @@ pub(crate) fn develop_reconstructed(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let bayer_highlights = cfa_highlights.is_some();
-    let mut trace = std::mem::take(&mut frame.metadata.trace);
+    let mut trace = std::mem::take(&mut frame.trace);
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
     let downsample = options.algorithm.descriptor().downsample;
@@ -1423,7 +1412,7 @@ fn develop_cfa(
         color_time: Duration::ZERO,
         highlight_time: clip_scale.is_some().then_some(highlights.time),
         warnings: frame.metadata.warnings,
-        trace: frame.metadata.trace,
+        trace: frame.trace,
     })
 }
 /// Develop a source the camera stored already demosaiced. Demosaic and
@@ -1461,7 +1450,7 @@ pub(crate) fn prepare_rgb(frame: &mut RgbFrame, options: &DevelopOptions) -> Res
             frame.white_level.recip(),
         )?
         .map(|p| p.map(|p| p.level));
-        frame.metadata.trace.cpu("clip estimate", start.elapsed());
+        frame.trace.cpu("clip estimate", start.elapsed());
         clipping
     } else {
         [None; 3]
@@ -1570,11 +1559,11 @@ pub(crate) fn develop_rgb_prepared(
             &settings,
         )?
         .into_domain();
-        frame.metadata.trace.cpu("axial CA", start.elapsed());
+        frame.trace.cpu("axial CA", start.elapsed());
     }
     let colour = Instant::now();
     crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;
-    frame.metadata.trace.cpu("colour", colour.elapsed());
+    frame.trace.cpu("colour", colour.elapsed());
     let color_time = start.elapsed();
     let mut metadata = frame.metadata.exif;
     if let Some(native) = &native {
@@ -1638,7 +1627,7 @@ pub(crate) fn develop_rgb_prepared(
         color_time,
         highlight_time: Some(highlight_time),
         warnings,
-        trace: frame.metadata.trace,
+        trace: frame.trace,
     })
 }
 
@@ -1661,7 +1650,6 @@ fn rgb_highlights(
     let applied = method.apply_rgb(&mut frame.rgb, frame.active_area, clipping, gains, &solves)?;
     if applied.is_some() {
         frame
-            .metadata
             .trace
             .push("highlights", solves.route(), start.elapsed());
     }
@@ -2034,6 +2022,7 @@ mod tests {
             lateral_ca: None,
             metadata: Default::default(),
             gpu_resident: None,
+            trace: Default::default(),
         };
         let options = DevelopOptions {
             white_balance: WhiteBalance::None,
@@ -2165,6 +2154,7 @@ mod tests {
             lateral_ca: None,
             metadata: Default::default(),
             gpu_resident: None,
+            trace: Default::default(),
         };
         let outside = size.pixels() - inset.width * inset.height;
         for (method, active, crop) in [
@@ -2224,6 +2214,7 @@ mod tests {
             lateral_ca: None,
             metadata: Default::default(),
             gpu_resident: None,
+            trace: Default::default(),
         };
         let solve = crate::lateral_ca::Solve::from_numbers(&[
             -2e-3, 1e-3, 0., 1e-3, 0., 2e-3, 0., -1e-3, 0., 1e-3,

@@ -1350,7 +1350,7 @@ fn develop_host(
         if let Some(keep) = keep {
             let resume = Resume::Demosaiced(kept_stage.clone(), rgb.clone());
             let mut frame = kept_frame.clone();
-            frame.metadata.trace = trace.clone();
+            frame.trace = trace.clone();
             keep.store(budget, Boundary::Demosaiced, frame, resume);
         }
     };

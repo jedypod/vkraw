@@ -20,6 +20,7 @@ fn frame() -> RgbFrame {
         applied_orientation: Orientation(6),
         white_level: 1.,
         metadata: CameraMetadata::default(),
+        trace: Default::default(),
     }
 }
 
@@ -82,6 +83,7 @@ fn clipped(clip: [f32; 3]) -> RgbFrame {
         applied_orientation: Orientation(1),
         white_level: 65535.,
         metadata: CameraMetadata::default(),
+        trace: Default::default(),
     }
 }
 
