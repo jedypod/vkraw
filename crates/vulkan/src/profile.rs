@@ -151,13 +151,28 @@ impl Timestamps {
         self.mapped = Some(rx);
     }
     /// The timestamps, once the map [`Self::map`] asked for completes, after
-    /// the submission that resolved them; unmaps the readback buffer.
-    pub fn read(&mut self, backend: &crate::VulkanBackend) -> anyhow::Result<Ticks> {
+    /// the submission that resolved them; unmaps the readback buffer. A
+    /// failed or late map is the timing's alone, never the call's: it warns
+    /// and returns None, and the call's results stand.
+    pub fn read(&mut self, backend: &crate::VulkanBackend) -> Option<Ticks> {
+        self.try_read(backend)
+            .inspect_err(|error| eprintln!("warning: GPU timing lost ({error:#})"))
+            .ok()
+    }
+    fn try_read(&mut self, backend: &crate::VulkanBackend) -> anyhow::Result<Ticks> {
         use anyhow::Context;
         let mapped = self
             .mapped
             .take()
             .context("GPU timestamps were not mapped")?;
+        #[cfg(test)]
+        if backend
+            .hooks
+            .timestamps_fail
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            anyhow::bail!("injected timestamp failure");
+        }
         mapped
             .recv_timeout(std::time::Duration::from_secs(1))
             .context("GPU timestamp map timeout")??;

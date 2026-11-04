@@ -576,8 +576,8 @@ impl super::VulkanBackend {
         })?;
         rx.recv_timeout(Duration::from_secs(1))
             .context("Laplacian download timeout")??;
-        if let Some(timestamps) = &mut frame.timestamps {
-            frame.profile.gpu_execution_ms = Some(timestamps.read(self)?.span(0, 1));
+        if let Some(ticks) = frame.timestamps.as_mut().and_then(|t| t.read(self)) {
+            frame.profile.gpu_execution_ms = Some(ticks.span(0, 1));
         }
         let copying = std::time::Instant::now();
         frame.profile.mapping_wait_ms += (copying - waiting).as_secs_f64() * 1000.;

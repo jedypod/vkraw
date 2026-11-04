@@ -1089,13 +1089,12 @@ impl Readback {
         })?;
         rx.recv_timeout(Duration::from_secs(1))??;
         frame.profile.mapping_wait_ms = mapping.elapsed().as_secs_f64() * 1000.;
-        if let Some(timestamps) = &mut frame.timestamps {
-            let ticks = timestamps.read(backend)?;
+        if let Some(ticks) = frame.timestamps.as_mut().and_then(|t| t.read(backend)) {
             frame.profile.gpu_execution_ms = Some(ticks.span(0, 1));
             for (i, stage) in frame.profile.stages.iter_mut().enumerate() {
                 stage.gpu_ms = Some(ticks.span(4 + 2 * i, 5 + 2 * i));
             }
-            if timestamps.inside_encoders {
+            if frame.timestamps.as_ref().is_some_and(|t| t.inside_encoders) {
                 frame.profile.gpu_copies_ms = Some(ticks.span(2, 3));
             }
         }

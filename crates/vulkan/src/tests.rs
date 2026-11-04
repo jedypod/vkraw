@@ -1174,6 +1174,8 @@ pub(crate) struct Hooks {
     asking: Mutex<Option<Hook>>,
     /// Timestamp query sets created.
     pub(crate) query_sets: AtomicUsize,
+    /// Every timestamp read fails, as a failed or timed-out map would.
+    pub(crate) timestamps_fail: AtomicBool,
 }
 impl Hooks {
     /// Called by [`VulkanBackend::lock_state`] before it waits for the lock.
@@ -2194,4 +2196,48 @@ fn a_frame_reports_its_own_lock_wait() {
     let alone = trace_of(trace_frame(), &options, &auto);
     assert!(lock_wait(&waited) >= held, "{waited:#?}");
     assert!(lock_wait(&alone) < held, "{alone:#?}");
+}
+/// A failure of the timing alone is not the frame's or the GPU's: the
+/// frame's GPU steps keep their results without an execution time, and the
+/// GPU stays enabled.
+#[test]
+fn a_failed_timestamp_read_leaves_the_frame_untimed() {
+    let Some(gpu) = test_gpu() else { return };
+    if !gpu
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        return;
+    }
+    gpu.hooks.timestamps_fail.store(true, Ordering::Relaxed);
+    let frame = vkraw_core::raw::RawFrame {
+        mosaic: CfaImage::new(
+            Plane::from_fn(Size::new(241, 233).unwrap(), |x, y| {
+                let (dx, dy) = (x as f32 - 120., y as f32 - 116.);
+                let level = 1.4 - (dx * dx + dy * dy).sqrt() / 60.;
+                level.clamp(0.05, 1.) * (0.6 + 0.4 * ((x + y) % 2) as f32)
+            }),
+            BayerPattern::Grbg,
+        )
+        .unwrap(),
+        ..trace_frame()
+    };
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        axial_ca: Some(vkraw_core::axial_ca::Settings::default()),
+        gpu_timing: true,
+        ..Default::default()
+    };
+    let auto = auto(gpu);
+    let trace = trace_of(frame, &options, &auto);
+    let steps = gpu_steps(&trace);
+    let names: Vec<_> = steps.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        ["axial CA", "highlight solve", "demosaic + colour"],
+        "{trace:#?}"
+    );
+    assert!(steps.iter().all(|(_, d)| d.execution.is_none()));
+    assert_eq!(auto.name(), "gpu");
 }

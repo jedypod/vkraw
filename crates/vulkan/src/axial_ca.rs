@@ -964,8 +964,7 @@ impl super::VulkanBackend {
             timestamps.map();
         }
         let samples = self.read_axial_ca(&pool.download, bytes, submission, frame)?;
-        if let Some(timestamps) = &mut frame.timestamps {
-            let ticks = timestamps.read(self)?;
+        if let Some(ticks) = frame.timestamps.as_mut().and_then(|t| t.read(self)) {
             let passes = (0..stamps as usize / 2).map(|pass| ticks.span(2 * pass, 2 * pass + 1));
             frame.profile.gpu_execution_ms = Some(passes.sum());
         }
