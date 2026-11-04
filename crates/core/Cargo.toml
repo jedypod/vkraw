@@ -18,8 +18,10 @@ sysinfo.workspace = true
 oxideav-core.workspace = true
 oxideav-prores.workspace = true
 mlvio.workspace = true
+proresraw_rs.workspace = true
 
 [dev-dependencies]
+proresraw_rs = { workspace = true, features = ["testgen"] }
 peak_alloc.workspace = true
 mimalloc.workspace = true
 
