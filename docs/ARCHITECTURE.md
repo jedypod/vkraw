@@ -499,6 +499,33 @@ flowchart TD
   are around one part in a million of the pixel value, far below anything
   visible.
 
+### The processing trace
+
+Every developed frame carries a trace (`vkraw_core::trace`): each step that
+ran (decode, hot pixels, lateral CA measure and warp, clip estimate, axial CA,
+the highlight method's solve and finish, demosaic, colour, encode), where it
+ran (GPU, GPU tiles, CPU, or cached) and its wall time. A step that did not
+run is absent. The trace travels with the frame as its warnings do, through
+`DevelopedFrame`, `scheduling::Timings` and the app's `FrameTimings`; it is
+never kept on the shared backend, because frames overlap on the GPU.
+`vkraw --trace` prints it per frame.
+
+- The backend methods that may run on the GPU or fall back from it
+  (`try_axial_ca_mosaic`, `solve_laplacian`, the `try_develop*` family,
+  `try_demosaic_with_transfer`, `demosaic_routed`) report where they ran in a
+  `Route` out-parameter the caller passes, starting from the CPU. The
+  automatic backend's fallback puts its printed reason (out of memory,
+  declined for this frame, GPU disabled) in the route's note; tiles after a
+  whole frame ran out of memory say so too.
+- A highlight method calls the backend from inside its own stage, so the
+  develop hands it a frame-scoped wrapper that joins the routes of its
+  Laplacian solves into the highlight step.
+- The GPU's fused route is one step, "demosaic + colour". A lateral CA warp
+  it applies inside that submit is recorded at zero time, "in the demosaic".
+- A preview resumed from a cached boundary keeps the cached frame's steps,
+  marked cached with the time they took then; cached steps leave the sum,
+  which stays within the frame's total.
+
 ---
 
 ## Memory: budgets and admission

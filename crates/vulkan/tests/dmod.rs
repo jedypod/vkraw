@@ -55,7 +55,12 @@ fn dmod_device_parity_settings_post_filter_tiling_and_half_output() {
                         curve,
                     );
                     let actual = gpu
-                        .try_demosaic_with_transfer(algorithm, &input, curve)
+                        .try_demosaic_with_transfer(
+                            algorithm,
+                            &input,
+                            curve,
+                            &mut Default::default(),
+                        )
                         .unwrap()
                         .unwrap();
                     actual.ensure_finite().unwrap();
@@ -132,7 +137,12 @@ fn dmod_device_parity_settings_post_filter_tiling_and_half_output() {
                             gpu.working_bytes(size, algorithm).unwrap(),
                         );
                         let tiled = tiled
-                            .try_demosaic_with_transfer(algorithm, &input, curve)
+                            .try_demosaic_with_transfer(
+                                algorithm,
+                                &input,
+                                curve,
+                                &mut Default::default(),
+                            )
                             .unwrap()
                             .unwrap();
                         for (a, b) in actual

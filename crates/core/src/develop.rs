@@ -10,16 +10,18 @@ use crate::{
     encoding::{ExrSampleType, Metadata},
     highlight,
     image::{
-        BayerPattern, CfaKind, CfaPattern, HalfRgbImage, Interpolation, Linear, OrientOptions,
-        Orientation, Plane, Rect, RgbImage, Size,
+        BayerPattern, CfaImage, CfaKind, CfaPattern, HalfRgbImage, Interpolation, Linear,
+        OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
     },
     raw::{RawFrame, RgbFrame},
+    trace::{Route, Trace},
     transfer::{self, DemosaicTransfer},
 };
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::{
     borrow::Cow,
+    cell::Cell,
     time::{Duration, Instant},
 };
 
@@ -284,6 +286,8 @@ pub struct DevelopedFrame {
     pub highlight_time: Option<Duration>,
     /// Stages this frame could not run as requested.
     pub warnings: Vec<String>,
+    /// The steps the frame ran ([`crate::trace`]).
+    pub trace: Trace,
 }
 pub fn develop(
     frame: RawFrame,
@@ -303,7 +307,7 @@ pub fn develop_for_output(
     sample_type: ExrSampleType,
 ) -> Result<DevelopedFrame> {
     prepare_sensor(&mut frame, options, None)?;
-    let highlights = prepare_highlights(&frame, options)?;
+    let highlights = prepare_highlights(&mut frame, options)?;
     develop_prepared(frame, options, backend, sample_type, highlights)
 }
 
@@ -344,16 +348,19 @@ pub(crate) fn prepare_sensor(
                 CropMode::Full => Rect::full(frame.mosaic.size()),
                 CropMode::ActiveArea | CropMode::Default => frame.active_area,
             };
+            let start = Instant::now();
             let filter = || crate::hot_pixels::filter(&frame.mosaic, area, settings);
             frame.mosaic.plane = match cpu_pool {
                 Some(pool) => pool.install(filter),
                 None => filter(),
             }?;
+            frame.metadata.trace.cpu("hot pixels", start.elapsed());
         }
     }
     if let Some(settings) = options.lateral_ca_on_mosaic(frame.mosaic.pattern.kind()) {
         // The whole active area, so the model is centred on the sensor and
         // a crop takes a subset of one correction.
+        let start = Instant::now();
         let measure = || {
             crate::lateral_ca::mosaic::resolve(
                 &frame.mosaic,
@@ -367,6 +374,10 @@ pub(crate) fn prepare_sensor(
             Some(pool) => pool.install(measure),
             None => measure(),
         }?;
+        frame
+            .metadata
+            .trace
+            .cpu("lateral CA measure", start.elapsed());
     }
     Ok(())
 }
@@ -423,8 +434,10 @@ fn correct_cfa(
                 mirrored: options.crop != CropMode::Full,
             });
         } else {
+            let start = Instant::now();
             frame.mosaic.plane =
                 crate::lateral_ca::mosaic::warp(&frame.mosaic, area, &solve, clip)?;
+            frame.metadata.trace.cpu("lateral CA warp", start.elapsed());
         }
     }
     // The demosaic then builds red and blue detail from green on corrected
@@ -432,14 +445,24 @@ fn correct_cfa(
     if let (Some(settings), CfaKind::Bayer) = (options.axial_ca, kind) {
         // The backend's GPU takes the pass when it can, and may keep the
         // corrected mosaic; the host does not otherwise.
-        (frame.mosaic.plane, frame.gpu_resident) =
-            match backend.try_axial_ca_mosaic(&frame.mosaic, highlights.clipping, &settings)? {
-                Some(corrected) => corrected,
-                None => (
-                    crate::axial_ca::correct_mosaic(&frame.mosaic, highlights.clipping, &settings)?,
-                    None,
-                ),
-            };
+        let start = Instant::now();
+        let mut route = Route::default();
+        (frame.mosaic.plane, frame.gpu_resident) = match backend.try_axial_ca_mosaic(
+            &frame.mosaic,
+            highlights.clipping,
+            &settings,
+            &mut route,
+        )? {
+            Some(corrected) => corrected,
+            None => (
+                crate::axial_ca::correct_mosaic(&frame.mosaic, highlights.clipping, &settings)?,
+                None,
+            ),
+        };
+        frame
+            .metadata
+            .trace
+            .push("axial CA", route, start.elapsed());
     }
     highlights.time += start.elapsed();
     Ok(())
@@ -511,7 +534,7 @@ impl PreparedHighlights {
 }
 
 pub(crate) fn prepare_highlights(
-    frame: &RawFrame,
+    frame: &mut RawFrame,
     options: &DevelopOptions,
 ) -> Result<PreparedHighlights> {
     let options = options.for_cfa(frame.mosaic.pattern.kind())?;
@@ -530,13 +553,16 @@ pub(crate) fn prepare_highlights(
     } else {
         None
     };
+    let time = if analysis.is_some() {
+        let time = start.elapsed();
+        frame.metadata.trace.cpu("clip estimate", time);
+        time
+    } else {
+        Duration::ZERO
+    };
     Ok(PreparedHighlights {
         clipping: analysis.map_or(frame.clipping, |a| a.levels),
-        time: if analysis.is_some() {
-            start.elapsed()
-        } else {
-            Duration::ZERO
-        },
+        time,
         analysis,
         corrected: false,
         mosaic_lateral_ca: None,
@@ -652,25 +678,40 @@ fn apply_cfa(
     gains: [f32; 3],
     backend: &dyn ComputeBackend,
 ) -> Result<Option<Vec<(String, String)>>> {
-    let (image, area) = (&mut frame.mosaic, frame.active_area);
-    let Some(resident) = &mut frame.gpu_resident else {
-        return options
+    let (image, area, trace) = (
+        &mut frame.mosaic,
+        frame.active_area,
+        &mut frame.metadata.trace,
+    );
+    let start = Instant::now();
+    let solves = Solves::new(backend);
+    let apply = |image: &mut CfaImage<Linear>, trace: &mut Trace, start: Instant| {
+        let metadata = options
             .highlight
-            .apply_cfa(image, area, clipping, gains, backend);
+            .apply_cfa(image, area, clipping, gains, &solves)?;
+        // None: the method has no CFA stage and wrote nothing.
+        if metadata.is_some() {
+            trace.push("highlights", solves.route(), start.elapsed());
+        }
+        Ok::<_, anyhow::Error>(metadata)
+    };
+    let Some(resident) = &mut frame.gpu_resident else {
+        return apply(image, trace, start);
     };
     if let Some(repair) = options
         .highlight
-        .solve_cfa(image, area, clipping, backend)?
+        .solve_cfa(image, area, clipping, &solves)?
     {
+        trace.push("highlight solve", solves.route(), start.elapsed());
         resident.record(repair.sites().iter().map(|&(site, _)| site));
-        return options
+        let start = Instant::now();
+        let metadata = options
             .highlight
-            .finish_cfa(image, area, clipping, gains, &repair);
+            .finish_cfa(image, area, clipping, gains, &repair)?;
+        trace.cpu("highlight finish", start.elapsed());
+        return Ok(metadata);
     }
-    let metadata = options
-        .highlight
-        .apply_cfa(image, area, clipping, gains, backend)?;
-    // None: the method has no CFA stage and wrote nothing.
+    let metadata = apply(image, trace, start)?;
     if metadata.is_some() {
         resident.bump();
     }
@@ -709,12 +750,19 @@ pub(crate) fn solve_highlights(
         frame.crop,
     )?;
     let start = Instant::now();
+    let solves = Solves::new(backend);
     let repair = options.highlight.solve_cfa(
         &mut frame.mosaic,
         frame.active_area,
         highlights.clipping,
-        backend,
+        &solves,
     )?;
+    if repair.is_some() {
+        frame
+            .metadata
+            .trace
+            .push("highlight solve", solves.route(), start.elapsed());
+    }
     if let (Some(repair), Some(resident)) = (&repair, &mut frame.gpu_resident) {
         // The solve and its finish write only the repaired sites.
         resident.record(repair.sites().iter().map(|&(site, _)| site));
@@ -746,7 +794,9 @@ pub(crate) fn finish_highlights(
         color.gains,
         &solved.repair,
     )?;
-    let time = start.elapsed() + solved.time;
+    let finish = start.elapsed();
+    frame.metadata.trace.cpu("highlight finish", finish);
+    let time = finish + solved.time;
     if options.crop != CropMode::Full {
         mirror_outside(frame);
     }
@@ -762,7 +812,8 @@ pub(crate) fn finish_highlights(
 /// keep the one it computes.
 pub(crate) enum HostDemosaic<'a> {
     Resume(RgbImage<Interpolation>),
-    Keep(&'a dyn Fn(&RgbImage<Interpolation>)),
+    /// Keep the interpolation, with the frame's trace up to it.
+    Keep(&'a dyn Fn(&RgbImage<Interpolation>, &Trace)),
 }
 
 /// Demosaic and colour, or the CFA export, of a frame whose highlight stage
@@ -804,6 +855,7 @@ pub(crate) fn develop_reconstructed(
     let gains = color.gains;
     let matrix = color.camera_to_output;
     let bayer_highlights = cfa_highlights.is_some();
+    let mut trace = std::mem::take(&mut frame.metadata.trace);
     let start = Instant::now();
     let pixel_color = crate::color::processing::PixelColor::new(gains, matrix);
     let downsample = options.algorithm.descriptor().downsample;
@@ -847,13 +899,43 @@ pub(crate) fn develop_reconstructed(
     // the lateral correction when that is on too. It runs on the host.
     let axial = options.axial_ca.filter(|_| kind == CfaKind::XTrans);
     let clipping = frame.clipping;
+    // The host corrections' times, for their own steps.
+    let (lateral_time, axial_time) = (Cell::new(None), Cell::new(None));
     let corrected = |rgb: RgbImage<Interpolation>| -> Result<RgbImage<Interpolation>> {
+        let start = Instant::now();
         let rgb = lateral_ca(rgb)?;
+        if correction.is_some() {
+            lateral_time.set(Some(start.elapsed()));
+        }
         match axial {
             Some(settings) => {
-                crate::axial_ca::correct(rgb, options.transfer(), Some(clipping), &settings)
+                let start = Instant::now();
+                let rgb =
+                    crate::axial_ca::correct(rgb, options.transfer(), Some(clipping), &settings)?;
+                axial_time.set(Some(start.elapsed()));
+                Ok(rgb)
             }
             None => Ok(rgb),
+        }
+    };
+    // The host route's steps after `demosaic`, which took `time` with them.
+    let host_steps = |trace: &mut Trace, demosaic: Option<Route>, time: Duration| {
+        let lateral = lateral_time.get();
+        let axial = axial_time.get();
+        let own = time
+            .saturating_sub(lateral.unwrap_or_default())
+            .saturating_sub(axial.unwrap_or_default());
+        match demosaic {
+            Some(route) => trace.push("demosaic", route, own),
+            // A resumed interpolation runs only its post-filter here.
+            None if options.algorithm.post_filter().is_some() => trace.cpu("post-filter", own),
+            None => {}
+        }
+        if let Some(time) = lateral {
+            trace.cpu("lateral CA", time);
+        }
+        if let Some(time) = axial {
+            trace.cpu("axial CA", time);
         }
     };
     // The post-filter, with the CA corrections between its lowpass and its
@@ -879,24 +961,38 @@ pub(crate) fn develop_reconstructed(
     // Colour is a fixed epilogue of develop: the backend applies white
     // balance and gamut (and binary16 rounding for half output) in its
     // readback, or per tile.
+    // Where the fused route ran, or why it did not; a lateral warp of the
+    // mosaic it declined runs on the host for `warp_time`.
+    let mut fused = Route::default();
+    let mut warp_time = Duration::ZERO;
     let (pixels, demosaic_time, color_time) = if let Some(HostDemosaic::Resume(rgb)) = host {
         let encoded_rgb = filtered(rgb)?;
         let demosaic_time = start.elapsed();
+        host_steps(&mut trace, None, demosaic_time);
         let start = Instant::now();
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
-        (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
+        let color_time = start.elapsed();
+        trace.cpu("colour", color_time);
+        (DevelopedPixels::Rgb(rgb), demosaic_time, color_time)
     } else if let Some(developed) = match (&correction, &mosaic_lateral_ca) {
         // The X-Trans axial pass runs on the host, between the demosaic and
         // the sharpen term, so the frame keeps off the device's fused route.
         _ if axial.is_some() => None,
-        (Some(correction), _) => backend.try_develop_lateral_ca(
-            options.algorithm.as_ref(),
-            &frame.mosaic,
-            options.transfer(),
-            &pixel_color,
-            sample_type,
-            correction.clone(),
-        )?,
+        (Some(correction), _) => {
+            let developed = backend.try_develop_lateral_ca(
+                options.algorithm.as_ref(),
+                &frame.mosaic,
+                options.transfer(),
+                &pixel_color,
+                sample_type,
+                correction.clone(),
+                &mut fused,
+            )?;
+            if developed.is_some() {
+                trace.push("lateral CA", in_the_demosaic(&fused), Duration::ZERO);
+            }
+            developed
+        }
         (None, Some(mosaic)) => match backend.try_develop_mosaic_lateral_ca(
             options.algorithm.as_ref(),
             &frame.mosaic,
@@ -904,21 +1000,30 @@ pub(crate) fn develop_reconstructed(
             &pixel_color,
             sample_type,
             mosaic,
+            &mut fused,
         )? {
-            Some(developed) => Some(developed),
+            Some(developed) => {
+                trace.push("lateral CA warp", in_the_demosaic(&fused), Duration::ZERO);
+                Some(developed)
+            }
             // Declined after all (out of device memory, or the device was
             // lost): correct here, then take the ordinary routes.
             None => {
+                let start = Instant::now();
                 mosaic.apply(&mut frame.mosaic)?;
                 if let Some(resident) = &mut frame.gpu_resident {
                     resident.bump();
                 }
-                backend.try_develop(
+                warp_time = start.elapsed();
+                trace.push("lateral CA warp", std::mem::take(&mut fused), warp_time);
+                backend.try_develop_resident(
                     options.algorithm.as_ref(),
                     &frame.mosaic,
                     options.transfer(),
                     &pixel_color,
                     sample_type,
+                    None,
+                    &mut fused,
                 )?
             }
         },
@@ -929,40 +1034,61 @@ pub(crate) fn develop_reconstructed(
             &pixel_color,
             sample_type,
             frame.gpu_resident.as_ref(),
+            &mut fused,
         )?,
     } {
         drop(frame.mosaic);
         // Colour is part of the readback or each tile; it has no separate time.
+        let demosaic_time = start.elapsed();
+        trace.push(
+            "demosaic + colour",
+            fused,
+            demosaic_time.saturating_sub(warp_time),
+        );
         (
             match developed {
                 Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
                 Developed::Half(half) => DevelopedPixels::RgbHalf(half),
             },
-            start.elapsed(),
+            demosaic_time,
             Duration::ZERO,
         )
     } else {
         let encoded = transfer::encode_bayer(frame.mosaic, options.transfer());
+        let mut route = Route::default();
         let encoded_rgb = match host {
             Some(HostDemosaic::Keep(keep)) if backend.name() == "cpu" => {
                 let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
-                let rgb = backend.demosaic(unfiltered.as_ref(), &encoded)?;
-                keep(&rgb);
+                let rgb = backend.demosaic_routed(unfiltered.as_ref(), &encoded, &mut route)?;
+                let mut kept = trace.clone();
+                kept.push(
+                    "demosaic",
+                    route.clone().after(fused.clone()),
+                    start.elapsed().saturating_sub(warp_time),
+                );
+                keep(&rgb, &kept);
                 filtered(rgb)?
             }
             _ if correction.is_some() || axial.is_some() => {
                 let unfiltered = options.algorithm.unfiltered().unwrap_or(&options.algorithm);
-                filtered(backend.demosaic(unfiltered.as_ref(), &encoded)?)?
+                filtered(backend.demosaic_routed(unfiltered.as_ref(), &encoded, &mut route)?)?
             }
-            _ => backend.demosaic(options.algorithm.as_ref(), &encoded)?,
+            _ => backend.demosaic_routed(options.algorithm.as_ref(), &encoded, &mut route)?,
         };
         drop(encoded);
         let demosaic_time = start.elapsed();
+        host_steps(
+            &mut trace,
+            Some(route.after(fused)),
+            demosaic_time.saturating_sub(warp_time),
+        );
         // On the host, colour starts from the transfer-encoded RGB: the
         // inverse transfer joins the colour traversal.
         let start = Instant::now();
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
-        (DevelopedPixels::Rgb(rgb), demosaic_time, start.elapsed())
+        let color_time = start.elapsed();
+        trace.cpu("colour", color_time);
+        (DevelopedPixels::Rgb(rgb), demosaic_time, color_time)
     };
     let mut metadata = frame.metadata.exif;
     let mut warnings = frame.metadata.warnings;
@@ -1096,7 +1222,16 @@ pub(crate) fn develop_reconstructed(
         highlight_time: (bayer_highlights || highlights.analysis.is_some())
             .then_some(bayer_highlight_time),
         warnings,
+        trace,
     })
+}
+/// A correction the GPU applied inside its demosaic submit: its time is the
+/// demosaic's.
+fn in_the_demosaic(fused: &Route) -> Route {
+    Route {
+        ran: fused.ran,
+        note: Some("in the demosaic".into()),
+    }
 }
 /// Export the linear mosaic in a CFA mode: no demosaic or highlight
 /// reconstruction, only the mode's colour stages and clip normalization.
@@ -1288,6 +1423,7 @@ fn develop_cfa(
         color_time: Duration::ZERO,
         highlight_time: clip_scale.is_some().then_some(highlights.time),
         warnings: frame.metadata.warnings,
+        trace: frame.metadata.trace,
     })
 }
 /// Develop a source the camera stored already demosaiced. Demosaic and
@@ -1295,11 +1431,11 @@ fn develop_cfa(
 /// orientation apply as usual. A CFA mode has no mosaic to export, so its
 /// colour stages are applied to the RGB samples instead.
 pub fn develop_rgb(
-    frame: RgbFrame,
+    mut frame: RgbFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
 ) -> Result<DevelopedFrame> {
-    let prepared = prepare_rgb(&frame, options)?;
+    let prepared = prepare_rgb(&mut frame, options)?;
     develop_rgb_prepared(frame, options, backend, prepared)
 }
 
@@ -1315,16 +1451,18 @@ impl PreparedRgb {
     }
 }
 
-pub(crate) fn prepare_rgb(frame: &RgbFrame, options: &DevelopOptions) -> Result<PreparedRgb> {
+pub(crate) fn prepare_rgb(frame: &mut RgbFrame, options: &DevelopOptions) -> Result<PreparedRgb> {
     let start = Instant::now();
     // CFA modes write the samples as recorded.
     let clipping = if options.cfa.is_none() && options.highlight.uses_clipping() {
-        highlight::clipping::rgb::estimate(
+        let clipping = highlight::clipping::rgb::estimate(
             &frame.rgb,
             frame.active_area,
             frame.white_level.recip(),
         )?
-        .map(|p| p.map(|p| p.level))
+        .map(|p| p.map(|p| p.level));
+        frame.metadata.trace.cpu("clip estimate", start.elapsed());
+        clipping
     } else {
         [None; 3]
     };
@@ -1432,8 +1570,11 @@ pub(crate) fn develop_rgb_prepared(
             &settings,
         )?
         .into_domain();
+        frame.metadata.trace.cpu("axial CA", start.elapsed());
     }
+    let colour = Instant::now();
     crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;
+    frame.metadata.trace.cpu("colour", colour.elapsed());
     let color_time = start.elapsed();
     let mut metadata = frame.metadata.exif;
     if let Some(native) = &native {
@@ -1497,6 +1638,7 @@ pub(crate) fn develop_rgb_prepared(
         color_time,
         highlight_time: Some(highlight_time),
         warnings,
+        trace: frame.metadata.trace,
     })
 }
 
@@ -1514,9 +1656,16 @@ fn rgb_highlights(
     if !method.uses_clipping() {
         return Ok((method.name().into(), Vec::new()));
     }
-    let Some(mut entries) =
-        method.apply_rgb(&mut frame.rgb, frame.active_area, clipping, gains, backend)?
-    else {
+    let start = Instant::now();
+    let solves = Solves::new(backend);
+    let applied = method.apply_rgb(&mut frame.rgb, frame.active_area, clipping, gains, &solves)?;
+    if applied.is_some() {
+        frame
+            .metadata
+            .trace
+            .push("highlights", solves.route(), start.elapsed());
+    }
+    let Some(mut entries) = applied else {
         warnings.push(format!(
             "source is stored demosaiced; highlight reconstruction ({}) is disabled",
             method.name()
@@ -1725,6 +1874,237 @@ fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
     }
 }
 
+/// The backend as a highlight method sees it, which records where the
+/// method's Laplacian solves ran for this frame's highlight step: a method
+/// calls the backend from inside its own stage, so the route cannot come
+/// back through it. Frame-scoped: one per highlight call, never shared.
+struct Solves<'a> {
+    inner: &'a dyn ComputeBackend,
+    /// Every solve's route joined; None before the first.
+    route: std::sync::Mutex<Option<Route>>,
+}
+impl<'a> Solves<'a> {
+    fn new(inner: &'a dyn ComputeBackend) -> Self {
+        Self {
+            inner,
+            route: Default::default(),
+        }
+    }
+    /// Where the solves so far ran; a method without one ran on the CPU.
+    fn route(&self) -> Route {
+        self.route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default()
+    }
+}
+impl ComputeBackend for Solves<'_> {
+    fn solve_laplacian(
+        &self,
+        system: &crate::laplacian::Hierarchy,
+        budget: crate::laplacian::Budget,
+        route: &mut Route,
+    ) -> Result<Vec<f32>> {
+        let solution = self.inner.solve_laplacian(system, budget, route)?;
+        let mut joined = self
+            .route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *joined = Some(match joined.take() {
+            Some(earlier) => earlier.join(route.clone()),
+            None => route.clone(),
+        });
+        Ok(solution)
+    }
+    fn try_axial_ca_mosaic(
+        &self,
+        mosaic: &CfaImage<Linear>,
+        clipping: [f32; 3],
+        settings: &crate::axial_ca::Settings,
+        route: &mut Route,
+    ) -> Result<Option<(Plane, Option<crate::backend::Resident>)>> {
+        self.inner
+            .try_axial_ca_mosaic(mosaic, clipping, settings, route)
+    }
+    fn axial_ca_bytes(&self, size: Size, settings: &crate::axial_ca::Settings) -> Option<usize> {
+        self.inner.axial_ca_bytes(size, settings)
+    }
+    fn supports_transfer(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        curve: &dyn DemosaicTransfer,
+    ) -> bool {
+        self.inner.supports_transfer(algorithm, curve)
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        route: &mut Route,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        self.inner
+            .try_demosaic_with_transfer(algorithm, input, curve, route)
+    }
+    fn try_develop(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &crate::color::processing::PixelColor,
+        sample_type: ExrSampleType,
+    ) -> Result<Option<Developed>> {
+        self.inner
+            .try_develop(algorithm, input, curve, color, sample_type)
+    }
+    fn try_develop_resident(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &crate::color::processing::PixelColor,
+        sample_type: ExrSampleType,
+        resident: Option<&crate::backend::Resident>,
+        route: &mut Route,
+    ) -> Result<Option<Developed>> {
+        self.inner.try_develop_resident(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            resident,
+            route,
+        )
+    }
+    fn try_develop_lateral_ca(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &crate::color::processing::PixelColor,
+        sample_type: ExrSampleType,
+        correction: crate::lateral_ca::Correction,
+        route: &mut Route,
+    ) -> Result<Option<Developed>> {
+        self.inner.try_develop_lateral_ca(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            correction,
+            route,
+        )
+    }
+    fn lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        curve: &dyn DemosaicTransfer,
+    ) -> Option<usize> {
+        self.inner.lateral_ca_bytes(size, algorithm, curve)
+    }
+    fn try_develop_mosaic_lateral_ca(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        input: &CfaImage<Linear>,
+        curve: &dyn DemosaicTransfer,
+        color: &crate::color::processing::PixelColor,
+        sample_type: ExrSampleType,
+        correction: &crate::lateral_ca::mosaic::MosaicCorrection,
+        route: &mut Route,
+    ) -> Result<Option<Developed>> {
+        self.inner.try_develop_mosaic_lateral_ca(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            correction,
+            route,
+        )
+    }
+    fn mosaic_lateral_ca_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        curve: &dyn DemosaicTransfer,
+    ) -> Option<usize> {
+        self.inner.mosaic_lateral_ca_bytes(size, algorithm, curve)
+    }
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+    fn supports(&self, algorithm: &dyn crate::backend::DemosaicAlgorithm) -> bool {
+        self.inner.supports(algorithm)
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+    ) -> Result<usize> {
+        self.inner.working_bytes(size, algorithm)
+    }
+    fn transfer_working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        curve: &dyn DemosaicTransfer,
+    ) -> Result<usize> {
+        self.inner.transfer_working_bytes(size, algorithm, curve)
+    }
+    fn resources(
+        &self,
+        size: Size,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+    ) -> Result<crate::backend::ResourceEstimate> {
+        self.inner.resources(size, algorithm)
+    }
+    fn cached_workspace_bytes(&self) -> usize {
+        self.inner.cached_workspace_bytes()
+    }
+    fn develop_lanes(
+        &self,
+        size: Size,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+    ) -> usize {
+        self.inner.develop_lanes(size, algorithm)
+    }
+    fn trim_workspace(&self, limit: usize, size: Size) {
+        self.inner.trim_workspace(limit, size)
+    }
+    fn release_workspace(&self) {
+        self.inner.release_workspace()
+    }
+    fn validate_frame(
+        &self,
+        size: Size,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+    ) -> Result<()> {
+        self.inner.validate_frame(size, algorithm)
+    }
+    fn is_memory_error(&self, error: &anyhow::Error) -> bool {
+        self.inner.is_memory_error(error)
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+    ) -> Result<RgbImage<Interpolation>> {
+        self.inner.demosaic(algorithm, input)
+    }
+    fn demosaic_routed(
+        &self,
+        algorithm: &dyn crate::backend::DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+        route: &mut Route,
+    ) -> Result<RgbImage<Interpolation>> {
+        self.inner.demosaic_routed(algorithm, input, route)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1789,6 +2169,7 @@ mod tests {
             _: &crate::color::processing::PixelColor,
             _: ExrSampleType,
             _: &crate::lateral_ca::mosaic::MosaicCorrection,
+            _: &mut Route,
         ) -> Result<Option<Developed>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(None)
@@ -1832,6 +2213,7 @@ mod tests {
             _: &CfaImage<Linear>,
             _: [f32; 3],
             _: &crate::axial_ca::Settings,
+            _: &mut Route,
         ) -> Result<Option<(Plane, Option<crate::backend::Resident>)>> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(None)
@@ -1939,6 +2321,7 @@ mod tests {
             mosaic: &CfaImage<Linear>,
             clipping: [f32; 3],
             settings: &crate::axial_ca::Settings,
+            _: &mut Route,
         ) -> Result<Option<(Plane, Option<crate::backend::Resident>)>> {
             let plane = crate::axial_ca::correct_mosaic(mosaic, clipping, settings)?;
             Ok(Some((plane, Some(crate::backend::Resident::new(7)))))
@@ -1951,6 +2334,7 @@ mod tests {
             _: &crate::color::processing::PixelColor,
             _: ExrSampleType,
             resident: Option<&crate::backend::Resident>,
+            _: &mut Route,
         ) -> Result<Option<crate::backend::Developed>> {
             *self.0.lock().unwrap() = Some(resident.cloned());
             Ok(None)

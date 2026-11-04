@@ -48,7 +48,7 @@ fn dwi_device_transfer_matches_cpu_precision_and_tiled_output() {
                     let expected =
                         transfer::decode_rgb(CpuBackend.demosaic(&DWI, &encoded).unwrap(), curve);
                     let actual = gpu
-                        .try_demosaic_with_transfer(&DWI, &input, curve)
+                        .try_demosaic_with_transfer(&DWI, &input, curve, &mut Default::default())
                         .unwrap()
                         .unwrap();
                     for y in 0..h {
@@ -78,7 +78,12 @@ fn dwi_device_transfer_matches_cpu_precision_and_tiled_output() {
                             gpu.working_bytes(size, &DWI).unwrap(),
                         );
                         let tiled = limited
-                            .try_demosaic_with_transfer(&DWI, &input, curve)
+                            .try_demosaic_with_transfer(
+                                &DWI,
+                                &input,
+                                curve,
+                                &mut Default::default(),
+                            )
                             .unwrap()
                             .unwrap();
                         for (a, b) in actual
@@ -139,7 +144,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                 let expected =
                     transfer::decode_rgb(gpu.demosaic(algorithm, &encoded).unwrap(), curve);
                 let actual = gpu
-                    .try_demosaic_with_transfer(algorithm, &input, curve)
+                    .try_demosaic_with_transfer(algorithm, &input, curve, &mut Default::default())
                     .unwrap()
                     .unwrap();
                 let mut squared = 0f64;
@@ -182,7 +187,12 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                     )
                     .unwrap();
                     let full = gpu
-                        .try_demosaic_with_transfer(algorithm, &input, curve)
+                        .try_demosaic_with_transfer(
+                            algorithm,
+                            &input,
+                            curve,
+                            &mut Default::default(),
+                        )
                         .unwrap()
                         .unwrap();
                     let layout = vkraw_core::tiling::TileLayout::new(
@@ -194,7 +204,12 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
                     let tiled = layout
                         .render(&input, |tile| {
                             Ok(gpu
-                                .try_demosaic_with_transfer(algorithm, tile, curve)?
+                                .try_demosaic_with_transfer(
+                                    algorithm,
+                                    tile,
+                                    curve,
+                                    &mut Default::default(),
+                                )?
                                 .unwrap())
                         })
                         .unwrap();
@@ -215,7 +230,7 @@ fn device_transfer_wraps_every_algorithm_and_preserves_custom_curve_fallback() {
             }
             assert!(!gpu.supports_transfer(algorithm, &Custom));
             assert!(
-                gpu.try_demosaic_with_transfer(algorithm, &input, &Custom)
+                gpu.try_demosaic_with_transfer(algorithm, &input, &Custom, &mut Default::default())
                     .unwrap()
                     .is_none()
             );

@@ -253,6 +253,7 @@ mod tests {
             color_time: Duration::ZERO,
             highlight_time: None,
             warnings: Vec::new(),
+            trace: Default::default(),
         }
     }
     fn rgb(size: Size) -> RgbImage<vkraw_core::image::Linear> {

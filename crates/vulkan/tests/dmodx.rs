@@ -83,7 +83,7 @@ fn dmodx_device_parity_phases_transfers_and_tiling() {
                     transfer::decode_rgb(CpuBackend.demosaic(algorithm, &encoded).unwrap(), curve);
                 let expected = RgbImage::from_planes(expected.into_planes()).unwrap();
                 let actual = gpu
-                    .try_demosaic_with_transfer(algorithm, &input, curve)
+                    .try_demosaic_with_transfer(algorithm, &input, curve, &mut Default::default())
                     .unwrap()
                     .unwrap();
                 actual.ensure_finite().unwrap();
@@ -107,7 +107,7 @@ fn dmodx_device_parity_phases_transfers_and_tiling() {
                         &limited,
                         gpu.working_bytes(size, algorithm).unwrap(),
                     )
-                    .try_demosaic_with_transfer(algorithm, &input, curve)
+                    .try_demosaic_with_transfer(algorithm, &input, curve, &mut Default::default())
                     .unwrap()
                     .unwrap();
                     let worst = compare(&tiled, &expected, 2e-5, &format!("{label} tiled"));

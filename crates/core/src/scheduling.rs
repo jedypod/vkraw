@@ -72,6 +72,8 @@ pub struct Timings {
     pub highlight: Option<Duration>,
     pub encode: Duration,
     pub warnings: Vec<String>,
+    /// The steps the frame ran ([`crate::trace`]).
+    pub trace: crate::trace::Trace,
 }
 #[derive(Debug)]
 pub struct FrameReport {
@@ -964,11 +966,11 @@ struct Keep {
     keys: StageKeys,
 }
 impl Keep {
-    fn store(&self, budget: &Budget, boundary: Boundary, frame: &RawFrame, resume: Resume) {
+    fn store(&self, budget: &Budget, boundary: Boundary, frame: RawFrame, resume: Resume) {
         let entry = preview_cache::Entry {
             boundary,
             key: self.keys.at(boundary),
-            frame: raw::Decoded::Cfa(frame.clone()),
+            frame: raw::Decoded::Cfa(frame),
             resume,
         };
         budget.cache_insert(&self.source, self.identity, true, entry);
@@ -1055,9 +1057,13 @@ fn decode_frame(
     let hit = cache.and_then(|(c, identity)| budget.cache_take(input, identity, &c));
     let start_at = hit.as_ref().map(|h| h.boundary);
     let (mut frame, resume) = match hit {
-        Some(hit) => (hit.frame, hit.resume),
+        Some(mut hit) => {
+            // The steps up to the boundary ran for an earlier develop.
+            hit.frame.trace_mut().cache();
+            (hit.frame, hit.resume)
+        }
         None => {
-            let frame = pool.install(|| {
+            let mut frame = pool.install(|| {
                 source::decode(
                     input,
                     if options.cfa == Some(develop::CfaMode::Raw) {
@@ -1068,6 +1074,7 @@ fn decode_frame(
                     options.orient,
                 )
             })?;
+            frame.trace_mut().cpu("decode", start.elapsed());
             (frame, Resume::Frame)
         }
     };
@@ -1262,7 +1269,7 @@ fn develop_resumed(
 ) -> Result<develop::DevelopedFrame> {
     let store = |boundary, frame: &RawFrame, resume| {
         if let Some(keep) = keep {
-            keep.store(budget, boundary, frame, resume);
+            keep.store(budget, boundary, frame.clone(), resume);
         }
     };
     let solved = match prepared {
@@ -1339,10 +1346,12 @@ fn develop_host(
     sample_type: encoding::ExrSampleType,
 ) -> Result<develop::DevelopedFrame> {
     let (kept_frame, kept_stage) = (frame.clone(), reconstructed.clone());
-    let store = |rgb: &RgbImage<Interpolation>| {
+    let store = |rgb: &RgbImage<Interpolation>, trace: &crate::trace::Trace| {
         if let Some(keep) = keep {
             let resume = Resume::Demosaiced(kept_stage.clone(), rgb.clone());
-            keep.store(budget, Boundary::Demosaiced, &kept_frame, resume);
+            let mut frame = kept_frame.clone();
+            frame.metadata.trace = trace.clone();
+            keep.store(budget, Boundary::Demosaiced, frame, resume);
         }
     };
     let host = match resume {
@@ -1566,6 +1575,7 @@ fn develop_at<T>(
             cancel,
             &mut on_stage,
         )?;
+        let mut frame = frame;
         let timings = Timings {
             decode: decode_time,
             demosaic: frame.demosaic_time,
@@ -1573,6 +1583,7 @@ fn develop_at<T>(
             highlight: frame.highlight_time,
             encode: Duration::ZERO,
             warnings: Vec::new(),
+            trace: std::mem::take(&mut frame.trace),
         };
         warnings.extend_from_slice(&frame.warnings);
         let (value, bytes) = keep(frame)?;
@@ -1612,7 +1623,8 @@ pub fn prefetch_preview(
     let Some(lease) = budget.try_acquire(bytes, cancel) else {
         return Ok(false);
     };
-    let frame = guarded(|| {
+    let start = Instant::now();
+    let mut frame = guarded(|| {
         shared.pool().install(|| {
             source::decode(
                 input,
@@ -1625,6 +1637,7 @@ pub fn prefetch_preview(
             )
         })
     })?;
+    frame.trace_mut().cpu("decode", start.elapsed());
     drop(lease);
     let entry = preview_cache::Entry {
         boundary: Boundary::Decoded,
@@ -1931,6 +1944,7 @@ fn run_with_events_and_probe<O: Send>(
                 match guarded(|| finalize(index, pending)) {
                     Ok(()) => {
                         timings.encode += start.elapsed();
+                        timings.trace.cpu("encode", timings.encode);
                         let _ = tx.send(Message::Done(FrameReport {
                             index,
                             job,
@@ -1974,6 +1988,7 @@ fn run_with_events_and_probe<O: Send>(
                                 highlight: frame.highlight_time,
                                 encode: start.elapsed(),
                                 warnings: std::mem::take(&mut frame.warnings),
+                                trace: std::mem::take(&mut frame.trace),
                             };
                             // The file is complete: release pixels and their lease
                             // before the sync, so the next frame can be admitted.

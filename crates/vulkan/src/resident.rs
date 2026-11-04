@@ -278,6 +278,7 @@ mod tests {
                 &color(),
                 ExrSampleType::Float,
                 resident,
+                &mut Default::default(),
             )
             .unwrap()
             .unwrap();
@@ -446,16 +447,19 @@ mod tests {
             &self,
             system: &vkraw_core::laplacian::Hierarchy,
             budget: vkraw_core::laplacian::Budget,
+            route: &mut vkraw_core::trace::Route,
         ) -> anyhow::Result<Vec<f32>> {
-            self.0.solve_laplacian(system, budget)
+            self.0.solve_laplacian(system, budget, route)
         }
         fn try_axial_ca_mosaic(
             &self,
             mosaic: &CfaImage<Linear>,
             clipping: [f32; 3],
             settings: &Settings,
+            route: &mut vkraw_core::trace::Route,
         ) -> anyhow::Result<Option<(Plane, Option<Resident>)>> {
-            self.0.try_axial_ca_mosaic(mosaic, clipping, settings)
+            self.0
+                .try_axial_ca_mosaic(mosaic, clipping, settings, route)
         }
         fn supports_transfer(
             &self,

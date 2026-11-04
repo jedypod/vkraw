@@ -4,6 +4,7 @@ use crate::{
     color::processing::PixelColor,
     encoding::ExrSampleType,
     image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    trace,
     transfer::DemosaicTransfer,
 };
 use anyhow::{Context, Result, ensure};
@@ -524,6 +525,7 @@ impl<'a> MemoryLimitedBackend<'a> {
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
         plan: Plan,
+        route: &mut trace::Route,
     ) -> Result<Developed> {
         let Plan::Tiles(layout, bytes, output) = plan else {
             anyhow::bail!("tiled output is assembled from tiles");
@@ -541,19 +543,31 @@ impl<'a> MemoryLimitedBackend<'a> {
             TileOutput::F32 => ExrSampleType::Float,
             TileOutput::Half => ExrSampleType::Half,
         };
+        let tiles = Tiles::default();
         let render = |tile: CfaImage<Linear>| -> Result<Developed> {
-            if let Some(developed) =
-                self.inner
-                    .try_develop(algorithm, &tile, curve, color, sample_type)?
-            {
+            let mut fused = trace::Route::default();
+            if let Some(developed) = self.inner.try_develop_resident(
+                algorithm,
+                &tile,
+                curve,
+                color,
+                sample_type,
+                None,
+                &mut fused,
+            )? {
+                tiles.add(fused);
                 return Ok(developed);
             }
+            let mut transfer = trace::Route::default();
             Ok(Developed::Rgb(
-                match self
-                    .inner
-                    .try_demosaic_with_transfer(algorithm, &tile, curve)?
-                {
+                match self.inner.try_demosaic_with_transfer(
+                    algorithm,
+                    &tile,
+                    curve,
+                    &mut transfer,
+                )? {
                     Some(mut rgb) => {
+                        tiles.add(transfer.after(fused));
                         color.apply(&mut rgb)?;
                         rgb
                     }
@@ -563,18 +577,22 @@ impl<'a> MemoryLimitedBackend<'a> {
                             BackendChanged
                         );
                         let encoded = crate::transfer::encode_bayer(tile, curve);
-                        color.apply_encoded(self.inner.demosaic(algorithm, &encoded)?, curve)?
+                        let mut host = trace::Route::default();
+                        let rgb = self.inner.demosaic_routed(algorithm, &encoded, &mut host)?;
+                        tiles.add(host.after(transfer.after(fused)));
+                        color.apply_encoded(rgb, curve)?
                     }
                 },
             ))
         };
-        self.run_plan(
+        let developed = self.run_plan(
             algorithm,
             input.size(),
             plan,
             Route::Transfer(curve),
             |layout| {
                 let layout = layout.context("tiled output is assembled from tiles")?;
+                tiles.reset();
                 Ok(match output {
                     TileOutput::F32 => Developed::Rgb(layout.render_checked(input, |tile| {
                         match render(tile)? {
@@ -587,7 +605,28 @@ impl<'a> MemoryLimitedBackend<'a> {
                     ),
                 })
             },
-        )
+        )?;
+        *route = tiles.route();
+        Ok(developed)
+    }
+}
+/// Where a frame's tiles ran, one route per tile, for the last attempt.
+#[derive(Default)]
+struct Tiles(std::cell::RefCell<Option<trace::Route>>);
+impl Tiles {
+    fn add(&self, tile: trace::Route) {
+        let mut tiles = self.0.borrow_mut();
+        *tiles = Some(match tiles.take() {
+            Some(route) => route.join(tile),
+            None => tile,
+        });
+    }
+    /// Start a new attempt.
+    fn reset(&self) {
+        self.0.take();
+    }
+    fn route(&self) -> trace::Route {
+        self.0.take().unwrap_or_default().tiled()
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
@@ -598,8 +637,10 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &crate::axial_ca::Settings,
+        route: &mut trace::Route,
     ) -> Result<Option<(crate::image::Plane, Option<crate::backend::Resident>)>> {
-        self.inner.try_axial_ca_mosaic(mosaic, clipping, settings)
+        self.inner
+            .try_axial_ca_mosaic(mosaic, clipping, settings, route)
     }
     fn axial_ca_bytes(&self, size: Size, settings: &crate::axial_ca::Settings) -> Option<usize> {
         self.inner.axial_ca_bytes(size, settings)
@@ -608,8 +649,9 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         &self,
         system: &crate::laplacian::Hierarchy,
         budget: crate::laplacian::Budget,
+        route: &mut trace::Route,
     ) -> Result<Vec<f32>> {
-        self.inner.solve_laplacian(system, budget)
+        self.inner.solve_laplacian(system, budget, route)
     }
 
     fn supports_transfer(
@@ -624,12 +666,13 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
+        route: &mut trace::Route,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.inner.supports_transfer(algorithm, curve) {
             return Ok(None);
         }
         let plan = self.f32_plan(input.size(), algorithm, Route::Transfer(curve))?;
-        match self.transfer_with(plan, algorithm, input, curve) {
+        match self.transfer_with(plan, algorithm, input, curve, route) {
             Ok(rgb) => Ok(Some(rgb)),
             // The caller re-plans the host route with its own costs.
             Err(error) if error.downcast_ref::<TransferUnavailable>().is_some() => Ok(None),
@@ -644,7 +687,15 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        self.try_develop_resident(algorithm, input, curve, color, sample_type, None)
+        self.try_develop_resident(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            None,
+            &mut trace::Route::default(),
+        )
     }
     /// Whole frames use the inner backend's fused path, if any, with the
     /// GPU copy `resident` names. Tiles finish each tile's colour, and
@@ -657,6 +708,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         color: &PixelColor,
         sample_type: ExrSampleType,
         resident: Option<&crate::backend::Resident>,
+        route: &mut trace::Route,
     ) -> Result<Option<Developed>> {
         let half = sample_type == ExrSampleType::Half;
         // A device failure mid-frame changes the inner backend's costs; plan
@@ -679,9 +731,12 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
                         color,
                         sample_type,
                         resident,
+                        route,
                     );
                 }
-                Plan::Tiles(..) => match self.develop_tiles(algorithm, input, curve, color, plan) {
+                Plan::Tiles(..) => match self
+                    .develop_tiles(algorithm, input, curve, color, plan, route)
+                {
                     Err(error) if !retry && error.downcast_ref::<BackendChanged>().is_some() => {}
                     result => return result.map(Some),
                 },
@@ -699,6 +754,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         color: &PixelColor,
         sample_type: ExrSampleType,
         correction: crate::lateral_ca::Correction,
+        route: &mut trace::Route,
     ) -> Result<Option<Developed>> {
         let size = input.size();
         let Some(extra) = self.inner.lateral_ca_bytes(size, algorithm, curve) else {
@@ -711,8 +767,15 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         if bytes > self.workspace_limit || self.inner.validate_frame(size, algorithm).is_err() {
             return Ok(None);
         }
-        self.inner
-            .try_develop_lateral_ca(algorithm, input, curve, color, sample_type, correction)
+        self.inner.try_develop_lateral_ca(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            correction,
+            route,
+        )
     }
     fn lateral_ca_bytes(
         &self,
@@ -731,6 +794,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         color: &PixelColor,
         sample_type: ExrSampleType,
         correction: &crate::lateral_ca::mosaic::MosaicCorrection,
+        route: &mut trace::Route,
     ) -> Result<Option<Developed>> {
         if self
             .mosaic_lateral_ca_bytes(input.size(), algorithm, curve)
@@ -745,6 +809,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
             color,
             sample_type,
             correction,
+            route,
         )
     }
     /// The inner backend's, when the whole frame with it fits the allowance:
@@ -798,8 +863,16 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
+        self.demosaic_routed(algorithm, input, &mut trace::Route::default())
+    }
+    fn demosaic_routed(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+        route: &mut trace::Route,
+    ) -> Result<RgbImage<Interpolation>> {
         let plan = self.f32_plan(input.size(), algorithm, Route::Generic)?;
-        self.demosaic_with(plan, algorithm, input)
+        self.demosaic_with(plan, algorithm, input, route)
     }
 }
 
@@ -829,8 +902,9 @@ impl MemoryLimitedBackend<'_> {
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
+        route: &mut trace::Route,
     ) -> Result<Developed> {
-        self.develop_tiles(algorithm, input, curve, color, plan)
+        self.develop_tiles(algorithm, input, curve, color, plan, route)
     }
     /// [`ComputeBackend::try_demosaic_with_transfer`] by `plan`.
     pub fn transfer_with(
@@ -839,19 +913,42 @@ impl MemoryLimitedBackend<'_> {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
+        route: &mut trace::Route,
     ) -> Result<RgbImage<Linear>> {
-        let route = Route::Transfer(curve);
-        self.run_plan(algorithm, input.size(), plan, route, |layout| {
-            let render = |tile: &CfaImage<Linear>| {
-                self.inner
-                    .try_demosaic_with_transfer(algorithm, tile, curve)?
-                    .ok_or_else(|| TransferUnavailable.into())
-            };
-            match layout {
-                None => render(input),
-                Some(layout) => layout.render(input, render),
-            }
-        })
+        let tiles = Tiles::default();
+        let mut whole = None;
+        let rgb = self.run_plan(
+            algorithm,
+            input.size(),
+            plan,
+            Route::Transfer(curve),
+            |layout| {
+                tiles.reset();
+                let render = |tile: &CfaImage<Linear>| {
+                    let mut part = trace::Route::default();
+                    let rgb = self
+                        .inner
+                        .try_demosaic_with_transfer(algorithm, tile, curve, &mut part)?
+                        .ok_or(TransferUnavailable)?;
+                    tiles.add(part);
+                    Ok(rgb)
+                };
+                match layout {
+                    None => {
+                        let mut part = trace::Route::default();
+                        let rgb = self
+                            .inner
+                            .try_demosaic_with_transfer(algorithm, input, curve, &mut part)?
+                            .ok_or(TransferUnavailable)?;
+                        whole = Some(part);
+                        Ok(rgb)
+                    }
+                    Some(layout) => layout.render(input, render),
+                }
+            },
+        )?;
+        *route = whole.unwrap_or_else(|| tiles.route());
+        Ok(rgb)
     }
     /// [`ComputeBackend::demosaic`] by `plan`.
     pub fn demosaic_with(
@@ -859,17 +956,36 @@ impl MemoryLimitedBackend<'_> {
         plan: Plan,
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Interpolation>,
+        route: &mut trace::Route,
     ) -> Result<RgbImage<Interpolation>> {
-        self.run_plan(
-            algorithm,
-            input.size(),
-            plan,
-            Route::Generic,
-            |layout| match layout {
-                None => self.inner.demosaic(algorithm, input),
-                Some(layout) => layout.render(input, |tile| self.inner.demosaic(algorithm, tile)),
-            },
-        )
+        let tiles = Tiles::default();
+        let mut whole = None;
+        let rgb =
+            self.run_plan(
+                algorithm,
+                input.size(),
+                plan,
+                Route::Generic,
+                |layout| match layout {
+                    None => {
+                        let mut part = trace::Route::default();
+                        let rgb = self.inner.demosaic_routed(algorithm, input, &mut part)?;
+                        whole = Some(part);
+                        Ok(rgb)
+                    }
+                    Some(layout) => {
+                        tiles.reset();
+                        layout.render(input, |tile| {
+                            let mut part = trace::Route::default();
+                            let rgb = self.inner.demosaic_routed(algorithm, tile, &mut part)?;
+                            tiles.add(part);
+                            Ok(rgb)
+                        })
+                    }
+                },
+            )?;
+        *route = whole.unwrap_or_else(|| tiles.route());
+        Ok(rgb)
     }
     fn retry_route_plan(
         &self,

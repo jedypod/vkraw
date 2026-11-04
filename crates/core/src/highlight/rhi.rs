@@ -1023,6 +1023,16 @@ impl Tint {
     }
 }
 
+/// One Laplacian solve on `backend`. Where it ran is the develop's to
+/// record: the backend the pipeline passes a method keeps it for the frame.
+fn solve_on(
+    backend: &dyn ComputeBackend,
+    system: &Hierarchy,
+    budget: laplacian::Budget,
+) -> Result<Vec<f32>> {
+    backend.solve_laplacian(system, budget, &mut Default::default())
+}
+
 /// Repair `image` in place. Returns where each colour's blend ends: the
 /// references, or on X-Trans the measured saturation plateaus.
 fn restore(
@@ -1153,7 +1163,7 @@ fn solve(
                 pending
                     .take()
                     .map(|f| match &f.system {
-                        Some(system) => backend.solve_laplacian(system, budget).map(|q| (f, q)),
+                        Some(system) => solve_on(backend, system, budget).map(|q| (f, q)),
                         None => Ok((f, Vec::new())),
                     })
                     .transpose()
@@ -1260,7 +1270,7 @@ fn restore_rgb(
                 pending
                     .take()
                     .map(|f| match &f.system {
-                        Some(system) => backend.solve_laplacian(system, budget).map(|q| (f, q)),
+                        Some(system) => solve_on(backend, system, budget).map(|q| (f, q)),
                         None => Ok((f, Vec::new())),
                     })
                     .transpose()
@@ -1875,10 +1885,10 @@ fn dome(
         .sum::<f64>()
         / contacts.len().max(1) as f64;
     let mut system = Hierarchy::from_rows(rows, coords, vec![1.; points.len()], 0., 1.)?;
-    let tau = backend.solve_laplacian(&system, DOME_BUDGET)?;
+    let tau = solve_on(backend, &system, DOME_BUDGET)?;
     system.rhs = ring_rhs;
     system.initial = ring_mean as f32;
-    let hu = backend.solve_laplacian(&system, DOME_BUDGET)?;
+    let hu = solve_on(backend, &system, DOME_BUDGET)?;
     let mut slope_rhs = vec![0f32; points.len()];
     for c in &contacts {
         if let Some((ox, oy)) = c.outer {
@@ -1888,7 +1898,7 @@ fn dome(
     }
     system.rhs = slope_rhs;
     system.initial = 0.;
-    let hk = backend.solve_laplacian(&system, DOME_BUDGET)?;
+    let hk = solve_on(backend, &system, DOME_BUDGET)?;
     // Natural dome per core, scaled as a whole so its peak is at most
     // `dome_peak`: smooth everywhere, no flat top.
     let natural: Vec<f32> = points

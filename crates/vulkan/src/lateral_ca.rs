@@ -875,9 +875,17 @@ mod tests {
             color: &vkraw_core::color::processing::PixelColor,
             sample_type: vkraw_core::encoding::ExrSampleType,
             correction: Correction,
+            route: &mut vkraw_core::trace::Route,
         ) -> Result<Option<vkraw_core::backend::Developed>> {
-            self.gpu
-                .try_develop_lateral_ca(algorithm, input, curve, color, sample_type, correction)
+            self.gpu.try_develop_lateral_ca(
+                algorithm,
+                input,
+                curve,
+                color,
+                sample_type,
+                correction,
+                route,
+            )
         }
         fn lateral_ca_bytes(
             &self,
@@ -895,6 +903,7 @@ mod tests {
             color: &vkraw_core::color::processing::PixelColor,
             sample_type: vkraw_core::encoding::ExrSampleType,
             correction: &MosaicCorrection,
+            route: &mut vkraw_core::trace::Route,
         ) -> Result<Option<vkraw_core::backend::Developed>> {
             self.mosaics.lock().unwrap().push(input.samples().to_vec());
             self.gpu.try_develop_mosaic_lateral_ca(
@@ -904,6 +913,7 @@ mod tests {
                 color,
                 sample_type,
                 correction,
+                route,
             )
         }
         fn mosaic_lateral_ca_bytes(

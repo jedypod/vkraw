@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_core::{
-    backend::{ComputeBackend, DemosaicAlgorithm, Developed, DeviceKernel},
+    backend::{ComputeBackend, DemosaicAlgorithm, Developed, DeviceKernel, Route},
     color::processing::PixelColor,
     encoding::ExrSampleType,
     image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
@@ -1170,8 +1170,9 @@ impl ComputeBackend for VulkanBackend {
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &vkraw_core::axial_ca::Settings,
+        route: &mut Route,
     ) -> Result<Option<(Plane, Option<vkraw_core::backend::Resident>)>> {
-        self.gpu_axial_ca_mosaic(mosaic, clipping, settings)
+        on_gpu(self.gpu_axial_ca_mosaic(mosaic, clipping, settings), route)
     }
     fn axial_ca_bytes(
         &self,
@@ -1184,8 +1185,11 @@ impl ComputeBackend for VulkanBackend {
         &self,
         system: &vkraw_core::laplacian::Hierarchy,
         budget: vkraw_core::laplacian::Budget,
+        route: &mut Route,
     ) -> Result<Vec<f32>> {
-        self.laplacian_solve(system, budget)
+        let ratios = self.laplacian_solve(system, budget)?;
+        *route = Route::gpu();
+        Ok(ratios)
     }
     fn supports_transfer(
         &self,
@@ -1199,6 +1203,7 @@ impl ComputeBackend for VulkanBackend {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        route: &mut Route,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.supports_transfer(algorithm, curve)
             || input.pattern.kind() != algorithm.descriptor().cfa
@@ -1212,6 +1217,7 @@ impl ComputeBackend for VulkanBackend {
         let output = self
             .execute(algorithm, input, program, Epilogue::None, Extras::default())?
             .rgb();
+        *route = Route::gpu();
         Ok(Some(RgbImage::from_planes(output.into_planes())?))
     }
     fn try_develop(
@@ -1241,16 +1247,20 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
         resident: Option<&vkraw_core::backend::Resident>,
+        route: &mut Route,
     ) -> Result<Option<Developed>> {
-        self.develop(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            None,
-            None,
-            resident,
+        on_gpu(
+            self.develop(
+                algorithm,
+                input,
+                curve,
+                color,
+                sample_type,
+                None,
+                None,
+                resident,
+            ),
+            route,
         )
     }
     fn try_develop_lateral_ca(
@@ -1261,6 +1271,7 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
         correction: vkraw_core::lateral_ca::Correction,
+        route: &mut Route,
     ) -> Result<Option<Developed>> {
         if self
             .lateral_ca_bytes(input.size(), algorithm, curve)
@@ -1268,15 +1279,18 @@ impl ComputeBackend for VulkanBackend {
         {
             return Ok(None);
         }
-        self.develop(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            Some(correction),
-            None,
-            None,
+        on_gpu(
+            self.develop(
+                algorithm,
+                input,
+                curve,
+                color,
+                sample_type,
+                Some(correction),
+                None,
+                None,
+            ),
+            route,
         )
     }
     /// The whole frame, the mosaic corrected at the front of its submit.
@@ -1288,6 +1302,7 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
         correction: &MosaicCorrection,
+        route: &mut Route,
     ) -> Result<Option<Developed>> {
         if input.pattern.bayer().is_none()
             || self
@@ -1296,15 +1311,18 @@ impl ComputeBackend for VulkanBackend {
         {
             return Ok(None);
         }
-        self.develop(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            None,
-            Some(correction),
-            None,
+        on_gpu(
+            self.develop(
+                algorithm,
+                input,
+                curve,
+                color,
+                sample_type,
+                None,
+                Some(correction),
+                None,
+            ),
+            route,
         )
     }
     /// Whenever the transfer route takes the whole frame: the correction is
@@ -1442,6 +1460,23 @@ impl ComputeBackend for VulkanBackend {
             .execute(algorithm, input, None, Epilogue::None, Extras::default())?
             .rgb())
     }
+    fn demosaic_routed(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+        route: &mut Route,
+    ) -> Result<RgbImage<Interpolation>> {
+        let rgb = self.demosaic(algorithm, input)?;
+        *route = Route::gpu();
+        Ok(rgb)
+    }
+}
+/// `result`, recording in `route` that a returned value ran on the GPU.
+fn on_gpu<T>(result: Result<Option<T>>, route: &mut Route) -> Result<Option<T>> {
+    if let Ok(Some(_)) = &result {
+        *route = Route::gpu();
+    }
+    result
 }
 
 /// What a GPU failure means for the frame and the session.

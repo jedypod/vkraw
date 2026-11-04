@@ -293,6 +293,10 @@ impl Resident {
     }
 }
 
+/// Where a call ran: the methods that may run on a GPU, or fall back from
+/// it, report it in a [`Route`] the caller passes, starting from the CPU.
+pub use crate::trace::Route;
+
 pub trait ComputeBackend: Send + Sync {
     /// Solve a prepared graph-Laplacian hierarchy (image-wide highlight
     /// infill). CPU is the default; devices execute the same flat layout.
@@ -300,6 +304,7 @@ pub trait ComputeBackend: Send + Sync {
         &self,
         system: &crate::laplacian::Hierarchy,
         budget: crate::laplacian::Budget,
+        _route: &mut Route,
     ) -> Result<Vec<f32>> {
         system.solve_cpu(budget)
     }
@@ -312,6 +317,7 @@ pub trait ComputeBackend: Send + Sync {
         _: &CfaImage<Linear>,
         _: [f32; 3],
         _: &crate::axial_ca::Settings,
+        _: &mut Route,
     ) -> Result<Option<(Plane, Option<Resident>)>> {
         Ok(None)
     }
@@ -335,6 +341,7 @@ pub trait ComputeBackend: Send + Sync {
         _: &dyn DemosaicAlgorithm,
         _: &CfaImage<Linear>,
         _: &dyn crate::transfer::DemosaicTransfer,
+        _: &mut Route,
     ) -> Result<Option<RgbImage<Linear>>> {
         Ok(None)
     }
@@ -356,7 +363,9 @@ pub trait ComputeBackend: Send + Sync {
         Ok(None)
     }
     /// [`Self::try_develop`] of a mosaic of which `resident` names a copy
-    /// on this backend's GPU, which it may use instead of uploading `input`.
+    /// on this backend's GPU, which it may use instead of uploading `input`,
+    /// reporting where it ran in `route`.
+    #[allow(clippy::too_many_arguments)]
     fn try_develop_resident(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
@@ -365,6 +374,7 @@ pub trait ComputeBackend: Send + Sync {
         color: &crate::color::processing::PixelColor,
         sample_type: crate::encoding::ExrSampleType,
         _resident: Option<&Resident>,
+        _route: &mut Route,
     ) -> Result<Option<Developed>> {
         self.try_develop(algorithm, input, curve, color, sample_type)
     }
@@ -373,6 +383,7 @@ pub trait ComputeBackend: Send + Sync {
     /// there is no post-filter), as the host route applies it: only the
     /// measurement ([`crate::lateral_ca::estimate_from_downsampled`]) runs on
     /// the host. None requests the host route.
+    #[allow(clippy::too_many_arguments)]
     fn try_develop_lateral_ca(
         &self,
         _: &dyn DemosaicAlgorithm,
@@ -381,6 +392,7 @@ pub trait ComputeBackend: Send + Sync {
         _: &crate::color::processing::PixelColor,
         _: crate::encoding::ExrSampleType,
         _: crate::lateral_ca::Correction,
+        _: &mut Route,
     ) -> Result<Option<Developed>> {
         Ok(None)
     }
@@ -400,6 +412,7 @@ pub trait ComputeBackend: Send + Sync {
     /// ([`crate::lateral_ca::mosaic::warp`]) is still to be applied, which
     /// this backend applies before demosaicing. None leaves the correction
     /// to the host, which then applies it and calls [`Self::try_develop`].
+    #[allow(clippy::too_many_arguments)]
     fn try_develop_mosaic_lateral_ca(
         &self,
         _: &dyn DemosaicAlgorithm,
@@ -408,6 +421,7 @@ pub trait ComputeBackend: Send + Sync {
         _: &crate::color::processing::PixelColor,
         _: crate::encoding::ExrSampleType,
         _: &crate::lateral_ca::mosaic::MosaicCorrection,
+        _: &mut Route,
     ) -> Result<Option<Developed>> {
         Ok(None)
     }
@@ -477,6 +491,16 @@ pub trait ComputeBackend: Send + Sync {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>>;
+    /// [`Self::demosaic`], reporting where it ran in `route`. A backend that
+    /// may demosaic on a GPU implements it, and [`Self::demosaic`] with it.
+    fn demosaic_routed(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+        _route: &mut Route,
+    ) -> Result<RgbImage<Interpolation>> {
+        self.demosaic(algorithm, input)
+    }
 }
 
 pub struct CpuBackend;

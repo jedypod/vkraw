@@ -533,3 +533,87 @@ fn cached_frames_are_evicted_for_an_export() {
     );
     assert!(shared.preview_cache_bytes() <= limit - export);
 }
+
+/// A preview's steps: from the file every step runs; from a cached boundary
+/// the steps up to it are marked cached, with the time they took, and leave
+/// the sum, which stays within the frame's total.
+#[test]
+fn a_preview_from_a_cached_boundary_marks_the_steps_before_it_cached() {
+    use vkraw_core::trace::{Ran, Trace};
+    let d = tempfile::tempdir().unwrap();
+    let input = fixture(d.path(), "frame.dng", 64);
+    let shared = SharedResources::new(&schedule(1 << 30)).unwrap();
+    let trace = |edit: &Edit| -> (Trace, Option<Boundary>) {
+        let preview = scheduling::develop_preview(
+            &input.as_path().into(),
+            &edit.options(),
+            &ExrSettings::default(),
+            &schedule(1 << 30),
+            &CpuBackend,
+            &shared,
+            &Arc::new(AtomicBool::new(false)),
+            Some(&CacheUse {
+                keys: edit.keys(),
+                retain: true,
+            }),
+            |_| Ok(((), 0)),
+            |_| {},
+        )
+        .unwrap();
+        let t = &preview.timings;
+        let total = t.decode + t.demosaic + t.color + t.highlight.unwrap_or_default();
+        assert!(t.trace.time() <= total, "{:#?} {total:?}", t.trace);
+        (preview.timings.trace, preview.start)
+    };
+    let steps = |trace: &Trace| -> Vec<(&str, Ran)> {
+        trace.steps.iter().map(|s| (s.name, s.ran)).collect()
+    };
+    let base = Edit::default();
+    let (first, start) = trace(&base);
+    assert_eq!(start, None);
+    assert_eq!(
+        steps(&first),
+        [
+            ("decode", Ran::Cpu),
+            ("hot pixels", Ran::Cpu),
+            ("clip estimate", Ran::Cpu),
+            ("highlight solve", Ran::Cpu),
+            ("highlight finish", Ran::Cpu),
+            ("demosaic", Ran::Cpu),
+            ("colour", Ran::Cpu),
+        ]
+    );
+    let dwi = Edit {
+        algorithm: "dwi",
+        ..base
+    };
+    let (resumed, start) = trace(&dwi);
+    assert_eq!(start, Some(Boundary::Highlighted));
+    assert_eq!(
+        steps(&resumed),
+        [
+            ("decode", Ran::Cached),
+            ("hot pixels", Ran::Cached),
+            ("clip estimate", Ran::Cached),
+            ("highlight solve", Ran::Cached),
+            ("highlight finish", Ran::Cached),
+            ("demosaic", Ran::Cpu),
+            ("colour", Ran::Cpu),
+        ]
+    );
+    // Cached steps keep the time they took.
+    assert_eq!(resumed.steps[0].time, first.steps[0].time);
+    let (sharper, start) = trace(&Edit {
+        sharpen: Some(0.3),
+        ..dwi
+    });
+    assert_eq!(start, Some(Boundary::Demosaiced));
+    assert_eq!(
+        steps(&sharper)[5..],
+        [
+            ("demosaic", Ran::Cached),
+            ("post-filter", Ran::Cpu),
+            ("colour", Ran::Cpu)
+        ]
+    );
+}

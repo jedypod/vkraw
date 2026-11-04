@@ -4,11 +4,12 @@ use crate::{Failure, SampleRangeError, VulkanBackend, classify};
 use anyhow::Result;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Route},
     color::processing::PixelColor,
     encoding::ExrSampleType,
     image::{CfaImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, Plan},
+    trace::Ran,
 };
 /// Automatic fallback also handles device loss and oversized GPU bindings.
 /// After a runtime failure this process uses CPU for the remaining frames.
@@ -80,41 +81,46 @@ impl AutoBackend {
     /// Leave this frame's `route` to the host after `error`: the one policy
     /// for every route. Memory and frame failures keep the GPU, unless frame
     /// failures repeat [`FRAME_FAILURE_LIMIT`] times with no success between;
-    /// any other failure disables it for the rest of the run.
-    fn fall_back(&self, route: &str, error: &anyhow::Error) {
-        match classify(error) {
-            Failure::Memory => {
-                eprintln!("Vulkan {route} out of memory ({error:#}); this frame uses CPU");
-            }
+    /// any other failure disables it for the rest of the run. Prints the
+    /// decision and returns it, for the frame's trace.
+    fn fall_back(&self, route: &str, error: &anyhow::Error) -> String {
+        let (reason, consequence) = match classify(error) {
+            Failure::Memory => (format!("out of memory ({error:#})"), "this frame uses CPU"),
             Failure::Frame => {
                 let failures = self.frame_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 if failures >= FRAME_FAILURE_LIMIT {
                     self.disabled.store(true, Ordering::Relaxed);
-                    eprintln!(
-                        "Vulkan {route} failed {failures} frames in a row ({error:#}); using CPU"
-                    );
+                    (
+                        format!("failed {failures} frames in a row ({error:#})"),
+                        "using CPU",
+                    )
                 } else {
-                    eprintln!("Vulkan {route} declined this frame ({error:#}); it uses CPU");
+                    (format!("declined this frame ({error:#})"), "it uses CPU")
                 }
             }
             Failure::Gpu => {
                 self.disabled.store(true, Ordering::Relaxed);
-                eprintln!("Vulkan {route} failed ({error:#}); using CPU");
+                (format!("failed ({error:#})"), "using CPU")
             }
-        }
+        };
+        eprintln!("Vulkan {route} {reason}; {consequence}");
+        format!("GPU {reason}; {consequence}")
     }
     /// Walk a frame's plans, cheapest first: the whole frame on the device,
     /// then device tiles, then the host. Out of memory replans tiles from a
     /// fresh memory sample and, failing that, leaves this frame to the host,
     /// as does any other failure by [`Self::fall_back`]. A sample beyond
-    /// binary16 is the frame's on every route and is returned. `route` names
+    /// binary16 is the frame's on every route and is returned. `name` names
     /// the work in messages; `curve` selects the tiles' transfer route.
+    /// `route` reports where it ran; the host route is the CPU's.
+    #[allow(clippy::too_many_arguments)]
     fn run_plans<T>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         size: Size,
         curve: Option<&dyn vkraw_core::transfer::DemosaicTransfer>,
-        route: &str,
+        name: &str,
+        route: &mut Route,
         mut attempt: impl FnMut(&VulkanBackend, Step) -> Result<Option<T>>,
         host: impl FnOnce() -> Result<Option<T>>,
     ) -> Result<Option<T>> {
@@ -122,12 +128,18 @@ impl AutoBackend {
             return host();
         };
         let mut steps = std::collections::VecDeque::from([Step::Device]);
+        // Why the whole frame did not run, once tiles do.
+        let mut note = None;
         while let Some(step) = steps.pop_front() {
             let whole = matches!(step, Step::Device);
             let error = match attempt(gpu, step) {
                 Ok(output) => {
                     if output.is_some() {
                         self.succeeded();
+                        *route = Route {
+                            ran: if whole { Ran::Gpu } else { Ran::GpuTiles },
+                            note,
+                        };
                     }
                     return Ok(output);
                 }
@@ -148,10 +160,11 @@ impl AutoBackend {
                 });
                 if let Ok(plan) = plan {
                     steps.push_back(Step::DeviceTiles(plan));
+                    note = Some(format!("whole frame out of GPU memory ({error:#})"));
                     continue;
                 }
             }
-            self.fall_back(route, &error);
+            route.note = Some(self.fall_back(name, &error));
             break;
         }
         host()
@@ -169,6 +182,7 @@ impl ComputeBackend for AutoBackend {
         mosaic: &CfaImage<Linear>,
         clipping: [f32; 3],
         settings: &vkraw_core::axial_ca::Settings,
+        route: &mut Route,
     ) -> Result<Option<(Plane, Option<vkraw_core::backend::Resident>)>> {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
@@ -177,10 +191,11 @@ impl ComputeBackend for AutoBackend {
                 Ok(corrected) => {
                     if corrected.is_some() {
                         self.succeeded();
+                        *route = Route::gpu();
                     }
                     return Ok(corrected);
                 }
-                Err(error) => self.fall_back("axial CA", &error),
+                Err(error) => route.note = Some(self.fall_back("axial CA", &error)),
             }
         }
         Ok(None)
@@ -199,6 +214,7 @@ impl ComputeBackend for AutoBackend {
         &self,
         system: &vkraw_core::laplacian::Hierarchy,
         budget: vkraw_core::laplacian::Budget,
+        route: &mut Route,
     ) -> Result<Vec<f32>> {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
@@ -206,9 +222,10 @@ impl ComputeBackend for AutoBackend {
             match gpu.laplacian_solve(system, budget) {
                 Ok(ratios) => {
                     self.succeeded();
+                    *route = Route::gpu();
                     return Ok(ratios);
                 }
-                Err(error) => self.fall_back("highlight solve", &error),
+                Err(error) => route.note = Some(self.fall_back("highlight solve", &error)),
             }
         }
         system.solve_cpu(budget)
@@ -229,6 +246,7 @@ impl ComputeBackend for AutoBackend {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
+        route: &mut Route,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
@@ -239,13 +257,21 @@ impl ComputeBackend for AutoBackend {
             size,
             Some(curve),
             "transfer",
+            route,
             |gpu, step| match step {
-                Step::Device => gpu.try_demosaic_with_transfer(algorithm, input, curve),
+                Step::Device => {
+                    gpu.try_demosaic_with_transfer(algorithm, input, curve, &mut Route::default())
+                }
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {
-                        MemoryLimitedBackend::new(gpu, limit)
-                            .transfer_with(plan, algorithm, input, curve)
+                        MemoryLimitedBackend::new(gpu, limit).transfer_with(
+                            plan,
+                            algorithm,
+                            input,
+                            curve,
+                            &mut Route::default(),
+                        )
                     })
                     .map(Some),
             },
@@ -260,7 +286,15 @@ impl ComputeBackend for AutoBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
     ) -> Result<Option<Developed>> {
-        self.try_develop_resident(algorithm, input, curve, color, sample_type, None)
+        self.try_develop_resident(
+            algorithm,
+            input,
+            curve,
+            color,
+            sample_type,
+            None,
+            &mut Route::default(),
+        )
     }
     /// A whole frame claims the GPU copy `resident` names; tiles upload.
     fn try_develop_resident(
@@ -271,6 +305,7 @@ impl ComputeBackend for AutoBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
         resident: Option<&vkraw_core::backend::Resident>,
+        route: &mut Route,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
@@ -281,15 +316,28 @@ impl ComputeBackend for AutoBackend {
             size,
             Some(curve),
             "develop",
+            route,
             |gpu, step| match step {
-                Step::Device => {
-                    gpu.try_develop_resident(algorithm, input, curve, color, sample_type, resident)
-                }
+                Step::Device => gpu.try_develop_resident(
+                    algorithm,
+                    input,
+                    curve,
+                    color,
+                    sample_type,
+                    resident,
+                    &mut Route::default(),
+                ),
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {
-                        MemoryLimitedBackend::new(gpu, limit)
-                            .develop_with(plan, algorithm, input, curve, color)
+                        MemoryLimitedBackend::new(gpu, limit).develop_with(
+                            plan,
+                            algorithm,
+                            input,
+                            curve,
+                            color,
+                            &mut Route::default(),
+                        )
                     })
                     .map(Some),
             },
@@ -307,6 +355,7 @@ impl ComputeBackend for AutoBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
         correction: vkraw_core::lateral_ca::Correction,
+        route: &mut Route,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
@@ -316,6 +365,7 @@ impl ComputeBackend for AutoBackend {
             input.size(),
             Some(curve),
             "lateral CA",
+            route,
             |gpu, step| match step {
                 Step::Device => gpu.try_develop_lateral_ca(
                     algorithm,
@@ -324,6 +374,7 @@ impl ComputeBackend for AutoBackend {
                     color,
                     sample_type,
                     correction.clone(),
+                    &mut Route::default(),
                 ),
                 Step::DeviceTiles(_) => Ok(None),
             },
@@ -350,6 +401,7 @@ impl ComputeBackend for AutoBackend {
         color: &PixelColor,
         sample_type: ExrSampleType,
         correction: &vkraw_core::lateral_ca::mosaic::MosaicCorrection,
+        route: &mut Route,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
             return Ok(None);
@@ -359,6 +411,7 @@ impl ComputeBackend for AutoBackend {
             input.size(),
             Some(curve),
             "lateral CA",
+            route,
             |gpu, step| match step {
                 Step::Device => gpu.try_develop_mosaic_lateral_ca(
                     algorithm,
@@ -367,6 +420,7 @@ impl ComputeBackend for AutoBackend {
                     color,
                     sample_type,
                     correction,
+                    &mut Route::default(),
                 ),
                 Step::DeviceTiles(_) => Ok(None),
             },
@@ -489,6 +543,14 @@ impl ComputeBackend for AutoBackend {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<Interpolation>,
     ) -> Result<RgbImage<Interpolation>> {
+        self.demosaic_routed(algorithm, input, &mut Route::default())
+    }
+    fn demosaic_routed(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+        route: &mut Route,
+    ) -> Result<RgbImage<Interpolation>> {
         let size = input.size();
         let host = || CpuBackend.demosaic(algorithm, input).map(Some);
         self.run_plans(
@@ -496,12 +558,18 @@ impl ComputeBackend for AutoBackend {
             size,
             None,
             "demosaic",
+            route,
             |gpu, step| match step {
                 Step::Device => gpu.demosaic(algorithm, input).map(Some),
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {
-                        MemoryLimitedBackend::new(gpu, limit).demosaic_with(plan, algorithm, input)
+                        MemoryLimitedBackend::new(gpu, limit).demosaic_with(
+                            plan,
+                            algorithm,
+                            input,
+                            &mut Route::default(),
+                        )
                     })
                     .map(Some),
             },

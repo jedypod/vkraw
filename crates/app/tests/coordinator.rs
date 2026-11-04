@@ -19,7 +19,7 @@ use vkraw_app::{
     },
     viewer::{Presentation, ViewTarget, ViewerState},
 };
-use vkraw_core::scheduling::Boundary;
+use vkraw_core::{scheduling::Boundary, trace::Ran};
 
 fn settings() -> Settings {
     Settings {
@@ -193,6 +193,21 @@ fn preview_writes_nothing_and_render_frame_writes_exactly_one_exr() {
     let (events, summary) = h.finish(1);
     assert_eq!((summary.submitted, summary.succeeded), (1, 1), "{events:?}");
     assert_eq!(files(&out), [out.join("shoot/a.exr")]);
+    // The export's steps run from the decode to the encode, within its total.
+    let timings = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Export(ExportEvent::Frame {
+                outcome: FrameOutcome::Succeeded(timings),
+                ..
+            }) => Some(timings),
+            _ => None,
+        })
+        .unwrap();
+    let steps = &timings.trace.steps;
+    assert_eq!(steps.first().map(|s| s.name), Some("decode"), "{steps:?}");
+    assert_eq!(steps.last().map(|s| s.name), Some("encode"));
+    assert!(timings.trace.time() <= timings.total());
 
     // The preview equals production float development at export coordinates.
     let mut float = s.clone();
@@ -783,6 +798,19 @@ fn toggling_a_setting_back_shows_the_previous_image() {
     let mut s = settings();
     let on = preview(&s);
     assert_eq!(on.start, None);
+    let steps = |image: &PreviewImage| -> Vec<(&'static str, Ran)> {
+        image
+            .timings
+            .trace
+            .steps
+            .iter()
+            .map(|s| (s.name, s.ran))
+            .collect()
+    };
+    let ran = steps(&on);
+    assert_eq!(ran.first(), Some(&("decode", Ran::Cpu)));
+    assert!(ran.iter().all(|(_, ran)| *ran != Ran::Cached), "{ran:?}");
+    assert!(on.timings.trace.time() <= on.timings.total());
     s.lowpass = false;
     let off = preview(&s);
     assert_eq!(off.start, Some(Boundary::Demosaiced));
@@ -791,6 +819,10 @@ fn toggling_a_setting_back_shows_the_previous_image() {
     s.lowpass = true;
     let on = preview(&s);
     assert_eq!(on.start, Some(Boundary::Developed));
+    // A finished image is served with the steps that made it, all cached.
+    let cached: Vec<_> = ran.iter().map(|(name, _)| (*name, Ran::Cached)).collect();
+    assert_eq!(steps(&on), cached);
+    assert_eq!(on.timings.trace.time(), Duration::ZERO);
     drop(off);
     s.lowpass = false;
     let off = preview(&s);

@@ -78,6 +78,8 @@ pub struct FrameTimings {
     pub color: Duration,
     pub encode: Duration,
     pub warnings: Vec<String>,
+    /// The steps the frame ran, where and for how long.
+    pub trace: vkraw_core::trace::Trace,
 }
 impl FrameTimings {
     pub fn total(&self) -> Duration {
@@ -93,6 +95,7 @@ impl From<&scheduling::Timings> for FrameTimings {
             color: t.color,
             encode: t.encode,
             warnings: t.warnings.clone(),
+            trace: t.trace.clone(),
         }
     }
 }
@@ -702,6 +705,8 @@ struct Prefetch {
 struct Finished {
     view: Arc<ViewImage>,
     warnings: Vec<String>,
+    /// The steps that developed it.
+    trace: vkraw_core::trace::Trace,
     backend: String,
     live: Option<Arc<LiveColor>>,
 }
@@ -783,6 +788,7 @@ fn run_preview(
         let finished = Finished {
             view: image.view.clone(),
             warnings: image.warnings.clone(),
+            trace: image.timings.trace.clone(),
             backend: image.backend.clone(),
             live: image.live.clone(),
         };
@@ -806,12 +812,17 @@ fn run_preview(
         inner.emit(Event::Preview(PreviewEvent::Ready(image)));
     };
     if let Some((finished, retention)) = cached {
+        let mut trace = finished.trace.clone();
+        trace.cache();
         publish(PreviewImage {
             frame,
             revision,
             processing_key,
             view: finished.view.clone(),
-            timings: FrameTimings::default(),
+            timings: FrameTimings {
+                trace,
+                ..FrameTimings::default()
+            },
             warnings: finished.warnings.clone(),
             backend: finished.backend.clone(),
             processing: effective.processing.clone(),
@@ -945,6 +956,7 @@ fn develop_neighbour(
     let finished = Finished {
         view: Arc::new(value),
         warnings: preview.warnings,
+        trace: preview.timings.trace,
         backend: backend.describe(),
         live: LiveColor::new(preview.camera, &effective.develop).map(Arc::new),
     };

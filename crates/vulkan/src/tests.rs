@@ -171,7 +171,7 @@ fn out_of_memory_replans_device_tiles_and_stays_on_the_gpu() {
         }
     }
     let transfer = tight
-        .try_demosaic_with_transfer(&DWI, &input, &LOG)
+        .try_demosaic_with_transfer(&DWI, &input, &LOG, &mut Default::default())
         .unwrap()
         .expect("device tiles");
     assert_eq!(transfer.size(), input.size());
@@ -195,7 +195,7 @@ fn repeated_out_of_memory_leaves_one_frame_to_the_host() {
     );
     assert!(
         starved
-            .try_demosaic_with_transfer(&DWI, &input, &LOG)
+            .try_demosaic_with_transfer(&DWI, &input, &LOG, &mut Default::default())
             .unwrap()
             .is_none()
     );
@@ -305,7 +305,7 @@ fn transfer_admission_failure_keeps_original_input() {
     .unwrap();
     let original: Vec<_> = input.samples().iter().map(|v| v.to_bits()).collect();
     assert!(
-        auto.try_demosaic_with_transfer(&DWI, &input, &LOG)
+        auto.try_demosaic_with_transfer(&DWI, &input, &LOG, &mut Default::default())
             .unwrap()
             .is_none()
     );
@@ -955,7 +955,7 @@ fn float_output_matches_the_host_colour_path_for_every_algorithm() {
                 panic!("float output is f32 RGB")
             };
             let mut host = gpu
-                .try_demosaic_with_transfer(algorithm, &input, curve)
+                .try_demosaic_with_transfer(algorithm, &input, curve, &mut Default::default())
                 .unwrap()
                 .unwrap();
             color.apply(&mut host).unwrap();
@@ -1002,7 +1002,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
                     .unwrap()
                     .into_half();
                 let mut rgb = gpu
-                    .try_demosaic_with_transfer(algorithm, &input, curve)
+                    .try_demosaic_with_transfer(algorithm, &input, curve, &mut Default::default())
                     .unwrap()
                     .unwrap();
                 color.apply(&mut rgb).unwrap();
@@ -1151,6 +1151,8 @@ pub(crate) struct Hooks {
     submitted: Mutex<Option<Hook>>,
     /// The thread whose next download fails as a device fault would.
     fault: Mutex<Option<std::thread::ThreadId>>,
+    /// The thread whose downloads fail as a frame's data would, until reset.
+    decline: Mutex<Option<std::thread::ThreadId>>,
 }
 impl Hooks {
     /// Called after an execution submits and releases the device lock.
@@ -1166,6 +1168,9 @@ impl Hooks {
         if *fault == Some(std::thread::current().id()) {
             *fault = None;
             anyhow::bail!("injected device fault");
+        }
+        if *lock(&self.decline) == Some(std::thread::current().id()) {
+            return Err(FrameError("injected nonfinite result".into()).into());
         }
         Ok(())
     }
@@ -1717,4 +1722,164 @@ fn host_work_keeps_the_callers_pool_jobs_waiting() {
         !ran_during,
         "a job of the caller's pool ran during host work"
     );
+}
+
+/// A 241x233 Bayer frame that develops on every route.
+fn trace_frame() -> vkraw_core::raw::RawFrame {
+    let size = Size::new(241, 233).unwrap();
+    vkraw_core::raw::RawFrame {
+        mosaic: plan_input(),
+        crop: vkraw_core::image::Rect::full(size),
+        active_area: vkraw_core::image::Rect::full(size),
+        source_orientation: vkraw_core::image::Orientation(1),
+        applied_orientation: vkraw_core::image::Orientation(1),
+        clipping: [1.; 3],
+        white_level: 1.,
+        lateral_ca: None,
+        metadata: Default::default(),
+        gpu_resident: None,
+    }
+}
+/// The developed frame's trace under `options` on `backend`.
+fn trace_of(
+    frame: vkraw_core::raw::RawFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+) -> vkraw_core::trace::Trace {
+    vkraw_core::develop::develop_for_output(frame, options, backend, ExrSampleType::Half)
+        .unwrap()
+        .trace
+}
+fn ran(trace: &vkraw_core::trace::Trace, step: &str) -> (Ran, String) {
+    let step = trace
+        .step(step)
+        .unwrap_or_else(|| panic!("no {step} in {trace:#?}"));
+    (step.ran, step.note.clone().unwrap_or_default())
+}
+use vkraw_core::trace::Ran;
+/// Each route records where the demosaic ran: the whole frame on the GPU,
+/// GPU tiles after the whole frame ran out of memory, and the CPU after
+/// the GPU declined the frame or ran out of memory, with the reason.
+#[test]
+fn a_frame_records_where_its_demosaic_ran() {
+    let Some(gpu) = test_gpu() else { return };
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let algorithm = options.algorithm.clone();
+    let whole = device_working_bytes(plan_input().size(), algorithm.as_ref(), false).unwrap();
+    let roomy = auto(gpu);
+    let trace = trace_of(trace_frame(), &options, &roomy);
+    assert_eq!(ran(&trace, "demosaic + colour"), (Ran::Gpu, String::new()));
+    assert!(trace.step("demosaic").is_none() && trace.step("colour").is_none());
+
+    let tight = auto(
+        VulkanBackend::new()
+            .unwrap()
+            .with_memory_limit(whole / 3)
+            .unwrap(),
+    );
+    let (where_, note) = ran(
+        &trace_of(trace_frame(), &options, &tight),
+        "demosaic + colour",
+    );
+    assert_eq!(where_, Ran::GpuTiles);
+    assert!(note.contains("whole frame out of GPU memory"), "{note}");
+
+    let starved = auto(VulkanBackend::new().unwrap().with_memory_limit(1).unwrap());
+    let trace = trace_of(trace_frame(), &options, &starved);
+    let (where_, note) = ran(&trace, "demosaic");
+    assert_eq!(where_, Ran::Cpu);
+    assert!(note.contains("out of memory"), "{note}");
+    assert_eq!(ran(&trace, "colour").0, Ran::Cpu);
+
+    let Some(gpu) = roomy.gpu.as_ref() else {
+        unreachable!()
+    };
+    *lock(&gpu.hooks.decline) = Some(std::thread::current().id());
+    let trace = trace_of(trace_frame(), &options, &roomy);
+    *lock(&gpu.hooks.decline) = None;
+    let (where_, note) = ran(&trace, "demosaic");
+    assert_eq!(where_, Ran::Cpu);
+    assert!(note.contains("declined this frame"), "{note}");
+    assert_eq!(roomy.name(), "gpu");
+
+    let trace = trace_of(trace_frame(), &options, &AutoBackend::cpu_only());
+    assert_eq!(ran(&trace, "demosaic"), (Ran::Cpu, String::new()));
+}
+/// With the axial pass and RHI, the pass and the highlight solve run on
+/// the GPU, the finish on the host; the steps fit in the frame's times.
+#[test]
+fn a_frame_records_the_gpu_axial_pass_and_highlight_solve() {
+    let Some(gpu) = test_gpu() else { return };
+    // A clipped disc for RHI to repair.
+    let frame = vkraw_core::raw::RawFrame {
+        mosaic: CfaImage::new(
+            Plane::from_fn(Size::new(241, 233).unwrap(), |x, y| {
+                let (dx, dy) = (x as f32 - 120., y as f32 - 116.);
+                let level = 1.4 - (dx * dx + dy * dy).sqrt() / 60.;
+                level.clamp(0.05, 1.) * (0.6 + 0.4 * ((x + y) % 2) as f32)
+            }),
+            BayerPattern::Grbg,
+        )
+        .unwrap(),
+        ..trace_frame()
+    };
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        axial_ca: Some(vkraw_core::axial_ca::Settings::default()),
+        ..Default::default()
+    };
+    let developed =
+        vkraw_core::develop::develop_for_output(frame, &options, &auto(gpu), ExrSampleType::Half)
+            .unwrap();
+    let trace = &developed.trace;
+    assert_eq!(ran(trace, "axial CA").0, Ran::Gpu, "{trace:#?}");
+    assert_eq!(ran(trace, "highlight solve").0, Ran::Gpu, "{trace:#?}");
+    assert_eq!(ran(trace, "highlight finish").0, Ran::Cpu);
+    assert_eq!(ran(trace, "demosaic + colour").0, Ran::Gpu);
+    let total = developed.demosaic_time
+        + developed.color_time
+        + developed.highlight_time.unwrap_or_default();
+    assert!(trace.time() <= total, "{trace:#?} {total:?}");
+}
+/// An X-Trans frame demosaics on the GPU's X-Trans kernel; its axial pass
+/// follows the demosaic on the host, and so does colour.
+#[test]
+fn an_xtrans_frame_records_its_routes() {
+    let Some(gpu) = test_gpu() else { return };
+    let pattern =
+        vkraw_core::image::XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG")
+            .unwrap();
+    let size = Size::new(240, 234).unwrap();
+    let frame = || vkraw_core::raw::RawFrame {
+        mosaic: CfaImage::new(
+            Plane::from_fn(size, |x, y| ((x * 7 + y * 3) % 11) as f32 / 11.),
+            pattern,
+        )
+        .unwrap(),
+        crop: vkraw_core::image::Rect::full(size),
+        active_area: vkraw_core::image::Rect::full(size),
+        ..trace_frame()
+    };
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let auto = auto(gpu);
+    assert_eq!(
+        ran(&trace_of(frame(), &options, &auto), "demosaic + colour").0,
+        Ran::Gpu
+    );
+    let axial = DevelopOptions {
+        axial_ca: Some(vkraw_core::axial_ca::Settings::default()),
+        ..options
+    };
+    let trace = trace_of(frame(), &axial, &auto);
+    assert_eq!(ran(&trace, "demosaic").0, Ran::Gpu, "{trace:#?}");
+    assert_eq!(ran(&trace, "axial CA").0, Ran::Cpu);
+    assert_eq!(ran(&trace, "colour").0, Ran::Cpu);
 }

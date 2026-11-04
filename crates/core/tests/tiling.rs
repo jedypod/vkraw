@@ -316,6 +316,7 @@ impl ComputeBackend for FailingDevice {
         algorithm: &dyn DemosaicAlgorithm,
         input: &CfaImage<vkraw_core::image::Linear>,
         curve: &dyn DemosaicTransfer,
+        _: &mut vkraw_core::trace::Route,
     ) -> anyhow::Result<Option<RgbImage<vkraw_core::image::Linear>>> {
         use std::sync::atomic::Ordering;
         if self.disabled.load(Ordering::Relaxed) || self.calls.fetch_add(1, Ordering::Relaxed) == 1

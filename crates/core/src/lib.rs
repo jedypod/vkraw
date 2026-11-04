@@ -18,4 +18,5 @@ pub mod raw;
 pub mod scheduling;
 pub mod source;
 pub mod tiling;
+pub mod trace;
 pub mod transfer;

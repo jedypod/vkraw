@@ -719,6 +719,7 @@ mod tests {
             color_time: Default::default(),
             highlight_time: None,
             warnings: Vec::new(),
+            trace: Default::default(),
         })
         .unwrap()
     }
@@ -1182,6 +1183,7 @@ mod tests {
             color_time: Default::default(),
             highlight_time: None,
             warnings: Vec::new(),
+            trace: Default::default(),
         })
         .unwrap();
         let at_100 = Placement {
@@ -1250,6 +1252,7 @@ mod tests {
             color_time: Default::default(),
             highlight_time: None,
             warnings: Vec::new(),
+            trace: Default::default(),
         })
         .unwrap();
         let display = Display {

@@ -36,6 +36,8 @@ pub struct CameraMetadata {
     pub exif: crate::encoding::Metadata,
     /// Conditions the decoder found, reported with the developed frame.
     pub warnings: Vec<String>,
+    /// The steps run on the frame so far, reported with the developed frame.
+    pub trace: crate::trace::Trace,
 }
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.
@@ -90,6 +92,13 @@ impl Decoded {
         match self {
             Self::Cfa(_) => Layout::Mosaic,
             Self::Rgb(_) => Layout::Rgb,
+        }
+    }
+    /// The steps run on the frame so far.
+    pub fn trace_mut(&mut self) -> &mut crate::trace::Trace {
+        match self {
+            Self::Cfa(frame) => &mut frame.metadata.trace,
+            Self::Rgb(frame) => &mut frame.metadata.trace,
         }
     }
 }
