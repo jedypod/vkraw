@@ -146,14 +146,17 @@ impl AutoBackend {
     /// fresh memory sample and, failing that, leaves this frame to the host,
     /// as does any other failure by [`Self::fall_back`]. A sample beyond
     /// binary16 is the frame's on every route and is returned. `name` names
-    /// the work in messages; `curve` selects the tiles' transfer route.
-    /// `route` reports where it ran; the host route is the CPU's.
+    /// the work in messages; `curve` selects the tiles' transfer route, and
+    /// `tiles` says whether the work has one: a route without tiles leaves an
+    /// out-of-memory frame to the host. `route` reports where it ran; the
+    /// host route is the CPU's.
     #[allow(clippy::too_many_arguments)]
     fn run_plans<T>(
         &self,
         algorithm: &dyn DemosaicAlgorithm,
         size: Size,
         curve: Option<&dyn vkraw_core::transfer::DemosaicTransfer>,
+        tiles: bool,
         name: &str,
         route: &mut Route,
         mut attempt: impl FnMut(&VulkanBackend, Step) -> Result<Option<T>>,
@@ -188,7 +191,10 @@ impl AutoBackend {
             if classify(&error) != Failure::Frame {
                 gpu.release_workspace();
             }
-            if whole && classify(&error) == Failure::Memory && algorithm.descriptor().halo.is_some()
+            if whole
+                && tiles
+                && classify(&error) == Failure::Memory
+                && algorithm.descriptor().halo.is_some()
             {
                 gpu.refresh_memory();
                 let plan = gpu.working_bytes(size, algorithm).and_then(|limit| {
@@ -297,6 +303,7 @@ impl ComputeBackend for AutoBackend {
             algorithm,
             size,
             Some(curve),
+            true,
             "transfer",
             route,
             |gpu, step| match step {
@@ -357,6 +364,7 @@ impl ComputeBackend for AutoBackend {
             algorithm,
             size,
             Some(curve),
+            true,
             "develop",
             route,
             |gpu, step| match step {
@@ -407,6 +415,7 @@ impl ComputeBackend for AutoBackend {
             algorithm,
             input.size(),
             Some(curve),
+            false,
             "lateral CA",
             route,
             |gpu, step| match step {
@@ -419,6 +428,7 @@ impl ComputeBackend for AutoBackend {
                     correction.clone(),
                     &mut Route::default(),
                 ),
+                // Never planned: the route has no tiles.
                 Step::DeviceTiles(_) => Ok(None),
             },
             || Ok(None),
@@ -454,6 +464,7 @@ impl ComputeBackend for AutoBackend {
             algorithm,
             input.size(),
             Some(curve),
+            false,
             "lateral CA",
             route,
             |gpu, step| match step {
@@ -466,6 +477,7 @@ impl ComputeBackend for AutoBackend {
                     correction,
                     &mut Route::default(),
                 ),
+                // Never planned: the route has no tiles.
                 Step::DeviceTiles(_) => Ok(None),
             },
             || Ok(None),
@@ -601,6 +613,7 @@ impl ComputeBackend for AutoBackend {
             algorithm,
             size,
             None,
+            true,
             "demosaic",
             route,
             |gpu, step| match step {

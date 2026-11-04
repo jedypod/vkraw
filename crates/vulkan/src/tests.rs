@@ -1933,3 +1933,45 @@ fn frames_after_the_gpu_is_disabled_record_why() {
         );
     }
 }
+/// The fused lateral CA route has no tiles: a whole frame out of GPU memory
+/// is left to the host at once, and the route says why.
+#[test]
+fn an_untiled_route_out_of_memory_keeps_the_reason() {
+    if test_gpu().is_none() {
+        return;
+    }
+    let input = plan_input();
+    let whole = device_working_bytes(input.size(), &DWI, false).unwrap();
+    let tight = auto(
+        VulkanBackend::new()
+            .unwrap()
+            .with_memory_limit(whole / 3)
+            .unwrap(),
+    );
+    let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+    let size = input.size();
+    let correction = vkraw_core::lateral_ca::Correction {
+        area: vkraw_core::image::Rect::full(size),
+        centre: [(size.width - 1) as f32 / 2., (size.height - 1) as f32 / 2.],
+        radius: (size.width as f32 / 2.).hypot(size.height as f32 / 2.),
+        settings: Default::default(),
+        source: Default::default(),
+    };
+    let mut route = Route::default();
+    let developed = tight
+        .try_develop_lateral_ca(
+            &DWI,
+            &input,
+            &LOG,
+            &color,
+            ExrSampleType::Float,
+            correction,
+            &mut route,
+        )
+        .unwrap();
+    assert!(developed.is_none());
+    assert_eq!(route.ran, Ran::Cpu);
+    let note = route.note.unwrap_or_default();
+    assert!(note.starts_with("GPU out of memory ("), "{note}");
+    assert_eq!(tight.name(), "gpu");
+}
