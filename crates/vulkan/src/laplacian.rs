@@ -561,7 +561,9 @@ impl super::VulkanBackend {
         }
         let submission = self.queue.submit([encoder.finish()]);
         let waiting = std::time::Instant::now();
-        let ticks = frame.timestamps.as_ref().map(|t| t.map());
+        if let Some(timestamps) = &mut frame.timestamps {
+            timestamps.map();
+        }
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         pool.readback
             .slice(..bytes)
@@ -574,10 +576,8 @@ impl super::VulkanBackend {
         })?;
         rx.recv_timeout(Duration::from_secs(1))
             .context("Laplacian download timeout")??;
-        if let (Some(rx), Some(timestamps)) = (ticks, &frame.timestamps) {
-            rx.recv_timeout(Duration::from_secs(1))
-                .context("Laplacian timestamp timeout")??;
-            frame.profile.gpu_execution_ms = Some(timestamps.read(&self.queue).span(0, 1));
+        if let Some(timestamps) = &mut frame.timestamps {
+            frame.profile.gpu_execution_ms = Some(timestamps.read(self)?.span(0, 1));
         }
         let copying = std::time::Instant::now();
         frame.profile.mapping_wait_ms += (copying - waiting).as_secs_f64() * 1000.;

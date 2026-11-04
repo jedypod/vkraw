@@ -66,6 +66,8 @@ pub(crate) struct Timestamps {
     queries: wgpu::QuerySet,
     resolved: wgpu::Buffer,
     readback: wgpu::Buffer,
+    /// The readback buffer's map, once [`Self::map`] asked for it.
+    mapped: Option<crate::Mapped>,
     /// Timestamps can be written anywhere in an encoder, not only at the
     /// boundaries of compute passes.
     pub inside_encoders: bool,
@@ -101,6 +103,7 @@ impl Timestamps {
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }),
+            mapped: None,
             inside_encoders: device
                 .features()
                 .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
@@ -138,25 +141,35 @@ impl Timestamps {
         encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, u64::from(count) * 8);
     }
     /// Map the readback buffer, once the submission that resolved it is done.
-    pub fn map(&self) -> crate::Mapped {
+    pub fn map(&mut self) {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.readback
             .slice(..)
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        rx
+        self.mapped = Some(rx);
     }
-    /// The mapped timestamps; unmaps the readback buffer.
-    pub fn read(&self, queue: &wgpu::Queue) -> Ticks {
+    /// The timestamps, once the map [`Self::map`] asked for completes, after
+    /// the submission that resolved them; unmaps the readback buffer.
+    pub fn read(&mut self, backend: &crate::VulkanBackend) -> anyhow::Result<Ticks> {
+        use anyhow::Context;
+        let mapped = self
+            .mapped
+            .take()
+            .context("GPU timestamps were not mapped")?;
+        mapped
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .context("GPU timestamp map timeout")??;
+        let queue = &backend.queue;
         let mapped = self.readback.slice(..).get_mapped_range();
         let ticks = bytemuck::cast_slice::<u8, u64>(&mapped).to_vec();
         drop(mapped);
         self.readback.unmap();
-        Ticks {
+        Ok(Ticks {
             ticks,
             ms_per_tick: f64::from(queue.get_timestamp_period()) / 1e6,
-        }
+        })
     }
 }
 /// Timestamps read back.

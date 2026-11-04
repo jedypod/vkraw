@@ -92,7 +92,6 @@ pub(crate) struct Readback {
     download: u64,
     submission: wgpu::SubmissionIndex,
     mapped: Mapped,
-    timestamps: Option<Mapped>,
     /// Packed binary16 planes after a flag word, rather than three f32 planes.
     packed: bool,
     size: Size,
@@ -992,16 +991,16 @@ impl VulkanBackend {
         });
         let submission = self.queue.submit([encoder.finish()]);
         let mapping = Instant::now();
-        let timestamp_rx = self
-            .timed(state, |frame| {
-                frame.profile.host_encode_submit_ms = frame
-                    .encode
-                    .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.)
-                    - allocation_ms
-                    - frame.encoded_allocation_ms;
-                frame.timestamps.as_ref().map(profile::Timestamps::map)
-            })
-            .flatten();
+        self.timed(state, |frame| {
+            frame.profile.host_encode_submit_ms = frame
+                .encode
+                .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.)
+                - allocation_ms
+                - frame.encoded_allocation_ms;
+            if let Some(timestamps) = &mut frame.timestamps {
+                timestamps.map();
+            }
+        });
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         readback
             .slice(..download)
@@ -1013,7 +1012,6 @@ impl VulkanBackend {
             download,
             submission,
             mapped: rx,
-            timestamps: timestamp_rx,
             packed: packed.is_some(),
             size,
             bytes,
@@ -1080,7 +1078,6 @@ impl Readback {
             download,
             submission,
             mapped: rx,
-            timestamps: timestamp_rx,
             packed,
             size,
             bytes,
@@ -1091,12 +1088,9 @@ impl Readback {
             timeout: Some(Duration::from_secs(60)),
         })?;
         rx.recv_timeout(Duration::from_secs(1))??;
-        if let Some(rx) = timestamp_rx {
-            rx.recv_timeout(Duration::from_secs(1))??;
-        }
         frame.profile.mapping_wait_ms = mapping.elapsed().as_secs_f64() * 1000.;
-        if let Some(timestamps) = &frame.timestamps {
-            let ticks = timestamps.read(&backend.queue);
+        if let Some(timestamps) = &mut frame.timestamps {
+            let ticks = timestamps.read(backend)?;
             frame.profile.gpu_execution_ms = Some(ticks.span(0, 1));
             for (i, stage) in frame.profile.stages.iter_mut().enumerate() {
                 stage.gpu_ms = Some(ticks.span(4 + 2 * i, 5 + 2 * i));

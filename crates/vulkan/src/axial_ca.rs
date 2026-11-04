@@ -960,12 +960,12 @@ impl super::VulkanBackend {
                     timestamps.resolve(encoder, stamps);
                 }
             })?;
-        let ticks = frame.timestamps.as_ref().map(|t| t.map());
+        if let Some(timestamps) = &mut frame.timestamps {
+            timestamps.map();
+        }
         let samples = self.read_axial_ca(&pool.download, bytes, submission, frame)?;
-        if let (Some(rx), Some(timestamps)) = (ticks, &frame.timestamps) {
-            rx.recv_timeout(Duration::from_secs(1))
-                .context("axial CA timestamp timeout")??;
-            let ticks = timestamps.read(&self.queue);
+        if let Some(timestamps) = &mut frame.timestamps {
+            let ticks = timestamps.read(self)?;
             let passes = (0..stamps as usize / 2).map(|pass| ticks.span(2 * pass, 2 * pass + 1));
             frame.profile.gpu_execution_ms = Some(passes.sum());
         }
