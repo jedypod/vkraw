@@ -59,6 +59,8 @@ pub struct ViewerState {
     error: Option<String>,
     /// The developing stage, and whether a batch is running.
     stage: Option<(Stage, bool)>,
+    /// Requests time their GPU steps ([`PreviewRequest::gpu_timing`]).
+    gpu_timing: bool,
 }
 impl ViewerState {
     pub fn target(&self) -> Option<&ViewTarget> {
@@ -90,6 +92,17 @@ impl ViewerState {
         self.requested = None;
         true
     }
+    /// Time the target's GPU steps from now on; turning it on requests the
+    /// target again, so its steps are timed.
+    pub fn set_gpu_timing(&mut self, on: bool) {
+        if on && !self.gpu_timing {
+            self.requested = None;
+        }
+        self.gpu_timing = on;
+    }
+    pub fn gpu_timing(&self) -> bool {
+        self.gpu_timing
+    }
     /// Whether the current settings need a new request for the target.
     pub fn needs_request(&self, processing_key: u64) -> bool {
         let Some(target) = &self.target else {
@@ -118,7 +131,7 @@ impl ViewerState {
             effective: effective.clone(),
             neighbours: Vec::new(),
             presolve: None,
-            gpu_timing: false,
+            gpu_timing: self.gpu_timing,
         })
     }
     fn latest(&self, revision: u64, frame: FrameId) -> bool {

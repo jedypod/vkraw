@@ -170,7 +170,8 @@ pub struct PreviewRequest {
     pub presolve: Option<(vkraw_core::lateral_ca::Shared, FrameSource)>,
     /// Time this frame's GPU steps on the GPU itself
     /// ([`vkraw_core::develop::DevelopOptions::gpu_timing`]); never its
-    /// neighbours' prefetches.
+    /// neighbours' prefetches. A finished preview in the cache is developed
+    /// again, from its deepest cached stage, so its steps are timed.
     pub gpu_timing: bool,
 }
 /// A developed preview. Dropping the last reference releases its charge.
@@ -188,6 +189,8 @@ pub struct PreviewImage {
     /// The cached boundary the preview started from; None when it read the
     /// file.
     pub start: Option<Boundary>,
+    /// The GPU once the preview was ready; None without one.
+    pub gpu: Option<vkraw_core::gpu_status::GpuStatus>,
     live: Option<Arc<LiveColor>>,
     _retention: Retention,
 }
@@ -779,7 +782,9 @@ fn run_preview(
     };
     // A file that cannot be read is reported by the develop below.
     let identity = source::identity(&source).ok();
-    let cached = identity.and_then(|i| shared.take_developed::<Finished>(&source, i, developed));
+    let cached = identity
+        .filter(|_| !gpu_timing)
+        .and_then(|i| shared.take_developed::<Finished>(&source, i, developed));
     // What was on screen stays one step away: the image left behind unless it
     // shows old settings, or this image's previous settings to go back to.
     if let Some(shown) = &state.shown
@@ -832,6 +837,7 @@ fn run_preview(
             backend: finished.backend.clone(),
             processing: effective.processing.clone(),
             start: Some(Boundary::Developed),
+            gpu: backend.compute.gpu_status(),
             live: finished.live.clone(),
             _retention: retention,
         });
@@ -884,6 +890,7 @@ fn run_preview(
                 backend: backend.describe(),
                 processing: effective.processing.clone(),
                 start: preview.start,
+                gpu: backend.compute.gpu_status(),
                 live: LiveColor::new(preview.camera, &effective.develop).map(Arc::new),
                 _retention: preview.retention,
             });

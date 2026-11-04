@@ -678,6 +678,69 @@ fn prores_exports_one_movie_per_sequence_and_skips_other_frames() {
     assert!(!lone.exists());
 }
 
+/// A timed request develops again a frame whose finished preview is
+/// cached, the image left behind, so its steps are timed; the pixels are
+/// the same.
+#[test]
+fn timed_previews_develop_past_the_finished_cache() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng"]);
+    let h = Harness::new();
+    let s = settings();
+    let mut revision = 0;
+    let mut preview = |frame: usize, gpu_timing| -> Arc<PreviewImage> {
+        revision += 1;
+        h.coordinator.request_preview(PreviewRequest {
+            frame: ids[frame],
+            source: queue.frame(ids[frame]).unwrap().source.clone(),
+            revision,
+            effective: s.resolve(&Registries::BUILTIN).unwrap(),
+            neighbours: vec![queue.frame(ids[1 - frame]).unwrap().source.clone()],
+            presolve: None,
+            gpu_timing,
+        });
+        let events = h.until(|e| {
+            matches!(
+                e,
+                Event::Preview(PreviewEvent::Ready(_) | PreviewEvent::Failed { .. })
+            )
+        });
+        match events.last() {
+            Some(Event::Preview(PreviewEvent::Ready(image))) => image.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    // Held as the viewer holds what it shows until the next image is ready.
+    let first = preview(0, false);
+    let shown = preview(1, false);
+    let again = preview(0, false);
+    assert_eq!(again.start, Some(Boundary::Developed));
+    let shown = (shown, again, preview(1, false));
+    let timed = preview(0, true);
+    assert_ne!(timed.start, Some(Boundary::Developed));
+    drop(shown);
+    assert_eq!(first.view.levels[0].rgb, timed.view.levels[0].rgb);
+    assert!(!timed.timings.trace.steps.is_empty());
+    // Turning timing on asks for the shown frame again; off does not.
+    let mut viewer = ViewerState::default();
+    viewer.open = true;
+    let frame = queue.frame(ids[0]).unwrap();
+    viewer.set_target(Some(ViewTarget {
+        frame: ids[0],
+        name: frame.name(),
+        source: frame.source.clone(),
+    }));
+    let effective = s.resolve(&Registries::BUILTIN).unwrap();
+    let key = effective.processing_key();
+    assert!(!viewer.request(&effective).unwrap().gpu_timing);
+    assert!(!viewer.needs_request(key));
+    viewer.set_gpu_timing(true);
+    assert!(viewer.needs_request(key));
+    assert!(viewer.request(&effective).unwrap().gpu_timing);
+    viewer.set_gpu_timing(false);
+    assert!(!viewer.needs_request(key));
+}
+
 /// Edits restart from the frame kept at the input of the stage edited. A step
 /// to another image prefetches its neighbours finished, and pixels match a
 /// preview from the file; after an edit they are only decoded.
