@@ -116,12 +116,12 @@ impl Route {
             note: self.note.or(other.note),
         }
     }
-    /// This route, taken after `declined` passed the work on: it keeps the
-    /// earlier note, which says why.
+    /// This route, taken after `declined` passed the work on: the earlier
+    /// note, which says why, comes first.
     pub fn after(self, declined: Route) -> Route {
         Route {
             ran: self.ran,
-            note: self.note.or(declined.note),
+            note: declined.note.or(self.note),
         }
     }
     /// This route for a frame that ran as tiles: a GPU route becomes
@@ -154,6 +154,10 @@ mod tests {
             note(Ran::GpuTiles, "first")
         );
         assert_eq!(Route::gpu().tiled().ran, Ran::GpuTiles);
+        assert_eq!(
+            note(Ran::Cpu, "later").after(note(Ran::Cpu, "first")),
+            note(Ran::Cpu, "first")
+        );
         assert_eq!(Route::default().tiled().ran, Ran::Cpu);
     }
 

@@ -2,7 +2,10 @@
 //! the host.
 use crate::{Failure, SampleRangeError, VulkanBackend, classify};
 use anyhow::Result;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    Mutex, PoisonError,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Route},
     color::processing::PixelColor,
@@ -19,6 +22,8 @@ pub struct AutoBackend {
     /// Frame failures since the GPU last succeeded: a GPU that fails every
     /// frame's data is disabled after [`FRAME_FAILURE_LIMIT`].
     pub(crate) frame_failures: AtomicUsize,
+    /// Why [`Self::fall_back`] disabled the GPU, for the frames after.
+    pub(crate) disabled_reason: Mutex<Option<String>>,
 }
 /// Consecutive frame failures that disable the GPU for the run.
 const FRAME_FAILURE_LIMIT: usize = 3;
@@ -28,6 +33,7 @@ impl AutoBackend {
             gpu: None,
             disabled: AtomicBool::new(true),
             frame_failures: AtomicUsize::new(0),
+            disabled_reason: Default::default(),
         }
     }
     pub fn new() -> Self {
@@ -45,6 +51,7 @@ impl AutoBackend {
                     gpu: Some(gpu),
                     disabled: AtomicBool::new(false),
                     frame_failures: AtomicUsize::new(0),
+                    disabled_reason: Default::default(),
                 },
                 None,
             ),
@@ -53,6 +60,7 @@ impl AutoBackend {
                     gpu: None,
                     disabled: AtomicBool::new(true),
                     frame_failures: AtomicUsize::new(0),
+                    disabled_reason: Default::default(),
                 },
                 Some(e),
             ),
@@ -74,6 +82,28 @@ impl AutoBackend {
             .as_ref()
             .filter(|gpu| !self.disabled.load(Ordering::Relaxed) && gpu.supports(algorithm))
     }
+    /// Why a route of this frame is refused: the GPU was disabled earlier in
+    /// the run, and why. None while enabled, or with no GPU at all.
+    fn refused(&self) -> Option<String> {
+        if self.gpu.is_none() || !self.disabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let reason = self
+            .disabled_reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        reason
+            .as_ref()
+            .map(|reason| format!("GPU disabled earlier: {reason}"))
+    }
+    /// Disable the GPU for the rest of the run after `reason`.
+    fn disable(&self, reason: String) {
+        self.disabled.store(true, Ordering::Relaxed);
+        *self
+            .disabled_reason
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(reason);
+    }
     /// The GPU completed a route: frame failures are no longer consecutive.
     fn succeeded(&self) {
         self.frame_failures.store(0, Ordering::Relaxed);
@@ -84,25 +114,30 @@ impl AutoBackend {
     /// any other failure disables it for the rest of the run. Prints the
     /// decision and returns it, for the frame's trace.
     fn fall_back(&self, route: &str, error: &anyhow::Error) -> String {
-        let (reason, consequence) = match classify(error) {
-            Failure::Memory => (format!("out of memory ({error:#})"), "this frame uses CPU"),
+        // The reason, and whether it disables the GPU for the run.
+        let (reason, disables) = match classify(error) {
+            Failure::Memory => (format!("out of memory ({error:#})"), false),
             Failure::Frame => {
                 let failures = self.frame_failures.fetch_add(1, Ordering::Relaxed) + 1;
                 if failures >= FRAME_FAILURE_LIMIT {
-                    self.disabled.store(true, Ordering::Relaxed);
                     (
                         format!("failed {failures} frames in a row ({error:#})"),
-                        "using CPU",
+                        true,
                     )
                 } else {
-                    (format!("declined this frame ({error:#})"), "it uses CPU")
+                    (format!("declined this frame ({error:#})"), false)
                 }
             }
-            Failure::Gpu => {
-                self.disabled.store(true, Ordering::Relaxed);
-                (format!("failed ({error:#})"), "using CPU")
-            }
+            Failure::Gpu => (format!("failed ({error:#})"), true),
         };
+        let consequence = match (disables, classify(error)) {
+            (true, _) => "using CPU",
+            (false, Failure::Memory) => "this frame uses CPU",
+            (false, _) => "it uses CPU",
+        };
+        if disables {
+            self.disable(format!("{route} {reason}"));
+        }
         eprintln!("Vulkan {route} {reason}; {consequence}");
         format!("GPU {reason}; {consequence}")
     }
@@ -125,6 +160,7 @@ impl AutoBackend {
         host: impl FnOnce() -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         let Some(gpu) = self.device_for(algorithm) else {
+            route.note = self.refused();
             return host();
         };
         let mut steps = std::collections::VecDeque::from([Step::Device]);
@@ -197,6 +233,8 @@ impl ComputeBackend for AutoBackend {
                 }
                 Err(error) => route.note = Some(self.fall_back("axial CA", &error)),
             }
+        } else {
+            route.note = self.refused();
         }
         Ok(None)
     }
@@ -227,6 +265,8 @@ impl ComputeBackend for AutoBackend {
                 }
                 Err(error) => route.note = Some(self.fall_back("highlight solve", &error)),
             }
+        } else {
+            route.note = self.refused();
         }
         system.solve_cpu(budget)
     }
@@ -249,6 +289,7 @@ impl ComputeBackend for AutoBackend {
         route: &mut Route,
     ) -> Result<Option<RgbImage<Linear>>> {
         if !self.supports_transfer(algorithm, curve) {
+            route.note = self.refused();
             return Ok(None);
         }
         let size = input.size();
@@ -308,6 +349,7 @@ impl ComputeBackend for AutoBackend {
         route: &mut Route,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
+            route.note = self.refused();
             return Ok(None);
         }
         let size = input.size();
@@ -358,6 +400,7 @@ impl ComputeBackend for AutoBackend {
         route: &mut Route,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
+            route.note = self.refused();
             return Ok(None);
         }
         self.run_plans(
@@ -404,6 +447,7 @@ impl ComputeBackend for AutoBackend {
         route: &mut Route,
     ) -> Result<Option<Developed>> {
         if !self.supports_transfer(algorithm, curve) {
+            route.note = self.refused();
             return Ok(None);
         }
         self.run_plans(
@@ -600,6 +644,7 @@ mod tests {
             gpu: None,
             disabled: AtomicBool::new(false),
             frame_failures: AtomicUsize::new(0),
+            disabled_reason: Default::default(),
         };
         let frame = anyhow::Error::new(crate::FrameError("nonfinite".into())).context("route");
         auto.fall_back("test", &frame);

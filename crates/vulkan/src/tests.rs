@@ -108,6 +108,7 @@ fn cpu_only_algorithms_do_not_disable_the_gpu() {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     };
     let input = CfaImage::<Interpolation>::new(
         Plane::from_fn(Size::new(9, 7).unwrap(), |x, y| (x + y) as f32 / 16.),
@@ -134,6 +135,7 @@ fn auto(gpu: VulkanBackend) -> AutoBackend {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     }
 }
 fn rgb(developed: Developed) -> RgbImage<Linear> {
@@ -296,6 +298,7 @@ fn transfer_admission_failure_keeps_original_input() {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     };
     let size = Size::new(35, 31).unwrap();
     let input = CfaImage::new(
@@ -422,6 +425,7 @@ fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     };
     for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
         if !auto.gpu.as_ref().unwrap().supports(algorithm) {
@@ -598,6 +602,7 @@ fn residual_backend_admission_selects_explicit_and_automatic_workspaces() {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     };
     let size = Size::new(6064, 4042).unwrap();
     let algorithm = &RI;
@@ -695,6 +700,7 @@ fn xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host() {
         gpu: test_gpu(),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     };
     if let Some(gpu) = &auto.gpu {
         assert!(!gpu.supports(&Mono));
@@ -866,6 +872,7 @@ fn half_tiles_match_the_whole_frame_device_readback() {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     };
     let gpu = auto.gpu.as_ref().unwrap();
     let color = PixelColor::new(
@@ -1048,6 +1055,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
         gpu: Some(gpu),
         disabled: AtomicBool::new(false),
         frame_failures: AtomicUsize::new(0),
+        disabled_reason: Default::default(),
     };
     let error = auto
         .try_develop(&DWI, &bright, &LINEAR, &color, ExrSampleType::Half)
@@ -1586,6 +1594,7 @@ fn gpu_limit_failure_retries_and_disables_vulkan() {
             gpu: Some(gpu),
             disabled: AtomicBool::new(false),
             frame_failures: AtomicUsize::new(0),
+            disabled_reason: Default::default(),
         };
         let size = Size::new(5, 5).unwrap();
         let input = CfaImage::new(
@@ -1888,4 +1897,39 @@ fn an_xtrans_frame_records_its_routes() {
     assert_eq!(ran(&trace, "demosaic").0, Ran::Gpu, "{trace:#?}");
     assert_eq!(ran(&trace, "axial CA").0, Ran::Cpu);
     assert_eq!(ran(&trace, "colour").0, Ran::Cpu);
+}
+/// After a device fault disables the GPU, the faulting frame's demosaic
+/// records the failure, and every later frame's routes record that the GPU
+/// was disabled earlier, and why.
+#[test]
+fn frames_after_the_gpu_is_disabled_record_why() {
+    let Some(gpu) = test_gpu() else { return };
+    let options = DevelopOptions {
+        white_balance: vkraw_core::color::camera::WhiteBalance::None,
+        axial_ca: Some(vkraw_core::axial_ca::Settings::default()),
+        ..Default::default()
+    };
+    let auto = auto(gpu);
+    let Some(gpu) = auto.gpu.as_ref() else {
+        unreachable!()
+    };
+    *lock(&gpu.hooks.fault) = Some(std::thread::current().id());
+    let trace = trace_of(trace_frame(), &options, &auto);
+    assert_eq!(auto.name(), "cpu");
+    let (where_, note) = ran(&trace, "demosaic");
+    assert_eq!(where_, Ran::Cpu);
+    assert!(
+        note.starts_with("GPU failed (") && note.contains("injected device fault"),
+        "{note}"
+    );
+    let trace = trace_of(trace_frame(), &options, &auto);
+    for step in ["axial CA", "demosaic"] {
+        let (where_, note) = ran(&trace, step);
+        assert_eq!(where_, Ran::Cpu);
+        assert!(
+            note.starts_with("GPU disabled earlier: develop failed (")
+                && note.contains("injected device fault"),
+            "{step}: {note}"
+        );
+    }
 }
