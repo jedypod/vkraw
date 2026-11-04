@@ -2,6 +2,7 @@
 //! them. A still is one raw file; a clip is a container holding a sequence of
 //! frames, read through the [`Clip`] of its [`Format`].
 mod mlv;
+mod mov;
 
 use crate::{
     image::OrientOptions,
