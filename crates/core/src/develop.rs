@@ -872,25 +872,9 @@ pub(crate) fn develop_reconstructed(
         }
     };
     let mosaic_solve = frame.lateral_ca.clone();
-    let correction =
-        options
-            .lateral_ca_demosaiced(kind)
-            .map(|settings| crate::lateral_ca::Correction {
-                area: downsampled(crop, downsample),
-                centre: [
-                    (frame.active_area.x as f32 + (frame.active_area.width - 1) as f32 / 2.
-                        - crop.x as f32)
-                        / downsample as f32,
-                    (frame.active_area.y as f32 + (frame.active_area.height - 1) as f32 / 2.
-                        - crop.y as f32)
-                        / downsample as f32,
-                ],
-                radius: (frame.active_area.width as f32 / 2.)
-                    .hypot(frame.active_area.height as f32 / 2.)
-                    / downsample as f32,
-                settings,
-                source: crate::lateral_ca::Source::Shared(slot.clone()),
-            });
+    let correction = options
+        .lateral_ca_demosaiced(kind)
+        .map(|settings| rgb_correction(settings, crop, frame.active_area, downsample, &slot));
     let lateral_ca = |rgb: RgbImage<Interpolation>| match &correction {
         Some(c) => crate::lateral_ca::correct(rgb, options.transfer(), c),
         None => Ok(rgb),
@@ -1711,6 +1695,30 @@ fn rgb_highlights(
     Ok((method.name().into(), entries))
 }
 
+/// The lateral CA correction of a demosaiced image `downsample` times
+/// smaller than its source, inside the output `crop`: about the centre and
+/// half diagonal of the source's `active` area, in the image's own pixels as
+/// [`crate::lateral_ca::Correction`] wants them, with the solve `slot` holds
+/// or fills.
+fn rgb_correction(
+    settings: crate::lateral_ca::Settings,
+    crop: Rect,
+    active: Rect,
+    downsample: usize,
+    slot: &crate::lateral_ca::Shared,
+) -> crate::lateral_ca::Correction {
+    let scale = downsample as f32;
+    crate::lateral_ca::Correction {
+        area: downsampled(crop, downsample),
+        centre: [
+            (active.x as f32 + (active.width - 1) as f32 / 2.) / scale,
+            (active.y as f32 + (active.height - 1) as f32 / 2.) / scale,
+        ],
+        radius: (active.width as f32 / 2.).hypot(active.height as f32 / 2.) / scale,
+        settings,
+        source: crate::lateral_ca::Source::Shared(slot.clone()),
+    }
+}
 /// `crop` in the pixels of an output downsampled by `scale`: every output
 /// pixel any of whose source block lies inside the crop.
 fn downsampled(crop: Rect, scale: usize) -> Rect {
@@ -1904,6 +1912,32 @@ fn camera_metadata(metadata: &mut Metadata, gamut: &Gamut) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demosaiced_lateral_ca_is_centred_on_the_sensor_in_image_pixels() {
+        let active = Rect {
+            x: 4,
+            y: 2,
+            width: 101,
+            height: 61,
+        };
+        let crop = Rect {
+            x: 10,
+            y: 6,
+            width: 80,
+            height: 40,
+        };
+        let slot = crate::lateral_ca::Shared::default();
+        let settings = crate::lateral_ca::Settings::default();
+        let full = rgb_correction(settings, crop, active, 1, &slot);
+        assert_eq!(full.area, crop);
+        // The crop does not move the centre the solve is about.
+        assert_eq!(full.centre, [54., 32.]);
+        assert_eq!(full.radius, 50.5f32.hypot(30.5));
+        let half = rgb_correction(settings, crop, active, 2, &slot);
+        assert_eq!(half.centre, [27., 16.]);
+        assert_eq!(half.radius, full.radius / 2.);
+    }
     use crate::image::CfaImage;
 
     #[test]
