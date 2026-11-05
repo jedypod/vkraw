@@ -23,6 +23,7 @@ use std::{
 
 pub(super) const FORMAT: Format = Format {
     extensions: &["mlv"],
+    accepts: |_| Ok(()),
     is_companion,
     open,
 };

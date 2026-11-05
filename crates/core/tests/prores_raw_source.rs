@@ -1,0 +1,313 @@
+//! ProRes RAW clips decode through the source front door: levels, pattern,
+//! crop, metadata, other movies, concurrent frames and a full batch.
+#[path = "../../../tests/support/prores_raw.rs"]
+mod prores_raw;
+use prores_raw::{spec, write_clip, write_movie};
+use proresraw_rs::{BLACK_LEVEL, synth::Spec};
+use std::path::Path;
+use vkraw_core::{
+    backend::CpuBackend,
+    develop::DevelopOptions,
+    encoding::ExrSettings,
+    image::{BayerPattern, CfaPattern, OrientOptions, Rect, Size},
+    raw::{Decoded, Normalize},
+    scheduling::{self, Job, ScheduleOptions},
+    source::{self, FrameSource},
+};
+
+fn frame(path: &Path, index: u32) -> FrameSource {
+    FrameSource::clip_frame(path, index)
+}
+fn mosaic(path: &Path, index: u32, normalize: Normalize) -> vkraw_core::raw::RawFrame {
+    match source::decode(&frame(path, index), normalize, OrientOptions::default()).unwrap() {
+        Decoded::Cfa(raw) => raw,
+        Decoded::Rgb(_) => panic!("a ProRes RAW frame is a mosaic"),
+    }
+}
+
+#[test]
+fn frames_decode_to_the_linearized_sensels() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A001.mov");
+    let spec = Spec {
+        white_level: 4095 + BLACK_LEVEL,
+        wb: (1.5, 0.75),
+        color_matrix: [[0.7, 0.2, 0.1], [0.3, 1.0, -0.3], [0.0, -0.4, 1.5]],
+        gain: 8.,
+        wb_cct: 5235,
+        ..spec()
+    };
+    let packets = write_clip(&path, &spec, 3, (24000, 1001));
+    let clip = source::open_clip(&path).unwrap();
+    let size = Size::new(48, 32).unwrap();
+    assert_eq!(clip.summary().frames, 3);
+    assert_eq!(clip.summary().fps, (24000, 1001));
+    assert_eq!(clip.summary().probed.size, size);
+    assert_eq!(source::probe(&frame(&path, 1)).unwrap().unwrap().size, size);
+    let white = f32::from(spec.white_level);
+    for (index, packet) in packets.iter().enumerate() {
+        let expected = proresraw_rs::decode_frame(packet).unwrap().linearize();
+        let raw = mosaic(&path, index as u32, Normalize::Yes);
+        assert_eq!(raw.mosaic.pattern, CfaPattern::Bayer(BayerPattern::Rggb));
+        assert_eq!(raw.active_area, Rect::full(size));
+        assert_eq!(raw.crop, Rect::full(size));
+        assert_eq!(raw.white_level, white);
+        let scale = white - f32::from(BLACK_LEVEL);
+        for (got, s) in raw.mosaic.samples().iter().zip(&expected) {
+            assert_eq!(*got, (f32::from(*s) - f32::from(BLACK_LEVEL)) / scale);
+        }
+        let m = &raw.metadata;
+        assert_eq!(m.make, "test");
+        assert_eq!(m.as_shot_gains, Some([1.5, 1., 0.75]));
+        assert_eq!(m.tags[&50778], [21.]);
+        // The tag is XYZ to camera: the inverse of the header matrix.
+        let inverse = &m.tags[&50721];
+        assert_eq!(inverse.len(), 9);
+        for r in 0..3 {
+            for c in 0..3 {
+                let product: f64 = (0..3)
+                    .map(|k| f64::from(spec.color_matrix[r][k]) * inverse[3 * k + c])
+                    .sum();
+                let identity = if r == c { 1. } else { 0. };
+                assert!((product - identity).abs() < 1e-6, "{product}");
+            }
+        }
+        assert_eq!(m.exif["prores-raw/frame"], index.to_string());
+        assert_eq!(m.exif["prores-raw/fps"], "24000/1001");
+        assert_eq!(m.exif["prores-raw/white-level"], "4351");
+        assert_eq!(m.exif["prores-raw/gain"], "8");
+        assert_eq!(m.exif["prores-raw/baseline-exposure-ev"], "3.0000");
+        assert_eq!(m.exif["prores-raw/wb-cct"], "5235");
+        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+        assert_eq!(
+            source::stored_bytes(&frame(&path, index as u32)).unwrap(),
+            packet.len()
+        );
+    }
+    let codes = mosaic(&path, 0, Normalize::RawCodes);
+    let first = proresraw_rs::decode_frame(&packets[0]).unwrap().linearize()[0];
+    assert_eq!(codes.mosaic.samples()[0], f32::from(first) / white);
+    let shot = source::shot_info(&frame(&path, 2)).unwrap();
+    assert_eq!(shot.make, "test");
+    assert_eq!(shot.size, Some(size));
+}
+
+#[test]
+fn every_bayer_pattern_and_the_recommended_crop_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let patterns = [
+        (proresraw_rs::BayerPattern::Rggb, BayerPattern::Rggb),
+        (proresraw_rs::BayerPattern::Grbg, BayerPattern::Grbg),
+        (proresraw_rs::BayerPattern::Gbrg, BayerPattern::Gbrg),
+        (proresraw_rs::BayerPattern::Bggr, BayerPattern::Bggr),
+    ];
+    for (i, (coded, pattern)) in patterns.into_iter().enumerate() {
+        let path = dir.path().join(format!("{i}.MOV"));
+        let spec = Spec {
+            pattern: coded,
+            crop: proresraw_rs::Crop {
+                left: 16,
+                right: 8,
+                top: 4,
+                bottom: 2,
+            },
+            ..spec()
+        };
+        write_clip(&path, &spec, 1, (25, 1));
+        let raw = mosaic(&path, 0, Normalize::Yes);
+        assert_eq!(raw.mosaic.pattern, CfaPattern::Bayer(pattern));
+        assert_eq!(
+            raw.crop,
+            Rect {
+                x: 16,
+                y: 4,
+                width: 48 - 24,
+                height: 32 - 6
+            }
+        );
+        assert_eq!(raw.active_area, Rect::full(Size::new(48, 32).unwrap()));
+        assert_eq!(raw.metadata.exif["prores-raw/crop-left"], "16");
+    }
+}
+
+#[test]
+fn invalid_tiles_are_reported_on_the_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiles.mov");
+    let mut packets = write_clip(&path, &spec(), 1, (25, 1));
+    // Zero the first tile's qscale: Apple's decoder skips such a tile.
+    let packet = &mut packets[0];
+    let parsed = proresraw_rs::parse_frame(packet).unwrap();
+    let first_tile = parsed.tiles[0].as_ptr() as usize - packet.as_ptr() as usize;
+    packet[first_tile + 1] = 0;
+    assert_eq!(
+        proresraw_rs::decode_frame(packet).unwrap().skipped_tiles,
+        [0]
+    );
+    let packets = packets.clone();
+    let spec = spec();
+    let format = vkraw_core::prores::mov::VideoFormat {
+        fourcc: *b"aprh",
+        compressor: "Apple ProRes RAW HQ",
+        width: spec.width,
+        height: spec.height,
+        rate: vkraw_core::prores::FrameRate::new(25, 1).unwrap(),
+        color: vkraw_core::prores::ColorTags::UNSPECIFIED,
+    };
+    let mut writer = vkraw_core::prores::mov::MovWriter::create(&path, format, 1, true).unwrap();
+    writer.write(0, &packets[0]).unwrap();
+    writer.finish().unwrap().finish().unwrap();
+    let raw = mosaic(&path, 0, Normalize::Yes);
+    assert_eq!(
+        raw.metadata.warnings.len(),
+        1,
+        "{:?}",
+        raw.metadata.warnings
+    );
+    assert!(
+        raw.metadata.warnings[0].contains("1 tiles of frame 0"),
+        "{:?}",
+        raw.metadata.warnings
+    );
+}
+
+#[test]
+fn bad_requests_fail_clearly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A001.mov");
+    write_clip(&path, &spec(), 2, (25, 1));
+    let Err(error) = source::decode(&frame(&path, 2), Normalize::Yes, OrientOptions::default())
+    else {
+        panic!("frame 2 of 2 decoded");
+    };
+    assert!(format!("{error:#}").contains("has 2 frames"), "{error:#}");
+    let error = source::probe(&FrameSource::still(&path)).unwrap_err();
+    assert!(format!("{error:#}").contains("is a clip"), "{error:#}");
+    assert!(source::supported(&path) && source::is_clip(&path));
+    assert!(!source::is_companion(&path));
+}
+
+#[test]
+fn other_movies_are_not_supported_and_say_what_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("render.mov");
+    write_movie(&path, b"apch", &spec(), 1, (25, 1));
+    // By extension it could be a clip; by content it is not an input.
+    assert!(source::is_clip(&path));
+    assert!(!source::supported(&path));
+    let Err(error) = source::open_clip(&path) else {
+        panic!("a ProRes 422 movie opened as a clip");
+    };
+    assert!(format!("{error:#}").contains("apch"), "{error:#}");
+    assert!(format!("{error:#}").contains("not a ProRes RAW"), "{error:#}");
+    std::fs::write(&path, b"not a movie at all").unwrap();
+    assert!(!source::supported(&path));
+    assert!(source::open_clip(&path).is_err());
+}
+
+#[test]
+fn clips_are_reopened_when_the_file_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cached.mov");
+    write_clip(&path, &spec(), 2, (25, 1));
+    let first = source::open_clip(&path).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &source::open_clip(&path).unwrap()
+    ));
+    write_clip(&path, &spec(), 4, (25, 1));
+    let reopened = source::open_clip(&path).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &reopened));
+    assert_eq!(reopened.summary().frames, 4);
+}
+
+#[test]
+fn frames_decode_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("threads.mov");
+    let packets = write_clip(&path, &spec(), 6, (50, 1));
+    std::thread::scope(|s| {
+        for (index, packet) in packets.iter().enumerate() {
+            let path = &path;
+            s.spawn(move || {
+                let raw = mosaic(path, index as u32, Normalize::RawCodes);
+                let expected = proresraw_rs::decode_frame(packet).unwrap().linearize();
+                let white = f32::from(spec().white_level);
+                for (got, s) in raw.mosaic.samples().iter().zip(&expected) {
+                    assert_eq!(*got, f32::from(*s) / white);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn clip_frames_run_through_a_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.mov");
+    write_clip(&path, &spec(), 3, (25, 1));
+    let jobs: Vec<_> = (0..3)
+        .map(|i| Job {
+            input: frame(&path, i),
+            output: dir.path().join(format!("batch.{i:05}.exr")),
+        })
+        .collect();
+    let report = scheduling::run(
+        &jobs,
+        &DevelopOptions::default(),
+        &ExrSettings::default(),
+        &ScheduleOptions {
+            threads: 2,
+            ..Default::default()
+        },
+        &CpuBackend,
+    )
+    .unwrap();
+    for frame in &report.frames {
+        assert!(frame.result.is_ok(), "{:?}", frame.result);
+    }
+    assert!(jobs.iter().all(|j| j.output.is_file()));
+}
+
+/// Real clips, when `VKRAW_PRORES_RAW_DATASET` names a directory of them
+/// (one level of subdirectories is searched): every clip's first and last
+/// frames decode to the clip's size, with the header's levels.
+#[test]
+fn dataset_clips_decode() {
+    let Some(root) = std::env::var_os("VKRAW_PRORES_RAW_DATASET") else {
+        return;
+    };
+    let mut clips = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            clips.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            clips.push(path);
+        }
+    }
+    clips.retain(|p| p.is_file() && source::supported(p));
+    assert!(!clips.is_empty(), "no ProRes RAW clips in the dataset");
+    for path in clips {
+        let clip = source::open_clip(&path).unwrap();
+        let frames = clip.summary().frames;
+        for index in [0, frames - 1] {
+            let raw = mosaic(&path, index, Normalize::Yes);
+            assert_eq!(
+                raw.mosaic.size(),
+                clip.summary().probed.size,
+                "{}",
+                path.display()
+            );
+            assert!(raw.metadata.tags.contains_key(&50721));
+            assert!(raw.white_level > f32::from(BLACK_LEVEL));
+        }
+        eprintln!(
+            "{}: {frames} frames at {}/{}, {:?}",
+            path.display(),
+            clip.summary().fps.0,
+            clip.summary().fps.1,
+            clip.summary().probed.size
+        );
+    }
+}

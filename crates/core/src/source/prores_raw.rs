@@ -1,0 +1,290 @@
+//! Apple ProRes RAW clips through `proresraw_rs`: QuickTime movies whose
+//! video track is `aprn` or `aprh`. The recorder stores white-balanced
+//! sensel values; each frame's header carries the levels, the pattern, a
+//! camera-to-XYZ (D65) matrix and a rendering gain.
+use super::{
+    Clip, ClipSummary, Format,
+    mov::{self, Sample, Track},
+};
+use crate::{
+    color::matrix::inverse,
+    image::{BayerPattern, OrientOptions, Orientation, Rect, Size},
+    raw::{
+        BlackPattern, CameraMetadata, Decoded, Normalization, Normalize, Probed, Sensor, ShotInfo,
+        White,
+    },
+};
+use anyhow::{Context, Result, ensure};
+use proresraw_rs::{BLACK_LEVEL, FrameHeader, is_prores_raw_fourcc};
+use std::{fs::File, path::Path, sync::Arc};
+
+pub(super) const FORMAT: Format = Format {
+    extensions: &["mov"],
+    accepts,
+    is_companion: |_| false,
+    open,
+};
+/// Whether the movie's video track is ProRes RAW; the error says what it is.
+fn accepts(path: &Path) -> Result<()> {
+    track(&File::open(path)?).map(|_| ())
+}
+/// The movie's ProRes RAW video track.
+fn track(file: &File) -> Result<Track> {
+    mov::read_video_track(file, is_prores_raw_fourcc).context("not a ProRes RAW movie")
+}
+fn open(path: &Path) -> Result<Arc<dyn Clip>> {
+    let file = File::open(path)?;
+    let track = track(&file)?;
+    let first = track.samples.first().context("the clip has no frames")?;
+    let header = frame_header(&file, first)?;
+    let size = Size::new(header.width.into(), header.height.into())?;
+    let crop = crop(&header, size)?;
+    let frames = u32::try_from(track.samples.len()).context("too many frames")?;
+    let summary = ClipSummary {
+        frames,
+        fps: track.fps,
+        probed: Probed::mosaic(size),
+    };
+    Ok(Arc::new(ProResRaw {
+        file,
+        warnings: track.warnings.clone(),
+        track,
+        pattern: pattern(&header),
+        size,
+        crop,
+        summary,
+    }))
+}
+/// The frame header of `sample`, read without its tiles: the 10-byte
+/// prefix (size, `prrf`, `header_size`), then the body.
+fn frame_header(file: &File, sample: &Sample) -> Result<FrameHeader> {
+    let mut prefix = [0u8; 10];
+    ensure!(sample.size as usize >= prefix.len(), "frame is too short");
+    mov::read_at(file, sample.offset, &mut prefix)?;
+    ensure!(&prefix[4..8] == b"prrf", "frame does not start with `prrf`");
+    let header_size = usize::from(u16::from_be_bytes([prefix[8], prefix[9]]));
+    ensure!(
+        header_size >= 2 && header_size + 8 <= sample.size as usize,
+        "frame header of {header_size} bytes does not fit the frame"
+    );
+    let mut body = vec![0u8; header_size - 2];
+    mov::read_at(file, sample.offset + 10, &mut body)?;
+    Ok(FrameHeader::parse(&body)?)
+}
+fn pattern(header: &FrameHeader) -> BayerPattern {
+    match header.bayer_pattern {
+        proresraw_rs::BayerPattern::Rggb => BayerPattern::Rggb,
+        proresraw_rs::BayerPattern::Grbg => BayerPattern::Grbg,
+        proresraw_rs::BayerPattern::Gbrg => BayerPattern::Gbrg,
+        proresraw_rs::BayerPattern::Bggr => BayerPattern::Bggr,
+    }
+}
+/// The recommended crop as a rectangle of `size`.
+fn crop(header: &FrameHeader, size: Size) -> Result<Rect> {
+    let c = header.crop;
+    let (horizontal, vertical) = (
+        usize::from(c.left) + usize::from(c.right),
+        usize::from(c.top) + usize::from(c.bottom),
+    );
+    ensure!(
+        horizontal < size.width && vertical < size.height,
+        "the recommended crop leaves no picture"
+    );
+    Rect {
+        x: c.left.into(),
+        y: c.top.into(),
+        width: size.width - horizontal,
+        height: size.height - vertical,
+    }
+    .validate(size)
+}
+/// The make a vendor tag stands for.
+fn make(vendor: [u8; 4]) -> String {
+    match &vendor {
+        b"atm0" => "Atomos".into(),
+        b"apl0" => "Apple".into(),
+        b"peac" => "Panasonic".into(),
+        tag => String::from_utf8_lossy(tag).trim().to_owned(),
+    }
+}
+/// `seconds` since 1904-01-01 00:00:00 UTC as `YYYY:MM:DD HH:MM:SS`.
+fn timestamp(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    // Days since 1970-01-01, then civil date (H. Hinnant's algorithm).
+    let z = days as i64 - 24_107 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}:{month:02}:{day:02} {:02}:{:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+struct ProResRaw {
+    file: File,
+    track: Track,
+    /// Conditions that apply to every frame; each developed frame repeats them.
+    warnings: Vec<String>,
+    pattern: BayerPattern,
+    size: Size,
+    crop: Rect,
+    summary: ClipSummary,
+}
+impl ProResRaw {
+    fn sample(&self, index: u32) -> Result<&Sample> {
+        self.track
+            .samples
+            .get(index as usize)
+            .context("frame out of range")
+    }
+    fn camera_metadata(&self, header: &FrameHeader, index: u32) -> Result<CameraMetadata> {
+        let mut metadata = CameraMetadata {
+            make: make(header.vendor),
+            warnings: self.warnings.clone(),
+            ..Default::default()
+        };
+        let (r, b) = (f64::from(header.wb_red), f64::from(header.wb_blue));
+        if r.is_finite() && b.is_finite() && r > 0. && b > 0. {
+            metadata.as_shot_gains = Some([r, 1., b]);
+        }
+        // The header maps camera RGB to XYZ (D65): a DNG colour matrix for
+        // the D65 illuminant is its inverse.
+        let xyz_to_camera = inverse(header.color_matrix.map(|row| row.map(f64::from)))
+            .context("the frame's colour matrix is singular")?;
+        metadata
+            .tags
+            .insert(50721, xyz_to_camera.into_iter().flatten().collect());
+        metadata.tags.insert(50778, vec![21.]);
+        let exif = &mut metadata.exif;
+        let mut put = |key: &str, value: String| {
+            exif.insert(format!("prores-raw/{key}"), value);
+        };
+        put(
+            "vendor",
+            String::from_utf8_lossy(&header.vendor).into_owned(),
+        );
+        put("version", header.version.to_string());
+        put("frame", index.to_string());
+        put("fps", format!("{}/{}", self.track.fps.0, self.track.fps.1));
+        put("white-level", header.white_level.to_string());
+        put("crop-left", header.crop.left.to_string());
+        put("crop-right", header.crop.right.to_string());
+        put("crop-top", header.crop.top.to_string());
+        put("crop-bottom", header.crop.bottom.to_string());
+        put("wb-cct", header.wb_cct.to_string());
+        put("gain", header.gain.to_string());
+        put(
+            "baseline-exposure-ev",
+            format!("{:.4}", f64::from(header.gain).log2()),
+        );
+        Ok(metadata)
+    }
+}
+impl Clip for ProResRaw {
+    fn summary(&self) -> &ClipSummary {
+        &self.summary
+    }
+    fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
+        let sample = self.sample(index)?;
+        let mut packet = vec![0u8; sample.size as usize];
+        mov::read_at(&self.file, sample.offset, &mut packet)?;
+        let frame = proresraw_rs::decode_frame(&packet)?;
+        ensure!(
+            frame.width() == self.size.width && frame.height() == self.size.height,
+            "frame {index} is {}x{}, the clip {}x{}",
+            frame.width(),
+            frame.height(),
+            self.size.width,
+            self.size.height
+        );
+        ensure!(
+            pattern(&frame.header) == self.pattern,
+            "frame {index} has a different Bayer pattern from the clip"
+        );
+        let mut metadata = self.camera_metadata(&frame.header, index)?;
+        if !frame.skipped_tiles.is_empty() {
+            metadata.warnings.push(format!(
+                "{} tiles of frame {index} were invalid and decode as black",
+                frame.skipped_tiles.len()
+            ));
+        }
+        let linear = frame.linearize();
+        let sensor = Sensor {
+            size: self.size,
+            crop: self.crop,
+            normalization: Normalization {
+                active: Rect::full(self.size),
+                pattern: self.pattern.into(),
+                black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
+                white: White::Channel([f32::from(frame.header.white_level); 3]),
+                dh: None,
+                dv: None,
+            },
+        };
+        let recorded = Orientation::IDENTITY;
+        sensor
+            .frame(
+                &linear,
+                normalize,
+                recorded,
+                orient.resolve(recorded),
+                metadata,
+            )
+            .map(Decoded::Cfa)
+    }
+    fn shot_info(&self, index: u32) -> Result<ShotInfo> {
+        let header = frame_header(&self.file, self.sample(index)?)?;
+        Ok(ShotInfo {
+            make: make(header.vendor),
+            model: String::new(),
+            lens: None,
+            exposure_time: None,
+            f_number: None,
+            iso: None,
+            focal_length: None,
+            exposure_bias: None,
+            captured: self.track.creation_time.map(timestamp),
+            size: Some(self.size),
+        })
+    }
+    fn stored_bytes(&self, index: u32) -> Result<usize> {
+        Ok(self.sample(index)?.size as usize)
+    }
+    fn open_files(&self) -> usize {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamps_count_from_1904() {
+        assert_eq!(timestamp(0), "1904:01:01 00:00:00");
+        // 2024-05-01 12:00:00 UTC.
+        assert_eq!(
+            timestamp(2_082_844_800 + 1_714_564_800),
+            "2024:05:01 12:00:00"
+        );
+        assert_eq!(
+            timestamp(2_082_844_800 + 951_782_400),
+            "2000:02:29 00:00:00"
+        );
+    }
+
+    #[test]
+    fn vendors_name_their_makes() {
+        assert_eq!(make(*b"atm0"), "Atomos");
+        assert_eq!(make(*b"apl0"), "Apple");
+        assert_eq!(make(*b"xyz "), "xyz");
+    }
+}

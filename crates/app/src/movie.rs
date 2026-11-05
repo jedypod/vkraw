@@ -92,6 +92,18 @@ pub fn plan(inputs: &[DiscoveredInput], directory: &Path, existing: Existing) ->
                     "output is not a regular file: {}",
                     output.display()
                 );
+                // A ProRes RAW clip rendered beside itself is named like its
+                // source: never replace or skip an input.
+                let canonical = fs::canonicalize(&output)
+                    .with_context(|| format!("inspect {}", output.display()))?;
+                ensure!(
+                    !sequence
+                        .members
+                        .iter()
+                        .any(|m| inputs[m.id].source.path == canonical),
+                    "{} is an input of its own movie; choose another output folder",
+                    output.display()
+                );
                 match existing {
                     Existing::Replace => Action::Write,
                     Existing::Skip => Action::Skip,

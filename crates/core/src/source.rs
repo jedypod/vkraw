@@ -3,6 +3,7 @@
 //! frames, read through the [`Clip`] of its [`Format`].
 mod mlv;
 mod mov;
+mod prores_raw;
 
 use crate::{
     image::OrientOptions,
@@ -78,11 +79,15 @@ pub trait Clip: Send + Sync {
 struct Format {
     /// Lowercase.
     extensions: &'static [&'static str],
+    /// Whether a file with one of the extensions is this format, for an
+    /// extension other containers share; the error says what the file is.
+    /// Only [`supported`] asks, so the per-frame paths never pay for it.
+    accepts: fn(&Path) -> Result<()>,
     /// Files that belong to a clip but are never inputs themselves.
     is_companion: fn(&Path) -> bool,
     open: fn(&Path) -> Result<Arc<dyn Clip>>,
 }
-const FORMATS: &[Format] = &[mlv::FORMAT];
+const FORMATS: &[Format] = &[mlv::FORMAT, prores_raw::FORMAT];
 
 fn format(path: &Path) -> Option<&'static Format> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -98,9 +103,11 @@ pub fn supported_extensions() -> impl Iterator<Item = &'static str> {
         .copied()
         .chain(FORMATS.iter().flat_map(|f| f.extensions.iter().copied()))
 }
-/// Whether `path` names a still or clip vkraw can read.
+/// Whether `path` names a still or clip vkraw can read. For a clip
+/// extension that other containers share (`.mov`), the file's contents
+/// decide, so a walk skips other movies as it skips any other file.
 pub fn supported(path: &Path) -> bool {
-    is_clip(path)
+    format(path).is_some_and(|f| (f.accepts)(path).is_ok())
         || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
             raw::supported_extensions()
                 .iter()

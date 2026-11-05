@@ -3,9 +3,6 @@
 //! atom is read into memory; samples are read with positional I/O ([`read_at`]),
 //! so one `File` serves every decoder thread without a lock. Mirrors the writer
 //! in `prores::mov`.
-// The ProRes RAW clip is the first user; until it lands only the tests call this.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 
