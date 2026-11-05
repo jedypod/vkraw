@@ -41,6 +41,18 @@ pub fn write_movie(
     writer.finish().unwrap().finish().unwrap();
     packets
 }
+/// Set the display matrix of the movie at `path`, written by [`write_movie`],
+/// to `[a b; c d]` (16.16), the way a recorder marks frames it stored turned.
+pub fn set_display_matrix(path: &Path, [a, b, c, d]: [i32; 4]) {
+    let mut movie = std::fs::read(path).unwrap();
+    let tkhd = movie.windows(4).position(|w| w == b"tkhd").unwrap();
+    // The fourcc, version and flags, then 36 bytes before the matrix.
+    let at = tkhd + 4 + 40;
+    for (i, v) in [a, b, 0, c, d].iter().enumerate() {
+        movie[at + 4 * i..][..4].copy_from_slice(&v.to_be_bytes());
+    }
+    std::fs::write(path, movie).unwrap();
+}
 /// A 48x32 RGGB spec with every tile valid.
 pub fn spec() -> Spec {
     Spec {

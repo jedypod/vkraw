@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     color::matrix::inverse,
-    image::{BayerPattern, OrientOptions, Orientation, Rect, Size},
+    image::{BayerPattern, OrientOptions, Rect, Size},
     raw::{
         BlackPattern, CameraMetadata, Decoded, Normalization, Normalize, Probed, Sensor, ShotInfo,
         White,
@@ -229,7 +229,7 @@ impl Clip for ProResRaw {
                 dv: None,
             },
         };
-        let recorded = Orientation::IDENTITY;
+        let recorded = self.track.orientation;
         sensor
             .frame(
                 &linear,

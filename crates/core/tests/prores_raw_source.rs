@@ -2,14 +2,14 @@
 //! crop, metadata, other movies, concurrent frames and a full batch.
 #[path = "../../../tests/support/prores_raw.rs"]
 mod prores_raw;
-use prores_raw::{spec, write_clip, write_movie};
+use prores_raw::{set_display_matrix, spec, write_clip, write_movie};
 use proresraw_rs::{BLACK_LEVEL, synth::Spec};
 use std::path::Path;
 use vkraw_core::{
     backend::CpuBackend,
     develop::DevelopOptions,
     encoding::ExrSettings,
-    image::{BayerPattern, CfaPattern, OrientOptions, Rect, Size},
+    image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size},
     raw::{Decoded, Normalize},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
@@ -19,7 +19,15 @@ fn frame(path: &Path, index: u32) -> FrameSource {
     FrameSource::clip_frame(path, index)
 }
 fn mosaic(path: &Path, index: u32, normalize: Normalize) -> vkraw_core::raw::RawFrame {
-    match source::decode(&frame(path, index), normalize, OrientOptions::default()).unwrap() {
+    oriented(path, index, normalize, OrientOptions::default())
+}
+fn oriented(
+    path: &Path,
+    index: u32,
+    normalize: Normalize,
+    orient: OrientOptions,
+) -> vkraw_core::raw::RawFrame {
+    match source::decode(&frame(path, index), normalize, orient).unwrap() {
         Decoded::Cfa(raw) => raw,
         Decoded::Rgb(_) => panic!("a ProRes RAW frame is a mosaic"),
     }
@@ -90,6 +98,72 @@ fn frames_decode_to_the_linearized_sensels() {
     let shot = source::shot_info(&frame(&path, 2)).unwrap();
     assert_eq!(shot.make, "test");
     assert_eq!(shot.size, Some(size));
+}
+
+#[test]
+fn the_display_matrix_turns_the_frames() {
+    const ONE: i32 = 0x1_0000;
+    let dir = tempfile::tempdir().unwrap();
+    let spec = Spec {
+        crop: proresraw_rs::Crop {
+            left: 16,
+            right: 8,
+            top: 4,
+            bottom: 2,
+        },
+        ..spec()
+    };
+    let stored = dir.path().join("stored.mov");
+    write_clip(&stored, &spec, 1, (30, 1));
+    let reference = mosaic(&stored, 0, Normalize::Yes);
+    assert_eq!(reference.source_orientation, Orientation::IDENTITY);
+    let size = reference.mosaic.size();
+    for (matrix, orientation, pattern) in [
+        // Blackmagic Cam's iPhone clips: stored upside down.
+        ([-ONE, 0, 0, -ONE], 3, BayerPattern::Bggr),
+        // An iPhone held upright: a quarter turn clockwise.
+        ([0, ONE, -ONE, 0], 6, BayerPattern::Grbg),
+    ] {
+        let path = dir.path().join(format!("{orientation}.mov"));
+        std::fs::copy(&stored, &path).unwrap();
+        set_display_matrix(&path, matrix);
+        let orientation = Orientation(orientation);
+        let raw = mosaic(&path, 0, Normalize::Yes);
+        assert_eq!(raw.source_orientation, orientation);
+        assert_eq!(raw.applied_orientation, orientation);
+        assert_eq!(raw.mosaic.size(), orientation.output_size(size));
+        assert_eq!(raw.mosaic.pattern, CfaPattern::Bayer(pattern));
+        let out = raw.mosaic.size();
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let (sx, sy) = orientation.source_pixel(x, y, size);
+                assert_eq!(
+                    raw.mosaic.samples()[y * out.width + x],
+                    reference.mosaic.samples()[sy * size.width + sx]
+                );
+            }
+        }
+        // The recommended crop turns with the frame.
+        let (left, top) = orientation.output_pixel(16, 4, size);
+        let (right, bottom) = orientation.output_pixel(size.width - 9, size.height - 3, size);
+        assert_eq!(
+            raw.crop,
+            Rect {
+                x: left.min(right),
+                y: top.min(bottom),
+                width: left.abs_diff(right) + 1,
+                height: top.abs_diff(bottom) + 1,
+            }
+        );
+        // Ignoring the recorded orientation shows the frames as stored.
+        let ignore = OrientOptions {
+            ignore_metadata: true,
+        };
+        let raw = oriented(&path, 0, Normalize::Yes, ignore);
+        assert_eq!(raw.source_orientation, orientation);
+        assert_eq!(raw.applied_orientation, Orientation::IDENTITY);
+        assert_eq!(raw.mosaic.samples(), reference.mosaic.samples());
+    }
 }
 
 #[test]
@@ -298,7 +372,8 @@ fn dataset_clips_decode() {
             let raw = mosaic(&path, index, Normalize::Yes);
             assert_eq!(
                 raw.mosaic.size(),
-                clip.summary().probed.size,
+                raw.applied_orientation
+                    .output_size(clip.summary().probed.size),
                 "{}",
                 path.display()
             );
