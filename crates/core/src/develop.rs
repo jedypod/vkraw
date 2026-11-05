@@ -212,6 +212,12 @@ impl DevelopOptions {
         self.lateral_ca
             .filter(|_| kind == CfaKind::XTrans && self.cfa.is_none())
     }
+    /// Lateral CA correction of a source that arrives as RGB, stored so or
+    /// demosaiced by its decoder. A CFA export writes the samples as
+    /// recorded, like every repair.
+    pub fn lateral_ca_rgb_source(&self) -> Option<crate::lateral_ca::Settings> {
+        self.lateral_ca.filter(|_| self.cfa.is_none())
+    }
     /// Why a `kind` frame develops with another demosaic algorithm than the
     /// configured one: X-Trans frames run [`algorithms::xtrans`], an X-Trans
     /// form of DMOD or half size. Previews report it; exports do not.
@@ -861,16 +867,7 @@ pub(crate) fn develop_reconstructed(
     let downsample = options.algorithm.descriptor().downsample;
     // A slot the correction fills with the solve it measures, or finds
     // filled, for the metadata; a sequence's frames share theirs.
-    let slot: crate::lateral_ca::Shared = match &options.lateral_ca_source {
-        crate::lateral_ca::Source::Shared(slot) => slot.clone(),
-        source => {
-            let slot = crate::lateral_ca::Shared::default();
-            if let Some(solve) = source.known() {
-                let _ = slot.set(solve.clone());
-            }
-            slot
-        }
-    };
+    let slot = lateral_ca_slot(&options.lateral_ca_source);
     let mosaic_solve = frame.lateral_ca.clone();
     let correction = options
         .lateral_ca_demosaiced(kind)
@@ -1556,6 +1553,15 @@ pub(crate) fn develop_rgb_prepared(
         )?,
     };
     let highlight_time = start.elapsed() + prepared.time;
+    // Lateral before axial, as for X-Trans frames after their demosaic.
+    let slot = lateral_ca_slot(&options.lateral_ca_source);
+    if let Some(correction) = rgb_source_correction(&frame, options, &slot)? {
+        let start = Instant::now();
+        frame.rgb =
+            crate::lateral_ca::correct(frame.rgb.into_domain(), &transfer::LINEAR, &correction)?
+                .into_domain();
+        frame.trace.cpu("lateral CA", start.elapsed());
+    }
     let start = Instant::now();
     if let (Some(settings), None) = (options.axial_ca, options.cfa) {
         let clipping = prepared.clipping.map(|c| c.unwrap_or(1.));
@@ -1577,6 +1583,15 @@ pub(crate) fn develop_rgb_prepared(
         camera_metadata(&mut metadata, native);
     }
     metadata.extend(highlight_metadata);
+    metadata.insert(
+        "lateral-ca".into(),
+        options
+            .lateral_ca_rgb_source()
+            .map_or("off".into(), |s| format!("demosaiced; {}", s.describe())),
+    );
+    if let Some(solve) = slot.get() {
+        metadata.insert("lateral-ca-model".into(), solve.to_string());
+    }
     axial_ca_metadata(&mut metadata, options, "demosaiced");
     Common {
         make: frame.metadata.make,
@@ -1695,6 +1710,60 @@ fn rgb_highlights(
     Ok((method.name().into(), entries))
 }
 
+/// A slot a post-demosaic correction fills with the solve it measures, or
+/// finds filled, for the metadata; a sequence's frames share theirs.
+fn lateral_ca_slot(source: &crate::lateral_ca::Source) -> crate::lateral_ca::Shared {
+    match source {
+        crate::lateral_ca::Source::Shared(slot) => slot.clone(),
+        source => {
+            let slot = crate::lateral_ca::Shared::default();
+            if let Some(solve) = source.known() {
+                let _ = slot.set(solve.clone());
+            }
+            slot
+        }
+    }
+}
+/// The lateral CA correction of an RGB source under `options`, at its full
+/// size, inside the output crop. None when the correction is off.
+fn rgb_source_correction(
+    frame: &RgbFrame,
+    options: &DevelopOptions,
+    slot: &crate::lateral_ca::Shared,
+) -> Result<Option<crate::lateral_ca::Correction>> {
+    let Some(settings) = options.lateral_ca_rgb_source() else {
+        return Ok(None);
+    };
+    let crop = output_crop(
+        options.crop,
+        frame.rgb.size(),
+        frame.active_area,
+        frame.crop,
+    )?;
+    Ok(Some(rgb_correction(
+        settings,
+        crop,
+        frame.active_area,
+        1,
+        slot,
+    )))
+}
+/// The lateral CA solve of an RGB source exactly as a develop under
+/// `options` measures it, but before highlight reconstruction, which the
+/// develop runs first: a shared source in `options` receives it, so a
+/// sequence's frames all use their first frame's solve. None with the
+/// correction off or an area too small to measure.
+pub fn solve_lateral_ca_rgb(
+    frame: RgbFrame,
+    options: &DevelopOptions,
+) -> Result<Option<crate::lateral_ca::Solve>> {
+    let slot = lateral_ca_slot(&options.lateral_ca_source);
+    let Some(correction) = rgb_source_correction(&frame, options, &slot)? else {
+        return Ok(None);
+    };
+    let rgb: RgbImage<Interpolation> = frame.rgb.into_domain();
+    crate::lateral_ca::measure(&rgb, &transfer::LINEAR, &correction)
+}
 /// The lateral CA correction of a demosaiced image `downsample` times
 /// smaller than its source, inside the output `crop`: about the centre and
 /// half diagonal of the source's `active` area, in the image's own pixels as

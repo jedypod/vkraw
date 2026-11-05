@@ -383,18 +383,40 @@ pub fn correct(
     transfer: &dyn DemosaicTransfer,
     correction: &Correction,
 ) -> Result<RgbImage<Interpolation>> {
+    match local_model(&rgb, transfer, correction)? {
+        Some(model) => resample(rgb, transfer, correction.area, &model),
+        None => Ok(rgb),
+    }
+}
+
+/// The first half of [`correct`] alone: the solve it would apply, measured
+/// or taken from the correction's source (a shared source is filled with
+/// it). None when the area is too small to measure.
+pub fn measure(
+    rgb: &RgbImage<Interpolation>,
+    transfer: &dyn DemosaicTransfer,
+    correction: &Correction,
+) -> Result<Option<Solve>> {
+    Ok(local_model(rgb, transfer, correction)?.map(|model| Solve::from_model(&model)))
+}
+
+/// The model [`correct`] resamples by, local to [`analysis`]'s rectangle.
+fn local_model(
+    rgb: &RgbImage<Interpolation>,
+    transfer: &dyn DemosaicTransfer,
+    correction: &Correction,
+) -> Result<Option<Model>> {
     correction.settings.validate()?;
     let Some(rect) = analysis(correction.area, rgb.size())? else {
-        return Ok(rgb);
+        return Ok(None);
     };
-    let model = correction.resolve(rect, |centre, radius| {
+    Ok(Some(correction.resolve(rect, |centre, radius| {
         let planes = rgb
             .planes
             .each_ref()
             .map(|plane| downsample(plane, rect, ANALYSIS_SCALE, transfer));
         estimate_from_downsampled(planes, rect, correction.settings, centre, radius)
-    });
-    resample(rgb, transfer, correction.area, &model)
+    })))
 }
 
 /// The rectangle `area` is measured over in an image of `size`, or None when

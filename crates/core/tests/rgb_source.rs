@@ -163,3 +163,78 @@ fn rgb_sources_use_the_clips_their_decoder_reports() {
     let estimated = develop::develop_rgb(clipped([0.8, 1.4, 0.8]), &options, &CpuBackend).unwrap();
     assert_eq!(estimated.metadata["highlight-clipping-source"], "estimated");
 }
+
+/// Green shows soft edges and texture; red and blue show them scaled about
+/// the centre, as a lens with lateral CA records them.
+fn aberrated(size: Size, red: f32, blue: f32) -> RgbFrame {
+    let (cx, cy) = ((size.width - 1) as f32 / 2., (size.height - 1) as f32 / 2.);
+    let scene = |x: f32, y: f32| {
+        let texture = (x / 7.3).sin() * (y / 5.1).sin();
+        let e1 = ((x / 23. + y / 31.).sin() * 6.).tanh();
+        let e2 = ((x / 29. - y / 19.).sin() * 6.).tanh();
+        0.42 + 0.06 * texture + 0.12 * e1 + 0.12 * e2
+    };
+    let plane = |scale: f32| {
+        Plane::from_fn(size, |x, y| {
+            scene(cx + (x as f32 - cx) * scale, cy + (y as f32 - cy) * scale)
+        })
+    };
+    RgbFrame {
+        rgb: RgbImage::from_planes([plane(red), plane(1.), plane(blue)]).unwrap(),
+        crop: Rect::full(size),
+        active_area: Rect::full(size),
+        source_orientation: Orientation(1),
+        applied_orientation: Orientation(1),
+        white_level: 1.,
+        clipping: None,
+        demosaic: String::new(),
+        metadata: CameraMetadata::default(),
+        trace: Default::default(),
+    }
+}
+/// RMS difference of `plane` from green away from the frame edge.
+fn misalignment(rgb: &RgbImage<vkraw_core::image::Linear>, plane: usize) -> f32 {
+    let size = rgb.size();
+    let (mut sum, mut n) = (0f64, 0f64);
+    for y in (48..size.height - 48).step_by(3) {
+        for x in (48..size.width - 48).step_by(3) {
+            let [r, g, b] = rgb.get(x, y);
+            let c = [r, g, b][plane];
+            sum += f64::from(c - g).powi(2);
+            n += 1.;
+        }
+    }
+    (sum / n).sqrt() as f32
+}
+
+#[test]
+fn lateral_ca_is_corrected_on_rgb_sources() {
+    let size = Size::new(960, 720).unwrap();
+    let options = DevelopOptions {
+        white_balance: WhiteBalance::Gains([1., 1., 1.]),
+        highlight: highlight::lookup("off").unwrap(),
+        lateral_ca: Some(Default::default()),
+        ..Default::default()
+    };
+    let source = aberrated(size, 1.0015, 0.9985);
+    let before = [misalignment(&source.rgb, 0), misalignment(&source.rgb, 2)];
+    let developed = develop::develop_rgb(source, &options, &CpuBackend).unwrap();
+    assert!(developed.metadata["lateral-ca"].starts_with("demosaiced; "));
+    assert!(developed.metadata.contains_key("lateral-ca-model"));
+    assert!(developed.trace.step("lateral CA").is_some());
+    let DevelopedPixels::Rgb(rgb) = developed.pixels else {
+        panic!("expected RGB");
+    };
+    let after = [misalignment(&rgb, 0), misalignment(&rgb, 2)];
+    for (before, after) in before.into_iter().zip(after) {
+        assert!(after < before / 3., "error {before} became {after}");
+    }
+    // Off, the metadata says so and the channels are left as they are.
+    let off = DevelopOptions {
+        lateral_ca: None,
+        ..options
+    };
+    let developed =
+        develop::develop_rgb(aberrated(size, 1.0015, 0.9985), &off, &CpuBackend).unwrap();
+    assert_eq!(developed.metadata["lateral-ca"], "off");
+}
