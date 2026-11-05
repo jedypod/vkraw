@@ -7,14 +7,14 @@ use crate::{
     color::matrix::inverse,
     image::{BayerPattern, Orientation, Rect, Size},
     raw::{
-        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Normalize, RgbSensor,
-        Samples, Sensor, ShotInfo, White,
+        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Normalize, RawFrame,
+        Reduction, RgbFrame, RgbSensor, Samples, Sensor, ShotInfo, White,
     },
 };
 use anyhow::{Context, Result, ensure};
 use proresraw_rs::{
-    BLACK_LEVEL, DemosaicParams, FrameHeader, Stage, develop_with, frame_quantizer,
-    is_prores_raw_fourcc,
+    BLACK_LEVEL, DemosaicParams, FrameHeader, Scale, Stage, decode_frame_reduced, develop_with,
+    frame_quantizer, is_prores_raw_fourcc,
     mov::{self, Sample, Track},
     parse_frame,
 };
@@ -42,11 +42,16 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
     let size = Size::new(header.width.into(), header.height.into())?;
     let crop = crop(&header, size)?;
     let frames = u32::try_from(track.samples.len()).context("too many frames")?;
+    // Reductions are ordered by factor: those that leave a picture.
+    let reduced = &Reduction::ALL[..Reduction::ALL
+        .iter()
+        .take_while(|r| r.size(size).is_some())
+        .count()];
     let summary = ClipSummary {
         frames,
         fps: track.fps,
         size,
-        layouts: Layouts::Either { reduced: &[] },
+        layouts: Layouts::Either { reduced },
     };
     Ok(Arc::new(ProResRaw {
         file,
@@ -55,6 +60,7 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         pattern: pattern(&header),
         size,
         crop,
+        reduced,
         summary,
     }))
 }
@@ -139,6 +145,8 @@ struct ProResRaw {
     pattern: BayerPattern,
     size: Size,
     crop: Rect,
+    /// The reductions the frames decode at.
+    reduced: &'static [Reduction],
     summary: ClipSummary,
 }
 impl ProResRaw {
@@ -147,6 +155,114 @@ impl ProResRaw {
             .samples
             .get(index as usize)
             .context("frame out of range")
+    }
+    /// The linearized mosaic of frame `index`.
+    fn mosaic(
+        &self,
+        index: u32,
+        packet: &[u8],
+        normalize: Normalize,
+        (recorded, applied): (Orientation, Orientation),
+    ) -> Result<RawFrame> {
+        let frame = proresraw_rs::decode_frame(packet)?;
+        let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
+        let linear = frame.linearize();
+        let sensor = Sensor {
+            size: self.size,
+            crop: self.crop,
+            normalization: Normalization {
+                active: Rect::full(self.size),
+                pattern: self.pattern.into(),
+                black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
+                white: White::Channel([f32::from(frame.header.white_level); 3]),
+                dh: None,
+                dv: None,
+            },
+        };
+        sensor.frame(&linear, normalize, recorded, applied, metadata)
+    }
+    /// Frame `index` through Apple's conversion up to demosaiced camera RGB:
+    /// normalized to (v − black) / (white − black), every channel clipped at
+    /// 1, no white balance or gain. The quantizer drives its noise model.
+    fn decoder_rgb(
+        &self,
+        index: u32,
+        packet: Vec<u8>,
+        (recorded, applied): (Orientation, Orientation),
+    ) -> Result<RgbFrame> {
+        let frame = proresraw_rs::decode_frame(&packet)?;
+        let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
+        let quantizer = frame_quantizer(&parse_frame(&packet)?);
+        let params = DemosaicParams::new(&frame.header, quantizer);
+        drop(packet);
+        let rgb = develop_with(&frame, &params, Stage::Demosaiced);
+        drop(frame);
+        RgbSensor {
+            size: self.size,
+            crop: self.crop,
+            active: Rect::full(self.size),
+            black: 0.,
+            white: 1.,
+            clipping: Some([1.; 3]),
+            demosaic: "proresraw_rs Apple-compatible demosaic".into(),
+        }
+        .frame(&rgb.data, Normalize::Yes, recorded, applied, metadata)
+    }
+    /// Frame `index` decoded at `reduction` straight from the bitstream:
+    /// linearized sensels with the full-resolution levels, one pixel per
+    /// 2×2, 4×4 or 8×8 sensels, clipped at the white level.
+    fn reduced(
+        &self,
+        index: u32,
+        packet: &[u8],
+        reduction: Reduction,
+        (recorded, applied): (Orientation, Orientation),
+    ) -> Result<RgbFrame> {
+        let scale = match reduction {
+            Reduction::Half => Scale::Half,
+            Reduction::Quarter => Scale::Quarter,
+            Reduction::Eighth => Scale::Eighth,
+        };
+        let frame = decode_frame_reduced(packet, scale)?;
+        let mut metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
+        metadata
+            .exif
+            .insert("decoder-reduction".into(), reduction.name().into());
+        let size = reduction
+            .size(self.size)
+            .context("the reduction leaves no picture")?;
+        let f = reduction.factor();
+        let (x, y) = (self.crop.x / f, self.crop.y / f);
+        let crop = Rect {
+            x,
+            y,
+            width: (self.crop.x + self.crop.width) / f - x,
+            height: (self.crop.y + self.crop.height) / f - y,
+        };
+        ensure!(
+            crop.width > 0 && crop.height > 0,
+            "the recommended crop leaves no picture at {} size",
+            reduction.name()
+        );
+        RgbSensor {
+            size,
+            crop,
+            active: Rect::full(size),
+            black: f32::from(BLACK_LEVEL),
+            white: f32::from(frame.header.white_level),
+            clipping: Some([1.; 3]),
+            demosaic: format!(
+                "proresraw_rs {}-resolution decode (1 pixel per {f}×{f} sensels)",
+                reduction.name()
+            ),
+        }
+        .frame(
+            &frame.to_packed(),
+            Normalize::Yes,
+            recorded,
+            applied,
+            metadata,
+        )
     }
     /// The metadata of frame `index`, whose decode read `header` and
     /// skipped `skipped` invalid tiles, after checking the frame matches
@@ -227,50 +343,24 @@ impl Clip for ProResRaw {
         let sample = self.sample(index)?;
         let mut packet = vec![0u8; sample.size as usize];
         mov::read_at(&self.file, sample.offset, &mut packet)?;
-        let frame = proresraw_rs::decode_frame(&packet)?;
-        let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
         let recorded = Orientation(self.track.orientation.exif());
-        let applied = request.orient.resolve(recorded);
+        let orientation = (recorded, request.orient.resolve(recorded));
         if request.samples == Samples::Mosaic {
-            let linear = frame.linearize();
-            let sensor = Sensor {
-                size: self.size,
-                crop: self.crop,
-                normalization: Normalization {
-                    active: Rect::full(self.size),
-                    pattern: self.pattern.into(),
-                    black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
-                    white: White::Channel([f32::from(frame.header.white_level); 3]),
-                    dh: None,
-                    dv: None,
-                },
-            };
-            return sensor
-                .frame(&linear, request.normalize, recorded, applied, metadata)
+            return self
+                .mosaic(index, &packet, request.normalize, orientation)
                 .map(Decoded::Cfa);
         }
         ensure!(
             request.normalize == Normalize::Yes,
             "raw codes are only available from the mosaic"
         );
-        // Apple's conversion up to demosaiced camera RGB: normalized to
-        // (v − black) / (white − black), every channel clipped at 1, no
-        // white balance or gain. The quantizer drives its noise model.
-        let quantizer = frame_quantizer(&parse_frame(&packet)?);
-        let params = DemosaicParams::new(&frame.header, quantizer);
-        drop(packet);
-        let rgb = develop_with(&frame, &params, Stage::Demosaiced);
-        drop(frame);
-        RgbSensor {
-            size: self.size,
-            crop: self.crop,
-            active: Rect::full(self.size),
-            black: 0.,
-            white: 1.,
-            clipping: Some([1.; 3]),
-            demosaic: "proresraw_rs Apple-compatible demosaic".into(),
+        match request.samples {
+            Samples::Reduced(r) if self.reduced.contains(&r) => {
+                self.reduced(index, &packet, r, orientation)
+            }
+            // Full size, also for a reduction the frame is too small for.
+            _ => self.decoder_rgb(index, packet, orientation),
         }
-        .frame(&rgb.data, request.normalize, recorded, applied, metadata)
         .map(Decoded::Rgb)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {

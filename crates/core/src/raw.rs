@@ -162,6 +162,13 @@ impl Reduction {
             Self::Eighth => 8,
         }
     }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Half => "half",
+            Self::Quarter => "quarter",
+            Self::Eighth => "eighth",
+        }
+    }
     /// `size` divided by the factor, rounded down; `None` when that leaves
     /// no picture.
     pub fn size(self, size: Size) -> Option<Size> {

@@ -9,7 +9,7 @@ use vkraw_core::{
     develop::DevelopOptions,
     encoding::ExrSettings,
     image::{BayerPattern, CfaPattern, OrientOptions, Rect, Size},
-    raw::{DecodeRequest, Decoded, Normalize, Samples},
+    raw::{DecodeRequest, Decoded, Layout, Normalize, Reduction, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
@@ -131,6 +131,26 @@ fn frames_decode_normalized_in_frame_coordinates() {
         source::stored_bytes(&frame(&path, 0)).unwrap(),
         usize::from(W) * usize::from(H) * 14 / 8
     );
+}
+
+#[test]
+fn mlv_clips_give_their_mosaic_whatever_is_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A001.mlv");
+    clip(&path, 1);
+    let size = Size::new(W.into(), H.into()).unwrap();
+    for samples in [Samples::DecoderRgb, Samples::Reduced(Reduction::Half)] {
+        let request = DecodeRequest {
+            normalize: Normalize::Yes,
+            orient: OrientOptions::default(),
+            samples,
+        };
+        let decoded = source::decode(&frame(&path, 0), request).unwrap();
+        assert!(matches!(decoded, Decoded::Cfa(_)));
+        assert_eq!(decoded.size(), size);
+        let probed = source::probe(&frame(&path, 0), samples).unwrap().unwrap();
+        assert_eq!((probed.size, probed.layout), (size, Layout::Mosaic));
+    }
 }
 
 #[test]

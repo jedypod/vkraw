@@ -10,7 +10,7 @@ use vkraw_core::{
     develop::{CfaMode, DevelopOptions},
     encoding::ExrSettings,
     image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size},
-    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, RgbFrame, Samples},
+    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, Reduction, RgbFrame, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
@@ -270,6 +270,73 @@ fn the_decoder_demosaics_on_request() {
     };
     let cfa = source::decode(&frame(&path, 0), DecodeRequest::for_options(&options)).unwrap();
     assert!(matches!(cfa, Decoded::Cfa(_)));
+}
+
+#[test]
+fn reduced_decodes_come_straight_from_the_bitstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reduced.mov");
+    let spec = Spec {
+        crop: proresraw_rs::Crop {
+            left: 16,
+            right: 8,
+            top: 4,
+            bottom: 2,
+        },
+        ..spec()
+    };
+    let packets = write_clip(&path, &spec, 1, (30, 1));
+    let white = f32::from(spec.white_level);
+    let black = f32::from(BLACK_LEVEL);
+    for (reduction, scale) in [
+        (Reduction::Half, proresraw_rs::Scale::Half),
+        (Reduction::Quarter, proresraw_rs::Scale::Quarter),
+        (Reduction::Eighth, proresraw_rs::Scale::Eighth),
+    ] {
+        let f = reduction.factor();
+        let size = Size::new(48 / f, 32 / f).unwrap();
+        let samples = Samples::Reduced(reduction);
+        assert_eq!(
+            source::probe(&frame(&path, 0), samples).unwrap().unwrap(),
+            Probed {
+                size,
+                layout: Layout::Rgb
+            }
+        );
+        let decoded = rgb(&path, samples);
+        assert_eq!(decoded.rgb.size(), size);
+        // Each edge of the crop (16..40 by 4..30) divided, rounded down.
+        assert_eq!(
+            decoded.crop,
+            Rect {
+                x: 16 / f,
+                y: 4 / f,
+                width: 40 / f - 16 / f,
+                height: 30 / f - 4 / f,
+            }
+        );
+        assert_eq!(decoded.active_area, Rect::full(size));
+        assert_eq!(decoded.clipping, Some([1.; 3]));
+        assert_eq!(decoded.white_level, white);
+        assert_eq!(decoded.metadata.exif["decoder-reduction"], reduction.name());
+        assert!(
+            decoded.demosaic.contains(reduction.name()),
+            "{}",
+            decoded.demosaic
+        );
+        let expected = proresraw_rs::decode_frame_reduced(&packets[0], scale)
+            .unwrap()
+            .to_packed();
+        for y in 0..size.height {
+            for x in 0..size.width {
+                let at = (y * size.width + x) * 3;
+                let want: [f32; 3] = std::array::from_fn(|c| {
+                    (f32::from(expected[at + c]) - black) / (white - black)
+                });
+                assert_eq!(decoded.rgb.get(x, y), want);
+            }
+        }
+    }
 }
 
 #[test]
