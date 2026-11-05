@@ -1030,3 +1030,74 @@ fn the_axial_pass_reserves_its_gpu_bytes_in_the_shared_workspace() {
     assert_eq!(gpu_axial_ca(frame, &on, &CpuBackend), None);
     assert_eq!(gpu_axial_ca(frame, &on, &Axial), Some(1 << 20));
 }
+
+#[test]
+fn clips_their_decoder_demosaics_are_planned_as_the_rgb_they_deliver() {
+    use crate::{
+        prores::{ColorTags, FrameRate, mov},
+        raw::{DecodeRequest, Decoded, Reduction, Samples},
+        source::{self, FrameSource},
+    };
+    use proresraw_rs::synth::{Rng, Spec, random_frame};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("A001.mov");
+    let spec = Spec {
+        valid_tiles: true,
+        ..Spec::new(128, 96, proresraw_rs::BayerPattern::Rggb)
+    };
+    let format = mov::VideoFormat {
+        fourcc: *b"aprn",
+        compressor: "Apple ProRes RAW",
+        width: spec.width,
+        height: spec.height,
+        rate: FrameRate::new(25, 1).unwrap(),
+        color: ColorTags::UNSPECIFIED,
+    };
+    let mut writer = mov::MovWriter::create(&path, format, 1, true).unwrap();
+    writer
+        .write(0, &random_frame(&spec, &mut Rng::new(7)))
+        .unwrap();
+    writer.finish().unwrap().finish().unwrap();
+    let input = FrameSource::clip_frame(&path, 0);
+    let file = source::stored_bytes(&input).unwrap();
+    let settings = ExrSettings::default();
+    let schedule = ScheduleOptions {
+        memory_limit: 1 << 32,
+        threads: 2,
+        ..Default::default()
+    };
+    for samples in [Samples::DecoderRgb, Samples::Reduced(Reduction::Half)] {
+        let options = DevelopOptions {
+            samples,
+            highlight: std::sync::Arc::new(highlight::OFF),
+            ..Default::default()
+        };
+        let probed = source::probe(&input, samples).unwrap();
+        let plan = FrameResourcePlan::prepare(
+            probed,
+            file,
+            &options,
+            &settings,
+            &schedule,
+            1,
+            &CpuBackend,
+        )
+        .unwrap();
+        assert_eq!(plan.layout, Layout::Rgb);
+        let Decoded::Rgb(frame) =
+            source::decode(&input, DecodeRequest::for_options(&options)).unwrap()
+        else {
+            panic!("asked the decoder for RGB");
+        };
+        assert_eq!(probed.map(|p| p.size), Some(frame.rgb.size()));
+        // Admitted as the RGB it is: nothing to replan after decode.
+        let admitted = plan.decode_requirement().total_bytes;
+        let resources = plan
+            .after_decode_rgb(&frame, [Some(1.); 3], admitted, &CpuBackend)
+            .unwrap();
+        assert!(
+            resources.reservation_target.is_none(),
+            "{samples:?} replanned"
+        );
+    }
+}

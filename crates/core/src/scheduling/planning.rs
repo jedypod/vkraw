@@ -662,8 +662,12 @@ pub(super) fn decode_bytes(frame: Probed, file_bytes: usize) -> Result<usize> {
 const FIXED_BYTES: usize = 8 * 1024 * 1024;
 /// Decoded sensor samples, alive alongside the new f32 mosaic during decode.
 const DECODER_BYTES_PER_PIXEL: usize = 4;
-/// Decoded RGB samples: three of up to f32, or the two 16-bit YCbCr buffers
-/// rawler's sRAW decoder holds while it rearranges stripes.
+/// Decoded RGB samples, alive alongside the three new f32 planes: rawler's
+/// sRAW decoder holds two 16-bit YCbCr buffers while it rearranges stripes;
+/// proresraw_rs's demosaic leaves interleaved f32 RGB (its 2-byte coded
+/// frame is freed first; measured peak 24 bytes per pixel with the planes,
+/// 2026-11-05) and its reduced decodes u16 RGB with tile padding (19-20
+/// with the packet); braw_rs will leave interleaved f32 RGB too.
 const RGB_DECODER_BYTES_PER_PIXEL: usize = 12;
 
 // Keep up to three stages overlapped when the budget permits. Automatic mode
