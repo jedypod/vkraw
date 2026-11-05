@@ -63,7 +63,7 @@ produces the same pixels in either.
 
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
-| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV, through `mlvio`), and unpacks sensor values | CPU |
+| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values | CPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 3b | **Lateral CA measurement** *(off by default)* | Solves the radial shift of red and blue against green on the repaired mosaic; the solve is applied before reconstruction (4b) | CPU |
@@ -125,16 +125,28 @@ sources, so a frame of a clip travels exactly like a still.
 
 A clip container is read through one small interface: its frame count, frame
 rate and size, a frame's decode, its shot information and its stored size.
-Each container format (MLV today) is one module and one entry in a table of
-formats with its file extensions and companion files (MLV's `.M00` chunks).
+Each container format (MLV and ProRes RAW) is one module and one entry in a
+table of formats with its file extensions, companion files (MLV's `.M00`
+chunks) and a content check for an extension other files share: a `.mov` is a
+ProRes RAW clip only when its video track is `aprn` or `aprh`. Only discovery's
+`supported` runs that check, so folder walks and globs skip other movies (such
+as vkraw's own ProRes 422 renders) like any unsupported file, while a movie
+named explicitly fails to open with its codec in the message; the per-frame
+paths stay extension-only and do no extra I/O. ProRes RAW frames are found
+through a small QuickTime sample-table reader (`source/mov.rs`, the reading
+counterpart of the ProRes writer), which honours the first edit of an edit list
+and takes the most common sample duration as the frame rate, and decode on the
+CPU with tile rows in parallel on the shared pool.
 Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
 the same normalize-and-orient code the stills use; a decoder that can only
 produce RGB (such as a vendor SDK) returns linear RGB like Canon sRAW does.
 
 Opening a clip reads only its headers (MLV: each chunk's `MLVI` frame count and
-the `RAWI` before the first frame), so import and output planning stay fast on
-slow disks. The first frame requested indexes the whole container, one pass
-over the block headers, and that index is then kept. A clip whose headers
+the `RAWI` before the first frame; ProRes RAW: the `moov` atom and the first
+frame's header), so import and output planning stay fast on slow disks. For
+MLV, the first frame requested indexes the whole container, one pass over the
+block headers, and that index is then kept; a ProRes RAW sample table is
+already the index. A clip whose headers
 cannot give its count, such as an interrupted recording, is indexed when
 opened; a count the index contradicts adds a warning to every developed frame.
 A process-wide cache shares clips between import, the viewer and every batch

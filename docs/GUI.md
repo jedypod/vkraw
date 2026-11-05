@@ -81,8 +81,10 @@ the viewer are added to the queue without changing the viewer's frame.
 
 Drop or add a Magic Lantern `.MLV` clip like any RAW file: it is one sequence
 whose frames appear as its rows, labelled `A001.mlv [0-813]`; its split chunks
-(`.M00`…) are picked up with it and never listed. A clip is a sequence whether
-or not detection is on.
+(`.M00`…) are picked up with it and never listed. An Apple ProRes RAW `.mov`
+clip is added the same way (`A001.mov [0-345]`); other `.mov` files in a
+dropped folder, such as ProRes 422 renders, are skipped. A clip is a sequence
+whether or not detection is on.
 
 **Detect image sequences** is enabled by default in the main toolbar and saved
 with the session. Files in the same directory form a sequence when their

@@ -55,6 +55,12 @@ disable publishing.
   revision). Its lossless JPEG decoder derives from liblj92 (Andrew Baldwin,
   MIT) through Ilia Sibiryakov's Rust translation; see mlvio's `NOTICE`. Magic
   Lantern and MLV-App were used as format references only.
+- Apple ProRes RAW clips are decoded by proresraw_rs (Jed Smith, MIT,
+  [github.com/jedypod/proresraw_rs](https://github.com/jedypod/proresraw_rs),
+  pinned by revision `7fb43b45bd42e23b623b9fabbc59cd6cf56c5e39`). Its bitstream
+  description was written from public sources and sample footage; see its
+  `docs/bitstream.md` for provenance. The notice is in
+  [licenses/proresraw_rs-MIT.txt](licenses/proresraw_rs-MIT.txt).
 - exr 1.74.2 is BSD-3-Clause. Every other dependency uses a permissive license
   (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0 or CC0-1.0, often as a choice).
   See the locked upstream packages for their license notices and full

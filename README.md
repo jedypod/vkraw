@@ -19,6 +19,7 @@ cargo build --release --locked
 vkraw frame.DNG -o frame.exr
 vkraw 'sequence/*.DNG' -o renders --backend gpu --parallel 4
 vkraw A001.MLV -o renders          # every frame: renders/A001/A001.01001.exr ...
+vkraw A001.mov -o renders          # a ProRes RAW clip, likewise
 vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
 vkraw frame.DNG -o comparison.exr --crop none --highlight off \
   --compression piz --sample-type float
@@ -196,6 +197,29 @@ only its headers; it is indexed once per run, when a frame is first needed. Blac
 matrix and the as-shot white balance (`WBAL` gains) come from the clip; camera,
 lens, ISO, shutter and recording time are kept as `mlv/*` EXR metadata. Dual ISO
 clips flagged by their `DISO` block develop as ordinary mosaics with a warning.
+
+Apple ProRes RAW clips (`.mov` whose video track is `aprn` or `aprh`, as
+recorded by Atomos recorders for Sony, Panasonic and other cameras, or by an
+iPhone 17 through the Blackmagic Camera app) are read with
+[proresraw_rs](https://github.com/jedypod/proresraw_rs): bitstream versions 0
+and 1, every Bayer pattern and the header's linearization curve. Frames decode
+on the CPU, tile rows in parallel. The recorder stores white-balanced sensel
+values, so the as-shot white balance is unity and the header's camera-to-XYZ
+(D65) matrix is the camera profile; black is 256 and white comes from the
+header. The header's gain, which other applications apply as a baseline
+exposure, is recorded as `prores-raw/gain` and `prores-raw/baseline-exposure-ev`
+and not applied, so output stays sensor-referred as for every other format. The
+recommended crop is kept as the frame's camera crop; output keeps every sensel
+unless cropped. Make comes from the header's vendor tag (Atomos, Apple,
+Panasonic); the model is empty. Other `prores-raw/*` keys record the version,
+frame index, frame rate, white level, crop and white balance CCT. Presentation
+starts at the movie's first edit, a clip with variable frame durations takes the
+most common one as its rate, and audio and timecode tracks are ignored. Invalid
+tiles in a damaged frame decode as black with a warning on that frame. A `.mov`
+that is not ProRes RAW, such as a ProRes 422 render, is skipped in folders and
+globs; named explicitly it is refused with its codec. A clip's movie output
+would have the clip's own name, so a movie that would replace one of its inputs
+is refused.
 
 **Sequences.** A clip's frames always form a sequence. Image sequence detection
 also groups still files in the same folder with an identical basename prefix
