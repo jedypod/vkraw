@@ -251,15 +251,29 @@ fn the_decoder_demosaics_on_request() {
     // The crate's conversion, turned with the frame.
     let packet = &packets[0];
     let coded = proresraw_rs::decode_frame(packet).unwrap();
-    let quantizer = proresraw_rs::frame_quantizer(&proresraw_rs::parse_frame(packet).unwrap());
-    let params = proresraw_rs::DemosaicParams::new(&coded.header, quantizer);
-    let expected = proresraw_rs::develop_with(&coded, &params, proresraw_rs::Stage::Demosaiced);
+    let expected = proresraw_rs::develop(&coded, proresraw_rs::Stage::Demosaiced);
     let out = decoded.rgb.size();
     for y in 0..out.height {
         for x in 0..out.width {
             let (sx, sy) = orientation.source_pixel(x, y, size);
             let at = (sy * size.width + sx) * 3;
             assert_eq!(decoded.rgb.get(x, y), expected.data[at..at + 3]);
+        }
+    }
+    // As stored, the crate's planes become the frame without a turn.
+    let ignore = OrientOptions {
+        ignore_metadata: true,
+    };
+    let stored = match source::decode(&frame(&path, 0), request(Samples::DecoderRgb, ignore)) {
+        Ok(Decoded::Rgb(rgb)) => rgb,
+        _ => panic!("asked the decoder for RGB"),
+    };
+    assert_eq!(stored.applied_orientation, Orientation::IDENTITY);
+    assert_eq!(stored.rgb.size(), size);
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let at = (y * size.width + x) * 3;
+            assert_eq!(stored.rgb.get(x, y), expected.data[at..at + 3]);
         }
     }
     // A CFA export takes the mosaic whatever the option says.

@@ -14,9 +14,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use proresraw_rs::{
     BLACK_LEVEL, DemosaicParams, FrameHeader, PREFIX_LEN, Scale, Stage, decode_frame_reduced,
-    develop_with, frame_quantizer, header_len, is_prores_raw_fourcc,
+    develop_planar_into, header_len, is_prores_raw_fourcc,
     mov::{self, Sample, Track},
-    parse_frame, parse_header,
+    parse_header,
 };
 use std::{fs::File, path::Path, sync::Arc};
 
@@ -186,7 +186,8 @@ impl ProResRaw {
     }
     /// Frame `index` through Apple's conversion up to demosaiced camera RGB:
     /// normalized to (v − black) / (white − black), every channel clipped at
-    /// 1, no white balance or gain. The quantizer drives its noise model.
+    /// 1, no white balance or gain. The frame's quantizer drives its noise
+    /// model.
     fn decoder_rgb(
         &self,
         index: u32,
@@ -195,10 +196,11 @@ impl ProResRaw {
     ) -> Result<RgbFrame> {
         let frame = proresraw_rs::decode_frame(&packet)?;
         let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
-        let quantizer = frame_quantizer(&parse_frame(&packet)?);
-        let params = DemosaicParams::new(&frame.header, quantizer);
+        let params = DemosaicParams::new(&frame.header, frame.quantizer());
         drop(packet);
-        let rgb = develop_with(&frame, &params, Stage::Demosaiced);
+        let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; self.size.pixels()]);
+        let [r, g, b] = &mut planes;
+        develop_planar_into(&frame, &params, Stage::Demosaiced, [r, g, b]);
         drop(frame);
         RgbSensor {
             size: self.size,
@@ -210,7 +212,7 @@ impl ProResRaw {
             clipping: Some([1.; 3]),
             demosaic: "proresraw_rs Apple-compatible demosaic".into(),
         }
-        .frame(&rgb.data, Normalize::Yes, recorded, applied, metadata)
+        .frame_planes(planes, Normalize::Yes, recorded, applied, metadata)
     }
     /// Frame `index` decoded at `reduction` straight from the bitstream:
     /// linearized sensels with the full-resolution levels, one pixel per

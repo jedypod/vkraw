@@ -605,19 +605,12 @@ impl RgbSensor {
         metadata: CameraMetadata,
     ) -> Result<RgbFrame> {
         let size = self.size;
-        self.active.validate(size)?;
-        self.crop.validate(size)?;
         ensure!(
             self.stride >= size.width
                 && interleaved.len() >= ((size.height - 1) * self.stride + size.width) * 3,
             "decoded sample count mismatch"
         );
-        let (black, clipping) = match normalize {
-            Normalize::Yes => (self.black, self.clipping),
-            // Clip levels are in normalized units, which raw codes are not.
-            Normalize::RawCodes => (0., None),
-        };
-        let scale = checked_scale(self.white, black)?;
+        let (black, scale) = self.levels(normalize)?;
         let planes = std::array::from_fn(|c| {
             Plane::from_fn_oriented(size, applied, |x, y| {
                 normalize_sample(
@@ -627,12 +620,70 @@ impl RgbSensor {
                 )
             })
         });
+        self.finish(planes, normalize, source_orientation, applied, metadata)
+    }
+    /// [`Self::frame`] for three tightly packed planes. Planes that need
+    /// neither normalizing nor turning become the frame as they are; others
+    /// are rewritten one at a time, each source plane freed after its copy,
+    /// so at most one extra plane is alive.
+    pub fn frame_planes(
+        self,
+        planes: [Vec<f32>; 3],
+        normalize: Normalize,
+        source_orientation: Orientation,
+        applied: Orientation,
+        metadata: CameraMetadata,
+    ) -> Result<RgbFrame> {
+        let size = self.size;
+        ensure!(
+            self.stride == size.width && planes.iter().all(|p| p.len() == size.pixels()),
+            "decoded sample count mismatch"
+        );
+        let (black, scale) = self.levels(normalize)?;
+        let as_is = applied == Orientation::IDENTITY && black == 0. && scale == 1.;
+        // Takes each plane by value, so its source is freed before the next.
+        let convert = |plane: Vec<f32>| {
+            if as_is {
+                return Plane::new(size, plane);
+            }
+            Ok(Plane::from_fn_oriented(size, applied, |x, y| {
+                normalize_sample(plane[y * size.width + x], black, scale)
+            }))
+        };
+        let [r, g, b] = planes;
+        let planes = [convert(r)?, convert(g)?, convert(b)?];
+        self.finish(planes, normalize, source_orientation, applied, metadata)
+    }
+    /// Black level and scale the samples are normalized by.
+    fn levels(&self, normalize: Normalize) -> Result<(f32, f32)> {
+        let black = match normalize {
+            Normalize::Yes => self.black,
+            Normalize::RawCodes => 0.,
+        };
+        Ok((black, checked_scale(self.white, black)?))
+    }
+    fn finish(
+        self,
+        planes: [Plane; 3],
+        normalize: Normalize,
+        source_orientation: Orientation,
+        applied: Orientation,
+        metadata: CameraMetadata,
+    ) -> Result<RgbFrame> {
+        let size = self.size;
+        self.active.validate(size)?;
+        self.crop.validate(size)?;
         ensure!(
             planes
                 .iter()
                 .all(|p: &Plane| p.data().iter().all(|v| v.is_finite())),
             "nonfinite decoded sample"
         );
+        // Clip levels are in normalized units, which raw codes are not.
+        let clipping = match normalize {
+            Normalize::Yes => self.clipping,
+            Normalize::RawCodes => None,
+        };
         Ok(RgbFrame {
             rgb: RgbImage::from_planes(planes)?,
             crop: applied.rect(self.crop, size),

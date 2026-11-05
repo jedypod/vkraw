@@ -664,10 +664,11 @@ const FIXED_BYTES: usize = 8 * 1024 * 1024;
 const DECODER_BYTES_PER_PIXEL: usize = 4;
 /// Decoded RGB samples, alive alongside the three new f32 planes: rawler's
 /// sRAW decoder holds two 16-bit YCbCr buffers while it rearranges stripes;
-/// proresraw_rs's demosaic leaves interleaved f32 RGB (its 2-byte coded
-/// frame is freed first; measured peak 24 bytes per pixel with the planes,
-/// 2026-11-05) and its reduced decodes u16 RGB with tile padding (19-20
-/// with the packet); braw_rs will leave interleaved f32 RGB too.
+/// proresraw_rs's demosaic writes the planes themselves, beside its 2-byte
+/// coded frame and per-worker band scratch (about 38 rows each; measured
+/// peak 18-22 bytes per pixel with the planes on 32 threads, 2026-11-05),
+/// and its reduced decodes leave u16 RGB with tile padding (19-20 with the
+/// packet); braw_rs will leave interleaved f32 RGB.
 const RGB_DECODER_BYTES_PER_PIXEL: usize = 12;
 
 // Keep up to three stages overlapped when the budget permits. Automatic mode
