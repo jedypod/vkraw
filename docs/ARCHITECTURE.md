@@ -133,10 +133,11 @@ ProRes RAW clip only when its video track is `aprn` or `aprh`. Only discovery's
 as vkraw's own ProRes 422 renders) like any unsupported file, while a movie
 named explicitly fails to open with its codec in the message; the per-frame
 paths stay extension-only and do no extra I/O. ProRes RAW frames are found
-through a small QuickTime sample-table reader (`source/mov.rs`, the reading
-counterpart of the ProRes writer), which honours the first edit of an edit list,
-takes the most common sample duration as the frame rate and turns the track's
-display matrix into the clip's recorded EXIF orientation, and decode on the
+through proresraw_rs's QuickTime sample-table reader (`proresraw_rs::mov`,
+shared with the crate's prr2dng tool; vkraw's ProRes writer tests read their
+output back with it), which honours the first edit of an edit list, takes the
+most common sample duration as the frame rate and reads the track's display
+matrix as the clip's recorded EXIF orientation, and decode on the
 CPU with tile rows in parallel on the shared pool.
 Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
 the same normalize-and-orient code the stills use; a decoder that can only

@@ -277,7 +277,11 @@ fn sample_table(out: &mut Vec<u8>, format: &VideoFormat, samples: &[Sample]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
+    use proresraw_rs::{
+        is_prores_raw_fourcc,
+        mov::{Orientation, read_at, read_video_track},
+    };
+    use std::{fs::File, process::Command};
 
     fn format() -> VideoFormat {
         VideoFormat {
@@ -325,6 +329,55 @@ mod tests {
             .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
             .collect()
     }
+    /// proresraw_rs's QuickTime reader, which vkraw reads ProRes RAW clips
+    /// with, reads what the writer writes.
+    #[test]
+    fn the_crate_reader_finds_written_frames_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("clip.mov");
+        let format = VideoFormat {
+            fourcc: *b"aprn",
+            compressor: "Apple ProRes RAW",
+            width: 64,
+            height: 32,
+            rate: FrameRate::new(24000, 1001).unwrap(),
+            color: ColorTags::UNSPECIFIED,
+        };
+        let frames: [&[u8]; 3] = [b"first frame", b"second", b"the third frame!"];
+        let mut writer = MovWriter::create(&path, format, 3, false).unwrap();
+        for i in [2, 0, 1] {
+            writer.write(i, frames[i]).unwrap();
+        }
+        writer.finish().unwrap().finish().unwrap();
+        let track = read_video_track(&File::open(&path).unwrap(), is_prores_raw_fourcc).unwrap();
+        assert_eq!(track.fourcc, *b"aprn");
+        assert_eq!(track.fps, (24000, 1001));
+        assert!(!track.variable_durations);
+        assert_eq!(track.creation_time, None);
+        assert_eq!(track.orientation, Orientation::Identity);
+        assert!(track.warnings.is_empty());
+        // ftyp (20 bytes), then the 64-bit mdat header; frames in write order.
+        let offsets: Vec<u64> = [2, 0, 1]
+            .iter()
+            .scan(36, |at, &i| {
+                let offset = *at;
+                *at += frames[i].len() as u64;
+                Some((i, offset))
+            })
+            .fold(vec![0; 3], |mut offsets, (i, offset)| {
+                offsets[i] = offset;
+                offsets
+            });
+        let file = File::open(&path).unwrap();
+        for (i, sample) in track.samples.iter().enumerate() {
+            assert_eq!(sample.offset, offsets[i]);
+            assert_eq!(sample.size as usize, frames[i].len());
+            let mut data = vec![0; frames[i].len()];
+            read_at(&file, sample.offset, &mut data).unwrap();
+            assert_eq!(data, frames[i]);
+        }
+    }
+
     /// Write frames 0..n in `order`, frame i being i+1 copies of byte i.
     fn movie_in_order(dir: &Path, order: &[usize]) -> PathBuf {
         let path = dir.join("clip.mov");

@@ -2,20 +2,20 @@
 //! video track is `aprn` or `aprh`. The recorder stores white-balanced
 //! sensel values; each frame's header carries the levels, the pattern, a
 //! camera-to-XYZ (D65) matrix and a rendering gain.
-use super::{
-    Clip, ClipSummary, Format,
-    mov::{self, Sample, Track},
-};
+use super::{Clip, ClipSummary, Format};
 use crate::{
     color::matrix::inverse,
-    image::{BayerPattern, OrientOptions, Rect, Size},
+    image::{BayerPattern, OrientOptions, Orientation, Rect, Size},
     raw::{
         BlackPattern, CameraMetadata, Decoded, Normalization, Normalize, Probed, Sensor, ShotInfo,
         White,
     },
 };
 use anyhow::{Context, Result, ensure};
-use proresraw_rs::{BLACK_LEVEL, FrameHeader, is_prores_raw_fourcc};
+use proresraw_rs::{
+    BLACK_LEVEL, FrameHeader, is_prores_raw_fourcc,
+    mov::{self, Sample, Track},
+};
 use std::{fs::File, path::Path, sync::Arc};
 
 pub(super) const FORMAT: Format = Format {
@@ -229,7 +229,7 @@ impl Clip for ProResRaw {
                 dv: None,
             },
         };
-        let recorded = self.track.orientation;
+        let recorded = Orientation(self.track.orientation.exif());
         sensor
             .frame(
                 &linear,
