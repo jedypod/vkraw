@@ -1099,9 +1099,13 @@ fn solve(cli: &Cli) -> Result<()> {
     };
     for path in &cli.paths {
         let source = vkraw_core::source::FrameSource::from(path.as_path());
-        let decoded =
-            vkraw_core::source::decode(&source, vkraw_core::raw::Normalize::Yes, options.orient)
-                .with_context(|| format!("decode {}", path.display()))?;
+        let request = vkraw_core::raw::DecodeRequest {
+            normalize: vkraw_core::raw::Normalize::Yes,
+            orient: options.orient,
+            samples: vkraw_core::raw::Samples::Mosaic,
+        };
+        let decoded = vkraw_core::source::decode(&source, request)
+            .with_context(|| format!("decode {}", path.display()))?;
         let vkraw_core::raw::Decoded::Cfa(frame) = decoded else {
             eprintln!("{}: not a CFA mosaic", path.display());
             continue;

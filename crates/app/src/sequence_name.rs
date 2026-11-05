@@ -12,7 +12,7 @@ use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
-use vkraw_core::source;
+use vkraw_core::{raw::Samples, source};
 
 pub const DEFAULT: &str = "{name}/{name}.%05d.exr";
 /// The output number of a clip's first frame unless a start frame is set.
@@ -238,7 +238,8 @@ pub fn apply(inputs: &mut [DiscoveredInput], naming: &Naming, groups: &[Group]) 
                 (false, None) => number,
             };
             let size = if naming.template.uses_size() {
-                let probed = source::probe(&input.source)?.with_context(|| {
+                // The recorded resolution, whatever a clip is asked to decode.
+                let probed = source::probe(&input.source, Samples::Mosaic)?.with_context(|| {
                     format!(
                         "{}: resolution unknown for {{width}}/{{height}}",
                         input.source

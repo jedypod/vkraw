@@ -5,8 +5,8 @@ mod mlv;
 mod prores_raw;
 
 use crate::{
-    image::OrientOptions,
-    raw::{self, Decoded, Normalize, Probed, ShotInfo},
+    image::Size,
+    raw::{self, DecodeRequest, Decoded, Layout, Probed, Reduction, Samples, ShotInfo},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -60,14 +60,50 @@ pub struct ClipSummary {
     pub frames: u32,
     /// Frames per second, as numerator and denominator.
     pub fps: (u32, u32),
-    pub probed: Probed,
+    /// Sensel size.
+    pub size: Size,
+    pub layouts: Layouts,
+}
+impl ClipSummary {
+    /// What [`Clip::decode`] yields for `samples`: layout and size. A
+    /// reduction the clip lacks gives its decoder RGB at full size.
+    pub fn probed(&self, samples: Samples) -> Probed {
+        let rgb = |size| Probed {
+            size,
+            layout: Layout::Rgb,
+        };
+        match (self.layouts, samples) {
+            (Layouts::Mosaic, _) | (Layouts::Either { .. }, Samples::Mosaic) => Probed {
+                size: self.size,
+                layout: Layout::Mosaic,
+            },
+            (Layouts::Either { reduced }, Samples::Reduced(r)) if reduced.contains(&r) => {
+                rgb(r.size(self.size).unwrap_or(self.size))
+            }
+            (Layouts::Rgb | Layouts::Either { .. }, _) => rgb(self.size),
+        }
+    }
+}
+/// The layouts a clip's decoder can deliver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layouts {
+    /// Only the mosaic (MLV).
+    Mosaic,
+    /// Only demosaiced RGB, at full size (a decoder that cannot give its
+    /// mosaic).
+    Rgb,
+    /// The mosaic or the decoder's RGB, with these reduced decodes, each of
+    /// which leaves a picture.
+    Either { reduced: &'static [Reduction] },
 }
 /// A clip known at least by its summary. Implementations index the container
 /// once, when a frame is first requested, and read frames with positional
 /// I/O, so one clip serves many threads.
 pub trait Clip: Send + Sync {
     fn summary(&self) -> &ClipSummary;
-    fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded>;
+    /// Frame `index` as `request` asks, or in the layout the clip has when
+    /// it cannot honour `request.samples`; [`ClipSummary::probed`] says which.
+    fn decode(&self, index: u32, request: DecodeRequest) -> Result<Decoded>;
     fn shot_info(&self, index: u32) -> Result<ShotInfo>;
     /// Bytes read from storage to decode frame `index`.
     fn stored_bytes(&self, index: u32) -> Result<usize>;
@@ -190,24 +226,22 @@ fn clip_frame(source: &FrameSource, index: u32) -> Result<Arc<dyn Clip>> {
     Ok(clip)
 }
 
-/// Decode `source`; see [`raw::decode`].
-pub fn decode(
-    source: &FrameSource,
-    normalize: Normalize,
-    orient: OrientOptions,
-) -> Result<Decoded> {
+/// Decode `source`; see [`raw::decode`]. A still ignores
+/// `request.samples`.
+pub fn decode(source: &FrameSource, request: DecodeRequest) -> Result<Decoded> {
     match source.index {
-        None => raw::decode(still(source)?, normalize, orient),
+        None => raw::decode(still(source)?, request.normalize, request.orient),
         Some(i) => clip_frame(source, i)?
-            .decode(i, normalize, orient)
+            .decode(i, request)
             .with_context(|| format!("decode {source}")),
     }
 }
-/// Stored dimensions and layout from metadata; see [`raw::probe`].
-pub fn probe(source: &FrameSource) -> Result<Option<Probed>> {
+/// Dimensions and layout from metadata of what [`decode`] yields for
+/// `samples`; see [`raw::probe`].
+pub fn probe(source: &FrameSource, samples: Samples) -> Result<Option<Probed>> {
     match source.index {
         None => raw::probe(still(source)?),
-        Some(i) => Ok(Some(clip_frame(source, i)?.summary().probed)),
+        Some(i) => Ok(Some(clip_frame(source, i)?.summary().probed(samples))),
     }
 }
 /// What `source` records about its shot; see [`raw::shot_info`].
@@ -252,7 +286,7 @@ mod tests {
         fn summary(&self) -> &ClipSummary {
             unimplemented!()
         }
-        fn decode(&self, _: u32, _: Normalize, _: OrientOptions) -> Result<Decoded> {
+        fn decode(&self, _: u32, _: DecodeRequest) -> Result<Decoded> {
             bail!("stub")
         }
         fn shot_info(&self, _: u32) -> Result<ShotInfo> {
@@ -279,6 +313,45 @@ mod tests {
     }
     fn paths(clips: &[Cached]) -> Vec<String> {
         clips.iter().map(|c| c.path.display().to_string()).collect()
+    }
+
+    #[test]
+    fn summaries_say_what_each_request_yields() {
+        let size = Size::new(4000, 2250).unwrap();
+        let summary = |layouts| ClipSummary {
+            frames: 1,
+            fps: (24, 1),
+            size,
+            layouts,
+        };
+        let probed = |layout, width, height| Probed {
+            size: Size::new(width, height).unwrap(),
+            layout,
+        };
+        let quarter = Samples::Reduced(Reduction::Quarter);
+        let eighth = Samples::Reduced(Reduction::Eighth);
+        let mosaic = summary(Layouts::Mosaic);
+        for samples in [Samples::Mosaic, Samples::DecoderRgb, quarter] {
+            assert_eq!(mosaic.probed(samples), probed(Layout::Mosaic, 4000, 2250));
+        }
+        let rgb = summary(Layouts::Rgb);
+        for samples in [Samples::Mosaic, Samples::DecoderRgb, quarter] {
+            assert_eq!(rgb.probed(samples), probed(Layout::Rgb, 4000, 2250));
+        }
+        let either = summary(Layouts::Either {
+            reduced: &Reduction::ALL[..2],
+        });
+        assert_eq!(
+            either.probed(Samples::Mosaic),
+            probed(Layout::Mosaic, 4000, 2250)
+        );
+        assert_eq!(
+            either.probed(Samples::DecoderRgb),
+            probed(Layout::Rgb, 4000, 2250)
+        );
+        assert_eq!(either.probed(quarter), probed(Layout::Rgb, 1000, 562));
+        // A reduction the clip lacks gives its full-size RGB.
+        assert_eq!(either.probed(eighth), probed(Layout::Rgb, 4000, 2250));
     }
 
     #[test]

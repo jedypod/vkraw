@@ -1063,17 +1063,8 @@ fn decode_frame(
             (hit.frame, hit.resume)
         }
         None => {
-            let mut frame = pool.install(|| {
-                source::decode(
-                    input,
-                    if options.cfa == Some(develop::CfaMode::Raw) {
-                        raw::Normalize::RawCodes
-                    } else {
-                        raw::Normalize::Yes
-                    },
-                    options.orient,
-                )
-            })?;
+            let mut frame =
+                pool.install(|| source::decode(input, raw::DecodeRequest::for_options(options)))?;
             frame.trace_mut().cpu("decode", start.elapsed());
             (frame, Resume::Frame)
         }
@@ -1528,6 +1519,7 @@ fn develop_at<T>(
     };
     let frame_options = options.for_frame(input);
     let options = &*frame_options;
+    let samples = raw::DecodeRequest::for_options(options).samples;
     guarded(|| {
         let decoded = decode_frame(
             input,
@@ -1537,7 +1529,7 @@ fn develop_at<T>(
             1,
             backend,
             shared,
-            &source::probe,
+            &|input: &FrameSource| source::probe(input, samples),
             cancel,
             priority,
             cache,
@@ -1615,7 +1607,8 @@ pub fn prefetch_preview(
     if budget.cache_has_anchor(input, identity, key) {
         return Ok(false);
     }
-    let Some(probed) = source::probe(input)? else {
+    let samples = raw::DecodeRequest::for_options(options).samples;
+    let Some(probed) = source::probe(input, samples)? else {
         return Ok(false);
     };
     let bytes = planning::decode_bytes(probed, source::stored_bytes(input)?)?;
@@ -1625,17 +1618,9 @@ pub fn prefetch_preview(
     };
     let start = Instant::now();
     let mut frame = guarded(|| {
-        shared.pool().install(|| {
-            source::decode(
-                input,
-                if options.cfa == Some(develop::CfaMode::Raw) {
-                    raw::Normalize::RawCodes
-                } else {
-                    raw::Normalize::Yes
-                },
-                options.orient,
-            )
-        })
+        shared
+            .pool()
+            .install(|| source::decode(input, raw::DecodeRequest::for_options(options)))
     })?;
     frame.trace_mut().cpu("decode", start.elapsed());
     drop(lease);
@@ -1714,6 +1699,7 @@ pub fn run_with_encoder<O: Send>(
     encode: impl Fn(&Job, &mut develop::DevelopedFrame, &ExrSettings, usize) -> Result<O> + Sync,
     finalize: impl FnMut(usize, O) -> Result<()> + Send,
 ) -> Result<BatchReport> {
+    let samples = raw::DecodeRequest::for_options(options).samples;
     run_with_events_and_probe(
         jobs,
         options,
@@ -1722,7 +1708,7 @@ pub fn run_with_encoder<O: Send>(
         backend,
         shared,
         on_event,
-        source::probe,
+        |input: &FrameSource| source::probe(input, samples),
         encode,
         finalize,
     )
@@ -2798,7 +2784,7 @@ mod tests {
                         .unwrap();
                     ensure!(*started, "frame 1 waited for frame 0's decode");
                 }
-                source::probe(source)
+                source::probe(source, raw::Samples::Mosaic)
             },
         )
         .unwrap();
@@ -2889,7 +2875,7 @@ mod tests {
                     *backend.reached.lock().unwrap() = true;
                     backend.changed.notify_all();
                 }
-                source::probe(source)
+                source::probe(source, raw::Samples::Mosaic)
             },
         )
         .unwrap();
@@ -3305,7 +3291,7 @@ mod tests {
                     Event::Stage { index, .. } => encoding.retain(|&i| i != index),
                     Event::Frame(frame) => encoding.retain(|&i| i != frame.index),
                 },
-                source::probe,
+                |source: &FrameSource| source::probe(source, raw::Samples::Mosaic),
                 |job, frame, settings, lanes| {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);

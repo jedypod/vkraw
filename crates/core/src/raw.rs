@@ -125,6 +125,72 @@ impl Probed {
         }
     }
 }
+/// How a clip should hand over its samples. A preference: a still, an MLV
+/// clip or a clip whose decoder only gives RGB answers with the only layout
+/// it has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Samples {
+    /// The mosaic; vkraw demosaics.
+    #[default]
+    Mosaic,
+    /// The decoder demosaics at full resolution.
+    DecoderRgb,
+    /// The decoder's reduced-resolution RGB: one pixel per 2, 4 or 8
+    /// sensels along each axis.
+    Reduced(Reduction),
+}
+/// A reduced-resolution decode's size relative to the sensel grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reduction {
+    Half,
+    Quarter,
+    Eighth,
+}
+impl Reduction {
+    /// Every reduction, smallest factor first.
+    pub const ALL: [Self; 3] = [Self::Half, Self::Quarter, Self::Eighth];
+    /// Sensels per delivered pixel along each axis: 2, 4 or 8.
+    pub fn factor(self) -> usize {
+        match self {
+            Self::Half => 2,
+            Self::Quarter => 4,
+            Self::Eighth => 8,
+        }
+    }
+    /// `size` divided by the factor, rounded down; `None` when that leaves
+    /// no picture.
+    pub fn size(self, size: Size) -> Option<Size> {
+        let f = self.factor();
+        Size::new(size.width / f, size.height / f).ok()
+    }
+}
+/// What [`crate::source::decode`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeRequest {
+    pub normalize: Normalize,
+    pub orient: OrientOptions,
+    pub samples: Samples,
+}
+impl DecodeRequest {
+    /// The request a develop with `options` makes: raw codes for a raw CFA
+    /// export, and the mosaic for any CFA export, so CFA output stays
+    /// sensor-referred whatever `options.samples` says.
+    pub fn for_options(options: &crate::develop::DevelopOptions) -> Self {
+        Self {
+            normalize: if options.cfa == Some(crate::develop::CfaMode::Raw) {
+                Normalize::RawCodes
+            } else {
+                Normalize::Yes
+            },
+            orient: options.orient,
+            samples: if options.cfa.is_some() {
+                Samples::Mosaic
+            } else {
+                options.samples
+            },
+        }
+    }
+}
 /// Probe stored dimensions and layout using metadata only. Unhandled layouts
 /// remain unknown and require exclusive decode admission; rawler's dummy path
 /// is not used.
@@ -781,6 +847,35 @@ fn normalize_sample(sample: f32, black: f32, scale: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cfa_exports_always_request_the_mosaic() {
+        use crate::develop::{CfaMode, DevelopOptions};
+        let reduced = Samples::Reduced(Reduction::Half);
+        for (cfa, samples, normalize, requested) in [
+            (None, Samples::Mosaic, Normalize::Yes, Samples::Mosaic),
+            (None, reduced, Normalize::Yes, reduced),
+            (
+                Some(CfaMode::Raw),
+                reduced,
+                Normalize::RawCodes,
+                Samples::Mosaic,
+            ),
+            (
+                Some(CfaMode::Gamut),
+                Samples::DecoderRgb,
+                Normalize::Yes,
+                Samples::Mosaic,
+            ),
+        ] {
+            let options = DevelopOptions {
+                cfa,
+                samples,
+                ..Default::default()
+            };
+            let request = DecodeRequest::for_options(&options);
+            assert_eq!((request.normalize, request.samples), (normalize, requested));
+        }
+    }
     #[test]
     fn optimized_black_statistics_and_samples_match_full_sensor_reference() {
         use rawler::rawimage::BlackLevel;

@@ -1,10 +1,10 @@
 //! Magic Lantern Video clips through `mlvio`: `NAME.MLV` plus split chunks
 //! `NAME.M00`..`NAME.M99`, uncompressed or LJ92 Bayer frames.
-use super::{Clip, ClipSummary, Format};
+use super::{Clip, ClipSummary, Format, Layouts};
 use crate::{
-    image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size},
+    image::{BayerPattern, CfaPattern, Orientation, Rect, Size},
     raw::{
-        BlackPattern, CameraMetadata, Decoded, Normalization, Normalize, Probed, Sensor, ShotInfo,
+        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Sensor, ShotInfo,
         White,
     },
 };
@@ -90,10 +90,11 @@ fn outline(path: &Path) -> Option<ClipSummary> {
         return None;
     };
     let size = Size::new(raw.x_res.into(), raw.y_res.into()).ok()?;
-    (raw.bits_per_pixel <= 16).then(|| ClipSummary {
+    (raw.bits_per_pixel <= 16).then_some(ClipSummary {
         frames,
         fps: (main.fps_num, main.fps_den),
-        probed: Probed::mosaic(size),
+        size,
+        layouts: Layouts::Mosaic,
     })
 }
 
@@ -124,8 +125,8 @@ impl Clip for LazyMlv {
     fn summary(&self) -> &ClipSummary {
         &self.summary
     }
-    fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
-        self.index()?.decode(index, normalize, orient)
+    fn decode(&self, index: u32, request: DecodeRequest) -> Result<Decoded> {
+        self.index()?.decode(index, request)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
         self.index()?.shot_info(index)
@@ -207,7 +208,8 @@ impl Mlv {
         ClipSummary {
             frames: self.clip.frame_count() as u32,
             fps: self.clip.info().fps_rational,
-            probed: Probed::mosaic(self.size),
+            size: self.size,
+            layouts: Layouts::Mosaic,
         }
     }
     fn camera_metadata(&self, meta: &FrameMeta) -> CameraMetadata {
@@ -271,7 +273,7 @@ impl Mlv {
     }
 }
 impl Mlv {
-    fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
+    fn decode(&self, index: u32, request: DecodeRequest) -> Result<Decoded> {
         let meta = self.clip.frame_meta(index as usize)?;
         let mut samples = vec![0u16; self.size.pixels()];
         self.clip.read_frame(index as usize, &mut samples)?;
@@ -292,9 +294,9 @@ impl Mlv {
         sensor
             .frame(
                 &samples,
-                normalize,
+                request.normalize,
                 recorded,
-                orient.resolve(recorded),
+                request.orient.resolve(recorded),
                 self.camera_metadata(&meta),
             )
             .map(Decoded::Cfa)

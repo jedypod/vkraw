@@ -1118,6 +1118,7 @@ impl Settings {
                 gamut,
                 crop: self.crop.core(),
                 orient: self.orientation.core(),
+                samples: vkraw_core::raw::Samples::Mosaic,
                 // A setting of one preview request, never of the settings.
                 gpu_timing: false,
             },

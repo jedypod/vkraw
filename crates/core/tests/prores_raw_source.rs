@@ -10,10 +10,24 @@ use vkraw_core::{
     develop::DevelopOptions,
     encoding::ExrSettings,
     image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size},
-    raw::{Decoded, Normalize},
+    raw::{DecodeRequest, Decoded, Normalize, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
+
+/// The mosaic of `source`, as every develop before decoder demosaic asked.
+fn decode(
+    source: &FrameSource,
+    normalize: Normalize,
+    orient: OrientOptions,
+) -> anyhow::Result<Decoded> {
+    let request = DecodeRequest {
+        normalize,
+        orient,
+        samples: Samples::Mosaic,
+    };
+    source::decode(source, request)
+}
 
 fn frame(path: &Path, index: u32) -> FrameSource {
     FrameSource::clip_frame(path, index)
@@ -27,7 +41,7 @@ fn oriented(
     normalize: Normalize,
     orient: OrientOptions,
 ) -> vkraw_core::raw::RawFrame {
-    match source::decode(&frame(path, index), normalize, orient).unwrap() {
+    match decode(&frame(path, index), normalize, orient).unwrap() {
         Decoded::Cfa(raw) => raw,
         Decoded::Rgb(_) => panic!("a ProRes RAW frame is a mosaic"),
     }
@@ -50,8 +64,14 @@ fn frames_decode_to_the_linearized_sensels() {
     let size = Size::new(48, 32).unwrap();
     assert_eq!(clip.summary().frames, 3);
     assert_eq!(clip.summary().fps, (24000, 1001));
-    assert_eq!(clip.summary().probed.size, size);
-    assert_eq!(source::probe(&frame(&path, 1)).unwrap().unwrap().size, size);
+    assert_eq!(clip.summary().size, size);
+    assert_eq!(
+        source::probe(&frame(&path, 1), Samples::Mosaic)
+            .unwrap()
+            .unwrap()
+            .size,
+        size
+    );
     let white = f32::from(spec.white_level);
     for (index, packet) in packets.iter().enumerate() {
         let expected = proresraw_rs::decode_frame(packet).unwrap().linearize();
@@ -250,12 +270,11 @@ fn bad_requests_fail_clearly() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("A001.mov");
     write_clip(&path, &spec(), 2, (25, 1));
-    let Err(error) = source::decode(&frame(&path, 2), Normalize::Yes, OrientOptions::default())
-    else {
+    let Err(error) = decode(&frame(&path, 2), Normalize::Yes, OrientOptions::default()) else {
         panic!("frame 2 of 2 decoded");
     };
     assert!(format!("{error:#}").contains("has 2 frames"), "{error:#}");
-    let error = source::probe(&FrameSource::still(&path)).unwrap_err();
+    let error = source::probe(&FrameSource::still(&path), Samples::Mosaic).unwrap_err();
     assert!(format!("{error:#}").contains("is a clip"), "{error:#}");
     assert!(source::supported(&path) && source::is_clip(&path));
     assert!(!source::is_companion(&path));
@@ -372,8 +391,7 @@ fn dataset_clips_decode() {
             let raw = mosaic(&path, index, Normalize::Yes);
             assert_eq!(
                 raw.mosaic.size(),
-                raw.applied_orientation
-                    .output_size(clip.summary().probed.size),
+                raw.applied_orientation.output_size(clip.summary().size),
                 "{}",
                 path.display()
             );
@@ -385,7 +403,7 @@ fn dataset_clips_decode() {
             path.display(),
             clip.summary().fps.0,
             clip.summary().fps.1,
-            clip.summary().probed.size
+            clip.summary().size
         );
     }
 }

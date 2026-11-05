@@ -8,7 +8,7 @@ use std::{collections::HashMap, sync::Arc};
 use vkraw_core::{
     develop::DevelopOptions,
     lateral_ca::{Keyed, Shared, Solve, Source},
-    raw::{Decoded, Normalize},
+    raw::{DecodeRequest, Decoded},
     source::{self, FrameSource},
 };
 
@@ -79,7 +79,7 @@ pub fn presolve(
     if slot.get().is_some() {
         return Ok(());
     }
-    let decoded = source::decode(first, Normalize::Yes, develop.orient)?;
+    let decoded = source::decode(first, DecodeRequest::for_options(develop))?;
     let Decoded::Cfa(frame) = decoded else {
         return Ok(());
     };

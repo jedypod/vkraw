@@ -2,12 +2,12 @@
 //! video track is `aprn` or `aprh`. The recorder stores white-balanced
 //! sensel values; each frame's header carries the levels, the pattern, a
 //! camera-to-XYZ (D65) matrix and a rendering gain.
-use super::{Clip, ClipSummary, Format};
+use super::{Clip, ClipSummary, Format, Layouts};
 use crate::{
     color::matrix::inverse,
-    image::{BayerPattern, OrientOptions, Orientation, Rect, Size},
+    image::{BayerPattern, Orientation, Rect, Size},
     raw::{
-        BlackPattern, CameraMetadata, Decoded, Normalization, Normalize, Probed, Sensor, ShotInfo,
+        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Sensor, ShotInfo,
         White,
     },
 };
@@ -43,7 +43,8 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
     let summary = ClipSummary {
         frames,
         fps: track.fps,
-        probed: Probed::mosaic(size),
+        size,
+        layouts: Layouts::Mosaic,
     };
     Ok(Arc::new(ProResRaw {
         file,
@@ -192,7 +193,7 @@ impl Clip for ProResRaw {
     fn summary(&self) -> &ClipSummary {
         &self.summary
     }
-    fn decode(&self, index: u32, normalize: Normalize, orient: OrientOptions) -> Result<Decoded> {
+    fn decode(&self, index: u32, request: DecodeRequest) -> Result<Decoded> {
         let sample = self.sample(index)?;
         let mut packet = vec![0u8; sample.size as usize];
         mov::read_at(&self.file, sample.offset, &mut packet)?;
@@ -233,9 +234,9 @@ impl Clip for ProResRaw {
         sensor
             .frame(
                 &linear,
-                normalize,
+                request.normalize,
                 recorded,
-                orient.resolve(recorded),
+                request.orient.resolve(recorded),
                 metadata,
             )
             .map(Decoded::Cfa)

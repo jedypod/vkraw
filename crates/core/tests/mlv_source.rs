@@ -9,7 +9,7 @@ use vkraw_core::{
     develop::DevelopOptions,
     encoding::ExrSettings,
     image::{BayerPattern, CfaPattern, OrientOptions, Rect, Size},
-    raw::{Decoded, Normalize},
+    raw::{DecodeRequest, Decoded, Normalize, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
@@ -49,6 +49,20 @@ fn clip(path: &Path, frames: u16) {
     }
     std::fs::write(path, w.finish()).unwrap();
 }
+/// The mosaic of `source`, as every develop before decoder demosaic asked.
+fn decode(
+    source: &FrameSource,
+    normalize: Normalize,
+    orient: OrientOptions,
+) -> anyhow::Result<Decoded> {
+    let request = DecodeRequest {
+        normalize,
+        orient,
+        samples: Samples::Mosaic,
+    };
+    source::decode(source, request)
+}
+
 fn frame(path: &Path, index: u32) -> FrameSource {
     FrameSource::clip_frame(path, index)
 }
@@ -63,9 +77,15 @@ fn frames_decode_normalized_in_frame_coordinates() {
     assert_eq!(summary.frames, 3);
     assert_eq!(summary.fps, (24000, 1001));
     let size = Size::new(W.into(), H.into()).unwrap();
-    assert_eq!(source::probe(&frame(&path, 1)).unwrap().unwrap().size, size);
+    assert_eq!(
+        source::probe(&frame(&path, 1), Samples::Mosaic)
+            .unwrap()
+            .unwrap()
+            .size,
+        size
+    );
     for index in 0..3u32 {
-        let Decoded::Cfa(raw) = source::decode(
+        let Decoded::Cfa(raw) = decode(
             &frame(&path, index),
             Normalize::Yes,
             OrientOptions::default(),
@@ -90,7 +110,7 @@ fn frames_decode_normalized_in_frame_coordinates() {
         assert_eq!(m.tags[&50778], [21.]);
         assert_eq!(m.exif["mlv/frame-number"], index.to_string());
     }
-    let Decoded::Cfa(codes) = source::decode(
+    let Decoded::Cfa(codes) = decode(
         &frame(&path, 0),
         Normalize::RawCodes,
         OrientOptions::default(),
@@ -118,12 +138,11 @@ fn bad_requests_fail_clearly() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("A001.mlv");
     clip(&path, 2);
-    let Err(error) = source::decode(&frame(&path, 2), Normalize::Yes, OrientOptions::default())
-    else {
+    let Err(error) = decode(&frame(&path, 2), Normalize::Yes, OrientOptions::default()) else {
         panic!("frame 2 of 2 decoded");
     };
     assert!(format!("{error:#}").contains("has 2 frames"), "{error:#}");
-    let error = source::probe(&FrameSource::still(&path)).unwrap_err();
+    let error = source::probe(&FrameSource::still(&path), Samples::Mosaic).unwrap_err();
     assert!(format!("{error:#}").contains("is a clip"), "{error:#}");
     assert!(source::supported(&path) && source::is_clip(&path));
     assert!(source::is_companion(Path::new("A001.M00")));
@@ -151,7 +170,7 @@ fn record_frames(path: &Path, frames: u32) {
     std::fs::write(path, bytes).unwrap();
 }
 fn warnings(path: &Path, index: u32) -> Vec<String> {
-    let Decoded::Cfa(cfa) = source::decode(
+    let Decoded::Cfa(cfa) = decode(
         &frame(path, index),
         Normalize::Yes,
         OrientOptions::default(),
@@ -181,7 +200,7 @@ fn a_recording_interrupted_before_its_count_was_written_is_counted_by_walking() 
     let clip = source::open_clip(&path).unwrap();
     assert_eq!(clip.summary().frames, 3);
     assert_eq!(clip.summary().fps, (24000, 1001));
-    assert_eq!(clip.summary().probed.size, Size::new(32, 24).unwrap());
+    assert_eq!(clip.summary().size, Size::new(32, 24).unwrap());
 }
 
 #[test]
@@ -268,13 +287,13 @@ fn dataset_clips_decode() {
         let clip = source::open_clip(&path).unwrap();
         let frames = clip.summary().frames;
         for index in [0, frames - 1] {
-            let decoded = source::decode(
+            let decoded = decode(
                 &frame(&path, index),
                 Normalize::Yes,
                 OrientOptions::default(),
             )
             .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
-            assert_eq!(decoded.size(), clip.summary().probed.size);
+            assert_eq!(decoded.size(), clip.summary().size);
         }
     }
 }

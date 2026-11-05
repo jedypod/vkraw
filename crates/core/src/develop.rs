@@ -140,6 +140,10 @@ pub struct DevelopOptions {
     pub crop: CropMode,
     /// How the recorded orientation is applied at decode.
     pub orient: OrientOptions,
+    /// What a clip is asked to decode: its mosaic, or its decoder's RGB at
+    /// full or reduced resolution. CFA exports always take the mosaic
+    /// ([`crate::raw::DecodeRequest::for_options`]).
+    pub samples: crate::raw::Samples,
     /// Measure the GPU's own execution time of this frame's GPU steps
     /// ([`crate::trace::GpuDetail::execution`]), which costs timestamp
     /// queries. Off by default; a preview may ask for it, and the
@@ -260,6 +264,7 @@ impl Default for DevelopOptions {
             gamut: None,
             crop: CropMode::ActiveArea,
             orient: OrientOptions::default(),
+            samples: crate::raw::Samples::Mosaic,
             gpu_timing: false,
         }
     }
