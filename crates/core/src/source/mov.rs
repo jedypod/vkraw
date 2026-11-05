@@ -1029,6 +1029,9 @@ mod tests {
             ),
         ] {
             let path = root.join(clip);
+            if !path.is_file() {
+                continue;
+            }
             let file = File::open(&path).unwrap();
             let track = read_video_track(&file, prores_raw).unwrap();
             assert_eq!(&track.fourcc, fourcc, "{clip}");

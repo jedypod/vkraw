@@ -4227,6 +4227,7 @@ dependencies = [
  "exr",
  "glob",
  "mlvio",
+ "proresraw_rs",
  "rayon",
  "serde",
  "tempfile",

@@ -222,4 +222,30 @@ mod tests {
             (3, Some(FrameRate::new(25, 1).unwrap()))
         );
     }
+    #[test]
+    fn a_movie_never_replaces_its_own_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let shoot = dir.path().join("shoot");
+        fs::create_dir(&shoot).unwrap();
+        let clip = shoot.join("A001.mov");
+        let spec = crate::test_prores_raw::spec();
+        crate::test_prores_raw::write_clip(&clip, &spec, 2, (25, 1));
+        let inputs: Vec<_> = (0..2)
+            .map(|i| DiscoveredInput {
+                located: clip.clone(),
+                source: vkraw_core::source::FrameSource::clip_frame(&clip, i),
+                relative_output: "shoot/A001.exr".into(),
+                root: None,
+                namespace: None,
+            })
+            .collect();
+        // Rendering into the source tree names the movie like the clip.
+        for existing in [Existing::Replace, Existing::Skip] {
+            let error = plan(&inputs, dir.path(), existing).unwrap_err();
+            assert!(format!("{error:#}").contains("its own movie"), "{error:#}");
+        }
+        assert!(clip.is_file());
+        let plan = plan(&inputs, &dir.path().join("out"), Existing::Replace).unwrap();
+        assert_eq!(plan.movies[0].output, dir.path().join("out/shoot/A001.mov"));
+    }
 }

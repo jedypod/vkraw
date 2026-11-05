@@ -221,3 +221,45 @@ fn a_clip_expands_to_numbered_frames_and_its_chunks_are_not_inputs() {
     let error = discover(&[chunks]).unwrap_err();
     assert!(format!("{error:#}").contains("no supported"), "{error:#}");
 }
+
+#[test]
+fn prores_raw_clips_are_inputs_and_other_movies_are_not() {
+    use crate::test_prores_raw::{spec, write_clip, write_movie};
+    let d = tempfile::tempdir().unwrap();
+    let shoot = d.path().join("shoot");
+    fs::create_dir(&shoot).unwrap();
+    write_clip(&shoot.join("A001.mov"), &spec(), 2, (25, 1));
+    // A ProRes 422 render beside the clip is not an input.
+    let render = shoot.join("A001_render.mov");
+    write_movie(&render, b"apch", &spec(), 1, (25, 1));
+    file(&shoot, "still.DNG");
+    let inputs = discover(std::slice::from_ref(&shoot)).unwrap();
+    assert_eq!(
+        inputs
+            .iter()
+            .map(|i| (
+                i.located.file_name().unwrap().to_str().unwrap(),
+                i.source.index
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("A001.mov", Some(0)),
+            ("A001.mov", Some(1)),
+            ("still.DNG", None)
+        ]
+    );
+    let groups = crate::sequence::detect(
+        inputs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.located.as_path(), f.source.index)),
+    );
+    assert_eq!(groups[0].label(), "A001.mov [0-1]");
+    // Named explicitly, the render says what it is.
+    let error = discover(&[render]).unwrap_err();
+    assert!(format!("{error:#}").contains("apch"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("not a ProRes RAW"),
+        "{error:#}"
+    );
+}

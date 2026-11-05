@@ -199,7 +199,10 @@ fn other_movies_are_not_supported_and_say_what_they_are() {
         panic!("a ProRes 422 movie opened as a clip");
     };
     assert!(format!("{error:#}").contains("apch"), "{error:#}");
-    assert!(format!("{error:#}").contains("not a ProRes RAW"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("not a ProRes RAW"),
+        "{error:#}"
+    );
     std::fs::write(&path, b"not a movie at all").unwrap();
     assert!(!source::supported(&path));
     assert!(source::open_clip(&path).is_err());

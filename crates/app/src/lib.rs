@@ -32,3 +32,6 @@ mod output_tests;
 #[cfg(test)]
 #[path = "../../../tests/support/mlv.rs"]
 mod test_mlv;
+#[cfg(test)]
+#[path = "../../../tests/support/prores_raw.rs"]
+mod test_prores_raw;
