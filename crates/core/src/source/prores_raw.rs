@@ -7,14 +7,16 @@ use crate::{
     color::matrix::inverse,
     image::{BayerPattern, Orientation, Rect, Size},
     raw::{
-        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Sensor, ShotInfo,
-        White,
+        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Normalize, RgbSensor,
+        Samples, Sensor, ShotInfo, White,
     },
 };
 use anyhow::{Context, Result, ensure};
 use proresraw_rs::{
-    BLACK_LEVEL, FrameHeader, is_prores_raw_fourcc,
+    BLACK_LEVEL, DemosaicParams, FrameHeader, Stage, develop_with, frame_quantizer,
+    is_prores_raw_fourcc,
     mov::{self, Sample, Track},
+    parse_frame,
 };
 use std::{fs::File, path::Path, sync::Arc};
 
@@ -44,7 +46,7 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         frames,
         fps: track.fps,
         size,
-        layouts: Layouts::Mosaic,
+        layouts: Layouts::Either { reduced: &[] },
     };
     Ok(Arc::new(ProResRaw {
         file,
@@ -146,6 +148,34 @@ impl ProResRaw {
             .get(index as usize)
             .context("frame out of range")
     }
+    /// The metadata of frame `index`, whose decode read `header` and
+    /// skipped `skipped` invalid tiles, after checking the frame matches
+    /// the clip.
+    fn frame_metadata(
+        &self,
+        index: u32,
+        header: &FrameHeader,
+        skipped: usize,
+    ) -> Result<CameraMetadata> {
+        let (width, height) = (usize::from(header.width), usize::from(header.height));
+        ensure!(
+            width == self.size.width && height == self.size.height,
+            "frame {index} is {width}x{height}, the clip {}x{}",
+            self.size.width,
+            self.size.height
+        );
+        ensure!(
+            pattern(header) == self.pattern,
+            "frame {index} has a different Bayer pattern from the clip"
+        );
+        let mut metadata = self.camera_metadata(header, index)?;
+        if skipped > 0 {
+            metadata.warnings.push(format!(
+                "{skipped} tiles of frame {index} were invalid and decode as black"
+            ));
+        }
+        Ok(metadata)
+    }
     fn camera_metadata(&self, header: &FrameHeader, index: u32) -> Result<CameraMetadata> {
         let mut metadata = CameraMetadata {
             make: make(header.vendor),
@@ -198,48 +228,50 @@ impl Clip for ProResRaw {
         let mut packet = vec![0u8; sample.size as usize];
         mov::read_at(&self.file, sample.offset, &mut packet)?;
         let frame = proresraw_rs::decode_frame(&packet)?;
-        ensure!(
-            frame.width() == self.size.width && frame.height() == self.size.height,
-            "frame {index} is {}x{}, the clip {}x{}",
-            frame.width(),
-            frame.height(),
-            self.size.width,
-            self.size.height
-        );
-        ensure!(
-            pattern(&frame.header) == self.pattern,
-            "frame {index} has a different Bayer pattern from the clip"
-        );
-        let mut metadata = self.camera_metadata(&frame.header, index)?;
-        if !frame.skipped_tiles.is_empty() {
-            metadata.warnings.push(format!(
-                "{} tiles of frame {index} were invalid and decode as black",
-                frame.skipped_tiles.len()
-            ));
+        let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
+        let recorded = Orientation(self.track.orientation.exif());
+        let applied = request.orient.resolve(recorded);
+        if request.samples == Samples::Mosaic {
+            let linear = frame.linearize();
+            let sensor = Sensor {
+                size: self.size,
+                crop: self.crop,
+                normalization: Normalization {
+                    active: Rect::full(self.size),
+                    pattern: self.pattern.into(),
+                    black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
+                    white: White::Channel([f32::from(frame.header.white_level); 3]),
+                    dh: None,
+                    dv: None,
+                },
+            };
+            return sensor
+                .frame(&linear, request.normalize, recorded, applied, metadata)
+                .map(Decoded::Cfa);
         }
-        let linear = frame.linearize();
-        let sensor = Sensor {
+        ensure!(
+            request.normalize == Normalize::Yes,
+            "raw codes are only available from the mosaic"
+        );
+        // Apple's conversion up to demosaiced camera RGB: normalized to
+        // (v − black) / (white − black), every channel clipped at 1, no
+        // white balance or gain. The quantizer drives its noise model.
+        let quantizer = frame_quantizer(&parse_frame(&packet)?);
+        let params = DemosaicParams::new(&frame.header, quantizer);
+        drop(packet);
+        let rgb = develop_with(&frame, &params, Stage::Demosaiced);
+        drop(frame);
+        RgbSensor {
             size: self.size,
             crop: self.crop,
-            normalization: Normalization {
-                active: Rect::full(self.size),
-                pattern: self.pattern.into(),
-                black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
-                white: White::Channel([f32::from(frame.header.white_level); 3]),
-                dh: None,
-                dv: None,
-            },
-        };
-        let recorded = Orientation(self.track.orientation.exif());
-        sensor
-            .frame(
-                &linear,
-                request.normalize,
-                recorded,
-                request.orient.resolve(recorded),
-                metadata,
-            )
-            .map(Decoded::Cfa)
+            active: Rect::full(self.size),
+            black: 0.,
+            white: 1.,
+            clipping: Some([1.; 3]),
+            demosaic: "proresraw_rs Apple-compatible demosaic".into(),
+        }
+        .frame(&rgb.data, request.normalize, recorded, applied, metadata)
+        .map(Decoded::Rgb)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
         let header = frame_header(&self.file, self.sample(index)?)?;

@@ -568,6 +568,75 @@ fn decode_rgb(
 }
 /// [`RgbFrame::demosaic`] of a source the camera stored demosaiced.
 pub const STORED_DEMOSAICED: &str = "stored demosaiced (rawler)";
+/// The geometry and levels of a decoder's demosaiced RGB, independent of the
+/// decoder: the RGB counterpart of [`Sensor`]. Rectangles are in delivered
+/// pixels.
+pub(crate) struct RgbSensor {
+    pub size: Size,
+    /// Camera default crop.
+    pub crop: Rect,
+    pub active: Rect,
+    pub black: f32,
+    /// Largest white level, in the samples' codes.
+    pub white: f32,
+    /// Clip level per channel after normalization, when the decoder knows it.
+    pub clipping: Option<[f32; 3]>,
+    pub demosaic: String,
+}
+impl RgbSensor {
+    /// Deinterleave and normalize `interleaved` (RGB per pixel, row-major
+    /// over `size`) into a frame in `applied` orientation:
+    /// `(v − black) / (white − black)`, or `v / white` for raw codes.
+    pub fn frame<T: Copy + Into<f32> + Sync>(
+        self,
+        interleaved: &[T],
+        normalize: Normalize,
+        source_orientation: Orientation,
+        applied: Orientation,
+        metadata: CameraMetadata,
+    ) -> Result<RgbFrame> {
+        let size = self.size;
+        self.active.validate(size)?;
+        self.crop.validate(size)?;
+        ensure!(
+            interleaved.len() == size.pixels() * 3,
+            "decoded sample count mismatch"
+        );
+        let (black, clipping) = match normalize {
+            Normalize::Yes => (self.black, self.clipping),
+            // Clip levels are in normalized units, which raw codes are not.
+            Normalize::RawCodes => (0., None),
+        };
+        let scale = checked_scale(self.white, black)?;
+        let planes = std::array::from_fn(|c| {
+            Plane::from_fn_oriented(size, applied, |x, y| {
+                normalize_sample(
+                    interleaved[(y * size.width + x) * 3 + c].into(),
+                    black,
+                    scale,
+                )
+            })
+        });
+        ensure!(
+            planes
+                .iter()
+                .all(|p: &Plane| p.data().iter().all(|v| v.is_finite())),
+            "nonfinite decoded sample"
+        );
+        Ok(RgbFrame {
+            rgb: RgbImage::from_planes(planes)?,
+            crop: applied.rect(self.crop, size),
+            active_area: applied.rect(self.active, size),
+            source_orientation,
+            applied_orientation: applied,
+            white_level: self.white,
+            clipping,
+            demosaic: self.demosaic,
+            metadata,
+            trace: Default::default(),
+        })
+    }
+}
 /// Sensor size with the active area and default crop, in pixels.
 fn areas(raw: &rawler::RawImage) -> Result<(Size, Rect, Rect)> {
     let size = Size::new(raw.width, raw.height)?;

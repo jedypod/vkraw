@@ -7,10 +7,10 @@ use proresraw_rs::{BLACK_LEVEL, synth::Spec};
 use std::path::Path;
 use vkraw_core::{
     backend::CpuBackend,
-    develop::DevelopOptions,
+    develop::{CfaMode, DevelopOptions},
     encoding::ExrSettings,
     image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size},
-    raw::{DecodeRequest, Decoded, Normalize, Samples},
+    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, RgbFrame, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
@@ -184,6 +184,92 @@ fn the_display_matrix_turns_the_frames() {
         assert_eq!(raw.applied_orientation, Orientation::IDENTITY);
         assert_eq!(raw.mosaic.samples(), reference.mosaic.samples());
     }
+}
+
+fn request(samples: Samples, orient: OrientOptions) -> DecodeRequest {
+    DecodeRequest {
+        normalize: Normalize::Yes,
+        orient,
+        samples,
+    }
+}
+fn rgb(path: &Path, samples: Samples) -> RgbFrame {
+    match source::decode(&frame(path, 0), request(samples, OrientOptions::default())).unwrap() {
+        Decoded::Rgb(rgb) => rgb,
+        Decoded::Cfa(_) => panic!("asked the decoder for RGB"),
+    }
+}
+
+#[test]
+fn the_decoder_demosaics_on_request() {
+    const ONE: i32 = 0x1_0000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turned.mov");
+    let spec = Spec {
+        crop: proresraw_rs::Crop {
+            left: 16,
+            right: 8,
+            top: 4,
+            bottom: 2,
+        },
+        ..spec()
+    };
+    let packets = write_clip(&path, &spec, 1, (30, 1));
+    // A quarter turn clockwise, as an iPhone held upright records.
+    set_display_matrix(&path, [0, ONE, -ONE, 0]);
+    let orientation = Orientation(6);
+    let size = Size::new(48, 32).unwrap();
+    assert_eq!(
+        source::probe(&frame(&path, 0), Samples::DecoderRgb)
+            .unwrap()
+            .unwrap(),
+        Probed {
+            size,
+            layout: Layout::Rgb
+        }
+    );
+    let decoded = rgb(&path, Samples::DecoderRgb);
+    assert_eq!(decoded.rgb.size(), orientation.output_size(size));
+    assert_eq!(decoded.applied_orientation, orientation);
+    assert_eq!(decoded.clipping, Some([1.; 3]));
+    assert_eq!(decoded.demosaic, "proresraw_rs Apple-compatible demosaic");
+    assert_eq!(
+        decoded.metadata.as_shot_gains,
+        Some([spec.wb.0.into(), 1., spec.wb.1.into()])
+    );
+    let (left, top) = orientation.output_pixel(16, 4, size);
+    let (right, bottom) = orientation.output_pixel(size.width - 9, size.height - 3, size);
+    assert_eq!(
+        decoded.crop,
+        Rect {
+            x: left.min(right),
+            y: top.min(bottom),
+            width: left.abs_diff(right) + 1,
+            height: top.abs_diff(bottom) + 1,
+        }
+    );
+    // The crate's conversion, turned with the frame.
+    let packet = &packets[0];
+    let coded = proresraw_rs::decode_frame(packet).unwrap();
+    let quantizer = proresraw_rs::frame_quantizer(&proresraw_rs::parse_frame(packet).unwrap());
+    let params = proresraw_rs::DemosaicParams::new(&coded.header, quantizer);
+    let expected = proresraw_rs::develop_with(&coded, &params, proresraw_rs::Stage::Demosaiced);
+    let out = decoded.rgb.size();
+    for y in 0..out.height {
+        for x in 0..out.width {
+            let (sx, sy) = orientation.source_pixel(x, y, size);
+            let at = (sy * size.width + sx) * 3;
+            assert_eq!(decoded.rgb.get(x, y), expected.data[at..at + 3]);
+        }
+    }
+    // A CFA export takes the mosaic whatever the option says.
+    let options = DevelopOptions {
+        cfa: Some(CfaMode::Normalized),
+        samples: Samples::DecoderRgb,
+        ..Default::default()
+    };
+    let cfa = source::decode(&frame(&path, 0), DecodeRequest::for_options(&options)).unwrap();
+    assert!(matches!(cfa, Decoded::Cfa(_)));
 }
 
 #[test]
