@@ -3321,7 +3321,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 [[package]]
 name = "proresraw_rs"
 version = "0.1.0"
-source = "git+https://github.com/jedypod/proresraw_rs?rev=7fb43b45bd42e23b623b9fabbc59cd6cf56c5e39#7fb43b45bd42e23b623b9fabbc59cd6cf56c5e39"
+source = "git+https://github.com/jedypod/proresraw_rs?rev=73222bdc9a73e6976b90433c0d421bbf1bc991b0#73222bdc9a73e6976b90433c0d421bbf1bc991b0"
 dependencies = [
  "rayon",
 ]
