@@ -1446,6 +1446,8 @@ pub fn develop_rgb(
 /// and reused for processing.
 pub(crate) struct PreparedRgb {
     pub clipping: [Option<f32>; 3],
+    /// Whether the decoder gave the clips rather than the estimate.
+    decoder_clipping: bool,
     time: Duration,
 }
 impl PreparedRgb {
@@ -1457,20 +1459,27 @@ impl PreparedRgb {
 pub(crate) fn prepare_rgb(frame: &mut RgbFrame, options: &DevelopOptions) -> Result<PreparedRgb> {
     let start = Instant::now();
     // CFA modes write the samples as recorded.
-    let clipping = if options.cfa.is_none() && options.highlight.uses_clipping() {
-        let clipping = highlight::clipping::rgb::estimate(
-            &frame.rgb,
-            frame.active_area,
-            frame.white_level.recip(),
-        )?
-        .map(|p| p.map(|p| p.level));
-        frame.trace.cpu("clip estimate", start.elapsed());
-        clipping
-    } else {
-        [None; 3]
+    let uses_clipping = options.cfa.is_none() && options.highlight.uses_clipping();
+    // A decoder's own clips are exact; a plateau search can land on the
+    // wrong level where its interpolation overshoots.
+    let decoder_clipping = uses_clipping && frame.clipping.is_some();
+    let clipping = match (uses_clipping, frame.clipping) {
+        (false, _) => [None; 3],
+        (true, Some(known)) => known.map(Some),
+        (true, None) => {
+            let clipping = highlight::clipping::rgb::estimate(
+                &frame.rgb,
+                frame.active_area,
+                frame.white_level.recip(),
+            )?
+            .map(|p| p.map(|p| p.level));
+            frame.trace.cpu("clip estimate", start.elapsed());
+            clipping
+        }
     };
     Ok(PreparedRgb {
         clipping,
+        decoder_clipping,
         time: start.elapsed(),
     })
 }
@@ -1556,7 +1565,7 @@ pub(crate) fn develop_rgb_prepared(
         None => rgb_highlights(
             &mut frame,
             options,
-            prepared.clipping,
+            &prepared,
             gains,
             backend,
             &mut warnings,
@@ -1650,11 +1659,12 @@ pub(crate) fn develop_rgb_prepared(
 fn rgb_highlights(
     frame: &mut RgbFrame,
     options: &DevelopOptions,
-    clipping: [Option<f32>; 3],
+    prepared: &PreparedRgb,
     gains: [f32; 3],
     backend: &dyn ComputeBackend,
     warnings: &mut Vec<String>,
 ) -> Result<(String, Vec<(String, String)>)> {
+    let clipping = prepared.clipping;
     let method = &options.highlight;
     if !method.uses_clipping() {
         return Ok((method.name().into(), Vec::new()));
@@ -1680,7 +1690,21 @@ fn rgb_highlights(
         ("highlight-clipping".into(), format!("{clipping:?}")),
         (
             "highlight-clipping-estimator".into(),
-            "rgb-plateau-v1".into(),
+            if prepared.decoder_clipping {
+                "decoder"
+            } else {
+                "rgb-plateau-v1"
+            }
+            .into(),
+        ),
+        (
+            "highlight-clipping-source".into(),
+            if prepared.decoder_clipping {
+                "decoder"
+            } else {
+                "estimated"
+            }
+            .into(),
         ),
     ]);
     Ok((method.name().into(), entries))

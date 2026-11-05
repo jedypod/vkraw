@@ -19,6 +19,8 @@ fn frame() -> RgbFrame {
         source_orientation: Orientation(6),
         applied_orientation: Orientation(6),
         white_level: 1.,
+        clipping: None,
+        demosaic: String::new(),
         metadata: CameraMetadata::default(),
         trace: Default::default(),
     }
@@ -82,6 +84,8 @@ fn clipped(clip: [f32; 3]) -> RgbFrame {
         source_orientation: Orientation(1),
         applied_orientation: Orientation(1),
         white_level: 65535.,
+        clipping: None,
+        demosaic: String::new(),
         metadata: CameraMetadata::default(),
         trace: Default::default(),
     }
@@ -133,4 +137,29 @@ fn rgb_sources_without_a_plateau_are_left_as_recorded() {
         panic!("expected RGB");
     };
     assert_eq!(rgb.get(3, 2), [5. / 8., 6. / 8., 7. / 8.]);
+}
+
+#[test]
+fn rgb_sources_use_the_clips_their_decoder_reports() {
+    let options = DevelopOptions {
+        white_balance: WhiteBalance::Gains([2., 1., 0.5]),
+        highlight: highlight::lookup("gainmatch").unwrap(),
+        ..Default::default()
+    };
+    // The plateau sits at 0.8, 1.4 and 0.8; the decoder says every channel
+    // clips at 1.4, so red and blue are unclipped and keep their values.
+    let source = RgbFrame {
+        clipping: Some([1.4; 3]),
+        ..clipped([0.8, 1.4, 0.8])
+    };
+    let developed = develop::develop_rgb(source, &options, &CpuBackend).unwrap();
+    let metadata = &developed.metadata;
+    assert_eq!(
+        metadata["highlight-clipping"],
+        "[Some(1.4), Some(1.4), Some(1.4)]"
+    );
+    assert_eq!(metadata["highlight-clipping-estimator"], "decoder");
+    assert_eq!(metadata["highlight-clipping-source"], "decoder");
+    let estimated = develop::develop_rgb(clipped([0.8, 1.4, 0.8]), &options, &CpuBackend).unwrap();
+    assert_eq!(estimated.metadata["highlight-clipping-source"], "estimated");
 }

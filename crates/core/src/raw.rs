@@ -62,8 +62,8 @@ pub struct RawFrame {
     /// The steps run on the frame so far, reported with the developed frame.
     pub trace: crate::trace::Trace,
 }
-/// A source the camera stored already demosaiced (Canon sRAW/mRAW and
-/// LinearRaw DNG): one linear camera-RGB triple per pixel.
+/// A source stored already demosaiced (Canon sRAW/mRAW and LinearRaw DNG),
+/// or a clip whose decoder demosaics: one linear camera-RGB triple per pixel.
 /// Like [`RawFrame`], already in output orientation.
 #[derive(Clone)]
 pub struct RgbFrame {
@@ -74,6 +74,11 @@ pub struct RgbFrame {
     pub applied_orientation: Orientation,
     /// Largest decoded white level, in sensor code values.
     pub white_level: f32,
+    /// Each channel's clip level in normalized units, when the decoder
+    /// knows it; otherwise the develop estimates it.
+    pub clipping: Option<[f32; 3]>,
+    /// Where the RGB came from: which decoder demosaiced, or how.
+    pub demosaic: String,
     pub metadata: CameraMetadata,
     /// The steps run on the frame so far, reported with the developed frame.
     pub trace: crate::trace::Trace,
@@ -555,10 +560,14 @@ fn decode_rgb(
         source_orientation,
         applied_orientation: applied,
         white_level,
+        clipping: None,
+        demosaic: STORED_DEMOSAICED.into(),
         metadata,
         trace: Default::default(),
     })
 }
+/// [`RgbFrame::demosaic`] of a source the camera stored demosaiced.
+pub const STORED_DEMOSAICED: &str = "stored demosaiced (rawler)";
 /// Sensor size with the active area and default crop, in pixels.
 fn areas(raw: &rawler::RawImage) -> Result<(Size, Rect, Rect)> {
     let size = Size::new(raw.width, raw.height)?;
