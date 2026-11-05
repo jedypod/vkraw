@@ -63,12 +63,12 @@ produces the same pixels in either.
 
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
-| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values | CPU |
+| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values. A clip can be asked for its decoder's RGB instead (decoder demosaic, full or reduced size); stages 3 to 8 then run as for a source stored demosaiced | CPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 3b | **Lateral CA measurement** *(off by default)* | Solves the radial shift of red and blue against green on the repaired mosaic; the solve is applied before reconstruction (4b) | CPU |
 | 4 | **Clipping analysis** | Finds the level where each colour actually saturates, from flat plateaus in the image | CPU |
-| 4b | **Lateral CA correction** *(off by default)* | Resamples red and blue photosites by the solve of 3b. Ahead of a highlight method the clipped set moves as a set, so the reconstruction reads aligned donors and no smeared clip edges | CPU; GPU with the demosaic when no highlight method or axial pass reads the mosaic |
+| 4b | **Lateral CA correction** *(off by default)* | Resamples red and blue photosites by the solve of 3b. X-Trans frames and sources that arrive as RGB are measured and corrected after the demosaic (or reconstruction) instead. Ahead of a highlight method the clipped set moves as a set, so the reconstruction reads aligned donors and no smeared clip edges | CPU; GPU with the demosaic when no highlight method or axial pass reads the mosaic |
 | 4c | **Axial CA correction** *(off by default)* | Rewrites red and blue photosites near edges as locally affine functions of green at their sites and removes one-sided colour spill, on the lateral-corrected mosaic, so the reconstruction fills clips from defringed donors ([details](AXIAL_CA.md)). X-Trans and RGB sources run it after the demosaic, between the lowpass and the sharpen term | CPU |
 | 5 | **Highlight reconstruction** | Fills clipped photosites with plausible colour (default `rhi`) | CPU builds the problem; GPU or CPU solves it |
 | 6 | **Forward transfer** | Bends values onto a signed log curve so interpolation behaves better | GPU or CPU |
@@ -140,8 +140,18 @@ most common sample duration as the frame rate and reads the track's display
 matrix as the clip's recorded EXIF orientation, and decode on the
 CPU with tile rows in parallel on the shared pool.
 Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
-the same normalize-and-orient code the stills use; a decoder that can only
-produce RGB (such as a vendor SDK) returns linear RGB like Canon sRAW does.
+the same normalize-and-orient code the stills use. A decode is a request: the
+normalization, the orientation and which samples to hand over, the mosaic or
+the decoder's own RGB at full or reduced size. Each clip says which layouts it
+can deliver (MLV only its mosaic; ProRes RAW either, with half, quarter and
+eighth reductions; a decoder that can only produce RGB, such as Blackmagic
+RAW, only RGB), and the probe reports the layout and size a request yields, so
+planning sizes the decode that will run. A request a clip cannot honour is not
+an error: it answers with what it has, and CFA exports always ask for the
+mosaic. Decoder RGB goes through the RGB counterpart of the mosaic seam, which
+deinterleaves, normalizes and orients it and carries the decoder's clip levels
+(ProRes RAW's clip at exactly 1) so highlight reconstruction need not estimate
+them.
 
 Opening a clip reads only its headers (MLV: each chunk's `MLVI` frame count and
 the `RAWI` before the first frame; ProRes RAW: the `moov` atom and the first

@@ -34,3 +34,15 @@ _Avoid_: Free memory, available memory, when referring to this frame-specific li
 Concurrent EXR compression work whose storage is included in a frame's resource
 plan. The selected concurrency is limited by the available workers and output
 work, and automatic selection also considers the configured memory ceiling.
+
+**Decoder demosaic**:
+A clip's own decoder interpolating its mosaic, so the clip hands vkraw linear
+camera RGB and vkraw's demosaic does not run. It is a decode layout requested
+of the clip, not a demosaic algorithm; a clip that cannot honour it gives its
+mosaic.
+_Avoid_: Bypass demosaic, when the source was stored demosaiced
+
+**Reduced decode**:
+A decoder's RGB at half, quarter or eighth of the sensel resolution, decoded
+straight from the bitstream. The frame is then a source of the reduced size.
+_Avoid_: Downsample, proxy, when referring to the decode itself

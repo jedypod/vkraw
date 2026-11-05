@@ -159,6 +159,17 @@ line: values separated by spaces or commas; a wrong count or a non-number is
 reported under the field, and an invalid gamut by the same validation the
 command line uses.
 
+*Demosaic in decoder*, first in the Demosaic group, lets a clip whose decoder
+can demosaic (ProRes RAW) hand over linear camera RGB at full, half, quarter
+or eighth resolution instead of its mosaic (see the README). While it is on,
+the algorithm and its settings, the interpolation transfer, the post-filter
+and hot pixel repair are disabled with "Demosaic in decoder bypasses this";
+lateral and axial CA and highlight reconstruction stay, since they apply to
+RGB. The greying does not know the source: an MLV clip or a still in the
+queue keeps its mosaic and is still demosaiced and repaired by vkraw with
+the disabled settings' values. A CFA export always takes the mosaic, so the
+choice is disabled while *Export CFA* is on.
+
 CFA export is a checkbox, *Export CFA*, in the CFA export group; while it is
 on, the level, layout and clip-normalization settings apply and settings that
 the chosen level does not use (demosaic, highlights, and white balance or
