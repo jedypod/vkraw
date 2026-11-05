@@ -31,7 +31,7 @@ peak_alloc = "=0.3.0"
 oxideav-core = "=0.1.41"
 mlvio = { git = "https://github.com/jedypod/mlvio", rev = "fa40de1a1325336b189f937ec0978adff3ee559c" }
 oxideav-prores = { git = "https://github.com/jedypod/oxideav-prores", rev = "5430567d377d2fe3625f89ae2162d5524c024632" }
-proresraw_rs = { git = "https://github.com/jedypod/proresraw_rs", rev = "51258b43028686e963102c1f639710f3b448d69f" }
+proresraw_rs = { git = "https://github.com/jedypod/proresraw_rs", rev = "ec9f7edfc8378060291d6f6d401f8b98081f191c" }
 
 [profile.dev.package."*"]
 opt-level = 3
