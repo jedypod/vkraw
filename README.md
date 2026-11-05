@@ -214,7 +214,11 @@ unless cropped. Make comes from the header's vendor tag (Atomos, Apple,
 Panasonic); the model is empty. Other `prores-raw/*` keys record the version,
 frame index, frame rate, white level, crop and white balance CCT. Presentation
 starts at the movie's first edit, a clip with variable frame durations takes the
-most common one as its rate, and audio and timecode tracks are ignored. Invalid
+most common one as its rate, and audio and timecode tracks are ignored. Frames
+are turned or mirrored as the video track's display matrix says (the Blackmagic
+Camera app stores the iPhone's 4:3 frames upside down and marks them turned
+180°); `--ignore-orientation` keeps them as stored, and a matrix that is not a
+quarter turn or mirror is ignored with a warning. Invalid
 tiles in a damaged frame decode as black with a warning on that frame. A `.mov`
 that is not ProRes RAW, such as a ProRes 422 render, is skipped in folders and
 globs; named explicitly it is refused with its codec. A clip's movie output
