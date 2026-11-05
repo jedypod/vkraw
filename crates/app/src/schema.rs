@@ -8,8 +8,9 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, Crop, Existing, Format, GamutMode, GpuMemory, Inactive, KELVIN,
-        LateralCaMode, LutOutput, Mode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
+        BackendChoice, Crop, DecoderDemosaic, Existing, Format, GamutMode, GpuMemory, Inactive,
+        KELVIN, LateralCaMode, LutOutput, Mode, SampleType, Settings, WhiteBalanceMode,
+        parse_cfa_layout,
     },
 };
 use std::path::PathBuf;
@@ -314,6 +315,15 @@ fn demosaic_bypassed(s: &Settings) -> Inactive {
     (s.mode != Mode::Developed)
         .then_some("CFA export bypasses demosaicing and highlight reconstruction")
 }
+/// A setting of vkraw's own demosaic or the mosaic before it, which a
+/// decoder that demosaics skips.
+fn decoder_demosaics(s: &Settings) -> Inactive {
+    (s.mode == Mode::Developed && s.decoder_demosaic != DecoderDemosaic::Off)
+        .then_some("Demosaic in decoder bypasses this")
+}
+fn vkraw_demosaics(s: &Settings) -> Inactive {
+    demosaic_bypassed(s).or_else(|| decoder_demosaics(s))
+}
 fn axial_ca_off(s: &Settings) -> Inactive {
     raw_cfa(s).or_else(|| (!s.axial_ca).then_some("Enable axial CA correction to use"))
 }
@@ -426,7 +436,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Bool(s.hot_pixels),
         set: |s, v| v.bool().map(|b| s.hot_pixels = b),
-        inactive: raw_cfa,
+        inactive: |s| raw_cfa(s).or_else(|| decoder_demosaics(s)),
     },
     Field {
         id: "hot-pixel-color-difference",
@@ -440,7 +450,9 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Bool(s.hot_pixel_color_difference),
         set: |s, v| v.bool().map(|b| s.hot_pixel_color_difference = b),
         inactive: |s| {
-            raw_cfa(s).or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
+            raw_cfa(s)
+                .or_else(|| decoder_demosaics(s))
+                .or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
         },
     },
     Field {
@@ -460,7 +472,9 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Float(vkraw_core::backend::widen(s.hot_pixel_threshold)),
         set: |s, v| v.float().map(|v| s.hot_pixel_threshold = v as f32),
         inactive: |s| {
-            raw_cfa(s).or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
+            raw_cfa(s)
+                .or_else(|| decoder_demosaics(s))
+                .or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
         },
     },
     Field {
@@ -603,6 +617,29 @@ static FIELDS: &[Field] = &[
         inactive: cfa_only,
     },
     Field {
+        id: "decoder-demosaic",
+        label: "Demosaic in decoder",
+        group: Group::Demosaic,
+        help: "Formats whose decoder can demosaic (ProRes RAW) hand vkraw linear camera RGB; half, quarter and eighth decode reduced-resolution RGB straight from the bitstream. vkraw's pre-demosaic repair, mosaic lateral CA and algorithm are bypassed, as for any source stored demosaiced. Blackmagic RAW always decodes demosaiced; MLV and stills always give their mosaic.",
+        kind: |_| {
+            Kind::Choice(
+                DecoderDemosaic::ALL
+                    .iter()
+                    .map(|d| choice(d.id(), d.label(), ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.decoder_demosaic.id().into()),
+        set: |s, v| {
+            find(&DecoderDemosaic::ALL, DecoderDemosaic::id, &v.choice()?)
+                .map(|d| s.decoder_demosaic = d)
+        },
+        inactive: demosaic_bypassed,
+    },
+    Field {
         id: "algorithm",
         label: "Algorithm",
         group: Group::Demosaic,
@@ -620,7 +657,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Choice(s.algorithm.clone()),
         set: |s, v| v.choice().map(|c| s.algorithm = c),
-        inactive: demosaic_bypassed,
+        inactive: vkraw_demosaics,
     },
     Field {
         id: "demosaic-transfer",
@@ -641,7 +678,7 @@ static FIELDS: &[Field] = &[
         hidden: true,
         get: |s| Value::Choice(s.demosaic_transfer.clone()),
         set: |s, v| v.choice().map(|c| s.demosaic_transfer = c),
-        inactive: demosaic_bypassed,
+        inactive: vkraw_demosaics,
     },
     Field {
         id: "highlight",
@@ -674,7 +711,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Bool(s.lowpass),
         set: |s, v| v.bool().map(|b| s.lowpass = b),
-        inactive: demosaic_bypassed,
+        inactive: vkraw_demosaics,
     },
     Field {
         id: "sharpen",
@@ -688,7 +725,7 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Float(s.sharpen),
         set: |s, v| v.float().map(|v| s.sharpen = v),
         inactive: |s| {
-            demosaic_bypassed(s).or_else(|| (!s.lowpass).then_some("Enable the post-filter to use"))
+            vkraw_demosaics(s).or_else(|| (!s.lowpass).then_some("Enable the post-filter to use"))
         },
     },
     Field {
@@ -1482,6 +1519,9 @@ impl Settings {
             Owned::Algorithm(name, _) => {
                 if self.mode != Mode::Developed {
                     return Some("CFA export bypasses demosaicing");
+                }
+                if let Some(reason) = decoder_demosaics(self) {
+                    return Some(reason);
                 }
                 (name != self.algorithm).then_some("Only configures its own algorithm")
             }

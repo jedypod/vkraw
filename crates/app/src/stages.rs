@@ -53,8 +53,9 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
     // and `highlight.<id>.<setting>`.
     let stem = id.split('.').next().unwrap_or(id);
     Some(match stem {
-        // A level-1 CFA export decodes raw codes; orientation applies at decode.
-        "mode" | "ignore-orientation" => Stage::Decode,
+        // A level-1 CFA export decodes raw codes; orientation applies at
+        // decode, and so does a decoder's own demosaic.
+        "mode" | "ignore-orientation" | "decoder-demosaic" => Stage::Decode,
         // Repair is bounded by the crop's area. Lateral CA is measured on
         // the repaired mosaic here, though applied at the start of the
         // highlight stage; a preview records its clip's solve revision as
@@ -200,6 +201,7 @@ mod tests {
         for stem in [
             "mode",
             "ignore-orientation",
+            "decoder-demosaic",
             "hot-pixels",
             "lateral-ca",
             "lateral-ca-model",
@@ -225,6 +227,7 @@ mod tests {
         // Recorded by the GUI's previews, not by resolve: a clip's solve
         // revision changes what the sensor stage measures.
         assert_eq!(processing_stage("lateral-ca-solve"), Some(Stage::Sensor));
+        assert_eq!(processing_stage("decoder-demosaic"), Some(Stage::Decode));
     }
 
     #[test]

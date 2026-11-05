@@ -35,6 +35,7 @@ use vkraw_core::{
         ColorTags, FrameRate,
         encode::{Profile, Transform},
     },
+    raw::{Reduction, Samples},
     scheduling::ScheduleOptions,
     source::FrameSource,
 };
@@ -205,6 +206,54 @@ impl Crop {
     }
     pub fn id(self) -> &'static str {
         self.core().name()
+    }
+}
+/// Whether a clip's decoder demosaics, and at what size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DecoderDemosaic {
+    /// vkraw demosaics the clip's mosaic.
+    #[default]
+    Off,
+    /// The decoder demosaics at full resolution.
+    Full,
+    Half,
+    Quarter,
+    Eighth,
+}
+impl DecoderDemosaic {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Full,
+        Self::Half,
+        Self::Quarter,
+        Self::Eighth,
+    ];
+    /// What a clip is asked to decode.
+    pub fn samples(self) -> Samples {
+        match self {
+            Self::Off => Samples::Mosaic,
+            Self::Full => Samples::DecoderRgb,
+            Self::Half => Samples::Reduced(Reduction::Half),
+            Self::Quarter => Samples::Reduced(Reduction::Quarter),
+            Self::Eighth => Samples::Reduced(Reduction::Eighth),
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self.samples() {
+            Samples::Mosaic => "off",
+            Samples::DecoderRgb => "full",
+            Samples::Reduced(r) => r.name(),
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Full => "Full resolution",
+            Self::Half => "Half resolution",
+            Self::Quarter => "Quarter resolution",
+            Self::Eighth => "Eighth resolution",
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -413,6 +462,8 @@ pub struct Settings {
     pub mode: Mode,
     /// CFA export level 1–4, retained while developing.
     pub cfa_level: u8,
+    /// Let a clip's decoder demosaic, at full or reduced size.
+    pub decoder_demosaic: DecoderDemosaic,
     pub algorithm: String,
     /// Algorithm id → setting id → value. Missing entries use the default.
     pub algorithm_settings: BTreeMap<String, BTreeMap<String, f64>>,
@@ -470,6 +521,7 @@ impl Default for Settings {
             axial_ca_sharp_gate: vkraw_core::axial_ca::Settings::default().sharp_gate,
             mode: Mode::Developed,
             cfa_level: CfaMode::Normalized.number(),
+            decoder_demosaic: DecoderDemosaic::Off,
             algorithm: develop.algorithm.name().into(),
             algorithm_settings: BTreeMap::new(),
             lowpass: develop.algorithm.post_filter().is_some(),
@@ -756,7 +808,11 @@ impl Settings {
         let mut algorithm = defaults.algorithm;
         let mut demosaic_transfer = defaults.demosaic_transfer;
         let mut highlight = defaults.highlight.clone();
+        let mut samples = Samples::Mosaic;
         if self.developed() {
+            // Every value, `off` too, so a change always changes the keys.
+            record("decoder-demosaic", self.decoder_demosaic.id().into());
+            samples = self.decoder_demosaic.samples();
             match registries.algorithm(&self.algorithm) {
                 Some(found) => {
                     let mut values = Vec::new();
@@ -1118,7 +1174,7 @@ impl Settings {
                 gamut,
                 crop: self.crop.core(),
                 orient: self.orientation.core(),
-                samples: vkraw_core::raw::Samples::Mosaic,
+                samples,
                 // A setting of one preview request, never of the settings.
                 gpu_timing: false,
             },
@@ -1183,6 +1239,63 @@ mod tests {
         assert!(saved.contains("[orientation]\nignore-metadata = true"));
         let loaded: Settings = toml::from_str(&saved).unwrap();
         assert_eq!(loaded, s);
+    }
+    #[test]
+    fn decoder_demosaic_reaches_develop_and_greys_vkraws_demosaic() {
+        let mut s = Settings::default();
+        let recorded = |s: &Settings| {
+            resolved(s)
+                .processing
+                .into_iter()
+                .find(|(id, _)| id == "decoder-demosaic")
+                .map(|(_, value)| value)
+        };
+        // Off is recorded too, so turning it on always changes the keys.
+        assert_eq!(recorded(&s).as_deref(), Some("off"));
+        assert_eq!(resolved(&s).develop.samples, Samples::Mosaic);
+        let before = resolved(&s).processing_key();
+        for id in ["algorithm", "hot-pixels", "lowpass", "lateral-ca"] {
+            assert_eq!(s.inactive(id), None, "{id}");
+        }
+        s.decoder_demosaic = DecoderDemosaic::Half;
+        assert_eq!(recorded(&s).as_deref(), Some("half"));
+        assert_eq!(
+            resolved(&s).develop.samples,
+            Samples::Reduced(Reduction::Half)
+        );
+        assert_ne!(resolved(&s).processing_key(), before);
+        for id in [
+            "algorithm",
+            "demosaic-transfer",
+            "lowpass",
+            "sharpen",
+            "hot-pixels",
+            "hot-pixel-threshold",
+            "hot-pixel-color-difference",
+            "algorithm.dmod.diag",
+        ] {
+            assert_eq!(
+                s.inactive(id),
+                Some("Demosaic in decoder bypasses this"),
+                "{id}"
+            );
+        }
+        // Lateral and axial CA and highlights still apply to the RGB.
+        for id in ["lateral-ca", "axial-ca", "highlight"] {
+            assert_eq!(s.inactive(id), None, "{id}");
+        }
+        // A CFA export always takes the mosaic.
+        s.mode = Mode::Cfa;
+        assert!(s.inactive("decoder-demosaic").is_some());
+        assert_eq!(s.inactive("hot-pixels"), None);
+        assert_eq!(recorded(&s), None);
+        assert_eq!(resolved(&s).develop.samples, Samples::Mosaic);
+        // Saved settings round-trip; older ones without the key load off.
+        let saved = toml::to_string(&s).unwrap();
+        assert!(saved.contains("decoder-demosaic = \"half\""), "{saved}");
+        assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), s);
+        let old: Settings = toml::from_str("crop = \"active\"").unwrap();
+        assert_eq!(old.decoder_demosaic, DecoderDemosaic::Off);
     }
     #[test]
     fn defaults_match_the_command_line() {

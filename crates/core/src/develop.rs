@@ -1621,6 +1621,7 @@ pub(crate) fn develop_rgb_prepared(
         ("source-layout", "demosaiced linear RGB".into()),
         ("hot-pixels", "bypass (demosaiced source)".into()),
         ("algorithm", "bypass".into()),
+        ("demosaic", std::mem::take(&mut frame.demosaic)),
         ("demosaic-transfer", "bypass".into()),
         (
             "raw-linearization",

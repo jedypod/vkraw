@@ -518,6 +518,58 @@ fn clip_frames_run_through_a_batch() {
     assert!(jobs.iter().all(|j| j.output.is_file()));
 }
 
+#[test]
+fn decoder_rgb_develops_with_its_origin_in_the_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("decoded.mov");
+    write_clip(&path, &spec(), 2, (25, 1));
+    for (samples, demosaic, reduction) in [
+        (
+            Samples::DecoderRgb,
+            "proresraw_rs Apple-compatible demosaic",
+            None,
+        ),
+        (
+            Samples::Reduced(Reduction::Half),
+            "proresraw_rs half-resolution decode (1 pixel per 2×2 sensels)",
+            Some("half"),
+        ),
+    ] {
+        let options = DevelopOptions {
+            samples,
+            ..Default::default()
+        };
+        let developed =
+            vkraw_core::develop::develop_rgb(rgb(&path, samples), &options, &CpuBackend).unwrap();
+        let metadata = &developed.metadata;
+        assert_eq!(metadata["source-layout"], "demosaiced linear RGB");
+        assert_eq!(metadata["demosaic"], demosaic);
+        assert_eq!(metadata["highlight-clipping-source"], "decoder");
+        assert_eq!(
+            metadata.get("decoder-reduction").map(String::as_str),
+            reduction
+        );
+        // And through a batch, planned from the delivered size.
+        let jobs: Vec<_> = (0..2)
+            .map(|i| Job {
+                input: frame(&path, i),
+                output: dir.path().join(format!("{}.{i:05}.exr", demosaic.len())),
+            })
+            .collect();
+        let report = scheduling::run(
+            &jobs,
+            &options,
+            &ExrSettings::default(),
+            &ScheduleOptions::default(),
+            &CpuBackend,
+        )
+        .unwrap();
+        for frame in &report.frames {
+            assert!(frame.result.is_ok(), "{:?}", frame.result);
+        }
+    }
+}
+
 /// Real clips, when `VKRAW_PRORES_RAW_DATASET` names a directory of them
 /// (one level of subdirectories is searched): every clip's first and last
 /// frames decode to the clip's size, with the header's levels.
