@@ -199,6 +199,7 @@ impl ProResRaw {
         drop(frame);
         RgbSensor {
             size: self.size,
+            stride: self.size.width,
             crop: self.crop,
             active: Rect::full(self.size),
             black: 0.,
@@ -246,6 +247,8 @@ impl ProResRaw {
         );
         RgbSensor {
             size,
+            // Rows include the padding of the last tiles.
+            stride: frame.stride(),
             crop,
             active: Rect::full(size),
             black: f32::from(BLACK_LEVEL),
@@ -256,13 +259,7 @@ impl ProResRaw {
                 reduction.name()
             ),
         }
-        .frame(
-            &frame.to_packed(),
-            Normalize::Yes,
-            recorded,
-            applied,
-            metadata,
-        )
+        .frame(&frame.samples, Normalize::Yes, recorded, applied, metadata)
     }
     /// The metadata of frame `index`, whose decode read `header` and
     /// skipped `skipped` invalid tiles, after checking the frame matches

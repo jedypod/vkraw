@@ -580,6 +580,8 @@ pub const STORED_DEMOSAICED: &str = "stored demosaiced (rawler)";
 /// pixels.
 pub(crate) struct RgbSensor {
     pub size: Size,
+    /// Pixels from one row of the samples to the next, at least the width.
+    pub stride: usize,
     /// Camera default crop.
     pub crop: Rect,
     pub active: Rect,
@@ -592,7 +594,7 @@ pub(crate) struct RgbSensor {
 }
 impl RgbSensor {
     /// Deinterleave and normalize `interleaved` (RGB per pixel, row-major
-    /// over `size`) into a frame in `applied` orientation:
+    /// with rows `stride` pixels apart) into a frame in `applied` orientation:
     /// `(v − black) / (white − black)`, or `v / white` for raw codes.
     pub fn frame<T: Copy + Into<f32> + Sync>(
         self,
@@ -606,7 +608,8 @@ impl RgbSensor {
         self.active.validate(size)?;
         self.crop.validate(size)?;
         ensure!(
-            interleaved.len() == size.pixels() * 3,
+            self.stride >= size.width
+                && interleaved.len() >= ((size.height - 1) * self.stride + size.width) * 3,
             "decoded sample count mismatch"
         );
         let (black, clipping) = match normalize {
@@ -618,7 +621,7 @@ impl RgbSensor {
         let planes = std::array::from_fn(|c| {
             Plane::from_fn_oriented(size, applied, |x, y| {
                 normalize_sample(
-                    interleaved[(y * size.width + x) * 3 + c].into(),
+                    interleaved[(y * self.stride + x) * 3 + c].into(),
                     black,
                     scale,
                 )
