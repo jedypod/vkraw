@@ -13,10 +13,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use proresraw_rs::{
-    BLACK_LEVEL, DemosaicParams, FrameHeader, Scale, Stage, decode_frame_reduced, develop_with,
-    frame_quantizer, is_prores_raw_fourcc,
+    BLACK_LEVEL, DemosaicParams, FrameHeader, PREFIX_LEN, Scale, Stage, decode_frame_reduced,
+    develop_with, frame_quantizer, header_len, is_prores_raw_fourcc,
     mov::{self, Sample, Track},
-    parse_frame,
+    parse_frame, parse_header,
 };
 use std::{fs::File, path::Path, sync::Arc};
 
@@ -67,18 +67,21 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
 /// The frame header of `sample`, read without its tiles: the 10-byte
 /// prefix (size, `prrf`, `header_size`), then the body.
 fn frame_header(file: &File, sample: &Sample) -> Result<FrameHeader> {
-    let mut prefix = [0u8; 10];
-    ensure!(sample.size as usize >= prefix.len(), "frame is too short");
-    mov::read_at(file, sample.offset, &mut prefix)?;
-    ensure!(&prefix[4..8] == b"prrf", "frame does not start with `prrf`");
-    let header_size = usize::from(u16::from_be_bytes([prefix[8], prefix[9]]));
+    let mut packet = vec![0u8; PREFIX_LEN];
+    ensure!(sample.size as usize >= PREFIX_LEN, "frame is too short");
+    mov::read_at(file, sample.offset, &mut packet)?;
+    let len = header_len(&packet)?;
     ensure!(
-        header_size >= 2 && header_size + 8 <= sample.size as usize,
-        "frame header of {header_size} bytes does not fit the frame"
+        len <= sample.size as usize,
+        "frame header of {len} bytes does not fit the frame"
     );
-    let mut body = vec![0u8; header_size - 2];
-    mov::read_at(file, sample.offset + 10, &mut body)?;
-    Ok(FrameHeader::parse(&body)?)
+    packet.resize(len, 0);
+    mov::read_at(
+        file,
+        sample.offset + PREFIX_LEN as u64,
+        &mut packet[PREFIX_LEN..],
+    )?;
+    Ok(parse_header(&packet)?)
 }
 fn pattern(header: &FrameHeader) -> BayerPattern {
     match header.bayer_pattern {
