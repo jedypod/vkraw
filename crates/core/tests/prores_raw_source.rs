@@ -612,3 +612,170 @@ fn dataset_clips_decode() {
         );
     }
 }
+
+/// The first clip in `VKRAW_PRORES_RAW_DATASET` whose file name contains
+/// `name` (case-insensitively), searched like [`dataset_clips_decode`].
+fn dataset_clip(name: &str) -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("VKRAW_PRORES_RAW_DATASET")?;
+    let mut clips = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            clips.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            clips.push(path);
+        }
+    }
+    let name = name.to_lowercase();
+    let found = clips.into_iter().find(|p| {
+        source::supported(p)
+            && p.file_name()
+                .is_some_and(|f| f.to_string_lossy().to_lowercase().contains(&name))
+    });
+    if found.is_none() {
+        eprintln!("no clip named like {name} in the dataset; skipped");
+    }
+    found
+}
+/// Mean of each channel over the `block`-square tiles of `rgb` whose
+/// channels all vary by less than `flat` of their mean, keyed by tile.
+fn flat_means(
+    rgb: &vkraw_core::image::RgbImage<vkraw_core::image::Linear>,
+    block: usize,
+    flat: f32,
+) -> Vec<((usize, usize), [f32; 3])> {
+    let size = rgb.size();
+    let mut out = Vec::new();
+    for ty in 0..size.height / block {
+        for tx in 0..size.width / block {
+            let mut sum = [0f64; 3];
+            let mut squares = [0f64; 3];
+            for y in ty * block..(ty + 1) * block {
+                for x in tx * block..(tx + 1) * block {
+                    for (c, v) in rgb.get(x, y).into_iter().enumerate() {
+                        sum[c] += f64::from(v);
+                        squares[c] += f64::from(v) * f64::from(v);
+                    }
+                }
+            }
+            let n = (block * block) as f64;
+            let mean = sum.map(|s| s / n);
+            let is_flat = (0..3).all(|c| {
+                let deviation = (squares[c] / n - mean[c] * mean[c]).max(0.).sqrt();
+                mean[c] > 0.02 && mean[c] < 0.5 && deviation < f64::from(flat) * mean[c]
+            });
+            if is_flat {
+                out.push(((tx, ty), mean.map(|m| m as f32)));
+            }
+        }
+    }
+    out
+}
+/// The largest relative difference of the flat tiles `a` shares with `b`,
+/// and how many there were.
+fn worst_difference(
+    a: &[((usize, usize), [f32; 3])],
+    b: &[((usize, usize), [f32; 3])],
+) -> (f32, usize) {
+    let b: std::collections::HashMap<_, _> = b.iter().copied().collect();
+    let mut worst = 0f32;
+    let mut shared = 0;
+    for (tile, mean) in a {
+        if let Some(other) = b.get(tile) {
+            shared += 1;
+            for c in 0..3 {
+                worst = worst.max((mean[c] - other[c]).abs() / other[c]);
+            }
+        }
+    }
+    (worst, shared)
+}
+
+/// Real clips: vkraw's demosaic and the decoder's agree where the picture is
+/// flat (the mean of each 16x16 tile whose channels vary by under 2%); a half-size decode is the decoder's full result box-filtered there
+/// too; a reduced decode has the size the probe promised. Bit parity with
+/// Apple is the crate's job.
+#[test]
+fn dataset_decoder_demosaic_agrees_with_vkraws() {
+    let Some(path) = dataset_clip("a7s") else {
+        return;
+    };
+    let options = DevelopOptions {
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let pixels = |developed: vkraw_core::develop::DevelopedFrame| match developed.pixels {
+        vkraw_core::develop::DevelopedPixels::Rgb(rgb) => rgb,
+        _ => panic!("expected RGB"),
+    };
+    let ours = pixels(
+        vkraw_core::develop::develop(mosaic(&path, 0, Normalize::Yes), &options, &CpuBackend)
+            .unwrap(),
+    );
+    let full = pixels(
+        vkraw_core::develop::develop_rgb(rgb(&path, Samples::DecoderRgb), &options, &CpuBackend)
+            .unwrap(),
+    );
+    assert_eq!(ours.size(), full.size());
+    let (worst, tiles) =
+        worst_difference(&flat_means(&ours, 16, 0.02), &flat_means(&full, 16, 0.02));
+    eprintln!(
+        "off vs full: {tiles} flat 16x16 tiles, worst channel mean differs by {:.3}%",
+        worst * 100.
+    );
+    assert!(tiles > 100, "only {tiles} flat tiles");
+    // Measured 0.08% on the a7S III clip (2026-11-05).
+    assert!(worst < 0.005, "{worst}");
+    // Half size against the full result averaged over each 2x2 cell.
+    let half = pixels(
+        vkraw_core::develop::develop_rgb(
+            rgb(&path, Samples::Reduced(Reduction::Half)),
+            &options,
+            &CpuBackend,
+        )
+        .unwrap(),
+    );
+    let size = half.size();
+    let boxed = vkraw_core::image::RgbImage::<vkraw_core::image::Linear>::from_planes(
+        std::array::from_fn(|c| {
+            vkraw_core::image::Plane::from_fn(size, |x, y| {
+                let at = |dx, dy| full.get(2 * x + dx, 2 * y + dy)[c];
+                (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.
+            })
+        }),
+    )
+    .unwrap();
+    let (worst, tiles) =
+        worst_difference(&flat_means(&half, 8, 0.02), &flat_means(&boxed, 8, 0.02));
+    eprintln!(
+        "half vs boxed full: {tiles} flat 8x8 tiles, worst channel mean differs by {:.3}%",
+        worst * 100.
+    );
+    assert!(tiles > 100, "only {tiles} flat tiles");
+    // Measured 0.38%: the half decode takes one green of the two.
+    assert!(worst < 0.02, "{worst}");
+    if let Some(fx6) = dataset_clip("fx6") {
+        let clip = source::open_clip(&fx6).unwrap();
+        for reduction in Reduction::ALL {
+            let samples = Samples::Reduced(reduction);
+            let decoded = rgb(&fx6, samples);
+            let f = reduction.factor();
+            let expected = Size::new(
+                clip.summary().size.width / f,
+                clip.summary().size.height / f,
+            )
+            .unwrap();
+            assert_eq!(
+                decoded.rgb.size(),
+                decoded.applied_orientation.output_size(expected)
+            );
+            assert_eq!(
+                source::probe(&frame(&fx6, 0), samples)
+                    .unwrap()
+                    .unwrap()
+                    .size,
+                expected
+            );
+        }
+    }
+}
