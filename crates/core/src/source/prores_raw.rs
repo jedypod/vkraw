@@ -2,7 +2,7 @@
 //! video track is `aprn` or `aprh`. The recorder stores white-balanced
 //! sensel values; each frame's header carries the levels, the pattern, a
 //! camera-to-XYZ (D65) matrix and a rendering gain.
-use super::{Clip, ClipSummary, Format, Layouts};
+use super::{Clip, ClipSummary, Format, Layouts, read_at};
 use crate::{
     backend::{ComputeBackend, Route},
     color::matrix::inverse,
@@ -73,14 +73,14 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
 fn frame_header(file: &File, sample: &Sample) -> Result<FrameHeader> {
     let mut packet = vec![0u8; PREFIX_LEN];
     ensure!(sample.size as usize >= PREFIX_LEN, "frame is too short");
-    mov::read_at(file, sample.offset, &mut packet)?;
+    read_at(file, sample.offset, &mut packet)?;
     let len = header_len(&packet)?;
     ensure!(
         len <= sample.size as usize,
         "frame header of {len} bytes does not fit the frame"
     );
     packet.resize(len, 0);
-    mov::read_at(
+    read_at(
         file,
         sample.offset + PREFIX_LEN as u64,
         &mut packet[PREFIX_LEN..],
@@ -476,7 +476,7 @@ impl Clip for ProResRaw {
     ) -> Result<Decoded> {
         let sample = self.sample(index)?;
         let mut packet = vec![0u8; sample.size as usize];
-        mov::read_at(&self.file, sample.offset, &mut packet)?;
+        read_at(&self.file, sample.offset, &mut packet)?;
         let recorded = Orientation(self.track.orientation.exif());
         let orientation = (recorded, request.orient.resolve(recorded));
         if request.samples == Samples::Mosaic {

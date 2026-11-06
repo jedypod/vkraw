@@ -279,7 +279,7 @@ mod tests {
     use super::*;
     use proresraw_rs::{
         is_prores_raw_fourcc,
-        mov::{Orientation, read_at, read_video_track},
+        mov::{Orientation, read_video_track},
     };
     use std::{fs::File, process::Command};
 
@@ -373,7 +373,7 @@ mod tests {
             assert_eq!(sample.offset, offsets[i]);
             assert_eq!(sample.size as usize, frames[i].len());
             let mut data = vec![0; frames[i].len()];
-            read_at(&file, sample.offset, &mut data).unwrap();
+            crate::source::read_at(&file, sample.offset, &mut data).unwrap();
             assert_eq!(data, frames[i]);
         }
     }

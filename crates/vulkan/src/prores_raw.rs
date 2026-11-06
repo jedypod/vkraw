@@ -1177,7 +1177,7 @@ mod tests {
                     .unwrap();
             let sample = &track.samples[0];
             let mut packet = vec![0; sample.size as usize];
-            proresraw_rs::mov::read_at(&file, sample.offset, &mut packet).unwrap();
+            vkraw_core::source::read_at(&file, sample.offset, &mut packet).unwrap();
             let start = Instant::now();
             let expected = host(&packet);
             let host_time = start.elapsed();

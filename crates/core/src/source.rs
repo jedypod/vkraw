@@ -295,6 +295,37 @@ fn still(source: &FrameSource) -> Result<&Path> {
     Ok(&source.path)
 }
 
+/// Positional read of `buf.len()` bytes at `offset`, without moving the
+/// file's cursor, so one `File` serves every decoding thread of a clip.
+/// A short file is an error.
+pub fn read_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> Result<()> {
+    read_exact_at(file, offset, buf)
+        .with_context(|| format!("reading {} bytes at byte {offset}", buf.len()))
+}
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, buf, offset)
+}
+/// Windows has no `read_exact_at`: `seek_read` may return fewer bytes than
+/// asked, so loop until the buffer is full.
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    use std::{io::ErrorKind, os::windows::fs::FileExt};
+    let mut offset = offset;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +434,19 @@ mod tests {
         let mut clips = cached(&[0; OPEN_FILES * 4]);
         evict(&mut clips);
         assert_eq!(clips.len(), OPEN_FILES * 4);
+    }
+
+    #[test]
+    fn read_at_reads_in_place_and_rejects_a_short_file() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"0123456789").unwrap();
+        let mut buf = [0; 4];
+        read_at(&file, 3, &mut buf).unwrap();
+        assert_eq!(&buf, b"3456");
+        read_at(&file, 0, &mut buf).unwrap();
+        assert_eq!(&buf, b"0123");
+        let error = read_at(&file, 8, &mut buf).unwrap_err();
+        assert_eq!(error.to_string(), "reading 4 bytes at byte 8");
     }
 }
