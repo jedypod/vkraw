@@ -689,10 +689,10 @@ impl RgbSensor {
         });
         self.finish(planes, normalize, source_orientation, applied, metadata)
     }
-    /// [`Self::frame`] for three tightly packed planes. Planes that need
-    /// neither normalizing nor turning become the frame as they are; others
-    /// are rewritten one at a time, each source plane freed after its copy,
-    /// so at most one extra plane is alive.
+    /// [`Self::frame`] for three tightly packed planes. Planes that need no
+    /// turning become the frame's planes, normalized in place when they
+    /// need it; turned planes are rewritten one at a time, each source plane
+    /// freed after its copy, so at most one extra plane is alive.
     pub fn frame_planes(
         self,
         planes: [Vec<f32>; 3],
@@ -707,10 +707,14 @@ impl RgbSensor {
             "decoded sample count mismatch"
         );
         let (black, scale) = self.levels(normalize)?;
-        let as_is = applied == Orientation::IDENTITY && black == 0. && scale == 1.;
         // Takes each plane by value, so its source is freed before the next.
-        let convert = |plane: Vec<f32>| {
-            if as_is {
+        let convert = |mut plane: Vec<f32>| {
+            if applied == Orientation::IDENTITY {
+                if black != 0. || scale != 1. {
+                    plane
+                        .par_iter_mut()
+                        .for_each(|v| *v = normalize_sample(*v, black, scale));
+                }
                 return Plane::new(size, plane);
             }
             Ok(Plane::from_fn_oriented(size, applied, |x, y| {
