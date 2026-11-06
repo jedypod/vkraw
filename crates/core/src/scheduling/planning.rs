@@ -686,7 +686,10 @@ const DECODER_BYTES_PER_PIXEL: usize = 4;
 /// coded frame and per-worker band scratch (about 38 rows each; measured
 /// peak 18-22 bytes per pixel with the planes on 32 threads, 2026-11-05),
 /// and its reduced decodes leave u16 RGB with tile padding (19-20 with the
-/// packet); braw_rs will leave interleaved f32 RGB.
+/// packet); braw_rs interpolates three f32 planes of the coded picture and
+/// converts them into the three planes of the crop (measured peak 24.0
+/// bytes per delivered pixel plus the sample on every codec layout, at full
+/// and reduced size, on 1 and 32 threads, 2026-11-06).
 const RGB_DECODER_BYTES_PER_PIXEL: usize = 12;
 
 // Keep up to three stages overlapped when the budget permits. Automatic mode
