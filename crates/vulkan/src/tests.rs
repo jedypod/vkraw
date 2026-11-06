@@ -764,7 +764,8 @@ fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32,
     let size = Size::new(red.len(), 1).unwrap();
     let zeros = vec![0f32; red.len()];
     let planes = [red, &zeros, &zeros];
-    let (flags, [red, _, _]) = pack_oriented(gpu, planes, size, Orientation::IDENTITY, color);
+    let (flags, [red, _, _]) =
+        pack_oriented(gpu, planes, size, Orientation::IDENTITY, color, false);
     (flags, red)
 }
 /// Run only the fused output stage over `planes` of `size`, packed in
@@ -775,6 +776,7 @@ fn pack_oriented(
     size: Size,
     orientation: Orientation,
     color: &PixelColor,
+    unfused: bool,
 ) -> (u32, [Vec<u16>; 3]) {
     let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
     let plane = |data: &[f32]| {
@@ -803,6 +805,7 @@ fn pack_oriented(
             size,
             color,
             orientation,
+            unfused,
         )
         .unwrap();
     let bytes = output::packed_bytes(size);
@@ -853,6 +856,7 @@ fn half_output_packs_every_orientation_as_the_host_turns_the_planes() {
             size,
             orientation,
             &IDENTITY_COLOR,
+            false,
         );
         assert_eq!(flags, 0);
         let turned = planes.each_ref().map(|plane| {
@@ -862,6 +866,105 @@ fn half_output_packs_every_orientation_as_the_host_turns_the_planes() {
         assert_eq!(host.size(), orientation.output_size(size));
         assert_eq!(&device, host.planes(), "orientation {exif}");
     }
+}
+/// Run only the float colour stage over `planes`, `unfused` or not.
+fn color_on_device(
+    gpu: &VulkanBackend,
+    planes: [&[f32]; 3],
+    color: &PixelColor,
+    unfused: bool,
+) -> [Vec<f32>; 3] {
+    let size = Size::new(planes[0].len(), 1).unwrap();
+    let bytes = (size.pixels() * 4) as u64;
+    let buffers = planes.map(|data| {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        gpu.queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(data));
+        buffer
+    });
+    let guard = gpu.lock_state("test");
+    let state: &State = &guard;
+    state.borrow_mut().open_test_frame();
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let [r, g, b] = &buffers;
+    gpu.dispatch_color(state, &mut encoder, [r, g, b], size, color, unfused)
+        .unwrap();
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: 3 * bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    for (i, buffer) in buffers.iter().enumerate() {
+        encoder.copy_buffer_to_buffer(buffer, 0, &readback, bytes * i as u64, bytes);
+    }
+    let submission = gpu.queue.submit([encoder.finish()]);
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })
+        .unwrap();
+    let mapped = readback.slice(..).get_mapped_range();
+    std::array::from_fn(|c| {
+        readback::copy_plane(&mapped[c * bytes as usize..(c + 1) * bytes as usize]).0
+    })
+}
+/// Unfused, both colour stages give the host's samples exactly, over
+/// values whose products and sums the device might otherwise contract.
+#[test]
+fn unfused_colour_matches_the_host_exactly() {
+    let Some(gpu) = test_gpu() else { return };
+    let color = PixelColor {
+        gains: [2.1, 1., 1.6],
+        matrix: [
+            [1.62, -0.48, -0.14],
+            [-0.21, 1.37, -0.16],
+            [0.04, -0.33, 1.29],
+        ],
+    };
+    let n = 1 << 18;
+    // Pseudo-random samples in [0, 1.3), with some exact zeros.
+    let mut state = 0x2545f491u32;
+    let mut sample = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 8) as f32 / (1 << 24) as f32 * 1.3 * f32::from(!state.is_multiple_of(61))
+    };
+    let planes: [Vec<f32>; 3] = std::array::from_fn(|_| (0..n).map(|_| sample()).collect());
+    let size = Size::new(n, 1).unwrap();
+    let mut rgb = RgbImage::<Linear>::from_planes(
+        planes
+            .each_ref()
+            .map(|p| Plane::new(size, p.clone()).unwrap()),
+    )
+    .unwrap();
+    color.apply(&mut rgb).unwrap();
+    let slices = planes.each_ref().map(Vec::as_slice);
+    let device = color_on_device(&gpu, slices, &color, true);
+    for (c, (a, b)) in device.iter().zip(rgb.planes()).enumerate() {
+        let differ = a
+            .iter()
+            .zip(b.data())
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(differ, None, "plane {c}");
+    }
+    let (flags, half) = pack_oriented(&gpu, slices, size, Orientation::IDENTITY, &color, true);
+    assert_eq!(flags, 0);
+    assert_eq!(&half, HalfRgbImage::from_rgb(&rgb).planes());
 }
 const IDENTITY_COLOR: PixelColor = PixelColor {
     gains: [1.; 3],

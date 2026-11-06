@@ -4,7 +4,8 @@
 // neighbour), so convert with explicit round-to-nearest-even, matching EXR
 // writers' f16::from_f32.
 // source: the EXIF orientation applied, then the planes' width and height.
-struct Params { n:u32, words:u32, groups_x:u32, pad:u32, gains:vec4<f32>, m0:vec4<f32>, m1:vec4<f32>, m2:vec4<f32>, source:vec4<u32> }
+// unfused: 1 to round every product and sum as the host does.
+struct Params { n:u32, words:u32, groups_x:u32, unfused:u32, gains:vec4<f32>, m0:vec4<f32>, m1:vec4<f32>, m2:vec4<f32>, source:vec4<u32> }
 // Bit 0: a nonfinite sample. Bit 1: a finite sample beyond binary16's 65504.
 struct Packed { flags:atomic<u32>, data:array<u32> }
 @group(0) @binding(0) var<storage,read> red:array<f32>;
@@ -58,9 +59,18 @@ fn source_index(p:u32)->u32 {
  }
  return s.y*w+s.x;
 }
-// The host path's order: gains first, then each output row summed left to right.
+// v, as the device must round it: an integer operation with a uniform the
+// compiler cannot prove zero (it is, whenever this runs) keeps it from
+// contracting the multiply and the add around it into one FMA.
+fn rounded(v:f32)->f32 { return bitcast<f32>(bitcast<u32>(v)|(u.unfused-1u)); }
+// The host path's order: gains first, then each output row summed left to
+// right; unfused, also each product and sum rounded as on the host.
 fn color(p:u32)->vec3<f32> {
  let q=source_index(p);
+ if(u.unfused!=0u){
+  let r=rounded(red[q]*u.gains.x);let g=rounded(green[q]*u.gains.y);let b=rounded(blue[q]*u.gains.z);
+  return vec3<f32>(rounded(rounded(u.m0.x*r)+rounded(u.m0.y*g))+rounded(u.m0.z*b), rounded(rounded(u.m1.x*r)+rounded(u.m1.y*g))+rounded(u.m1.z*b), rounded(rounded(u.m2.x*r)+rounded(u.m2.y*g))+rounded(u.m2.z*b));
+ }
  let r=red[q]*u.gains.x;let g=green[q]*u.gains.y;let b=blue[q]*u.gains.z;
  return vec3<f32>(u.m0.x*r+u.m0.y*g+u.m0.z*b, u.m1.x*r+u.m1.y*g+u.m1.z*b, u.m2.x*r+u.m2.y*g+u.m2.z*b);
 }

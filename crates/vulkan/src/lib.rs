@@ -69,11 +69,16 @@ pub(crate) struct Extras<'a> {
     pub resident: Option<&'a vkraw_core::backend::Resident>,
 }
 /// The colour epilogue: white balance and the output matrix, which for
-/// half-float output also packs binary16.
+/// half-float output also packs binary16; `unfused`, with every product
+/// and sum rounded as on the host ([`output`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Epilogue<'a> {
     None,
-    Color { color: &'a PixelColor, half: bool },
+    Color {
+        color: &'a PixelColor,
+        half: bool,
+        unfused: bool,
+    },
 }
 /// A frame's demosaiced samples, copied out of its readback buffer.
 pub(crate) enum Output {
@@ -987,16 +992,25 @@ impl VulkanBackend {
             }
         }
         let packed = match tail.epilogue {
-            Epilogue::Color { color, half: true } => Some(self.dispatch_half(
+            Epilogue::Color {
+                color,
+                half: true,
+                unfused,
+            } => Some(self.dispatch_half(
                 state,
                 &mut encoder,
                 planes,
                 size,
                 color,
                 tail.orientation,
+                unfused,
             )?),
-            Epilogue::Color { color, half: false } => {
-                self.dispatch_color(state, &mut encoder, planes, size, color)?;
+            Epilogue::Color {
+                color,
+                half: false,
+                unfused,
+            } => {
+                self.dispatch_color(state, &mut encoder, planes, size, color, unfused)?;
                 None
             }
             Epilogue::None => None,
@@ -1094,7 +1108,11 @@ impl VulkanBackend {
         let program = curve
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
-        let epilogue = Epilogue::Color { color, half };
+        let epilogue = Epilogue::Color {
+            color,
+            half,
+            unfused: false,
+        };
         let mosaic = mosaic
             .map(|mosaic| lateral_ca::MosaicWarp::new(mosaic, input))
             .transpose()?;

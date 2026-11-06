@@ -2,6 +2,11 @@
 //! fused into the readback. Half-float output also rounds to binary16 and
 //! downloads 6 instead of 12 bytes per pixel; float output colours the f32
 //! planes in place and downloads 12.
+//!
+//! The device may contract a product and the sum it feeds into one FMA,
+//! which moves a rare sample by a rounding step from the host's. Unfused,
+//! the shaders round every product and sum on their own, so the samples
+//! are the host's exactly, for a route that promises that.
 use crate::gpu;
 use bytemuck::{Pod, Zeroable};
 use vkraw_core::{
@@ -14,7 +19,8 @@ struct Params {
     n: u32,
     words: u32,
     groups_x: u32,
-    pad: u32,
+    /// 1 to round every product and sum as the host does.
+    unfused: u32,
     gains: [f32; 4],
     matrix: [[f32; 4]; 3],
     /// The EXIF orientation of the output, then the planes' width and height.
@@ -48,7 +54,8 @@ impl std::error::Error for SampleRangeError {}
 struct ColorParams {
     n: u32,
     groups_x: u32,
-    pad: [u32; 2],
+    unfused: u32,
+    pad: u32,
     gains: [f32; 4],
     matrix: [[f32; 4]; 3],
 }
@@ -89,7 +96,7 @@ impl Pipelines {
 
 impl super::VulkanBackend {
     /// Record the colour epilogue for float output, in place on the linear
-    /// output planes.
+    /// output planes, `unfused` as the module explains.
     pub(crate) fn dispatch_color(
         &self,
         state: &crate::State,
@@ -97,6 +104,7 @@ impl super::VulkanBackend {
         planes: [&wgpu::Buffer; 3],
         size: Size,
         color: &PixelColor,
+        unfused: bool,
     ) -> anyhow::Result<()> {
         let pipelines = self.output.get_or_init(|| Pipelines::new(&self.device));
         let limits = &self.limits;
@@ -111,7 +119,8 @@ impl super::VulkanBackend {
         let params = ColorParams {
             n: size.pixels() as u32,
             groups_x: gx,
-            pad: [0; 2],
+            unfused: unfused.into(),
+            pad: 0,
             gains: row(color.gains),
             matrix: color.matrix.map(row),
         };
@@ -141,8 +150,10 @@ impl super::VulkanBackend {
         Ok(())
     }
     /// Record the fused colour/pack stage over linear output planes of
-    /// `size`, packed in `orientation`. Returns the packed buffer; its first
-    /// word must be zero before the dispatch.
+    /// `size`, packed in `orientation`, `unfused` as the module explains.
+    /// Returns the packed buffer; its first word must be zero before the
+    /// dispatch.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn dispatch_half(
         &self,
         state: &crate::State,
@@ -151,6 +162,7 @@ impl super::VulkanBackend {
         size: Size,
         color: &PixelColor,
         orientation: Orientation,
+        unfused: bool,
     ) -> anyhow::Result<wgpu::Buffer> {
         let pipelines = self.output.get_or_init(|| Pipelines::new(&self.device));
         let words = words(size);
@@ -167,7 +179,7 @@ impl super::VulkanBackend {
             n: size.pixels() as u32,
             words: words as u32,
             groups_x: gx,
-            pad: 0,
+            unfused: unfused.into(),
             gains: row(color.gains),
             matrix: color.matrix.map(row),
             source: [
