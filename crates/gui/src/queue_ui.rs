@@ -185,12 +185,13 @@ impl QueueView {
         set
     }
     /// Frames in the order the tree lists them: each folder's subfolders,
-    /// then its frames, folder by folder.
+    /// then its clips and frames, folder by folder.
     pub fn frame_order(&self) -> Vec<FrameId> {
         fn walk(nodes: &[Node], out: &mut Vec<FrameId>) {
             for node in nodes {
                 match node.key {
                     NodeKey::Frame(f) => out.push(f),
+                    _ if node.is_clip() => out.extend(&node.frames),
                     _ => walk(&node.children, out),
                 }
             }
@@ -233,15 +234,20 @@ impl QueueView {
             self.active = Some(frame);
         } else {
             self.reveal(queue, frame);
-            self.select_frame(frame);
+            self.select_frame(queue, frame);
         }
     }
-    /// Make `frame` the only selection and the active leaf.
-    pub fn select_frame(&mut self, frame: FrameId) {
+    /// Make `frame`'s row, its own or its clip's, the only selection, and the
+    /// frame the active leaf.
+    pub fn select_frame(&mut self, queue: &Queue, frame: FrameId) {
+        let key = match queue.sequence_for(frame) {
+            Some(sequence) if sequence.key.clip => NodeKey::Sequence(sequence.key.clone()),
+            _ => NodeKey::Frame(frame),
+        };
         self.selected.clear();
-        self.selected.insert(NodeKey::Frame(frame));
-        self.anchor = Some(NodeKey::Frame(frame));
-        self.cursor = Some(NodeKey::Frame(frame));
+        self.selected.insert(key.clone());
+        self.anchor = Some(key.clone());
+        self.cursor = Some(key);
         self.active = Some(frame);
         self.reveal_active = true;
     }
@@ -315,7 +321,9 @@ impl QueueView {
         }
         if std::mem::take(&mut app.queue_view.reveal_active)
             && let Some(active) = app.queue_view.active
-            && let Some(index) = keys.iter().position(|k| *k == NodeKey::Frame(active))
+            && let Some(index) = rows.iter().position(|(_, n)| {
+                n.key == NodeKey::Frame(active) || (n.is_clip() && n.frames.contains(&active))
+            })
             && !app.queue_view.visible.contains(&index)
         {
             app.queue_view.scroll_to = Some(index);
@@ -548,7 +556,7 @@ fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &No
     }
     if let Some(p) = position {
         let key = keys[p].clone();
-        let folder = !matches!(key, NodeKey::Frame(_));
+        let folder = rows[p].1.is_folder();
         if right && folder {
             view.expanded.insert(key.clone());
         }
@@ -634,7 +642,7 @@ fn row(
     let font = FontId::proportional(13.5);
     let x = rect.left() + 4. + depth as f32 * INDENT;
     let mid = rect.center().y;
-    let folder = !node.is_frame();
+    let folder = node.is_folder();
     let disclosure = Rect::from_min_size(pos2(x, rect.top()), vec2(INDENT, ROW));
     let name_width = (width * 0.42).max(140.);
     let status_x = rect.left() + name_width + 8.;
@@ -685,6 +693,30 @@ fn row(
                 node.frames.len()
             );
         }
+    } else if node.is_clip() {
+        clip(Rect::from_x_y_ranges(x..=status_x - 8., rect.y_range())).text(
+            pos2(x + INDENT + 2., mid),
+            Align2::LEFT_CENTER,
+            format!("🎞 {}  ({})", node.name, node.frames.len()),
+            font.clone(),
+            text,
+        );
+        let summary = app.queue_view.summaries.get(&node.key);
+        clip(Rect::from_x_y_ranges(
+            status_x..=rect.right(),
+            rect.y_range(),
+        ))
+        .text(
+            pos2(status_x, mid),
+            Align2::LEFT_CENTER,
+            summary.map_or("", String::as_str),
+            FontId::proportional(12.),
+            visuals.weak_text_color(),
+        );
+        tooltip = format!(
+            "A clip of {} frames. Double-click or Enter to inspect it; Left/Right step its frames in the viewer. Selecting the clip includes all its frames for export and removal.",
+            node.frames.len()
+        );
     } else if let NodeKey::Frame(id) = node.key
         && let Some(frame) = app.queue.frame(id)
     {
@@ -795,9 +827,12 @@ fn row(
             app.queue_view
                 .select(node.key.clone(), keys, egui::Modifiers::NONE);
         }
-        if matches!(node.key, NodeKey::Sequence(_))
-            && ui.button("Open sequence in viewer").clicked()
-        {
+        let open = if node.is_clip() {
+            "Open clip in viewer"
+        } else {
+            "Open sequence in viewer"
+        };
+        if matches!(node.key, NodeKey::Sequence(_)) && ui.button(open).clicked() {
             action = Some(RowAction::Open(
                 app.queue_view
                     .active

@@ -34,6 +34,7 @@ winit = { version = "=0.30.13", default-features = false, features = ["x11", "wa
 
 [dev-dependencies]
 egui_kittest = { version = "=0.33.3", features = ["eframe", "wgpu"] }
+mlvio.workspace = true
 pollster = "=0.4.0"
 tempfile.workspace = true
 

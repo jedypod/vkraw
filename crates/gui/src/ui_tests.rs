@@ -4,6 +4,8 @@
 #[path = "../../../tests/support/dng.rs"]
 #[allow(dead_code)]
 mod dng;
+#[path = "../../../tests/support/mlv.rs"]
+mod mlv;
 use crate::{
     app::{ImportSource, Startup, VKrawApp},
     render::ImageRenderer,
@@ -619,7 +621,8 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         .find(|f| f.id != original.frame)
         .unwrap()
         .id;
-    h.state_mut().queue_view.select_frame(next);
+    let app = h.state_mut();
+    app.queue_view.select_frame(&app.queue, next);
     until(&mut h, "next live image", |a| {
         viewer(a).state.image().is_some_and(|i| i.frame == next)
     });
@@ -1778,6 +1781,58 @@ fn up_and_down_step_clips_left_and_right_step_sequence_frames() {
     assert_eq!(press(&mut h, jump, egui::Key::D), "take_000000.DNG");
 }
 
+/// A clip is one queue row: its frames are not listed, viewing any of them
+/// selects the clip, and the viewer steps through them.
+#[test]
+fn a_clip_is_one_queue_row() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    std::fs::create_dir_all(&root).unwrap();
+    mlv::write_clip(&root.join("A001.MLV"), 4);
+    std::fs::write(root.join("solo.DNG"), dng::fixture_with_size(40, 30)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().pending_view = Some(root.join("A001.MLV").canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    h.get_by_label("⊞ Expand all").click_accesskit();
+    h.step();
+    let app = h.state();
+    let tree = app.queue.tree(&Default::default(), app.lift_sequences());
+    let mut rows = Vec::new();
+    vkraw_app::queue::Node::visible(&tree, &app.queue_view.expanded, &mut rows);
+    let rows: Vec<_> = rows.iter().map(|(_, n)| n.name.as_str()).collect();
+    assert_eq!(rows, ["shoot", "A001.mlv [0-3]", "solo.DNG"]);
+    assert!(h.query_by_label("A001.mlv [0-3]").is_some());
+    let clip = |h: &Harness<'static, VKrawApp>| {
+        let app = h.state();
+        let key = vkraw_app::queue::NodeKey::Sequence(app.queue.sequences()[0].key.clone());
+        app.queue_view.selected.len() == 1 && app.queue_view.selected.contains(&key)
+    };
+    assert!(clip(&h), "viewing the clip selects its row");
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (l + r) / 2.,
+            (t + b) / 2.,
+        )));
+    h.step();
+    let index = |h: &Harness<'static, VKrawApp>| {
+        let frame = viewer(h.state()).state.target().unwrap().frame;
+        h.state().queue.frame(frame).unwrap().source.index
+    };
+    assert_eq!(index(&h), Some(0));
+    h.key_press(egui::Key::ArrowRight);
+    h.step();
+    h.step();
+    assert_eq!(index(&h), Some(1));
+    assert!(clip(&h), "stepping keeps the clip selected");
+    // Rendering the selected clip exports all of its frames.
+    assert_eq!(h.state().queue_view.selected_count(&h.state().queue), 4);
+}
+
 /// Space over the viewer shows it alone, docked or floating.
 #[test]
 fn space_toggles_full_frame() {
@@ -2370,7 +2425,8 @@ fn full_half_and_different_stills_keep_the_inspected_area() {
         .find(|f| f.id != first.frame)
         .unwrap()
         .id;
-    h.state_mut().queue_view.select_frame(next);
+    let app = h.state_mut();
+    app.queue_view.select_frame(&app.queue, next);
     until(&mut h, "next preview", |a| {
         viewer(a).state.image().is_some_and(|i| i.frame == next)
     });

@@ -1631,7 +1631,7 @@ impl eframe::App for VKrawApp {
         {
             self.pending_view = None;
             self.queue_view.reveal(&self.queue, frame);
-            self.queue_view.select_frame(frame);
+            self.queue_view.select_frame(&self.queue, frame);
             self.open_viewer(frame, ctx);
         }
         {

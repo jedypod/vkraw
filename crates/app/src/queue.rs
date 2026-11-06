@@ -570,6 +570,14 @@ impl Node {
     pub fn is_frame(&self) -> bool {
         matches!(self.key, NodeKey::Frame(_))
     }
+    /// A clip file: one row for all of its frames, which are not listed.
+    pub fn is_clip(&self) -> bool {
+        matches!(&self.key, NodeKey::Sequence(key) if key.clip)
+    }
+    /// A row that lists other rows below it.
+    pub fn is_folder(&self) -> bool {
+        !self.is_frame() && !self.is_clip()
+    }
     fn group_sequences(&mut self, queue: &Queue) {
         let mut groups: HashMap<sequence::Key, usize> = HashMap::new();
         let mut children: Vec<Node> = Vec::new();
@@ -584,7 +592,9 @@ impl Node {
                     children.push(node);
                     children.len() - 1
                 });
-                children[i].children.push(child);
+                if !sequence.key.clip {
+                    children[i].children.push(child);
+                }
             } else {
                 child.group_sequences(queue);
                 children.push(child);
@@ -597,17 +607,22 @@ impl Node {
         self.children.retain_mut(|n| {
             if let NodeKey::Frame(id) = n.key {
                 queue.frame(id).is_some_and(|f| filter.matches(f))
+            } else if n.is_clip() {
+                n.frames
+                    .iter()
+                    .any(|id| queue.frame(*id).is_some_and(|f| filter.matches(f)))
             } else {
                 n.filter(queue, filter);
                 !n.children.is_empty()
             }
         });
     }
-    /// Folders and sequences first, then frames, each in natural name order.
+    /// Folders and sequences first, then clips and frames, each in natural
+    /// name order.
     fn sort(&mut self) {
         self.children.sort_by(|a, b| {
-            a.is_frame()
-                .cmp(&b.is_frame())
+            (!a.is_folder())
+                .cmp(&!b.is_folder())
                 .then_with(|| crate::naming::natural(&a.name, &b.name))
         });
         for child in &mut self.children {
@@ -640,7 +655,7 @@ impl Node {
     /// Every folder key below and including these nodes.
     pub fn folders(nodes: &[Node], out: &mut Vec<NodeKey>) {
         for node in nodes {
-            if !node.is_frame() {
+            if node.is_folder() {
                 out.push(node.key.clone());
                 Self::folders(&node.children, out);
             }
@@ -755,6 +770,45 @@ mod tests {
         assert_eq!(q.frame(ids[1]).unwrap().status, Status::Skipped);
         assert_eq!(q.ordered(), ids);
         assert_eq!(q.undo(), 0);
+    }
+    #[test]
+    fn a_clip_is_one_row_holding_all_its_frames() {
+        let mut q = Queue::new();
+        q.add_root("/r".into(), "r".into());
+        let clip: Vec<_> = (0..3)
+            .map(|i| {
+                let candidate = Candidate {
+                    source: FrameSource::clip_frame("/r/A001.MLV", i),
+                    located: "/r/A001.MLV".into(),
+                };
+                match q.add(candidate) {
+                    Added::New(id) => id,
+                    _ => panic!(),
+                }
+            })
+            .collect();
+        q.add(candidate("/r/still.dng"));
+        let tree = q.tree(&Filter::default(), false);
+        let rows = &tree[0].children;
+        assert_eq!(rows.len(), 2);
+        let row = rows.iter().find(|n| n.is_clip()).unwrap();
+        assert!(!row.is_folder() && !row.is_frame());
+        assert!(row.children.is_empty());
+        assert_eq!(row.frames, clip);
+        // Not a folder for Expand all.
+        let mut folders = Vec::new();
+        Node::folders(&tree, &mut folders);
+        assert_eq!(folders, [NodeKey::Root(0)]);
+        // A filter keeps the clip while any of its frames matches.
+        q.frame_mut(clip[1]).unwrap().status = Status::Failed("x".into());
+        let failed = |kind| Filter {
+            text: String::new(),
+            statuses: Some([kind].into()),
+        };
+        let tree = q.tree(&failed(StatusKind::Failed), false);
+        assert_eq!(tree[0].children.len(), 1);
+        assert!(tree[0].children[0].is_clip());
+        assert!(q.tree(&failed(StatusKind::Skipped), false).is_empty());
     }
     #[test]
     fn filters_keep_ancestors_and_natural_order() {
