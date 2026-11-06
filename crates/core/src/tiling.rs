@@ -646,6 +646,41 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn axial_ca_bytes(&self, size: Size, settings: &crate::axial_ca::Settings) -> Option<usize> {
         self.inner.axial_ca_bytes(size, settings)
     }
+    /// The ProRes RAW operations are whole frames in the device's own
+    /// lease, admitted by the device, outside the demosaic's allowance.
+    fn try_develop_prores_raw(
+        &self,
+        packet: &[u8],
+        header: &proresraw_rs::FrameHeader,
+        stage: proresraw_rs::Stage,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::DecoderPlanes>> {
+        self.inner
+            .try_develop_prores_raw(packet, header, stage, route)
+    }
+    fn try_develop_prores_raw_resident(
+        &self,
+        packet: &[u8],
+        header: &proresraw_rs::FrameHeader,
+        orientation: crate::image::Orientation,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<crate::lateral_ca::Correction>,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::GpuDeveloped>> {
+        self.inner.try_develop_prores_raw_resident(
+            packet,
+            header,
+            orientation,
+            color,
+            sample_type,
+            correction,
+            route,
+        )
+    }
+    fn develops_prores_raw_resident(&self) -> bool {
+        self.inner.develops_prores_raw_resident()
+    }
     fn solve_laplacian(
         &self,
         system: &crate::laplacian::Hierarchy,

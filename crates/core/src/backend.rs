@@ -304,6 +304,15 @@ pub struct DecoderPlanes {
     pub skipped_tiles: usize,
 }
 
+/// A ProRes RAW frame developed by
+/// [`ComputeBackend::try_develop_prores_raw_resident`].
+pub struct GpuDeveloped {
+    /// The output in its orientation, colour applied.
+    pub developed: Developed,
+    /// Tiles the decode skipped for an invalid header.
+    pub skipped_tiles: usize,
+}
+
 /// Where a call ran: the methods that may run on a GPU, or fall back from
 /// it, report it in a [`Route`] the caller passes, starting from the CPU.
 pub use crate::trace::Route;
@@ -353,9 +362,30 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<Option<DecoderPlanes>> {
         Ok(None)
     }
-    /// Whether this backend may develop a ProRes RAW frame from its packet
-    /// on its GPU, decode and all, so a develop asks the clip for one
-    /// ([`crate::raw::DecodeRequest::for_develop`]).
+    /// Decode a ProRes RAW `packet`, whose header is `header`, and run
+    /// Apple's conversion, then the RGB develop that needs no host stage:
+    /// `correction` (a lateral CA warp with a known solve, of the planes as
+    /// stored), `color`, `orientation` and, for half output, the binary16
+    /// rounding, all on this backend's GPU, returning the developed frame as
+    /// [`Self::try_develop`] does; or None when it takes no such frame, which
+    /// the host then decodes and develops. A GPU error is an error: falling
+    /// back is the caller's policy.
+    #[allow(clippy::too_many_arguments)]
+    fn try_develop_prores_raw_resident(
+        &self,
+        _packet: &[u8],
+        _header: &proresraw_rs::FrameHeader,
+        _orientation: crate::image::Orientation,
+        _color: &crate::color::processing::PixelColor,
+        _sample_type: crate::encoding::ExrSampleType,
+        _correction: Option<crate::lateral_ca::Correction>,
+        _route: &mut Route,
+    ) -> Result<Option<GpuDeveloped>> {
+        Ok(None)
+    }
+    /// Whether this backend may take frames
+    /// [`Self::try_develop_prores_raw_resident`], so a develop asks the clip
+    /// for their packets ([`crate::raw::DecodeRequest::for_develop`]).
     fn develops_prores_raw_resident(&self) -> bool {
         false
     }

@@ -949,12 +949,17 @@ enum Prepared {
     /// A cached frame's interpolation, before the post-filter.
     Demosaiced(develop::Reconstructed, RgbImage<Interpolation>),
     Rgb(develop::PreparedRgb),
+    /// A ProRes RAW packet: its clip levels are the decoder's, and nothing
+    /// that reads them runs.
+    Packet,
 }
 impl Prepared {
     fn time(&self) -> Duration {
         match self {
             Self::Cfa(h) => h.time(),
-            Self::Solved(_) | Self::Reconstructed(_) | Self::Demosaiced(..) => Duration::ZERO,
+            Self::Solved(_) | Self::Reconstructed(_) | Self::Demosaiced(..) | Self::Packet => {
+                Duration::ZERO
+            }
             Self::Rgb(h) => h.time(),
         }
     }
@@ -1063,7 +1068,11 @@ fn decode_frame(
             (hit.frame, hit.resume)
         }
         None => {
-            let request = raw::DecodeRequest::for_options(options);
+            // Previews keep the frames they pass, as pixels.
+            let request = match cache {
+                None => raw::DecodeRequest::for_develop(options, backend),
+                Some(_) => raw::DecodeRequest::for_options(options),
+            };
             let mut route = crate::trace::Route::timed(options.gpu_timing);
             let mut frame =
                 pool.install(|| source::decode_on(input, request, backend, &mut route))?;
@@ -1125,8 +1134,11 @@ fn decode_frame(
                 plan.after_decode_rgb(frame, highlights.clipping, lease.share.total(), backend)?;
             (Prepared::Rgb(highlights), resources)
         }
-        // Batch frames ask for no packet yet.
-        raw::Decoded::Packet(_) => anyhow::bail!("a ProRes RAW frame was left undecoded"),
+        raw::Decoded::Packet(frame) => {
+            let resources =
+                plan.after_decode_packet(frame.oriented_size(), lease.share.total(), backend)?;
+            (Prepared::Packet, resources)
+        }
     };
     // Reservation waits are queueing, not RAW decode work.
     let decode_time = start.elapsed() - highlights.time();
@@ -1243,6 +1255,9 @@ fn develop_frame(
         (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
             develop::develop_rgb_prepared(frame, options, &limited, highlights)
         }
+        (raw::Decoded::Packet(frame), Prepared::Packet) => {
+            develop::develop_packet(frame, options, &limited, resources.settings.sample_type)
+        }
         _ => unreachable!("highlights prepared for the decoded layout"),
     });
     budget.retain_cache(backend.cached_workspace_bytes(), || {
@@ -1302,7 +1317,9 @@ fn develop_resumed(
                 sample_type,
             );
         }
-        Prepared::Rgb(_) => unreachable!("an RGB frame's highlights prepared for a mosaic"),
+        Prepared::Rgb(_) | Prepared::Packet => {
+            unreachable!("an RGB frame's highlights prepared for a mosaic")
+        }
     };
     let reconstructed = match solved {
         Ok(solved) => develop::finish_highlights(&mut frame, options, solved)?,

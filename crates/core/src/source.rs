@@ -2,7 +2,7 @@
 //! them. A still is one raw file; a clip is a container holding a sequence of
 //! frames, read through the [`Clip`] of its [`Format`].
 mod mlv;
-mod prores_raw;
+pub(crate) mod prores_raw;
 
 use crate::{
     backend::{ComputeBackend, CpuBackend, Route},

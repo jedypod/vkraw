@@ -911,6 +911,275 @@ fn packets_materialize_as_the_clip_decodes_its_frames() {
     }
     assert!(warned, "no frame had invalid tiles");
 }
+/// A backend that develops ProRes RAW packets on a pretend GPU: into black
+/// half output reporting `skipped` tiles, or declining them. It records the
+/// orientation and whether a lateral CA correction came with each.
+struct Developing {
+    develops: bool,
+    skipped: usize,
+    calls: std::sync::Mutex<Vec<(Orientation, bool)>>,
+}
+impl Developing {
+    fn new(develops: bool, skipped: usize) -> Self {
+        Self {
+            develops,
+            skipped,
+            calls: Default::default(),
+        }
+    }
+}
+impl vkraw_core::backend::ComputeBackend for Developing {
+    fn try_develop_prores_raw_resident(
+        &self,
+        _: &[u8],
+        header: &proresraw_rs::FrameHeader,
+        orientation: Orientation,
+        _: &vkraw_core::color::processing::PixelColor,
+        sample_type: vkraw_core::encoding::ExrSampleType,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
+        route: &mut vkraw_core::trace::Route,
+    ) -> anyhow::Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        assert_eq!(sample_type, vkraw_core::encoding::ExrSampleType::Half);
+        self.calls
+            .lock()
+            .unwrap()
+            .push((orientation, correction.is_some()));
+        if !self.develops {
+            route.note = Some("declined".into());
+            return Ok(None);
+        }
+        route.ran_on_gpu();
+        let size = Size::new(header.width.into(), header.height.into()).unwrap();
+        let size = orientation.output_size(size);
+        let half = vkraw_core::image::HalfRgbImage::new(
+            size,
+            std::array::from_fn(|_| vec![0; size.pixels()]),
+        )
+        .unwrap();
+        Ok(Some(vkraw_core::backend::GpuDeveloped {
+            developed: vkraw_core::backend::Developed::Half(half),
+            skipped_tiles: self.skipped,
+        }))
+    }
+    fn develops_prores_raw_resident(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "developing"
+    }
+    fn supports(&self, _: &dyn vkraw_core::backend::DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+    ) -> anyhow::Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+        input: &vkraw_core::image::CfaImage<vkraw_core::image::Interpolation>,
+    ) -> anyhow::Result<vkraw_core::image::RgbImage<vkraw_core::image::Interpolation>> {
+        CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+/// A packet develops on a backend that takes it with the host route's
+/// metadata but for the backend and the demosaic, and the skipped tiles it
+/// reports warned about where the host warns; a backend that declines it,
+/// or a correction the GPU cannot warp, leaves the frame to the host, whose
+/// develop it then matches exactly.
+#[test]
+fn packets_develop_on_the_gpu_or_as_the_host_develops_their_frames() {
+    use vkraw_core::{develop::DevelopedPixels, encoding::ExrSampleType, lateral_ca::Source};
+    let dir = tempfile::tempdir().unwrap();
+    let spec = Spec {
+        crop: proresraw_rs::Crop {
+            left: 16,
+            right: 8,
+            top: 4,
+            bottom: 2,
+        },
+        ..Spec::new(240, 176, proresraw_rs::BayerPattern::Rggb)
+    };
+    let stored = dir.path().join("stored.mov");
+    write_clip(&stored, &spec, 1, (25, 1));
+    let solve: vkraw_core::lateral_ca::Solve = "0.001 0 0 0 0 -0.001 0 0 0 0".parse().unwrap();
+    let off = DevelopOptions {
+        samples: Samples::DecoderRgb,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let lateral = DevelopOptions {
+        lateral_ca: Some(Default::default()),
+        lateral_ca_source: Source::Fixed(solve),
+        ..off.clone()
+    };
+    for (exif, options, gpu) in [
+        (1, &off, true),
+        (6, &off, true),
+        (1, &lateral, true),
+        // The GPU warps the planes as stored: a turned frame's correction
+        // is the host's.
+        (3, &lateral, false),
+    ] {
+        let path = dir.path().join(format!("{exif}.mov"));
+        std::fs::copy(&stored, &path).unwrap();
+        set_display_matrix(&path, display_matrix(exif));
+        let packet = |path: &Path| {
+            let request = DecodeRequest {
+                resident: true,
+                ..request(Samples::DecoderRgb, OrientOptions::default())
+            };
+            match source::decode(&frame(path, 0), request).unwrap() {
+                Decoded::Packet(packet) => packet,
+                _ => panic!("asked for a packet"),
+            }
+        };
+        // The host's develop of the frame the GPU would decode: its planes
+        // and three skipped tiles.
+        let planted = Planted {
+            develops: true,
+            skipped: 3,
+        };
+        let mut route = vkraw_core::trace::Route::default();
+        let host = vkraw_core::develop::develop_rgb(
+            packet(&path).materialize(&planted, &mut route).unwrap(),
+            options,
+            &CpuBackend,
+        )
+        .unwrap();
+        let backend = Developing::new(true, 3);
+        let developed = vkraw_core::develop::develop_packet(
+            packet(&path),
+            options,
+            &backend,
+            ExrSampleType::Half,
+        )
+        .unwrap();
+        let calls = backend.calls.into_inner().unwrap();
+        if !gpu {
+            assert!(calls.is_empty(), "{exif}");
+            assert!(matches!(developed.pixels, DevelopedPixels::Rgb(_)));
+            continue;
+        }
+        assert_eq!(
+            calls,
+            [(Orientation(exif), options.lateral_ca.is_some())],
+            "{exif}"
+        );
+        let DevelopedPixels::RgbHalf(half) = &developed.pixels else {
+            panic!("the backend's half output")
+        };
+        assert_eq!(half.size(), Orientation(exif).output_size(spec_size(&spec)));
+        assert_eq!(developed.crop, host.crop);
+        assert_eq!(developed.applied_orientation, host.applied_orientation);
+        assert_eq!(developed.warnings, host.warnings);
+        assert!(
+            developed
+                .warnings
+                .iter()
+                .any(|w| w.contains("3 tiles of frame 0"))
+        );
+        assert_eq!(developed.metadata["backend"], "developing");
+        assert_eq!(
+            developed.metadata["demosaic"],
+            "proresraw_rs Apple-compatible demosaic (GPU)"
+        );
+        assert_eq!(developed.metadata["demosaic"], host.metadata["demosaic"]);
+        let mut expected = host.metadata.clone();
+        expected.insert("backend".into(), "developing".into());
+        assert_eq!(developed.metadata, expected);
+        if options.lateral_ca.is_some() {
+            assert!(developed.metadata.contains_key("lateral-ca-model"));
+        }
+        let step = developed.trace.step("ProRes RAW develop").unwrap();
+        assert_eq!(step.ran, vkraw_core::trace::Ran::Gpu);
+    }
+
+    // Declined: the host decodes and develops the frame, exactly as the
+    // clip's own frame develops.
+    let path = dir.path().join("1.mov");
+    for options in [&off, &lateral] {
+        let declining = Developing::new(false, 0);
+        let request = DecodeRequest {
+            resident: true,
+            ..request(Samples::DecoderRgb, OrientOptions::default())
+        };
+        let Decoded::Packet(packet) = source::decode(&frame(&path, 0), request).unwrap() else {
+            panic!("asked for a packet")
+        };
+        let developed =
+            vkraw_core::develop::develop_packet(packet, options, &declining, ExrSampleType::Half)
+                .unwrap();
+        let host =
+            vkraw_core::develop::develop_rgb(rgb_frame(&path, 0), options, &CpuBackend).unwrap();
+        let (DevelopedPixels::Rgb(a), DevelopedPixels::Rgb(b)) = (&developed.pixels, &host.pixels)
+        else {
+            panic!("the host's f32 output")
+        };
+        for (a, b) in a.planes().iter().zip(b.planes()) {
+            assert!(
+                a.data()
+                    .iter()
+                    .zip(b.data())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        assert_eq!(developed.metadata, host.metadata);
+        assert_eq!(developed.warnings, host.warnings);
+        let decode = developed.trace.step("ProRes RAW decode").unwrap();
+        assert_eq!(decode.ran, vkraw_core::trace::Ran::Cpu);
+        assert_eq!(decode.note.as_deref(), Some("declined"));
+    }
+}
+fn spec_size(spec: &Spec) -> Size {
+    Size::new(spec.width.into(), spec.height.into()).unwrap()
+}
+
+/// A batch on a backend that develops packets decodes nothing before the
+/// develop, which then runs on the GPU or, declined, decodes on the host.
+#[test]
+fn batches_hand_packets_to_the_develop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.mov");
+    write_clip(&path, &spec(), 1, (25, 1));
+    let options = DevelopOptions {
+        samples: Samples::DecoderRgb,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        sample_type: vkraw_core::encoding::ExrSampleType::Half,
+        ..Default::default()
+    };
+    for (develops, step) in [(true, "ProRes RAW develop"), (false, "ProRes RAW decode")] {
+        let jobs = [Job {
+            input: frame(&path, 0),
+            output: dir.path().join(format!("{develops}.exr")),
+        }];
+        let backend = Developing::new(develops, 0);
+        let report = scheduling::run(
+            &jobs,
+            &options,
+            &settings,
+            &ScheduleOptions::default(),
+            &backend,
+        )
+        .unwrap();
+        let timings = report.frames[0].result.as_ref().unwrap();
+        assert_eq!(
+            timings.trace.step("decode").unwrap().ran,
+            vkraw_core::trace::Ran::Cpu
+        );
+        let ran = timings.trace.step(step).unwrap().ran;
+        assert_eq!(ran == vkraw_core::trace::Ran::Gpu, develops, "{step}");
+        assert_eq!(backend.calls.lock().unwrap().len(), 1);
+        assert!(jobs[0].output.exists());
+    }
+}
 fn rgb_frame(path: &Path, index: u32) -> RgbFrame {
     let request = request(Samples::DecoderRgb, OrientOptions::default());
     match source::decode(&frame(path, index), request).unwrap() {

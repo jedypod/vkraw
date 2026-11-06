@@ -13,7 +13,7 @@ use crate::{
         BayerPattern, CfaImage, CfaKind, CfaPattern, HalfRgbImage, Interpolation, Linear,
         OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
     },
-    raw::{RawFrame, RgbFrame},
+    raw::{PacketFrame, RawFrame, RgbFrame},
     trace::{Route, Trace},
     transfer::{self, DemosaicTransfer},
 };
@@ -1477,68 +1477,9 @@ pub(crate) fn develop_rgb_prepared(
         frame.active_area,
         frame.crop,
     )?;
-    let (applied, size) = (frame.applied_orientation, frame.rgb.size());
-    let sensor = move |r: Rect| applied.inverse().rect(r, size);
     let mut warnings = std::mem::take(&mut frame.metadata.warnings);
-    let (gains, matrix, native, output_gamut, white_balance, gamut_name) = match options.cfa {
-        Some(mode) => {
-            warnings.push(format!(
-                "source is stored demosaiced; --cfa={} writes {} RGB instead of a CFA",
-                mode as u8 + 1,
-                mode.name()
-            ));
-            if options.cfa_clip_normalize {
-                warnings
-                    .push("source is stored demosaiced; --cfa-clip-normalize has no effect".into());
-            }
-            if let Some(layout) = options.cfa_layout {
-                warnings.push(format!(
-                    "source is stored demosaiced; --cfa-layout {} has no effect",
-                    layout.name()
-                ));
-            }
-            let color = cfa_color(mode, &frame.metadata, options)?;
-            (
-                color.gains,
-                color.matrix,
-                color.native,
-                color.output_gamut,
-                if color.balanced {
-                    format!("{:?}", options.white_balance)
-                } else {
-                    "bypass".into()
-                },
-                match (mode, &options.gamut) {
-                    (CfaMode::Gamut, Some(gamut)) => gamut.name.clone(),
-                    (CfaMode::Gamut, None) => "native".into(),
-                    _ => "bypass".into(),
-                },
-            )
-        }
-        None => {
-            warnings.push(format!(
-                "source is stored demosaiced; {} demosaic is not applied",
-                options.algorithm.label()
-            ));
-            let color = camera::compile_with_camera(
-                &frame.metadata,
-                &options.white_balance,
-                options.gamut.as_ref(),
-            )?;
-            (
-                color.gains,
-                color.camera_to_output,
-                color.camera_gamut.clone(),
-                options.gamut.clone().or(color.camera_gamut),
-                format!("{:?}", options.white_balance),
-                options
-                    .gamut
-                    .as_ref()
-                    .map_or("native", |g| g.name.as_str())
-                    .into(),
-            )
-        }
-    };
+    let color = rgb_color(options, &frame.metadata, &mut warnings)?;
+    let (gains, matrix) = (color.gains, color.matrix);
     // CFA modes write the samples as recorded.
     let start = Instant::now();
     let (highlight, highlight_metadata) = match options.cfa {
@@ -1555,7 +1496,8 @@ pub(crate) fn develop_rgb_prepared(
     let highlight_time = start.elapsed() + prepared.time;
     // Lateral before axial, as for X-Trans frames after their demosaic.
     let slot = lateral_ca_slot(&options.lateral_ca_source);
-    if let Some(correction) = rgb_source_correction(&frame, options, &slot)? {
+    let geometry = RgbGeometry::of(&frame);
+    if let Some(correction) = rgb_source_correction(geometry, options, &slot)? {
         let start = Instant::now();
         frame.rgb =
             crate::lateral_ca::correct(frame.rgb.into_domain(), &transfer::LINEAR, &correction)?
@@ -1578,8 +1520,278 @@ pub(crate) fn develop_rgb_prepared(
     crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;
     frame.trace.cpu("colour", colour.elapsed());
     let color_time = start.elapsed();
-    let mut metadata = frame.metadata.exif;
-    if let Some(native) = &native {
+    let source = RgbSource {
+        geometry,
+        source_orientation: frame.source_orientation,
+        white_level: frame.white_level,
+        demosaic: std::mem::take(&mut frame.demosaic),
+    };
+    let metadata = rgb_metadata(
+        frame.metadata,
+        source,
+        options,
+        &color,
+        crop,
+        (highlight, highlight_metadata),
+        &slot,
+        "cpu",
+    );
+    Ok(DevelopedFrame {
+        pixels: DevelopedPixels::Rgb(frame.rgb),
+        crop,
+        applied_orientation: frame.applied_orientation,
+        metadata,
+        output_gamut: color.output_gamut,
+        demosaic_time: Duration::ZERO,
+        color_time,
+        highlight_time: Some(highlight_time),
+        warnings,
+        trace: frame.trace,
+    })
+}
+
+/// Develop a ProRes RAW frame from its packet: on `backend`'s GPU in one
+/// go, decode, conversion, lateral CA with a known solve, colour,
+/// orientation and the output's rounding, when the backend takes it
+/// ([`ComputeBackend::try_develop_prores_raw_resident`]); otherwise the
+/// frame is decoded as the clip decodes it and developed as
+/// [`develop_rgb`] develops it, with that result exactly. The metadata is
+/// the host route's but for `backend` and `demosaic`.
+pub fn develop_packet(
+    frame: PacketFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    sample_type: ExrSampleType,
+) -> Result<DevelopedFrame> {
+    let mut route = Route::timed(options.gpu_timing);
+    let geometry = RgbGeometry {
+        size: frame.oriented_size(),
+        crop: frame.crop,
+        active_area: frame.active_area,
+        applied_orientation: frame.applied_orientation,
+    };
+    let slot = lateral_ca_slot(&options.lateral_ca_source);
+    let correction = rgb_source_correction(geometry, options, &slot)?;
+    // Nothing on the host may read the RGB. The GPU warps the planes as
+    // stored, so a correction applies only to frames shown as stored.
+    let on_gpu = options.cfa.is_none()
+        && !options.highlight.uses_clipping()
+        && options.axial_ca.is_none()
+        && correction.as_ref().is_none_or(|_| {
+            slot.get().is_some() && frame.applied_orientation == Orientation::IDENTITY
+        });
+    if !on_gpu {
+        return develop_materialized(frame, options, backend, route);
+    }
+    let start = Instant::now();
+    let crop = output_crop(options.crop, geometry.size, frame.active_area, frame.crop)?;
+    let mut warnings = frame.metadata.warnings.clone();
+    // Where the decode's warning about skipped tiles goes, as on the host.
+    let decoder_warnings = warnings.len();
+    let color = rgb_color(options, &frame.metadata, &mut warnings)?;
+    let pixel_color = crate::color::processing::PixelColor::new(color.gains, color.matrix);
+    let Some(developed) = backend.try_develop_prores_raw_resident(
+        &frame.packet,
+        &frame.header,
+        frame.applied_orientation,
+        &pixel_color,
+        sample_type,
+        correction,
+        &mut route,
+    )?
+    else {
+        return develop_materialized(frame, options, backend, route);
+    };
+    let PacketFrame {
+        index,
+        source_orientation,
+        applied_orientation,
+        white_level,
+        demosaic,
+        metadata,
+        mut trace,
+        ..
+    } = frame;
+    if let Some(warning) =
+        crate::source::prores_raw::skipped_warning(index, developed.skipped_tiles)
+    {
+        warnings.insert(decoder_warnings, warning);
+    }
+    let time = start.elapsed();
+    trace.push("ProRes RAW develop", route, time);
+    let source = RgbSource {
+        geometry,
+        source_orientation,
+        white_level,
+        demosaic: demosaic + " (GPU)",
+    };
+    let highlight = (options.highlight.name().into(), Vec::new());
+    let metadata = rgb_metadata(
+        metadata,
+        source,
+        options,
+        &color,
+        crop,
+        highlight,
+        &slot,
+        backend.name(),
+    );
+    Ok(DevelopedFrame {
+        pixels: match developed.developed {
+            Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
+            Developed::Half(half) => DevelopedPixels::RgbHalf(half),
+        },
+        crop,
+        applied_orientation,
+        metadata,
+        output_gamut: color.output_gamut,
+        demosaic_time: Duration::ZERO,
+        color_time: time,
+        highlight_time: None,
+        warnings,
+        trace,
+    })
+}
+/// [`develop_packet`]'s host route: decode `frame` as the clip does,
+/// continuing `route`, then develop it as [`develop_rgb`] does.
+fn develop_materialized(
+    frame: PacketFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    mut route: Route,
+) -> Result<DevelopedFrame> {
+    let start = Instant::now();
+    let mut rgb = frame.materialize(backend, &mut route)?;
+    rgb.trace.push("ProRes RAW decode", route, start.elapsed());
+    develop_rgb(rgb, options, backend)
+}
+
+/// An RGB source's colour step under `options` and the names the metadata
+/// gives it.
+struct RgbColor {
+    gains: [f32; 3],
+    matrix: Matrix,
+    native: Option<Gamut>,
+    output_gamut: Option<Gamut>,
+    white_balance: String,
+    gamut_name: String,
+}
+/// The colour step of an RGB source with `metadata` under `options`,
+/// adding to `warnings` what the source cannot do.
+fn rgb_color(
+    options: &DevelopOptions,
+    metadata: &crate::raw::CameraMetadata,
+    warnings: &mut Vec<String>,
+) -> Result<RgbColor> {
+    Ok(match options.cfa {
+        Some(mode) => {
+            warnings.push(format!(
+                "source is stored demosaiced; --cfa={} writes {} RGB instead of a CFA",
+                mode as u8 + 1,
+                mode.name()
+            ));
+            if options.cfa_clip_normalize {
+                warnings
+                    .push("source is stored demosaiced; --cfa-clip-normalize has no effect".into());
+            }
+            if let Some(layout) = options.cfa_layout {
+                warnings.push(format!(
+                    "source is stored demosaiced; --cfa-layout {} has no effect",
+                    layout.name()
+                ));
+            }
+            let color = cfa_color(mode, metadata, options)?;
+            RgbColor {
+                gains: color.gains,
+                matrix: color.matrix,
+                native: color.native,
+                output_gamut: color.output_gamut,
+                white_balance: if color.balanced {
+                    format!("{:?}", options.white_balance)
+                } else {
+                    "bypass".into()
+                },
+                gamut_name: match (mode, &options.gamut) {
+                    (CfaMode::Gamut, Some(gamut)) => gamut.name.clone(),
+                    (CfaMode::Gamut, None) => "native".into(),
+                    _ => "bypass".into(),
+                },
+            }
+        }
+        None => {
+            warnings.push(format!(
+                "source is stored demosaiced; {} demosaic is not applied",
+                options.algorithm.label()
+            ));
+            let color = camera::compile_with_camera(
+                metadata,
+                &options.white_balance,
+                options.gamut.as_ref(),
+            )?;
+            RgbColor {
+                gains: color.gains,
+                matrix: color.camera_to_output,
+                native: color.camera_gamut.clone(),
+                output_gamut: options.gamut.clone().or(color.camera_gamut),
+                white_balance: format!("{:?}", options.white_balance),
+                gamut_name: options
+                    .gamut
+                    .as_ref()
+                    .map_or("native", |g| g.name.as_str())
+                    .into(),
+            }
+        }
+    })
+}
+/// An RGB source's size and rectangles in output orientation, and the
+/// orientation applied.
+#[derive(Clone, Copy)]
+struct RgbGeometry {
+    size: Size,
+    crop: Rect,
+    active_area: Rect,
+    applied_orientation: Orientation,
+}
+impl RgbGeometry {
+    fn of(frame: &RgbFrame) -> Self {
+        Self {
+            size: frame.rgb.size(),
+            crop: frame.crop,
+            active_area: frame.active_area,
+            applied_orientation: frame.applied_orientation,
+        }
+    }
+}
+/// What the metadata of a developed RGB source says of its source.
+struct RgbSource {
+    geometry: RgbGeometry,
+    source_orientation: Orientation,
+    white_level: f32,
+    demosaic: String,
+}
+/// The metadata of an RGB source with camera `camera` developed under
+/// `options` with `color` into the output `crop`, by `backend`: the
+/// highlight method's name and entries, the lateral CA solve `slot` holds.
+#[allow(clippy::too_many_arguments)]
+fn rgb_metadata(
+    camera: crate::raw::CameraMetadata,
+    source: RgbSource,
+    options: &DevelopOptions,
+    color: &RgbColor,
+    crop: Rect,
+    (highlight, highlight_metadata): (String, Vec<(String, String)>),
+    slot: &crate::lateral_ca::Shared,
+    backend: &'static str,
+) -> Metadata {
+    let RgbGeometry {
+        size,
+        crop: source_crop,
+        active_area,
+        applied_orientation,
+    } = source.geometry;
+    let sensor = move |r: Rect| applied_orientation.inverse().rect(r, size);
+    let mut metadata = camera.exif;
+    if let Some(native) = &color.native {
         camera_metadata(&mut metadata, native);
     }
     metadata.extend(highlight_metadata);
@@ -1594,24 +1806,24 @@ pub(crate) fn develop_rgb_prepared(
     }
     axial_ca_metadata(&mut metadata, options, "demosaiced");
     Common {
-        make: frame.metadata.make,
-        model: frame.metadata.model,
-        backend: "cpu",
-        white_balance,
-        gains,
+        make: camera.make,
+        model: camera.model,
+        backend,
+        white_balance: color.white_balance.clone(),
+        gains: color.gains,
         highlight,
-        gamut_name,
-        matrix,
-        channels: if output_gamut.as_ref().is_some_and(|g| g.xyz) {
+        gamut_name: color.gamut_name.clone(),
+        matrix: color.matrix,
+        channels: if color.output_gamut.as_ref().is_some_and(|g| g.xyz) {
             "R=X G=Y B=Z"
         } else {
             "RGB"
         }
         .into(),
-        source_orientation: frame.source_orientation,
-        applied_orientation: frame.applied_orientation,
-        source_crop: sensor(frame.crop),
-        active_area: sensor(frame.active_area),
+        source_orientation: source.source_orientation,
+        applied_orientation,
+        source_crop: sensor(source_crop),
+        active_area: sensor(active_area),
         crop_mode: options.crop,
         crop: sensor(crop),
     }
@@ -1620,14 +1832,14 @@ pub(crate) fn develop_rgb_prepared(
         ("source-layout", "demosaiced linear RGB".into()),
         ("hot-pixels", "bypass (demosaiced source)".into()),
         ("algorithm", "bypass".into()),
-        ("demosaic", std::mem::take(&mut frame.demosaic)),
+        ("demosaic", source.demosaic),
         ("demosaic-transfer", "bypass".into()),
         (
             "raw-linearization",
             if options.cfa == Some(CfaMode::Raw) {
                 format!(
                     "rawler decoder; raw values divided by white level {}, no black subtraction",
-                    frame.white_level
+                    source.white_level
                 )
             } else {
                 "rawler decoder; black-subtracted and normalized".into()
@@ -1639,19 +1851,8 @@ pub(crate) fn develop_rgb_prepared(
     if let Some(cfa) = options.cfa {
         metadata.insert("bayer".into(), format!("{} (applied to RGB)", cfa.name()));
     }
-    output_gamut_metadata(&mut metadata, output_gamut.as_ref());
-    Ok(DevelopedFrame {
-        pixels: DevelopedPixels::Rgb(frame.rgb),
-        crop,
-        applied_orientation: frame.applied_orientation,
-        metadata,
-        output_gamut,
-        demosaic_time: Duration::ZERO,
-        color_time,
-        highlight_time: Some(highlight_time),
-        warnings,
-        trace: frame.trace,
-    })
+    output_gamut_metadata(&mut metadata, color.output_gamut.as_ref());
+    metadata
 }
 
 /// The configured highlight method on an RGB source, in camera space at its
@@ -1724,10 +1925,11 @@ fn lateral_ca_slot(source: &crate::lateral_ca::Source) -> crate::lateral_ca::Sha
         }
     }
 }
-/// The lateral CA correction of an RGB source under `options`, at its full
-/// size, inside the output crop. None when the correction is off.
+/// The lateral CA correction of an RGB source of `geometry` under
+/// `options`, at its full size, inside the output crop. None when the
+/// correction is off.
 fn rgb_source_correction(
-    frame: &RgbFrame,
+    geometry: RgbGeometry,
     options: &DevelopOptions,
     slot: &crate::lateral_ca::Shared,
 ) -> Result<Option<crate::lateral_ca::Correction>> {
@@ -1736,14 +1938,14 @@ fn rgb_source_correction(
     };
     let crop = output_crop(
         options.crop,
-        frame.rgb.size(),
-        frame.active_area,
-        frame.crop,
+        geometry.size,
+        geometry.active_area,
+        geometry.crop,
     )?;
     Ok(Some(rgb_correction(
         settings,
         crop,
-        frame.active_area,
+        geometry.active_area,
         1,
         slot,
     )))
@@ -1758,7 +1960,7 @@ pub fn solve_lateral_ca_rgb(
     options: &DevelopOptions,
 ) -> Result<Option<crate::lateral_ca::Solve>> {
     let slot = lateral_ca_slot(&options.lateral_ca_source);
-    let Some(correction) = rgb_source_correction(&frame, options, &slot)? else {
+    let Some(correction) = rgb_source_correction(RgbGeometry::of(&frame), options, &slot)? else {
         return Ok(None);
     };
     let rgb: RgbImage<Interpolation> = frame.rgb.into_domain();

@@ -144,14 +144,14 @@ fn timestamp(seconds: u64) -> String {
     )
 }
 
-/// Record in `metadata` that the decode of frame `index` skipped `skipped`
-/// invalid tiles.
+/// The warning that the decode of frame `index` skipped `skipped` invalid
+/// tiles, if it skipped any.
+pub(crate) fn skipped_warning(index: u32, skipped: usize) -> Option<String> {
+    (skipped > 0)
+        .then(|| format!("{skipped} tiles of frame {index} were invalid and decode as black"))
+}
 fn warn_skipped(metadata: &mut CameraMetadata, index: u32, skipped: usize) {
-    if skipped > 0 {
-        metadata.warnings.push(format!(
-            "{skipped} tiles of frame {index} were invalid and decode as black"
-        ));
-    }
+    metadata.warnings.extend(skipped_warning(index, skipped));
 }
 /// The geometry and levels of a frame's decoder RGB: `size` and the
 /// camera default `crop`, normalized and clipped at 1.
