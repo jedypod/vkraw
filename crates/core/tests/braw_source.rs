@@ -8,7 +8,7 @@ use braw_rs::fixtures::Fixture;
 use std::path::Path;
 use vkraw_core::{
     backend::CpuBackend,
-    develop::{self, CfaMode, DevelopOptions},
+    develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
     encoding::ExrSettings,
     image::{OrientOptions, Orientation, Rect, Size},
     raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, Reduction, RgbFrame, Samples},
@@ -471,4 +471,183 @@ fn reduced_decodes_follow_the_codec_layout() {
             assert_planes(&decoded, &expected.data, |v| v / 65535.);
         }
     }
+}
+
+/// Every `.braw` file under `VKRAW_BRAW_DATASET`, following links.
+fn dataset_clips() -> Option<Vec<std::path::PathBuf>> {
+    let root = std::env::var_os("VKRAW_BRAW_DATASET")?;
+    let mut clips = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(root)];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("braw"))
+            {
+                clips.push(path);
+            }
+        }
+    }
+    clips.sort();
+    assert!(!clips.is_empty(), "no Blackmagic RAW clips in the dataset");
+    Some(clips)
+}
+
+/// Every clip of the dataset either opens and decodes its first and last
+/// frames, or, when braw_rs cannot read it or has no parameters for its
+/// camera, fails to open and says why.
+#[test]
+fn dataset_clips_decode() {
+    let Some(clips) = dataset_clips() else {
+        eprintln!("VKRAW_BRAW_DATASET not set; dataset_clips_decode skipped");
+        return;
+    };
+    for path in clips {
+        let name = path.display();
+        let camera = match braw_rs::Clip::open(&path) {
+            Ok(clip) => braw_rs::Camera::from_metadata(clip.metadata()),
+            Err(_) => {
+                assert!(source::open_clip(&path).is_err(), "{name}");
+                eprintln!("{name}: not a clip braw_rs reads");
+                continue;
+            }
+        };
+        if camera.sensor().is_none() {
+            let Err(error) = source::open_clip(&path) else {
+                panic!("{name}: a clip of an unknown camera opened");
+            };
+            assert!(
+                format!("{error:#}").contains("no sensor parameters"),
+                "{name}: {error:#}"
+            );
+            eprintln!("{name}: {error:#}");
+            continue;
+        }
+        let clip = source::open_clip(&path).unwrap();
+        let summary = clip.summary().clone();
+        for index in [0, summary.frames - 1] {
+            let decoded = rgb(&path, index, Samples::DecoderRgb, Normalize::Yes);
+            assert_eq!(decoded.rgb.size(), summary.size, "{name}");
+            assert!(decoded.metadata.tags.contains_key(&50964), "{name}");
+        }
+        eprintln!(
+            "{name}: {} {} frames at {}/{}, {:?}",
+            camera.camera_type(),
+            summary.frames,
+            summary.fps.0,
+            summary.fps.1,
+            summary.size
+        );
+    }
+}
+
+/// One frame of each camera and codec layout in the dataset, developed with
+/// its as-shot white balance into Blackmagic Wide Gamut with highlight
+/// reconstruction off, against braw_rs's own white balance and conversion
+/// on the same reconstruction, scaled to vkraw's normalized range.
+#[test]
+fn dataset_wide_gamut_matches_braw_rs() {
+    let Some(clips) = dataset_clips() else {
+        eprintln!("VKRAW_BRAW_DATASET not set; dataset_wide_gamut_matches_braw_rs skipped");
+        return;
+    };
+    let wide = vkraw_core::color::gamut::Gamut::builtin("bmdwg5").unwrap();
+    let options = DevelopOptions {
+        samples: Samples::DecoderRgb,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        gamut: Some(wide),
+        ..Default::default()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for path in clips {
+        let Ok(mut clip) = braw_rs::Clip::open(&path) else {
+            continue;
+        };
+        let meta = clip.metadata().clone();
+        let camera = braw_rs::Camera::from_metadata(&meta);
+        let sample = clip.read_frame(0).unwrap();
+        let decoded = braw_rs::decode_frame(&sample).unwrap();
+        let Some(params) = camera.params(decoded.header.mode) else {
+            continue;
+        };
+        if !seen.insert((
+            camera.camera_type().to_owned(),
+            format!("{:?}", decoded.header.mode),
+        )) {
+            continue;
+        }
+        let generation = meta.viewing_bmdgen().unwrap_or(5) as u8;
+        let cc = camera.calibration(generation).unwrap();
+        let settings = braw_rs::FrameMetadata::parse(&sample)
+            .unwrap()
+            .map(|m| braw_rs::PipelineSettings::from_frame_metadata(&m))
+            .unwrap_or_default();
+        let crop = meta
+            .crop_rect(decoded.header.mode, decoded.scale)
+            .unwrap_or_else(|| decoded.rect());
+        let reconstructed = braw_rs::reconstruct_rgb(&decoded, &params, crop).unwrap();
+        let pipeline = braw_rs::color::Pipeline::from_calibration(
+            cc,
+            f64::from(params.black),
+            settings.kelvin,
+            settings.tint,
+            settings.iso,
+            0.,
+            braw_rs::color::Gamut::BlackmagicWide,
+            braw_rs::color::Transfer::Linear,
+            false,
+        );
+        let balanced = pipeline.white_balance(&reconstructed);
+        let expected = pipeline.encode(&pipeline.to_gamut(&balanced));
+        // braw_rs's scene-linear scale over vkraw's: the code range, the
+        // exposure scale and its green gain (vkraw's is 1).
+        let factor = (65535. - f64::from(params.black)) * pipeline.scale * pipeline.gains[1];
+        let developed = develop::develop_rgb(
+            rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes),
+            &options,
+            &CpuBackend,
+        )
+        .unwrap();
+        let DevelopedPixels::Rgb(image) = developed.pixels else {
+            panic!("expected RGB");
+        };
+        let planes = image.planes();
+        let mut worst = 0f64;
+        for i in 0..crop.width * crop.height {
+            // Pixels braw_rs clamped after white balance differ by design.
+            if balanced.data[3 * i..3 * i + 3].iter().any(|&v| v >= 65535.) {
+                continue;
+            }
+            for (plane, &want) in planes.iter().zip(&expected.data[3 * i..3 * i + 3]) {
+                let want = f64::from(want) / factor;
+                worst = worst.max((f64::from(plane.data()[i]) - want).abs());
+            }
+        }
+        // Between the two calibration illuminants vkraw blends the matrices
+        // as braw_rs does (measured within 5e-7). Outside them braw_rs
+        // extrapolates the blend up to the calibration's temperature
+        // limits while vkraw holds the nearer illuminant's matrices
+        // (measured 4.7e-4 on an EVA1 clip at 5600 K against a 5500 K
+        // calibration): a looser bound, documented in TESTING.md.
+        let range = cc.cct1.min(cc.cct2)..=cc.cct1.max(cc.cct2);
+        let bound = if range.contains(&(settings.kelvin as f32)) {
+            1e-6
+        } else {
+            1e-3
+        };
+        eprintln!(
+            "{}: {} {:?} at {} K tint {} (calibrated {range:?}): worst {worst:.2e} (bound {bound:.0e})",
+            path.display(),
+            camera.camera_type(),
+            decoded.header.mode,
+            settings.kelvin,
+            settings.tint
+        );
+        assert!(worst < bound, "{}: {worst:.2e}", path.display());
+    }
+    assert!(!seen.is_empty(), "no camera braw_rs knows in the dataset");
 }
