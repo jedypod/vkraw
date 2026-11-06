@@ -15,6 +15,9 @@ nvml-wrapper.workspace = true
 rayon.workspace = true
 # The GPU decode and raw conversion; the host decoder comes through core.
 proresraw_rs = { workspace = true, features = ["gpu"] }
+# Blackmagic RAW's GPU transforms and reconstruction; the host decoder comes
+# through core.
+braw_rs = { workspace = true, features = ["gpu"] }
 [lints]
 workspace = true
 [dev-dependencies]

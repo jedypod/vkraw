@@ -263,6 +263,33 @@ impl ComputeBackend for AutoBackend {
         }
         Ok(None)
     }
+    fn try_develop_braw(
+        &self,
+        sample: &[u8],
+        params: &braw_rs::reconstruct::CameraParams,
+        crop: braw_rs::reconstruct::Rect,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.gpu_develop_braw(sample, params, crop, route) {
+                Ok(planes) => {
+                    if planes.is_some() {
+                        self.succeeded();
+                        route.ran_on_gpu();
+                    }
+                    return Ok(planes);
+                }
+                Err(error) => {
+                    route.note = Some(self.fall_back("Blackmagic RAW develop", &error));
+                }
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
     /// As [`Self::try_develop_prores_raw`]; a sample beyond binary16 is the
     /// frame's on every route and is returned, as for a demosaic.
     fn try_develop_prores_raw_resident(

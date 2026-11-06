@@ -1,0 +1,626 @@
+//! Blackmagic RAW frames decoded and reconstructed on the GPU by `braw_rs`:
+//! the entropy decode on the calling thread (each tile is one serial
+//! stream, which the GPU cannot share out), then the inverse transforms,
+//! deblocking and reconstruction of the crop to linear camera RGB recorded
+//! into one submission, in buffers taken through the arena, and the three
+//! planes read back.
+//!
+//! The reconstruction runs in row bands through scratch of one band (only
+//! the lattice method has any). The band is the crate's default (the whole
+//! crop when the lattice scratch fits the binding limits), halved while the
+//! frame does not fit the GPU memory limit, down to [`MIN_BAND_ROWS`]; a
+//! frame that does not fit then is left to the host. The planes and their
+//! readback are most of the footprint, so halving rarely helps.
+use crate::arena::{Footprint, Request};
+use anyhow::{Context, Result};
+use braw_rs::{
+    DecodeOptions, Scale,
+    decoder::Coefficients,
+    gpu::{
+        self, BufferRequest, DecodeBuffers, DevelopBuffers, FrameShape, GpuError, GpuPipelines,
+        Stage,
+    },
+    header::{FrameHeader, parse_header, split_sample},
+    reconstruct::{CameraParams, Rect},
+};
+use std::time::{Duration, Instant};
+use vkraw_core::{backend::DecoderPlanes, trace::Route};
+
+/// The owner of the operation's leases.
+const OWNER: &str = "Blackmagic RAW develop";
+/// The shortest band the memory limit halves to.
+const MIN_BAND_ROWS: usize = 64;
+/// Timestamps of a timed call: the start and the end of its work.
+const QUERIES: u32 = 2;
+/// Buffers of one frame: the transform's seven, the reconstruction's six
+/// and the readback.
+const BUFFERS: usize = 14;
+/// Index of the first output plane; the three are consecutive.
+const RED: usize = 10;
+/// Index of the readback.
+const READBACK: usize = 13;
+/// The uploaded buffers: the transform's parameters, coefficients,
+/// decoded flags and side codes, the reconstruction's parameters and
+/// lattice tables.
+const UPLOADED: [usize; 6] = [0, 1, 2, 3, 7, 8];
+
+/// Every buffer a frame with `header` takes to reconstruct `crop` with
+/// `params` in bands of `band_rows` rows, in the order of [`DecodeBuffers`]
+/// and [`DevelopBuffers`] (without the coded planes again), then the
+/// readback, which holds all three output planes.
+fn footprint(
+    header: &FrameHeader,
+    params: &CameraParams,
+    crop: Rect,
+    band_rows: usize,
+    limits: &wgpu::Limits,
+) -> Footprint<BUFFERS> {
+    use wgpu::BufferUsages as U;
+    let request = |r: BufferRequest| Request {
+        label: r.label,
+        bytes: r.bytes,
+        usage: r.usage,
+    };
+    // With a usage added: the planes are copied out.
+    let with = |r: BufferRequest, usage| Request {
+        usage: r.usage | usage,
+        ..request(r)
+    };
+    let shape = FrameShape::new(header, Scale::Full);
+    let d = gpu::decode_footprint(header, limits);
+    let v = gpu::develop_footprint(&shape, params, crop, band_rows, limits);
+    Footprint::new([
+        request(d.params),
+        request(d.coefs),
+        request(d.decoded),
+        request(d.side),
+        request(d.luma),
+        request(d.chroma0),
+        request(d.chroma1),
+        request(v.params),
+        request(v.tables),
+        request(v.ys),
+        with(v.red, U::COPY_SRC),
+        with(v.green, U::COPY_SRC),
+        with(v.blue, U::COPY_SRC),
+        Request {
+            label: "Blackmagic RAW readback",
+            bytes: 3 * v.red.bytes,
+            usage: U::COPY_DST | U::MAP_READ,
+        },
+    ])
+}
+
+/// Whether every buffer of `footprint` fits the device's limits, as the
+/// crate checks them when it records: a frame beyond them is the host's.
+fn within_limits(footprint: &Footprint<BUFFERS>, limits: &wgpu::Limits) -> bool {
+    let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    footprint.requests.iter().all(|request| {
+        let limit = if request.usage.contains(wgpu::BufferUsages::STORAGE) {
+            binding
+        } else {
+            limits.max_buffer_size
+        };
+        request.bytes <= limit
+    })
+}
+
+/// A failure of the crate: a malformed frame, or parameters that do not
+/// apply to it, is the frame's, which the host then reports in its own
+/// words; anything else is the GPU's.
+fn gpu_error(error: GpuError) -> anyhow::Error {
+    match error {
+        GpuError::Host(error) => frame_error(error),
+        error => anyhow::Error::new(error).context("Blackmagic RAW on the GPU"),
+    }
+}
+fn frame_error(error: braw_rs::Error) -> anyhow::Error {
+    crate::FrameError(format!("Blackmagic RAW frame: {error}")).into()
+}
+
+/// What a submitted frame still needs: its readback mapped, then copied.
+struct Submitted {
+    readback: wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    mapped: crate::Mapped,
+    plane: u64,
+}
+
+impl super::VulkanBackend {
+    /// The band height and footprint of a frame, or None when it is left
+    /// to the host: beyond the device's limits, or not fitting the GPU
+    /// memory limit even in [`MIN_BAND_ROWS`]-row bands. `band_rows` forces
+    /// the band height.
+    fn braw_plan(
+        &self,
+        header: &FrameHeader,
+        params: &CameraParams,
+        crop: Rect,
+        band_rows: Option<usize>,
+    ) -> Option<(usize, Footprint<BUFFERS>)> {
+        let limits = &self.limits;
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        let shape = FrameShape::new(header, Scale::Full);
+        let mut rows =
+            band_rows.unwrap_or_else(|| gpu::default_band_rows(&shape, params, crop, limits));
+        loop {
+            let footprint = footprint(header, params, crop, rows, limits);
+            if !within_limits(&footprint, limits) {
+                return None;
+            }
+            if usize::try_from(footprint.bytes).is_ok_and(|bytes| bytes <= limit) {
+                return Some((rows, footprint));
+            }
+            let half = rows / 2 / 16 * 16;
+            if band_rows.is_some() || half < MIN_BAND_ROWS {
+                return None;
+            }
+            rows = half;
+        }
+    }
+
+    /// [`vkraw_core::backend::ComputeBackend::try_develop_braw`]: the
+    /// planes, or None when [`Self::braw_plan`] leaves the frame to the
+    /// host. Its measures go in `route`'s GPU detail.
+    pub(crate) fn gpu_develop_braw(
+        &self,
+        sample: &[u8],
+        params: &CameraParams,
+        crop: Rect,
+        route: &mut Route,
+    ) -> Result<Option<DecoderPlanes>> {
+        self.develop_braw(sample, params, crop, None, route)
+    }
+
+    /// [`Self::gpu_develop_braw`], in bands of `band_rows` rows when given.
+    pub(crate) fn develop_braw(
+        &self,
+        sample: &[u8],
+        params: &CameraParams,
+        crop: Rect,
+        band_rows: Option<usize>,
+        route: &mut Route,
+    ) -> Result<Option<DecoderPlanes>> {
+        let header = split_sample(sample)
+            .and_then(|s| parse_header(s.picture))
+            .map_err(frame_error)?;
+        let Some((rows, footprint)) = self.braw_plan(&header, params, crop, band_rows) else {
+            return Ok(None);
+        };
+        // The long serial part, on this thread before the GPU lock, so
+        // several frames' entropy decodes overlap.
+        let coefficients = braw_rs::decoder::decode_coefficients(sample).map_err(frame_error)?;
+        let incomplete = coefficients.incomplete_tiles.len();
+        let guard = self.lock_state(OWNER);
+        let state: &crate::State = &guard;
+        let mut frame = crate::profile::Frame::new(self, route.timing, QUERIES);
+        frame.lock_wait(guard.wait());
+        let pipelines = self.braw_pipelines()?;
+        let mut lease = self.open_lease(state, OWNER, footprint.bytes)?;
+        // Admission cannot prevent another process consuming VRAM between the
+        // check and the allocation: balance both scopes on every return path.
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let buffers = footprint.requests.map(|request| {
+            state
+                .borrow_mut()
+                .arena
+                .buffer(&mut lease, request.label, request.bytes, request.usage)
+        });
+        let recording = Instant::now();
+        let submitted = self.submit_braw(
+            pipelines,
+            &coefficients,
+            params,
+            crop,
+            rows,
+            &buffers,
+            &mut frame,
+        );
+        drop(coefficients);
+        let uploaded = UPLOADED.map(|i| footprint.requests[i].bytes as usize);
+        frame.uploaded(recording, uploaded.iter().sum());
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let allocation = pollster::block_on(self.device.pop_error_scope());
+        drop(buffers);
+        let submitted = match allocation.or(validation) {
+            Some(error) => Err(anyhow::Error::new(error).context("Blackmagic RAW on the GPU")),
+            None => submitted,
+        };
+        let submitted = match submitted {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                // A frame the crate refuses fails before anything is
+                // submitted, so its buffers are untouched; after any other
+                // failure they are dropped.
+                if crate::classify(&error) == crate::Failure::Frame {
+                    self.restore_lease(state, lease, None);
+                } else {
+                    drop(lease);
+                }
+                self.publish(state);
+                return Err(error);
+            }
+        };
+        // Wait for the download and copy it out without the GPU lock: the
+        // readback is this lease's, which no other operation records into
+        // until it returns.
+        self.publish(state);
+        drop(guard);
+        let planes = self.read_braw(submitted, &mut frame);
+        let guard = self.lock_state("Blackmagic RAW return");
+        frame.lock_wait(guard.wait());
+        let state: &crate::State = &guard;
+        if crate::keeps_buffers(&planes) {
+            self.restore_lease(state, lease, None);
+        } else {
+            drop(lease);
+        }
+        self.publish(state);
+        let planes = planes?;
+        route.gpu = Some(frame.detail());
+        Ok(Some(DecoderPlanes {
+            planes,
+            skipped_tiles: incomplete,
+        }))
+    }
+
+    /// The crate's pipelines, compiled on first use.
+    fn braw_pipelines(&self) -> Result<&GpuPipelines> {
+        if let Some(pipelines) = self.braw.get() {
+            return Ok(pipelines);
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipelines = GpuPipelines::new(&self.device);
+        if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
+            anyhow::bail!("Blackmagic RAW shader initialization failed: {error}");
+        }
+        Ok(self.braw.get_or_init(|| pipelines))
+    }
+
+    /// Record the transforms, the reconstruction of `crop` and the planes'
+    /// copy to the readback into one encoder, submit it and map the
+    /// readback.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_braw(
+        &self,
+        pipelines: &GpuPipelines,
+        coefficients: &Coefficients,
+        params: &CameraParams,
+        crop: Rect,
+        band_rows: usize,
+        buffers: &[wgpu::Buffer; BUFFERS],
+        frame: &mut crate::profile::Frame,
+    ) -> Result<Submitted> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Blackmagic RAW develop"),
+            });
+        frame.stamp(&mut encoder, 0);
+        let b = |i: usize| buffers[i].as_entire_buffer_binding();
+        let decode = DecodeBuffers {
+            params: b(0),
+            coefs: b(1),
+            decoded: b(2),
+            side: b(3),
+            luma: b(4),
+            chroma0: b(5),
+            chroma1: b(6),
+        };
+        pipelines
+            .record_decode(
+                &self.device,
+                &mut encoder,
+                coefficients,
+                &DecodeOptions::default(),
+                &decode,
+            )
+            .map_err(gpu_error)?;
+        let develop = DevelopBuffers {
+            params: b(7),
+            tables: b(8),
+            luma: b(4),
+            chroma0: b(5),
+            chroma1: b(6),
+            ys: b(9),
+            red: b(RED),
+            green: b(RED + 1),
+            blue: b(RED + 2),
+        };
+        let shape = FrameShape::new(&coefficients.header, Scale::Full);
+        pipelines
+            .record_develop(
+                &self.device,
+                &mut encoder,
+                &shape,
+                params,
+                crop,
+                None,
+                Stage::Camera,
+                band_rows,
+                &develop,
+            )
+            .map_err(gpu_error)?;
+        let plane = gpu::rgb_plane_bytes(crop);
+        let readback = &buffers[READBACK];
+        for (i, source) in buffers[RED..RED + 3].iter().enumerate() {
+            encoder.copy_buffer_to_buffer(source, 0, readback, plane * i as u64, plane);
+        }
+        frame.stamp(&mut encoder, 1);
+        if let Some(timestamps) = &frame.timestamps {
+            timestamps.resolve(&mut encoder, QUERIES);
+        }
+        let submission = self.queue.submit([encoder.finish()]);
+        if let Some(timestamps) = &mut frame.timestamps {
+            timestamps.map();
+        }
+        let (tx, mapped) = std::sync::mpsc::sync_channel(1);
+        readback
+            .slice(..3 * plane)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        Ok(Submitted {
+            readback: readback.clone(),
+            submission,
+            mapped,
+            plane,
+        })
+    }
+
+    /// Wait for a submitted frame's readback and copy its planes out.
+    fn read_braw(
+        &self,
+        submitted: Submitted,
+        frame: &mut crate::profile::Frame,
+    ) -> Result<[Vec<f32>; 3]> {
+        let Submitted {
+            readback,
+            submission,
+            mapped,
+            plane,
+        } = submitted;
+        let waiting = Instant::now();
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(60)),
+        })?;
+        mapped
+            .recv_timeout(Duration::from_secs(1))
+            .context("Blackmagic RAW readback timeout")??;
+        let copying = Instant::now();
+        frame.profile.mapping_wait_ms += (copying - waiting).as_secs_f64() * 1000.;
+        if let Some(ticks) = frame.timestamps.as_mut().and_then(|t| t.read(self)) {
+            frame.profile.gpu_execution_ms = Some(ticks.span(0, 1));
+        }
+        let bytes = readback.slice(..3 * plane).get_mapped_range();
+        // The host's planes are not checked for finite values either.
+        let planes = std::array::from_fn(|i| {
+            let at = i * plane as usize;
+            crate::readback::copy_plane(&bytes[at..at + plane as usize]).0
+        });
+        drop(bytes);
+        readback.unmap();
+        frame.profile.host_copy_ms += copying.elapsed().as_secs_f64() * 1000.;
+        Ok(planes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AutoBackend, VulkanBackend};
+    use braw_rs::fixtures::Fixture;
+    use vkraw_core::backend::ComputeBackend;
+
+    fn gpu() -> Option<VulkanBackend> {
+        match VulkanBackend::new() {
+            Ok(gpu) => Some(gpu),
+            Err(error) => {
+                assert!(
+                    std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+                    "{error:#}"
+                );
+                None
+            }
+        }
+    }
+
+    /// The fixture directory, or None (the test skips) without it.
+    fn fixtures() -> Option<std::path::PathBuf> {
+        let dir = braw_rs::fixtures::dir();
+        if dir.is_none() {
+            eprintln!("BRAW_FIXTURES not set; skipping");
+        }
+        dir
+    }
+
+    /// A fixture frame's sample, its parameters for its analog gain and
+    /// as-shot white balance, and its clip's crop.
+    fn frame(dir: &std::path::Path, f: &Fixture) -> (Vec<u8>, CameraParams, Rect) {
+        let sample = f.read(dir).unwrap();
+        let header = parse_header(split_sample(&sample).unwrap().picture).unwrap();
+        let camera = f.camera();
+        let cc = camera.calibration(f.viewing_bmdgen as u8).unwrap();
+        let frame_meta = braw_rs::FrameMetadata::parse(&sample).unwrap();
+        let settings = frame_meta
+            .as_ref()
+            .map(braw_rs::PipelineSettings::from_frame_metadata)
+            .unwrap_or_default();
+        let gains = braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint);
+        let gain = camera.analog_gain(frame_meta.as_ref(), &braw_rs::ClipMetadata::default());
+        let params = camera.params(header.mode, gains, gain).unwrap();
+        let crop = Rect {
+            x: f.crop_origin[0] as usize,
+            y: f.crop_origin[1] as usize,
+            width: f.crop_size[0] as usize,
+            height: f.crop_size[1] as usize,
+        };
+        (sample, params, crop)
+    }
+
+    /// The host's reconstruction and incomplete tile count.
+    fn host(sample: &[u8], params: &CameraParams, crop: Rect) -> ([Vec<f32>; 3], usize) {
+        let frame = braw_rs::decode_frame(sample).unwrap();
+        let planes = braw_rs::reconstruct::interpolate(&frame, params).unwrap();
+        let rgb = braw_rs::reconstruct::convert_planar(&planes, params, crop).unwrap();
+        (rgb.planes, frame.incomplete_tiles.len())
+    }
+
+    fn assert_identical(gpu: &DecoderPlanes, host: &([Vec<f32>; 3], usize), what: &str) {
+        assert_eq!(gpu.skipped_tiles, host.1, "{what}: incomplete tiles");
+        for (c, (g, h)) in gpu.planes.iter().zip(&host.0).enumerate() {
+            assert_eq!(g.len(), h.len(), "{what}: channel {c} length");
+            let differ = g
+                .iter()
+                .zip(h)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(differ, 0, "{what}: channel {c} differs in {differ} samples");
+        }
+    }
+
+    fn develop(
+        gpu: &VulkanBackend,
+        sample: &[u8],
+        params: &CameraParams,
+        crop: Rect,
+        rows: Option<usize>,
+    ) -> Option<DecoderPlanes> {
+        let mut route = Route::default();
+        let planes = gpu
+            .develop_braw(sample, params, crop, rows, &mut route)
+            .unwrap();
+        if planes.is_some() {
+            assert!(route.gpu.is_some());
+        }
+        planes
+    }
+
+    /// Every fixture frame, of every camera and codec layout, reconstructs
+    /// on the GPU bit for bit as on the host, and the lattice frames do in
+    /// any band height. Frames that do not fit the device are left to the
+    /// host; most must fit.
+    #[test]
+    fn fixture_frames_match_the_host() {
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let mut taken = 0;
+        for f in &braw_rs::fixtures::FIXTURES {
+            let (sample, params, crop) = frame(&dir, f);
+            let Some(planes) = develop(&gpu, &sample, &params, crop, None) else {
+                eprintln!("{}: left to the host", f.name);
+                continue;
+            };
+            taken += 1;
+            let expected = host(&sample, &params, crop);
+            assert_identical(&planes, &expected, f.name);
+            if params.method == braw_rs::reconstruct::ChromaMethod::Lattice {
+                for rows in [64, 48] {
+                    let banded = develop(&gpu, &sample, &params, crop, Some(rows))
+                        .expect("the GPU takes the frame");
+                    assert_identical(&banded, &expected, &format!("{} in {rows} rows", f.name));
+                }
+            }
+        }
+        assert!(
+            taken * 4 >= braw_rs::fixtures::FIXTURES.len() * 3,
+            "only {taken} frames fit"
+        );
+        // The lease came back to the arena, and the next frame reuses it.
+        assert!(gpu.retained_bytes() > 0);
+    }
+
+    /// A sample cut short decodes as far as its data goes, with the same
+    /// incomplete tiles and values as on the host.
+    #[test]
+    fn a_cut_sample_matches_the_host() {
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let (sample, params, crop) = frame(&dir, braw_rs::fixtures::find("pocket4k").unwrap());
+        let cut = &sample[..sample.len() * 2 / 3];
+        let expected = host(cut, &params, crop);
+        assert!(expected.1 > 0, "the cut left every tile complete");
+        let planes = develop(&gpu, cut, &params, crop, None).unwrap();
+        assert_identical(&planes, &expected, "cut");
+    }
+
+    /// A frame that does not fit the GPU memory limit, even in the
+    /// shortest bands, is left to the host; one that fits only in shorter
+    /// bands gets them.
+    #[test]
+    fn the_memory_limit_shortens_bands_then_declines() {
+        let (Some(base), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        // a lattice frame: only its scratch shrinks with the band
+        let (sample, params, crop) =
+            frame(&dir, braw_rs::fixtures::find("ump12k_headlight").unwrap());
+        let header = parse_header(split_sample(&sample).unwrap().picture).unwrap();
+        let limits = &base.limits;
+        let shape = FrameShape::new(&header, Scale::Full);
+        let whole = gpu::default_band_rows(&shape, &params, crop, limits);
+        let full = footprint(&header, &params, crop, whole, limits).bytes;
+        let banded = footprint(&header, &params, crop, MIN_BAND_ROWS, limits).bytes;
+        assert!(banded < full);
+        let gpu = base.with_memory_limit(banded as usize).unwrap();
+        let (rows, _) = gpu.braw_plan(&header, &params, crop, None).unwrap();
+        assert!((MIN_BAND_ROWS..whole).contains(&rows), "{rows}");
+        let expected = host(&sample, &params, crop);
+        assert_identical(
+            &develop(&gpu, &sample, &params, crop, None).unwrap(),
+            &expected,
+            "banded",
+        );
+        let gpu = gpu.with_memory_limit(banded as usize - 1).unwrap();
+        assert!(develop(&gpu, &sample, &params, crop, None).is_none());
+        // Through the auto backend, the host then decodes it.
+        let auto = AutoBackend::with_gpu(Some(gpu));
+        let mut route = Route::default();
+        let planes = auto
+            .try_develop_braw(&sample, &params, crop, &mut route)
+            .unwrap();
+        assert!(planes.is_none());
+        assert_eq!(route.ran, vkraw_core::trace::Ran::Cpu);
+    }
+
+    /// A frame the crate refuses (here a crop outside its picture) fails
+    /// as the frame's: the auto backend leaves it to the host and keeps
+    /// the GPU for the next frame.
+    #[test]
+    fn a_refused_frame_keeps_the_gpu() {
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let (sample, params, crop) = frame(&dir, braw_rs::fixtures::find("pocket4k").unwrap());
+        let outside = Rect {
+            x: crop.x + 64,
+            ..crop
+        };
+        let mut route = Route::default();
+        let error = gpu
+            .develop_braw(&sample, &params, outside, None, &mut route)
+            .unwrap_err();
+        assert_eq!(crate::classify(&error), crate::Failure::Frame, "{error:#}");
+        let auto = AutoBackend::with_gpu(Some(gpu));
+        let mut route = Route::default();
+        let declined = auto
+            .try_develop_braw(&sample, &params, outside, &mut route)
+            .unwrap();
+        assert!(declined.is_none());
+        assert!(route.note.is_some());
+        let mut route = Route::default();
+        let planes = auto
+            .try_develop_braw(&sample, &params, crop, &mut route)
+            .unwrap()
+            .expect("the GPU stays enabled");
+        assert_eq!(route.ran, vkraw_core::trace::Ran::Gpu);
+        assert!(route.gpu.is_some());
+        assert_identical(&planes, &host(&sample, &params, crop), "after the failure");
+    }
+}

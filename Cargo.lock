@@ -654,7 +654,9 @@ name = "braw_rs"
 version = "0.1.0"
 source = "git+ssh://git@github.com/jedypod/braw_rs.git?rev=40bc092cb64f4e16d2fba24ce707bc3f055f7734#40bc092cb64f4e16d2fba24ce707bc3f055f7734"
 dependencies = [
+ "bytemuck",
  "rayon",
+ "wgpu",
 ]
 
 [[package]]
@@ -4292,6 +4294,7 @@ name = "vkraw-vulkan"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "braw_rs",
  "bytemuck",
  "nvml-wrapper",
  "pollster",

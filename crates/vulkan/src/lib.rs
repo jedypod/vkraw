@@ -2,6 +2,7 @@
 mod arena;
 mod auto;
 mod axial_ca;
+mod braw;
 mod dmodx;
 mod gpu;
 mod laplacian;
@@ -174,6 +175,8 @@ pub struct VulkanBackend {
     axial_ca: OnceLock<axial_ca::Pipelines>,
     /// `proresraw_rs`'s decode and conversion.
     prores_raw: OnceLock<proresraw_rs::gpu::GpuPipelines>,
+    /// `braw_rs`'s transforms and reconstruction.
+    braw: OnceLock<braw_rs::gpu::GpuPipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
@@ -308,6 +311,7 @@ impl VulkanBackend {
             patch: OnceLock::new(),
             axial_ca: OnceLock::new(),
             prores_raw: OnceLock::new(),
+            braw: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state,
@@ -1228,6 +1232,16 @@ impl ComputeBackend for VulkanBackend {
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
         let planes = self.gpu_develop_prores_raw(packet, header, stage, route);
+        on_gpu(planes, route)
+    }
+    fn try_develop_braw(
+        &self,
+        sample: &[u8],
+        params: &braw_rs::reconstruct::CameraParams,
+        crop: braw_rs::reconstruct::Rect,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
+        let planes = self.gpu_develop_braw(sample, params, crop, route);
         on_gpu(planes, route)
     }
     fn try_develop_prores_raw_resident(
