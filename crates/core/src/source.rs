@@ -78,10 +78,12 @@ impl ClipSummary {
                 size: self.size,
                 layout: Layout::Mosaic,
             },
-            (Layouts::Either { reduced }, Samples::Reduced(r)) if reduced.contains(&r) => {
+            (Layouts::Rgb { reduced } | Layouts::Either { reduced }, Samples::Reduced(r))
+                if reduced.contains(&r) =>
+            {
                 rgb(r.size(self.size).unwrap_or(self.size))
             }
-            (Layouts::Rgb | Layouts::Either { .. }, _) => rgb(self.size),
+            (Layouts::Rgb { .. } | Layouts::Either { .. }, _) => rgb(self.size),
         }
     }
 }
@@ -90,9 +92,10 @@ impl ClipSummary {
 pub enum Layouts {
     /// Only the mosaic (MLV).
     Mosaic,
-    /// Only demosaiced RGB, at full size (a decoder that cannot give its
-    /// mosaic).
-    Rgb,
+    /// Only demosaiced RGB (a decoder that cannot give its mosaic, such as
+    /// Blackmagic RAW's): at full size for every request but these reduced
+    /// decodes.
+    Rgb { reduced: &'static [Reduction] },
     /// The mosaic or the decoder's RGB, with these reduced decodes, each of
     /// which leaves a picture.
     Either { reduced: &'static [Reduction] },
@@ -390,10 +393,17 @@ mod tests {
         for samples in [Samples::Mosaic, Samples::DecoderRgb, quarter] {
             assert_eq!(mosaic.probed(samples), probed(Layout::Mosaic, 4000, 2250));
         }
-        let rgb = summary(Layouts::Rgb);
+        let rgb = summary(Layouts::Rgb { reduced: &[] });
         for samples in [Samples::Mosaic, Samples::DecoderRgb, quarter] {
             assert_eq!(rgb.probed(samples), probed(Layout::Rgb, 4000, 2250));
         }
+        let reduced_rgb = summary(Layouts::Rgb {
+            reduced: &Reduction::ALL[..2],
+        });
+        for samples in [Samples::Mosaic, Samples::DecoderRgb, eighth] {
+            assert_eq!(reduced_rgb.probed(samples), probed(Layout::Rgb, 4000, 2250));
+        }
+        assert_eq!(reduced_rgb.probed(quarter), probed(Layout::Rgb, 1000, 562));
         let either = summary(Layouts::Either {
             reduced: &Reduction::ALL[..2],
         });
