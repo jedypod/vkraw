@@ -4,7 +4,10 @@
 //! planes in place and downloads 12.
 use crate::gpu;
 use bytemuck::{Pod, Zeroable};
-use vkraw_core::{color::processing::PixelColor, image::Size};
+use vkraw_core::{
+    color::processing::PixelColor,
+    image::{Orientation, Size},
+};
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Params {
@@ -14,6 +17,8 @@ struct Params {
     pad: u32,
     gains: [f32; 4],
     matrix: [[f32; 4]; 3],
+    /// The EXIF orientation of the output, then the planes' width and height.
+    source: [u32; 4],
 }
 /// Packed bytes: one flags word, then each plane's samples two per word.
 pub(crate) fn packed_bytes(size: Size) -> u64 {
@@ -135,8 +140,9 @@ impl super::VulkanBackend {
         self.profile_stage_finished(state, encoder, stage);
         Ok(())
     }
-    /// Record the fused colour/pack stage over linear output planes. Returns
-    /// the packed buffer; its first word must be zero before the dispatch.
+    /// Record the fused colour/pack stage over linear output planes of
+    /// `size`, packed in `orientation`. Returns the packed buffer; its first
+    /// word must be zero before the dispatch.
     pub(crate) fn dispatch_half(
         &self,
         state: &crate::State,
@@ -144,6 +150,7 @@ impl super::VulkanBackend {
         planes: [&wgpu::Buffer; 3],
         size: Size,
         color: &PixelColor,
+        orientation: Orientation,
     ) -> anyhow::Result<wgpu::Buffer> {
         let pipelines = self.output.get_or_init(|| Pipelines::new(&self.device));
         let words = words(size);
@@ -163,6 +170,12 @@ impl super::VulkanBackend {
             pad: 0,
             gains: row(color.gains),
             matrix: color.matrix.map(row),
+            source: [
+                orientation.0.into(),
+                size.width as u32,
+                size.height as u32,
+                0,
+            ],
         };
         let uniform = self.workspace_upload(
             state,

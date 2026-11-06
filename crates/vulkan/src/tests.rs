@@ -762,6 +762,20 @@ fn test_gpu() -> Option<VulkanBackend> {
 /// Run only the fused output stage over `red`, with zero green and blue.
 fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32, Vec<u16>) {
     let size = Size::new(red.len(), 1).unwrap();
+    let zeros = vec![0f32; red.len()];
+    let planes = [red, &zeros, &zeros];
+    let (flags, [red, _, _]) = pack_oriented(gpu, planes, size, Orientation::IDENTITY, color);
+    (flags, red)
+}
+/// Run only the fused output stage over `planes` of `size`, packed in
+/// `orientation`: the flags and the three binary16 planes.
+fn pack_oriented(
+    gpu: &VulkanBackend,
+    planes: [&[f32]; 3],
+    size: Size,
+    orientation: Orientation,
+    color: &PixelColor,
+) -> (u32, [Vec<u16>; 3]) {
     let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
     let plane = |data: &[f32]| {
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -774,8 +788,7 @@ fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32,
             .write_buffer(&buffer, 0, bytemuck::cast_slice(data));
         buffer
     };
-    let zeros = vec![0f32; red.len()];
-    let planes = [plane(red), plane(&zeros), plane(&zeros)];
+    let planes = planes.map(plane);
     let guard = gpu.lock_state("test");
     let state: &State = &guard;
     state.borrow_mut().open_test_frame();
@@ -789,6 +802,7 @@ fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32,
             [&planes[0], &planes[1], &planes[2]],
             size,
             color,
+            orientation,
         )
         .unwrap();
     let bytes = output::packed_bytes(size);
@@ -811,8 +825,43 @@ fn pack_on_device(gpu: &VulkanBackend, red: &[f32], color: &PixelColor) -> (u32,
         .unwrap();
     let mapped = readback.slice(..).get_mapped_range();
     let flags = u32::from_le_bytes(mapped[..4].try_into().unwrap());
-    let red = readback::copy_half_plane(&mapped[4..4 + red.len() * 2]);
-    (flags, red)
+    let words = output::words(size) as usize;
+    let half = std::array::from_fn(|c| {
+        let start = 4 + c * words * 4;
+        readback::copy_half_plane(&mapped[start..start + size.pixels() * 2])
+    });
+    (flags, half)
+}
+/// The pack writes each orientation's output exactly as the host turns the
+/// planes ([`Plane::from_fn_oriented`]) and rounds them; identity keeps
+/// the plain index.
+#[test]
+fn half_output_packs_every_orientation_as_the_host_turns_the_planes() {
+    let Some(gpu) = test_gpu() else { return };
+    let size = Size::new(7, 5).unwrap();
+    // Distinct, exactly representable values: index plus a channel offset.
+    let planes: [Vec<f32>; 3] = std::array::from_fn(|c| {
+        (0..size.pixels())
+            .map(|i| (i + 100 * c) as f32 / 4.)
+            .collect()
+    });
+    for exif in 1..=8 {
+        let orientation = Orientation(exif);
+        let (flags, device) = pack_oriented(
+            &gpu,
+            planes.each_ref().map(Vec::as_slice),
+            size,
+            orientation,
+            &IDENTITY_COLOR,
+        );
+        assert_eq!(flags, 0);
+        let turned = planes.each_ref().map(|plane| {
+            Plane::from_fn_oriented(size, orientation, |x, y| plane[y * size.width + x])
+        });
+        let host = HalfRgbImage::from_rgb(&RgbImage::<Linear>::from_planes(turned).unwrap());
+        assert_eq!(host.size(), orientation.output_size(size));
+        assert_eq!(&device, host.planes(), "orientation {exif}");
+    }
 }
 const IDENTITY_COLOR: PixelColor = PixelColor {
     gains: [1.; 3],

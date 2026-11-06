@@ -1,8 +1,10 @@
 // Fused output stage for half-float EXRs: white balance, the output matrix and
-// IEEE binary16 rounding, packed two samples per word per plane. WGSL leaves
-// f32-to-f16 rounding implementation-defined (either neighbour), so convert
-// with explicit round-to-nearest-even, matching EXR writers' f16::from_f32.
-struct Params { n:u32, words:u32, groups_x:u32, pad:u32, gains:vec4<f32>, m0:vec4<f32>, m1:vec4<f32>, m2:vec4<f32> }
+// IEEE binary16 rounding, packed two samples per word per plane in output
+// orientation. WGSL leaves f32-to-f16 rounding implementation-defined (either
+// neighbour), so convert with explicit round-to-nearest-even, matching EXR
+// writers' f16::from_f32.
+// source: the EXIF orientation applied, then the planes' width and height.
+struct Params { n:u32, words:u32, groups_x:u32, pad:u32, gains:vec4<f32>, m0:vec4<f32>, m1:vec4<f32>, m2:vec4<f32>, source:vec4<u32> }
 // Bit 0: a nonfinite sample. Bit 1: a finite sample beyond binary16's 65504.
 struct Packed { flags:atomic<u32>, data:array<u32> }
 @group(0) @binding(0) var<storage,read> red:array<f32>;
@@ -34,9 +36,32 @@ fn f16_bits(v:f32)->u32 {
  if(rest>half || (rest==half && (q&1u)==1u)){r+=1u;}
  return sign|r;
 }
+// The plane index output pixel p shows: Orientation::source_pixel. Frames
+// shown as stored keep the plain index.
+fn source_index(p:u32)->u32 {
+ let o=u.source.x;
+ if(o==1u){return p;}
+ let w=u.source.y;let h=u.source.z;
+ var width=w;
+ if(o>=5u){width=h;}
+ let x=p%width;let y=p/width;
+ var s=vec2<u32>(x,y);
+ switch o {
+  case 2u:{s=vec2<u32>(w-1u-x,y);}
+  case 3u:{s=vec2<u32>(w-1u-x,h-1u-y);}
+  case 4u:{s=vec2<u32>(x,h-1u-y);}
+  case 5u:{s=vec2<u32>(y,x);}
+  case 6u:{s=vec2<u32>(y,h-1u-x);}
+  case 7u:{s=vec2<u32>(w-1u-y,h-1u-x);}
+  case 8u:{s=vec2<u32>(w-1u-y,x);}
+  default:{}
+ }
+ return s.y*w+s.x;
+}
 // The host path's order: gains first, then each output row summed left to right.
 fn color(p:u32)->vec3<f32> {
- let r=red[p]*u.gains.x;let g=green[p]*u.gains.y;let b=blue[p]*u.gains.z;
+ let q=source_index(p);
+ let r=red[q]*u.gains.x;let g=green[q]*u.gains.y;let b=blue[q]*u.gains.z;
  return vec3<f32>(u.m0.x*r+u.m0.y*g+u.m0.z*b, u.m1.x*r+u.m1.y*g+u.m1.z*b, u.m2.x*r+u.m2.y*g+u.m2.z*b);
 }
 @compute @workgroup_size(256) fn pack(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){

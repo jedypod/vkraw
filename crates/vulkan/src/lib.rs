@@ -36,7 +36,7 @@ use vkraw_core::{
     backend::{ComputeBackend, DemosaicAlgorithm, Developed, DeviceKernel, Route},
     color::processing::PixelColor,
     encoding::ExrSampleType,
-    image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
+    image::{CfaImage, HalfRgbImage, Interpolation, Linear, Orientation, Plane, RgbImage, Size},
     lateral_ca::mosaic::MosaicCorrection,
     tiling::FRAME_BUFFER_BYTES_PER_PIXEL,
 };
@@ -55,6 +55,9 @@ pub(crate) struct Tail<'a> {
     pub mosaic: Option<&'a lateral_ca::MosaicWarp>,
     /// A copy of the input parked on the GPU, which the input plane claims.
     pub resident: Option<&'a vkraw_core::backend::Resident>,
+    /// The orientation half output is packed in; f32 planes come back as
+    /// they are.
+    pub orientation: Orientation,
     pub epilogue: Epilogue<'a>,
 }
 /// What a develop adds to a frame's demosaic: lateral CA correction of the
@@ -96,6 +99,8 @@ pub(crate) struct Readback {
     /// Packed binary16 planes after a flag word, rather than three f32 planes.
     packed: bool,
     size: Size,
+    /// The size of packed output, in its orientation.
+    output: Size,
     /// The bytes of one f32 plane.
     bytes: u64,
     mapping: Instant,
@@ -720,6 +725,7 @@ impl VulkanBackend {
                 lateral,
                 mosaic: mosaic.as_ref(),
                 resident,
+                orientation: Orientation::IDENTITY,
                 epilogue,
             };
             if kernel(algorithm) == Some(DeviceKernel::Dmodx) {
@@ -981,9 +987,14 @@ impl VulkanBackend {
             }
         }
         let packed = match tail.epilogue {
-            Epilogue::Color { color, half: true } => {
-                Some(self.dispatch_half(state, &mut encoder, planes, size, color)?)
-            }
+            Epilogue::Color { color, half: true } => Some(self.dispatch_half(
+                state,
+                &mut encoder,
+                planes,
+                size,
+                color,
+                tail.orientation,
+            )?),
             Epilogue::Color { color, half: false } => {
                 self.dispatch_color(state, &mut encoder, planes, size, color)?;
                 None
@@ -1045,6 +1056,7 @@ impl VulkanBackend {
             mapped: rx,
             packed: packed.is_some(),
             size,
+            output: tail.orientation.output_size(size),
             bytes,
             mapping,
         })
@@ -1111,6 +1123,7 @@ impl Readback {
             mapped: rx,
             packed,
             size,
+            output,
             bytes,
             mapping,
         } = self;
@@ -1147,7 +1160,7 @@ impl Readback {
             if flags & output::OUT_OF_RANGE != 0 {
                 return Err(SampleRangeError.into());
             }
-            return Ok(Output::Half(HalfRgbImage::new(size, half)?));
+            return Ok(Output::Half(HalfRgbImage::new(output, half)?));
         }
         let output: Result<Vec<_>> = mapped
             .par_chunks_exact(bytes as usize)
