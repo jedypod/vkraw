@@ -1,6 +1,10 @@
 //! ProRes RAW frames decoded and converted on the GPU by `proresraw_rs`:
 //! its decode and Apple's raw conversion recorded into one submission, in
-//! buffers taken through the arena, the three planes read back.
+//! buffers taken through the arena, the three planes read back. A frame
+//! the develop needs nothing of on the host continues in the same
+//! submission through the demosaic routes' tail (lateral CA with a known
+//! solve, colour, orientation and half rounding), and only its output is
+//! read back.
 //!
 //! The conversion runs in row bands through scratch of one band. The band
 //! is the crate's default (the whole frame when its scratch fits the
@@ -8,14 +12,25 @@
 //! limit, down to [`MIN_BAND_ROWS`]; a frame that does not fit then is
 //! left to the host. Bands only shrink the conversion's scratch, so the
 //! halving rarely matters: the planes and their readback are most of it.
-use crate::arena::{Footprint, Request};
+use crate::{
+    Epilogue, Output, Tail,
+    arena::{Footprint, Request},
+    output,
+};
 use anyhow::{Context, Result};
 use proresraw_rs::{
     DemosaicParams, FrameHeader, Stage,
     gpu::{self, BufferRequest, DecodeBuffers, DevelopBuffers, GpuError, GpuPipelines},
 };
 use std::time::{Duration, Instant};
-use vkraw_core::{backend::DecoderPlanes, trace::Route};
+use vkraw_core::{
+    backend::{DecoderPlanes, Developed, GpuDeveloped},
+    color::processing::PixelColor,
+    encoding::ExrSampleType,
+    image::{Orientation, Plane, RgbImage, Size},
+    lateral_ca::Correction,
+    trace::Route,
+};
 
 /// The owner of the operation's leases.
 const OWNER: &str = "ProRes RAW develop";
@@ -27,6 +42,28 @@ const QUERIES: u32 = 2;
 /// Buffers of one frame: the decode's six, the conversion's seven and the
 /// readback.
 const BUFFERS: usize = 14;
+/// The buffers a resident develop takes before its tail: all but the
+/// readback.
+const RECORDED: usize = BUFFERS - 1;
+/// Bytes of the tail's parameter blocks beyond those
+/// [`crate::lateral_ca::device_bytes`] counts: the output stage's.
+const TAIL_PARAMETERS: u64 = 256;
+
+/// Bytes the tail of a resident develop of a frame of `size` takes, whose
+/// f32 planes are `plane` bytes each: the lateral CA correction's
+/// workspace with `lateral`, then for half output the packed planes and
+/// their readback, or the three f32 planes' readback.
+fn tail_bytes(size: Size, plane: u64, half: bool, lateral: bool) -> Option<u64> {
+    let lateral = match lateral {
+        true => u64::try_from(crate::lateral_ca::device_bytes(size, false)?).ok()?,
+        false => 0,
+    };
+    let output = match half {
+        true => output::packed_bytes(size).checked_mul(2)?,
+        false => plane.checked_mul(3)?,
+    };
+    lateral.checked_add(output)?.checked_add(TAIL_PARAMETERS)
+}
 
 /// Every buffer a frame with `header` in a packet of `packet_len` bytes
 /// takes, converted in bands of `band_rows` rows, in the order of
@@ -109,16 +146,19 @@ struct Submitted {
 }
 
 impl super::VulkanBackend {
-    /// The band height and footprint of a frame, or None when it is left to
-    /// the host: beyond the device's limits, or not fitting the GPU memory
-    /// limit even in [`MIN_BAND_ROWS`]-row bands. `band_rows` forces the
-    /// band height.
+    /// The band height and footprint of a frame, and the bytes its lease
+    /// declares, or None when it is left to the host: beyond the device's
+    /// limits, or not fitting the GPU memory limit even in
+    /// [`MIN_BAND_ROWS`]-row bands. `band_rows` forces the band height.
+    /// With `tail`, the bytes of a resident develop's tail take the place
+    /// of the planes' readback.
     fn prores_raw_plan(
         &self,
         header: &FrameHeader,
         packet_len: usize,
         band_rows: Option<usize>,
-    ) -> Option<(usize, Footprint<BUFFERS>)> {
+        tail: Option<u64>,
+    ) -> Option<(usize, Footprint<BUFFERS>, u64)> {
         let limits = &self.limits;
         let limit = self
             .memory
@@ -129,8 +169,14 @@ impl super::VulkanBackend {
             if !within_limits(&footprint, packet_len, limits) {
                 return None;
             }
-            if usize::try_from(footprint.bytes).is_ok_and(|bytes| bytes <= limit) {
-                return Some((rows, footprint));
+            let bytes = match tail {
+                None => footprint.bytes,
+                Some(tail) => {
+                    (footprint.bytes - footprint.requests[RECORDED].bytes).saturating_add(tail)
+                }
+            };
+            if usize::try_from(bytes).is_ok_and(|bytes| bytes <= limit) {
+                return Some((rows, footprint, bytes));
             }
             let half = rows / 2 / 16 * 16;
             if band_rows.is_some() || half < MIN_BAND_ROWS {
@@ -163,7 +209,9 @@ impl super::VulkanBackend {
         band_rows: Option<usize>,
         route: &mut Route,
     ) -> Result<Option<DecoderPlanes>> {
-        let Some((rows, footprint)) = self.prores_raw_plan(header, packet.len(), band_rows) else {
+        let Some((rows, footprint, _)) =
+            self.prores_raw_plan(header, packet.len(), band_rows, None)
+        else {
             return Ok(None);
         };
         let guard = self.lock_state(OWNER);
@@ -257,46 +305,22 @@ impl super::VulkanBackend {
         buffers: &[wgpu::Buffer; BUFFERS],
         frame: &mut crate::profile::Frame,
     ) -> Result<Submitted> {
-        let b = |i: usize| buffers[i].as_entire_buffer_binding();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("ProRes RAW develop"),
             });
         frame.stamp(&mut encoder, 0);
-        let decode = DecodeBuffers {
-            params: b(0),
-            packet: b(1),
-            streams: b(2),
-            coefs: b(3),
-            skipped: b(4),
-            samples: b(5),
-        };
-        let info = pipelines
-            .record_decode(&self.device, &mut encoder, packet, &decode)
-            .map_err(gpu_error)?;
-        let params = DemosaicParams::new(&info.header, info.quantizer());
-        let develop = DevelopBuffers {
-            params: b(6),
-            lut: b(7),
-            samples: b(5),
-            rb: b(8),
-            gr: b(9),
-            red: b(10),
-            green: b(11),
-            blue: b(12),
-        };
-        pipelines
-            .record_develop(
-                &self.device,
-                &mut encoder,
-                &info.header,
-                &params,
-                stage,
-                band_rows,
-                &develop,
-            )
-            .map_err(gpu_error)?;
+        let info = self.record_prores_raw(
+            pipelines,
+            &mut encoder,
+            packet,
+            stage,
+            band_rows,
+            buffers[..RECORDED]
+                .try_into()
+                .expect("the recorded buffers"),
+        )?;
         let plane = gpu::plane_bytes(header);
         let readback = &buffers[13];
         for (i, source) in buffers[10..13].iter().enumerate() {
@@ -323,6 +347,262 @@ impl super::VulkanBackend {
             plane,
             skipped_tiles: info.skipped_tiles.len(),
         })
+    }
+
+    /// Record the decode of `packet` and the conversion up to `stage`, in
+    /// `band_rows`-row bands, into `encoder`, with `buffers` in
+    /// [`footprint`]'s order. The planes are left in buffers 10 to 12.
+    fn record_prores_raw(
+        &self,
+        pipelines: &GpuPipelines,
+        encoder: &mut wgpu::CommandEncoder,
+        packet: &[u8],
+        stage: Stage,
+        band_rows: usize,
+        buffers: &[wgpu::Buffer; RECORDED],
+    ) -> Result<gpu::DecodeInfo> {
+        let b = |i: usize| buffers[i].as_entire_buffer_binding();
+        let decode = DecodeBuffers {
+            params: b(0),
+            packet: b(1),
+            streams: b(2),
+            coefs: b(3),
+            skipped: b(4),
+            samples: b(5),
+        };
+        let info = pipelines
+            .record_decode(&self.device, encoder, packet, &decode)
+            .map_err(gpu_error)?;
+        let params = DemosaicParams::new(&info.header, info.quantizer());
+        let develop = DevelopBuffers {
+            params: b(6),
+            lut: b(7),
+            samples: b(5),
+            rb: b(8),
+            gr: b(9),
+            red: b(10),
+            green: b(11),
+            blue: b(12),
+        };
+        pipelines
+            .record_develop(
+                &self.device,
+                encoder,
+                &info.header,
+                &params,
+                stage,
+                band_rows,
+                &develop,
+            )
+            .map_err(gpu_error)?;
+        Ok(info)
+    }
+
+    /// [`vkraw_core::backend::ComputeBackend::try_develop_prores_raw_resident`]:
+    /// the developed frame, or None when [`Self::prores_raw_plan`] leaves
+    /// it to the host. Its measures go in `route`'s GPU detail.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gpu_develop_prores_raw_resident(
+        &self,
+        packet: &[u8],
+        header: &FrameHeader,
+        orientation: Orientation,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<Correction>,
+        route: &mut Route,
+    ) -> Result<Option<GpuDeveloped>> {
+        self.develop_prores_raw_resident(
+            packet,
+            header,
+            orientation,
+            color,
+            sample_type,
+            correction,
+            None,
+            route,
+        )
+    }
+
+    /// [`Self::gpu_develop_prores_raw_resident`], in bands of `band_rows`
+    /// rows when given: one submission records the decode, the conversion
+    /// and [`Self::read_rgb`]'s tail on the conversion's planes, as the
+    /// demosaic routes record theirs, and only the output is read back.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn develop_prores_raw_resident(
+        &self,
+        packet: &[u8],
+        header: &FrameHeader,
+        orientation: Orientation,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<Correction>,
+        band_rows: Option<usize>,
+        route: &mut Route,
+    ) -> Result<Option<GpuDeveloped>> {
+        let size = Size::new(header.width.into(), header.height.into())?;
+        let limits = &self.limits;
+        // Packed half planes are bound as one buffer; beyond the binding
+        // limit, the host rounds instead, as for a demosaic.
+        let half = sample_type == ExrSampleType::Half
+            && output::packed_bytes(size)
+                <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        let plane = gpu::plane_bytes(header);
+        let Some(tail) = tail_bytes(size, plane, half, correction.is_some()) else {
+            return Ok(None);
+        };
+        let Some((rows, footprint, budget)) =
+            self.prores_raw_plan(header, packet.len(), band_rows, Some(tail))
+        else {
+            return Ok(None);
+        };
+        let lateral = correction
+            .map(|correction| -> Result<_> {
+                Ok(crate::lateral_ca::Lateral {
+                    rect: vkraw_core::lateral_ca::analysis(correction.area, size)?,
+                    correction,
+                    native_log: false,
+                })
+            })
+            .transpose()?;
+        let guard = self.lock_state(OWNER);
+        let state: &crate::State = &guard;
+        let mut frame =
+            crate::profile::Frame::new(self, route.timing, crate::profile::QUERY_CAPACITY);
+        frame.lock_wait(guard.wait());
+        let pipelines = self.prores_raw_pipelines()?;
+        let lease = self.open_lease(state, OWNER, budget)?;
+        frame.profile.processed_pixels = size.pixels();
+        {
+            // The tail's helpers take their buffers through the frame's
+            // lease and add to its record, as in a demosaic.
+            let mut held = state.borrow_mut();
+            held.frame = Some(lease);
+            held.profile = Some(frame);
+        }
+        // Admission cannot prevent another process consuming VRAM between the
+        // check and the allocation: balance both scopes on every return path.
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let recorded = (|| -> Result<(crate::Readback, usize)> {
+            let recording = Instant::now();
+            let buffers: [wgpu::Buffer; RECORDED] = std::array::from_fn(|i| {
+                let request = &footprint.requests[i];
+                self.workspace_buffer(state, request.label, request.bytes, request.usage)
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("ProRes RAW resident develop"),
+                });
+            self.begin_profiled_encoder(state, &mut encoder);
+            let stage = self.profile_stage_started(state, &mut encoder, || "prores-raw".into());
+            let info = self.record_prores_raw(
+                pipelines,
+                &mut encoder,
+                packet,
+                Stage::Demosaiced,
+                rows,
+                &buffers,
+            )?;
+            self.profile_stage_finished(state, &mut encoder, stage);
+            // The packet, its stream table and skipped squares, the
+            // parameters and the conversion's table.
+            let uploaded = [0, 1, 2, 4, 6, 7].map(|i| footprint.requests[i].bytes as usize);
+            self.profile(state, |frame| {
+                frame.uploaded(recording, uploaded.iter().sum())
+            });
+            let tail = Tail {
+                transfer: None,
+                post: None,
+                lateral,
+                mosaic: None,
+                resident: None,
+                orientation,
+                // Promised bit for bit to the host's develop.
+                epilogue: Epilogue::Color {
+                    color,
+                    half,
+                    unfused: true,
+                },
+            };
+            let planes = [&buffers[10], &buffers[11], &buffers[12]];
+            let readback = self.read_rgb(state, encoder, planes, size, plane, tail)?;
+            Ok((readback, info.skipped_tiles.len()))
+        })();
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let allocation = pollster::block_on(self.device.pop_error_scope());
+        let recorded = match allocation.or(validation) {
+            Some(error) => Err(anyhow::Error::new(error).context("ProRes RAW on the GPU")),
+            None => recorded,
+        };
+        let lease = state.borrow_mut().frame.take();
+        // Invariant: put in place above, before the recording.
+        let mut frame = state
+            .borrow_mut()
+            .profile
+            .take()
+            .expect("the frame's record is in place");
+        let ((readback, skipped_tiles), lease) = match (recorded, lease) {
+            (Ok(recorded), Some(lease)) => (recorded, lease),
+            (recorded, lease) => {
+                let error = recorded
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("GPU frame lease missing"));
+                // A malformed frame fails before anything is submitted, so
+                // its buffers are untouched; after any other failure they
+                // are dropped.
+                if let Some(lease) = lease {
+                    if crate::classify(&error) == crate::Failure::Frame {
+                        self.restore_lease(state, lease, None);
+                    } else {
+                        drop(lease);
+                    }
+                }
+                self.publish(state);
+                return Err(error);
+            }
+        };
+        // Wait for the download and copy it out without the GPU lock, as a
+        // demosaic does: the readback is this lease's.
+        self.publish(state);
+        drop(guard);
+        let output = readback.finish(self, &mut frame);
+        #[cfg(test)]
+        let output = output.and_then(|output| self.hooks.fault().map(|()| output));
+        let counts = lease.counts();
+        let guard = self.lock_state("ProRes RAW return");
+        frame.lock_wait(guard.wait());
+        let state: &crate::State = &guard;
+        if crate::keeps_buffers(&output) {
+            self.restore_lease(state, lease, None);
+        } else {
+            drop(lease);
+        }
+        self.publish(state);
+        if output.is_ok() {
+            route.gpu = Some(frame.detail());
+        }
+        self.finish_profile(state, counts, frame);
+        drop(guard);
+        let developed = match output? {
+            Output::Half(half) => Developed::Half(half),
+            // Coloured in place as stored: turned here, as the host turns
+            // the planes it converts.
+            Output::Rgb(rgb) => {
+                Developed::Rgb(RgbImage::from_planes(rgb.into_planes().map(|plane| {
+                    if orientation == Orientation::IDENTITY {
+                        return plane;
+                    }
+                    let samples = plane.data();
+                    Plane::from_fn_oriented(size, orientation, |x, y| samples[y * size.width + x])
+                }))?)
+            }
+        };
+        Ok(Some(GpuDeveloped {
+            developed,
+            skipped_tiles,
+        }))
     }
 
     /// Wait for a submitted frame and copy its planes out of the readback.
@@ -491,8 +771,8 @@ mod tests {
         assert!(banded < whole);
         let gpu = base.with_memory_limit(banded as usize).unwrap();
         assert_eq!(
-            gpu.prores_raw_plan(&header, packet.len(), None)
-                .map(|(rows, _)| rows),
+            gpu.prores_raw_plan(&header, packet.len(), None, None)
+                .map(|(rows, _, _)| rows),
             Some(MIN_BAND_ROWS)
         );
         let expected = host(&packet);
@@ -543,6 +823,225 @@ mod tests {
         assert_eq!(route.ran, vkraw_core::trace::Ran::Gpu);
         assert!(route.gpu.is_some());
         assert_identical(&planes, &host(&packet), "after the failure");
+    }
+
+    const COLOR: PixelColor = PixelColor {
+        gains: [2.1, 1., 1.6],
+        matrix: [
+            [1.62, -0.48, -0.14],
+            [-0.21, 1.37, -0.16],
+            [0.04, -0.33, 1.29],
+        ],
+    };
+
+    /// The host's develop of `packet`'s planes as the crate's GPU decode
+    /// gives them (see the test above): converted, coloured, turned by
+    /// `orientation`, and rounded to binary16 for half output.
+    fn host_developed(
+        gpu: &VulkanBackend,
+        packet: &[u8],
+        orientation: Orientation,
+        sample_type: ExrSampleType,
+    ) -> Developed {
+        let header = proresraw_rs::parse_header(packet).unwrap();
+        let size = Size::new(header.width.into(), header.height.into()).unwrap();
+        let decoded = proresraw_rs::GpuDecoder::new(&gpu.device)
+            .decode(&gpu.device, &gpu.queue, packet)
+            .and_then(|frame| frame.download(&gpu.device, &gpu.queue))
+            .unwrap();
+        let (planes, _) = convert(decoded);
+        let planes = planes.map(|plane| {
+            Plane::from_fn_oriented(size, orientation, |x, y| plane[y * size.width + x])
+        });
+        let mut rgb = RgbImage::from_planes(planes).unwrap();
+        COLOR.apply(&mut rgb).unwrap();
+        match sample_type {
+            ExrSampleType::Half => Developed::Half(vkraw_core::image::HalfRgbImage::from_rgb(&rgb)),
+            _ => Developed::Rgb(rgb),
+        }
+    }
+    fn resident(
+        gpu: &VulkanBackend,
+        packet: &[u8],
+        orientation: Orientation,
+        sample_type: ExrSampleType,
+        band_rows: Option<usize>,
+    ) -> Option<GpuDeveloped> {
+        let header = proresraw_rs::parse_header(packet).unwrap();
+        let mut route = Route::timed(true);
+        let developed = gpu
+            .develop_prores_raw_resident(
+                packet,
+                &header,
+                orientation,
+                &COLOR,
+                sample_type,
+                None,
+                band_rows,
+                &mut route,
+            )
+            .unwrap();
+        if developed.is_some() {
+            assert!(route.gpu.is_some_and(|d| d.uploaded > 0));
+        }
+        developed
+    }
+    fn assert_same_output(gpu: &Developed, host: &Developed, what: &str) {
+        match (gpu, host) {
+            (Developed::Half(a), Developed::Half(b)) => {
+                assert_eq!(a.size(), b.size(), "{what}");
+                assert_eq!(a.planes(), b.planes(), "{what}");
+            }
+            (Developed::Rgb(a), Developed::Rgb(b)) => {
+                assert_eq!(a.size(), b.size(), "{what}");
+                for (a, b) in a.planes().iter().zip(b.planes()) {
+                    let differ = a
+                        .data()
+                        .iter()
+                        .zip(b.data())
+                        .position(|(a, b)| a.to_bits() != b.to_bits());
+                    assert_eq!(differ, None, "{what}");
+                }
+            }
+            _ => panic!("{what}: half and f32 output"),
+        }
+    }
+
+    /// A resident develop of a frame of each pattern, in any orientation and
+    /// band height, gives the host's colour, turn and rounding of the host's
+    /// planes bit for bit, with the tiles the host skips, and stays within
+    /// the lease it declares (`restore_lease` asserts it in tests).
+    #[test]
+    fn resident_develops_match_the_host_in_any_orientation_and_band_height() {
+        let Some(gpu) = gpu() else { return };
+        let mut rng = Rng::new(17);
+        for (i, pattern) in [BayerPattern::Rggb, BayerPattern::Bggr]
+            .into_iter()
+            .enumerate()
+        {
+            let (width, height) = [(256, 160), (198, 134)][i];
+            let spec = Spec {
+                valid_tiles: i == 1,
+                ..Spec::new(width, height, pattern)
+            };
+            let packet = random_frame(&spec, &mut rng);
+            let skipped = host(&packet).1;
+            for exif in 1..=8 {
+                let orientation = Orientation(exif);
+                for sample_type in [ExrSampleType::Half, ExrSampleType::Float] {
+                    let expected = host_developed(&gpu, &packet, orientation, sample_type);
+                    for rows in [None, Some(16)] {
+                        let what = format!("{pattern:?} {exif} {sample_type:?} {rows:?}");
+                        let developed = resident(&gpu, &packet, orientation, sample_type, rows)
+                            .expect("the GPU takes the frame");
+                        assert_eq!(developed.skipped_tiles, skipped, "{what}");
+                        assert_same_output(&developed.developed, &expected, &what);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The resident develop declares its tail instead of the planes'
+    /// readback (for half output, the packed planes and their readback),
+    /// and is declined, like the readback, at a memory limit it does not
+    /// fit even in the shortest bands.
+    #[test]
+    fn resident_develops_fit_the_memory_limit_or_are_declined() {
+        let Some(base) = gpu() else { return };
+        let spec = Spec::new(512, 512, BayerPattern::Rggb);
+        let packet = random_frame(&spec, &mut Rng::new(5));
+        let header = proresraw_rs::parse_header(&packet).unwrap();
+        let size = Size::new(512, 512).unwrap();
+        let plane = gpu::plane_bytes(&header);
+        let tail = tail_bytes(size, plane, true, false).unwrap();
+        let banded = footprint(&header, packet.len(), MIN_BAND_ROWS, &base.limits);
+        let needed = banded.bytes - banded.requests[RECORDED].bytes + tail;
+        let gpu = base.with_memory_limit(needed as usize).unwrap();
+        let expected = host_developed(&gpu, &packet, Orientation::IDENTITY, ExrSampleType::Half);
+        let developed = resident(
+            &gpu,
+            &packet,
+            Orientation::IDENTITY,
+            ExrSampleType::Half,
+            None,
+        )
+        .expect("fits in the shortest bands");
+        assert_same_output(&developed.developed, &expected, "banded");
+        let gpu = gpu.with_memory_limit(needed as usize - 1).unwrap();
+        assert!(
+            resident(
+                &gpu,
+                &packet,
+                Orientation::IDENTITY,
+                ExrSampleType::Half,
+                None
+            )
+            .is_none()
+        );
+    }
+
+    /// Through the auto backend, a device fault during a resident develop
+    /// leaves the frame to the host with a note and disables the GPU, as a
+    /// fault in any route does; a malformed frame is the frame's and keeps
+    /// the GPU.
+    #[test]
+    fn auto_resident_develops_fall_back_to_the_host() {
+        let Some(gpu) = gpu() else { return };
+        let spec = Spec {
+            valid_tiles: true,
+            ..Spec::new(128, 96, BayerPattern::Rggb)
+        };
+        let packet = random_frame(&spec, &mut Rng::new(3));
+        let header = proresraw_rs::parse_header(&packet).unwrap();
+        let auto = AutoBackend::with_gpu(Some(gpu));
+        let develop = |packet: &[u8]| {
+            let mut route = Route::default();
+            let developed = auto
+                .try_develop_prores_raw_resident(
+                    packet,
+                    &header,
+                    Orientation(6),
+                    &COLOR,
+                    ExrSampleType::Half,
+                    None,
+                    &mut route,
+                )
+                .unwrap();
+            (developed, route)
+        };
+        assert!(auto.develops_prores_raw_resident());
+        let cut = &packet[..packet.len() / 2];
+        let (declined, route) = develop(cut);
+        assert!(declined.is_none());
+        assert!(route.note.is_some());
+        let (developed, route) = develop(&packet);
+        assert_eq!(route.ran, vkraw_core::trace::Ran::Gpu);
+        let expected = host_developed(
+            auto.gpu.as_ref().unwrap(),
+            &packet,
+            Orientation(6),
+            ExrSampleType::Half,
+        );
+        assert_same_output(
+            &developed.unwrap().developed,
+            &expected,
+            "after the frame's failure",
+        );
+        auto.gpu.as_ref().unwrap().hooks.fail_next_download();
+        let (failed, route) = develop(&packet);
+        assert!(failed.is_none());
+        assert_eq!(route.ran, vkraw_core::trace::Ran::Cpu);
+        assert!(
+            route
+                .note
+                .as_ref()
+                .is_some_and(|n| n.contains("injected device fault")),
+            "{:?}",
+            route.note
+        );
+        // The develop then asks for no more packets.
+        assert!(!auto.develops_prores_raw_resident());
     }
 
     /// The first clip in `VKRAW_PRORES_RAW_DATASET` (or a directory in it)

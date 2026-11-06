@@ -1230,6 +1230,30 @@ impl ComputeBackend for VulkanBackend {
         let planes = self.gpu_develop_prores_raw(packet, header, stage, route);
         on_gpu(planes, route)
     }
+    fn try_develop_prores_raw_resident(
+        &self,
+        packet: &[u8],
+        header: &proresraw_rs::FrameHeader,
+        orientation: Orientation,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        let developed = self.gpu_develop_prores_raw_resident(
+            packet,
+            header,
+            orientation,
+            color,
+            sample_type,
+            correction,
+            route,
+        );
+        on_gpu(developed, route)
+    }
+    fn develops_prores_raw_resident(&self) -> bool {
+        true
+    }
     fn solve_laplacian(
         &self,
         system: &vkraw_core::laplacian::Hierarchy,
