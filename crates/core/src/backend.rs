@@ -293,14 +293,16 @@ impl Resident {
     }
 }
 
-/// A ProRes RAW frame decoded and converted by
-/// [`ComputeBackend::try_develop_prores_raw`].
+/// A frame decoded and converted to RGB by
+/// [`ComputeBackend::try_develop_prores_raw`] or
+/// [`ComputeBackend::try_develop_braw`].
 #[derive(Debug)]
 pub struct DecoderPlanes {
     /// R, G and B, each row-major and tightly packed at the frame's size,
-    /// with the values of `proresraw_rs::develop_planar_into`.
+    /// with the values of the decoder's host conversion.
     pub planes: [Vec<f32>; 3],
-    /// Tiles the decode skipped for an invalid header.
+    /// Tiles the decode skipped (an invalid ProRes RAW tile header) or
+    /// could not finish (a Blackmagic RAW tile cut short).
     pub skipped_tiles: usize,
 }
 
@@ -358,6 +360,21 @@ pub trait ComputeBackend: Send + Sync {
         _packet: &[u8],
         _header: &proresraw_rs::FrameHeader,
         _stage: proresraw_rs::Stage,
+        _route: &mut Route,
+    ) -> Result<Option<DecoderPlanes>> {
+        Ok(None)
+    }
+    /// Decode a Blackmagic RAW `sample` at full size and reconstruct the
+    /// rectangle `crop` of its coded picture to linear camera RGB with
+    /// `params` on this backend's GPU, with the values of braw_rs's host
+    /// reconstruction; or None when it takes no such frame, which the host
+    /// then decodes. A GPU error is an error: falling back is the caller's
+    /// policy.
+    fn try_develop_braw(
+        &self,
+        _sample: &[u8],
+        _params: &braw_rs::reconstruct::CameraParams,
+        _crop: braw_rs::reconstruct::Rect,
         _route: &mut Route,
     ) -> Result<Option<DecoderPlanes>> {
         Ok(None)

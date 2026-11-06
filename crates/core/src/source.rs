@@ -245,7 +245,8 @@ pub fn decode(source: &FrameSource, request: DecodeRequest) -> Result<Decoded> {
 }
 /// Decode `source`; see [`raw::decode`]. A still ignores
 /// `request.samples`. A clip whose decoder can run on a GPU asks `backend`
-/// (ProRes RAW's decoder demosaic) and reports where it ran in `route`.
+/// (ProRes RAW's decoder demosaic, Blackmagic RAW's full-size decode) and
+/// reports where it ran in `route`.
 pub fn decode_on(
     source: &FrameSource,
     request: DecodeRequest,

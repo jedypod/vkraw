@@ -6,7 +6,7 @@
 //! inside the macroblock-aligned coded area) as RGB on a 16-bit scale.
 use super::{Clip, ClipSummary, Format, Layouts, read_at};
 use crate::{
-    backend::{ComputeBackend, Route},
+    backend::{ComputeBackend, DecoderPlanes, Route},
     color::{
         gamut::Gamut,
         matrix::{D50, Matrix, bradford, inverse, multiply},
@@ -395,7 +395,9 @@ impl Braw {
     }
     /// Frame `index` reconstructed by braw_rs at full size or decoded at
     /// `reduction`: linear camera RGB of the crop, black at the sensor's
-    /// black level, clamped at the 16-bit top, not white balanced.
+    /// black level, clamped at the 16-bit top, not white balanced. A
+    /// full-size frame is decoded on `backend`'s GPU when it takes it.
+    #[allow(clippy::too_many_arguments)]
     fn rgb(
         &self,
         index: u32,
@@ -403,12 +405,11 @@ impl Braw {
         reduction: Option<Reduction>,
         request: &DecodeRequest,
         (recorded, applied): (Orientation, Orientation),
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
     ) -> Result<RgbFrame> {
-        let frame = braw_rs::decode_frame_scaled(&sample, scale(reduction))?;
-        self.check_frame(index, &frame.header)?;
         let frame_meta = Self::frame_metadata(&sample)?;
         let mut metadata = self.camera_metadata(index, frame_meta.as_ref());
-        drop(sample);
         // reconstructed for the frame's analog gain and as-shot white balance
         let params = self.params(
             metadata
@@ -424,17 +425,89 @@ impl Braw {
                 .insert("decoder-reduction".into(), r.name().into());
             demosaic += &format!(" at {} size (1 pixel per {f}×{f} sensels)", r.name());
         }
-        let incomplete = frame.incomplete_tiles.len();
+        let developed = match reduction {
+            None => self.gpu_planes(index, &sample, &params, backend, route)?,
+            Some(_) => None,
+        };
+        let (rgb, size, incomplete) = match developed {
+            Some(gpu) => {
+                demosaic += " (GPU)";
+                (gpu.planes, self.size, gpu.skipped_tiles)
+            }
+            None => self.host_planes(index, &sample, reduction, &params)?,
+        };
+        drop(sample);
         if incomplete > 0 {
             metadata.warnings.push(format!(
                 "{incomplete} tiles of frame {index} were incomplete and decode as far as their data goes"
             ));
         }
+        RgbSensor {
+            size,
+            stride: size.width,
+            crop: Rect::full(size),
+            active: Rect::full(size),
+            black: params.black,
+            white: WHITE,
+            clipping: clipping(&params),
+            demosaic,
+        }
+        .frame_planes(rgb, request.normalize, recorded, applied, metadata)
+    }
+    /// The planes of full-size frame `index` from `backend`'s GPU, or None
+    /// when it does not take the frame.
+    fn gpu_planes(
+        &self,
+        index: u32,
+        sample: &[u8],
+        params: &CameraParams,
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
+    ) -> Result<Option<DecoderPlanes>> {
+        let header = picture_header(sample)?;
+        self.check_frame(index, &header)?;
+        let crop = self
+            .meta
+            .crop_rect(self.mode, Scale::Full)
+            .unwrap_or_else(|| {
+                let (width, height) = braw_rs::Frame::plane_sizes(&header, Scale::Full).luma;
+                braw_rs::reconstruct::Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                }
+            });
+        let Some(gpu) = backend.try_develop_braw(sample, params, crop, route)? else {
+            return Ok(None);
+        };
+        // The probe planned this size from the clip's.
+        ensure!(
+            (crop.width, crop.height) == (self.size.width, self.size.height)
+                && gpu.planes.iter().all(|p| p.len() == self.size.pixels()),
+            "frame {index} decodes to {}x{}, not the planned size",
+            crop.width,
+            crop.height
+        );
+        Ok(Some(gpu))
+    }
+    /// The planes of frame `index` decoded on the host at full size or at
+    /// `reduction`, their size and the count of incomplete tiles.
+    fn host_planes(
+        &self,
+        index: u32,
+        sample: &[u8],
+        reduction: Option<Reduction>,
+        params: &CameraParams,
+    ) -> Result<([Vec<f32>; 3], Size, usize)> {
+        let frame = braw_rs::decode_frame_scaled(sample, scale(reduction))?;
+        self.check_frame(index, &frame.header)?;
+        let incomplete = frame.incomplete_tiles.len();
         let crop = self
             .meta
             .crop_rect(self.mode, frame.scale)
             .unwrap_or_else(|| frame.rect());
-        let planes = reconstruct::interpolate(&frame, &params)?;
+        let planes = reconstruct::interpolate(&frame, params)?;
         drop(frame);
         let size = Size::new(crop.width, crop.height)?;
         // The probe planned this size from the clip's.
@@ -447,19 +520,8 @@ impl Braw {
         );
         let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; size.pixels()]);
         let [r, g, b] = &mut rgb;
-        reconstruct::convert_planar_into(&planes, &params, crop, [r, g, b])?;
-        drop(planes);
-        RgbSensor {
-            size,
-            stride: size.width,
-            crop: Rect::full(size),
-            active: Rect::full(size),
-            black: params.black,
-            white: WHITE,
-            clipping: clipping(&params),
-            demosaic,
-        }
-        .frame_planes(rgb, request.normalize, recorded, applied, metadata)
+        reconstruct::convert_planar_into(&planes, params, crop, [r, g, b])?;
+        Ok((rgb, size, incomplete))
     }
     /// The metadata of frame `index`, whose frame metadata is `frame`.
     fn camera_metadata(&self, index: u32, frame: Option<&FrameMetadata>) -> CameraMetadata {
@@ -628,8 +690,8 @@ impl Clip for Braw {
         &self,
         index: u32,
         request: DecodeRequest,
-        _backend: &dyn ComputeBackend,
-        _route: &mut Route,
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
     ) -> Result<Decoded> {
         let sample = self.read(index)?;
         // braw_rs does not read the track's display matrix.
@@ -639,8 +701,16 @@ impl Clip for Braw {
             Samples::Reduced(r) if self.reduced.contains(&r) => Some(r),
             _ => None,
         };
-        self.rgb(index, sample, reduction, &request, orientation)
-            .map(Decoded::Rgb)
+        self.rgb(
+            index,
+            sample,
+            reduction,
+            &request,
+            orientation,
+            backend,
+            route,
+        )
+        .map(Decoded::Rgb)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
         let prefix = read_prefix(&self.file, self.location(index)?)?;

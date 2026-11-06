@@ -684,3 +684,161 @@ fn dataset_wide_gamut_matches_braw_rs() {
     }
     assert!(!seen.is_empty(), "no camera braw_rs knows in the dataset");
 }
+
+/// A backend standing in for a GPU: it "develops" every full-size
+/// Blackmagic RAW frame with braw_rs on the host from exactly what the clip
+/// hands it, reporting `incomplete` tiles, or declines; it counts its calls.
+struct Planted {
+    develops: bool,
+    incomplete: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl Planted {
+    fn new(develops: bool, incomplete: usize) -> Self {
+        Self {
+            develops,
+            incomplete,
+            calls: Default::default(),
+        }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+impl vkraw_core::backend::ComputeBackend for Planted {
+    fn try_develop_braw(
+        &self,
+        sample: &[u8],
+        params: &braw_rs::reconstruct::CameraParams,
+        crop: braw_rs::reconstruct::Rect,
+        route: &mut vkraw_core::trace::Route,
+    ) -> anyhow::Result<Option<vkraw_core::backend::DecoderPlanes>> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !self.develops {
+            route.note = Some("declined".into());
+            return Ok(None);
+        }
+        route.ran_on_gpu();
+        let frame = braw_rs::decode_frame(sample)?;
+        let planes = braw_rs::reconstruct::interpolate(&frame, params)?;
+        let rgb = braw_rs::reconstruct::convert_planar(&planes, params, crop)?;
+        Ok(Some(vkraw_core::backend::DecoderPlanes {
+            planes: rgb.planes,
+            skipped_tiles: self.incomplete,
+        }))
+    }
+    fn name(&self) -> &'static str {
+        "planted"
+    }
+    fn supports(&self, _: &dyn vkraw_core::backend::DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+    ) -> anyhow::Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+        input: &vkraw_core::image::CfaImage<vkraw_core::image::Interpolation>,
+    ) -> anyhow::Result<vkraw_core::image::RgbImage<vkraw_core::image::Interpolation>> {
+        CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+fn decode_with(
+    path: &Path,
+    samples: Samples,
+    backend: &dyn vkraw_core::backend::ComputeBackend,
+) -> (RgbFrame, vkraw_core::trace::Route) {
+    let mut route = vkraw_core::trace::Route::default();
+    let decoded = source::decode_on(
+        &frame(path, 0),
+        request(samples, Normalize::Yes),
+        backend,
+        &mut route,
+    )
+    .unwrap();
+    match decoded {
+        Decoded::Rgb(rgb) => (rgb, route),
+        _ => panic!("a Blackmagic RAW frame is RGB"),
+    }
+}
+fn same_planes(a: &RgbFrame, b: &RgbFrame, what: &str) {
+    for (c, (a, b)) in a.rgb.planes().iter().zip(b.rgb.planes()).enumerate() {
+        assert!(
+            a.data()
+                .iter()
+                .zip(b.data())
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "{what}: channel {c} differs"
+        );
+    }
+}
+
+/// A full-size frame goes to the backend with the clip's parameters and
+/// crop, and its planes come out as the host's would, marked as the GPU's;
+/// a backend that declines leaves the frame to the host, and reduced
+/// decodes never ask it.
+#[test]
+fn full_size_frames_ask_the_backend() {
+    let Some(dir) = fixtures("full_size_frames_ask_the_backend") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    // classic, banded (2:1 anamorphic) and four-colour layouts
+    for name in ["pocket4k", "cc6k_c116", "ump12kolpf"] {
+        let f = fixture(name);
+        let path = temp.path().join(format!("{name}.braw"));
+        write_clip(&dir, &path, f, 1);
+        let (host, _) = decode_with(&path, Samples::DecoderRgb, &CpuBackend);
+
+        let gpu = Planted::new(true, 0);
+        let (developed, route) = decode_with(&path, Samples::DecoderRgb, &gpu);
+        assert_eq!(gpu.calls(), 1, "{name}");
+        assert_eq!(route.ran, vkraw_core::trace::Ran::Gpu, "{name}");
+        assert_eq!(developed.demosaic, format!("{} (GPU)", host.demosaic));
+        assert_eq!(developed.rgb.size(), host.rgb.size(), "{name}");
+        assert_eq!(developed.metadata.warnings, host.metadata.warnings);
+        same_planes(&developed, &host, name);
+
+        let declining = Planted::new(false, 0);
+        let (fallback, route) = decode_with(&path, Samples::DecoderRgb, &declining);
+        assert_eq!(declining.calls(), 1, "{name}");
+        assert_eq!(route.note.as_deref(), Some("declined"));
+        assert_eq!(fallback.demosaic, host.demosaic);
+        same_planes(&fallback, &host, name);
+    }
+    let f = fixture("pocket4k");
+    let path = temp.path().join("reduced.braw");
+    write_clip(&dir, &path, f, 1);
+    let gpu = Planted::new(true, 0);
+    let (reduced, _) = decode_with(&path, Samples::Reduced(Reduction::Half), &gpu);
+    assert_eq!(gpu.calls(), 0);
+    assert!(!reduced.demosaic.contains("GPU"), "{}", reduced.demosaic);
+}
+
+/// Incomplete tiles the GPU decode reports are warned about as on the host.
+#[test]
+fn gpu_incomplete_tiles_are_warned_about() {
+    let Some(dir) = fixtures("gpu_incomplete_tiles_are_warned_about") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("A001.braw");
+    write_clip(&dir, &path, fixture("pocket4k"), 1);
+    let (frame, _) = decode_with(&path, Samples::DecoderRgb, &Planted::new(true, 3));
+    assert!(
+        frame
+            .metadata
+            .warnings
+            .iter()
+            .any(|w| w.contains("3 tiles of frame 0 were incomplete")),
+        "{:?}",
+        frame.metadata.warnings
+    );
+}

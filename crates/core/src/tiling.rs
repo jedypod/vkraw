@@ -658,6 +658,16 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         self.inner
             .try_develop_prores_raw(packet, header, stage, route)
     }
+    /// Like the ProRes RAW develop: a whole frame admitted by the device.
+    fn try_develop_braw(
+        &self,
+        sample: &[u8],
+        params: &braw_rs::reconstruct::CameraParams,
+        crop: braw_rs::reconstruct::Rect,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::DecoderPlanes>> {
+        self.inner.try_develop_braw(sample, params, crop, route)
+    }
     fn try_develop_prores_raw_resident(
         &self,
         packet: &[u8],
