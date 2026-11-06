@@ -150,6 +150,28 @@ fn read_prefix(file: &File, (offset, size): (u64, usize)) -> Result<Vec<u8>> {
 fn picture_header(sample: &[u8]) -> Result<FrameHeader> {
     Ok(parse_header(split_sample(sample)?.picture)?)
 }
+/// The level every channel clips at, normalized, when the reconstruction
+/// clamps RGB codes at `code_max` before linearising them (the luma-guided
+/// and colour-ratio methods): the companding curve's value there. It is
+/// just under 1 for most sensors (65504.9 of 65535 on the Pocket 4K and
+/// Cinema Camera 6K) and well under it for others (0.78 on the URSA Mini
+/// Pro 4.6K). The linear methods convert linearised planes, where no single
+/// level was measured on clipped footage, so the estimate decides.
+fn clipping(params: &CameraParams) -> Option<[f32; 3]> {
+    match params.method {
+        ChromaMethod::LumaGuided | ChromaMethod::Ratio => {
+            let curve = &params.decompand;
+            let top = if curve.clamp > 0. {
+                curve.eval_clamped(params.code_max)
+            } else {
+                curve.eval(params.code_max)
+            };
+            let level = (top.min(WHITE) - params.black) / (WHITE - params.black);
+            (level > 0.).then_some([level; 3])
+        }
+        ChromaMethod::RatioLinear | ChromaMethod::Lattice => None,
+    }
+}
 /// The demosaic a frame's chroma method stands for, for the metadata.
 fn demosaic(method: ChromaMethod) -> String {
     let name = match method {
@@ -261,7 +283,7 @@ impl Braw {
             active: Rect::full(size),
             black: self.params.black,
             white: WHITE,
-            clipping: None,
+            clipping: clipping(&self.params),
             demosaic: demosaic(self.params.method),
         }
         .frame_planes(rgb, request.normalize, recorded, applied, metadata)

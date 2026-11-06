@@ -279,3 +279,35 @@ fn frames_decode_concurrently() {
         }
     });
 }
+
+/// On the methods that clamp codes before linearising, a blown highlight
+/// sits exactly at the clip level the frame reports, in every channel that
+/// clipped.
+#[test]
+fn clipped_highlights_sit_at_the_reported_level() {
+    let Some(dir) = fixtures("clipped_highlights_sit_at_the_reported_level") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    // A luma-guided Pocket 4K frame whose green and blue clipped, and a
+    // colour-ratio Cinema Camera 6K frame where all three did.
+    for (name, clipped) in [("hadefilms", [false, true, true]), ("cc6k_c013", [true; 3])] {
+        let path = temp.path().join(format!("{name}.braw"));
+        write_clip(&dir, &path, fixture(name), 1);
+        let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+        let level = decoded.clipping.expect("a clip level");
+        assert!(level[0] > 0.999 && level[0] < 1., "{name}: {level:?}");
+        for (c, plane) in decoded.rgb.planes().iter().enumerate() {
+            let max = plane.data().iter().copied().fold(f32::MIN, f32::max);
+            assert!(max <= level[c], "{name} channel {c}: {max} > {}", level[c]);
+            if clipped[c] {
+                assert_eq!(max, level[c], "{name} channel {c}");
+            }
+        }
+    }
+    // The four-colour lattice converts linear planes: no level is claimed.
+    let path = temp.path().join("lattice.braw");
+    write_clip(&dir, &path, fixture("ump_a001"), 1);
+    let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+    assert_eq!(decoded.clipping, None);
+}
