@@ -316,3 +316,67 @@ fn a_packet_beyond_the_gpu_memory_limit_develops_on_the_host() {
     assert_eq!(developed.metadata, host.metadata);
     assert_eq!(developed.warnings, host.warnings);
 }
+
+/// The first clip in `root` (or a directory in it) whose file name contains
+/// one of `names`, case-insensitively.
+fn dataset_clip(root: &Path, names: &[&str]) -> Option<std::path::PathBuf> {
+    let mut clips = Vec::new();
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            clips.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else {
+            clips.push(path);
+        }
+    }
+    clips.sort();
+    clips.into_iter().find(|p| {
+        source::supported(p)
+            && p.file_name().is_some_and(|f| {
+                let f = f.to_string_lossy().to_lowercase();
+                names.iter().any(|name| f.contains(name))
+            })
+    })
+}
+
+/// Real clips, when `VKRAW_PRORES_RAW_DATASET` names a directory of them:
+/// the first frame of the FX6, a7S III, iPhone (stored turned) and S5 clips
+/// developed whole on the GPU, half and f32, equals the host's develop of
+/// the host's decode bit for bit. Run it in release.
+#[test]
+fn dataset_packets_develop_as_the_host() {
+    let Some(root) = std::env::var_os("VKRAW_PRORES_RAW_DATASET") else {
+        return;
+    };
+    let Some(gpu) = gpu() else { return };
+    let options = decoder_options();
+    for names in [
+        &["fx6"][..],
+        &["a7s"],
+        &["iphone", "a001"],
+        &["s5", "prores_raw_test"],
+    ] {
+        let Some(path) = dataset_clip(root.as_ref(), names) else {
+            eprintln!("no clip named like {names:?} in the dataset; skipped");
+            continue;
+        };
+        let start = std::time::Instant::now();
+        let (frame, _) = decoder_rgb(&path, 0, &CpuBackend);
+        let host = develop_rgb(frame, &options, &CpuBackend).unwrap();
+        let host_time = start.elapsed();
+        for sample_type in [ExrSampleType::Half, ExrSampleType::Float] {
+            let start = std::time::Instant::now();
+            let developed = develop_packet(packet(&path, 0), &options, &gpu, sample_type).unwrap();
+            eprintln!(
+                "{}: host {host_time:.1?}, GPU {sample_type:?} {:.1?}",
+                path.display(),
+                start.elapsed()
+            );
+            let what = format!("{} {sample_type:?}", path.display());
+            let step = developed.trace.step("ProRes RAW develop").expect(&what);
+            assert_eq!(step.ran, Ran::Gpu, "{what}");
+            assert_eq!(first_difference(&developed, &host), None, "{what}");
+            assert_eq!(developed.warnings, host.warnings, "{what}");
+        }
+    }
+}
