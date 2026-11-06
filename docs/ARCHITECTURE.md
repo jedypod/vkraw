@@ -63,7 +63,7 @@ produces the same pixels in either.
 
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
-| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values. A clip can be asked for its decoder's RGB instead (decoder demosaic, full or reduced size); stages 3 to 8 then run as for a source stored demosaiced. A full-size ProRes RAW decoder demosaic is decoded and converted on the GPU when the backend takes it (`try_develop_prores_raw`) | CPU; full decoder demosaic GPU |
+| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values. A clip can be asked for its decoder's RGB instead (decoder demosaic, full or reduced size); stages 3 to 8 then run as for a source stored demosaiced. A full-size ProRes RAW decoder demosaic is decoded and converted on the GPU when the backend takes it (`try_develop_prores_raw`); an export that needs nothing of its RGB on the CPU defers it to the develop as a packet (`Decoded::Packet`), which runs stages 1 to 8 on the GPU in one submission (`try_develop_prores_raw_resident`) | CPU; full decoder demosaic GPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 3b | **Lateral CA measurement** *(off by default)* | Solves the radial shift of red and blue against green on the repaired mosaic; the solve is applied before reconstruction (4b) | CPU |
@@ -391,8 +391,35 @@ Design choices on the GPU side:
   its scratch fits the binding limits); while the frame does not fit the
   GPU memory limit the band halves, down to 64 rows, and a frame that still
   does not fit, or exceeds a device limit, is converted on the host. The
-  planes then develop on the host like any RGB source; keeping them on the
-  GPU for an RGB develop there is a later step.
+  planes then develop on the host like any RGB source.
+- **ProRes RAW frames developed whole on the GPU.** When the develop has
+  no CPU stage on the RGB (no CFA export, a highlight method that reads no
+  clip levels, no axial CA, lateral CA off or with a known solve) and the
+  backend says it develops such frames (`develops_prores_raw_resident`),
+  a batch frame's decode asks the clip for its packet
+  (`DecodeRequest::for_develop`, `resident`): `Decoded::Packet(PacketFrame)`
+  carries the packet, the checked header, the frame's geometry in output
+  orientation and its metadata, and decodes nothing. The develop
+  (`develop::develop_packet`) builds the colour step and the metadata as
+  the host RGB develop does (`rgb_color`, `rgb_metadata`) and passes the
+  packet to `try_develop_prores_raw_resident`. On the Vulkan backend that
+  records the decode and the conversion as above and, instead of copying
+  the planes, hands the crate's red, green and blue buffers to `read_rgb`,
+  the demosaic routes' tail: the lateral CA warp with the known solve (no
+  measurement, so no submission midway), the colour epilogue unfused (each
+  product and sum rounded as on the host, so the samples are the host's
+  exactly), the orientation (the half pack reads each output pixel's
+  source index) and binary16 rounding. One submission; only the output is
+  read back (6 B/px for half output, 12 for f32, which is turned on the host
+  after the copy). The lease declares the tail in place of the planes'
+  readback. The GPU warps planes as stored, so a turned frame with lateral
+  CA, a backend that declines the packet (memory or device limits), or an
+  auto backend's failure takes `PacketFrame::materialize`: the clip's own
+  decode (GPU readback or host), then `develop_rgb`, with exactly today's
+  result. Highlight reconstruction such as RHI (the default) needs the
+  planes on the CPU, so such frames keep the readback route. Previews keep
+  decoding to pixels, which their cache holds; the planner reserves a
+  packet frame's host route.
 - **Hot-pixel repair stays on the CPU in auto mode.** The next stage (clipping
   analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
   would cost more than it saves. With `--backend gpu` it runs on the device.
@@ -527,8 +554,11 @@ flowchart TD
   does not fail again on every frame.
 - One classification decides between these three for every GPU route
   (develop, transfer, demosaic, axial CA, highlight solve, ProRes RAW
-  decoder demosaic), by the error's type, never its message. A malformed
-  ProRes RAW frame is a frame error.
+  decoder demosaic and its whole-frame develop), by the error's type, never
+  its message. A malformed ProRes RAW frame is a frame error. When the
+  whole-frame develop of a ProRes RAW packet falls back, the packet is
+  decoded as the clip would decode it (on the GPU readback route while the
+  GPU is on) and developed on the CPU.
 - A frame error, such as a value too bright for half-float output, is reported
   on every route rather than retried.
 - A method with no GPU implementation (such as `half`) simply runs on the CPU.
@@ -539,7 +569,9 @@ flowchart TD
   falling back. `--backend cpu` never touches the GPU.
 - CPU and GPU outputs match closely but not bit-for-bit. Measured differences
   are around one part in a million of the pixel value, far below anything
-  visible.
+  visible. The ProRes RAW decoder demosaic is the exception: its GPU decode
+  and conversion, and its whole-frame develop without lateral CA, give the
+  CPU's output exactly.
 
 ### The processing trace
 
@@ -554,11 +586,14 @@ never kept on the shared backend, because frames overlap on the GPU.
 
 - The backend methods that may run on the GPU or fall back from it
   (`try_axial_ca_mosaic`, `solve_laplacian`, the `try_develop*` family,
-  `try_demosaic_with_transfer`, `demosaic_routed`, `try_develop_prores_raw`)
-  report where they ran in a `Route` out-parameter the caller passes,
-  starting from the CPU. The decode step carries the route of the clip's
-  decode (`source::decode_on`), so a ProRes RAW decoder demosaic shows as a
-  GPU decode. The
+  `try_demosaic_with_transfer`, `demosaic_routed`, `try_develop_prores_raw`,
+  `try_develop_prores_raw_resident`) report where they ran in a `Route`
+  out-parameter the caller passes, starting from the CPU. The decode step
+  carries the route of the clip's decode (`source::decode_on`), so a ProRes
+  RAW decoder demosaic shows as a GPU decode. A ProRes RAW packet's decode
+  step only reads the packet (CPU); its develop shows as one
+  `ProRes RAW develop` step, or, when it fell back, as a `ProRes RAW decode`
+  step carrying the declined attempt's note, followed by the host stages. The
   automatic backend's fallback puts its printed reason (out of memory,
   declined for this frame, GPU disabled) in the route's note; tiles after a
   whole frame ran out of memory say so too.

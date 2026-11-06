@@ -327,7 +327,16 @@ A clip whose decoder can demosaic (ProRes RAW) can be asked to:
 The frame then develops like any source stored demosaiced: hot pixel repair,
 the algorithm, the post-filter and the interpolation transfer are bypassed;
 highlight reconstruction (at the decoder's own clip levels), lateral and axial
-CA correction, white balance and the output gamut apply. A reduced decode is a
+CA correction, white balance and the output gamut apply. With `full` on the
+GPU and nothing left for the CPU to do on the RGB (`--highlight off`, no axial
+CA, and lateral CA off or with a solve already known: `--lateral-ca-model`, or
+a clip's shared solve once its first frame has measured it), an export
+develops the whole frame on the GPU in one go: decode, conversion, lateral CA,
+white balance, gamut, orientation and half-float rounding, reading back only
+the output, with the CPU path's values bit for bit (lateral CA within its
+usual GPU tolerance; a turned frame's lateral CA stays on the CPU). With
+highlight reconstruction on (the default), the planes come back for it and the
+stages after it run on the CPU. Previews decode as before. A reduced decode is a
 smaller source: the crop is divided with it and the output has the reduced
 size; reduced decodes and the mosaic always decode on the CPU. The EXR's
 `demosaic` metadata names where its RGB came from (with "(GPU)" when the GPU

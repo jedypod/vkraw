@@ -174,3 +174,26 @@ an idle thread. The CPU path keeps the pool busy with demosaic work, so a
 second encode there mostly competes for the same workers and the best run
 did not change. `mlri` gained most here, probably because its frames spend longest
 developing, so its encodes meet the most pool contention; they no longer queue behind one another.
+
+## ProRes RAW frames developed whole on the GPU (2026-11-05)
+
+With `--decoder-demosaic full --highlight off` on a GPU backend, a ProRes RAW
+frame is decoded, converted, coloured, oriented and rounded to half floats in
+one GPU submission, and only the output (6 bytes per pixel) is read back
+([ARCHITECTURE.md](ARCHITECTURE.md)); before, the three f32 planes (12 bytes
+per pixel) came back and the colour step ran on the CPU. Measured on 48-frame
+excerpts (`--compression piz --parallel 3 --backend gpu --trace -O`), RTX
+3060, 32 threads, on a machine heavily loaded by other work (load average
+14-47), two interleaved runs each (ranges are over the runs):
+
+| Clip | Decode + develop, before | After | CPU per frame, before | After | Wall per frame, before | After | Peak RSS, before | After |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| FX6 3872x2192 | 177-308 ms | 73-112 ms | 1552-2212 ms | 1041-1154 ms | 151-231 ms | 114-173 ms | 1.5 GiB | 1.0 GiB |
+| a7S III 4264x2408 | 246-358 ms | 97-119 ms | 2426-3580 ms | 1610-1746 ms | 200-286 ms | 145-174 ms | 1.8 GiB | 1.2 GiB |
+| iPhone 17 4224x3024 (turned) | 199-218 ms | 81-83 ms | 1910-1960 ms | 1236-1264 ms | 170-178 ms | 129-131 ms | 1.6 GiB | 1.0 GiB |
+| S5 5888x3312 | 400-463 ms | 166-173 ms | 3762-3835 ms | 2301-2464 ms | 307-358 ms | 235-245 ms | 2.4-2.7 GiB | 1.3 GiB |
+
+One FX6 run with the new route was an outlier (wall 284 ms, CPU 2606 ms per
+frame, its half copy delayed by encoders saturating the CPU); the table
+leaves it out. With RHI on (the default) the planes come back for it as
+before, and the same exports ran within the noise of the old build.
