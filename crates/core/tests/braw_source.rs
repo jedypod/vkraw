@@ -225,14 +225,13 @@ fn bad_clips_and_requests_fail_clearly() {
     // A camera braw_rs has no sensor parameters for cannot open.
     let unknown = temp.path().join("unknown.braw");
     let mut metadata = clip_metadata(pocket);
-    metadata[1].1 = Meta::Str("Blackmagic Pocket Cinema Camera 6K".into());
+    metadata[1].1 = Meta::Str("Test Camera 99K".into());
     write_movie(&unknown, std::slice::from_ref(&sample), (24, 1), &metadata);
     let Err(error) = source::open_clip(&unknown) else {
         panic!("a clip of an unknown camera opened");
     };
     assert!(
-        format!("{error:#}")
-            .contains("no sensor parameters for the camera \"Blackmagic Pocket Cinema Camera 6K\""),
+        format!("{error:#}").contains("no sensor parameters for the camera \"Test Camera 99K\""),
         "{error:#}"
     );
 
