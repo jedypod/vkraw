@@ -7,8 +7,12 @@ use braw::{Meta, clip_metadata, coded_size, fixture, fixtures, write_clip, write
 use braw_rs::fixtures::Fixture;
 use std::path::Path;
 use vkraw_core::{
+    backend::CpuBackend,
+    develop::{self, CfaMode, DevelopOptions},
+    encoding::ExrSettings,
     image::{OrientOptions, Orientation, Rect, Size},
     raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, RgbFrame, Samples},
+    scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
 
@@ -310,4 +314,79 @@ fn clipped_highlights_sit_at_the_reported_level() {
     write_clip(&dir, &path, fixture("ump_a001"), 1);
     let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
     assert_eq!(decoded.clipping, None);
+}
+
+/// Frames carry the camera's colour as DNG tags and as-shot gains from
+/// braw_rs's calibration, and develop, alone and through a batch.
+#[test]
+fn frames_carry_braw_rs_colour_and_develop() {
+    let Some(dir) = fixtures("frames_carry_braw_rs_colour_and_develop") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let f = fixture("pocket4k");
+    let path = temp.path().join("colour.braw");
+    let sample = write_clip(&dir, &path, f, 2);
+    let settings = braw_rs::PipelineSettings::from_frame_metadata(
+        &braw_rs::FrameMetadata::parse(&sample).unwrap().unwrap(),
+    );
+    let cc = braw_rs::color::calibration(f.camera_type, f.viewing_bmdgen as u8).unwrap();
+    let gains = braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint);
+    let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+    let m = &decoded.metadata;
+    assert_eq!(m.as_shot_gains, Some(gains));
+    let flat =
+        |rows: [[f32; 3]; 3]| -> Vec<f64> { rows.iter().flatten().map(|&v| v.into()).collect() };
+    assert_eq!(m.tags[&50721], flat(cc.color_matrix1));
+    assert_eq!(m.tags[&50722], flat(cc.color_matrix2));
+    assert!(m.tags.contains_key(&50778) && m.tags.contains_key(&50779));
+    assert!(m.tags.contains_key(&50964) && m.tags.contains_key(&50965));
+    assert_eq!(m.exif["braw/base-iso"], cc.base_iso.to_string());
+    assert!(m.exif.contains_key("braw/wb-gains"));
+    assert!(m.exif.contains_key("braw/baseline-exposure-ev"));
+
+    let options = DevelopOptions {
+        samples: Samples::DecoderRgb,
+        ..Default::default()
+    };
+    let developed = develop::develop_rgb(decoded, &options, &CpuBackend).unwrap();
+    assert_eq!(
+        developed.metadata["demosaic"],
+        "braw_rs luma-guided reconstruction"
+    );
+    assert_eq!(developed.metadata["highlight-clipping-source"], "decoder");
+    // A CFA export writes the RGB, saying so.
+    let raw = DevelopOptions {
+        cfa: Some(CfaMode::Raw),
+        ..Default::default()
+    };
+    let codes = rgb(&path, 0, Samples::Mosaic, Normalize::RawCodes);
+    let exported = develop::develop_rgb(codes, &raw, &CpuBackend).unwrap();
+    assert!(
+        exported.warnings[0].contains("instead of a CFA"),
+        "{:?}",
+        exported.warnings
+    );
+
+    let jobs: Vec<_> = (0..2)
+        .map(|i| Job {
+            input: frame(&path, i),
+            output: temp.path().join(format!("colour.{i:05}.exr")),
+        })
+        .collect();
+    let report = scheduling::run(
+        &jobs,
+        &DevelopOptions::default(),
+        &ExrSettings::default(),
+        &ScheduleOptions {
+            threads: 2,
+            ..Default::default()
+        },
+        &CpuBackend,
+    )
+    .unwrap();
+    for frame in &report.frames {
+        assert!(frame.result.is_ok(), "{:?}", frame.result);
+    }
+    assert!(jobs.iter().all(|j| j.output.is_file()));
 }

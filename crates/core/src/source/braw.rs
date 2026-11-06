@@ -7,16 +7,21 @@
 use super::{Clip, ClipSummary, Format, Layouts, read_at};
 use crate::{
     backend::{ComputeBackend, Route},
+    color::{
+        gamut::Gamut,
+        matrix::{D50, Matrix, bradford, inverse, multiply},
+    },
     image::{Orientation, Rect, Size},
     raw::{CameraMetadata, DecodeRequest, Decoded, RgbFrame, RgbSensor, ShotInfo},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use braw_rs::{
-    Camera, ClipMetadata, FrameMetadata, Mode, Scale,
+    Camera, ClipMetadata, FrameMetadata, Mode, PipelineSettings, Scale,
+    camera_color::CameraColor,
     header::{FrameHeader, HEADER_LEN, parse_header, split_sample},
     reconstruct::{self, CameraParams, ChromaMethod},
 };
-use std::{fs::File, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fs::File, path::Path, sync::Arc};
 
 /// Every Blackmagic sensor's samples top out at the 16-bit code range.
 const WHITE: f32 = 65535.;
@@ -51,9 +56,18 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         format!("braw_rs has no sensor parameters for the camera \"{camera_type}\"")
     })?;
     let generation = generation(&meta);
-    camera
+    let calibration = camera
         .calibration(generation)
         .with_context(|| format!("braw_rs has no colour calibration for \"{camera_type}\""))?;
+    let color_tags = color_tags(calibration)?;
+    let mut warnings = clip_warnings(&meta);
+    if calibration.generation != generation {
+        warnings.push(format!(
+            "braw_rs has no generation {generation} colour calibration for this camera; \
+             its generation {} calibration is used",
+            calibration.generation
+        ));
+    }
     let coded = (header.coded_width, header.coded_height);
     let crop = meta.crop_rect(header.mode, Scale::Full);
     let size = match crop {
@@ -81,10 +95,12 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
     Ok(Arc::new(Braw {
         file,
         samples,
-        warnings: clip_warnings(&meta),
+        warnings,
         meta,
         camera_type,
         params,
+        calibration,
+        color_tags,
         mode: header.mode,
         coded,
         size,
@@ -150,6 +166,56 @@ fn read_prefix(file: &File, (offset, size): (u64, usize)) -> Result<Vec<u8>> {
 fn picture_header(sample: &[u8]) -> Result<FrameHeader> {
     Ok(parse_header(split_sample(sample)?.picture)?)
 }
+/// The DNG illuminant code of a calibration temperature. Every braw_rs
+/// record uses one of these five; another is an error, not a guess.
+fn illuminant(kelvin: f32) -> Result<f64> {
+    Ok(match kelvin {
+        2856. => 17.,
+        3200. => 24.,
+        4000. => 14.,
+        5500. => 20.,
+        6500. => 21.,
+        _ => bail!("braw_rs calibrates at {kelvin} K, which has no DNG illuminant code"),
+    })
+}
+/// The DNG colour tags of a calibration: ColorMatrix1/2 (XYZ to camera),
+/// the illuminants, and ForwardMatrix1/2 made from braw_rs's forward
+/// matrices by [`forward_matrix`].
+fn color_tags(cc: &CameraColor) -> Result<BTreeMap<u16, Vec<f64>>> {
+    let flat = |m: Matrix| m.into_iter().flatten().collect::<Vec<f64>>();
+    let wide = Gamut::builtin("bmdwg5")?;
+    Ok(BTreeMap::from([
+        (50721, flat(widen(cc.color_matrix1))),
+        (50722, flat(widen(cc.color_matrix2))),
+        (50778, vec![illuminant(cc.cct1)?]),
+        (50779, vec![illuminant(cc.cct2)?]),
+        (50964, flat(forward_matrix(cc.forward_matrix1, &wide)?)),
+        (50965, flat(forward_matrix(cc.forward_matrix2, &wide)?)),
+    ]))
+}
+fn widen(m: [[f32; 3]; 3]) -> Matrix {
+    m.map(|row| row.map(f64::from))
+}
+/// A DNG ForwardMatrix (white-balanced camera RGB to XYZ, D50) from one of
+/// braw_rs's forward matrices `f` (to XYZ with the D65 white, not
+/// normalized), built so that vkraw's conversion to Blackmagic Wide Gamut
+/// gives what braw_rs's `camera_to_gamut` does: into the gamut, the third
+/// column of each row replaced by one minus the other two (so a neutral
+/// maps to equal values), then back to XYZ and adapted from the gamut's
+/// white to D50. A neutral therefore maps to D50, as DNG requires, and
+/// vkraw's XYZ (D50) to the gamut undoes the last two steps. The
+/// replacement is affine with weights summing to one, so blending two
+/// such matrices equals the matrix of the blend, as in braw_rs.
+fn forward_matrix(f: [[f32; 3]; 3], wide: &Gamut) -> Result<Matrix> {
+    let mut m = multiply(inverse(wide.rgb_to_xyz)?, widen(f));
+    for row in &mut m {
+        row[2] = 1. - row[0] - row[1];
+    }
+    Ok(multiply(
+        bradford(wide.white_point, D50)?,
+        multiply(wide.rgb_to_xyz, m),
+    ))
+}
 /// The level every channel clips at, normalized, when the reconstruction
 /// clamps RGB codes at `code_max` before linearising them (the luma-guided
 /// and colour-ratio methods): the companding curve's value there. It is
@@ -201,6 +267,10 @@ struct Braw {
     camera_type: String,
     /// Reconstruction parameters of the clip's sensor in its codec mode.
     params: CameraParams,
+    /// The colour calibration of the clip's camera and generation.
+    calibration: &'static CameraColor,
+    /// Its DNG colour tags.
+    color_tags: BTreeMap<u16, Vec<f64>>,
     /// The codec mode of the first frame, which every frame must share.
     mode: Mode,
     /// Coded picture width and height.
@@ -290,16 +360,29 @@ impl Braw {
     }
     /// The metadata of frame `index`, whose frame metadata is `frame`.
     fn camera_metadata(&self, index: u32, frame: Option<&FrameMetadata>) -> CameraMetadata {
+        let cc = self.calibration;
+        // braw_rs's defaults stand in for settings the frame lacks.
+        let settings = frame.map_or_else(
+            PipelineSettings::default,
+            PipelineSettings::from_frame_metadata,
+        );
+        // Resolve's as-shot gains: the smallest is the calibration's gain
+        // floor, where vkraw normalizes green to 1, a constant exposure
+        // factor; unity for cameras that record white-balanced data.
+        let gains = braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint);
         let mut metadata = CameraMetadata {
             make: make(&self.meta),
             model: self.camera_type.clone(),
+            as_shot_gains: Some(gains),
+            tags: self.color_tags.clone(),
             warnings: self.warnings.clone(),
             ..Default::default()
         };
         if frame.is_none() {
-            metadata
-                .warnings
-                .push(format!("frame {index} carries no frame metadata"));
+            metadata.warnings.push(format!(
+                "frame {index} carries no frame metadata; white balance {} K, tint {}, ISO {} assumed",
+                settings.kelvin, settings.tint, settings.iso
+            ));
         }
         let exif = &mut metadata.exif;
         let mut put = |key: &str, value: String| {
@@ -342,6 +425,18 @@ impl Braw {
         if let Some(g) = self.meta.analog_gain() {
             put("analog-gain", g.to_string());
         }
+        put(
+            "wb-gains",
+            format!("{:.6} {:.6} {:.6}", gains[0], gains[1], gains[2]),
+        );
+        put("base-iso", cc.base_iso.to_string());
+        put(
+            "baseline-exposure-ev",
+            format!(
+                "{:.4}",
+                baseline_exposure(cc, self.params.black, settings.iso)
+            ),
+        );
         if let Some(f) = frame {
             if let Some(v) = f.iso() {
                 put("iso", v.to_string());
@@ -372,6 +467,15 @@ impl Braw {
         }
         metadata
     }
+}
+/// Stops from vkraw's normalized values (black 0, the 16-bit top 1) to
+/// Resolve's scene-linear scale (18% grey at 0.18) at ISO `iso`, before
+/// the exposure setting: `(65535 − black) × linear_scale / 2 × ISO /
+/// base ISO`, braw_rs's `Pipeline::scale` over the code range. Recorded,
+/// not applied: vkraw stays sensor-referred, as for ProRes RAW's gain.
+fn baseline_exposure(cc: &CameraColor, black: f32, iso: u32) -> f64 {
+    let per_code = cc.linear_scale.map_or(1. / 6305.6, |s| f64::from(s) * 0.5);
+    (f64::from(WHITE - black) * per_code * f64::from(iso) / f64::from(cc.base_iso.max(1))).log2()
 }
 /// The camera's maker, as the clip records it.
 fn make(meta: &ClipMetadata) -> String {
@@ -466,6 +570,83 @@ impl Clip for Braw {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::camera::{WhiteBalance, compile_with_camera};
+
+    #[test]
+    fn calibration_temperatures_have_illuminant_codes() {
+        assert_eq!(illuminant(2856.).unwrap(), 17.);
+        assert_eq!(illuminant(6500.).unwrap(), 21.);
+        let error = illuminant(5000.).unwrap_err();
+        assert!(error.to_string().contains("5000 K"), "{error}");
+    }
+
+    /// For every calibration braw_rs has: the forward matrices map a
+    /// neutral to D50, and vkraw's conversion to Blackmagic Wide Gamut at a
+    /// temperature between the two illuminants is braw_rs's, to 2e-5: vkraw
+    /// reaches the blend temperature through the white's chromaticity.
+    #[test]
+    fn forward_matrices_reproduce_braw_rs_wide_gamut() {
+        let wide = Gamut::builtin("bmdwg5").unwrap();
+        let d50 = crate::color::matrix::xyz(D50).unwrap();
+        for cc in &braw_rs::camera_color::CAMERAS {
+            let tags = color_tags(cc).unwrap();
+            for tag in [50964, 50965] {
+                let m: Matrix =
+                    std::array::from_fn(|i| std::array::from_fn(|j| tags[&tag][3 * i + j]));
+                let white = crate::color::matrix::vector(m, [1.; 3]);
+                for (a, b) in white.iter().zip(d50) {
+                    assert!((a - b).abs() < 1e-12, "{}: {white:?}", cc.camera_type);
+                }
+            }
+            let metadata = CameraMetadata {
+                tags,
+                ..Default::default()
+            };
+            let (low, high) = (cc.cct1.min(cc.cct2), cc.cct1.max(cc.cct2));
+            for kelvin in [low, (low + high) / 2., high] {
+                let wb = WhiteBalance::Temperature {
+                    kelvin: kelvin.into(),
+                    tint: 0.,
+                };
+                let ours = compile_with_camera(&metadata, &wb, Some(&wide))
+                    .unwrap()
+                    .camera_to_output;
+                let theirs = braw_rs::color::camera_to_gamut(
+                    cc,
+                    kelvin,
+                    braw_rs::color::Gamut::BlackmagicWide,
+                );
+                for (a, b) in ours.iter().flatten().zip(theirs.iter().flatten()) {
+                    assert!(
+                        (a - b).abs() < 2e-5,
+                        "{} at {kelvin} K: {ours:?} != {theirs:?}",
+                        cc.camera_type
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn baseline_exposure_is_braw_rs_scale_over_the_code_range() {
+        let cc = braw_rs::color::calibration("Blackmagic Pocket Cinema Camera 4K", 5).unwrap();
+        let black = 512.;
+        for iso in [400, 1250] {
+            let pipeline = braw_rs::color::Pipeline::from_calibration(
+                cc,
+                f64::from(black),
+                5600,
+                0.,
+                iso,
+                0.,
+                braw_rs::color::Gamut::BlackmagicWide,
+                braw_rs::color::Transfer::Linear,
+                false,
+            );
+            let expected = ((65535. - f64::from(black)) * pipeline.scale).log2();
+            assert!((baseline_exposure(cc, black, iso) - expected).abs() < 1e-12);
+        }
+    }
 
     #[test]
     fn frame_rates_use_the_most_common_duration() {
