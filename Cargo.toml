@@ -34,7 +34,7 @@ oxideav-prores = { git = "https://github.com/jedypod/oxideav-prores", rev = "543
 proresraw_rs = { git = "https://github.com/jedypod/proresraw_rs", rev = "9ba3227f8e5f0649a064030a5ac6f2ecd01b6723" }
 # Private repository: fetched over SSH by the git CLI (.cargo/config.toml), so
 # a builder needs a key with read access to jedypod/braw_rs.
-braw_rs = { git = "ssh://git@github.com/jedypod/braw_rs.git", rev = "3b98d384e46d92cd699df6b4446a3c0eb3648d43" }
+braw_rs = { git = "ssh://git@github.com/jedypod/braw_rs.git", rev = "40bc092cb64f4e16d2fba24ce707bc3f055f7734" }
 
 [profile.dev.package."*"]
 opt-level = 3

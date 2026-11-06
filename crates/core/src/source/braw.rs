@@ -48,12 +48,13 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         .collect();
     let fps = frame_rate(clip.timescale(), &durations)?;
     let meta = clip.metadata().clone();
+    // the camera and its calibration variant (from the sample description)
+    let camera = Camera::from_clip(&clip);
     // braw_rs's clip owns a reader and is not shared between threads; the
     // frames are read by position from one file instead.
     drop(clip);
     let file = File::open(path)?;
     let header = picture_header(&read_prefix(&file, samples[0])?)?;
-    let camera = Camera::from_metadata(&meta);
     let camera_type = camera.camera_type().to_owned();
     let sensor = camera.sensor().with_context(|| {
         format!("braw_rs has no sensor parameters for the camera \"{camera_type}\"")
@@ -352,12 +353,22 @@ impl Braw {
         read_at(&self.file, offset, &mut sample)?;
         Ok(sample)
     }
-    /// Reconstruction parameters of the clip's frames developed with
-    /// white-balance gains `white_balance`: four-colour sensors fade their
-    /// shadows towards the white the gains make neutral, so braw_rs needs
-    /// the gains a frame is developed with.
-    fn params(&self, white_balance: [f64; 3]) -> CameraParams {
-        self.sensor.params(self.mode, white_balance)
+    /// Reconstruction parameters of a frame recorded at analog gain
+    /// `analog_gain` and developed with white-balance gains
+    /// `white_balance`: the gain selects the sensor's companding curve, and
+    /// four-colour sensors fade their shadows towards the white the gains
+    /// make neutral.
+    fn params(&self, white_balance: [f64; 3], analog_gain: f32) -> CameraParams {
+        self.sensor.params(self.mode, white_balance, analog_gain)
+    }
+    /// The analog gain frame `frame` was recorded at: its own, else the
+    /// clip's, else 1.
+    fn analog_gain(&self, frame: Option<&FrameMetadata>) -> f32 {
+        frame
+            .and_then(FrameMetadata::analog_gain)
+            .or_else(|| self.meta.analog_gain())
+            .filter(|g| g.is_finite() && *g > 0.)
+            .unwrap_or(1.)
     }
     /// The frame metadata of `sample`, or of its prefix.
     fn frame_metadata(sample: &[u8]) -> Result<Option<FrameMetadata>> {
@@ -395,13 +406,15 @@ impl Braw {
     ) -> Result<RgbFrame> {
         let frame = braw_rs::decode_frame_scaled(&sample, scale(reduction))?;
         self.check_frame(index, &frame.header)?;
-        let mut metadata = self.camera_metadata(index, Self::frame_metadata(&sample)?.as_ref());
+        let frame_meta = Self::frame_metadata(&sample)?;
+        let mut metadata = self.camera_metadata(index, frame_meta.as_ref());
         drop(sample);
-        // reconstructed for the frame's as-shot white balance
+        // reconstructed for the frame's analog gain and as-shot white balance
         let params = self.params(
             metadata
                 .as_shot_gains
                 .context("frame without as-shot white balance gains")?,
+            self.analog_gain(frame_meta.as_ref()),
         );
         let mut demosaic = demosaic(params.method);
         if let Some(r) = reduction {

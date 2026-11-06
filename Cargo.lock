@@ -652,7 +652,7 @@ dependencies = [
 [[package]]
 name = "braw_rs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/jedypod/braw_rs.git?rev=3b98d384e46d92cd699df6b4446a3c0eb3648d43#3b98d384e46d92cd699df6b4446a3c0eb3648d43"
+source = "git+ssh://git@github.com/jedypod/braw_rs.git?rev=40bc092cb64f4e16d2fba24ce707bc3f055f7734#40bc092cb64f4e16d2fba24ce707bc3f055f7734"
 dependencies = [
  "rayon",
 ]

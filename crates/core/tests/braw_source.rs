@@ -72,13 +72,23 @@ fn as_shot_gains(f: &Fixture, sample: &[u8]) -> [f64; 3] {
         .unwrap_or_default();
     braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint)
 }
+/// The analog gain fixture frame `sample` was recorded at.
+fn frame_gain(f: &Fixture, sample: &[u8]) -> f32 {
+    let meta = braw_rs::FrameMetadata::parse(sample).unwrap();
+    f.camera()
+        .analog_gain(meta.as_ref(), &braw_rs::ClipMetadata::default())
+}
 /// braw_rs's own reconstruction of `sample` at full size: interleaved RGB
 /// of the clip's crop, and the sensor's black level.
 fn reconstruction(f: &Fixture, sample: &[u8]) -> (Vec<f32>, f32) {
     let decoded = braw_rs::decode_frame(sample).unwrap();
     let params = f
         .camera()
-        .params(decoded.header.mode, as_shot_gains(f, sample))
+        .params(
+            decoded.header.mode,
+            as_shot_gains(f, sample),
+            frame_gain(f, sample),
+        )
         .unwrap();
     let crop = braw_rs::reconstruct::Rect {
         x: f.crop_origin[0] as usize,
@@ -470,7 +480,11 @@ fn reduced_decodes_follow_the_codec_layout() {
             let frame = braw_rs::decode_frame_scaled(&sample, scale).unwrap();
             let params = f
                 .camera()
-                .params(frame.header.mode, as_shot_gains(f, &sample))
+                .params(
+                    frame.header.mode,
+                    as_shot_gains(f, &sample),
+                    frame_gain(f, &sample),
+                )
                 .unwrap();
             let meta = braw_rs::ClipMetadata {
                 entries: vec![
@@ -524,7 +538,7 @@ fn dataset_clips_decode() {
     for path in clips {
         let name = path.display();
         let camera = match braw_rs::Clip::open(&path) {
-            Ok(clip) => braw_rs::Camera::from_metadata(clip.metadata()),
+            Ok(clip) => braw_rs::Camera::from_clip(&clip),
             Err(_) => {
                 assert!(source::open_clip(&path).is_err(), "{name}");
                 eprintln!("{name}: not a clip braw_rs reads");
@@ -583,7 +597,7 @@ fn dataset_wide_gamut_matches_braw_rs() {
             continue;
         };
         let meta = clip.metadata().clone();
-        let camera = braw_rs::Camera::from_metadata(&meta);
+        let camera = braw_rs::Camera::from_clip(&clip);
         let sample = clip.read_frame(0).unwrap();
         let decoded = braw_rs::decode_frame(&sample).unwrap();
         if camera.sensor().is_none() {
@@ -602,7 +616,9 @@ fn dataset_wide_gamut_matches_braw_rs() {
             .map(|m| braw_rs::PipelineSettings::from_frame_metadata(&m))
             .unwrap_or_default();
         let gains = braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint);
-        let params = camera.params(decoded.header.mode, gains).unwrap();
+        let frame_meta = braw_rs::FrameMetadata::parse(&sample).unwrap();
+        let gain = camera.analog_gain(frame_meta.as_ref(), &meta);
+        let params = camera.params(decoded.header.mode, gains, gain).unwrap();
         let crop = meta
             .crop_rect(decoded.header.mode, decoded.scale)
             .unwrap_or_else(|| decoded.rect());
