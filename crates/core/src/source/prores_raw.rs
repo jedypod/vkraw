@@ -4,6 +4,7 @@
 //! camera-to-XYZ (D65) matrix and a rendering gain.
 use super::{Clip, ClipSummary, Format, Layouts};
 use crate::{
+    backend::{ComputeBackend, Route},
     color::matrix::inverse,
     image::{BayerPattern, Orientation, Rect, Size},
     raw::{
@@ -19,6 +20,9 @@ use proresraw_rs::{
     parse_header,
 };
 use std::{fs::File, path::Path, sync::Arc};
+
+/// How the frames' full-resolution RGB is demosaiced, for the metadata.
+const DEMOSAIC: &str = "proresraw_rs Apple-compatible demosaic";
 
 pub(super) const FORMAT: Format = Format {
     extensions: &["mov"],
@@ -187,21 +191,38 @@ impl ProResRaw {
     /// Frame `index` through Apple's conversion up to demosaiced camera RGB:
     /// normalized to (v − black) / (white − black), every channel clipped at
     /// 1, no white balance or gain. The frame's quantizer drives its noise
-    /// model.
+    /// model. `backend` decodes and converts it on its GPU when it takes the
+    /// frame, with the same values; otherwise the host does.
     fn decoder_rgb(
         &self,
         index: u32,
         packet: Vec<u8>,
         (recorded, applied): (Orientation, Orientation),
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
     ) -> Result<RgbFrame> {
-        let frame = proresraw_rs::decode_frame(&packet)?;
-        let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
-        let params = DemosaicParams::new(&frame.header, frame.quantizer());
-        drop(packet);
-        let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; self.size.pixels()]);
-        let [r, g, b] = &mut planes;
-        develop_planar_into(&frame, &params, Stage::Demosaiced, [r, g, b]);
-        drop(frame);
+        let header = parse_header(&packet)?;
+        self.check_frame(index, &header)?;
+        let developed =
+            backend.try_develop_prores_raw(&packet, &header, Stage::Demosaiced, route)?;
+        let (planes, metadata, demosaic) = match developed {
+            Some(gpu) => {
+                let metadata = self.frame_metadata(index, &header, gpu.skipped_tiles)?;
+                (gpu.planes, metadata, DEMOSAIC.to_owned() + " (GPU)")
+            }
+            None => {
+                let frame = proresraw_rs::decode_frame(&packet)?;
+                let metadata =
+                    self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
+                let params = DemosaicParams::new(&frame.header, frame.quantizer());
+                drop(packet);
+                let mut planes: [Vec<f32>; 3] =
+                    std::array::from_fn(|_| vec![0.; self.size.pixels()]);
+                let [r, g, b] = &mut planes;
+                develop_planar_into(&frame, &params, Stage::Demosaiced, [r, g, b]);
+                (planes, metadata, DEMOSAIC.to_owned())
+            }
+        };
         RgbSensor {
             size: self.size,
             stride: self.size.width,
@@ -210,7 +231,7 @@ impl ProResRaw {
             black: 0.,
             white: 1.,
             clipping: Some([1.; 3]),
-            demosaic: "proresraw_rs Apple-compatible demosaic".into(),
+            demosaic,
         }
         .frame_planes(planes, Normalize::Yes, recorded, applied, metadata)
     }
@@ -275,6 +296,17 @@ impl ProResRaw {
         header: &FrameHeader,
         skipped: usize,
     ) -> Result<CameraMetadata> {
+        self.check_frame(index, header)?;
+        let mut metadata = self.camera_metadata(header, index)?;
+        if skipped > 0 {
+            metadata.warnings.push(format!(
+                "{skipped} tiles of frame {index} were invalid and decode as black"
+            ));
+        }
+        Ok(metadata)
+    }
+    /// Check frame `index`, whose header is `header`, matches the clip.
+    fn check_frame(&self, index: u32, header: &FrameHeader) -> Result<()> {
         let (width, height) = (usize::from(header.width), usize::from(header.height));
         ensure!(
             width == self.size.width && height == self.size.height,
@@ -286,13 +318,7 @@ impl ProResRaw {
             pattern(header) == self.pattern,
             "frame {index} has a different Bayer pattern from the clip"
         );
-        let mut metadata = self.camera_metadata(header, index)?;
-        if skipped > 0 {
-            metadata.warnings.push(format!(
-                "{skipped} tiles of frame {index} were invalid and decode as black"
-            ));
-        }
-        Ok(metadata)
+        Ok(())
     }
     fn camera_metadata(&self, header: &FrameHeader, index: u32) -> Result<CameraMetadata> {
         let mut metadata = CameraMetadata {
@@ -341,7 +367,13 @@ impl Clip for ProResRaw {
     fn summary(&self) -> &ClipSummary {
         &self.summary
     }
-    fn decode(&self, index: u32, request: DecodeRequest) -> Result<Decoded> {
+    fn decode(
+        &self,
+        index: u32,
+        request: DecodeRequest,
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
+    ) -> Result<Decoded> {
         let sample = self.sample(index)?;
         let mut packet = vec![0u8; sample.size as usize];
         mov::read_at(&self.file, sample.offset, &mut packet)?;
@@ -361,7 +393,7 @@ impl Clip for ProResRaw {
                 self.reduced(index, &packet, r, orientation)
             }
             // Full size, also for a reduction the frame is too small for.
-            _ => self.decoder_rgb(index, packet, orientation),
+            _ => self.decoder_rgb(index, packet, orientation, backend, route),
         }
         .map(Decoded::Rgb)
     }

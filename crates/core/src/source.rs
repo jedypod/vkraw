@@ -5,6 +5,7 @@ mod mlv;
 mod prores_raw;
 
 use crate::{
+    backend::{ComputeBackend, CpuBackend, Route},
     image::Size,
     raw::{self, DecodeRequest, Decoded, Layout, Probed, Reduction, Samples, ShotInfo},
 };
@@ -103,7 +104,15 @@ pub trait Clip: Send + Sync {
     fn summary(&self) -> &ClipSummary;
     /// Frame `index` as `request` asks, or in the layout the clip has when
     /// it cannot honour `request.samples`; [`ClipSummary::probed`] says which.
-    fn decode(&self, index: u32, request: DecodeRequest) -> Result<Decoded>;
+    /// A decoder that can run on a GPU asks `backend` and reports where it
+    /// ran in `route`.
+    fn decode(
+        &self,
+        index: u32,
+        request: DecodeRequest,
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
+    ) -> Result<Decoded>;
     fn shot_info(&self, index: u32) -> Result<ShotInfo>;
     /// Bytes read from storage to decode frame `index`.
     fn stored_bytes(&self, index: u32) -> Result<usize>;
@@ -226,13 +235,23 @@ fn clip_frame(source: &FrameSource, index: u32) -> Result<Arc<dyn Clip>> {
     Ok(clip)
 }
 
-/// Decode `source`; see [`raw::decode`]. A still ignores
-/// `request.samples`.
+/// Decode `source` on the host; see [`decode_on`].
 pub fn decode(source: &FrameSource, request: DecodeRequest) -> Result<Decoded> {
+    decode_on(source, request, &CpuBackend, &mut Route::default())
+}
+/// Decode `source`; see [`raw::decode`]. A still ignores
+/// `request.samples`. A clip whose decoder can run on a GPU asks `backend`
+/// (ProRes RAW's decoder demosaic) and reports where it ran in `route`.
+pub fn decode_on(
+    source: &FrameSource,
+    request: DecodeRequest,
+    backend: &dyn ComputeBackend,
+    route: &mut Route,
+) -> Result<Decoded> {
     match source.index {
         None => raw::decode(still(source)?, request.normalize, request.orient),
         Some(i) => clip_frame(source, i)?
-            .decode(i, request)
+            .decode(i, request, backend, route)
             .with_context(|| format!("decode {source}")),
     }
 }
@@ -286,7 +305,13 @@ mod tests {
         fn summary(&self) -> &ClipSummary {
             unimplemented!()
         }
-        fn decode(&self, _: u32, _: DecodeRequest) -> Result<Decoded> {
+        fn decode(
+            &self,
+            _: u32,
+            _: DecodeRequest,
+            _: &dyn ComputeBackend,
+            _: &mut Route,
+        ) -> Result<Decoded> {
             bail!("stub")
         }
         fn shot_info(&self, _: u32) -> Result<ShotInfo> {

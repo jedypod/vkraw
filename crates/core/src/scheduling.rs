@@ -1063,9 +1063,11 @@ fn decode_frame(
             (hit.frame, hit.resume)
         }
         None => {
+            let request = raw::DecodeRequest::for_options(options);
+            let mut route = crate::trace::Route::timed(options.gpu_timing);
             let mut frame =
-                pool.install(|| source::decode(input, raw::DecodeRequest::for_options(options)))?;
-            frame.trace_mut().cpu("decode", start.elapsed());
+                pool.install(|| source::decode_on(input, request, backend, &mut route))?;
+            frame.trace_mut().push("decode", route, start.elapsed());
             (frame, Resume::Frame)
         }
     };

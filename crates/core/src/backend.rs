@@ -293,6 +293,17 @@ impl Resident {
     }
 }
 
+/// A ProRes RAW frame decoded and converted by
+/// [`ComputeBackend::try_develop_prores_raw`].
+#[derive(Debug)]
+pub struct DecoderPlanes {
+    /// R, G and B, each row-major and tightly packed at the frame's size,
+    /// with the values of `proresraw_rs::develop_planar_into`.
+    pub planes: [Vec<f32>; 3],
+    /// Tiles the decode skipped for an invalid header.
+    pub skipped_tiles: usize,
+}
+
 /// Where a call ran: the methods that may run on a GPU, or fall back from
 /// it, report it in a [`Route`] the caller passes, starting from the CPU.
 pub use crate::trace::Route;
@@ -326,6 +337,21 @@ pub trait ComputeBackend: Send + Sync {
     /// nothing for it.
     fn axial_ca_bytes(&self, _: Size, _: &crate::axial_ca::Settings) -> Option<usize> {
         None
+    }
+    /// Decode a ProRes RAW `packet`, whose header is `header`, and run
+    /// Apple's conversion up to `stage` on this backend's GPU, with the
+    /// decode's quantizer driving the noise model as on the host; or None
+    /// when it takes no such frame, which the host then decodes and
+    /// converts. A GPU error is an error: falling back is the caller's
+    /// policy.
+    fn try_develop_prores_raw(
+        &self,
+        _packet: &[u8],
+        _header: &proresraw_rs::FrameHeader,
+        _stage: proresraw_rs::Stage,
+        _route: &mut Route,
+    ) -> Result<Option<DecoderPlanes>> {
+        Ok(None)
     }
     fn supports_transfer(
         &self,

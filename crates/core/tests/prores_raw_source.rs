@@ -584,6 +584,141 @@ fn decoder_rgb_develops_with_its_origin_in_the_metadata() {
     }
 }
 
+/// A backend standing in for a GPU: it "develops" every ProRes RAW frame
+/// into planes of a ramp, reporting `skipped` tiles, or declines it.
+struct Planted {
+    develops: bool,
+    skipped: usize,
+}
+impl vkraw_core::backend::ComputeBackend for Planted {
+    fn try_develop_prores_raw(
+        &self,
+        _: &[u8],
+        header: &proresraw_rs::FrameHeader,
+        stage: proresraw_rs::Stage,
+        route: &mut vkraw_core::trace::Route,
+    ) -> anyhow::Result<Option<vkraw_core::backend::DecoderPlanes>> {
+        assert_eq!(stage, proresraw_rs::Stage::Demosaiced);
+        if !self.develops {
+            route.note = Some("declined".into());
+            return Ok(None);
+        }
+        route.ran_on_gpu();
+        let n = usize::from(header.width) * usize::from(header.height);
+        Ok(Some(vkraw_core::backend::DecoderPlanes {
+            planes: std::array::from_fn(|c| (0..n).map(|i| (i * 3 + c) as f32 / 1e4).collect()),
+            skipped_tiles: self.skipped,
+        }))
+    }
+    fn name(&self) -> &'static str {
+        "planted"
+    }
+    fn supports(&self, _: &dyn vkraw_core::backend::DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+    ) -> anyhow::Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+        input: &vkraw_core::image::CfaImage<vkraw_core::image::Interpolation>,
+    ) -> anyhow::Result<vkraw_core::image::RgbImage<vkraw_core::image::Interpolation>> {
+        CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+/// The decoder demosaic asks the backend first: planes it returns become
+/// the frame, marked as the GPU's, with its skipped tiles warned about and
+/// the decode step traced where it ran; a backend that declines leaves the
+/// frame to the host, with the same result as the CPU backend's.
+#[test]
+fn the_decoder_demosaic_takes_a_backends_planes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gpu.mov");
+    write_clip(&path, &spec(), 2, (25, 1));
+    let size = Size::new(48, 32).unwrap();
+    let decode_on = |backend: &Planted, route: &mut vkraw_core::trace::Route| {
+        let request = request(Samples::DecoderRgb, OrientOptions::default());
+        match source::decode_on(&frame(&path, 0), request, backend, route).unwrap() {
+            Decoded::Rgb(rgb) => rgb,
+            Decoded::Cfa(_) => panic!("asked the decoder for RGB"),
+        }
+    };
+    let gpu = Planted {
+        develops: true,
+        skipped: 2,
+    };
+    let mut route = vkraw_core::trace::Route::default();
+    let planted = decode_on(&gpu, &mut route);
+    assert_eq!(route.ran, vkraw_core::trace::Ran::Gpu);
+    assert_eq!(
+        planted.demosaic,
+        "proresraw_rs Apple-compatible demosaic (GPU)"
+    );
+    assert_eq!(planted.rgb.size(), size);
+    for (c, plane) in planted.rgb.planes().iter().enumerate() {
+        for (i, v) in plane.data().iter().enumerate() {
+            assert_eq!(*v, (i * 3 + c) as f32 / 1e4);
+        }
+    }
+    assert_eq!(planted.metadata.exif["prores-raw/frame"], "0");
+    assert!(
+        planted
+            .metadata
+            .warnings
+            .iter()
+            .any(|w| w.contains("2 tiles of frame 0")),
+        "{:?}",
+        planted.metadata.warnings
+    );
+
+    let declined = Planted {
+        develops: false,
+        skipped: 0,
+    };
+    let mut route = vkraw_core::trace::Route::default();
+    let host = decode_on(&declined, &mut route);
+    assert_eq!(route.ran, vkraw_core::trace::Ran::Cpu);
+    assert_eq!(route.note.as_deref(), Some("declined"));
+    let cpu = rgb(&path, Samples::DecoderRgb);
+    assert_eq!(host.demosaic, cpu.demosaic);
+    for (h, c) in host.rgb.planes().iter().zip(cpu.rgb.planes()) {
+        assert_eq!(h.data(), c.data());
+    }
+    assert!(host.metadata.warnings.is_empty());
+
+    // A batch traces the decode where it ran.
+    let options = DevelopOptions {
+        samples: Samples::DecoderRgb,
+        ..Default::default()
+    };
+    for (backend, ran) in [
+        (&gpu, vkraw_core::trace::Ran::Gpu),
+        (&declined, vkraw_core::trace::Ran::Cpu),
+    ] {
+        let jobs = [Job {
+            input: frame(&path, 1),
+            output: dir.path().join(format!("{}.exr", ran.label())),
+        }];
+        let report = scheduling::run(
+            &jobs,
+            &options,
+            &ExrSettings::default(),
+            &ScheduleOptions::default(),
+            backend,
+        )
+        .unwrap();
+        let timings = report.frames[0].result.as_ref().unwrap();
+        let decode = timings.trace.step("decode").unwrap();
+        assert_eq!(decode.ran, ran);
+    }
+}
+
 /// Real clips, when `VKRAW_PRORES_RAW_DATASET` names a directory of them
 /// (one level of subdirectories is searched): every clip's first and last
 /// frames decode to the clip's size, with the header's levels.

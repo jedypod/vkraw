@@ -2,6 +2,7 @@
 //! `NAME.M00`..`NAME.M99`, uncompressed or LJ92 Bayer frames.
 use super::{Clip, ClipSummary, Format, Layouts};
 use crate::{
+    backend::{ComputeBackend, Route},
     image::{BayerPattern, CfaPattern, Orientation, Rect, Size},
     raw::{
         BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Sensor, ShotInfo,
@@ -125,7 +126,14 @@ impl Clip for LazyMlv {
     fn summary(&self) -> &ClipSummary {
         &self.summary
     }
-    fn decode(&self, index: u32, request: DecodeRequest) -> Result<Decoded> {
+    /// MLV frames decode on the host: the backend is not asked.
+    fn decode(
+        &self,
+        index: u32,
+        request: DecodeRequest,
+        _: &dyn ComputeBackend,
+        _: &mut Route,
+    ) -> Result<Decoded> {
         self.index()?.decode(index, request)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
