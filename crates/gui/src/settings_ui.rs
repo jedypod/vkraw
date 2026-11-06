@@ -200,7 +200,7 @@ impl SettingsView {
         };
         egui::TopBottomPanel::bottom("render-queue")
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 6)))
-            .show_inside(ui, |ui| app.render_queue_button(ui));
+            .show_inside(ui, |ui| app.render_buttons(ui));
         scroll_area(egui::ScrollArea::vertical())
             .id_salt("output-settings")
             .auto_shrink(false)

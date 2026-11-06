@@ -27,8 +27,7 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 ## Main window
 
 - **Toolbar**: Add files, Add folder, Add glob (a pattern as `vkraw` accepts
-  it), Detect image sequences, Retry failed, Cancel batch, and the queue
-  count. The menu saves and loads presets and sessions and shows diagnostics.
+  it), Detect image sequences and the queue count. The menu saves and loads presets and sessions and shows diagnostics.
 - **Queue** (left): imported folders are roots with nested folders; files
   added on their own appear under *Loose files*. Rows show status as an icon
   and text, the elapsed time, the destination and a details button.
@@ -38,8 +37,8 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 - **Output** (below the queue): the output folder, *Replace existing files*,
   the sequence name and start frame, a summary of the outputs to write, then
   the file format with its output gamut (EXR) or colorspace (ProRes), and
-  performance. **Render queue** is pinned at the bottom. Each row of the queue
-  shows its own destination.
+  performance. *Retry failed*, *Cancel batch* and **Render queue** are
+  pinned at the bottom. Each row of the queue shows its own destination.
 - **Status strip** (bottom): scanning, batch progress, elapsed time, the
   actual backend and processing memory. **Log** opens errors, warnings,
   per-frame timings and run summaries.
@@ -197,10 +196,11 @@ default.
 
 An output folder must be chosen before the first export; vkraw-gui never writes
 into the launch folder implicitly. **Render queue**, at the bottom of the
-output settings, exports everything. To export part of the queue, select more
-than one frame (or a folder or sequence) and choose **Render N selected
-frames** from a selected row's context menu: it exports the selected frames
-and every frame inside a selected folder, including rows hidden by filters.
+output settings, exports everything. To export part of the queue, select
+frames (or a folder or sequence) and hold **Shift**: the button becomes
+**Render selection (N)**. The same is in a selected row's context menu
+(**Render N selected frames**). Either exports the selected frames and every
+frame inside a selected folder, including rows hidden by filters.
 Every export goes to the output folder. The prospective outputs are computed in
 the background without creating anything and keep the command line's tree:
 each imported folder's name, then its relative path, with `.exr`, and sequence

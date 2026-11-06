@@ -584,23 +584,76 @@ impl VKrawApp {
         let frames = self.queue.ordered();
         self.submit(RunKind::Queue, frames);
     }
-    /// Export the selected frames, with every frame below a selected folder,
-    /// in queue order.
-    /// The output pane's main action: export every queued frame.
-    pub fn render_queue_button(&mut self, ui: &mut egui::Ui) {
+    /// The output pane's batch actions: retry and cancel, then the main
+    /// action, which exports every queued frame, or with Shift held only the
+    /// selection.
+    pub fn render_buttons(&mut self, ui: &mut egui::Ui) {
         let blocker = self.submit_blocker();
         let no_output = self.output_directory.is_none();
-        let tip = match (&blocker, no_output) {
-            (Some(b), _) => format!("Unavailable: {b}"),
-            (_, true) => "Choose an output folder first".into(),
-            _ => format!(
-                "Export all {} queued frames, including rows hidden by filters or collapsed folders. Right-click selected rows to render only those.",
-                self.queue.len()
-            ),
+        let can_submit = blocker.is_none() && !no_output;
+        let unavailable = match (&blocker, no_output) {
+            (Some(b), _) => Some(format!("Unavailable: {b}")),
+            (_, true) => Some("Choose an output folder first".to_owned()),
+            _ => None,
         };
-        let button = egui::Button::new(egui::RichText::new("▶ Render queue").strong());
+        ui.columns(2, |columns| {
+            let retry = self.queue.frames().filter(|f| retryable(&f.status)).count();
+            let width = columns[0].available_width();
+            if columns[0]
+                .add_enabled(
+                    can_submit && retry > 0,
+                    egui::Button::new(format!("↻ Retry failed ({retry})"))
+                        .min_size([width, 0.].into()),
+                )
+                .on_hover_text("Submit failed, cancelled and interrupted frames again")
+                .clicked()
+            {
+                self.retry();
+            }
+            let active = self.coordinator.export_active().is_some();
+            let cancelling = self.run.as_ref().is_some_and(|r| r.cancelling);
+            let label = if cancelling {
+                "⏹ Cancelling…"
+            } else {
+                "⏹ Cancel batch"
+            };
+            if columns[1]
+                .add_enabled(
+                    active && !cancelling,
+                    egui::Button::new(label).min_size([width, 0.].into()),
+                )
+                .on_hover_text(
+                    "Stop admitting frames; in-flight stages finish and completed outputs remain",
+                )
+                .clicked()
+            {
+                self.cancel_batch();
+            }
+        });
+        ui.add_space(4.);
+        let selection = ui.input(|i| i.modifiers.shift);
+        let (label, enabled, tip) = if selection {
+            let selected = self.queue_view.selected_count(&self.queue);
+            (
+                format!("▶ Render selection ({selected})"),
+                can_submit && selected > 0,
+                unavailable.unwrap_or_else(|| {
+                    "Export the selected frames, with every frame below a selected folder, in queue order".to_owned()
+                }),
+            )
+        } else {
+            (
+                "▶ Render queue".to_owned(),
+                can_submit,
+                unavailable.unwrap_or_else(|| format!(
+                    "Export all {} queued frames, including rows hidden by filters or collapsed folders. Hold Shift to render only the selected rows.",
+                    self.queue.len()
+                )),
+            )
+        };
+        let button = egui::Button::new(egui::RichText::new(label).strong());
         if ui
-            .add_enabled_ui(blocker.is_none() && !no_output, |ui| {
+            .add_enabled_ui(enabled, |ui| {
                 ui.add_sized([ui.available_width(), 28.], button)
             })
             .inner
@@ -608,9 +661,15 @@ impl VKrawApp {
             .on_disabled_hover_text(&tip)
             .clicked()
         {
-            self.process_queue();
+            if selection {
+                self.render_selection();
+            } else {
+                self.process_queue();
+            }
         }
     }
+    /// Export the selected frames, with every frame below a selected folder,
+    /// in queue order.
     pub fn render_selection(&mut self) {
         let frames = self.queue_view.selected_frames(&self.queue);
         self.submit(RunKind::Selection, frames);
@@ -1695,32 +1754,6 @@ impl VKrawApp {
                     .changed()
                 {
                     self.set_detect_sequences(detect);
-                }
-                ui.separator();
-                let blocker = self.submit_blocker();
-                let no_output = self.output_directory.is_none();
-                let retry = self.queue.frames().filter(|f| retryable(&f.status)).count();
-                if ui
-                    .add_enabled(
-                        blocker.is_none() && !no_output && retry > 0,
-                        egui::Button::new(format!("↻ Retry failed ({retry})")),
-                    )
-                    .on_hover_text("Submit failed, cancelled and interrupted frames again")
-                    .clicked()
-                {
-                    self.retry();
-                }
-                let active = self.coordinator.export_active().is_some();
-                let cancelling = self.run.as_ref().is_some_and(|r| r.cancelling);
-                if ui
-                    .add_enabled(
-                        active && !cancelling,
-                        egui::Button::new(if cancelling { "⏹ Cancelling…" } else { "⏹ Cancel batch" }),
-                    )
-                    .on_hover_text("Stop admitting frames; in-flight stages finish and completed outputs remain")
-                    .clicked()
-                {
-                    self.cancel_batch();
                 }
                 ui.separator();
                 ui.label(format!("{} frames queued", self.queue.len()));

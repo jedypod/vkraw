@@ -1468,6 +1468,38 @@ fn render_selection_includes_frames_inside_selected_folders() {
     assert_eq!(written, ["f0.exr", "f1.exr", "f3.exr", "f5.exr"]);
 }
 
+/// Holding Shift turns Render queue into Render selection.
+#[test]
+fn shift_turns_render_queue_into_render_selection() {
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 3);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root]);
+    until(&mut h, "import", |a| a.queue.len() == 3);
+    h.get_by_label("⊞ Expand all").click_accesskit();
+    h.step();
+    h.state_mut().queue_view.selected.clear();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "f0.dng")
+        .click();
+    h.step();
+    h.input_mut().modifiers = egui::Modifiers::SHIFT;
+    h.step();
+    assert!(h.query_by_label("▶ Render queue").is_none());
+    h.get_by_label("▶ Render selection (1)").click_accesskit();
+    until(&mut h, "selection", |a| {
+        a.coordinator.export_active().is_none()
+            && a.run.as_ref().is_some_and(|r| r.finished.is_some())
+    });
+    let run = h.state().run.as_ref().unwrap();
+    assert_eq!(run.kind, vkraw_app::coordinator::RunKind::Selection);
+    assert_eq!((run.submitted, run.succeeded), (1, 1));
+    h.input_mut().modifiers = egui::Modifiers::NONE;
+    h.step();
+    assert!(h.query_by_label("▶ Render queue").is_some());
+}
+
 /// Custom gamut lists accept command-line syntax and explain mistakes;
 /// hidden options are not shown; EXR settings are in the settings panel; only
 /// Alt+left-drag scrolls the settings panel.
