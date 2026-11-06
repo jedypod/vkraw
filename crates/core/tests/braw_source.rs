@@ -62,11 +62,24 @@ fn rgb(path: &Path, index: u32, samples: Samples, normalize: Normalize) -> RgbFr
         _ => panic!("a Blackmagic RAW frame is RGB"),
     }
 }
+/// The as-shot white-balance gains of fixture frame `sample`, which the
+/// shadow stage of four-colour sensors follows.
+fn as_shot_gains(f: &Fixture, sample: &[u8]) -> [f64; 3] {
+    let cc = f.camera().calibration(f.viewing_bmdgen as u8).unwrap();
+    let settings = braw_rs::FrameMetadata::parse(sample)
+        .unwrap()
+        .map(|m| braw_rs::PipelineSettings::from_frame_metadata(&m))
+        .unwrap_or_default();
+    braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint)
+}
 /// braw_rs's own reconstruction of `sample` at full size: interleaved RGB
 /// of the clip's crop, and the sensor's black level.
 fn reconstruction(f: &Fixture, sample: &[u8]) -> (Vec<f32>, f32) {
     let decoded = braw_rs::decode_frame(sample).unwrap();
-    let params = f.camera().params(decoded.header.mode).unwrap();
+    let params = f
+        .camera()
+        .params(decoded.header.mode, as_shot_gains(f, sample))
+        .unwrap();
     let crop = braw_rs::reconstruct::Rect {
         x: f.crop_origin[0] as usize,
         y: f.crop_origin[1] as usize,
@@ -455,7 +468,10 @@ fn reduced_decodes_follow_the_codec_layout() {
                 Eighth => braw_rs::Scale::Eighth,
             };
             let frame = braw_rs::decode_frame_scaled(&sample, scale).unwrap();
-            let params = f.camera().params(frame.header.mode).unwrap();
+            let params = f
+                .camera()
+                .params(frame.header.mode, as_shot_gains(f, &sample))
+                .unwrap();
             let meta = braw_rs::ClipMetadata {
                 entries: vec![
                     (
@@ -570,9 +586,9 @@ fn dataset_wide_gamut_matches_braw_rs() {
         let camera = braw_rs::Camera::from_metadata(&meta);
         let sample = clip.read_frame(0).unwrap();
         let decoded = braw_rs::decode_frame(&sample).unwrap();
-        let Some(params) = camera.params(decoded.header.mode) else {
+        if camera.sensor().is_none() {
             continue;
-        };
+        }
         if !seen.insert((
             camera.camera_type().to_owned(),
             format!("{:?}", decoded.header.mode),
@@ -585,6 +601,8 @@ fn dataset_wide_gamut_matches_braw_rs() {
             .unwrap()
             .map(|m| braw_rs::PipelineSettings::from_frame_metadata(&m))
             .unwrap_or_default();
+        let gains = braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint);
+        let params = camera.params(decoded.header.mode, gains).unwrap();
         let crop = meta
             .crop_rect(decoded.header.mode, decoded.scale)
             .unwrap_or_else(|| decoded.rect());

@@ -19,6 +19,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use braw_rs::{
     Camera, ClipMetadata, FrameMetadata, Mode, PipelineSettings, Scale,
+    camera::SensorParams,
     camera_color::CameraColor,
     header::{FrameHeader, HEADER_LEN, parse_header, split_sample},
     reconstruct::{self, CameraParams, ChromaMethod},
@@ -54,7 +55,7 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
     let header = picture_header(&read_prefix(&file, samples[0])?)?;
     let camera = Camera::from_metadata(&meta);
     let camera_type = camera.camera_type().to_owned();
-    let params = camera.params(header.mode).with_context(|| {
+    let sensor = camera.sensor().with_context(|| {
         format!("braw_rs has no sensor parameters for the camera \"{camera_type}\"")
     })?;
     let generation = generation(&meta);
@@ -101,7 +102,7 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         warnings,
         meta,
         camera_type,
-        params,
+        sensor,
         calibration,
         color_tags,
         mode: header.mode,
@@ -321,8 +322,9 @@ struct Braw {
     warnings: Vec<String>,
     meta: ClipMetadata,
     camera_type: String,
-    /// Reconstruction parameters of the clip's sensor in its codec mode.
-    params: CameraParams,
+    /// The clip's sensor; [`Braw::params`] gives a frame's reconstruction
+    /// parameters.
+    sensor: &'static SensorParams,
     /// The colour calibration of the clip's camera and generation.
     calibration: &'static CameraColor,
     /// Its DNG colour tags.
@@ -349,6 +351,13 @@ impl Braw {
         let mut sample = vec![0u8; size];
         read_at(&self.file, offset, &mut sample)?;
         Ok(sample)
+    }
+    /// Reconstruction parameters of the clip's frames developed with
+    /// white-balance gains `white_balance`: four-colour sensors fade their
+    /// shadows towards the white the gains make neutral, so braw_rs needs
+    /// the gains a frame is developed with.
+    fn params(&self, white_balance: [f64; 3]) -> CameraParams {
+        self.sensor.params(self.mode, white_balance)
     }
     /// The frame metadata of `sample`, or of its prefix.
     fn frame_metadata(sample: &[u8]) -> Result<Option<FrameMetadata>> {
@@ -388,7 +397,13 @@ impl Braw {
         self.check_frame(index, &frame.header)?;
         let mut metadata = self.camera_metadata(index, Self::frame_metadata(&sample)?.as_ref());
         drop(sample);
-        let mut demosaic = demosaic(self.params.method);
+        // reconstructed for the frame's as-shot white balance
+        let params = self.params(
+            metadata
+                .as_shot_gains
+                .context("frame without as-shot white balance gains")?,
+        );
+        let mut demosaic = demosaic(params.method);
         if let Some(r) = reduction {
             let f = r.factor();
             metadata
@@ -406,7 +421,7 @@ impl Braw {
             .meta
             .crop_rect(self.mode, frame.scale)
             .unwrap_or_else(|| frame.rect());
-        let planes = reconstruct::interpolate(&frame, &self.params)?;
+        let planes = reconstruct::interpolate(&frame, &params)?;
         drop(frame);
         let size = Size::new(crop.width, crop.height)?;
         // The probe planned this size from the clip's.
@@ -419,16 +434,16 @@ impl Braw {
         );
         let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; size.pixels()]);
         let [r, g, b] = &mut rgb;
-        reconstruct::convert_planar_into(&planes, &self.params, crop, [r, g, b])?;
+        reconstruct::convert_planar_into(&planes, &params, crop, [r, g, b])?;
         drop(planes);
         RgbSensor {
             size,
             stride: size.width,
             crop: Rect::full(size),
             active: Rect::full(size),
-            black: self.params.black,
+            black: params.black,
             white: WHITE,
-            clipping: clipping(&self.params),
+            clipping: clipping(&params),
             demosaic,
         }
         .frame_planes(rgb, request.normalize, recorded, applied, metadata)
@@ -474,7 +489,7 @@ impl Braw {
             format!("{}/{}", self.summary.fps.0, self.summary.fps.1),
         );
         put("mode", mode_name(self.mode).into());
-        put("chroma-method", demosaic(self.params.method));
+        put("chroma-method", demosaic(self.sensor.method(self.mode)));
         put("coded-size", format!("{}x{}", self.coded.0, self.coded.1));
         if let Some([x, y]) = self.meta.crop_origin() {
             put("crop-origin", format!("{x},{y}"));
@@ -513,7 +528,7 @@ impl Braw {
             "baseline-exposure-ev",
             format!(
                 "{:.4}",
-                baseline_exposure(cc, self.params.black, settings.iso)
+                baseline_exposure(cc, self.sensor.black, settings.iso)
             ),
         );
         if let Some(f) = frame {
