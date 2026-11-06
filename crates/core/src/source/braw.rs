@@ -12,7 +12,9 @@ use crate::{
         matrix::{D50, Matrix, bradford, inverse, multiply},
     },
     image::{Orientation, Rect, Size},
-    raw::{CameraMetadata, DecodeRequest, Decoded, RgbFrame, RgbSensor, ShotInfo},
+    raw::{
+        CameraMetadata, DecodeRequest, Decoded, Reduction, RgbFrame, RgbSensor, Samples, ShotInfo,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use braw_rs::{
@@ -86,11 +88,12 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         }
         None => Size::new(coded.0 as usize, coded.1 as usize)?,
     };
+    let reduced = reductions(header.mode, size);
     let summary = ClipSummary {
         frames: u32::try_from(frames).context("too many frames")?,
         fps,
         size,
-        layouts: Layouts::Rgb { reduced: &[] },
+        layouts: Layouts::Rgb { reduced },
     };
     Ok(Arc::new(Braw {
         file,
@@ -104,8 +107,35 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         mode: header.mode,
         coded,
         size,
+        reduced,
         summary,
     }))
+}
+/// The reductions braw_rs decodes a picture of codec `mode` and delivered
+/// `size` at, straight from the coefficients, that are what vkraw's
+/// reductions say and leave a picture: half, quarter and eighth in the
+/// classic layout; half and quarter in the banded and four-colour layouts,
+/// whose smallest decode is the quarter; none in the large-block layout,
+/// whose decodes are 2/3, 1/3 and 1/6 of the size.
+fn reductions(mode: Mode, size: Size) -> &'static [Reduction] {
+    let offered = match mode {
+        Mode::Classic => &Reduction::ALL[..],
+        Mode::Banded | Mode::FourColor => &Reduction::ALL[..2],
+        Mode::Large => &[],
+    };
+    // Ordered by factor, so those that leave a picture come first.
+    &offered[..offered
+        .iter()
+        .take_while(|r| r.size(size).is_some())
+        .count()]
+}
+fn scale(reduction: Option<Reduction>) -> Scale {
+    match reduction {
+        None => Scale::Full,
+        Some(Reduction::Half) => Scale::Half,
+        Some(Reduction::Quarter) => Scale::Quarter,
+        Some(Reduction::Eighth) => Scale::Eighth,
+    }
 }
 /// Frames per second: the timescale over the most common sample duration,
 /// reduced.
@@ -277,6 +307,8 @@ struct Braw {
     coded: (u32, u32),
     /// Delivered size: the crop, or the coded picture without one.
     size: Size,
+    /// The reductions the frames decode at.
+    reduced: &'static [Reduction],
     summary: ClipSummary,
 }
 impl Braw {
@@ -315,20 +347,29 @@ impl Braw {
         );
         Ok(())
     }
-    /// Frame `index` reconstructed by braw_rs at full size: linear camera
-    /// RGB of the crop, black at the sensor's black level, clamped at the
-    /// 16-bit top, not white balanced.
+    /// Frame `index` reconstructed by braw_rs at full size or decoded at
+    /// `reduction`: linear camera RGB of the crop, black at the sensor's
+    /// black level, clamped at the 16-bit top, not white balanced.
     fn rgb(
         &self,
         index: u32,
         sample: Vec<u8>,
+        reduction: Option<Reduction>,
         request: &DecodeRequest,
         (recorded, applied): (Orientation, Orientation),
     ) -> Result<RgbFrame> {
-        let frame = braw_rs::decode_frame(&sample)?;
+        let frame = braw_rs::decode_frame_scaled(&sample, scale(reduction))?;
         self.check_frame(index, &frame.header)?;
         let mut metadata = self.camera_metadata(index, Self::frame_metadata(&sample)?.as_ref());
         drop(sample);
+        let mut demosaic = demosaic(self.params.method);
+        if let Some(r) = reduction {
+            let f = r.factor();
+            metadata
+                .exif
+                .insert("decoder-reduction".into(), r.name().into());
+            demosaic += &format!(" at {} size (1 pixel per {f}×{f} sensels)", r.name());
+        }
         let incomplete = frame.incomplete_tiles.len();
         if incomplete > 0 {
             metadata.warnings.push(format!(
@@ -342,6 +383,14 @@ impl Braw {
         let planes = reconstruct::interpolate(&frame, &self.params)?;
         drop(frame);
         let size = Size::new(crop.width, crop.height)?;
+        // The probe planned this size from the clip's.
+        let planned = reduction.map_or(Some(self.size), |r| r.size(self.size));
+        ensure!(
+            planned == Some(size),
+            "frame {index} decodes to {}x{}, not the planned size",
+            size.width,
+            size.height
+        );
         let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; size.pixels()]);
         let [r, g, b] = &mut rgb;
         reconstruct::convert_planar_into(&planes, &self.params, crop, [r, g, b])?;
@@ -354,7 +403,7 @@ impl Braw {
             black: self.params.black,
             white: WHITE,
             clipping: clipping(&self.params),
-            demosaic: demosaic(self.params.method),
+            demosaic,
         }
         .frame_planes(rgb, request.normalize, recorded, applied, metadata)
     }
@@ -528,7 +577,11 @@ impl Clip for Braw {
         // braw_rs does not read the track's display matrix.
         let recorded = Orientation::IDENTITY;
         let orientation = (recorded, request.orient.resolve(recorded));
-        self.rgb(index, sample, &request, orientation)
+        let reduction = match request.samples {
+            Samples::Reduced(r) if self.reduced.contains(&r) => Some(r),
+            _ => None,
+        };
+        self.rgb(index, sample, reduction, &request, orientation)
             .map(Decoded::Rgb)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {

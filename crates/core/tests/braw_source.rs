@@ -11,9 +11,9 @@ use vkraw_core::{
     develop::{self, CfaMode, DevelopOptions},
     encoding::ExrSettings,
     image::{OrientOptions, Orientation, Rect, Size},
-    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, RgbFrame, Samples},
+    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, Reduction, RgbFrame, Samples},
     scheduling::{self, Job, ScheduleOptions},
-    source::{self, FrameSource},
+    source::{self, FrameSource, Layouts},
 };
 
 /// The movies the tests build are ones braw_rs reads: the `brxq` track, the
@@ -389,4 +389,75 @@ fn frames_carry_braw_rs_colour_and_develop() {
         assert!(frame.result.is_ok(), "{:?}", frame.result);
     }
     assert!(jobs.iter().all(|j| j.output.is_file()));
+}
+
+/// Reduced decodes come straight from braw_rs's scaled decode, at the
+/// sizes the probe plans, where the codec layout offers them.
+#[test]
+fn reduced_decodes_follow_the_codec_layout() {
+    let Some(dir) = fixtures("reduced_decodes_follow_the_codec_layout") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    use Reduction::{Eighth, Half, Quarter};
+    for (name, offered) in [
+        ("pocket4k", &[Half, Quarter, Eighth][..]),
+        ("cc6k_c116", &[Half, Quarter][..]),
+        ("ump_a001", &[Half, Quarter][..]),
+        ("ump12k_beach", &[][..]),
+    ] {
+        let f = fixture(name);
+        let path = temp.path().join(format!("{name}.braw"));
+        let sample = write_clip(&dir, &path, f, 1);
+        let clip = source::open_clip(&path).unwrap();
+        let size = clip.summary().size;
+        assert_eq!(
+            clip.summary().layouts,
+            Layouts::Rgb { reduced: offered },
+            "{name}"
+        );
+        for r in Reduction::ALL {
+            let probed = source::probe(&frame(&path, 0), Samples::Reduced(r))
+                .unwrap()
+                .unwrap();
+            if !offered.contains(&r) {
+                // A reduction the layout lacks gives full-size RGB.
+                assert_eq!(probed.size, size, "{name} {}", r.name());
+                continue;
+            }
+            assert_eq!(probed.size, r.size(size).unwrap(), "{name} {}", r.name());
+            // Decoding big frames in full is slow unoptimized: the coarsest
+            // reduction of each layout is enough.
+            if r != *offered.last().unwrap() {
+                continue;
+            }
+            let decoded = rgb(&path, 0, Samples::Reduced(r), Normalize::RawCodes);
+            assert_eq!(decoded.rgb.size(), probed.size, "{name} {}", r.name());
+            assert_eq!(decoded.metadata.exif["decoder-reduction"], r.name());
+            assert!(decoded.demosaic.ends_with(&format!(
+                "at {} size (1 pixel per {f}×{f} sensels)",
+                r.name(),
+                f = r.factor()
+            )));
+            let scale = match r {
+                Half => braw_rs::Scale::Half,
+                Quarter => braw_rs::Scale::Quarter,
+                Eighth => braw_rs::Scale::Eighth,
+            };
+            let frame = braw_rs::decode_frame_scaled(&sample, scale).unwrap();
+            let params = f.camera().params(frame.header.mode).unwrap();
+            let meta = braw_rs::ClipMetadata {
+                entries: vec![
+                    (
+                        "crop_origin".into(),
+                        braw_rs::MetaValue::Point(f.crop_origin),
+                    ),
+                    ("crop_size".into(), braw_rs::MetaValue::Point(f.crop_size)),
+                ],
+            };
+            let crop = meta.crop_rect(frame.header.mode, frame.scale).unwrap();
+            let expected = braw_rs::reconstruct_rgb(&frame, &params, crop).unwrap();
+            assert_planes(&decoded, &expected.data, |v| v / 65535.);
+        }
+    }
 }
