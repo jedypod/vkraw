@@ -215,3 +215,42 @@ frame is unchanged. Each frame's own develop step takes longer (FX6 66-71 ->
 bandwidth with the other lane, but two run at once. A first round at load
 13-69, with output copies slowed from about 30 ms to 100-200 ms by a
 saturated CPU, was inconclusive and is left out.
+
+## Blackmagic RAW decodes on the CPU (2026-11-06)
+
+A Blackmagic RAW frame is decoded by braw_rs (entropy decode and inverse
+transform), interpolated to three f32 planes of the coded picture,
+converted into three planes of the clip's crop, and normalized by vkraw's
+RGB seam; all of it runs on the CPU, braw_rs's tiles and rows on the shared
+pool. Single-frame decodes through `source::decode`, medians of 12 frames
+(frames 1 to 12, each decoded alone), release build, 32 threads, load
+average 11-16; full decodes over two runs (ranges are over the runs), reduced
+ones from the second:
+
+| Clip (codec layout) | Full | Half | Quarter |
+|---|---:|---:|---:|
+| Pocket Cinema Camera 4K 4096x2160 (classic) | 96-105 ms | 33 ms | 19 ms |
+| Cinema Camera 6K 6048x4032 (banded) | 292-312 ms | 134 ms | 30 ms |
+| URSA Mini Pro 12K 7680x4320 (four-colour) | 441-448 ms | 126 ms | 40 ms |
+| URSA Cine 17K 65 11680x5360 (four-colour) | 776-791 ms | 194 ms | 55 ms |
+| URSA Cine 12K LF 12288x8040 (large-block) | 1209-1246 ms | (none) | (none) |
+
+The large-block layout has no reductions vkraw can name (its reduced decodes
+are 2/3, 1/3 and 1/6 of the size), so its frames always decode in full. Of a
+full decode, braw_rs's own stages take (medians of 8): Pocket 4K 20 ms decode,
+32 ms interpolation, 13 ms conversion; URSA Mini Pro 12K 67-76, 176-177 and
+51-52 ms; URSA Cine 12K LF 284-285, 421-447 and 144-160 ms. The rest is
+reading the sample, allocating the output planes, freeing braw_rs's
+interpolated planes (about 210 ms for the 12K LF's 1.2 GB) and the seam's
+in-place normalization and finite check.
+
+Before two seam changes (normalizing unturned planes in place instead of
+copying them, and checking for non-finite samples in parallel), the same
+full decodes took 136-142, 415, 606-610, 1103-1108 and 1628-1674 ms; ProRes
+RAW's decoder RGB shares the finite check.
+
+braw_rs's `gpu` feature (same wgpu as the Vulkan backend) runs the inverse
+transform, reconstruction and colour on a GPU; its README reports a 12K
+large-block frame's transform, reconstruction and colour at 277, 140 and
+114 ms against 698, 835 and 203 ms on its host. A GPU route would also keep
+the 1.2 GB of interpolated planes off the host. It is a later plan.
