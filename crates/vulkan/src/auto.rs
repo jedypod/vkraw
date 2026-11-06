@@ -236,6 +236,33 @@ impl ComputeBackend for AutoBackend {
         }
         Ok(None)
     }
+    /// As the axial CA pass: an unavailable or failing GPU leaves the frame
+    /// to the host's decoder.
+    fn try_develop_prores_raw(
+        &self,
+        packet: &[u8],
+        header: &proresraw_rs::FrameHeader,
+        stage: proresraw_rs::Stage,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.gpu_develop_prores_raw(packet, header, stage, route) {
+                Ok(planes) => {
+                    if planes.is_some() {
+                        self.succeeded();
+                        route.ran_on_gpu();
+                    }
+                    return Ok(planes);
+                }
+                Err(error) => route.note = Some(self.fall_back("ProRes RAW develop", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
     fn axial_ca_bytes(
         &self,
         size: Size,

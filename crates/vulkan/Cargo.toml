@@ -13,5 +13,10 @@ pollster = "=0.4.0"
 bytemuck = "=1.25.2"
 nvml-wrapper.workspace = true
 rayon.workspace = true
+# The GPU decode and raw conversion; the host decoder comes through core.
+proresraw_rs = { workspace = true, features = ["gpu"] }
 [lints]
 workspace = true
+[dev-dependencies]
+proresraw_rs = { workspace = true, features = ["gpu", "testgen"] }
+tempfile.workspace = true
