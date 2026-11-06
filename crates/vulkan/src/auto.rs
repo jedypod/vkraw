@@ -310,6 +310,19 @@ impl ComputeBackend for AutoBackend {
     fn develops_prores_raw_resident(&self) -> bool {
         self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)
     }
+    fn prores_raw_resident_lanes(
+        &self,
+        header: &proresraw_rs::FrameHeader,
+        packet_len: usize,
+        lateral: bool,
+    ) -> usize {
+        match &self.gpu {
+            Some(gpu) if !self.disabled.load(Ordering::Relaxed) => {
+                gpu.gpu_prores_raw_resident_lanes(header, packet_len, lateral)
+            }
+            _ => 1,
+        }
+    }
     fn axial_ca_bytes(
         &self,
         size: Size,

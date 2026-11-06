@@ -681,6 +681,15 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn develops_prores_raw_resident(&self) -> bool {
         self.inner.develops_prores_raw_resident()
     }
+    fn prores_raw_resident_lanes(
+        &self,
+        header: &proresraw_rs::FrameHeader,
+        packet_len: usize,
+        lateral: bool,
+    ) -> usize {
+        self.inner
+            .prores_raw_resident_lanes(header, packet_len, lateral)
+    }
     fn solve_laplacian(
         &self,
         system: &crate::laplacian::Hierarchy,

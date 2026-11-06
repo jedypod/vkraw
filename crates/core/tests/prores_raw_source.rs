@@ -913,11 +913,15 @@ fn packets_materialize_as_the_clip_decodes_its_frames() {
 }
 /// A backend that develops ProRes RAW packets on a pretend GPU: into black
 /// half output reporting `skipped` tiles, or declining them. It records the
-/// orientation and whether a lateral CA correction came with each.
+/// orientation and whether a lateral CA correction came with each, allows
+/// `lanes` develops at once, and counts the most that ran at once.
 struct Developing {
     develops: bool,
     skipped: usize,
     calls: std::sync::Mutex<Vec<(Orientation, bool)>>,
+    lanes: usize,
+    running: std::sync::atomic::AtomicUsize,
+    most: std::sync::atomic::AtomicUsize,
 }
 impl Developing {
     fn new(develops: bool, skipped: usize) -> Self {
@@ -925,7 +929,39 @@ impl Developing {
             develops,
             skipped,
             calls: Default::default(),
+            lanes: 1,
+            running: Default::default(),
+            most: Default::default(),
         }
+    }
+    fn with_lanes(self, lanes: usize) -> Self {
+        Self { lanes, ..self }
+    }
+    /// Count a develop running while it holds the result, and keep it
+    /// running until as many develops as the lanes allow have overlapped,
+    /// or for a moment with one lane, so overlap is seen without timing
+    /// luck.
+    fn overlap(&self) -> impl Drop + '_ {
+        use std::sync::atomic::Ordering::SeqCst;
+        struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.most.fetch_max(now, SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        if self.lanes == 1 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        while self.lanes > 1
+            && self.most.load(SeqCst) < self.lanes
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Running(&self.running)
     }
 }
 impl vkraw_core::backend::ComputeBackend for Developing {
@@ -940,6 +976,7 @@ impl vkraw_core::backend::ComputeBackend for Developing {
         route: &mut vkraw_core::trace::Route,
     ) -> anyhow::Result<Option<vkraw_core::backend::GpuDeveloped>> {
         assert_eq!(sample_type, vkraw_core::encoding::ExrSampleType::Half);
+        let _running = self.overlap();
         self.calls
             .lock()
             .unwrap()
@@ -963,6 +1000,9 @@ impl vkraw_core::backend::ComputeBackend for Developing {
     }
     fn develops_prores_raw_resident(&self) -> bool {
         true
+    }
+    fn prores_raw_resident_lanes(&self, _: &proresraw_rs::FrameHeader, _: usize, _: bool) -> usize {
+        self.lanes
     }
     fn name(&self) -> &'static str {
         "developing"
@@ -1135,6 +1175,51 @@ fn packets_develop_on_the_gpu_or_as_the_host_develops_their_frames() {
         assert_eq!(decode.note.as_deref(), Some("declined"));
     }
 }
+/// A batch develops two packets at once on a backend that allows two
+/// lanes, and one at a time on a backend that allows one.
+#[test]
+fn batches_develop_packets_in_the_lanes_the_backend_allows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lanes.mov");
+    write_clip(&path, &spec(), 6, (25, 1));
+    let options = DevelopOptions {
+        samples: Samples::DecoderRgb,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let settings = ExrSettings {
+        sample_type: vkraw_core::encoding::ExrSampleType::Half,
+        ..Default::default()
+    };
+    for lanes in [1, 2] {
+        let jobs: Vec<Job> = (0..6)
+            .map(|index| Job {
+                input: frame(&path, index),
+                output: dir.path().join(format!("{lanes}.{index}.exr")),
+            })
+            .collect();
+        let backend = Developing::new(true, 0).with_lanes(lanes);
+        let report = scheduling::run(
+            &jobs,
+            &options,
+            &settings,
+            &ScheduleOptions::default(),
+            &backend,
+        )
+        .unwrap();
+        for frame in &report.frames {
+            let timings = frame.result.as_ref().unwrap();
+            assert_eq!(
+                timings.trace.step("ProRes RAW develop").unwrap().ran,
+                vkraw_core::trace::Ran::Gpu
+            );
+        }
+        assert_eq!(backend.calls.lock().unwrap().len(), jobs.len());
+        let most = backend.most.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(most, lanes, "develops at once with {lanes} lanes");
+    }
+}
+
 fn spec_size(spec: &Spec) -> Size {
     Size::new(spec.width.into(), spec.height.into()).unwrap()
 }

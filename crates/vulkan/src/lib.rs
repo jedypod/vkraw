@@ -1254,6 +1254,14 @@ impl ComputeBackend for VulkanBackend {
     fn develops_prores_raw_resident(&self) -> bool {
         true
     }
+    fn prores_raw_resident_lanes(
+        &self,
+        header: &proresraw_rs::FrameHeader,
+        packet_len: usize,
+        lateral: bool,
+    ) -> usize {
+        self.gpu_prores_raw_resident_lanes(header, packet_len, lateral)
+    }
     fn solve_laplacian(
         &self,
         system: &vkraw_core::laplacian::Hierarchy,

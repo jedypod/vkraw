@@ -389,6 +389,20 @@ pub trait ComputeBackend: Send + Sync {
     fn develops_prores_raw_resident(&self) -> bool {
         false
     }
+    /// How many [`Self::try_develop_prores_raw_resident`] develops of
+    /// frames like `header`'s, in packets of about `packet_len` bytes, may
+    /// run at once, as [`Self::develop_lanes`] counts them for a demosaic:
+    /// 2 when two of their workspaces fit this backend's storage, so one
+    /// frame records while another waits for its output and copies it.
+    /// `lateral` counts a lateral CA warp in each workspace.
+    fn prores_raw_resident_lanes(
+        &self,
+        _header: &proresraw_rs::FrameHeader,
+        _packet_len: usize,
+        _lateral: bool,
+    ) -> usize {
+        1
+    }
     fn supports_transfer(
         &self,
         _: &dyn DemosaicAlgorithm,

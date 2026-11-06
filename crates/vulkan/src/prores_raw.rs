@@ -186,6 +186,47 @@ impl super::VulkanBackend {
         }
     }
 
+    /// [`vkraw_core::backend::ComputeBackend::prores_raw_resident_lanes`]:
+    /// 2 when two resident develops of such frames fit the GPU memory limit
+    /// at once in the default band height, else 1. Each resident develop
+    /// waits for and copies its output outside the GPU lock, in a lease of
+    /// its own, so a second lane records and computes meanwhile.
+    pub(crate) fn gpu_prores_raw_resident_lanes(
+        &self,
+        header: &FrameHeader,
+        packet_len: usize,
+        lateral: bool,
+    ) -> usize {
+        let Ok(size) = Size::new(header.width.into(), header.height.into()) else {
+            return 1;
+        };
+        let plane = gpu::plane_bytes(header);
+        // Half and f32 output differ by a few bytes: plan for the larger.
+        let Some(tail) = [true, false]
+            .into_iter()
+            .filter_map(|half| tail_bytes(size, plane, half, lateral))
+            .max()
+        else {
+            return 1;
+        };
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        let whole = gpu::default_band_rows(header, &self.limits);
+        match self.prores_raw_plan(header, packet_len, None, Some(tail)) {
+            Some((rows, _, bytes))
+                if rows == whole
+                    && bytes
+                        .checked_mul(2)
+                        .and_then(|both| usize::try_from(both).ok())
+                        .is_some_and(|both| both <= limit) =>
+            {
+                2
+            }
+            _ => 1,
+        }
+    }
+
     /// [`vkraw_core::backend::ComputeBackend::try_develop_prores_raw`]: the
     /// planes, or None when [`Self::prores_raw_plan`] leaves the frame to
     /// the host. Its measures go in `route`'s GPU detail.
@@ -787,6 +828,57 @@ mod tests {
             .unwrap();
         assert!(planes.is_none());
         assert_eq!(route.ran, vkraw_core::trace::Ran::Cpu);
+    }
+
+    /// Packets develop two at a time when two resident develops fit the
+    /// memory limit at the default band height, and one at a time when
+    /// only one does; the auto backend counts as its GPU does.
+    #[test]
+    fn resident_lanes_count_the_develops_that_fit_twice() {
+        let Some(base) = gpu() else { return };
+        let spec = Spec::new(512, 512, BayerPattern::Rggb);
+        let packet = random_frame(&spec, &mut Rng::new(7));
+        let header = proresraw_rs::parse_header(&packet).unwrap();
+        let size = Size::new(512, 512).unwrap();
+        let plane = gpu::plane_bytes(&header);
+        let one = |lateral| {
+            let tail = [true, false]
+                .map(|half| tail_bytes(size, plane, half, lateral).unwrap())
+                .into_iter()
+                .max()
+                .unwrap();
+            let (rows, _, bytes) = base
+                .prores_raw_plan(&header, packet.len(), None, Some(tail))
+                .unwrap();
+            assert_eq!(rows, gpu::default_band_rows(&header, &base.limits));
+            bytes as usize
+        };
+        let (plain, warped) = (one(false), one(true));
+        assert!(warped > plain);
+        // The backend is not Clone: each limit takes it and gives it back.
+        let mut gpu = Some(base);
+        let mut lanes = |limit: usize, lateral| {
+            let limited = gpu.take().unwrap().with_memory_limit(limit).unwrap();
+            let lanes = limited.gpu_prores_raw_resident_lanes(&header, packet.len(), lateral);
+            gpu = Some(limited);
+            lanes
+        };
+        assert_eq!(lanes(2 * plain, false), 2);
+        assert_eq!(lanes(2 * plain - 1, false), 1);
+        // A lateral CA warp in each develop needs room for both warps.
+        assert_eq!(lanes(2 * plain, true), 1);
+        assert_eq!(lanes(2 * warped, true), 2);
+        let limited = gpu.take().unwrap().with_memory_limit(2 * plain).unwrap();
+        let auto = AutoBackend::with_gpu(Some(limited));
+        assert_eq!(
+            auto.prores_raw_resident_lanes(&header, packet.len(), false),
+            2
+        );
+        let auto = AutoBackend::with_gpu(None);
+        assert_eq!(
+            auto.prores_raw_resident_lanes(&header, packet.len(), false),
+            1
+        );
     }
 
     /// A malformed frame fails as the frame's: the auto backend leaves it
