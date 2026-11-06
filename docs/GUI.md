@@ -407,8 +407,11 @@ neighbours are only decoded, and the finished ones are dropped. Prefetching
 uses free memory only. Everything cached is evicted, finished images first,
 whenever a preview or an export needs the room, and dropped when it stops being
 a neighbour. Display textures are tiled,
-uploaded on demand and limited to 384 MiB of the rendering device, separately
-from processing memory (About shows the resident amount); the rendering GPU
+uploaded on demand and limited to 384 MiB of the rendering device. A first
+preview loads progressively over coarser levels; an image that replaces the
+shown one (the next frame, a new develop, a snapshot switch) uploads every
+visible tile before it is drawn, so it never flashes coarse blocks. Texture
+memory is separate from processing memory (About shows the resident amount); the rendering GPU
 may differ from the processing GPU. Using the GPU to draw the window is not
 evidence that demosaicing ran on Vulkan: see the backend shown per run and in
 the viewer.

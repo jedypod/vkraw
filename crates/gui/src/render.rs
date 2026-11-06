@@ -479,13 +479,16 @@ impl ImageRenderer {
             correction,
         } = frame;
         self.frame += 1;
-        let switched = self.image != Some(image_id);
+        // Replacing a shown image: a clip's next frame, a new develop or a
+        // snapshot comparison.
+        let replaced = self.image.is_some_and(|shown| shown != image_id);
         self.image = Some(image_id);
         self.tiles
             .retain(|key, _| key.0 == image_id || Some(key.0) == comparison_image);
-        // Progressive loading is useful for panning and ordinary previews,
-        // but exposing a partially loaded comparison produces flashing blocks.
-        let upload_limit = if switched && comparison_image.is_some() {
+        // Progressive loading is useful for panning and a first preview, but
+        // revealing a replacement tile by tile flashes coarse blocks over the
+        // image, so a replacement uploads every visible tile at once.
+        let upload_limit = if replaced {
             usize::MAX
         } else {
             UPLOADS_PER_FRAME
@@ -1062,6 +1065,65 @@ mod tests {
             },
         );
         assert!(renderer.pending);
+    }
+    #[test]
+    fn a_new_frame_replaces_the_shown_one_without_coarse_blocks() {
+        let Some((device, queue, _)) = device() else {
+            return;
+        };
+        // 20 visible full-resolution tiles exceed one upload pass; a one-pixel
+        // checker makes a coarse fallback visibly different from the image.
+        let (width, height) = (TILE * 5, TILE * 4);
+        let checker = |low, high| {
+            view(
+                width,
+                height,
+                move |x, y| {
+                    if (x + y) % 2 == 0 { low } else { high }
+                },
+            )
+        };
+        let (a, b) = (checker(0.125, 0.875), checker(0.25, 0.75));
+        let size = [width as u32, height as u32];
+        let placement = Placement {
+            origin: [0., 0.],
+            zoom: 1.,
+        };
+        let quads = layout(&a, placement, [0., 0., width as f32, height as f32]);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = ImageRenderer::new(&device, format);
+        let mut prepare = |view, image_id| {
+            renderer.prepare(
+                &device,
+                &queue,
+                Frame {
+                    screen: size,
+                    view,
+                    image_id,
+                    comparison_image: None,
+                    quads: &quads,
+                    display: Display {
+                        gamma: 1.,
+                        tonescale: false,
+                        ..Default::default()
+                    },
+                    lut: None,
+                    correction: None,
+                },
+            );
+            (
+                renderer.pending,
+                read_prepared(&device, &queue, format, &renderer, size),
+            )
+        };
+        // The first frame loads progressively.
+        assert!(prepare(&a, 1).0);
+        while prepare(&a, 1).0 {}
+        // The clip's next frame is complete on its first presentation.
+        let (pending, pixels) = prepare(&b, 2);
+        let wrong = pixels.iter().filter(|p| p[0] != 64 && p[0] != 191).count();
+        assert!(!pending);
+        assert_eq!(wrong, 0, "the next frame exposes coarse or stale tiles");
     }
     #[test]
     fn presented_framebuffer_values_follow_the_display_formula() {
