@@ -321,7 +321,7 @@ A clip whose decoder can demosaic (ProRes RAW) can be asked to:
 | `--decoder-demosaic` | What the clip hands vkraw |
 | --- | --- |
 | `off` (default) | Its mosaic; vkraw demosaics with `--algorithm` |
-| `full` | proresraw_rs's Apple-compatible, noise-aware demosaic: linear camera RGB, every channel clipping at 1 |
+| `full` | proresraw_rs's Apple-compatible, noise-aware demosaic: linear camera RGB, every channel clipping at 1. With `--backend auto` or `gpu` the frame is decoded and converted on the GPU, with the same values bit for bit; `--backend cpu`, or a frame the GPU declines, converts on the CPU |
 | `half`, `quarter`, `eighth` | Reduced-resolution RGB decoded straight from the bitstream, one pixel per 2×2, 4×4 or 8×8 sensels, at a fraction of a full decode's cost |
 
 The frame then develops like any source stored demosaiced: hot pixel repair,
@@ -329,8 +329,9 @@ the algorithm, the post-filter and the interpolation transfer are bypassed;
 highlight reconstruction (at the decoder's own clip levels), lateral and axial
 CA correction, white balance and the output gamut apply. A reduced decode is a
 smaller source: the crop is divided with it and the output has the reduced
-size. The EXR's `demosaic` metadata names where its RGB came from, and
-`decoder-reduction` the reduction. MLV clips and stills ignore the option, and
+size; reduced decodes and the mosaic always decode on the CPU. The EXR's
+`demosaic` metadata names where its RGB came from (with "(GPU)" when the GPU
+converted it), and `decoder-reduction` the reduction. MLV clips and stills ignore the option, and
 a CFA export always takes the mosaic. With `--lateral-ca`, sources that arrive
 as RGB (decoder demosaic, linear DNG, Canon sRAW) are corrected after the
 demosaic, as X-Trans frames are.

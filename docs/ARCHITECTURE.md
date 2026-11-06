@@ -63,7 +63,7 @@ produces the same pixels in either.
 
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
-| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values. A clip can be asked for its decoder's RGB instead (decoder demosaic, full or reduced size); stages 3 to 8 then run as for a source stored demosaiced | CPU |
+| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values. A clip can be asked for its decoder's RGB instead (decoder demosaic, full or reduced size); stages 3 to 8 then run as for a source stored demosaiced. A full-size ProRes RAW decoder demosaic is decoded and converted on the GPU when the backend takes it (`try_develop_prores_raw`) | CPU; full decoder demosaic GPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 3b | **Lateral CA measurement** *(off by default)* | Solves the radial shift of red and blue against green on the repaired mosaic; the solve is applied before reconstruction (4b) | CPU |
@@ -138,7 +138,12 @@ shared with the crate's prr2dng tool; vkraw's ProRes writer tests read their
 output back with it), which honours the first edit of an edit list, takes the
 most common sample duration as the frame rate and reads the track's display
 matrix as the clip's recorded EXIF orientation, and decode on the
-CPU with tile rows in parallel on the shared pool.
+CPU with tile rows in parallel on the shared pool, except a full-size decoder
+demosaic on a GPU backend (see [the GPU path](#the-gpu-path)). A clip's decode
+is given the develop's backend and a `Route` (`source::decode_on`); stills,
+MLV, reduced decodes and the mosaic ignore it, and callers without a GPU
+(presolve, the CLI's lateral CA solve, preview prefetch) use
+`source::decode`, the host-only form.
 Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
 the same normalize-and-orient code the stills use. A decode is a request: the
 normalization, the orientation and which samples to hand over, the mosaic or
@@ -375,6 +380,19 @@ Design choices on the GPU side:
   keeps its own linear mosaic until it returns, so automatic fallback replays
   the right frame on the CPU. A frame being read back when another frame fails
   still returns its GPU result.
+- **ProRes RAW decoder demosaic on the GPU.** `--decoder-demosaic full` runs
+  proresraw_rs's decode and Apple's raw conversion on the GPU, bit for bit
+  the host's, through the crate's consumer layer
+  (`crates/vulkan/src/prores_raw.rs`): its footprints become one lease of
+  arena blocks, `record_decode` and `record_develop` record into one encoder
+  with the copy of the three planes to one readback, and the frame waits for
+  and copies the readback without the lock, as a demosaic does. The
+  conversion runs in row bands (the crate's default: the whole frame when
+  its scratch fits the binding limits); while the frame does not fit the
+  GPU memory limit the band halves, down to 64 rows, and a frame that still
+  does not fit, or exceeds a device limit, is converted on the host. The
+  planes then develop on the host like any RGB source; keeping them on the
+  GPU for an RGB develop there is a later step.
 - **Hot-pixel repair stays on the CPU in auto mode.** The next stage (clipping
   analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
   would cost more than it saves. With `--backend gpu` it runs on the device.
@@ -388,7 +406,7 @@ Every GPU buffer kept between operations lives in one arena
 (`crates/vulkan/src/arena.rs`). A buffer is a *block*, either free (kept,
 and evictable) or leased (held by an operation in flight). Each GPU
 operation — a frame's demosaic and its epilogue, the axial CA pass, a
-highlight solve — opens a *lease* that declares the bytes it will use, the
+highlight solve, a ProRes RAW decoder demosaic — opens a *lease* that declares the bytes it will use, the
 same number planning reserved for it, and takes its buffers through the
 lease on demand. A request reuses the smallest free block of the same usage
 that is at least the request and at most twice it, or allocates a new one.
@@ -508,8 +526,9 @@ flowchart TD
   a download that timed out) turns the GPU off for the rest of the run, so it
   does not fail again on every frame.
 - One classification decides between these three for every GPU route
-  (develop, transfer, demosaic, axial CA, highlight solve), by the error's
-  type, never its message.
+  (develop, transfer, demosaic, axial CA, highlight solve, ProRes RAW
+  decoder demosaic), by the error's type, never its message. A malformed
+  ProRes RAW frame is a frame error.
 - A frame error, such as a value too bright for half-float output, is reported
   on every route rather than retried.
 - A method with no GPU implementation (such as `half`) simply runs on the CPU.
@@ -535,8 +554,11 @@ never kept on the shared backend, because frames overlap on the GPU.
 
 - The backend methods that may run on the GPU or fall back from it
   (`try_axial_ca_mosaic`, `solve_laplacian`, the `try_develop*` family,
-  `try_demosaic_with_transfer`, `demosaic_routed`) report where they ran in a
-  `Route` out-parameter the caller passes, starting from the CPU. The
+  `try_demosaic_with_transfer`, `demosaic_routed`, `try_develop_prores_raw`)
+  report where they ran in a `Route` out-parameter the caller passes,
+  starting from the CPU. The decode step carries the route of the clip's
+  decode (`source::decode_on`), so a ProRes RAW decoder demosaic shows as a
+  GPU decode. The
   automatic backend's fallback puts its printed reason (out of memory,
   declined for this frame, GPU disabled) in the route's note; tiles after a
   whole frame ran out of memory say so too.

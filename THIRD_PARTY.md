@@ -57,7 +57,8 @@ disable publishing.
   Lantern and MLV-App were used as format references only.
 - Apple ProRes RAW clips are decoded by proresraw_rs (Jed Smith, MIT,
   [github.com/jedypod/proresraw_rs](https://github.com/jedypod/proresraw_rs),
-  pinned by revision `7fb43b45bd42e23b623b9fabbc59cd6cf56c5e39`). Its bitstream
+  pinned by revision `295d40a68b4b0b6f639db487130cb58bc44dba30`, with its `gpu`
+  feature in the Vulkan backend, which uses the same wgpu). Its bitstream
   description was written from public sources and sample footage; see its
   `docs/bitstream.md` for provenance. The notice is in
   [licenses/proresraw_rs-MIT.txt](licenses/proresraw_rs-MIT.txt).
