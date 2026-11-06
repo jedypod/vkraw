@@ -63,7 +63,7 @@ produces the same pixels in either.
 
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
-| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`), and unpacks sensor values. A clip can be asked for its decoder's RGB instead (decoder demosaic, full or reduced size); stages 3 to 8 then run as for a source stored demosaiced. A full-size ProRes RAW decoder demosaic is decoded and converted on the GPU when the backend takes it (`try_develop_prores_raw`); an export that needs nothing of its RGB on the CPU defers it to the develop as a packet (`Decoded::Packet`), which runs stages 1 to 8 on the GPU in one submission (`try_develop_prores_raw_resident`) | CPU; full decoder demosaic GPU |
+| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`, Blackmagic RAW through `braw_rs`, which only gives RGB), and unpacks sensor values. A clip can be asked for its decoder's RGB instead (decoder demosaic, full or reduced size); stages 3 to 8 then run as for a source stored demosaiced. A full-size ProRes RAW decoder demosaic is decoded and converted on the GPU when the backend takes it (`try_develop_prores_raw`); an export that needs nothing of its RGB on the CPU defers it to the develop as a packet (`Decoded::Packet`), which runs stages 1 to 8 on the GPU in one submission (`try_develop_prores_raw_resident`) | CPU; full decoder demosaic GPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 3b | **Lateral CA measurement** *(off by default)* | Solves the radial shift of red and blue against green on the repaired mosaic; the solve is applied before reconstruction (4b) | CPU |
@@ -125,7 +125,7 @@ sources, so a frame of a clip travels exactly like a still.
 
 A clip container is read through one small interface: its frame count, frame
 rate and size, a frame's decode, its shot information and its stored size.
-Each container format (MLV and ProRes RAW) is one module and one entry in a
+Each container format (MLV, ProRes RAW and Blackmagic RAW) is one module and one entry in a
 table of formats with its file extensions, companion files (MLV's `.M00`
 chunks) and a content check for an extension other files share: a `.mov` is a
 ProRes RAW clip only when its video track is `aprn` or `aprh`. Only discovery's
@@ -144,26 +144,40 @@ is given the develop's backend and a `Route` (`source::decode_on`); stills,
 MLV, reduced decodes and the mosaic ignore it, and callers without a GPU
 (presolve, the CLI's lateral CA solve, preview prefetch) use
 `source::decode`, the host-only form.
+Blackmagic RAW (`.braw`, an extension of its own, so no content check) is
+opened once with braw_rs's `Clip` for its sample table, frame durations and
+clip metadata, which is then dropped (it owns a reader and is not `Sync`);
+frames are read by position from one file through `source::read_at`, vkraw's
+own positional read on Unix and Windows, which ProRes RAW uses too. The first
+sample's prefix (frame metadata and picture header, not the tiles) gives the
+codec layout and coded size every frame must share, and the clip metadata the
+camera: one braw_rs has no sensor parameters or colour calibration for fails
+to open, naming it. Frames decode, interpolate and convert into three planes of
+the clip's crop on the CPU, braw_rs running tiles and rows on the shared pool.
 Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
 the same normalize-and-orient code the stills use. A decode is a request: the
 normalization, the orientation and which samples to hand over, the mosaic or
 the decoder's own RGB at full or reduced size. Each clip says which layouts it
 can deliver (MLV only its mosaic; ProRes RAW either, with half, quarter and
-eighth reductions; a decoder that can only produce RGB, such as Blackmagic
-RAW, only RGB), and the probe reports the layout and size a request yields, so
+eighth reductions; Blackmagic RAW, whose decoder only produces RGB, only RGB,
+with the reductions its codec layout decodes at those sizes), and the probe reports the layout and size a request yields, so
 planning sizes the decode that will run. A request a clip cannot honour is not
 an error: it answers with what it has, and CFA exports always ask for the
-mosaic. Decoder RGB goes through the RGB counterpart of the mosaic seam, which
+mosaic (an RGB-only clip's answer is exported as RGB with a warning). Decoder RGB goes through the RGB counterpart of the mosaic seam, which
 deinterleaves, normalizes and orients it and carries the decoder's clip levels
-(ProRes RAW's clip at exactly 1) so highlight reconstruction need not estimate
-them.
+(ProRes RAW's clip at exactly 1; Blackmagic RAW's, on the sensors that clamp
+codes before linearising, the companding curve's top) so highlight
+reconstruction need not estimate them. A Blackmagic RAW frame's colour is
+braw_rs's calibration in DNG form: its colour matrices and illuminants, and
+forward matrices rebuilt to map a neutral to D50 so that vkraw's conversion to
+Blackmagic Wide Gamut equals braw_rs's (Resolve's) camera-to-gamut matrix.
 
 Opening a clip reads only its headers (MLV: each chunk's `MLVI` frame count and
-the `RAWI` before the first frame; ProRes RAW: the `moov` atom and the first
-frame's header), so import and output planning stay fast on slow disks. For
+the `RAWI` before the first frame; ProRes RAW and Blackmagic RAW: the `moov`
+atom and the first frame's header), so import and output planning stay fast on slow disks. For
 MLV, the first frame requested indexes the whole container, one pass over the
-block headers, and that index is then kept; a ProRes RAW sample table is
-already the index. A clip whose headers
+block headers, and that index is then kept; a ProRes RAW or Blackmagic RAW
+sample table is already the index. A clip whose headers
 cannot give its count, such as an interrupted recording, is indexed when
 opened; a count the index contradicts adds a warning to every developed frame.
 A process-wide cache shares clips between import, the viewer and every batch

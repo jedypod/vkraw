@@ -20,6 +20,7 @@ vkraw frame.DNG -o frame.exr
 vkraw 'sequence/*.DNG' -o renders --backend gpu --parallel 4
 vkraw A001.MLV -o renders          # every frame: renders/A001/A001.01001.exr ...
 vkraw A001.mov -o renders          # a ProRes RAW clip, likewise
+vkraw A001.braw -o renders         # a Blackmagic RAW clip, likewise
 vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
 vkraw frame.DNG -o comparison.exr --crop none --highlight off \
   --compression piz --sample-type float
@@ -226,6 +227,38 @@ globs; named explicitly it is refused with its codec. A clip's movie output
 would have the clip's own name, so a movie that would replace one of its inputs
 is refused.
 
+Blackmagic RAW clips (`.braw`) are read with
+[braw_rs](https://github.com/jedypod/braw_rs), a private repository: building
+vkraw needs an SSH key with read access to it (`.cargo/config.toml` fetches git
+dependencies with the git command line). braw_rs rebuilds linear camera RGB
+from the coded luma and colour-difference planes and gives no mosaic, so every
+frame arrives demosaiced whatever `--decoder-demosaic` says (see the table
+below): the clip's crop, the recorded picture inside the coded area (3840×2160
+inside 3872×2176, say), on a 16-bit scale with the sensor's black. On the
+luma-guided and colour-ratio sensors every channel clips at the companding
+curve's top, just under 1 normalized on most and 0.78 on the URSA Mini Pro
+4.6K; on the four-colour and large-block sensors the clip level is estimated.
+braw_rs's colour calibration for the camera and colour science generation
+becomes the DNG colour matrices, illuminants and forward matrices, and the
+frame's kelvin and tint its as-shot white balance (cameras that record balanced
+data, such as the EVA1, also get the analog balance they applied), so a develop
+to `bmdwg5` uses Resolve's camera-to-Blackmagic Wide Gamut matrix. Outside the
+camera's two calibration temperatures vkraw holds the nearer one where Resolve
+extrapolates. Resolve's tone curve, 3D LUT, highlight recovery and gamut soft
+clip are display processing and are not applied; neither is the exposure scale
+to its scene-linear values, recorded as `braw/baseline-exposure-ev`. The
+cameras are those braw_rs has sensor parameters for: Blackmagic Cinema Camera
+6K, PYXIS 6K and 12K, Pocket Cinema Camera 4K, URSA Cine 12K LF and 17K 65, URSA
+Mini Pro 4.6K and 12K, and the Panasonic EVA1. A clip from another camera,
+including the Pocket Cinema Camera 6K and 6K Pro and the URSA Mini Pro 4.6K G2
+and 12K OLPF, is refused naming its camera. Every frame must share the first
+frame's codec layout and size. Frames are as stored (braw_rs does not read the
+display matrix), anamorphic clips keep the squeezed aspect with a warning, and
+incomplete tiles decode as far as their data goes with a warning. Camera, lens,
+ISO, shutter, aperture, focal length and recording date fill the shot
+information; these and the clip's other settings are kept as `braw/*` EXR
+metadata.
+
 **Sequences.** A clip's frames always form a sequence. Image sequence detection
 also groups still files in the same folder with an identical basename prefix
 and trailing frame numbers; padding may vary and gaps are allowed.
@@ -323,6 +356,16 @@ A clip whose decoder can demosaic (ProRes RAW) can be asked to:
 | `off` (default) | Its mosaic; vkraw demosaics with `--algorithm` |
 | `full` | proresraw_rs's Apple-compatible, noise-aware demosaic: linear camera RGB, every channel clipping at 1. With `--backend auto` or `gpu` the frame is decoded and converted on the GPU, with the same values bit for bit; `--backend cpu`, or a frame the GPU declines, converts on the CPU |
 | `half`, `quarter`, `eighth` | Reduced-resolution RGB decoded straight from the bitstream, one pixel per 2×2, 4×4 or 8×8 sensels, at a fraction of a full decode's cost |
+
+Blackmagic RAW has no mosaic to give: `off` and `full` both hand over
+braw_rs's reconstruction (luma-guided, colour-ratio or four-colour lattice, by
+sensor and codec layout), always on the CPU. `half`, `quarter` and `eighth`
+decode reduced straight from the coefficients where the codec layout has that
+size: all three in the classic layout, `half` and `quarter` in the banded and
+four-colour layouts, none in the large-block layout (its reduced decodes are
+2/3, 1/3 and 1/6 of the size); a reduction a clip lacks gives full-size RGB.
+A CFA export of a Blackmagic RAW frame writes its RGB, with a warning, as for
+any source stored demosaiced.
 
 The frame then develops like any source stored demosaiced: hot pixel repair,
 the algorithm, the post-filter and the interpolation transfer are bypassed;

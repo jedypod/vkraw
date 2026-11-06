@@ -620,7 +620,7 @@ static FIELDS: &[Field] = &[
         id: "decoder-demosaic",
         label: "Demosaic in decoder",
         group: Group::Demosaic,
-        help: "Formats whose decoder can demosaic (ProRes RAW) hand vkraw linear camera RGB; half, quarter and eighth decode reduced-resolution RGB straight from the bitstream. vkraw's pre-demosaic repair, mosaic lateral CA and algorithm are bypassed, as for any source stored demosaiced. Blackmagic RAW always decodes demosaiced; MLV and stills always give their mosaic.",
+        help: "Formats whose decoder can demosaic (ProRes RAW) hand vkraw linear camera RGB; half, quarter and eighth decode reduced-resolution RGB straight from the bitstream. vkraw's pre-demosaic repair, mosaic lateral CA and algorithm are bypassed, as for any source stored demosaiced. Blackmagic RAW always decodes demosaiced, reduced where its codec layout has that size; MLV and stills always give their mosaic.",
         kind: |_| {
             Kind::Choice(
                 DecoderDemosaic::ALL

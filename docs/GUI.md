@@ -83,7 +83,8 @@ Drop or add a Magic Lantern `.MLV` clip like any RAW file: it is one sequence
 whose frames appear as its rows, labelled `A001.mlv [0-813]`; its split chunks
 (`.M00`…) are picked up with it and never listed. An Apple ProRes RAW `.mov`
 clip is added the same way (`A001.mov [0-345]`); other `.mov` files in a
-dropped folder, such as ProRes 422 renders, are skipped. A clip is a sequence
+dropped folder, such as ProRes 422 renders, are skipped. A Blackmagic RAW
+`.braw` clip is added the same way (`A001.braw [0-289]`). A clip is a sequence
 whether or not detection is on.
 
 **Detect image sequences** is enabled by default in the main toolbar and saved
@@ -167,7 +168,9 @@ and hot pixel repair are disabled with "Demosaic in decoder bypasses this";
 lateral and axial CA and highlight reconstruction stay, since they apply to
 RGB. The greying does not know the source: an MLV clip or a still in the
 queue keeps its mosaic and is still demosaiced and repaired by vkraw with
-the disabled settings' values. A CFA export always takes the mosaic, so the
+the disabled settings' values. A Blackmagic RAW clip has no mosaic: it always
+hands over braw_rs's RGB, which the settings above never touch, and the
+reduced choices apply where its codec layout decodes at that size. A CFA export always takes the mosaic, so the
 choice is disabled while *Export CFA* is on.
 
 CFA export is a checkbox, *Export CFA*, in the CFA export group; while it is
