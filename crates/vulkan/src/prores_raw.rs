@@ -44,7 +44,7 @@ fn footprint(
         bytes: r.bytes,
         usage: r.usage,
     };
-    // With a usage added: the samples are cleared, the planes copied out.
+    // With a usage added: the planes are copied out.
     let with = |r: BufferRequest, usage| Request {
         usage: r.usage | usage,
         ..request(r)
@@ -57,7 +57,7 @@ fn footprint(
         request(d.streams),
         request(d.coefs),
         request(d.skipped),
-        with(d.samples, U::COPY_DST),
+        request(d.samples),
         request(v.params),
         request(v.lut),
         request(v.rb),
@@ -264,9 +264,6 @@ impl super::VulkanBackend {
                 label: Some("ProRes RAW develop"),
             });
         frame.stamp(&mut encoder, 0);
-        // The decode leaves the squares of skipped tiles unwritten, and the
-        // host decodes them as 0: an arena block may hold an earlier frame.
-        encoder.clear_buffer(&buffers[5], 0, None);
         let decode = DecodeBuffers {
             params: b(0),
             packet: b(1),
