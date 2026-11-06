@@ -623,4 +623,106 @@ mod tests {
         assert!(route.gpu.is_some());
         assert_identical(&planes, &host(&sample, &params, crop), "after the failure");
     }
+
+    /// Every `.braw` file under `root`, following links, sorted.
+    fn dataset_clips(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut clips = Vec::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("braw"))
+                {
+                    clips.push(path);
+                }
+            }
+        }
+        clips.sort();
+        clips
+    }
+
+    /// Real clips, when `VKRAW_BRAW_DATASET` names a directory of them: the
+    /// first frame of one clip per camera and codec layout decodes through
+    /// the source on the GPU to the CPU backend's frame bit for bit.
+    #[test]
+    fn dataset_frames_match_the_host() {
+        use vkraw_core::{
+            backend::CpuBackend,
+            image::OrientOptions,
+            raw::{DecodeRequest, Decoded, Normalize, Samples},
+            source::{self, FrameSource},
+        };
+        let Some(root) = std::env::var_os("VKRAW_BRAW_DATASET") else {
+            return;
+        };
+        let Some(gpu) = gpu() else { return };
+        let request = || DecodeRequest {
+            normalize: Normalize::Yes,
+            orient: OrientOptions::default(),
+            samples: Samples::DecoderRgb,
+            resident: false,
+        };
+        let decode = |path: &std::path::Path, backend: &dyn ComputeBackend| {
+            let mut route = Route::default();
+            let start = Instant::now();
+            let decoded = source::decode_on(
+                &FrameSource::clip_frame(path, 0),
+                request(),
+                backend,
+                &mut route,
+            )
+            .unwrap();
+            let Decoded::Rgb(rgb) = decoded else {
+                panic!("a Blackmagic RAW frame is RGB")
+            };
+            (rgb, route, start.elapsed())
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for path in dataset_clips(root.as_ref()) {
+            let Ok(mut clip) = braw_rs::Clip::open(&path) else {
+                continue;
+            };
+            let camera = braw_rs::Camera::from_clip(&clip);
+            if camera.sensor().is_none() {
+                continue;
+            }
+            let sample = clip.read_frame(0).unwrap();
+            let mode = parse_header(split_sample(&sample).unwrap().picture)
+                .unwrap()
+                .mode;
+            if !seen.insert((camera.camera_type().to_owned(), format!("{mode:?}"))) {
+                continue;
+            }
+            let what = format!("{} ({}, {mode:?})", path.display(), camera.camera_type());
+            let (host, _, host_time) = decode(&path, &CpuBackend);
+            let (developed, route, gpu_time) = decode(&path, &gpu);
+            eprintln!("{what}: CPU {host_time:.1?}, GPU {gpu_time:.1?}");
+            assert_eq!(route.ran, vkraw_core::trace::Ran::Gpu, "{what}");
+            assert_eq!(developed.demosaic, format!("{} (GPU)", host.demosaic));
+            assert_eq!(
+                developed.metadata.warnings, host.metadata.warnings,
+                "{what}"
+            );
+            for (c, (g, h)) in developed
+                .rgb
+                .planes()
+                .iter()
+                .zip(host.rgb.planes())
+                .enumerate()
+            {
+                assert!(
+                    g.data()
+                        .iter()
+                        .zip(h.data())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{what}: channel {c} differs"
+                );
+            }
+        }
+        assert!(!seen.is_empty(), "no clip of a known camera in the dataset");
+    }
 }
