@@ -359,7 +359,10 @@ A clip whose decoder can demosaic (ProRes RAW) can be asked to:
 
 Blackmagic RAW has no mosaic to give: `off` and `full` both hand over
 braw_rs's reconstruction (luma-guided, colour-ratio or four-colour lattice, by
-sensor and codec layout), always on the CPU. `half`, `quarter` and `eighth`
+sensor and codec layout). With `--backend auto` or `gpu` a full-size frame is
+decoded on the GPU after its entropy decode on the CPU, with the same values bit
+for bit and about half the CPU time; `--backend cpu`, or a frame the GPU
+declines, decodes on the CPU. `half`, `quarter` and `eighth`
 decode reduced straight from the coefficients where the codec layout has that
 size: all three in the classic layout, `half` and `quarter` in the banded and
 four-colour layouts, none in the large-block layout (its reduced decodes are

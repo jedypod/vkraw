@@ -249,8 +249,34 @@ copying them, and checking for non-finite samples in parallel), the same
 full decodes took 136-142, 415, 606-610, 1103-1108 and 1628-1674 ms; ProRes
 RAW's decoder RGB shares the finite check.
 
-braw_rs's `gpu` feature (same wgpu as the Vulkan backend) runs the inverse
-transform, reconstruction and colour on a GPU; its README reports a 12K
-large-block frame's transform, reconstruction and colour at 277, 140 and
-114 ms against 698, 835 and 203 ms on its host. A GPU route would also keep
-the 1.2 GB of interpolated planes off the host. It is a later plan.
+### On the GPU
+
+With `--backend auto` or `gpu`, a full-size frame's coefficients are
+entropy-decoded on the CPU and the rest (inverse transforms, deblocking,
+reconstruction of the crop) runs on the GPU, the planes read back
+(`crates/vulkan/src/braw.rs`). Single-frame decodes through `source::decode_on`
+on the RTX 3060, medians of frames 1 to 6 after one warm-up frame, release
+build, load average 18-26; CPU is the process's user and system time during
+the decode:
+
+| Clip (codec layout) | CPU backend wall / CPU | GPU route wall / CPU |
+|---|---:|---:|
+| Pocket Cinema Camera 4K 4096x2160 (classic) | 102 / 1310 ms | 86 / 730 ms |
+| Cinema Camera 6K 6048x4032 (banded) | 258 / 4030 ms | 251 / 2160 ms |
+| URSA Mini Pro 12K 7680x4320 (four-colour) | 451 / 5270 ms | 346 / 2980 ms |
+| URSA Cine 17K 65 11680x5360 (four-colour) | 753 / 9390 ms | 630 / 5580 ms |
+| URSA Cine 12K LF 12288x8040 (large-block) | 1162 / 15510 ms | 1030 / 8320 ms |
+| URSA Cine 17K 65 17520x8040 (large-block) | 1833 / 23570 ms | 1376 / 10880 ms |
+
+The GPU route takes about half the CPU time on every layout and 3-25 % less
+wall time per frame decoded alone; an export decoding several frames at once
+gains from the freed threads. Per GPU frame (12K LF / 17K large-block): the
+entropy decode alone 87 / 114 ms, the upload step 226 / 304 ms for 299 / 426 MB
+of coefficients, GPU execution 389 / 504 ms, waiting for it 483 / 622 ms and
+copying the planes out 120 / 174 ms; no GPU lock waits. The upload is the
+largest host cost left: braw_rs's `record_decode` stages the coefficients in a
+new buffer mapped at creation for every frame, so the host zero-fills a few
+hundred megabytes before its parallel copy. A staging buffer the caller keeps
+(a braw_rs API change) would remove most of it. GPU execution here is above
+braw_rs's own figures (140 + 114 ms for a 12K large-block frame), the GPU being
+shared with other work during the run.

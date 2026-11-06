@@ -153,7 +153,9 @@ sample's prefix (frame metadata and picture header, not the tiles) gives the
 codec layout and coded size every frame must share, and the clip metadata the
 camera: one braw_rs has no sensor parameters or colour calibration for fails
 to open, naming it. Frames decode, interpolate and convert into three planes of
-the clip's crop on the CPU, braw_rs running tiles and rows on the shared pool.
+the clip's crop, at full size on the GPU when the backend takes the frame
+(below) and otherwise on the CPU, braw_rs running tiles and rows on the shared
+pool.
 Decoders that produce a mosaic hand it, with its levels, CFA and geometry, to
 the same normalize-and-orient code the stills use. A decode is a request: the
 normalization, the orientation and which samples to hand over, the mosaic or
@@ -406,6 +408,16 @@ Design choices on the GPU side:
   GPU memory limit the band halves, down to 64 rows, and a frame that still
   does not fit, or exceeds a device limit, is converted on the host. The
   planes then develop on the host like any RGB source.
+- **Blackmagic RAW decode on the GPU.** A full-size Blackmagic RAW frame
+  asks the backend (`try_develop_braw`, `crates/vulkan/src/braw.rs`) with
+  its parameters for its as-shot white balance and the clip's crop. braw_rs
+  entropy-decodes the coefficients on the calling thread before the GPU
+  lock (each tile is one serial stream); one submission then records its
+  inverse transforms and deblocking, the reconstruction of the crop to
+  linear camera RGB and the copy of the three planes to one readback, in
+  one lease of arena blocks, with the same band halving and host fallback
+  as the ProRes RAW conversion. The values are the host's bit for bit.
+  Reduced decodes stay on the host.
 - **ProRes RAW frames developed whole on the GPU.** When the develop has
   no CPU stage on the RGB (no CFA export, a highlight method that reads no
   clip levels, no axial CA, lateral CA off or with a known solve) and the
@@ -589,9 +601,10 @@ flowchart TD
   falling back. `--backend cpu` never touches the GPU.
 - CPU and GPU outputs match closely but not bit-for-bit. Measured differences
   are around one part in a million of the pixel value, far below anything
-  visible. The ProRes RAW decoder demosaic is the exception: its GPU decode
-  and conversion, and its whole-frame develop without lateral CA, give the
-  CPU's output exactly.
+  visible. The decoders are the exception: the ProRes RAW decoder
+  demosaic's GPU decode and conversion, its whole-frame develop without
+  lateral CA, and the Blackmagic RAW GPU decode give the CPU's output
+  exactly.
 
 ### The processing trace
 
@@ -607,10 +620,12 @@ never kept on the shared backend, because frames overlap on the GPU.
 - The backend methods that may run on the GPU or fall back from it
   (`try_axial_ca_mosaic`, `solve_laplacian`, the `try_develop*` family,
   `try_demosaic_with_transfer`, `demosaic_routed`, `try_develop_prores_raw`,
-  `try_develop_prores_raw_resident`) report where they ran in a `Route`
+  `try_develop_prores_raw_resident`, `try_develop_braw`) report where they
+  ran in a `Route`
   out-parameter the caller passes, starting from the CPU. The decode step
   carries the route of the clip's decode (`source::decode_on`), so a ProRes
-  RAW decoder demosaic shows as a GPU decode. A ProRes RAW packet's decode
+  RAW decoder demosaic or a Blackmagic RAW frame decoded on the GPU shows as
+  a GPU decode. A ProRes RAW packet's decode
   step only reads the packet (CPU); its develop shows as one
   `ProRes RAW develop` step, or, when it fell back, as a `ProRes RAW decode`
   step carrying the declined attempt's note, followed by the host stages. The
