@@ -191,7 +191,7 @@ impl QueueView {
             for node in nodes {
                 match node.key {
                     NodeKey::Frame(f) => out.push(f),
-                    _ if node.is_clip() => out.extend(&node.frames),
+                    _ if node.is_sequence() => out.extend(&node.frames),
                     _ => walk(&node.children, out),
                 }
             }
@@ -237,12 +237,12 @@ impl QueueView {
             self.select_frame(queue, frame);
         }
     }
-    /// Make `frame`'s row, its own or its clip's, the only selection, and the
-    /// frame the active leaf.
+    /// Make `frame`'s row, its own or its sequence's, the only selection, and
+    /// the frame the active leaf.
     pub fn select_frame(&mut self, queue: &Queue, frame: FrameId) {
         let key = match queue.sequence_for(frame) {
-            Some(sequence) if sequence.key.clip => NodeKey::Sequence(sequence.key.clone()),
-            _ => NodeKey::Frame(frame),
+            Some(sequence) => NodeKey::Sequence(sequence.key.clone()),
+            None => NodeKey::Frame(frame),
         };
         self.selected.clear();
         self.selected.insert(key.clone());
@@ -322,7 +322,7 @@ impl QueueView {
         if std::mem::take(&mut app.queue_view.reveal_active)
             && let Some(active) = app.queue_view.active
             && let Some(index) = rows.iter().position(|(_, n)| {
-                n.key == NodeKey::Frame(active) || (n.is_clip() && n.frames.contains(&active))
+                n.key == NodeKey::Frame(active) || (n.is_sequence() && n.frames.contains(&active))
             })
             && !app.queue_view.visible.contains(&index)
         {
@@ -687,13 +687,7 @@ fn row(
             "{} frames below this folder. Double-click or Left/Right to expand; selecting a folder selects its frames for Remove from queue.",
             node.frames.len()
         );
-        if matches!(node.key, NodeKey::Sequence(_)) {
-            tooltip = format!(
-                "{} frames in this sequence. Double-click or Enter to inspect; use the triangle to expand. Selecting the sequence includes all frames for export and removal.",
-                node.frames.len()
-            );
-        }
-    } else if node.is_clip() {
+    } else if node.is_sequence() {
         clip(Rect::from_x_y_ranges(x..=status_x - 8., rect.y_range())).text(
             pos2(x + INDENT + 2., mid),
             Align2::LEFT_CENTER,
@@ -714,7 +708,7 @@ fn row(
             visuals.weak_text_color(),
         );
         tooltip = format!(
-            "A clip of {} frames. Double-click or Enter to inspect it; Left/Right step its frames in the viewer. Selecting the clip includes all its frames for export and removal.",
+            "A sequence of {} frames. Double-click or Enter to inspect it; Left/Right step its frames in the viewer. Selecting the sequence includes all its frames for export and removal.",
             node.frames.len()
         );
     } else if let NodeKey::Frame(id) = node.key
@@ -827,12 +821,7 @@ fn row(
             app.queue_view
                 .select(node.key.clone(), keys, egui::Modifiers::NONE);
         }
-        let open = if node.is_clip() {
-            "Open clip in viewer"
-        } else {
-            "Open sequence in viewer"
-        };
-        if matches!(node.key, NodeKey::Sequence(_)) && ui.button(open).clicked() {
+        if node.is_sequence() && ui.button("Open sequence in viewer").clicked() {
             action = Some(RowAction::Open(
                 app.queue_view
                     .active

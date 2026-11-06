@@ -79,14 +79,12 @@ the viewer are added to the queue without changing the viewer's frame.
 ### Image sequences
 
 Drop or add a Magic Lantern `.MLV` clip like any RAW file: it is one sequence,
-shown as a single queue row labelled `A001.mlv [0-813]` (its frames are not
-listed; step through them in the viewer); its split chunks
+labelled `A001.mlv [0-813]`; its split chunks
 (`.M00`…) are picked up with it and never listed. An Apple ProRes RAW `.mov`
 clip is added the same way (`A001.mov [0-345]`); other `.mov` files in a
 dropped folder, such as ProRes 422 renders, are skipped. A Blackmagic RAW
 `.braw` clip is added the same way (`A001.braw [0-289]`). A clip is a sequence
-whether or not detection is on. Selecting a clip's row selects all its frames
-for export and removal, and viewing any of its frames selects that row.
+whether or not detection is on.
 
 **Detect image sequences** is enabled by default in the main toolbar and saved
 with the session. Files in the same directory form a sequence when their
@@ -105,12 +103,14 @@ numbers such as `take1.dng` and `take01.dng` make that candidate group ambiguous
 so its files stay individual images. Numeric suffixes beyond the unsigned
 64-bit range also stay individual images.
 
-A sequence row shows its frame range and aggregate status. Click its triangle
-to expand individual frames; double-click or press Enter to open the sequence
-in the viewer. Selecting a sequence includes all of its frames for rendering
-the selection and **Remove from queue**, including children hidden by a
-filter. Individual children can still be selected separately. Each frame keeps
-its own status, source identity and output filename. **Render queue** includes
+A sequence, clip or numbered files, is a single queue row showing its frame
+range and aggregate status; its frames are not listed. Double-click or press
+Enter to open it in the viewer and step through its frames there; viewing any
+of its frames selects the row. Selecting a sequence includes all of its frames
+for rendering the selection and **Remove from queue**; to drop single frames
+of a file sequence, turn **Detect image sequences** off. A filter keeps the
+row while any of its frames matches. Each frame keeps its own status, source
+identity and output filename. **Render queue** includes
 every queued frame with grouping either on or off.
 
 **Sequence name** (Output) names every sequence frame from a template, default

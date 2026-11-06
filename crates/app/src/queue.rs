@@ -570,30 +570,28 @@ impl Node {
     pub fn is_frame(&self) -> bool {
         matches!(self.key, NodeKey::Frame(_))
     }
-    /// A clip file: one row for all of its frames, which are not listed.
-    pub fn is_clip(&self) -> bool {
-        matches!(&self.key, NodeKey::Sequence(key) if key.clip)
+    /// A sequence (a clip or numbered files): one row for all of its
+    /// frames, which are not listed.
+    pub fn is_sequence(&self) -> bool {
+        matches!(self.key, NodeKey::Sequence(_))
     }
     /// A row that lists other rows below it.
     pub fn is_folder(&self) -> bool {
-        !self.is_frame() && !self.is_clip()
+        !self.is_frame() && !self.is_sequence()
     }
+    /// Replace the frames of each sequence with one row for the sequence.
     fn group_sequences(&mut self, queue: &Queue) {
-        let mut groups: HashMap<sequence::Key, usize> = HashMap::new();
+        let mut seen: HashSet<&sequence::Key> = HashSet::new();
         let mut children: Vec<Node> = Vec::new();
         for mut child in std::mem::take(&mut self.children) {
             if let NodeKey::Frame(id) = child.key
                 && let Some(sequence) = queue.sequence_for(id)
             {
-                let i = *groups.entry(sequence.key.clone()).or_insert_with(|| {
+                if seen.insert(&sequence.key) {
                     let mut node =
                         Self::folder(NodeKey::Sequence(sequence.key.clone()), sequence.label());
                     node.frames = sequence.members.iter().map(|m| m.id).collect();
                     children.push(node);
-                    children.len() - 1
-                });
-                if !sequence.key.clip {
-                    children[i].children.push(child);
                 }
             } else {
                 child.group_sequences(queue);
@@ -607,7 +605,7 @@ impl Node {
         self.children.retain_mut(|n| {
             if let NodeKey::Frame(id) = n.key {
                 queue.frame(id).is_some_and(|f| filter.matches(f))
-            } else if n.is_clip() {
+            } else if n.is_sequence() {
                 n.frames
                     .iter()
                     .any(|id| queue.frame(*id).is_some_and(|f| filter.matches(f)))
@@ -791,7 +789,7 @@ mod tests {
         let tree = q.tree(&Filter::default(), false);
         let rows = &tree[0].children;
         assert_eq!(rows.len(), 2);
-        let row = rows.iter().find(|n| n.is_clip()).unwrap();
+        let row = rows.iter().find(|n| n.is_sequence()).unwrap();
         assert!(!row.is_folder() && !row.is_frame());
         assert!(row.children.is_empty());
         assert_eq!(row.frames, clip);
@@ -807,7 +805,7 @@ mod tests {
         };
         let tree = q.tree(&failed(StatusKind::Failed), false);
         assert_eq!(tree[0].children.len(), 1);
-        assert!(tree[0].children[0].is_clip());
+        assert!(tree[0].children[0].is_sequence());
         assert!(q.tree(&failed(StatusKind::Skipped), false).is_empty());
     }
     #[test]
@@ -871,7 +869,7 @@ mod tests {
         let group = &tree[0].children[0];
         assert_eq!(group.key, NodeKey::Sequence(key.clone()));
         assert_eq!(group.frames, ids);
-        assert_eq!(group.children.len(), 3);
+        assert!(group.is_sequence() && group.children.is_empty(), "one row");
         let filtered = q.tree(
             &Filter {
                 text: "003".into(),
@@ -882,7 +880,6 @@ mod tests {
         let group = &filtered[0].children[0];
         assert_eq!(group.key, NodeKey::Sequence(key.clone()));
         assert_eq!(group.frames, ids, "filtered group selects every member");
-        assert_eq!(group.children.len(), 1);
         assert_eq!(
             filtered[0].frames, ids,
             "folder selection also includes hidden frames"
