@@ -197,3 +197,21 @@ One FX6 run with the new route was an outlier (wall 284 ms, CPU 2606 ms per
 frame, its half copy delayed by encoders saturating the CPU); the table
 leaves it out. With RHI on (the default) the planes come back for it as
 before, and the same exports ran within the noise of the old build.
+
+**Two develop lanes.** Packets then took two develop lanes when two
+resident develops fit the GPU memory limit, so one frame computes while
+another copies its output. Same exports with `--highlight off
+--decoder-demosaic full`, one lane (280f130) against two (5487e12), three
+interleaved runs each, load average 14-44:
+
+| Clip | Wall per frame, one lane | Two lanes | CPU per frame, one lane | Two lanes | Peak RSS, one lane | Two lanes |
+|---|---:|---:|---:|---:|---:|---:|
+| FX6 3872x2192 | 107-117 ms | 93 ms | 932-1043 ms | 950-967 ms | 1.0 GiB | 1.1 GiB |
+| S5 5888x3312 | 215-250 ms | 206-212 ms | 1991-2246 ms | 2040-2248 ms | 1.3 GiB | 1.5-1.6 GiB |
+
+Every pair was faster with two lanes: FX6 by 13-20 %, S5 by 4-15 %. CPU per
+frame is unchanged. Each frame's own develop step takes longer (FX6 66-71 ->
+86-93 ms, S5 141-167 -> 193-210 ms) because it shares the GPU and the copy
+bandwidth with the other lane, but two run at once. A first round at load
+13-69, with output copies slowed from about 30 ms to 100-200 ms by a
+saturated CPU, was inconclusive and is left out.
