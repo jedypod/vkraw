@@ -248,10 +248,9 @@ extrapolates. Resolve's tone curve, 3D LUT, highlight recovery and gamut soft
 clip are display processing and are not applied; neither is the exposure scale
 to its scene-linear values, recorded as `braw/baseline-exposure-ev`. The
 cameras are those braw_rs has sensor parameters for: Blackmagic Cinema Camera
-6K, PYXIS 6K and 12K, Pocket Cinema Camera 4K, URSA Cine 12K LF and 17K 65, URSA
-Mini Pro 4.6K and 12K, and the Panasonic EVA1. A clip from another camera,
-including the Pocket Cinema Camera 6K and 6K Pro and the URSA Mini Pro 4.6K G2
-and 12K OLPF, is refused naming its camera. Every frame must share the first
+6K, PYXIS 6K and 12K, Pocket Cinema Camera 4K, 6K and 6K Pro, URSA Cine 12K LF
+and 17K 65, URSA Mini Pro 4.6K, 4.6K G2, 12K and 12K OLPF, and the Panasonic
+EVA1. A clip from another camera is refused naming its camera. Every frame must share the first
 frame's codec layout and size. Frames are as stored (braw_rs does not read the
 display matrix), anamorphic clips keep the squeezed aspect with a warning, and
 incomplete tiles decode as far as their data goes with a warning. Camera, lens,
