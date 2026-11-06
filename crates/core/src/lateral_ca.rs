@@ -365,13 +365,23 @@ impl Correction {
     /// The model local to the analysis rectangle `rect`: the source's solve,
     /// or `measure` run about the sensor centre in `rect`'s pixels.
     pub fn resolve(&self, rect: Rect, measure: impl FnOnce([f32; 2], f32) -> Model) -> Model {
-        let centre = [
-            self.centre[0] - rect.x as f32,
-            self.centre[1] - rect.y as f32,
-        ];
+        let centre = self.local_centre(rect);
         self.source
             .solve(|| Solve::from_model(&measure(centre, self.radius)))
             .model(centre, self.radius)
+    }
+    /// [`Self::resolve`]'s model when the source already has a solve, so
+    /// nothing needs measuring; None otherwise.
+    pub fn known_model(&self, rect: Rect) -> Option<Model> {
+        let centre = self.local_centre(rect);
+        Some(self.source.known()?.model(centre, self.radius))
+    }
+    /// The sensor centre in `rect`'s pixels.
+    fn local_centre(&self, rect: Rect) -> [f32; 2] {
+        [
+            self.centre[0] - rect.x as f32,
+            self.centre[1] - rect.y as f32,
+        ]
     }
 }
 
@@ -1308,6 +1318,39 @@ mod tests {
             radius: (size.width as f32 / 2.).hypot(size.height as f32 / 2.),
             settings: Settings::default(),
             source: Source::Measure,
+        }
+    }
+
+    /// A known solve gives the model `resolve` gives without measuring; a
+    /// source still to measure has none.
+    #[test]
+    fn known_models_are_resolved_without_measuring() {
+        let size = Size::new(200, 120).unwrap();
+        let rect = Rect {
+            x: 10,
+            y: 6,
+            width: 150,
+            height: 90,
+        };
+        let solve: Solve = "0.001 0.0002 0 0.3 -0.1 -0.001 0 0.0001 0 0.2"
+            .parse()
+            .unwrap();
+        let shared = Shared::default();
+        let _ = shared.set(solve.clone());
+        for source in [Source::Fixed(solve), Source::Shared(shared)] {
+            let c = Correction {
+                source,
+                ..correction(Rect::full(size), size)
+            };
+            let known = c.known_model(rect).expect("a known solve");
+            assert_eq!(known, c.resolve(rect, |_, _| unreachable!("measured")));
+        }
+        for source in [Source::Measure, Source::Shared(Shared::default())] {
+            let c = Correction {
+                source,
+                ..correction(Rect::full(size), size)
+            };
+            assert_eq!(c.known_model(rect), None);
         }
     }
 

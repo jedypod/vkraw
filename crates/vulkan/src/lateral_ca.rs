@@ -154,9 +154,10 @@ impl Pipelines {
 
 impl super::VulkanBackend {
     /// Record the correction of `planes` in place, with the post-filter's
-    /// lowpass before it and its sharpen term after it. The measurement
-    /// needs the downsample on the host, so recording is submitted and waited
-    /// for midway and continues in the returned encoder.
+    /// lowpass before it and its sharpen term after it. A measurement needs
+    /// the downsample on the host, so without a known solve recording is
+    /// submitted and waited for midway and continues in the returned
+    /// encoder.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn correct_lateral_ca(
         &self,
@@ -198,12 +199,20 @@ impl super::VulkanBackend {
                 bytes,
                 wgpu::BufferUsages::STORAGE,
             );
-            let model = self.measure(state, encoder, pipelines, planes, size, rect, &lateral)?;
-            encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("lateral CA warp"),
-                });
+            // A known solve needs no measurement, and no submission midway.
+            let model = match lateral.correction.known_model(rect) {
+                Some(model) => model,
+                None => {
+                    let model =
+                        self.measure(state, encoder, pipelines, planes, size, rect, &lateral)?;
+                    encoder = self
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("lateral CA warp"),
+                        });
+                    model
+                }
+            };
             self.warp(
                 state,
                 &mut encoder,
