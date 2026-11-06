@@ -180,40 +180,30 @@ pub enum Samples {
     Mosaic,
     /// The decoder demosaics at full resolution.
     DecoderRgb,
-    /// The decoder's reduced-resolution RGB: one pixel per 2, 4 or 8
-    /// sensels along each axis.
-    Reduced(Reduction),
+    /// The decoder's reduced-resolution RGB at this level, or the clip's
+    /// smallest level when it has fewer.
+    Downscaled(Level),
 }
-/// A reduced-resolution decode's size relative to the sensel grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Reduction {
-    Half,
-    Quarter,
-    Eighth,
+/// One of a decoder's reduced-resolution decodes, numbered from the
+/// largest. Its size depends on the clip ([`crate::source::Levels`]): a
+/// half, a quarter and an eighth of the sensels for ProRes RAW and most
+/// Blackmagic RAW, two thirds, a third and a sixth for large-block
+/// Blackmagic RAW (URSA Cine 12K LF and 17K).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Level {
+    One,
+    Two,
+    Three,
 }
-impl Reduction {
-    /// Every reduction, smallest factor first.
-    pub const ALL: [Self; 3] = [Self::Half, Self::Quarter, Self::Eighth];
-    /// Sensels per delivered pixel along each axis: 2, 4 or 8.
-    pub fn factor(self) -> usize {
-        match self {
-            Self::Half => 2,
-            Self::Quarter => 4,
-            Self::Eighth => 8,
-        }
+impl Level {
+    pub const ALL: [Self; 3] = [Self::One, Self::Two, Self::Three];
+    /// 1, 2 or 3.
+    pub fn number(self) -> u8 {
+        self as u8 + 1
     }
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Half => "half",
-            Self::Quarter => "quarter",
-            Self::Eighth => "eighth",
-        }
-    }
-    /// `size` divided by the factor, rounded down; `None` when that leaves
-    /// no picture.
-    pub fn size(self, size: Size) -> Option<Size> {
-        let f = self.factor();
-        Size::new(size.width / f, size.height / f).ok()
+    /// 0, 1 or 2.
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 /// What [`crate::source::decode`] is asked for.
@@ -1069,7 +1059,7 @@ mod tests {
     #[test]
     fn cfa_exports_always_request_the_mosaic() {
         use crate::develop::{CfaMode, DevelopOptions};
-        let reduced = Samples::Reduced(Reduction::Half);
+        let reduced = Samples::Downscaled(Level::One);
         for (cfa, samples, normalize, requested) in [
             (None, Samples::Mosaic, Normalize::Yes, Samples::Mosaic),
             (None, reduced, Normalize::Yes, reduced),

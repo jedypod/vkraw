@@ -4,7 +4,7 @@
 //! planes. braw_rs rebuilds linear camera RGB from those planes, so a frame
 //! is only ever delivered demosaiced: the clip's crop (the recorded picture
 //! inside the macroblock-aligned coded area) as RGB on a 16-bit scale.
-use super::{Clip, ClipSummary, Format, Layouts, read_at};
+use super::{Clip, ClipSummary, Format, Layouts, Levels, read_at};
 use crate::{
     backend::{ComputeBackend, DecoderPlanes, Route},
     color::{
@@ -12,9 +12,7 @@ use crate::{
         matrix::{D50, Matrix, bradford, inverse, multiply},
     },
     image::{Orientation, Rect, Size},
-    raw::{
-        CameraMetadata, DecodeRequest, Decoded, Reduction, RgbFrame, RgbSensor, Samples, ShotInfo,
-    },
+    raw::{CameraMetadata, DecodeRequest, Decoded, Level, RgbFrame, RgbSensor, Samples, ShotInfo},
 };
 use anyhow::{Context, Result, bail, ensure};
 use braw_rs::{
@@ -90,12 +88,12 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         }
         None => Size::new(coded.0 as usize, coded.1 as usize)?,
     };
-    let reduced = reductions(header.mode, size);
+    let levels = levels(&meta, &header);
     let summary = ClipSummary {
         frames: u32::try_from(frames).context("too many frames")?,
         fps,
         size,
-        layouts: Layouts::Rgb { reduced },
+        layouts: Layouts::Rgb { levels },
     };
     Ok(Arc::new(Braw {
         file,
@@ -109,34 +107,36 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         mode: header.mode,
         coded,
         size,
-        reduced,
+        levels,
         summary,
     }))
 }
-/// The reductions braw_rs decodes a picture of codec `mode` and delivered
-/// `size` at, straight from the coefficients, that are what vkraw's
-/// reductions say and leave a picture: half, quarter and eighth in the
-/// classic layout; half and quarter in the banded and four-colour layouts,
-/// whose smallest decode is the quarter; none in the large-block layout,
-/// whose decodes are 2/3, 1/3 and 1/6 of the size.
-fn reductions(mode: Mode, size: Size) -> &'static [Reduction] {
-    let offered = match mode {
-        Mode::Classic => &Reduction::ALL[..],
-        Mode::Banded | Mode::FourColor => &Reduction::ALL[..2],
-        Mode::Large => &[],
-    };
-    // Ordered by factor, so those that leave a picture come first.
-    &offered[..offered
-        .iter()
-        .take_while(|r| r.size(size).is_some())
-        .count()]
+/// The sizes braw_rs decodes the clip's crop at, from the coefficients, by
+/// level: the half, quarter and eighth scales, which are a half, a quarter
+/// and an eighth of the picture in the classic layout; a half and a quarter
+/// in the banded and four-colour layouts, whose eighth is the quarter; and
+/// two thirds, a third and a sixth in the large-block layout.
+fn levels(meta: &ClipMetadata, header: &braw_rs::header::FrameHeader) -> Levels {
+    Levels::new(
+        [Scale::Half, Scale::Quarter, Scale::Eighth]
+            .into_iter()
+            .filter(|s| s.effective(header.mode) == *s)
+            .map_while(|scale| {
+                let (width, height) = meta.crop_rect(header.mode, scale).map_or_else(
+                    || braw_rs::Frame::plane_sizes(header, scale).luma,
+                    |c| (c.width, c.height),
+                );
+                Size::new(width, height).ok()
+            }),
+    )
 }
-fn scale(reduction: Option<Reduction>) -> Scale {
-    match reduction {
+/// The scale braw_rs decodes `level` at, or the full picture.
+fn scale(level: Option<Level>) -> Scale {
+    match level {
         None => Scale::Full,
-        Some(Reduction::Half) => Scale::Half,
-        Some(Reduction::Quarter) => Scale::Quarter,
-        Some(Reduction::Eighth) => Scale::Eighth,
+        Some(Level::One) => Scale::Half,
+        Some(Level::Two) => Scale::Quarter,
+        Some(Level::Three) => Scale::Eighth,
     }
 }
 /// Frames per second: the timescale over the most common sample duration,
@@ -336,8 +336,8 @@ struct Braw {
     coded: (u32, u32),
     /// Delivered size: the crop, or the coded picture without one.
     size: Size,
-    /// The reductions the frames decode at.
-    reduced: &'static [Reduction],
+    /// The sizes of the frames' reduced decodes.
+    levels: Levels,
     summary: ClipSummary,
 }
 impl Braw {
@@ -394,7 +394,7 @@ impl Braw {
         Ok(())
     }
     /// Frame `index` reconstructed by braw_rs at full size or decoded at
-    /// `reduction`: linear camera RGB of the crop, black at the sensor's
+    /// a level, of the given size: linear camera RGB of the crop, black at the sensor's
     /// black level, clamped at the 16-bit top, not white balanced. A
     /// full-size frame is decoded on `backend`'s GPU when it takes it.
     #[allow(clippy::too_many_arguments)]
@@ -402,7 +402,7 @@ impl Braw {
         &self,
         index: u32,
         sample: Vec<u8>,
-        reduction: Option<Reduction>,
+        level: Option<(Level, Size)>,
         request: &DecodeRequest,
         (recorded, applied): (Orientation, Orientation),
         backend: &dyn ComputeBackend,
@@ -418,14 +418,18 @@ impl Braw {
             self.analog_gain(frame_meta.as_ref()),
         );
         let mut demosaic = demosaic(params.method);
-        if let Some(r) = reduction {
-            let f = r.factor();
+        if let Some((l, size)) = level {
             metadata
                 .exif
-                .insert("decoder-reduction".into(), r.name().into());
-            demosaic += &format!(" at {} size (1 pixel per {f}×{f} sensels)", r.name());
+                .insert("decoder-downscale".into(), l.number().to_string());
+            demosaic += &format!(
+                " at decoder downscale level {} ({}x{})",
+                l.number(),
+                size.width,
+                size.height
+            );
         }
-        let developed = match reduction {
+        let developed = match level {
             None => self.gpu_planes(index, &sample, &params, backend, route)?,
             Some(_) => None,
         };
@@ -434,7 +438,7 @@ impl Braw {
                 demosaic += " (GPU)";
                 (gpu.planes, self.size, gpu.skipped_tiles)
             }
-            None => self.host_planes(index, &sample, reduction, &params)?,
+            None => self.host_planes(index, &sample, level, &params)?,
         };
         drop(sample);
         if incomplete > 0 {
@@ -492,15 +496,16 @@ impl Braw {
         Ok(Some(gpu))
     }
     /// The planes of frame `index` decoded on the host at full size or at
-    /// `reduction`, their size and the count of incomplete tiles.
+    /// a level of the given size, their size and the count of incomplete
+    /// tiles.
     fn host_planes(
         &self,
         index: u32,
         sample: &[u8],
-        reduction: Option<Reduction>,
+        level: Option<(Level, Size)>,
         params: &CameraParams,
     ) -> Result<([Vec<f32>; 3], Size, usize)> {
-        let frame = braw_rs::decode_frame_scaled(sample, scale(reduction))?;
+        let frame = braw_rs::decode_frame_scaled(sample, scale(level.map(|(l, _)| l)))?;
         self.check_frame(index, &frame.header)?;
         let incomplete = frame.incomplete_tiles.len();
         let crop = self
@@ -511,9 +516,9 @@ impl Braw {
         drop(frame);
         let size = Size::new(crop.width, crop.height)?;
         // The probe planned this size from the clip's.
-        let planned = reduction.map_or(Some(self.size), |r| r.size(self.size));
+        let planned = level.map_or(self.size, |(_, size)| size);
         ensure!(
-            planned == Some(size),
+            planned == size,
             "frame {index} decodes to {}x{}, not the planned size",
             size.width,
             size.height
@@ -697,20 +702,12 @@ impl Clip for Braw {
         // braw_rs does not read the track's display matrix.
         let recorded = Orientation::IDENTITY;
         let orientation = (recorded, request.orient.resolve(recorded));
-        let reduction = match request.samples {
-            Samples::Reduced(r) if self.reduced.contains(&r) => Some(r),
+        let level = match request.samples {
+            Samples::Downscaled(l) => self.levels.resolve(l),
             _ => None,
         };
-        self.rgb(
-            index,
-            sample,
-            reduction,
-            &request,
-            orientation,
-            backend,
-            route,
-        )
-        .map(Decoded::Rgb)
+        self.rgb(index, sample, level, &request, orientation, backend, route)
+            .map(Decoded::Rgb)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
         let prefix = read_prefix(&self.file, self.location(index)?)?;

@@ -106,7 +106,7 @@ fn reduced_decodes_and_the_mosaic_stay_on_the_host() {
     write_clip(&path, &spec(), 1, (25, 1));
     for samples in [
         Samples::Mosaic,
-        Samples::Reduced(vkraw_core::raw::Reduction::Half),
+        Samples::Downscaled(vkraw_core::raw::Level::One),
     ] {
         let request = DecodeRequest {
             normalize: Normalize::Yes,

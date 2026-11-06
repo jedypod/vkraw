@@ -35,7 +35,7 @@ use vkraw_core::{
         ColorTags, FrameRate,
         encode::{Profile, Transform},
     },
-    raw::{Reduction, Samples},
+    raw::{Level, Samples},
     scheduling::ScheduleOptions,
     source::FrameSource,
 };
@@ -234,16 +234,18 @@ impl DecoderDemosaic {
         match self {
             Self::Off => Samples::Mosaic,
             Self::Full => Samples::DecoderRgb,
-            Self::Half => Samples::Reduced(Reduction::Half),
-            Self::Quarter => Samples::Reduced(Reduction::Quarter),
-            Self::Eighth => Samples::Reduced(Reduction::Eighth),
+            Self::Half => Samples::Downscaled(Level::One),
+            Self::Quarter => Samples::Downscaled(Level::Two),
+            Self::Eighth => Samples::Downscaled(Level::Three),
         }
     }
     pub fn id(self) -> &'static str {
-        match self.samples() {
-            Samples::Mosaic => "off",
-            Samples::DecoderRgb => "full",
-            Samples::Reduced(r) => r.name(),
+        match self {
+            Self::Off => "off",
+            Self::Full => "full",
+            Self::Half => "half",
+            Self::Quarter => "quarter",
+            Self::Eighth => "eighth",
         }
     }
     pub fn label(self) -> &'static str {
@@ -1261,7 +1263,7 @@ mod tests {
         assert_eq!(recorded(&s).as_deref(), Some("half"));
         assert_eq!(
             resolved(&s).develop.samples,
-            Samples::Reduced(Reduction::Half)
+            Samples::Downscaled(Level::One)
         );
         assert_ne!(resolved(&s).processing_key(), before);
         for id in [

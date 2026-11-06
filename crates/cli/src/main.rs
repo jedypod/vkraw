@@ -1465,7 +1465,7 @@ mod tests {
         );
         assert_eq!(
             samples(&["--decoder-demosaic", "quarter"]),
-            vkraw_core::raw::Samples::Reduced(vkraw_core::raw::Reduction::Quarter)
+            vkraw_core::raw::Samples::Downscaled(vkraw_core::raw::Level::Two)
         );
         assert!(Cli::try_parse_from(["vkraw", "clip.mov", "--decoder-demosaic", "third"]).is_err());
         assert!(

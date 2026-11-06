@@ -1035,7 +1035,7 @@ fn the_axial_pass_reserves_its_gpu_bytes_in_the_shared_workspace() {
 fn clips_their_decoder_demosaics_are_planned_as_the_rgb_they_deliver() {
     use crate::{
         prores::{ColorTags, FrameRate, mov},
-        raw::{DecodeRequest, Decoded, Reduction, Samples},
+        raw::{DecodeRequest, Decoded, Level, Samples},
         source::{self, FrameSource},
     };
     use proresraw_rs::synth::{Rng, Spec, random_frame};
@@ -1066,7 +1066,7 @@ fn clips_their_decoder_demosaics_are_planned_as_the_rgb_they_deliver() {
         threads: 2,
         ..Default::default()
     };
-    for samples in [Samples::DecoderRgb, Samples::Reduced(Reduction::Half)] {
+    for samples in [Samples::DecoderRgb, Samples::Downscaled(Level::One)] {
         let options = DevelopOptions {
             samples,
             highlight: std::sync::Arc::new(highlight::OFF),

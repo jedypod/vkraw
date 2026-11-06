@@ -9,7 +9,7 @@ use vkraw_core::{
     develop::DevelopOptions,
     encoding::ExrSettings,
     image::{BayerPattern, CfaPattern, OrientOptions, Rect, Size},
-    raw::{DecodeRequest, Decoded, Layout, Normalize, Reduction, Samples},
+    raw::{DecodeRequest, Decoded, Layout, Level, Normalize, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
@@ -140,7 +140,7 @@ fn mlv_clips_give_their_mosaic_whatever_is_asked() {
     let path = dir.path().join("A001.mlv");
     clip(&path, 1);
     let size = Size::new(W.into(), H.into()).unwrap();
-    for samples in [Samples::DecoderRgb, Samples::Reduced(Reduction::Half)] {
+    for samples in [Samples::DecoderRgb, Samples::Downscaled(Level::One)] {
         let request = DecodeRequest {
             normalize: Normalize::Yes,
             orient: OrientOptions::default(),

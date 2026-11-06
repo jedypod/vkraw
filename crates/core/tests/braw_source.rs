@@ -11,7 +11,7 @@ use vkraw_core::{
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
     encoding::ExrSettings,
     image::{OrientOptions, Orientation, Rect, Size},
-    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, Reduction, RgbFrame, Samples},
+    raw::{DecodeRequest, Decoded, Layout, Level, Normalize, Probed, RgbFrame, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource, Layouts},
 };
@@ -424,59 +424,75 @@ fn frames_carry_braw_rs_colour_and_develop() {
     assert!(jobs.iter().all(|j| j.output.is_file()));
 }
 
-/// Reduced decodes come straight from braw_rs's scaled decode, at the
-/// sizes the probe plans, where the codec layout offers them.
+/// Decoder downscale levels come straight from braw_rs's scaled decode,
+/// at the sizes the probe plans: a half, a quarter and an eighth in the
+/// classic layout, a half and a quarter in the banded and four-colour ones,
+/// two thirds, a third and a sixth in the large-block layout. A level the
+/// layout lacks decodes at its smallest.
 #[test]
-fn reduced_decodes_follow_the_codec_layout() {
-    let Some(dir) = fixtures("reduced_decodes_follow_the_codec_layout") else {
+fn decoder_downscale_levels_follow_the_codec_layout() {
+    let Some(dir) = fixtures("decoder_downscale_levels_follow_the_codec_layout") else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
-    use Reduction::{Eighth, Half, Quarter};
-    for (name, offered) in [
-        ("pocket4k", &[Half, Quarter, Eighth][..]),
-        ("cc6k_c116", &[Half, Quarter][..]),
-        ("ump_a001", &[Half, Quarter][..]),
-        ("ump12k_beach", &[][..]),
+    for (name, ratios) in [
+        ("pocket4k", &[(1, 2), (1, 4), (1, 8)][..]),
+        ("cc6k_c116", &[(1, 2), (1, 4)][..]),
+        ("ump_a001", &[(1, 2), (1, 4)][..]),
+        ("ump12k_beach", &[(2, 3), (1, 3), (1, 6)][..]),
     ] {
         let f = fixture(name);
         let path = temp.path().join(format!("{name}.braw"));
         let sample = write_clip(&dir, &path, f, 1);
         let clip = source::open_clip(&path).unwrap();
         let size = clip.summary().size;
-        assert_eq!(
-            clip.summary().layouts,
-            Layouts::Rgb { reduced: offered },
-            "{name}"
-        );
-        for r in Reduction::ALL {
-            let probed = source::probe(&frame(&path, 0), Samples::Reduced(r))
+        let Layouts::Rgb { levels } = clip.summary().layouts else {
+            panic!("{name}: {:?}", clip.summary().layouts);
+        };
+        let smallest = Level::ALL[ratios.len() - 1];
+        for l in Level::ALL {
+            let (level, planned) = levels.resolve(l).unwrap();
+            assert_eq!(level, l.min(smallest), "{name} level {}", l.number());
+            // Within the crop's rounding of the layout's ratio.
+            let (n, d) = ratios[level.index()];
+            for (got, full) in [(planned.width, size.width), (planned.height, size.height)] {
+                assert!(
+                    got.abs_diff(full * n / d) <= 1,
+                    "{name} level {}: {got} of {full}",
+                    l.number()
+                );
+            }
+            let probed = source::probe(&frame(&path, 0), Samples::Downscaled(l))
                 .unwrap()
                 .unwrap();
-            if !offered.contains(&r) {
-                // A reduction the layout lacks gives full-size RGB.
-                assert_eq!(probed.size, size, "{name} {}", r.name());
-                continue;
-            }
-            assert_eq!(probed.size, r.size(size).unwrap(), "{name} {}", r.name());
+            assert_eq!(probed.size, planned, "{name} level {}", l.number());
             // Decoding big frames in full is slow unoptimized: the coarsest
-            // reduction of each layout is enough.
-            if r != *offered.last().unwrap() {
+            // level of each layout is enough.
+            if l != smallest {
                 continue;
             }
-            let decoded = rgb(&path, 0, Samples::Reduced(r), Normalize::RawCodes);
-            assert_eq!(decoded.rgb.size(), probed.size, "{name} {}", r.name());
-            assert_eq!(decoded.metadata.exif["decoder-reduction"], r.name());
+            let decoded = rgb(&path, 0, Samples::Downscaled(l), Normalize::RawCodes);
+            assert_eq!(
+                decoded.rgb.size(),
+                probed.size,
+                "{name} level {}",
+                l.number()
+            );
+            assert_eq!(
+                decoded.metadata.exif["decoder-downscale"],
+                l.number().to_string()
+            );
             assert!(decoded.demosaic.ends_with(&format!(
-                "at {} size (1 pixel per {f}×{f} sensels)",
-                r.name(),
-                f = r.factor()
+                "at decoder downscale level {} ({}x{})",
+                l.number(),
+                planned.width,
+                planned.height
             )));
-            let scale = match r {
-                Half => braw_rs::Scale::Half,
-                Quarter => braw_rs::Scale::Quarter,
-                Eighth => braw_rs::Scale::Eighth,
-            };
+            let scale = [
+                braw_rs::Scale::Half,
+                braw_rs::Scale::Quarter,
+                braw_rs::Scale::Eighth,
+            ][level.index()];
             let frame = braw_rs::decode_frame_scaled(&sample, scale).unwrap();
             let params = f
                 .camera()
@@ -817,7 +833,7 @@ fn full_size_frames_ask_the_backend() {
     let path = temp.path().join("reduced.braw");
     write_clip(&dir, &path, f, 1);
     let gpu = Planted::new(true, 0);
-    let (reduced, _) = decode_with(&path, Samples::Reduced(Reduction::Half), &gpu);
+    let (reduced, _) = decode_with(&path, Samples::Downscaled(Level::One), &gpu);
     assert_eq!(gpu.calls(), 0);
     assert!(!reduced.demosaic.contains("GPU"), "{}", reduced.demosaic);
 }

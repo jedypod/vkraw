@@ -8,7 +8,7 @@ pub(crate) mod prores_raw;
 use crate::{
     backend::{ComputeBackend, CpuBackend, Route},
     image::Size,
-    raw::{self, DecodeRequest, Decoded, Layout, Probed, Reduction, Samples, ShotInfo},
+    raw::{self, DecodeRequest, Decoded, Layout, Level, Probed, Samples, ShotInfo},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -67,8 +67,9 @@ pub struct ClipSummary {
     pub layouts: Layouts,
 }
 impl ClipSummary {
-    /// What [`Clip::decode`] yields for `samples`: layout and size. A
-    /// reduction the clip lacks gives its decoder RGB at full size.
+    /// What [`Clip::decode`] yields for `samples`: layout and size. A level
+    /// the clip lacks gives its smallest; a clip without levels decodes at
+    /// full size.
     pub fn probed(&self, samples: Samples) -> Probed {
         let rgb = |size| Probed {
             size,
@@ -79,10 +80,8 @@ impl ClipSummary {
                 size: self.size,
                 layout: Layout::Mosaic,
             },
-            (Layouts::Rgb { reduced } | Layouts::Either { reduced }, Samples::Reduced(r))
-                if reduced.contains(&r) =>
-            {
-                rgb(r.size(self.size).unwrap_or(self.size))
+            (Layouts::Rgb { levels } | Layouts::Either { levels }, Samples::Downscaled(l)) => {
+                rgb(levels.resolve(l).map_or(self.size, |(_, size)| size))
             }
             (Layouts::Rgb { .. } | Layouts::Either { .. }, _) => rgb(self.size),
         }
@@ -94,12 +93,32 @@ pub enum Layouts {
     /// Only the mosaic (MLV).
     Mosaic,
     /// Only demosaiced RGB (a decoder that cannot give its mosaic, such as
-    /// Blackmagic RAW's): at full size for every request but these reduced
-    /// decodes.
-    Rgb { reduced: &'static [Reduction] },
-    /// The mosaic or the decoder's RGB, with these reduced decodes, each of
-    /// which leaves a picture.
-    Either { reduced: &'static [Reduction] },
+    /// Blackmagic RAW's): at full size for every request but these levels.
+    Rgb { levels: Levels },
+    /// The mosaic or the decoder's RGB, with these levels.
+    Either { levels: Levels },
+}
+/// The sizes of a clip's reduced decodes ([`Level`]), level 1 first. A clip
+/// offers its levels from 1 up to its smallest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Levels([Option<Size>; 3]);
+impl Levels {
+    /// Levels delivering `sizes`, largest first; at most three are kept.
+    pub fn new(sizes: impl IntoIterator<Item = Size>) -> Self {
+        let mut levels = [None; 3];
+        for (level, size) in levels.iter_mut().zip(sizes) {
+            *level = Some(size);
+        }
+        Self(levels)
+    }
+    /// The level a request for `level` decodes at, that level or the clip's
+    /// smallest when it has fewer, and its size; None without levels.
+    pub fn resolve(&self, level: Level) -> Option<(Level, Size)> {
+        Level::ALL[..=level.index()]
+            .iter()
+            .rev()
+            .find_map(|&l| self.0[l.index()].map(|size| (l, size)))
+    }
 }
 /// A clip known at least by its summary. Implementations index the container
 /// once, when a frame is first requested, and read frames with positional
@@ -389,26 +408,31 @@ mod tests {
             size: Size::new(width, height).unwrap(),
             layout,
         };
-        let quarter = Samples::Reduced(Reduction::Quarter);
-        let eighth = Samples::Reduced(Reduction::Eighth);
+        let two = Samples::Downscaled(Level::Two);
+        let three = Samples::Downscaled(Level::Three);
         let mosaic = summary(Layouts::Mosaic);
-        for samples in [Samples::Mosaic, Samples::DecoderRgb, quarter] {
+        for samples in [Samples::Mosaic, Samples::DecoderRgb, two] {
             assert_eq!(mosaic.probed(samples), probed(Layout::Mosaic, 4000, 2250));
         }
-        let rgb = summary(Layouts::Rgb { reduced: &[] });
-        for samples in [Samples::Mosaic, Samples::DecoderRgb, quarter] {
+        let rgb = summary(Layouts::Rgb {
+            levels: Levels::default(),
+        });
+        for samples in [Samples::Mosaic, Samples::DecoderRgb, two] {
             assert_eq!(rgb.probed(samples), probed(Layout::Rgb, 4000, 2250));
         }
-        let reduced_rgb = summary(Layouts::Rgb {
-            reduced: &Reduction::ALL[..2],
-        });
-        for samples in [Samples::Mosaic, Samples::DecoderRgb, eighth] {
-            assert_eq!(reduced_rgb.probed(samples), probed(Layout::Rgb, 4000, 2250));
+        // Two levels at a large-block clip's two thirds and third.
+        let levels =
+            Levels::new([(2666, 1500), (1333, 750)].map(|(w, h)| Size::new(w, h).unwrap()));
+        let leveled = summary(Layouts::Rgb { levels });
+        for samples in [Samples::Mosaic, Samples::DecoderRgb] {
+            assert_eq!(leveled.probed(samples), probed(Layout::Rgb, 4000, 2250));
         }
-        assert_eq!(reduced_rgb.probed(quarter), probed(Layout::Rgb, 1000, 562));
-        let either = summary(Layouts::Either {
-            reduced: &Reduction::ALL[..2],
-        });
+        let one = Samples::Downscaled(Level::One);
+        assert_eq!(leveled.probed(one), probed(Layout::Rgb, 2666, 1500));
+        assert_eq!(leveled.probed(two), probed(Layout::Rgb, 1333, 750));
+        // A level the clip lacks gives its smallest.
+        assert_eq!(leveled.probed(three), probed(Layout::Rgb, 1333, 750));
+        let either = summary(Layouts::Either { levels });
         assert_eq!(
             either.probed(Samples::Mosaic),
             probed(Layout::Mosaic, 4000, 2250)
@@ -417,9 +441,7 @@ mod tests {
             either.probed(Samples::DecoderRgb),
             probed(Layout::Rgb, 4000, 2250)
         );
-        assert_eq!(either.probed(quarter), probed(Layout::Rgb, 1000, 562));
-        // A reduction the clip lacks gives its full-size RGB.
-        assert_eq!(either.probed(eighth), probed(Layout::Rgb, 4000, 2250));
+        assert_eq!(either.probed(three), probed(Layout::Rgb, 1333, 750));
     }
 
     #[test]

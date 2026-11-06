@@ -2,14 +2,14 @@
 //! video track is `aprn` or `aprh`. The recorder stores white-balanced
 //! sensel values; each frame's header carries the levels, the pattern, a
 //! camera-to-XYZ (D65) matrix and a rendering gain.
-use super::{Clip, ClipSummary, Format, Layouts, read_at};
+use super::{Clip, ClipSummary, Format, Layouts, Levels, read_at};
 use crate::{
     backend::{ComputeBackend, Route},
     color::matrix::inverse,
     image::{BayerPattern, Orientation, Rect, Size},
     raw::{
-        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Normalization, Normalize,
-        PacketFrame, RawFrame, Reduction, RgbFrame, RgbSensor, Samples, Sensor, ShotInfo, White,
+        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Level, Normalization, Normalize,
+        PacketFrame, RawFrame, RgbFrame, RgbSensor, Samples, Sensor, ShotInfo, White,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -46,16 +46,17 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
     let size = Size::new(header.width.into(), header.height.into())?;
     let crop = crop(&header, size)?;
     let frames = u32::try_from(track.samples.len()).context("too many frames")?;
-    // Reductions are ordered by factor: those that leave a picture.
-    let reduced = &Reduction::ALL[..Reduction::ALL
-        .iter()
-        .take_while(|r| r.size(size).is_some())
-        .count()];
+    // The levels that leave a picture.
+    let levels = Levels::new(
+        Level::ALL
+            .iter()
+            .map_while(|&l| Size::new(size.width / factor(l), size.height / factor(l)).ok()),
+    );
     let summary = ClipSummary {
         frames,
         fps: track.fps,
         size,
-        layouts: Layouts::Either { reduced },
+        layouts: Layouts::Either { levels },
     };
     Ok(Arc::new(ProResRaw {
         file,
@@ -64,9 +65,13 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         pattern: pattern(&header),
         size,
         crop,
-        reduced,
+        levels,
         summary,
     }))
+}
+/// Sensels per pixel along each axis of the decode at `level`: 2, 4 or 8.
+fn factor(level: Level) -> usize {
+    2 << level.index()
 }
 /// The frame header of `sample`, read without its tiles: the 10-byte
 /// prefix (size, `prrf`, `header_size`), then the body.
@@ -248,8 +253,8 @@ struct ProResRaw {
     pattern: BayerPattern,
     size: Size,
     crop: Rect,
-    /// The reductions the frames decode at.
-    reduced: &'static [Reduction],
+    /// The sizes of the frames' reduced decodes.
+    levels: Levels,
     summary: ClipSummary,
 }
 impl ProResRaw {
@@ -339,30 +344,27 @@ impl ProResRaw {
             trace: Default::default(),
         })
     }
-    /// Frame `index` decoded at `reduction` straight from the bitstream:
-    /// linearized sensels with the full-resolution levels, one pixel per
-    /// 2×2, 4×4 or 8×8 sensels, clipped at the white level.
-    fn reduced(
+    /// Frame `index` decoded at `level` straight from the bitstream, of
+    /// `size`: linearized sensels with the full-resolution levels, one
+    /// pixel per 2×2, 4×4 or 8×8 sensels, clipped at the white level.
+    fn downscaled(
         &self,
         index: u32,
         packet: &[u8],
-        reduction: Reduction,
+        (level, size): (Level, Size),
         (recorded, applied): (Orientation, Orientation),
     ) -> Result<RgbFrame> {
-        let scale = match reduction {
-            Reduction::Half => Scale::Half,
-            Reduction::Quarter => Scale::Quarter,
-            Reduction::Eighth => Scale::Eighth,
+        let scale = match level {
+            Level::One => Scale::Half,
+            Level::Two => Scale::Quarter,
+            Level::Three => Scale::Eighth,
         };
         let frame = decode_frame_reduced(packet, scale)?;
         let mut metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
         metadata
             .exif
-            .insert("decoder-reduction".into(), reduction.name().into());
-        let size = reduction
-            .size(self.size)
-            .context("the reduction leaves no picture")?;
-        let f = reduction.factor();
+            .insert("decoder-downscale".into(), level.number().to_string());
+        let f = factor(level);
         let (x, y) = (self.crop.x / f, self.crop.y / f);
         let crop = Rect {
             x,
@@ -372,8 +374,8 @@ impl ProResRaw {
         };
         ensure!(
             crop.width > 0 && crop.height > 0,
-            "the recommended crop leaves no picture at {} size",
-            reduction.name()
+            "the recommended crop leaves no picture at level {}",
+            level.number()
         );
         RgbSensor {
             size,
@@ -385,8 +387,8 @@ impl ProResRaw {
             white: f32::from(frame.header.white_level),
             clipping: Some([1.; 3]),
             demosaic: format!(
-                "proresraw_rs {}-resolution decode (1 pixel per {f}×{f} sensels)",
-                reduction.name()
+                "proresraw_rs decoder downscale level {} (1 pixel per {f}×{f} sensels)",
+                level.number()
             ),
         }
         .frame(&frame.samples, Normalize::Yes, recorded, applied, metadata)
@@ -489,10 +491,10 @@ impl Clip for ProResRaw {
             "raw codes are only available from the mosaic"
         );
         match request.samples {
-            Samples::Reduced(r) if self.reduced.contains(&r) => {
-                self.reduced(index, &packet, r, orientation)
+            Samples::Downscaled(l) if let Some(level) = self.levels.resolve(l) => {
+                self.downscaled(index, &packet, level, orientation)
             }
-            // Full size, also for a reduction the frame is too small for.
+            // Full size, also for a clip too small for any level.
             _ if request.resident => {
                 return self
                     .packet_frame(index, packet, orientation)

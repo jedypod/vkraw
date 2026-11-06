@@ -10,7 +10,7 @@ use vkraw_core::{
     develop::{CfaMode, DevelopOptions},
     encoding::ExrSettings,
     image::{BayerPattern, CfaPattern, OrientOptions, Orientation, Rect, Size},
-    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, Reduction, RgbFrame, Samples},
+    raw::{DecodeRequest, Decoded, Layout, Level, Normalize, Probed, RgbFrame, Samples},
     scheduling::{self, Job, ScheduleOptions},
     source::{self, FrameSource},
 };
@@ -305,13 +305,13 @@ fn reduced_decodes_come_straight_from_the_bitstream() {
     let white = f32::from(spec.white_level);
     let black = f32::from(BLACK_LEVEL);
     for (reduction, scale) in [
-        (Reduction::Half, proresraw_rs::Scale::Half),
-        (Reduction::Quarter, proresraw_rs::Scale::Quarter),
-        (Reduction::Eighth, proresraw_rs::Scale::Eighth),
+        (Level::One, proresraw_rs::Scale::Half),
+        (Level::Two, proresraw_rs::Scale::Quarter),
+        (Level::Three, proresraw_rs::Scale::Eighth),
     ] {
-        let f = reduction.factor();
+        let f = 2 << reduction.index();
         let size = Size::new(48 / f, 32 / f).unwrap();
-        let samples = Samples::Reduced(reduction);
+        let samples = Samples::Downscaled(reduction);
         assert_eq!(
             source::probe(&frame(&path, 0), samples).unwrap().unwrap(),
             Probed {
@@ -334,9 +334,14 @@ fn reduced_decodes_come_straight_from_the_bitstream() {
         assert_eq!(decoded.active_area, Rect::full(size));
         assert_eq!(decoded.clipping, Some([1.; 3]));
         assert_eq!(decoded.white_level, white);
-        assert_eq!(decoded.metadata.exif["decoder-reduction"], reduction.name());
+        assert_eq!(
+            decoded.metadata.exif["decoder-downscale"],
+            reduction.number().to_string()
+        );
         assert!(
-            decoded.demosaic.contains(reduction.name()),
+            decoded
+                .demosaic
+                .contains(&format!("level {}", reduction.number())),
             "{}",
             decoded.demosaic
         );
@@ -546,9 +551,9 @@ fn decoder_rgb_develops_with_its_origin_in_the_metadata() {
             None,
         ),
         (
-            Samples::Reduced(Reduction::Half),
-            "proresraw_rs half-resolution decode (1 pixel per 2×2 sensels)",
-            Some("half"),
+            Samples::Downscaled(Level::One),
+            "proresraw_rs decoder downscale level 1 (1 pixel per 2×2 sensels)",
+            Some("1"),
         ),
     ] {
         let options = DevelopOptions {
@@ -562,7 +567,7 @@ fn decoder_rgb_develops_with_its_origin_in_the_metadata() {
         assert_eq!(metadata["demosaic"], demosaic);
         assert_eq!(metadata["highlight-clipping-source"], "decoder");
         assert_eq!(
-            metadata.get("decoder-reduction").map(String::as_str),
+            metadata.get("decoder-downscale").map(String::as_str),
             reduction
         );
         // And through a batch, planned from the delivered size.
@@ -808,7 +813,7 @@ fn develops_ask_for_packets_only_when_no_host_stage_reads_the_pixels() {
             ..full.clone()
         },
         DevelopOptions {
-            samples: Samples::Reduced(Reduction::Half),
+            samples: Samples::Downscaled(Level::One),
             ..full.clone()
         },
     ] {
@@ -1453,7 +1458,7 @@ fn dataset_decoder_demosaic_agrees_with_vkraws() {
     // Half size against the full result averaged over each 2x2 cell.
     let half = pixels(
         vkraw_core::develop::develop_rgb(
-            rgb(&path, Samples::Reduced(Reduction::Half)),
+            rgb(&path, Samples::Downscaled(Level::One)),
             &options,
             &CpuBackend,
         )
@@ -1480,10 +1485,10 @@ fn dataset_decoder_demosaic_agrees_with_vkraws() {
     assert!(worst < 0.02, "{worst}");
     if let Some(fx6) = dataset_clip("fx6") {
         let clip = source::open_clip(&fx6).unwrap();
-        for reduction in Reduction::ALL {
-            let samples = Samples::Reduced(reduction);
+        for reduction in Level::ALL {
+            let samples = Samples::Downscaled(reduction);
             let decoded = rgb(&fx6, samples);
-            let f = reduction.factor();
+            let f = 2 << reduction.index();
             let expected = Size::new(
                 clip.summary().size.width / f,
                 clip.summary().size.height / f,
