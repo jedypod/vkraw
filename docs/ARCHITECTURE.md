@@ -419,7 +419,13 @@ Design choices on the GPU side:
   result. Highlight reconstruction such as RHI (the default) needs the
   planes on the CPU, so such frames keep the readback route. Previews keep
   decoding to pixels, which their cache holds; the planner reserves a
-  packet frame's host route.
+  packet frame's host route. Packets take two develop lanes when two
+  resident develops fit the GPU memory limit at the default band height
+  (`prores_raw_resident_lanes`, the packet counterpart of `develop_lanes`):
+  each records under the GPU lock and waits for and copies its output
+  outside it in a lease of its own, so one frame computes while the other
+  copies. The second lane also charges the host budget a second workspace
+  sized for the host route, so a fallback still fits.
 - **Hot-pixel repair stays on the CPU in auto mode.** The next stage (clipping
   analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
   would cost more than it saves. With `--backend gpu` it runs on the device.
