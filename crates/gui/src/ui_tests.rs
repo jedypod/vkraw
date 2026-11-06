@@ -2264,9 +2264,12 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
     let app = h.state();
     assert_eq!(app.settings.format, vkraw_app::settings::Format::ProRes);
     assert_eq!(app.settings.prores.lut.as_deref(), Some(lut.as_path()));
-    assert_eq!(viewer(app).state.display.gamma, 1.);
-    // Gamma stays adjustable under the LUT; clearing restores the earlier value.
-    viewer(h.state()).state.display.gamma = 1.8;
+    // The LUT applies in place of the gamma, which is kept for when it is off.
+    assert!(viewer(app).applied_lut().is_some());
+    assert_eq!(viewer(app).state.display.gamma, 2.4);
+    viewer(h.state()).state.display.lut = false;
+    h.step();
+    assert!(viewer(h.state()).applied_lut().is_none());
     h.state_mut().set_lut(None);
     until(&mut h, "LUT cleared", |app| viewer(app).lut.is_none());
     assert_eq!(viewer(h.state()).state.display.gamma, 2.4);

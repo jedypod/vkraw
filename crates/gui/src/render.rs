@@ -507,17 +507,18 @@ impl ImageRenderer {
             let (lut_min, lut_scale, lut_size) = cube.map_or(([0.; 3], [1.; 3], 2), |c| {
                 (c.domain().0, c.scale(), c.size() as u32)
             });
-            let flags = if cube.is_some() {
-                4
+            // A LUT encodes for display itself: no tonescale or gamma.
+            let (flags, inv_gamma) = if cube.is_some() {
+                (4, 1.)
             } else {
-                u32::from(display.tonescale) << 1
+                (u32::from(display.tonescale) << 1, 1. / display.gamma)
             };
             queue.write_buffer(
                 &self.uniforms,
                 0,
                 bytemuck::bytes_of(&Uniforms {
                     scale: display.scale(),
-                    inv_gamma: 1. / display.gamma,
+                    inv_gamma,
                     channels: display.channels.index(),
                     flags: u32::from(self.srgb_target)
                         | flags
@@ -1151,7 +1152,7 @@ mod tests {
                             gamma,
                             channels: vkraw_app::display::Channels::Rgb,
                             tonescale,
-                            gamma_before_lut: None,
+                            ..Default::default()
                         };
                         let pixels = readback(
                             &device,
@@ -1259,13 +1260,12 @@ mod tests {
             for (exposure, gamma, tonescale) in
                 [(0., 1., true), (1.5, 2.2, false), (-2., 1., false)]
             {
-                let mut display = Display {
+                let display = Display {
                     exposure,
                     gamma,
                     tonescale,
                     ..Default::default()
                 };
-                display.gamma_before_lut = Some(2.2);
                 let pixels = readback_lut(
                     &device,
                     &queue,

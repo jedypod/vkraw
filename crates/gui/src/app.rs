@@ -1302,8 +1302,8 @@ impl VKrawApp {
         }));
     }
     /// Show the movie LUT in the viewer while ProRes output has one, loading it when
-    /// its file or colorspace changes. Gamma is set to 1 when a LUT appears and
-    /// restored when it goes.
+    /// its file or colorspace changes. A newly loaded LUT switches the viewer's
+    /// LUT preview on.
     fn sync_viewer_lut(&mut self, viewer: &mut ViewerShared) {
         let p = &self.settings.prores;
         let wanted = match (&p.lut, self.settings.movie()) {
@@ -1332,18 +1332,15 @@ impl VKrawApp {
                 };
                 ((colorspace.id, path), loaded)
             });
-        }
-        let lut = self.viewer_lut.as_ref().and_then(|(_, lut)| lut.clone());
-        let shown = viewer.lut.is_some();
-        viewer.lut = lut;
-        if shown != viewer.lut.is_some() {
-            if shown {
-                viewer.state.display.clear_lut();
-            } else {
-                viewer.state.display.load_lut();
+            if self
+                .viewer_lut
+                .as_ref()
+                .is_some_and(|(_, lut)| lut.is_some())
+            {
+                viewer.state.display.lut = true;
             }
-            viewer.sync_display_text();
         }
+        viewer.lut = self.viewer_lut.as_ref().and_then(|(_, lut)| lut.clone());
     }
     /// Files dropped on a window: one `.cube` loads the movie LUT, the rest are imported.
     pub(crate) fn drop_paths(

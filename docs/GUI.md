@@ -299,9 +299,12 @@ With ProRes output and a `.cube` LUT loaded (an export setting the viewer
 mirrors), the tonescale is replaced: each channel of `X` is encoded by the
 movie colorspace's log curve (the same 65537-entry table the export uses) and
 the triple is looked up in the LUT with the export's tetrahedral
-interpolation, `T = LUT(curve(X))`, before the same clamp and gamma. Loading a
-LUT sets the gamma to 1, so the LUT's output is shown as it is; the gamma stays
-adjustable, and clearing the LUT restores the previous value.
+interpolation, `T = LUT(curve(X))`, then clamped and shown as it is: the LUT
+encodes for display, so the gamma control is disabled while it applies. The
+shaper is the ProRes output colorspace. The **LUT** checkbox at the right of
+the viewer controls switches the preview on and off (the export always applies
+the LUT); loading a LUT switches it on, and with it off the tonescale and gamma
+apply as usual.
 
 `D` is the value written to the window's framebuffer. There is no piecewise
 sRGB curve, display-gamut conversion, chromatic adaptation or automatic
@@ -325,12 +328,15 @@ count is in the status line).
 - **Gamma**: a linear slider from 0.2 to 4.0, default 2.2; type an exact value,
   Ctrl+click or press *2.2* to reset. Hold **Y** and drag horizontally over
   the image to adjust. Increasing G lightens mid-tones. This
-  is separate from the demosaic interpolation transfer.
+  is separate from the demosaic interpolation transfer. Disabled while a LUT
+  is shown.
 - **Channels**: RGB, or R, G or B replicated to grey before exposure, tonescale
   and gamma.
   Press **R**, **G** or **B** to show that channel and again to return to RGB.
-- **Reset display** (**Shift+R**) restores 0 EV, tonescale on, gamma 2.2 (1
-  while a LUT is shown) and RGB.
+- **Reset display** (**Shift+R**) restores 0 EV, LUT on, tonescale on, gamma
+  2.2 and RGB.
+- **LUT** and **tonescale** sit at the right end of the controls. **LUT** is
+  available while a LUT is loaded, and switches its preview on and off.
 
 Exposure, tonescale, gamma and channels are display preferences only: they
 never change processing, exports or metadata (the LUT is part of the export

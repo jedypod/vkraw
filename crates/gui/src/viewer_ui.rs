@@ -102,7 +102,8 @@ pub struct ViewerShared {
     pub details_open: bool,
     pub sequence: Option<Arc<Sequence<FrameId>>>,
     pub requested_frame: Option<FrameId>,
-    /// The movie LUT shown in place of the tonescale.
+    /// The loaded movie LUT, shown in place of tonescale and gamma while the
+    /// display's LUT switch is on ([`ViewerShared::applied_lut`]).
     pub lut: Option<Arc<crate::render::ViewerLut>>,
     /// The viewer is its own native window (keys apply whenever it has focus).
     native: bool,
@@ -263,13 +264,13 @@ impl ViewerShared {
         }
         self.image_dimensions = Some(dimensions);
     }
-    /// Default display controls; with a LUT shown, gamma 1 as loading it sets.
     fn reset_display(&mut self) {
         self.state.display = display::Display::default();
-        if self.lut.is_some() {
-            self.state.display.load_lut();
-        }
         self.sync_display_text();
+    }
+    /// The loaded LUT while the LUT switch applies it.
+    pub fn applied_lut(&self) -> Option<&Arc<crate::render::ViewerLut>> {
+        self.lut.as_ref().filter(|_| self.state.display.lut)
     }
     pub fn sync_display_text(&mut self) {
         self.exposure_text = format!("{:+.2}", self.state.display.exposure);
@@ -654,69 +655,27 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.exposure_error = None;
         }
         ui.separator();
-        match &s.lut {
-            Some(_) => {
-                ui.add_enabled(
-                    false,
-                    egui::Checkbox::new(&mut s.state.display.tonescale, "tonescale"),
-                )
-                .on_disabled_hover_text("The ProRes LUT replaces the tonescale. Clear the LUT in the ProRes settings to use it.");
-            }
-            None => {
-                ui.checkbox(&mut s.state.display.tonescale, "tonescale")
-                    .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.");
-            }
-        }
-        ui.separator();
-        ui.label("Gamma").on_hover_text(
-            "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
-        );
-        let edit = crate::numeric::edit(
-            ui,
-            &mut s.gamma_text,
-            egui::Id::new("vkraw-viewer-gamma"),
-            44.,
-        );
-        let r = edit
-            .response
-            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets to 2.2");
-        if edit.reset {
-            s.state.display.gamma = display::GAMMA_DEFAULT;
-            s.sync_display_text();
-        } else if edit.changed {
-            match display::parse_gamma(&s.gamma_text) {
-                Ok(v) => {
-                    s.state.display.gamma = v;
-                    s.gamma_error = None;
-                }
-                Err(e) => s.gamma_error = Some(e),
-            }
-        }
-        if r.lost_focus() && s.gamma_error.is_none() {
-            s.gamma_text = format!("{:.2}", s.state.display.gamma);
-        }
-        let mut g = s.state.display.gamma;
-        let r = crate::numeric::slider(
-            ui,
-            egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX).show_value(false)
-)
-        .on_hover_text("Ctrl-click resets to 2.2. Hold Y and drag over the image to adjust.");
-        if crate::settings_ui::reset_click(ui, &r) {
-            s.state.display.gamma = display::GAMMA_DEFAULT;
-            s.sync_display_text();
-        } else if r.changed() {
-            s.state.display.gamma = g;
-            s.gamma_text = format!("{g:.2}");
-            s.gamma_error = None;
-        }
+        let lut_applied = s.applied_lut().is_some();
+        ui.add_enabled_ui(!lut_applied, |ui| gamma_controls(ui, s));
         ui.separator();
         if ui
             .button("Reset display")
-            .on_hover_text("Exposure 0 EV, tonescale on, gamma 2.2 (1 with a LUT), RGB (Shift+R)")
+            .on_hover_text("Exposure 0 EV, LUT on, tonescale on, gamma 2.2, RGB (Shift+R)")
             .clicked()
         {
             s.reset_display();
         }
+        ui.separator();
+        let lut_loaded = s.lut.is_some();
+        ui.add_enabled(lut_loaded, egui::Checkbox::new(&mut s.state.display.lut, "LUT"))
+            .on_hover_text("Shows the ProRes LUT: exposure, then the output colorspace's curve as the shaper, then the LUT, shown as it is without tonescale or gamma. Preview only; the export applies the LUT regardless.")
+            .on_disabled_hover_text("Load a .cube LUT in the ProRes settings (or drop one on the window) to preview it.");
+        ui.add_enabled(
+            !lut_applied,
+            egui::Checkbox::new(&mut s.state.display.tonescale, "tonescale"),
+        )
+        .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.")
+        .on_disabled_hover_text("The LUT replaces the tonescale. Untick LUT to use it.");
     });
     for error in [&s.exposure_error, &s.gamma_error].into_iter().flatten() {
         ui.colored_label(
@@ -725,6 +684,53 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
     }
     ui.add_space(2.);
+}
+/// The gamma field and slider.
+fn gamma_controls(ui: &mut Ui, s: &mut ViewerShared) {
+    ui.label("Gamma").on_hover_text(
+            "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
+        );
+    let edit = crate::numeric::edit(
+        ui,
+        &mut s.gamma_text,
+        egui::Id::new("vkraw-viewer-gamma"),
+        44.,
+    );
+    let r = edit
+            .response
+            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets to 2.2");
+    if edit.reset {
+        s.state.display.gamma = display::GAMMA_DEFAULT;
+        s.sync_display_text();
+    } else if edit.changed {
+        match display::parse_gamma(&s.gamma_text) {
+            Ok(v) => {
+                s.state.display.gamma = v;
+                s.gamma_error = None;
+            }
+            Err(e) => s.gamma_error = Some(e),
+        }
+    }
+    if r.lost_focus() && s.gamma_error.is_none() {
+        s.gamma_text = format!("{:.2}", s.state.display.gamma);
+    }
+    let mut g = s.state.display.gamma;
+    let r = crate::numeric::slider(
+        ui,
+        egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX).show_value(false),
+    )
+    .on_hover_text("Ctrl-click resets to 2.2. Hold Y and drag over the image to adjust.")
+    .on_disabled_hover_text(
+        "The LUT encodes for display, so no gamma applies. Untick LUT to adjust it.",
+    );
+    if crate::settings_ui::reset_click(ui, &r) {
+        s.state.display.gamma = display::GAMMA_DEFAULT;
+        s.sync_display_text();
+    } else if r.changed() {
+        s.state.display.gamma = g;
+        s.gamma_text = format!("{g:.2}");
+        s.gamma_error = None;
+    }
 }
 /// The zoom: a menu of framings and preset zooms that shows the current zoom;
 /// a double-click types one instead.
@@ -1222,6 +1228,8 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     // Holding E or Y while dragging adjusts exposure or gamma instead of
     // panning: left lowers, right raises.
     let (hold_e, hold_y) = ui.input(|i| (i.key_down(egui::Key::E), i.key_down(egui::Key::Y)));
+    // Gamma is fixed at 1 under an applied LUT.
+    let hold_y = hold_y && s.applied_lut().is_none();
     let adjusting = !typing && !ctrl && (hold_e || hold_y);
     if adjusting && response.dragged_by(egui::PointerButton::Primary) {
         let dx = response.drag_delta().x;
@@ -1294,7 +1302,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
                 .and_then(|snapshot| snapshot.cached.as_ref().map(|(image, _)| image.revision)),
             quads,
             display: s.state.display,
-            lut: s.lut.clone(),
+            lut: s.applied_lut().cloned(),
             correction,
         },
     ));
