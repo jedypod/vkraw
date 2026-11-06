@@ -145,7 +145,18 @@ fn frames_decode_to_braw_rs_reconstruction() {
                 format!("{}x{}", f.crop_size[0], f.crop_size[1])
             );
             assert!(m.exif.contains_key("braw/kelvin"), "{name}");
-            assert!(m.warnings.is_empty(), "{name}: {:?}", m.warnings);
+            match f.anamorphic {
+                None => assert!(m.warnings.is_empty(), "{name}: {:?}", m.warnings),
+                Some(squeeze) => {
+                    assert_eq!(m.exif["braw/anamorphic"], squeeze);
+                    assert_eq!(
+                        m.warnings,
+                        [format!(
+                            "recorded through a {squeeze} anamorphic lens; frames keep the squeezed aspect"
+                        )]
+                    );
+                }
+            }
             assert_eq!(
                 source::stored_bytes(&frame(&path, index)).unwrap(),
                 sample.len()

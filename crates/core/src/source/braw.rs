@@ -171,6 +171,13 @@ fn clip_warnings(meta: &ClipMetadata) -> Vec<String> {
             "the clip records no crop; frames include the coded picture's padding".to_owned(),
         );
     }
+    // Frames keep the sensor's pixels, as for every source; resampling to
+    // the desqueezed aspect is left to the viewer or the grade.
+    if let Some(squeeze) = meta.anamorphic().filter(|s| !s.is_empty()) {
+        warnings.push(format!(
+            "recorded through a {squeeze} anamorphic lens; frames keep the squeezed aspect"
+        ));
+    }
     warnings
 }
 /// The start of the sample at `(offset, size)`: its frame metadata and
