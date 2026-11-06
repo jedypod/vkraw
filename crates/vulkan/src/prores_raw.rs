@@ -547,4 +547,66 @@ mod tests {
         assert!(route.gpu.is_some());
         assert_identical(&planes, &host(&packet), "after the failure");
     }
+
+    /// The first clip in `VKRAW_PRORES_RAW_DATASET` (or a directory in it)
+    /// whose file name contains `name`, case-insensitively.
+    fn dataset_clip(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+        let mut clips = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                clips.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            } else {
+                clips.push(path);
+            }
+        }
+        clips.sort();
+        clips.into_iter().find(|p| {
+            vkraw_core::source::supported(p)
+                && p.file_name()
+                    .is_some_and(|f| f.to_string_lossy().to_lowercase().contains(name))
+        })
+    }
+
+    /// Real clips, when `VKRAW_PRORES_RAW_DATASET` names a directory of
+    /// them: the first frame of each camera's clip decodes and converts on
+    /// the GPU to the host's planes bit for bit, at the default band height
+    /// and in the shortest bands the memory limit halves to.
+    #[test]
+    fn dataset_frames_match_the_host() {
+        let Some(root) = std::env::var_os("VKRAW_PRORES_RAW_DATASET") else {
+            return;
+        };
+        let Some(gpu) = gpu() else { return };
+        for name in ["fx6", "a7s", "a001", "prores_raw_test"] {
+            let Some(path) = dataset_clip(root.as_ref(), name) else {
+                eprintln!("no clip named like {name} in the dataset; skipped");
+                continue;
+            };
+            let file = std::fs::File::open(&path).unwrap();
+            let track =
+                proresraw_rs::mov::read_video_track(&file, proresraw_rs::is_prores_raw_fourcc)
+                    .unwrap();
+            let sample = &track.samples[0];
+            let mut packet = vec![0; sample.size as usize];
+            proresraw_rs::mov::read_at(&file, sample.offset, &mut packet).unwrap();
+            let start = Instant::now();
+            let expected = host(&packet);
+            let host_time = start.elapsed();
+            for rows in [None, Some(MIN_BAND_ROWS)] {
+                let start = Instant::now();
+                let planes = develop(&gpu, &packet, rows).expect("the GPU takes the frame");
+                eprintln!(
+                    "{}: host {host_time:.1?}, GPU in {rows:?} rows {:.1?}",
+                    path.display(),
+                    start.elapsed()
+                );
+                assert_identical(
+                    &planes,
+                    &expected,
+                    &format!("{} in {rows:?} rows", path.display()),
+                );
+            }
+        }
+    }
 }
