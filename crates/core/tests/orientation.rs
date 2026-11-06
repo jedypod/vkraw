@@ -22,7 +22,7 @@ const IGNORE: OrientOptions = OrientOptions {
 fn load(path: &std::path::Path, orient: OrientOptions) -> raw::RawFrame {
     match raw::decode(path, raw::Normalize::Yes, orient).unwrap() {
         raw::Decoded::Cfa(frame) => frame,
-        raw::Decoded::Rgb(_) => panic!("Bayer fixture"),
+        _ => panic!("Bayer fixture"),
     }
 }
 fn rgb(frame: &DevelopedFrame) -> &vkraw_core::image::RgbImage<vkraw_core::image::Linear> {

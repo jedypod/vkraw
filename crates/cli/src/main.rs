@@ -1107,6 +1107,7 @@ fn solve(cli: &Cli) -> Result<()> {
             normalize: vkraw_core::raw::Normalize::Yes,
             orient: options.orient,
             samples: vkraw_core::raw::Samples::Mosaic,
+            resident: false,
         };
         let decoded = vkraw_core::source::decode(&source, request)
             .with_context(|| format!("decode {}", path.display()))?;

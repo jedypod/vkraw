@@ -89,6 +89,7 @@ pub fn presolve(
     let solve = match source::decode(first, DecodeRequest::for_options(develop))? {
         Decoded::Cfa(frame) => vkraw_core::develop::solve_lateral_ca(frame, &options)?,
         Decoded::Rgb(frame) => vkraw_core::develop::solve_lateral_ca_rgb(frame, &options)?,
+        Decoded::Packet(_) => anyhow::bail!("a lateral CA solve needs the frame's pixels"),
     };
     if let Some(solve) = solve {
         let _ = slot.set(solve);

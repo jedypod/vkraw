@@ -14,7 +14,7 @@ fn sensor_layout(path: &std::path::Path) -> raw::RawFrame {
     };
     match raw::decode(path, raw::Normalize::Yes, ignore).unwrap() {
         raw::Decoded::Cfa(frame) => frame,
-        raw::Decoded::Rgb(_) => panic!("Bayer fixture"),
+        _ => panic!("Bayer fixture"),
     }
 }
 #[test]

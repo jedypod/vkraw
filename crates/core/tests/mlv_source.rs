@@ -59,6 +59,7 @@ fn decode(
         normalize,
         orient,
         samples: Samples::Mosaic,
+        resident: false,
     };
     source::decode(source, request)
 }
@@ -144,6 +145,7 @@ fn mlv_clips_give_their_mosaic_whatever_is_asked() {
             normalize: Normalize::Yes,
             orient: OrientOptions::default(),
             samples,
+            resident: false,
         };
         let decoded = source::decode(&frame(&path, 0), request).unwrap();
         assert!(matches!(decoded, Decoded::Cfa(_)));

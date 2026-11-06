@@ -353,6 +353,12 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<Option<DecoderPlanes>> {
         Ok(None)
     }
+    /// Whether this backend may develop a ProRes RAW frame from its packet
+    /// on its GPU, decode and all, so a develop asks the clip for one
+    /// ([`crate::raw::DecodeRequest::for_develop`]).
+    fn develops_prores_raw_resident(&self) -> bool {
+        false
+    }
     fn supports_transfer(
         &self,
         _: &dyn DemosaicAlgorithm,

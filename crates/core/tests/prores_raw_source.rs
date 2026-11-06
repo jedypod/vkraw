@@ -2,7 +2,7 @@
 //! crop, metadata, other movies, concurrent frames and a full batch.
 #[path = "../../../tests/support/prores_raw.rs"]
 mod prores_raw;
-use prores_raw::{set_display_matrix, spec, write_clip, write_movie};
+use prores_raw::{display_matrix, set_display_matrix, spec, write_clip, write_movie};
 use proresraw_rs::{BLACK_LEVEL, synth::Spec};
 use std::path::Path;
 use vkraw_core::{
@@ -25,6 +25,7 @@ fn decode(
         normalize,
         orient,
         samples: Samples::Mosaic,
+        resident: false,
     };
     source::decode(source, request)
 }
@@ -43,7 +44,7 @@ fn oriented(
 ) -> vkraw_core::raw::RawFrame {
     match decode(&frame(path, index), normalize, orient).unwrap() {
         Decoded::Cfa(raw) => raw,
-        Decoded::Rgb(_) => panic!("a ProRes RAW frame is a mosaic"),
+        _ => panic!("a ProRes RAW frame is a mosaic"),
     }
 }
 
@@ -191,12 +192,13 @@ fn request(samples: Samples, orient: OrientOptions) -> DecodeRequest {
         normalize: Normalize::Yes,
         orient,
         samples,
+        resident: false,
     }
 }
 fn rgb(path: &Path, samples: Samples) -> RgbFrame {
     match source::decode(&frame(path, 0), request(samples, OrientOptions::default())).unwrap() {
         Decoded::Rgb(rgb) => rgb,
-        Decoded::Cfa(_) => panic!("asked the decoder for RGB"),
+        _ => panic!("asked the decoder for RGB"),
     }
 }
 
@@ -646,7 +648,7 @@ fn the_decoder_demosaic_takes_a_backends_planes() {
         let request = request(Samples::DecoderRgb, OrientOptions::default());
         match source::decode_on(&frame(&path, 0), request, backend, route).unwrap() {
             Decoded::Rgb(rgb) => rgb,
-            Decoded::Cfa(_) => panic!("asked the decoder for RGB"),
+            _ => panic!("asked the decoder for RGB"),
         }
     };
     let gpu = Planted {
@@ -717,6 +719,225 @@ fn the_decoder_demosaic_takes_a_backends_planes() {
         let decode = timings.trace.step("decode").unwrap();
         assert_eq!(decode.ran, ran);
     }
+}
+
+/// A backend that would develop ProRes RAW frames from their packets on a
+/// GPU, for the requests developing on it makes.
+struct Resident;
+impl vkraw_core::backend::ComputeBackend for Resident {
+    fn develops_prores_raw_resident(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "resident"
+    }
+    fn supports(&self, _: &dyn vkraw_core::backend::DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+    ) -> anyhow::Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+        input: &vkraw_core::image::CfaImage<vkraw_core::image::Interpolation>,
+    ) -> anyhow::Result<vkraw_core::image::RgbImage<vkraw_core::image::Interpolation>> {
+        CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+/// A develop asks for a packet only from a backend that develops one on
+/// its GPU, for full-resolution decoder RGB, when nothing on the host reads
+/// the pixels: no CFA export, no highlight method reading clip levels, no
+/// axial CA, and no lateral CA solve still to measure.
+#[test]
+fn develops_ask_for_packets_only_when_no_host_stage_reads_the_pixels() {
+    use vkraw_core::lateral_ca::{Shared, Source};
+    let full = DevelopOptions {
+        samples: Samples::DecoderRgb,
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    let resident = |options: &DevelopOptions| DecodeRequest::for_develop(options, &Resident);
+    assert!(resident(&full).resident);
+    assert_eq!(
+        DecodeRequest {
+            resident: false,
+            ..resident(&full)
+        },
+        DecodeRequest::for_options(&full)
+    );
+    assert!(!DecodeRequest::for_develop(&full, &CpuBackend).resident);
+    assert!(!DecodeRequest::for_options(&full).resident);
+    let solve: vkraw_core::lateral_ca::Solve = "0.001 0 0 0 0 -0.001 0 0 0 0".parse().unwrap();
+    let solved = Shared::default();
+    let _ = solved.set(solve.clone());
+    for (source, expected) in [
+        (Source::Measure, false),
+        (Source::Fixed(solve), true),
+        (Source::Shared(Shared::default()), false),
+        (Source::Shared(solved), true),
+    ] {
+        let options = DevelopOptions {
+            lateral_ca: Some(Default::default()),
+            lateral_ca_source: source.clone(),
+            ..full.clone()
+        };
+        assert_eq!(resident(&options).resident, expected, "{source:?}");
+    }
+    for declined in [
+        // RHI reads the clip levels and rewrites the planes on the host.
+        DevelopOptions {
+            highlight: DevelopOptions::default().highlight,
+            ..full.clone()
+        },
+        DevelopOptions {
+            axial_ca: Some(Default::default()),
+            ..full.clone()
+        },
+        DevelopOptions {
+            cfa: Some(CfaMode::Normalized),
+            ..full.clone()
+        },
+        DevelopOptions {
+            samples: Samples::Mosaic,
+            ..full.clone()
+        },
+        DevelopOptions {
+            samples: Samples::Reduced(Reduction::Half),
+            ..full.clone()
+        },
+    ] {
+        assert!(!resident(&declined).resident);
+    }
+}
+
+/// A resident request gets the frame's packet with the geometry and
+/// metadata of its decoder RGB, in every orientation; decoding it gives the
+/// frame the clip delivers otherwise, bit for bit, on the host and on a
+/// backend's GPU, with the warning for skipped tiles.
+#[test]
+fn packets_materialize_as_the_clip_decodes_its_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = Spec {
+        crop: proresraw_rs::Crop {
+            left: 16,
+            right: 8,
+            top: 4,
+            bottom: 2,
+        },
+        // Random tile headers: some tiles are invalid and skipped.
+        valid_tiles: false,
+        ..Spec::new(240, 176, proresraw_rs::BayerPattern::Gbrg)
+    };
+    let stored = dir.path().join("stored.mov");
+    write_clip(&stored, &spec, 3, (25, 1));
+    let mut warned = false;
+    for exif in 1..=8 {
+        let path = dir.path().join(format!("{exif}.mov"));
+        std::fs::copy(&stored, &path).unwrap();
+        set_display_matrix(&path, display_matrix(exif));
+        for index in 0..3 {
+            let packet_request = DecodeRequest {
+                resident: true,
+                ..request(Samples::DecoderRgb, OrientOptions::default())
+            };
+            let decoded = source::decode(&frame(&path, index), packet_request).unwrap();
+            let expected = rgb_frame(&path, index);
+            warned |= expected
+                .metadata
+                .warnings
+                .iter()
+                .any(|w| w.contains("tiles"));
+            assert_eq!(decoded.size(), expected.rgb.size());
+            assert_eq!(decoded.layout(), Layout::Rgb);
+            let Decoded::Packet(packet) = decoded else {
+                panic!("asked for a packet")
+            };
+            assert_eq!(packet.size, Size::new(240, 176).unwrap());
+            assert_eq!(packet.crop, expected.crop);
+            assert_eq!(packet.active_area, expected.active_area);
+            assert_eq!(packet.applied_orientation, Orientation(exif));
+            assert_eq!(packet.source_orientation, expected.source_orientation);
+            assert_eq!(packet.white_level, expected.white_level);
+            assert_eq!(Some(packet.clipping), expected.clipping);
+            assert_eq!(packet.demosaic, expected.demosaic);
+            assert_eq!(packet.metadata.exif, expected.metadata.exif);
+            assert!(
+                packet
+                    .metadata
+                    .warnings
+                    .iter()
+                    .all(|w| !w.contains("tiles"))
+            );
+            for (backend, ran) in [
+                (
+                    &CpuBackend as &dyn vkraw_core::backend::ComputeBackend,
+                    vkraw_core::trace::Ran::Cpu,
+                ),
+                (
+                    &Planted {
+                        develops: false,
+                        skipped: 0,
+                    },
+                    vkraw_core::trace::Ran::Cpu,
+                ),
+            ] {
+                let mut route = vkraw_core::trace::Route::default();
+                let materialized = packet.clone().materialize(backend, &mut route).unwrap();
+                assert_eq!(route.ran, ran);
+                assert_same_frame(&materialized, &expected);
+            }
+            // A backend's GPU planes become the frame as the clip turns them.
+            let gpu = Planted {
+                develops: true,
+                skipped: 3,
+            };
+            let mut route = vkraw_core::trace::Route::default();
+            let materialized = packet.clone().materialize(&gpu, &mut route).unwrap();
+            let mut route = vkraw_core::trace::Route::default();
+            let request = request(Samples::DecoderRgb, OrientOptions::default());
+            let Decoded::Rgb(planted) =
+                source::decode_on(&frame(&path, index), request, &gpu, &mut route).unwrap()
+            else {
+                panic!("asked the decoder for RGB")
+            };
+            assert_same_frame(&materialized, &planted);
+        }
+    }
+    assert!(warned, "no frame had invalid tiles");
+}
+fn rgb_frame(path: &Path, index: u32) -> RgbFrame {
+    let request = request(Samples::DecoderRgb, OrientOptions::default());
+    match source::decode(&frame(path, index), request).unwrap() {
+        Decoded::Rgb(rgb) => rgb,
+        _ => panic!("asked the decoder for RGB"),
+    }
+}
+fn assert_same_frame(a: &RgbFrame, b: &RgbFrame) {
+    assert_eq!(a.rgb.size(), b.rgb.size());
+    for (a, b) in a.rgb.planes().iter().zip(b.rgb.planes()) {
+        let differ = a
+            .data()
+            .iter()
+            .zip(b.data())
+            .position(|(a, b)| a.to_bits() != b.to_bits());
+        assert_eq!(differ, None);
+    }
+    assert_eq!(a.crop, b.crop);
+    assert_eq!(a.active_area, b.active_area);
+    assert_eq!(a.source_orientation, b.source_orientation);
+    assert_eq!(a.applied_orientation, b.applied_orientation);
+    assert_eq!(a.white_level, b.white_level);
+    assert_eq!(a.clipping, b.clipping);
+    assert_eq!(a.demosaic, b.demosaic);
+    assert_eq!(a.metadata.warnings, b.metadata.warnings);
+    assert_eq!(a.metadata.exif, b.metadata.exif);
+    assert_eq!(a.metadata.tags, b.metadata.tags);
 }
 
 /// Real clips, when `VKRAW_PRORES_RAW_DATASET` names a directory of them

@@ -1125,6 +1125,8 @@ fn decode_frame(
                 plan.after_decode_rgb(frame, highlights.clipping, lease.share.total(), backend)?;
             (Prepared::Rgb(highlights), resources)
         }
+        // Batch frames ask for no packet yet.
+        raw::Decoded::Packet(_) => anyhow::bail!("a ProRes RAW frame was left undecoded"),
     };
     // Reservation waits are queueing, not RAW decode work.
     let decode_time = start.elapsed() - highlights.time();
@@ -1199,7 +1201,7 @@ fn develop_frame(
     // The transfer of the algorithm this frame's CFA runs.
     let transfer = match &frame {
         raw::Decoded::Cfa(frame) => options.for_cfa(frame.mosaic.pattern.kind())?.transfer(),
-        raw::Decoded::Rgb(_) => options.transfer(),
+        raw::Decoded::Rgb(_) | raw::Decoded::Packet(_) => options.transfer(),
     };
     let limited = MemoryLimitedBackend {
         inner: backend,
@@ -1548,13 +1550,14 @@ fn develop_at<T>(
         } = decoded;
         let mut warnings: Vec<_> = match &frame {
             raw::Decoded::Cfa(cfa) => options.algorithm_fallback(cfa.mosaic.pattern.kind()),
-            raw::Decoded::Rgb(_) => None,
+            raw::Decoded::Rgb(_) | raw::Decoded::Packet(_) => None,
         }
         .into_iter()
         .collect();
         let camera = match &frame {
             raw::Decoded::Cfa(frame) => frame.metadata.clone(),
             raw::Decoded::Rgb(frame) => frame.metadata.clone(),
+            raw::Decoded::Packet(frame) => frame.metadata.clone(),
         };
         let turn = enter_develop(&frame, options, backend, shared, cancel, priority)?;
         let frame = develop_frame(

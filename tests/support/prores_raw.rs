@@ -53,6 +53,22 @@ pub fn set_display_matrix(path: &Path, [a, b, c, d]: [i32; 4]) {
     }
     std::fs::write(path, movie).unwrap();
 }
+/// The display matrix [`set_display_matrix`] takes for EXIF orientation
+/// `exif`, 1 to 8.
+pub fn display_matrix(exif: u8) -> [i32; 4] {
+    const ONE: i32 = 0x1_0000;
+    match exif {
+        1 => [ONE, 0, 0, ONE],
+        2 => [-ONE, 0, 0, ONE],
+        3 => [-ONE, 0, 0, -ONE],
+        4 => [ONE, 0, 0, -ONE],
+        5 => [0, ONE, ONE, 0],
+        6 => [0, ONE, -ONE, 0],
+        7 => [0, -ONE, -ONE, 0],
+        8 => [0, -ONE, ONE, 0],
+        _ => panic!("EXIF orientation {exif} is not 1 to 8"),
+    }
+}
 /// A 48x32 RGGB spec with every tile valid.
 pub fn spec() -> Spec {
     Spec {

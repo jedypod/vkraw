@@ -31,12 +31,13 @@ fn decoder_rgb(path: &Path, index: u32, backend: &dyn ComputeBackend) -> (RgbFra
         normalize: Normalize::Yes,
         orient: OrientOptions::default(),
         samples: Samples::DecoderRgb,
+        resident: false,
     };
     let mut route = Route::default();
     let source = FrameSource::clip_frame(path, index);
     match source::decode_on(&source, request, backend, &mut route).unwrap() {
         Decoded::Rgb(rgb) => (rgb, route),
-        Decoded::Cfa(_) => panic!("asked the decoder for RGB"),
+        _ => panic!("asked the decoder for RGB"),
     }
 }
 
@@ -108,6 +109,7 @@ fn reduced_decodes_and_the_mosaic_stay_on_the_host() {
             normalize: Normalize::Yes,
             orient: OrientOptions::default(),
             samples,
+            resident: false,
         };
         let mut route = Route::default();
         let source = FrameSource::clip_frame(&path, 0);
