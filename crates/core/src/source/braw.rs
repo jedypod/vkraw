@@ -1,0 +1,484 @@
+//! Blackmagic RAW clips through `braw_rs`: QuickTime movies whose video
+//! track is `brxq` or `brvn`. A sample is a `bmdf` frame-metadata atom then
+//! a coded picture of 12-bit luma and two half-size colour-difference
+//! planes. braw_rs rebuilds linear camera RGB from those planes, so a frame
+//! is only ever delivered demosaiced: the clip's crop (the recorded picture
+//! inside the macroblock-aligned coded area) as RGB on a 16-bit scale.
+use super::{Clip, ClipSummary, Format, Layouts, read_at};
+use crate::{
+    backend::{ComputeBackend, Route},
+    image::{Orientation, Rect, Size},
+    raw::{CameraMetadata, DecodeRequest, Decoded, RgbFrame, RgbSensor, ShotInfo},
+};
+use anyhow::{Context, Result, ensure};
+use braw_rs::{
+    Camera, ClipMetadata, FrameMetadata, Mode, Scale,
+    header::{FrameHeader, HEADER_LEN, parse_header, split_sample},
+    reconstruct::{self, CameraParams, ChromaMethod},
+};
+use std::{fs::File, path::Path, sync::Arc};
+
+/// Every Blackmagic sensor's samples top out at the 16-bit code range.
+const WHITE: f32 = 65535.;
+
+pub(super) const FORMAT: Format = Format {
+    extensions: &["braw"],
+    // The extension is Blackmagic RAW's alone, so its name is enough.
+    accepts: |_| Ok(()),
+    is_companion: |_| false,
+    open,
+};
+fn open(path: &Path) -> Result<Arc<dyn Clip>> {
+    let clip = braw_rs::Clip::open(path).context("not a Blackmagic RAW clip")?;
+    let frames = clip.frame_count();
+    ensure!(frames > 0, "the clip has no frames");
+    let samples: Vec<(u64, usize)> = (0..frames)
+        .map(|i| clip.sample_location(i).context("sample table"))
+        .collect::<Result<_>>()?;
+    let durations: Vec<u32> = (0..frames)
+        .filter_map(|i| clip.sample_duration(i))
+        .collect();
+    let fps = frame_rate(clip.timescale(), &durations)?;
+    let meta = clip.metadata().clone();
+    // braw_rs's clip owns a reader and is not shared between threads; the
+    // frames are read by position from one file instead.
+    drop(clip);
+    let file = File::open(path)?;
+    let header = picture_header(&read_prefix(&file, samples[0])?)?;
+    let camera = Camera::from_metadata(&meta);
+    let camera_type = camera.camera_type().to_owned();
+    let params = camera.params(header.mode).with_context(|| {
+        format!("braw_rs has no sensor parameters for the camera \"{camera_type}\"")
+    })?;
+    let generation = generation(&meta);
+    camera
+        .calibration(generation)
+        .with_context(|| format!("braw_rs has no colour calibration for \"{camera_type}\""))?;
+    let coded = (header.coded_width, header.coded_height);
+    let crop = meta.crop_rect(header.mode, Scale::Full);
+    let size = match crop {
+        Some(c) => {
+            ensure!(
+                c.x + c.width <= coded.0 as usize && c.y + c.height <= coded.1 as usize,
+                "the clip's crop {}x{} at {},{} lies outside its {}x{} pictures",
+                c.width,
+                c.height,
+                c.x,
+                c.y,
+                coded.0,
+                coded.1
+            );
+            Size::new(c.width, c.height)?
+        }
+        None => Size::new(coded.0 as usize, coded.1 as usize)?,
+    };
+    let summary = ClipSummary {
+        frames: u32::try_from(frames).context("too many frames")?,
+        fps,
+        size,
+        layouts: Layouts::Rgb { reduced: &[] },
+    };
+    Ok(Arc::new(Braw {
+        file,
+        samples,
+        warnings: clip_warnings(&meta),
+        meta,
+        camera_type,
+        params,
+        mode: header.mode,
+        coded,
+        size,
+        summary,
+    }))
+}
+/// Frames per second: the timescale over the most common sample duration,
+/// reduced.
+fn frame_rate(timescale: u32, durations: &[u32]) -> Result<(u32, u32)> {
+    let mut sorted = durations.to_vec();
+    sorted.sort_unstable();
+    let duration = sorted
+        .chunk_by(|a, b| a == b)
+        .max_by_key(|run| run.len())
+        .map(|run| run[0])
+        .context("the clip has no sample durations")?;
+    ensure!(
+        timescale > 0 && duration > 0,
+        "the clip's frame rate is not positive"
+    );
+    let divisor = gcd(timescale, duration);
+    Ok((timescale / divisor, duration / divisor))
+}
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+/// The colour science generation the clip asks for; 5 when it does not say.
+fn generation(meta: &ClipMetadata) -> u8 {
+    meta.viewing_bmdgen()
+        .and_then(|g| u8::try_from(g).ok())
+        .unwrap_or(5)
+}
+/// Conditions that hold for every frame of the clip.
+fn clip_warnings(meta: &ClipMetadata) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if meta.crop_size().is_none() {
+        warnings.push(
+            "the clip records no crop; frames include the coded picture's padding".to_owned(),
+        );
+    }
+    warnings
+}
+/// The start of the sample at `(offset, size)`: its frame metadata and
+/// picture header, enough for [`picture_header`] and
+/// [`FrameMetadata::parse`] without reading the coded tiles.
+fn read_prefix(file: &File, (offset, size): (u64, usize)) -> Result<Vec<u8>> {
+    let mut head = [0u8; 8];
+    ensure!(size >= head.len(), "frame is too short");
+    read_at(file, offset, &mut head)?;
+    let metadata = if &head[4..] == b"bmdf" {
+        u32::from_be_bytes(head[..4].try_into()?) as usize
+    } else {
+        0
+    };
+    // braw_rs looks for the picture up to 4 KiB in when it does not follow
+    // the metadata directly.
+    let len = size.min(metadata.saturating_add(0x1000 + HEADER_LEN));
+    let mut prefix = vec![0u8; len];
+    read_at(file, offset, &mut prefix)?;
+    Ok(prefix)
+}
+/// The coded-picture header of a sample or of its prefix.
+fn picture_header(sample: &[u8]) -> Result<FrameHeader> {
+    Ok(parse_header(split_sample(sample)?.picture)?)
+}
+/// The demosaic a frame's chroma method stands for, for the metadata.
+fn demosaic(method: ChromaMethod) -> String {
+    let name = match method {
+        ChromaMethod::LumaGuided => "luma-guided",
+        ChromaMethod::Ratio => "colour-ratio",
+        ChromaMethod::RatioLinear => "linear colour-ratio",
+        ChromaMethod::Lattice => "four-colour lattice",
+    };
+    format!("braw_rs {name} reconstruction")
+}
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Classic => "classic",
+        Mode::Banded => "banded",
+        Mode::Large => "large",
+        Mode::FourColor => "four-colour",
+    }
+}
+
+struct Braw {
+    file: File,
+    /// Offset and size of every sample, in frame order.
+    samples: Vec<(u64, usize)>,
+    /// Conditions that apply to every frame; each developed frame repeats them.
+    warnings: Vec<String>,
+    meta: ClipMetadata,
+    camera_type: String,
+    /// Reconstruction parameters of the clip's sensor in its codec mode.
+    params: CameraParams,
+    /// The codec mode of the first frame, which every frame must share.
+    mode: Mode,
+    /// Coded picture width and height.
+    coded: (u32, u32),
+    /// Delivered size: the crop, or the coded picture without one.
+    size: Size,
+    summary: ClipSummary,
+}
+impl Braw {
+    fn location(&self, index: u32) -> Result<(u64, usize)> {
+        self.samples
+            .get(index as usize)
+            .copied()
+            .context("frame out of range")
+    }
+    fn read(&self, index: u32) -> Result<Vec<u8>> {
+        let (offset, size) = self.location(index)?;
+        let mut sample = vec![0u8; size];
+        read_at(&self.file, offset, &mut sample)?;
+        Ok(sample)
+    }
+    /// The frame metadata of `sample`, or of its prefix.
+    fn frame_metadata(sample: &[u8]) -> Result<Option<FrameMetadata>> {
+        Ok(FrameMetadata::parse(sample)?)
+    }
+    /// Check frame `index`, whose header is `header`, matches the clip.
+    fn check_frame(&self, index: u32, header: &FrameHeader) -> Result<()> {
+        ensure!(
+            header.mode == self.mode,
+            "frame {index} is coded in the {} layout, the clip in the {}",
+            mode_name(header.mode),
+            mode_name(self.mode)
+        );
+        let coded = (header.coded_width, header.coded_height);
+        ensure!(
+            coded == self.coded,
+            "frame {index} is {}x{}, the clip {}x{}",
+            coded.0,
+            coded.1,
+            self.coded.0,
+            self.coded.1
+        );
+        Ok(())
+    }
+    /// Frame `index` reconstructed by braw_rs at full size: linear camera
+    /// RGB of the crop, black at the sensor's black level, clamped at the
+    /// 16-bit top, not white balanced.
+    fn rgb(
+        &self,
+        index: u32,
+        sample: Vec<u8>,
+        request: &DecodeRequest,
+        (recorded, applied): (Orientation, Orientation),
+    ) -> Result<RgbFrame> {
+        let frame = braw_rs::decode_frame(&sample)?;
+        self.check_frame(index, &frame.header)?;
+        let mut metadata = self.camera_metadata(index, Self::frame_metadata(&sample)?.as_ref());
+        drop(sample);
+        let incomplete = frame.incomplete_tiles.len();
+        if incomplete > 0 {
+            metadata.warnings.push(format!(
+                "{incomplete} tiles of frame {index} were incomplete and decode as far as their data goes"
+            ));
+        }
+        let crop = self
+            .meta
+            .crop_rect(self.mode, frame.scale)
+            .unwrap_or_else(|| frame.rect());
+        let planes = reconstruct::interpolate(&frame, &self.params)?;
+        drop(frame);
+        let size = Size::new(crop.width, crop.height)?;
+        let mut rgb: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; size.pixels()]);
+        let [r, g, b] = &mut rgb;
+        reconstruct::convert_planar_into(&planes, &self.params, crop, [r, g, b])?;
+        drop(planes);
+        RgbSensor {
+            size,
+            stride: size.width,
+            crop: Rect::full(size),
+            active: Rect::full(size),
+            black: self.params.black,
+            white: WHITE,
+            clipping: None,
+            demosaic: demosaic(self.params.method),
+        }
+        .frame_planes(rgb, request.normalize, recorded, applied, metadata)
+    }
+    /// The metadata of frame `index`, whose frame metadata is `frame`.
+    fn camera_metadata(&self, index: u32, frame: Option<&FrameMetadata>) -> CameraMetadata {
+        let mut metadata = CameraMetadata {
+            make: make(&self.meta),
+            model: self.camera_type.clone(),
+            warnings: self.warnings.clone(),
+            ..Default::default()
+        };
+        if frame.is_none() {
+            metadata
+                .warnings
+                .push(format!("frame {index} carries no frame metadata"));
+        }
+        let exif = &mut metadata.exif;
+        let mut put = |key: &str, value: String| {
+            exif.insert(format!("braw/{key}"), value);
+        };
+        put("camera-type", self.camera_type.clone());
+        put("frame", index.to_string());
+        put(
+            "fps",
+            format!("{}/{}", self.summary.fps.0, self.summary.fps.1),
+        );
+        put("mode", mode_name(self.mode).into());
+        put("chroma-method", demosaic(self.params.method));
+        put("coded-size", format!("{}x{}", self.coded.0, self.coded.1));
+        if let Some([x, y]) = self.meta.crop_origin() {
+            put("crop-origin", format!("{x},{y}"));
+        }
+        if let Some([w, h]) = self.meta.crop_size() {
+            put("crop-size", format!("{w}x{h}"));
+        }
+        let text = [
+            ("camera-id", self.meta.camera_id()),
+            ("firmware", self.meta.firmware_version()),
+            ("clip-number", self.meta.clip_number()),
+            ("anamorphic", self.meta.anamorphic()),
+            ("date-recorded", self.meta.date_recorded()),
+            ("lens-type", self.meta.lens_type()),
+            ("viewing-gamma", self.meta.viewing_gamma()),
+            ("viewing-gamut", self.meta.viewing_gamut()),
+            ("compression-ratio", self.meta.braw_compression_ratio()),
+        ];
+        for (key, value) in text {
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                put(key, v.to_owned());
+            }
+        }
+        if let Some(g) = self.meta.viewing_bmdgen() {
+            put("bmdgen", g.to_string());
+        }
+        if let Some(g) = self.meta.analog_gain() {
+            put("analog-gain", g.to_string());
+        }
+        if let Some(f) = frame {
+            if let Some(v) = f.iso() {
+                put("iso", v.to_string());
+            }
+            if let Some(v) = f.white_balance_kelvin() {
+                put("kelvin", v.to_string());
+            }
+            if let Some(v) = f.white_balance_tint() {
+                put("tint", v.to_string());
+            }
+            if let Some(v) = f.exposure() {
+                put("exposure", v.to_string());
+            }
+            if let Some(v) = f.nd_filter() {
+                put("nd", v.to_string());
+            }
+            let text = [
+                ("shutter", f.shutter()),
+                ("aperture", f.aperture()),
+                ("focal-length", f.focal_length()),
+                ("focus-distance", f.focus_distance()),
+            ];
+            for (key, value) in text {
+                if let Some(v) = value.filter(|v| !v.is_empty()) {
+                    put(key, v);
+                }
+            }
+        }
+        metadata
+    }
+}
+/// The camera's maker, as the clip records it.
+fn make(meta: &ClipMetadata) -> String {
+    meta.manufacturer()
+        .filter(|m| !m.is_empty())
+        .unwrap_or("Blackmagic Design")
+        .to_owned()
+}
+/// Seconds of exposure from a shutter setting: a fraction of a second such
+/// as `1/50`, or a shutter angle such as `180°` at `fps` frames per second.
+fn exposure_time(shutter: &str, fps: f64) -> Option<f64> {
+    let shutter = shutter.trim();
+    let seconds = if let Some(angle) = shutter.strip_suffix('°') {
+        angle.trim().parse::<f64>().ok()? / 360. / fps
+    } else if let Some((n, d)) = shutter.split_once('/') {
+        n.trim().parse::<f64>().ok()? / d.trim().parse::<f64>().ok()?
+    } else {
+        shutter.parse().ok()?
+    };
+    (seconds.is_finite() && seconds > 0.).then_some(seconds)
+}
+/// The f-number of an aperture setting such as `f2.8`, `F7.0`, `f/4` or
+/// `2.8`. A T-stop is not an f-number and gives `None`.
+fn f_number(aperture: &str) -> Option<f64> {
+    let a = aperture.trim();
+    let a = a.strip_prefix(['f', 'F']).unwrap_or(a);
+    let a = a.strip_prefix('/').unwrap_or(a);
+    positive(a.trim().parse().ok()?)
+}
+/// Millimetres from a focal length such as `18mm` or `40`.
+fn focal_length(focal: &str) -> Option<f64> {
+    let f = focal.trim();
+    positive(f.strip_suffix("mm").unwrap_or(f).trim().parse().ok()?)
+}
+fn positive(v: f64) -> Option<f64> {
+    (v.is_finite() && v > 0.).then_some(v)
+}
+impl Clip for Braw {
+    fn summary(&self) -> &ClipSummary {
+        &self.summary
+    }
+    fn decode(
+        &self,
+        index: u32,
+        request: DecodeRequest,
+        _backend: &dyn ComputeBackend,
+        _route: &mut Route,
+    ) -> Result<Decoded> {
+        let sample = self.read(index)?;
+        // braw_rs does not read the track's display matrix.
+        let recorded = Orientation::IDENTITY;
+        let orientation = (recorded, request.orient.resolve(recorded));
+        self.rgb(index, sample, &request, orientation)
+            .map(Decoded::Rgb)
+    }
+    fn shot_info(&self, index: u32) -> Result<ShotInfo> {
+        let prefix = read_prefix(&self.file, self.location(index)?)?;
+        let frame = Self::frame_metadata(&prefix)?;
+        let fps = f64::from(self.summary.fps.0) / f64::from(self.summary.fps.1);
+        let text = |value: Option<String>| value.filter(|v| !v.is_empty());
+        let frame = frame.as_ref();
+        Ok(ShotInfo {
+            make: make(&self.meta),
+            model: self.camera_type.clone(),
+            lens: self
+                .meta
+                .lens_type()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned),
+            exposure_time: text(frame.and_then(FrameMetadata::shutter))
+                .and_then(|s| exposure_time(&s, fps)),
+            f_number: text(frame.and_then(FrameMetadata::aperture)).and_then(|a| f_number(&a)),
+            iso: frame.and_then(FrameMetadata::iso),
+            focal_length: text(frame.and_then(FrameMetadata::focal_length))
+                .and_then(|f| focal_length(&f)),
+            exposure_bias: frame
+                .and_then(FrameMetadata::exposure)
+                .map(f64::from)
+                .filter(|e| e.is_finite()),
+            captured: self.meta.date_recorded().map(str::to_owned),
+            size: Some(self.size),
+        })
+    }
+    fn stored_bytes(&self, index: u32) -> Result<usize> {
+        Ok(self.location(index)?.1)
+    }
+    fn open_files(&self) -> usize {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rates_use_the_most_common_duration() {
+        assert_eq!(frame_rate(24000, &[1001; 4]).unwrap(), (24000, 1001));
+        assert_eq!(frame_rate(60, &[1, 1, 2, 1]).unwrap(), (60, 1));
+        assert_eq!(frame_rate(48, &[2, 2]).unwrap(), (24, 1));
+        assert!(frame_rate(24, &[]).is_err());
+        assert!(frame_rate(0, &[1]).is_err());
+    }
+
+    #[test]
+    fn shutters_give_seconds() {
+        assert_eq!(exposure_time("1/50", 24.), Some(0.02));
+        assert_eq!(exposure_time("180°", 25.), Some(0.02));
+        assert_eq!(exposure_time("172.8°", 24.), Some(0.02));
+        assert_eq!(exposure_time("", 24.), None);
+        assert_eq!(exposure_time("auto", 24.), None);
+        assert_eq!(exposure_time("1/0", 24.), None);
+    }
+
+    #[test]
+    fn apertures_give_f_numbers_but_not_t_stops() {
+        assert_eq!(f_number("f2.8"), Some(2.8));
+        assert_eq!(f_number("F7.0"), Some(7.));
+        assert_eq!(f_number("f/4"), Some(4.));
+        assert_eq!(f_number("2.8"), Some(2.8));
+        assert_eq!(f_number("T2.9"), None);
+        assert_eq!(f_number("*"), None);
+        assert_eq!(f_number(""), None);
+    }
+
+    #[test]
+    fn focal_lengths_give_millimetres() {
+        assert_eq!(focal_length("18mm"), Some(18.));
+        assert_eq!(focal_length("40"), Some(40.));
+        assert_eq!(focal_length(""), None);
+    }
+}

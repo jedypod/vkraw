@@ -1,6 +1,7 @@
 //! Frames to develop, by source file, and the single entry point for reading
 //! them. A still is one raw file; a clip is a container holding a sequence of
 //! frames, read through the [`Clip`] of its [`Format`].
+mod braw;
 mod mlv;
 pub(crate) mod prores_raw;
 
@@ -134,7 +135,7 @@ struct Format {
     is_companion: fn(&Path) -> bool,
     open: fn(&Path) -> Result<Arc<dyn Clip>>,
 }
-const FORMATS: &[Format] = &[mlv::FORMAT, prores_raw::FORMAT];
+const FORMATS: &[Format] = &[mlv::FORMAT, prores_raw::FORMAT, braw::FORMAT];
 
 fn format(path: &Path) -> Option<&'static Format> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();

@@ -3,7 +3,14 @@
 //! without `BRAW_FIXTURES`.
 #[path = "../../../tests/support/braw.rs"]
 mod braw;
-use braw::{fixture, fixtures, write_clip};
+use braw::{Meta, clip_metadata, coded_size, fixture, fixtures, write_clip, write_movie};
+use braw_rs::fixtures::Fixture;
+use std::path::Path;
+use vkraw_core::{
+    image::{OrientOptions, Orientation, Rect, Size},
+    raw::{DecodeRequest, Decoded, Layout, Normalize, Probed, RgbFrame, Samples},
+    source::{self, FrameSource},
+};
 
 /// The movies the tests build are ones braw_rs reads: the `brxq` track, the
 /// sample table in frame order and the clip metadata.
@@ -32,4 +39,243 @@ fn braw_rs_reads_the_test_movies() {
         assert_eq!(meta.viewing_bmdgen(), Some(f.viewing_bmdgen));
         assert_eq!(meta.anamorphic(), f.anamorphic);
     }
+}
+
+fn frame(path: &Path, index: u32) -> FrameSource {
+    FrameSource::clip_frame(path, index)
+}
+fn request(samples: Samples, normalize: Normalize) -> DecodeRequest {
+    DecodeRequest {
+        normalize,
+        orient: OrientOptions::default(),
+        samples,
+        resident: false,
+    }
+}
+fn rgb(path: &Path, index: u32, samples: Samples, normalize: Normalize) -> RgbFrame {
+    match source::decode(&frame(path, index), request(samples, normalize)).unwrap() {
+        Decoded::Rgb(rgb) => rgb,
+        _ => panic!("a Blackmagic RAW frame is RGB"),
+    }
+}
+/// braw_rs's own reconstruction of `sample` at full size: interleaved RGB
+/// of the clip's crop, and the sensor's black level.
+fn reconstruction(f: &Fixture, sample: &[u8]) -> (Vec<f32>, f32) {
+    let decoded = braw_rs::decode_frame(sample).unwrap();
+    let params = f.camera().params(decoded.header.mode).unwrap();
+    let crop = braw_rs::reconstruct::Rect {
+        x: f.crop_origin[0] as usize,
+        y: f.crop_origin[1] as usize,
+        width: f.crop_size[0] as usize,
+        height: f.crop_size[1] as usize,
+    };
+    let rgb = braw_rs::reconstruct_rgb(&decoded, &params, crop).unwrap();
+    (rgb.data, params.black)
+}
+/// The planes of `frame` hold `expected` (interleaved) mapped by `map`.
+fn assert_planes(frame: &RgbFrame, expected: &[f32], map: impl Fn(f32) -> f32) {
+    for (c, plane) in frame.rgb.planes().iter().enumerate() {
+        for (i, got) in plane.data().iter().enumerate() {
+            let want = map(expected[3 * i + c]);
+            assert!(
+                (got - want).abs() <= 1e-6 * want.abs().max(1.),
+                "channel {c} pixel {i}: {got} != {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frames_decode_to_braw_rs_reconstruction() {
+    let Some(dir) = fixtures("frames_decode_to_braw_rs_reconstruction") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    for (name, method) in [("pocket4k", "luma-guided"), ("cc6k_c116", "colour-ratio")] {
+        let f = fixture(name);
+        let path = temp.path().join(format!("{name}.braw"));
+        let sample = write_clip(&dir, &path, f, 2);
+        let size = Size::new(f.crop_size[0] as usize, f.crop_size[1] as usize).unwrap();
+        let clip = source::open_clip(&path).unwrap();
+        let summary = clip.summary();
+        assert_eq!(summary.frames, 2);
+        assert_eq!(
+            summary.fps,
+            (f.timescale, f.frame_duration),
+            "{name}: fps already reduced"
+        );
+        assert_eq!(summary.size, size);
+        // Every request yields the decoder's RGB at the crop's size.
+        for samples in [Samples::Mosaic, Samples::DecoderRgb] {
+            assert_eq!(
+                source::probe(&frame(&path, 1), samples).unwrap().unwrap(),
+                Probed {
+                    size,
+                    layout: Layout::Rgb
+                },
+                "{name}"
+            );
+        }
+        let (expected, black) = reconstruction(f, &sample);
+        let scale = 65535. - black;
+        for index in 0..2 {
+            let decoded = rgb(&path, index, Samples::DecoderRgb, Normalize::Yes);
+            assert_eq!(decoded.rgb.size(), size, "{name}");
+            assert_eq!(decoded.crop, Rect::full(size));
+            assert_eq!(decoded.active_area, Rect::full(size));
+            assert_eq!(decoded.white_level, 65535.);
+            assert_eq!(decoded.demosaic, format!("braw_rs {method} reconstruction"));
+            assert_eq!(decoded.source_orientation, Orientation::IDENTITY);
+            assert_planes(&decoded, &expected, |v| (v - black) / scale);
+            let m = &decoded.metadata;
+            assert_eq!(m.make, f.manufacturer);
+            assert_eq!(m.model, f.camera_type);
+            assert_eq!(m.exif["braw/frame"], index.to_string());
+            assert_eq!(m.exif["braw/camera-type"], f.camera_type);
+            assert_eq!(
+                m.exif["braw/fps"],
+                format!("{}/{}", f.timescale, f.frame_duration)
+            );
+            assert_eq!(
+                m.exif["braw/crop-size"],
+                format!("{}x{}", f.crop_size[0], f.crop_size[1])
+            );
+            assert!(m.exif.contains_key("braw/kelvin"), "{name}");
+            assert!(m.warnings.is_empty(), "{name}: {:?}", m.warnings);
+            assert_eq!(
+                source::stored_bytes(&frame(&path, index)).unwrap(),
+                sample.len()
+            );
+        }
+        // A mosaic request (a CFA export) gets the same RGB.
+        let mosaic = rgb(&path, 0, Samples::Mosaic, Normalize::Yes);
+        assert_planes(&mosaic, &expected, |v| (v - black) / scale);
+        // Raw codes keep the black level: the 16-bit values over the top.
+        let codes = rgb(&path, 0, Samples::DecoderRgb, Normalize::RawCodes);
+        assert_eq!(codes.clipping, None);
+        assert_planes(&codes, &expected, |v| v / 65535.);
+        let shot = source::shot_info(&frame(&path, 1)).unwrap();
+        assert_eq!(shot.make, f.manufacturer);
+        assert_eq!(shot.model, f.camera_type);
+        assert_eq!(shot.size, Some(size));
+        let metadata = braw_rs::FrameMetadata::parse(&sample).unwrap().unwrap();
+        assert_eq!(shot.iso, metadata.iso());
+    }
+}
+
+#[test]
+fn clips_without_a_crop_deliver_the_coded_picture() {
+    let Some(dir) = fixtures("clips_without_a_crop_deliver_the_coded_picture") else {
+        return;
+    };
+    let f = fixture("pocket4k");
+    let sample = f.read(&dir).unwrap();
+    let (width, height) = coded_size(&sample);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("nocrop.braw");
+    let metadata: Vec<_> = clip_metadata(f)
+        .into_iter()
+        .filter(|(key, _)| !key.starts_with("crop"))
+        .collect();
+    write_movie(&path, &[sample], (24, 1), &metadata);
+    let size = Size::new(width.into(), height.into()).unwrap();
+    assert_eq!(source::open_clip(&path).unwrap().summary().size, size);
+    let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+    assert_eq!(decoded.rgb.size(), size);
+    assert!(
+        decoded.metadata.warnings[0].contains("records no crop"),
+        "{:?}",
+        decoded.metadata.warnings
+    );
+}
+
+#[test]
+fn bad_clips_and_requests_fail_clearly() {
+    let Some(dir) = fixtures("bad_clips_and_requests_fail_clearly") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let pocket = fixture("pocket4k");
+    let path = temp.path().join("A001.braw");
+    let sample = write_clip(&dir, &path, pocket, 2);
+    assert!(source::supported(&path) && source::is_clip(&path));
+    assert!(!source::is_companion(&path));
+    assert!(source::supported_extensions().any(|e| e == "braw"));
+    let request = request(Samples::DecoderRgb, Normalize::Yes);
+    let Err(error) = source::decode(&frame(&path, 2), request) else {
+        panic!("the frame decoded");
+    };
+    assert!(format!("{error:#}").contains("has 2 frames"), "{error:#}");
+
+    // A camera braw_rs has no sensor parameters for cannot open.
+    let unknown = temp.path().join("unknown.braw");
+    let mut metadata = clip_metadata(pocket);
+    metadata[1].1 = Meta::Str("Blackmagic Pocket Cinema Camera 6K".into());
+    write_movie(&unknown, std::slice::from_ref(&sample), (24, 1), &metadata);
+    let Err(error) = source::open_clip(&unknown) else {
+        panic!("a clip of an unknown camera opened");
+    };
+    assert!(
+        format!("{error:#}")
+            .contains("no sensor parameters for the camera \"Blackmagic Pocket Cinema Camera 6K\""),
+        "{error:#}"
+    );
+
+    // Every frame must share the first frame's layout and size.
+    let mixed = temp.path().join("mixed.braw");
+    let banded = fixture("cc6k_c116").read(&dir).unwrap();
+    write_movie(&mixed, &[sample, banded], (24, 1), &clip_metadata(pocket));
+    rgb(&mixed, 0, Samples::DecoderRgb, Normalize::Yes);
+    let Err(error) = source::decode(&frame(&mixed, 1), request) else {
+        panic!("the frame decoded");
+    };
+    assert!(
+        format!("{error:#}")
+            .contains("frame 1 is coded in the banded layout, the clip in the classic"),
+        "{error:#}"
+    );
+
+    std::fs::write(&path, b"not a movie at all").unwrap();
+    assert!(source::open_clip(&path).is_err());
+}
+
+#[test]
+fn clips_are_reopened_when_the_file_changes() {
+    let Some(dir) = fixtures("clips_are_reopened_when_the_file_changes") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("cached.braw");
+    let f = fixture("pocket4k");
+    write_clip(&dir, &path, f, 2);
+    let first = source::open_clip(&path).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &first,
+        &source::open_clip(&path).unwrap()
+    ));
+    write_clip(&dir, &path, f, 4);
+    let reopened = source::open_clip(&path).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &reopened));
+    assert_eq!(reopened.summary().frames, 4);
+}
+
+#[test]
+fn frames_decode_concurrently() {
+    let Some(dir) = fixtures("frames_decode_concurrently") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("threads.braw");
+    let f = fixture("pocket4k");
+    let sample = write_clip(&dir, &path, f, 4);
+    let (expected, _) = reconstruction(f, &sample);
+    std::thread::scope(|s| {
+        for index in 0..4 {
+            let (path, expected) = (&path, &expected);
+            s.spawn(move || {
+                let codes = rgb(path, index, Samples::DecoderRgb, Normalize::RawCodes);
+                assert_planes(&codes, expected, |v| v / 65535.);
+            });
+        }
+    });
 }
