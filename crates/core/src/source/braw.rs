@@ -253,6 +253,25 @@ fn forward_matrix(f: [[f32; 3]; 3], wide: &Gamut) -> Result<Matrix> {
         multiply(wide.rgb_to_xyz, m),
     ))
 }
+/// The DNG AnalogBalance of a frame from a camera that white balances its
+/// data before recording it (braw_rs's `unity_wb_gains`, such as the EVA1):
+/// the gains it applied, green 1. With them vkraw's calibration finds the
+/// recorded white from the frame's unity as-shot gains, and so blends the
+/// matrices at the recorded temperature as braw_rs does; without them it
+/// would take the white of unbalanced sensor data. `None` for every other
+/// camera.
+fn analog_balance(cc: &CameraColor, settings: &PipelineSettings) -> Option<[f64; 3]> {
+    if !cc.unity_wb_gains {
+        return None;
+    }
+    let sensor = CameraColor {
+        unity_wb_gains: false,
+        ..*cc
+    };
+    let applied =
+        braw_rs::color::white_balance_gains(&sensor, settings.kelvin as f32, settings.tint);
+    Some(applied.map(|g| g / applied[1]))
+}
 /// The level every channel clips at, normalized, when the reconstruction
 /// clamps RGB codes at `code_max` before linearising them (the luma-guided
 /// and colour-ratio methods): the companding curve's value there. It is
@@ -426,11 +445,15 @@ impl Braw {
         // floor, where vkraw normalizes green to 1, a constant exposure
         // factor; unity for cameras that record white-balanced data.
         let gains = braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint);
+        let mut tags = self.color_tags.clone();
+        if let Some(balance) = analog_balance(cc, &settings) {
+            tags.insert(50727, balance.to_vec());
+        }
         let mut metadata = CameraMetadata {
             make: make(&self.meta),
             model: self.camera_type.clone(),
             as_shot_gains: Some(gains),
-            tags: self.color_tags.clone(),
+            tags,
             warnings: self.warnings.clone(),
             ..Default::default()
         };
@@ -685,6 +708,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A camera that records balanced data develops at the recorded
+    /// temperature from its unity gains, as braw_rs's matrix does.
+    #[test]
+    fn balanced_recordings_keep_their_recorded_white() {
+        let wide = Gamut::builtin("bmdwg5").unwrap();
+        let cc = braw_rs::color::calibration("EVA1", 4).unwrap();
+        assert!(cc.unity_wb_gains);
+        for kelvin in [3600, 4500, 5200] {
+            let settings = PipelineSettings {
+                kelvin,
+                tint: 4.,
+                ..Default::default()
+            };
+            let mut tags = color_tags(cc).unwrap();
+            tags.insert(50727, analog_balance(cc, &settings).unwrap().to_vec());
+            let gains = braw_rs::color::white_balance_gains(cc, kelvin as f32, settings.tint);
+            assert_eq!(gains, [1.; 3]);
+            let metadata = CameraMetadata {
+                tags,
+                as_shot_gains: Some(gains),
+                ..Default::default()
+            };
+            let ours = compile_with_camera(&metadata, &WhiteBalance::AsShot, Some(&wide))
+                .unwrap()
+                .camera_to_output;
+            let theirs = braw_rs::color::camera_to_gamut(
+                cc,
+                kelvin as f32,
+                braw_rs::color::Gamut::BlackmagicWide,
+            );
+            for (a, b) in ours.iter().flatten().zip(theirs.iter().flatten()) {
+                assert!((a - b).abs() < 1e-6, "{kelvin} K: {ours:?} != {theirs:?}");
+            }
+        }
+        let other = braw_rs::color::calibration("Blackmagic Pocket Cinema Camera 4K", 5).unwrap();
+        assert_eq!(analog_balance(other, &PipelineSettings::default()), None);
     }
 
     #[test]
