@@ -756,7 +756,7 @@ impl RgbSensor {
         ensure!(
             planes
                 .iter()
-                .all(|p: &Plane| p.data().iter().all(|v| v.is_finite())),
+                .all(|p: &Plane| p.data().par_iter().all(|v| v.is_finite())),
             "nonfinite decoded sample"
         );
         // Clip levels are in normalized units, which raw codes are not.
