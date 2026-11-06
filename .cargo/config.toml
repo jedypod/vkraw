@@ -1,0 +1,5 @@
+# Fetch git dependencies with the git command line, so private ones (braw_rs)
+# authenticate through the user's SSH setup (ssh-agent, ~/.ssh/config or
+# GIT_SSH_COMMAND) rather than cargo's built-in client.
+[net]
+git-fetch-with-cli = true

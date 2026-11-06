@@ -650,6 +650,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "braw_rs"
+version = "0.1.0"
+source = "git+ssh://git@github.com/jedypod/braw_rs.git?rev=e69d26f53a4506179b21fb3580a056c12bf3f0cf#e69d26f53a4506179b21fb3580a056c12bf3f0cf"
+dependencies = [
+ "rayon",
+]
+
+[[package]]
 name = "brotli-decompressor"
 version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4242,6 +4250,7 @@ name = "vkraw-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "braw_rs",
  "exr",
  "mimalloc",
  "mlvio",

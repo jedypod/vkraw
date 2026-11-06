@@ -32,6 +32,9 @@ oxideav-core = "=0.1.41"
 mlvio = { git = "https://github.com/jedypod/mlvio", rev = "fa40de1a1325336b189f937ec0978adff3ee559c" }
 oxideav-prores = { git = "https://github.com/jedypod/oxideav-prores", rev = "5430567d377d2fe3625f89ae2162d5524c024632" }
 proresraw_rs = { git = "https://github.com/jedypod/proresraw_rs", rev = "9ba3227f8e5f0649a064030a5ac6f2ecd01b6723" }
+# Private repository: fetched over SSH by the git CLI (.cargo/config.toml), so
+# a builder needs a key with read access to jedypod/braw_rs.
+braw_rs = { git = "ssh://git@github.com/jedypod/braw_rs.git", rev = "e69d26f53a4506179b21fb3580a056c12bf3f0cf" }
 
 [profile.dev.package."*"]
 opt-level = 3
@@ -62,6 +65,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.optimized.package.proresraw_rs]
+opt-level = 3
+
+[profile.optimized.package.braw_rs]
 opt-level = 3
 
 [profile.optimized.package.exr]
