@@ -660,6 +660,14 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn develops_deferred(&self) -> bool {
         self.inner.develops_deferred()
     }
+    /// A whole frame in the device's own lease.
+    fn try_decode_mosaic(
+        &self,
+        job: crate::backend::MosaicJob<'_>,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::DecodedMosaic>> {
+        self.inner.try_decode_mosaic(job, route)
+    }
     /// A whole frame in the device's own lease, as the Blackmagic RAW decode.
     fn try_develop_deferred(
         &self,

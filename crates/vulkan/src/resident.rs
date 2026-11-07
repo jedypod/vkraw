@@ -1,5 +1,6 @@
-//! A frame's mosaic kept on the GPU between operations: the axial CA pass
-//! parks its corrected mosaic in the arena, and the demosaic claims it
+//! A frame's mosaic kept on the GPU between operations: a GPU decode parks
+//! the mosaic it decodes in the arena, the axial CA pass its corrected
+//! mosaic, and the demosaic claims it
 //! instead of uploading the plane, patched with the sites the host rewrote
 //! since ([`vkraw_core::backend::Resident`]).
 use crate::{State, arena, gpu, staging};
@@ -21,7 +22,7 @@ pub(crate) fn next_frame() -> u64 {
 pub(crate) fn tag(frame: u64, bytes: u64) -> arena::Tag {
     arena::Tag {
         frame,
-        stage: arena::Stage::AxialMosaic,
+        stage: arena::Stage::Mosaic,
         bytes,
     }
 }

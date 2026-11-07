@@ -1,0 +1,386 @@
+//! ProRes RAW mosaics decoded on the GPU by `proresraw_rs`
+//! ([`vkraw_core::backend::ComputeBackend::try_decode_mosaic`]): the
+//! crate's decode records into buffers of a lease, then one pass looks each
+//! visible sensel's code value up in a table of the host's linearization
+//! and normalization and writes the mosaic in its orientation. The mosaic is
+//! read back for the host stages and parked in the arena, so the frame's
+//! demosaic claims it instead of uploading it ([`crate::resident`]).
+//!
+//! The crate's decode is bit for bit the host's except that its transform's
+//! column pass may be fused into multiply-adds by a driver, which can move a
+//! few code values by one; the lookup itself adds no rounding.
+use crate::{
+    arena::{Footprint, Request},
+    gpu,
+};
+use anyhow::{Context, Result, ensure};
+use proresraw_rs::{
+    FrameHeader,
+    gpu::{BufferRequest, DecodeBuffers, GpuError, GpuPipelines},
+};
+use std::time::{Duration, Instant};
+use vkraw_core::{
+    backend::{DecodedMosaic, Resident},
+    image::{Orientation, Plane, Size},
+    trace::Route,
+};
+
+/// The owner of the operation's leases.
+const OWNER: &str = "ProRes RAW decode";
+/// Timestamps of a timed call: the start and the end of its work.
+const QUERIES: u32 = 2;
+/// The decode's six buffers, the table, the mosaic and its readback.
+const BUFFERS: usize = 9;
+const TABLE: usize = 6;
+const MOSAIC: usize = 7;
+const READBACK: usize = 8;
+/// The uploaded buffers: the decode's parameters, packet, streams and
+/// skipped squares, and the table.
+const UPLOADED: [usize; 5] = [0, 1, 2, 4, TABLE];
+const WORKGROUP: u32 = 256;
+
+pub(crate) struct Pipelines {
+    decode: GpuPipelines,
+    layout: wgpu::BindGroupLayout,
+    mosaic: wgpu::ComputePipeline,
+}
+
+/// Every buffer a frame with `header` in a packet of `packet_len` bytes
+/// takes to decode a mosaic of `pixels` sensels: the decode's, in
+/// [`DecodeBuffers`] order, then the table, the mosaic and its readback.
+fn footprint(header: &FrameHeader, packet_len: usize, pixels: u64) -> Footprint<BUFFERS> {
+    use wgpu::BufferUsages as U;
+    let request = |r: BufferRequest| Request {
+        label: r.label,
+        bytes: r.bytes,
+        usage: r.usage,
+    };
+    let [params, packet, streams, coefs, skipped, samples] =
+        proresraw_rs::gpu::decode_footprint(header, packet_len)
+            .requests()
+            .map(request);
+    Footprint::new([
+        params,
+        packet,
+        streams,
+        coefs,
+        skipped,
+        samples,
+        Request {
+            label: "ProRes RAW table",
+            bytes: 65536 * 4,
+            usage: U::STORAGE | U::COPY_DST,
+        },
+        // As the axial CA pass's mosaic, so the demosaic may claim it.
+        Request {
+            label: "ProRes RAW mosaic",
+            bytes: pixels * 4,
+            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
+        },
+        Request {
+            label: "ProRes RAW readback",
+            bytes: pixels * 4,
+            usage: U::COPY_DST | U::MAP_READ,
+        },
+    ])
+}
+
+/// A failure of the crate: a malformed frame is the frame's, which the host
+/// then reports in its own words; anything else is the GPU's.
+fn gpu_error(error: GpuError) -> anyhow::Error {
+    match error {
+        GpuError::Format(error) => crate::FrameError(format!("ProRes RAW frame: {error}")).into(),
+        error => anyhow::Error::new(error).context("ProRes RAW on the GPU"),
+    }
+}
+
+impl super::VulkanBackend {
+    /// [`vkraw_core::backend::ComputeBackend::try_decode_mosaic`] for a
+    /// ProRes RAW frame: the normalized mosaic of `size` in `orientation`,
+    /// read back and parked, or None when the frame does not fit the
+    /// device's limits or the GPU memory limit, which leaves it to the host.
+    pub(crate) fn gpu_decode_prores_raw(
+        &self,
+        packet: &[u8],
+        header: &FrameHeader,
+        table: &[f32],
+        size: Size,
+        orientation: Orientation,
+        route: &mut Route,
+    ) -> Result<Option<DecodedMosaic>> {
+        ensure!(table.len() == 65536, "a table of every 16-bit code");
+        ensure!(
+            (usize::from(header.width), usize::from(header.height)) == (size.width, size.height),
+            "the frame is {}x{}, the clip {}x{}",
+            header.width,
+            header.height,
+            size.width,
+            size.height
+        );
+        let pixels = size.pixels() as u64;
+        let footprint = footprint(header, packet.len(), pixels);
+        let limits = &self.limits;
+        let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        // Stream offsets are addressed in bits with 32-bit arithmetic.
+        let fits = footprint.requests.iter().all(|r| {
+            r.bytes
+                <= if r.usage.contains(wgpu::BufferUsages::STORAGE) {
+                    binding
+                } else {
+                    limits.max_buffer_size
+                }
+        }) && footprint.requests[1].bytes <= u64::from(u32::MAX / 8);
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        if !fits || usize::try_from(footprint.bytes).map_or(true, |bytes| bytes > limit) {
+            return Ok(None);
+        }
+        let guard = self.lock_state(OWNER);
+        let state: &crate::State = &guard;
+        let mut frame = crate::profile::Frame::new(self, route.timing, QUERIES);
+        frame.lock_wait(guard.wait());
+        let pipelines = self.prores_raw_pipelines()?;
+        let mut lease = self.open_lease(state, OWNER, footprint.bytes)?;
+        // Admission cannot prevent another process consuming VRAM between the
+        // check and the allocation: balance both scopes on every return path.
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let buffers = footprint.requests.map(|request| {
+            state
+                .borrow_mut()
+                .arena
+                .buffer(&mut lease, request.label, request.bytes, request.usage)
+        });
+        let recording = Instant::now();
+        let submitted = self.submit_prores_raw(
+            pipelines,
+            packet,
+            header,
+            table,
+            size,
+            orientation,
+            &buffers,
+            &mut frame,
+        );
+        let uploaded = UPLOADED.map(|i| footprint.requests[i].bytes as usize);
+        frame.uploaded(recording, uploaded.iter().sum());
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let allocation = pollster::block_on(self.device.pop_error_scope());
+        let submitted = match allocation.or(validation) {
+            Some(error) => Err(anyhow::Error::new(error).context("ProRes RAW on the GPU")),
+            None => submitted,
+        };
+        let (submission, mapped, skipped) = match submitted {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                // A frame the crate refuses fails before anything is
+                // submitted, so its buffers are untouched; after any other
+                // failure they are dropped.
+                if crate::classify(&error) == crate::Failure::Frame {
+                    self.restore_lease(state, lease, None);
+                } else {
+                    drop(lease);
+                }
+                self.publish(state);
+                return Err(error);
+            }
+        };
+        // Wait for the download and copy it out without the GPU lock: the
+        // readback is this lease's, which no other operation records into
+        // until it returns.
+        self.publish(state);
+        drop(guard);
+        let plane = self.read_mosaic(
+            &buffers[READBACK],
+            submission,
+            mapped,
+            size,
+            orientation,
+            &mut frame,
+        );
+        let guard = self.lock_state("ProRes RAW return");
+        frame.lock_wait(guard.wait());
+        let state: &crate::State = &guard;
+        let name = crate::resident::next_frame();
+        let parked = if crate::keeps_buffers(&plane) {
+            let tag = crate::resident::tag(name, pixels * 4);
+            let park = plane.is_ok().then_some((&buffers[MOSAIC], tag));
+            self.restore_lease(state, lease, park)
+        } else {
+            drop(lease);
+            false
+        };
+        self.publish(state);
+        drop(buffers);
+        let plane = plane?;
+        route.gpu = Some(frame.detail());
+        Ok(Some(DecodedMosaic {
+            plane,
+            resident: parked.then(|| Resident::new(name)),
+            skipped_tiles: skipped,
+        }))
+    }
+
+    /// The crate's pipelines and the lookup's, compiled on first use.
+    fn prores_raw_pipelines(&self) -> Result<&Pipelines> {
+        if let Some(pipelines) = self.prores_raw.get() {
+            return Ok(pipelines);
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let decode = GpuPipelines::new(&self.device);
+        use gpu::Binding::{Read, Uniform, Write};
+        let layout = gpu::layout(&self.device, "mosaic", &[Read, Read, Write, Uniform]);
+        let [mosaic] = gpu::pipelines(
+            &self.device,
+            &layout,
+            "mosaic",
+            include_str!("mosaic.wgsl"),
+            ["mosaic"],
+        );
+        if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
+            anyhow::bail!("ProRes RAW shader initialization failed: {error}");
+        }
+        Ok(self.prores_raw.get_or_init(|| Pipelines {
+            decode,
+            layout,
+            mosaic,
+        }))
+    }
+
+    /// Record the decode, the table's upload, the lookup and the mosaic's
+    /// copy to the readback into one encoder, submit it and map the
+    /// readback: the submission, the mapping's signal and the skipped
+    /// tiles.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_prores_raw(
+        &self,
+        pipelines: &Pipelines,
+        packet: &[u8],
+        header: &FrameHeader,
+        table: &[f32],
+        size: Size,
+        orientation: Orientation,
+        buffers: &[wgpu::Buffer; BUFFERS],
+        frame: &mut crate::profile::Frame,
+    ) -> Result<(wgpu::SubmissionIndex, crate::Mapped, usize)> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ProRes RAW decode"),
+            });
+        frame.stamp(&mut encoder, 0);
+        let b = |i: usize| buffers[i].as_entire_buffer_binding();
+        let info = pipelines
+            .decode
+            .record_decode(
+                &self.device,
+                &mut encoder,
+                packet,
+                &DecodeBuffers {
+                    params: b(0),
+                    packet: b(1),
+                    streams: b(2),
+                    coefs: b(3),
+                    skipped: b(4),
+                    samples: b(5),
+                },
+            )
+            .map_err(gpu_error)?;
+        self.queue
+            .write_buffer(&buffers[TABLE], 0, bytemuck::cast_slice(table));
+        let count = u32::try_from(size.pixels())?;
+        let groups = count.div_ceil(WORKGROUP);
+        let gx = groups.min(self.limits.max_compute_workgroups_per_dimension);
+        let gy = groups.div_ceil(gx);
+        let params: [u32; 8] = [
+            count,
+            gx * WORKGROUP,
+            u32::from(orientation.0),
+            u32::from(header.width),
+            u32::from(header.height),
+            u32::try_from(header.coded_width())?,
+            0,
+            0,
+        ];
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ProRes RAW mosaic parameters"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&uniform, 0, bytemuck::cast_slice(&params));
+        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ProRes RAW mosaic"),
+            layout: &pipelines.layout,
+            entries: &[
+                (0, &buffers[5]),
+                (1, &buffers[TABLE]),
+                (2, &buffers[MOSAIC]),
+                (3, &uniform),
+            ]
+            .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                binding,
+                resource: buffer.as_entire_binding(),
+            }),
+        });
+        gpu::dispatch(
+            &mut encoder,
+            "ProRes RAW mosaic",
+            &pipelines.mosaic,
+            &bindings,
+            &[],
+            [gx, gy],
+        );
+        let bytes = size.pixels() as u64 * 4;
+        encoder.copy_buffer_to_buffer(&buffers[MOSAIC], 0, &buffers[READBACK], 0, bytes);
+        frame.stamp(&mut encoder, 1);
+        if let Some(timestamps) = &frame.timestamps {
+            timestamps.resolve(&mut encoder, QUERIES);
+        }
+        let submission = self.queue.submit([encoder.finish()]);
+        if let Some(timestamps) = &mut frame.timestamps {
+            timestamps.map();
+        }
+        let (tx, mapped) = std::sync::mpsc::sync_channel(1);
+        buffers[READBACK]
+            .slice(..bytes)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        Ok((submission, mapped, info.skipped_tiles.len()))
+    }
+
+    /// Wait for a submitted frame's readback and copy its mosaic out.
+    fn read_mosaic(
+        &self,
+        readback: &wgpu::Buffer,
+        submission: wgpu::SubmissionIndex,
+        mapped: crate::Mapped,
+        size: Size,
+        orientation: Orientation,
+        frame: &mut crate::profile::Frame,
+    ) -> Result<Plane> {
+        let waiting = Instant::now();
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(60)),
+        })?;
+        mapped
+            .recv_timeout(Duration::from_secs(1))
+            .context("ProRes RAW readback timeout")??;
+        let copying = Instant::now();
+        frame.profile.mapping_wait_ms += (copying - waiting).as_secs_f64() * 1000.;
+        if let Some(ticks) = frame.timestamps.as_mut().and_then(|t| t.read(self)) {
+            frame.profile.gpu_execution_ms = Some(ticks.span(0, 1));
+        }
+        let bytes = size.pixels() as u64 * 4;
+        let mapped = readback.slice(..bytes).get_mapped_range();
+        let (samples, _) = crate::readback::copy_plane(&mapped);
+        drop(mapped);
+        readback.unmap();
+        frame.profile.host_copy_ms += copying.elapsed().as_secs_f64() * 1000.;
+        Plane::new(orientation.output_size(size), samples)
+    }
+}

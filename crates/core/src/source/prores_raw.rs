@@ -4,7 +4,7 @@
 //! camera-to-XYZ (D65) matrix and a rendering gain.
 use super::{Clip, ClipSummary, Format, Layouts, Levels, read_at};
 use crate::{
-    backend::{ComputeBackend, Route},
+    backend::{ComputeBackend, MosaicJob, Route},
     color::matrix::inverse,
     image::{BayerPattern, Orientation, Rect, Size},
     raw::{
@@ -176,29 +176,62 @@ impl ProResRaw {
             .context("frame out of range")
     }
     /// The linearized mosaic of frame `index`.
+    /// Frame `index`'s mosaic: decoded on `backend`'s GPU, which keeps a
+    /// copy for the demosaic, when it takes the frame and normalized samples
+    /// are asked for; otherwise on the host. Both give the same samples: the
+    /// GPU looks each code value up in a table of the host's linearization
+    /// and normalization.
     fn mosaic(
         &self,
         index: u32,
         packet: &[u8],
         normalize: Normalize,
         (recorded, applied): (Orientation, Orientation),
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
     ) -> Result<RawFrame> {
-        let frame = proresraw_rs::decode_frame(packet)?;
-        let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
-        let linear = frame.linearize();
-        let sensor = Sensor {
+        let header = parse_header(packet)?;
+        let sensor = |white_level: u16| Sensor {
             size: self.size,
             crop: self.crop,
             normalization: Normalization {
                 active: Rect::full(self.size),
                 pattern: self.pattern.into(),
                 black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
-                white: White::Channel([f32::from(frame.header.white_level); 3]),
+                white: White::Channel([f32::from(white_level); 3]),
                 dh: None,
                 dv: None,
             },
         };
-        sensor.frame(&linear, normalize, recorded, applied, metadata)
+        if normalize == Normalize::Yes {
+            self.check_frame(index, &header)?;
+            let sensor = sensor(header.white_level);
+            if let Some((black, scale)) = sensor.uniform_levels()? {
+                let curve = header.curve.lut();
+                let table: Vec<f32> = curve
+                    .iter()
+                    .map(|&v| (f32::from(v) - black) / scale)
+                    .collect();
+                let job = MosaicJob::ProResRaw {
+                    packet,
+                    header: &header,
+                    table: &table,
+                    size: self.size,
+                    orientation: applied,
+                };
+                if let Some(decoded) = backend.try_decode_mosaic(job, route)? {
+                    let metadata = self.frame_metadata(index, &header, decoded.skipped_tiles)?;
+                    let mut frame =
+                        sensor.normalized_frame(decoded.plane, recorded, applied, metadata)?;
+                    frame.gpu_resident = decoded.resident;
+                    return Ok(frame);
+                }
+            }
+        }
+        let frame = proresraw_rs::decode_frame(packet)?;
+        let metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
+        let linear = frame.linearize();
+        sensor(frame.header.white_level).frame(&linear, normalize, recorded, applied, metadata)
     }
     /// Frame `index` decoded at `level` straight from the bitstream, of
     /// `size`: linearized sensels with the full-resolution levels, one
@@ -329,8 +362,8 @@ impl Clip for ProResRaw {
         &self,
         index: u32,
         request: DecodeRequest,
-        _backend: &dyn ComputeBackend,
-        _route: &mut Route,
+        backend: &dyn ComputeBackend,
+        route: &mut Route,
     ) -> Result<Decoded> {
         let sample = self.sample(index)?;
         let mut packet = vec![0u8; sample.size as usize];
@@ -349,7 +382,14 @@ impl Clip for ProResRaw {
                     .map(Decoded::Rgb)
             }
             _ => self
-                .mosaic(index, &packet, request.normalize, orientation)
+                .mosaic(
+                    index,
+                    &packet,
+                    request.normalize,
+                    orientation,
+                    backend,
+                    route,
+                )
                 .map(Decoded::Cfa),
         }
     }

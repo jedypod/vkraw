@@ -13,6 +13,7 @@ mod mlri;
 mod output;
 mod postfilter;
 mod profile;
+mod prores_raw;
 mod readback;
 mod resident;
 mod residual;
@@ -177,6 +178,8 @@ pub struct VulkanBackend {
     braw: OnceLock<braw_rs::gpu::GpuPipelines>,
     /// The normalization of decoded planes.
     decoded: OnceLock<decoded::Pipelines>,
+    /// `proresraw_rs`'s decode and the mosaic lookup.
+    prores_raw: OnceLock<prores_raw::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
@@ -312,6 +315,7 @@ impl VulkanBackend {
             axial_ca: OnceLock::new(),
             braw: OnceLock::new(),
             decoded: OnceLock::new(),
+            prores_raw: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state,
@@ -1236,6 +1240,21 @@ impl ComputeBackend for VulkanBackend {
     }
     fn develops_deferred(&self) -> bool {
         true
+    }
+    fn try_decode_mosaic(
+        &self,
+        job: vkraw_core::backend::MosaicJob<'_>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::DecodedMosaic>> {
+        let vkraw_core::backend::MosaicJob::ProResRaw {
+            packet,
+            header,
+            table,
+            size,
+            orientation,
+        } = job;
+        let decoded = self.gpu_decode_prores_raw(packet, header, table, size, orientation, route);
+        on_gpu(decoded, route)
     }
     fn try_develop_deferred(
         &self,

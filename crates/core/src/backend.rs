@@ -244,6 +244,34 @@ pub enum DecodeJob {
     },
 }
 
+/// A clip frame's mosaic decode, which a backend may run on its GPU
+/// ([`ComputeBackend::try_decode_mosaic`]).
+pub enum MosaicJob<'a> {
+    /// A ProRes RAW frame: `packet`, whose header is `header`, decoded to
+    /// the code values of its coded picture; each visible sensel's code
+    /// indexes `table` (the header curve and the normalization, 65536
+    /// entries), and the visible picture of `size` comes out in
+    /// `orientation`.
+    ProResRaw {
+        packet: &'a [u8],
+        header: &'a proresraw_rs::FrameHeader,
+        table: &'a [f32],
+        size: Size,
+        orientation: crate::image::Orientation,
+    },
+}
+
+/// A mosaic decoded by [`ComputeBackend::try_decode_mosaic`].
+pub struct DecodedMosaic {
+    /// The normalized mosaic in its orientation, as the host decode
+    /// normalizes it.
+    pub plane: Plane,
+    /// The copy kept on the GPU for the frame's demosaic to claim.
+    pub resident: Option<Resident>,
+    /// Tiles the decode skipped.
+    pub skipped_tiles: usize,
+}
+
 /// A frame developed by [`ComputeBackend::try_develop_deferred`].
 pub struct GpuDeveloped {
     /// The output in its orientation, colour applied.
@@ -376,6 +404,18 @@ pub trait ComputeBackend: Send + Sync {
         _crop: braw_rs::reconstruct::Rect,
         _route: &mut Route,
     ) -> Result<Option<DecoderPlanes>> {
+        Ok(None)
+    }
+    /// Decode `job`'s mosaic on this backend's GPU and keep a copy there for
+    /// the frame's demosaic to claim ([`Resident`]), returning the
+    /// normalized mosaic for the host stages; or None when it takes no such
+    /// frame, which the host then decodes. A GPU error is an error: falling
+    /// back is the caller's policy.
+    fn try_decode_mosaic(
+        &self,
+        _job: MosaicJob<'_>,
+        _route: &mut Route,
+    ) -> Result<Option<DecodedMosaic>> {
         Ok(None)
     }
     /// Whether this backend may take frames

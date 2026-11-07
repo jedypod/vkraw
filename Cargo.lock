@@ -3334,6 +3334,7 @@ version = "0.1.0"
 source = "git+https://github.com/jedypod/proresraw_rs?rev=9ba3227f8e5f0649a064030a5ac6f2ecd01b6723#9ba3227f8e5f0649a064030a5ac6f2ecd01b6723"
 dependencies = [
  "rayon",
+ "wgpu",
 ]
 
 [[package]]
@@ -4298,6 +4299,7 @@ dependencies = [
  "bytemuck",
  "nvml-wrapper",
  "pollster",
+ "proresraw_rs",
  "rayon",
  "tempfile",
  "vkraw-core",

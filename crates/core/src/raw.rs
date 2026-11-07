@@ -466,6 +466,70 @@ impl Sensor<'_> {
             }),
         };
         let clipping = statistics.margins.map(|v| v / scale);
+        self.raw_frame(
+            plane,
+            clipping,
+            white_level,
+            source_orientation,
+            applied,
+            metadata,
+        )
+    }
+    /// The black level and scale [`Self::frame`] normalizes by,
+    /// `(v − black) / scale`, when black is one level everywhere; None when
+    /// it varies over the sensor.
+    pub fn uniform_levels(&self) -> Result<Option<(f32, f32)>> {
+        let n = &self.normalization;
+        let statistics = n.statistics()?;
+        let uniform = n.dh.is_none()
+            && n.dv.is_none()
+            && (0..4).all(|i| n.black_at(i % 2, i / 2) == statistics.max_black);
+        if !uniform {
+            return Ok(None);
+        }
+        let scale = checked_scale(n.white.max(), statistics.max_black)?;
+        Ok(Some((statistics.max_black, scale)))
+    }
+    /// The frame of `plane`, samples already normalized as [`Self::frame`]
+    /// normalizes them and in `applied` orientation (decoded elsewhere, such
+    /// as on a GPU).
+    pub fn normalized_frame(
+        &self,
+        plane: Plane,
+        source_orientation: Orientation,
+        applied: Orientation,
+        metadata: CameraMetadata,
+    ) -> Result<RawFrame> {
+        let n = &self.normalization;
+        n.active.validate(self.size)?;
+        ensure!(
+            plane.size() == applied.output_size(self.size),
+            "decoded sample count mismatch"
+        );
+        let white_level = n.white.max();
+        let statistics = n.statistics()?;
+        let scale = checked_scale(white_level, statistics.max_black)?;
+        let clipping = statistics.margins.map(|v| v / scale);
+        self.raw_frame(
+            plane,
+            clipping,
+            white_level,
+            source_orientation,
+            applied,
+            metadata,
+        )
+    }
+    fn raw_frame(
+        &self,
+        plane: Plane,
+        clipping: [f32; 3],
+        white_level: f32,
+        source_orientation: Orientation,
+        applied: Orientation,
+        metadata: CameraMetadata,
+    ) -> Result<RawFrame> {
+        let size = self.size;
+        let n = &self.normalization;
         Ok(RawFrame {
             mosaic: CfaImage::new(plane, n.pattern.oriented(applied, size))?,
             crop: applied.rect(self.crop, size),

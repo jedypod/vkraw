@@ -303,6 +303,37 @@ impl ComputeBackend for AutoBackend {
         }
         Ok(None)
     }
+    /// As [`Self::try_develop_braw`].
+    fn try_decode_mosaic(
+        &self,
+        job: vkraw_core::backend::MosaicJob<'_>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::DecodedMosaic>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            let vkraw_core::backend::MosaicJob::ProResRaw {
+                packet,
+                header,
+                table,
+                size,
+                orientation,
+            } = job;
+            match gpu.gpu_decode_prores_raw(packet, header, table, size, orientation, route) {
+                Ok(decoded) => {
+                    if decoded.is_some() {
+                        self.succeeded();
+                        route.ran_on_gpu();
+                    }
+                    return Ok(decoded);
+                }
+                Err(error) => route.note = Some(self.fall_back("ProRes RAW decode", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
     /// While the GPU is enabled.
     fn develops_deferred(&self) -> bool {
         self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)

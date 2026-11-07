@@ -13,10 +13,13 @@ pollster = "=0.4.0"
 bytemuck = "=1.25.2"
 nvml-wrapper.workspace = true
 rayon.workspace = true
+# ProRes RAW's GPU decode; the host decoder comes through core.
+proresraw_rs = { workspace = true, features = ["gpu"] }
 # Blackmagic RAW's GPU transforms and reconstruction; the host decoder comes
 # through core.
 braw_rs = { workspace = true, features = ["gpu"] }
 [lints]
 workspace = true
 [dev-dependencies]
+proresraw_rs = { workspace = true, features = ["gpu", "testgen"] }
 tempfile.workspace = true

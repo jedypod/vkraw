@@ -70,8 +70,9 @@ impl<const N: usize> Footprint<N> {
 /// What a parked block holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
-    /// The axial CA pass's corrected mosaic.
-    AxialMosaic,
+    /// A frame's normalized mosaic: decoded, or corrected by the axial CA
+    /// pass.
+    Mosaic,
 }
 /// The name of a parked block's contents: whose frame, after which stage,
 /// and how many bytes of it.
@@ -635,7 +636,7 @@ mod tests {
                         let (buffer, picked) = (block.buffer.clone(), id(block));
                         let tag = Tag {
                             frame: tags.len() as u64,
-                            stage: Stage::AxialMosaic,
+                            stage: Stage::Mosaic,
                             bytes: block.bytes,
                         };
                         tags.push(tag);
@@ -751,7 +752,7 @@ mod tests {
         let parked = arena.buffer(&mut lease, "x", 100, STORAGE);
         let tag = Tag {
             frame: 1,
-            stage: Stage::AxialMosaic,
+            stage: Stage::Mosaic,
             bytes: 100,
         };
         assert!(arena.park(lease, &parked, tag).1);

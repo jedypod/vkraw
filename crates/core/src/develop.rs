@@ -371,6 +371,10 @@ pub(crate) fn prepare_sensor(
                 Some(pool) => pool.install(filter),
                 None => filter(),
             }?;
+            // A GPU copy of the decoded mosaic no longer holds the plane.
+            if let Some(resident) = &mut frame.gpu_resident {
+                resident.bump();
+            }
             frame.trace.cpu("hot pixels", start.elapsed());
         }
     }
@@ -451,6 +455,9 @@ fn correct_cfa(
             let start = Instant::now();
             frame.mosaic.plane =
                 crate::lateral_ca::mosaic::warp(&frame.mosaic, area, &solve, clip)?;
+            if let Some(resident) = &mut frame.gpu_resident {
+                resident.bump();
+            }
             frame.trace.cpu("lateral CA warp", start.elapsed());
         }
     }
