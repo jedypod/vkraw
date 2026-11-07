@@ -75,7 +75,7 @@ produces the same pixels in either.
 | 7 | **Demosaic** | Estimates the two missing colours at every photosite (default `dmod`) | GPU or CPU |
 | 7b | **Post-filter** *(on by default)* | Separable lowpass/sharpen on every channel: removes the Bayer-grid frequency, gives the mid band back | GPU or CPU, with the demosaic |
 | 8 | **Inverse transfer** | Undoes step 6, back to linear | GPU or CPU |
-| 9 | **White balance + gamut** | Applies the camera's (or your) white balance, then converts camera RGB to the output colour space | CPU, or fused into the GPU readback (see below) |
+| 9 | **White balance + clip exposure + gamut** | Applies the camera's (or your) white balance, then converts camera RGB to the output colour space; the clip exposure's `2^EV` gain is folded into that matrix, so it is the last linear step, after highlights and demosaic (CFA exports skip it) | CPU, or fused into the GPU readback (see below) |
 | 10 | **Crop** | Selects the active area or default crop, already in output orientation | CPU, during encoding |
 | 11 | **Encode + publish** | Compresses to EXR in parallel, writes a temporary file, then renames it into place | CPU |
 
@@ -939,7 +939,7 @@ processed numbers with only exposure and a simple gamma applied.
   it. Prefetching uses free memory only and never runs during an export. Cached
   frames are charged to the shared memory budget and evicted, finished images
   first, whenever a preview or export needs their room.
-- **Colour edits show at once.** White balance and gamut are one matrix, the
+- **Colour edits show at once.** White balance, clip exposure and gamut are one matrix, the
   last linear step of a develop, and the viewer's pyramid is filtered in linear
   light. So while such an edit develops, the viewer's shader applies the matrix
   from the shown colour to the new one, and the develop replaces it when it

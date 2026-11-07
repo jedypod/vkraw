@@ -216,6 +216,36 @@ reciprocal. ProRes movies cannot carry it; the setting still applies to the
 viewer, whose info bar then warns (see [Viewer](#viewer)). The setting is
 saved with presets and sessions and is `--pixel-aspect` on the command line.
 
+### Clip exposure
+
+Developed output applies an exposure in stops as a gain in linear light,
+the last step before the output gamut conversion (CFA exports stay
+sensor-referred). Two controls set it:
+
+- *Default exposure* in the **Exposure** group of the settings is the default
+  for every clip: *Metadata* (the default) applies what each source records
+  (Blackmagic RAW and ProRes RAW baseline exposure, DNG BaselineExposure; 0
+  for a source that records none), *Off* applies none (sensor-referred, as
+  earlier versions), and *Custom* applies the *Custom exposure* value to all clips.
+  It is `--exposure` on the command line and is saved with presets and
+  sessions.
+- The **Clip exposure** row at the top of the settings, framed in the accent
+  colour because it belongs to the viewed clip alone, sets that clip's own
+  exposure: a −6..+6 stop slider with a typed value, a tick at the default
+  the clip would have without a choice of its own (usually what the source
+  records), a badge saying where the value comes from (*metadata*, *off*,
+  *setting* or *custom*) and *Reset*, which also answers double-click or
+  Ctrl+click on the slider. A file sequence is one clip. Only clips you change
+  keep a value, which is saved in the session (see
+  [Presets and sessions](#presets-and-sessions)). The row is disabled, with the
+  reason, for a CFA export and while the selection spans several clips.
+  Edits show at once and develop again; the demosaic is not redone.
+
+Holding **Shift+E** and dragging over the image changes the viewed clip's
+exposure (left darkens, right brightens); **E** alone changes the viewer's
+display exposure, which never reaches an export. The status line says which
+one is changing.
+
 ### Exports
 
 An output folder must be chosen before the first export; vkraw-gui never writes
@@ -354,7 +384,8 @@ count is in the status line).
   either side of centre covers 2 stops and the rest 4 more (ticks at −6, −2, 0,
   +2, +6). Type an exact value; Ctrl+click or double-click the slider, or
   press *0*, to reset. Hold **E** and drag over the image: left darkens,
-  right brightens.
+  right brightens. This is the display only; **Shift+E** changes the clip's
+  exposure (see [Clip exposure](#clip-exposure)).
 - **tonescale**: on by default; unavailable while a LUT is shown. Compresses
   highlights to help with preview and evaluation, after exposure and before gamma. Values below 0.18 pass
   through unchanged; the hyperbolic branch uses precomputed coefficients.
@@ -460,7 +491,8 @@ the viewer.
 *Save/Load processing preset* writes and reads versioned TOML with stable
 identifiers and full numeric precision; display preferences are not part of
 presets. The session (queue, folders, statuses, tree expansion, settings,
-output folder, viewer preferences and geometry) is saved automatically and
+output folder, viewer preferences and geometry, and the exposures chosen for
+individual clips, which make the session the project file) is saved automatically and
 atomically to the platform data folder (`session.toml`; About shows the path)
 and restored on start without processing anything. Missing sources are shown
 as Missing, and frames that were being processed restore as Interrupted.

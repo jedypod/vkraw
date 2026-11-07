@@ -495,6 +495,33 @@ without a CFA stage show `fused/bypass`. Bayer export still bypasses reconstruct
 See [highlight reconstruction](docs/HIGHLIGHTS.md) for the model, settings,
 CPU/Vulkan behavior and limits.
 
+### Clip exposure
+
+Cameras record how a frame should be exposed for a normal rendering, and
+developed output now applies it: a gain in stops in linear light, as the last
+step before the output gamut conversion, after highlight reconstruction and
+demosaicing (which keep working in sensor terms, so RHI's thresholds are
+unchanged). `--exposure metadata` (the default) applies what each clip
+records:
+
+| Source | Recorded exposure |
+| --- | --- |
+| Blackmagic RAW | `baseline-exposure-ev`: the calibration's linear scale at the frame's ISO over the code range |
+| ProRes RAW | log2 of the frame header's gain (a gain of 8 is +3 stops) |
+| DNG | BaselineExposure (50730) |
+| MLV, other RAW | none (0 stops) |
+
+`--exposure off` applies none, giving the earlier sensor-referred output, and
+`--exposure STOPS` (such as `1.5` or `-2`, from -6 to 6) applies the same
+exposure to every input. CFA exports stay sensor-referred whatever the
+exposure, and `--exposure` is refused with `--cfa`. The exposure applied is
+recorded in the EXR as `clip-exposure-ev` and `clip-exposure-source` (`metadata`,
+`custom` or `off`); `camera-to-output` already includes the gain.
+
+**Outputs from clips that record an exposure are brighter or darker than those
+of earlier versions;** use `--exposure off` for the earlier result. The GUI
+also sets an exposure for a single clip (see [GUI](docs/GUI.md#clip-exposure)).
+
 ## Gamuts and metadata
 
 `-g` / `--gamut native` (default) exports camera native RGB. Built-in output gamuts are
