@@ -203,6 +203,19 @@ and previews and submissions are blocked until it is fixed. Values are never
 clamped silently. Each group has a reset and *Reset all* restores every
 default.
 
+*Pixel aspect ratio*, in the output settings, declares how wide a stored
+pixel is shown: *Auto* (the default) takes the ratio the source records (a
+Blackmagic RAW clip's anamorphic squeeze, DNG DefaultScale, an MLV clip's
+sensor readout) and 1 when it records none; *Custom* gives the *Custom ratio*
+(slider 0.5–3, typed 0.1–10, default 1; Ctrl+click resets it) for footage shot
+anamorphic whose files do not say so. Pixels are never resampled: EXRs keep
+the squeezed pixels and record the ratio in their `pixelAspectRatio` header,
+and the viewer shows them stretched. The ratio describes the sensor as the
+camera held it, so a frame turned a quarter by its orientation takes the
+reciprocal. ProRes movies cannot carry it; the setting still applies to the
+viewer, whose info bar then warns (see [Viewer](#viewer)). The setting is
+saved with presets and sessions and is `--pixel-aspect` on the command line.
+
 ### Exports
 
 An output folder must be chosen before the first export; vkraw-gui never writes
@@ -264,6 +277,16 @@ the displayed previous frame, and the status and pixel inspector describe those
 retained pixels. If loading fails, the previous image stays with an error.
 The first preview uses a placeholder until its pixels arrive. Encoder settings
 do not re-render.
+
+Non-square pixels are drawn stretched across by the frame's pixel aspect
+ratio, as the EXR declares it: a 2x anamorphic frame appears twice as wide as
+it is stored. The zoom shown is per stored row (at 100% a 2x frame's pixels
+are two screen pixels wide and one tall); fit, fill and the window fit use the
+stretched width. Changing the ratio applies at once, without developing again.
+The pixel inspector still reports stored pixel coordinates. The status line
+shows the ratio after the resolution when it is not 1 (`4096×2160 · PAR
+2.00`); with ProRes output it shows *⚠ PAR 2.00 — not written to ProRes*
+instead, since the movie will be written without it.
 
 ### Snapshot comparison
 

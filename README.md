@@ -253,7 +253,8 @@ SIGMA and Z CAM cameras recorded through Blackmagic recorders. Each
 frame is reconstructed for its analog gain and the clip's calibration variant.
 A clip from another camera is refused naming its camera. Every frame must share the first
 frame's codec layout and size. Frames are as stored (braw_rs does not read the
-display matrix), anamorphic clips keep the squeezed aspect with a warning, and
+display matrix), anamorphic clips keep their squeezed pixels and declare the
+squeeze as their pixel aspect ratio (see [pixel aspect ratio](#pixel-aspect-ratio)), and
 incomplete tiles decode as far as their data goes with a warning. Camera, lens,
 ISO, shutter, aperture, focal length and recording date fill the shot
 information; these and the clip's other settings are kept as `braw/*` EXR
@@ -285,6 +286,31 @@ trailing separators), `{dir}` (the folder holding the frames or clip),
 `{width}x{height}/{name}.%05d.exr` sorts outputs into resolution folders.
 Presets and sessions saved with the former flatten-sequence option load as
 `{name}.%05d.exr`.
+
+### Pixel aspect ratio
+
+Pixels are never resampled. A source shot through an anamorphic lens keeps its
+squeezed pixels, and every EXR declares their pixel aspect ratio (displayed
+width over height of a stored pixel) in the standard OpenEXR `pixelAspectRatio`
+header attribute, so compositing and grading applications show it correctly.
+`--pixel-aspect auto` (the default) takes the ratio the source records, 1 when
+it records none:
+
+| Source | Recorded ratio |
+| --- | --- |
+| Blackmagic RAW | the clip's `anamorphic` squeeze (`2x` → 2, `1.33x` → 1.33) |
+| DNG | DefaultScale (50718): horizontal over vertical scale |
+| MLV | sensor readout (RAWC): columns over rows binned or skipped, ⅓ for Magic Lantern 1x3 modes |
+| ProRes RAW, other RAW | none (1) |
+
+`--pixel-aspect RATIO` (such as `2` or `1.33`, from 0.1 to 10) sets a custom
+ratio for footage shot anamorphic whose files do not say so. Both describe the
+sensor as the camera held it: a frame turned a quarter by its recorded
+orientation gets the reciprocal (0.5 for a 2x squeeze shot in portrait), and
+`--ignore-orientation` keeps the ratio as recorded. The written ratio is kept
+as `pixel-aspect` metadata, with `pixel-aspect-mode` (auto or custom) and the
+source's own `source-pixel-aspect` when it records one. ProRes movies are
+written without a pixel aspect ratio.
 
 `-o`/`--output` accepts a file or directory; omitted output uses the current
 directory. Existing directories, trailing separators and new extensionless
@@ -510,7 +536,8 @@ primaries come from its columns and white from their sum. The selected calibrati
 and white balance can therefore change the reported native chromaticities.
 When camera calibration is unavailable, native export still works and those
 unavailable attributes are omitted. RGB output with known primaries also carries
-standard EXR chromaticities.
+standard EXR chromaticities. Every EXR carries the standard `pixelAspectRatio` attribute
+(see [pixel aspect ratio](#pixel-aspect-ratio)).
 
 ## ProRes movies of image sequences
 
