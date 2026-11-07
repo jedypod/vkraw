@@ -176,14 +176,28 @@ fn clip_warnings(meta: &ClipMetadata) -> Vec<String> {
             "the clip records no crop; frames include the coded picture's padding".to_owned(),
         );
     }
-    // Frames keep the sensor's pixels, as for every source; resampling to
-    // the desqueezed aspect is left to the viewer or the grade.
-    if let Some(squeeze) = meta.anamorphic().filter(|s| !s.is_empty()) {
+    // Frames keep the sensor's pixels, as for every source; the squeeze
+    // becomes the pixel aspect ratio the viewer and the EXR declare.
+    if let Some(value) = meta.anamorphic()
+        && squeeze(value).is_none()
+    {
         warnings.push(format!(
-            "recorded through a {squeeze} anamorphic lens; frames keep the squeezed aspect"
+            "unrecognised anamorphic squeeze \"{value}\"; frames are taken as square pixels"
         ));
     }
     warnings
+}
+/// The pixel aspect ratio of a clip's `anamorphic` squeeze: "2x", "1.33x",
+/// "1.6X", "2" or "2:1"; None for anything else.
+fn squeeze(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let value = value.strip_suffix(['x', 'X', '×']).unwrap_or(value).trim();
+    let number = |s: &str| s.trim().parse::<f64>().ok();
+    let ratio = match value.split_once(':') {
+        Some((a, b)) => number(a)? / number(b)?,
+        None => number(value)?,
+    };
+    (ratio.is_finite() && ratio > 0.).then_some(ratio)
 }
 /// The start of the sample at `(offset, size)`: its frame metadata and
 /// picture header, enough for [`picture_header`] and
@@ -560,6 +574,7 @@ impl Braw {
             as_shot_gains: Some(gains),
             tags,
             warnings: self.warnings.clone(),
+            pixel_aspect: self.meta.anamorphic().and_then(squeeze),
             ..Default::default()
         };
         if frame.is_none() {
@@ -844,6 +859,30 @@ impl Clip for Braw {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn anamorphic_squeezes_are_pixel_aspect_ratios() {
+        for (value, ratio) in [
+            ("2x", Some(2.)),
+            ("2.0x", Some(2.)),
+            (" 1.33x ", Some(1.33)),
+            ("1.6X", Some(1.6)),
+            ("1.5", Some(1.5)),
+            ("1.8 x", Some(1.8)),
+            ("2×", Some(2.)),
+            ("2:1", Some(2.)),
+            ("4:3", Some(4. / 3.)),
+            ("", None),
+            ("x", None),
+            ("none", None),
+            ("0x", None),
+            ("-2x", None),
+            ("1:0", None),
+            ("infx", None),
+            ("NaN", None),
+        ] {
+            assert_eq!(squeeze(value), ratio, "{value:?}");
+        }
+    }
     use crate::color::camera::{WhiteBalance, compile_with_camera};
 
     #[test]

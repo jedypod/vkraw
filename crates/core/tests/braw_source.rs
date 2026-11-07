@@ -167,16 +167,15 @@ fn frames_decode_to_braw_rs_reconstruction() {
                 format!("{}x{}", f.crop_size[0], f.crop_size[1])
             );
             assert!(m.exif.contains_key("braw/kelvin"), "{name}");
+            // The squeeze is the pixel aspect ratio, not a warning: the
+            // frames keep the sensor's pixels at the crop's size.
+            assert!(m.warnings.is_empty(), "{name}: {:?}", m.warnings);
             match f.anamorphic {
-                None => assert!(m.warnings.is_empty(), "{name}: {:?}", m.warnings),
+                None => assert_eq!(m.pixel_aspect, None, "{name}"),
                 Some(squeeze) => {
                     assert_eq!(m.exif["braw/anamorphic"], squeeze);
-                    assert_eq!(
-                        m.warnings,
-                        [format!(
-                            "recorded through a {squeeze} anamorphic lens; frames keep the squeezed aspect"
-                        )]
-                    );
+                    let ratio = squeeze.trim_end_matches('x').parse().ok();
+                    assert_eq!(m.pixel_aspect, ratio, "{name}: {squeeze}");
                 }
             }
             assert_eq!(
@@ -1164,5 +1163,62 @@ fn batches_hand_deferred_frames_to_the_develop() {
             assert!(frame.result.is_ok(), "{:?}", frame.result);
         }
         assert_eq!(backend.jobs().len(), deferred);
+    }
+}
+
+/// A 2x anamorphic clip (cc6k_c116) exports its squeezed pixels as stored,
+/// at the crop's size, and declares a pixel aspect ratio of 2 in the EXR
+/// header and metadata; a spherical clip declares 1.
+#[test]
+fn anamorphic_clips_declare_their_squeeze_in_the_exr() {
+    let Some(dir) = fixtures("anamorphic_clips_declare_their_squeeze_in_the_exr") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    for (name, aspect) in [("cc6k_c116", 2.), ("pocket4k", 1.)] {
+        let f = fixture(name);
+        let path = temp.path().join(format!("{name}.braw"));
+        write_clip(&dir, &path, f, 1);
+        let output = temp.path().join(format!("{name}.exr"));
+        let jobs = [Job {
+            input: frame(&path, 0),
+            output: output.clone(),
+        }];
+        let report = scheduling::run(
+            &jobs,
+            &DevelopOptions::default(),
+            &ExrSettings::default(),
+            &ScheduleOptions::default(),
+            &CpuBackend,
+        )
+        .unwrap();
+        assert!(
+            report.frames[0].result.is_ok(),
+            "{:?}",
+            report.frames[0].result
+        );
+        let meta = exr::meta::MetaData::read_from_file(&output, false).unwrap();
+        let header = &meta.headers[0];
+        assert_eq!(header.shared_attributes.pixel_aspect, aspect, "{name}");
+        let size = header.layer_size;
+        assert_eq!(
+            [size.width(), size.height()].map(|v| v as f32),
+            f.crop_size,
+            "{name}"
+        );
+        let text = |key: &str| match header
+            .own_attributes
+            .other
+            .get(&exr::meta::attribute::Text::from(key))?
+        {
+            exr::meta::attribute::AttributeValue::Text(t) => Some(t.to_string()),
+            other => panic!("{key}: {other:?}"),
+        };
+        assert_eq!(text("vkraw/pixel-aspect"), Some(aspect.to_string()));
+        assert_eq!(
+            text("vkraw/source-pixel-aspect"),
+            f.anamorphic.map(|_| aspect.to_string()),
+            "{name}"
+        );
     }
 }
