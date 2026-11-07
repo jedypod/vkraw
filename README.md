@@ -379,7 +379,10 @@ CPU time; `--backend cpu`, or a frame the GPU declines, decodes on the CPU.
 When nothing on the CPU reads the RGB (`--highlight off`, no axial CA, lateral
 CA off or with a known solve, no CFA export), an export decodes and develops
 the frame on the GPU in one go and reads back only the output, within a few
-f32 ulps of the CPU develop. Levels decode on the CPU. A CFA export of a Blackmagic RAW frame writes its
+f32 ulps of the CPU develop. So does a frame at a decoder downscale level, of
+Blackmagic RAW (within the same few ulps) and of ProRes RAW (bit for bit);
+with a CPU stage on the RGB (such as RHI, the default), levels decode on the
+CPU. A CFA export of a Blackmagic RAW frame writes its
 RGB, with a warning, as for any source stored demosaiced.
 
 A frame at a level, and every Blackmagic RAW frame, then develops like any

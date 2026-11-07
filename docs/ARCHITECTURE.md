@@ -409,7 +409,8 @@ Design choices on the GPU side:
   halves, down to 64 rows, and a frame that still does not fit, or exceeds
   a device limit, is decoded on the host. The values are the host's bit for
   bit. The planes then develop on the host like any RGB source. Decoder
-  downscale levels stay on the host.
+  downscale levels take this readback route only when deferred (below);
+  otherwise they decode on the host.
 - **Deferred clip frames, decoded and developed on the GPU in one go.** When
   no host stage reads a frame's RGB (no CFA export, a highlight method that
   reads no clip levels, no axial CA, lateral CA off or with a known solve:
@@ -419,18 +420,26 @@ Design choices on the GPU side:
   (DeferredFrame)` carries a `backend::DecodeJob` (the decoder's input,
   parameters and normalization levels), the frame's geometry in output
   orientation, its metadata, and the source and request that decode it on
-  the host. Only full-size Blackmagic RAW frames defer so far. The develop
+  the host. Blackmagic RAW frames defer at full size and at every decoder
+  downscale level (braw_rs's scaled GPU decode); ProRes RAW frames at a
+  level (proresraw_rs's `record_decode_reduced`); a full-size ProRes RAW
+  frame is its mosaic, which the host stages need. The develop
   (`develop::develop_deferred`) builds the colour step and the metadata as
   the host RGB develop does and passes the job to `try_develop_deferred`.
   On the Vulkan backend (`crates/vulkan/src/decoded.rs`) the decoder's
-  adapter records its decode into the frame's lease (Blackmagic RAW:
-  `record_braw`, shared with the readback route), a kernel normalizes the
-  planes in place, and `read_rgb`'s tail follows: the lateral CA warp with
+  adapter records its decode into the frame's lease through one runner
+  (`run_deferred`): Blackmagic RAW's `record_braw` (shared with the
+  readback route) then a kernel that normalizes the planes in place;
+  ProRes RAW's reduced decode then a lookup of each code in a host-built
+  table of the curve and the normalization (`levels.wgsl`), so its samples
+  are the host's bit for bit. `read_rgb`'s tail follows: the lateral CA warp with
   the known solve, the colour epilogue unfused, the orientation and binary16
   rounding. One submission; only the output is read back. The host
-  normalizes with an f32 division that GPUs do not round correctly, so the
-  output equals the host develop within a few f32 ulps (half output within
-  one binary16 step), not bit for bit. A turned frame with lateral CA, a
+  normalizes Blackmagic RAW with an f32 division that GPUs do not round
+  correctly, so that output equals the host develop within a few f32 ulps
+  (half output within one binary16 step); ProRes RAW levels equal it bit
+  for bit but for a skipped tile's pixels (the GPU looks code 0 up, the
+  host leaves 0). A turned frame with lateral CA, a
   backend that declines (memory or device limits) or an auto backend's
   failure decodes the frame on the host from its source and develops it
   with `develop_rgb`, with exactly that result. Previews keep decoding to
