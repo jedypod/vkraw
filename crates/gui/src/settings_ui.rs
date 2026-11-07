@@ -377,7 +377,7 @@ fn sequence_name_example(ui: &mut Ui, template: &str, start: Option<u64>) {
     );
 }
 fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
-    let inactive = app.settings.inactive(&d.id);
+    let inactive = app.settings.inactive_for(&d.id, app.viewed_layout());
     let Some(value) = app.settings.get(&app.registries, &d.id) else {
         return;
     };

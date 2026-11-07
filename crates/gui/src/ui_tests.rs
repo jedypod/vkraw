@@ -25,6 +25,7 @@ use vkraw_app::{
     settings::{BackendChoice, WhiteBalanceMode},
     viewer::Presentation,
 };
+use vkraw_core::raw::Layout;
 
 /// The app on a wgpu renderer, or None without any adapter (then
 /// VKRAW_REQUIRE_VULKAN=1 fails instead of skipping).
@@ -775,6 +776,57 @@ fn typing_an_output_folder_sets_it_and_clearing_unsets_it() {
     assert!(
         h.query_by_label_contains("Choose an output folder before exporting")
             .is_some()
+    );
+}
+
+/// The demosaic settings follow the viewed frame: a mosaic DNG keeps them,
+/// a LinearRaw DNG (stored demosaiced) greys them with its own reason, and
+/// stepping back restores them. Settings that still apply stay enabled.
+#[test]
+fn demosaic_settings_grey_out_for_a_viewed_rgb_source() {
+    use egui::accesskit::Role;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a_mosaic.dng"), dng::fixture_with_size(32, 24)).unwrap();
+    std::fs::write(root.join("b_linear.dng"), dng::fixture_linear(32, 24)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.set_size(egui::vec2(1500., 2400.));
+    h.state_mut().settings.algorithm = "half".into();
+    h.state_mut().settings_changed();
+    add(&mut h, vec![root]);
+    until(&mut h, "import", |a| !a.scanning() && a.queue.len() == 2);
+    let view = |h: &mut Harness<'static, VKrawApp>, name: &str, layout: Layout| {
+        h.get_by_label(name).click_accesskit();
+        h.step();
+        h.key_press(egui::Key::Enter);
+        until(h, name, |a| a.viewed_layout() == Some(layout));
+        h.step();
+    };
+    view(&mut h, "a_mosaic.dng", Layout::Mosaic);
+    assert!(
+        !h.get_by_role_and_label(Role::CheckBox, "Lowpass")
+            .accesskit_node()
+            .is_disabled()
+    );
+    view(&mut h, "b_linear.dng", Layout::Rgb);
+    assert!(
+        h.get_by_role_and_label(Role::CheckBox, "Lowpass")
+            .accesskit_node()
+            .is_disabled()
+    );
+    assert!(
+        !h.get_by_role_and_label(Role::CheckBox, "Axial CA")
+            .accesskit_node()
+            .is_disabled()
+    );
+    view(&mut h, "a_mosaic.dng", Layout::Mosaic);
+    assert!(
+        !h.get_by_role_and_label(Role::CheckBox, "Lowpass")
+            .accesskit_node()
+            .is_disabled()
     );
 }
 

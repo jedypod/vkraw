@@ -1187,6 +1187,10 @@ impl VKrawApp {
             format!("Solving lateral CA on {}", sequence.label()),
         );
     }
+    /// How the viewed image's source stores its pixels; None before one shows.
+    pub fn viewed_layout(&self) -> Option<vkraw_core::raw::Layout> {
+        Some(self.viewer.lock().unwrap().state.image()?.layout)
+    }
     /// The solve the viewed image was corrected with, and the frame's name.
     pub fn viewed_solve(&self) -> Option<(String, Solve)> {
         let viewer = self.viewer.lock().unwrap();
