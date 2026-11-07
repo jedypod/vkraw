@@ -1044,6 +1044,15 @@ pub(crate) fn develop_reconstructed(
             Duration::ZERO,
         )
     } else {
+        // A sparse host mosaic holds only the tiles its highlight method
+        // read: it must never be demosaiced here.
+        if frame
+            .gpu_resident
+            .as_ref()
+            .is_some_and(crate::backend::Resident::is_sparse)
+        {
+            return Err(crate::backend::SparseDeclined.into());
+        }
         let encoded = transfer::encode_bayer(frame.mosaic, options.transfer());
         let mut route = Route::timed(options.gpu_timing);
         let encoded_rgb = match host {
@@ -1571,6 +1580,148 @@ pub fn defers(options: &DevelopOptions, backend: &dyn ComputeBackend) -> bool {
         && backend.develops_deferred()
 }
 
+/// Whether a develop with `options` on `backend` asks clips for deferred
+/// mosaics ([`crate::backend::DecodeJob::ProResRawMosaic`]): the backend
+/// parks mosaics and gathers their tiles, and the only host stages are the
+/// clip estimate and a highlight method that repairs the mosaic in its own
+/// tiles, recording the sites for the GPU copy (RHI). That is no CFA
+/// export, no hot pixel repair, no axial or lateral CA.
+pub fn defers_sparse(options: &DevelopOptions, backend: &dyn ComputeBackend) -> bool {
+    options.cfa.is_none()
+        && options.highlight.uses_clipping()
+        && options.highlight.cfa_clip_fraction().is_some()
+        && options.hot_pixels.is_none()
+        && options.axial_ca.is_none()
+        && options.lateral_ca.is_none()
+        && backend.develops_sparse()
+}
+
+/// The tiles RHI-style highlight methods read around their clipped
+/// samples: 32 sensels square, and two of them each way (their own one-tile
+/// growth, then their reach of at most 3 sensels).
+const SPARSE_TILE: usize = 32;
+const SPARSE_GROW: usize = 2;
+
+/// Develop a deferred mosaic ([`defers_sparse`]): parked on `backend`'s GPU
+/// with only the clip estimator's samples read back, then only the tiles
+/// the highlight method reads, so the host's mosaic holds those tiles and
+/// zeros. The method repairs it as on a full frame (it reads nothing
+/// else) and the demosaic claims the GPU copy patched with its repair. A
+/// backend that declines, or any route that would need the whole host
+/// mosaic ([`crate::backend::SparseDeclined`]), decodes the frame in full and
+/// develops it as usual, with that result exactly.
+fn develop_sparse(
+    frame: DeferredFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    sample_type: ExrSampleType,
+) -> Result<DevelopedFrame> {
+    let crate::backend::DecodeJob::ProResRawMosaic {
+        packet,
+        table,
+        size,
+        orientation,
+        pattern,
+        margins,
+    } = &frame.job
+    else {
+        anyhow::bail!("not a deferred mosaic");
+    };
+    let mut route = Route::timed(options.gpu_timing);
+    let start = Instant::now();
+    let header = proresraw_rs::parse_header(packet)?;
+    let active = frame.active_area;
+    let channels = [0, 1, 2, 3].map(|phase| pattern.channel(phase % 2, phase / 2));
+    let sampling =
+        highlight::clipping::SampleGrid::new(active).map(|grid| crate::backend::ClipSampling {
+            grid,
+            ranges: highlight::clipping::SampleGrid::flat_ranges(*margins),
+            channels,
+        });
+    let job = crate::backend::MosaicJob::ProResRaw {
+        packet,
+        header: &header,
+        table,
+        size: *size,
+        orientation: *orientation,
+    };
+    let Some(parked) = backend.try_park_mosaic(job, sampling.as_ref(), &mut route)? else {
+        route
+            .note
+            .get_or_insert_with(|| "the GPU did not park the mosaic".into());
+        return develop_on_host(frame, options, backend, sample_type, route);
+    };
+    let estimate = highlight::clipping::decide(
+        &parked.samples.unwrap_or_default(),
+        *pattern,
+        active,
+        *margins,
+    )?;
+    // At or below the method's own thresholds, so every tile it marks is
+    // gathered.
+    let fraction = options
+        .highlight
+        .cfa_clip_fraction()
+        .context("a sparse develop needs a CFA clip fraction")?
+        .min(0.99)
+        * 0.999;
+    let tiles = crate::backend::HotTiles {
+        size: frame.oriented_size(),
+        tile: SPARSE_TILE,
+        thresholds: channels.map(|c| estimate.levels[c] * fraction),
+        grow: SPARSE_GROW,
+    };
+    let Some(plane) = backend.try_gather_tiles(&parked.resident, &tiles, &mut route)? else {
+        route
+            .note
+            .get_or_insert_with(|| "the parked mosaic's tiles could not be read".into());
+        return develop_on_host(frame, options, backend, sample_type, route);
+    };
+    let mut warnings = frame.metadata.warnings.clone();
+    if parked.skipped_tiles > 0 {
+        let index = frame.source.index.unwrap_or_default();
+        warnings.push(frame.job.skipped_warning(index, parked.skipped_tiles));
+    }
+    let mut metadata = frame.metadata.clone();
+    metadata.warnings = warnings;
+    let mut trace = frame.trace.clone();
+    trace.push("decode (sparse)", route, start.elapsed());
+    let raw = RawFrame {
+        mosaic: CfaImage::new(plane, *pattern)?,
+        crop: frame.crop,
+        active_area: active,
+        source_orientation: frame.source_orientation,
+        applied_orientation: frame.applied_orientation,
+        clipping: *margins,
+        white_level: frame.white_level,
+        lateral_ca: None,
+        metadata,
+        gpu_resident: Some(parked.resident),
+        trace,
+    };
+    let highlights = PreparedHighlights {
+        clipping: estimate.levels,
+        analysis: Some(estimate),
+        corrected: false,
+        mosaic_lateral_ca: None,
+        time: Duration::ZERO,
+    };
+    match develop_prepared(raw, options, backend, sample_type, highlights) {
+        Err(error)
+            if error
+                .downcast_ref::<crate::backend::SparseDeclined>()
+                .is_some() =>
+        {
+            let route = Route {
+                note: Some(format!("{error:#}; decoded in full")),
+                ..Route::default()
+            };
+            develop_on_host(frame, options, backend, sample_type, route)
+        }
+        result => result,
+    }
+}
+
 /// Develop a deferred frame: on `backend`'s GPU in one go, decode, lateral
 /// CA with a known solve, colour, orientation and the output's rounding,
 /// when the backend takes it ([`ComputeBackend::try_develop_deferred`]);
@@ -1583,6 +1734,9 @@ pub fn develop_deferred(
     backend: &dyn ComputeBackend,
     sample_type: ExrSampleType,
 ) -> Result<DevelopedFrame> {
+    if let crate::backend::DecodeJob::ProResRawMosaic { .. } = frame.job {
+        return develop_sparse(frame, options, backend, sample_type);
+    }
     let mut route = Route::timed(options.gpu_timing);
     let geometry = RgbGeometry {
         size: frame.oriented_size(),
@@ -1598,7 +1752,7 @@ pub fn develop_deferred(
         .as_ref()
         .is_none_or(|_| slot.get().is_some() && frame.applied_orientation == Orientation::IDENTITY);
     if !on_gpu {
-        return develop_on_host(frame, options, backend, route);
+        return develop_on_host(frame, options, backend, sample_type, route);
     }
     let start = Instant::now();
     let crop = output_crop(options.crop, geometry.size, frame.active_area, frame.crop)?;
@@ -1616,7 +1770,7 @@ pub fn develop_deferred(
         &mut route,
     )?
     else {
-        return develop_on_host(frame, options, backend, route);
+        return develop_on_host(frame, options, backend, sample_type, route);
     };
     let DeferredFrame {
         source,
@@ -1671,21 +1825,29 @@ pub fn develop_deferred(
     })
 }
 /// [`develop_deferred`]'s host route: decode `frame` as its clip does,
-/// continuing `route`, then develop it as [`develop_rgb`] does.
+/// continuing `route`, then develop it as an undeferred frame develops.
 fn develop_on_host(
     frame: DeferredFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
+    sample_type: ExrSampleType,
     mut route: Route,
 ) -> Result<DevelopedFrame> {
     let start = Instant::now();
     let decoded = crate::source::decode_on(&frame.source, frame.request, backend, &mut route)?;
-    let crate::raw::Decoded::Rgb(mut rgb) = decoded else {
-        anyhow::bail!("{} did not decode to RGB", frame.source);
-    };
-    rgb.trace = frame.trace;
-    rgb.trace.push("decode", route, start.elapsed());
-    develop_rgb(rgb, options, backend)
+    match decoded {
+        crate::raw::Decoded::Rgb(mut rgb) => {
+            rgb.trace = frame.trace;
+            rgb.trace.push("decode", route, start.elapsed());
+            develop_rgb(rgb, options, backend)
+        }
+        crate::raw::Decoded::Cfa(mut raw) => {
+            raw.trace = frame.trace;
+            raw.trace.push("decode", route, start.elapsed());
+            develop_for_output(raw, options, backend, sample_type)
+        }
+        crate::raw::Decoded::Deferred(_) => anyhow::bail!("{} decoded deferred", frame.source),
+    }
 }
 
 /// An RGB source's colour step under `options` and the names the metadata

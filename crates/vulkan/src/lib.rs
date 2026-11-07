@@ -18,6 +18,7 @@ mod readback;
 mod resident;
 mod residual;
 mod shader;
+mod sparse;
 mod staging;
 mod transfer;
 use anyhow::{Context, Result, ensure};
@@ -180,6 +181,8 @@ pub struct VulkanBackend {
     decoded: OnceLock<decoded::Pipelines>,
     /// `proresraw_rs`'s decode and the mosaic lookup.
     prores_raw: OnceLock<prores_raw::Pipelines>,
+    /// The highlight tiles' mark and gather.
+    sparse: OnceLock<sparse::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
@@ -316,6 +319,7 @@ impl VulkanBackend {
             braw: OnceLock::new(),
             decoded: OnceLock::new(),
             prores_raw: OnceLock::new(),
+            sparse: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state,
@@ -1241,6 +1245,35 @@ impl ComputeBackend for VulkanBackend {
     fn develops_deferred(&self) -> bool {
         true
     }
+    fn develops_sparse(&self) -> bool {
+        true
+    }
+    fn try_park_mosaic(
+        &self,
+        job: vkraw_core::backend::MosaicJob<'_>,
+        sampling: Option<&vkraw_core::backend::ClipSampling>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::ParkedMosaic>> {
+        let vkraw_core::backend::MosaicJob::ProResRaw {
+            packet,
+            header,
+            table,
+            size,
+            orientation,
+        } = job;
+        let parked =
+            self.gpu_park_prores_raw(packet, header, table, (size, orientation), sampling, route);
+        on_gpu(parked, route)
+    }
+    fn try_gather_tiles(
+        &self,
+        resident: &vkraw_core::backend::Resident,
+        tiles: &vkraw_core::backend::HotTiles,
+        route: &mut Route,
+    ) -> Result<Option<Plane>> {
+        let gathered = self.gpu_gather_tiles(resident, tiles, route);
+        on_gpu(gathered, route)
+    }
     fn try_decode_mosaic(
         &self,
         job: vkraw_core::backend::MosaicJob<'_>,
@@ -1637,7 +1670,11 @@ pub(crate) fn classify(error: &anyhow::Error) -> Failure {
         )
     {
         Failure::Memory
-    } else if error.downcast_ref::<FrameError>().is_some() {
+    } else if error.downcast_ref::<FrameError>().is_some()
+        || error
+            .downcast_ref::<vkraw_core::backend::SparseDeclined>()
+            .is_some()
+    {
         Failure::Frame
     } else {
         Failure::Gpu

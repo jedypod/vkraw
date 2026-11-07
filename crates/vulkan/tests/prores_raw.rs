@@ -278,3 +278,232 @@ fn deferred_levels_develop_as_on_the_cpu() {
         }
     }
 }
+
+/// A full-size frame deferred as a mosaic for a develop with RHI (the
+/// default), on `gpu`.
+fn deferred_mosaic(path: &Path, gpu: &VulkanBackend) -> vkraw_core::raw::DeferredFrame {
+    let options = DevelopOptions::default();
+    assert!(develop::defers_sparse(&options, gpu));
+    let allow = source::Deferral {
+        rgb: false,
+        mosaic: true,
+    };
+    let mut route = Route::default();
+    match source::decode_deferred_with(
+        &FrameSource::clip_frame(path, 0),
+        DecodeRequest::for_options(&options),
+        allow,
+        gpu,
+        &mut route,
+    )
+    .unwrap()
+    {
+        Decoded::Deferred(frame) => frame,
+        _ => panic!("a full-size frame defers as a mosaic"),
+    }
+}
+
+/// Bright synthetic frames (a low white level clips much of the noise), in
+/// four orientations.
+fn bright_clips(dir: &Path) -> Vec<std::path::PathBuf> {
+    [1u8, 3, 6, 8]
+        .into_iter()
+        .map(|exif| {
+            let path = dir.join(format!("bright{exif}.mov"));
+            let spec = Spec {
+                width: 256,
+                height: 160,
+                white_level: 1200,
+                ..spec()
+            };
+            write_clip(&path, &spec, 1, (25, 1));
+            set_display_matrix(&path, display_matrix(exif));
+            path
+        })
+        .collect()
+}
+
+/// The clip estimator's samples taken on the GPU from the parked mosaic are
+/// the host's samples of the host-decoded mosaic, bit for bit, and the
+/// gathered tiles hold the host's mosaic, zeros elsewhere.
+#[test]
+fn parked_mosaics_give_the_hosts_samples_and_tiles() {
+    use vkraw_core::{
+        backend::{ClipSampling, HotTiles, MosaicJob},
+        highlight::clipping::{self, SampleGrid},
+    };
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    for path in bright_clips(dir.path()) {
+        let frame = deferred_mosaic(&path, &gpu);
+        let (host, _) = mosaic(&path, 0, &CpuBackend);
+        let vkraw_core::backend::DecodeJob::ProResRawMosaic {
+            packet,
+            table,
+            size,
+            orientation,
+            pattern,
+            margins,
+        } = &frame.job
+        else {
+            panic!("a mosaic job");
+        };
+        assert_eq!(*pattern, host.mosaic.pattern);
+        assert_eq!(*margins, host.clipping);
+        let header = proresraw_rs::parse_header(packet).unwrap();
+        let active = frame.active_area;
+        let sampling = ClipSampling {
+            grid: SampleGrid::new(active).unwrap(),
+            ranges: SampleGrid::flat_ranges(*margins),
+            channels: [0, 1, 2, 3].map(|p| pattern.channel(p % 2, p / 2)),
+        };
+        let job = MosaicJob::ProResRaw {
+            packet,
+            header: &header,
+            table,
+            size: *size,
+            orientation: *orientation,
+        };
+        let mut route = Route::default();
+        let parked = gpu
+            .try_park_mosaic(job, Some(&sampling), &mut route)
+            .unwrap()
+            .expect("the GPU parks the mosaic");
+        assert!(parked.resident.is_sparse());
+        let expected = clipping::sample(&host.mosaic, active, *margins);
+        let samples = parked.samples.unwrap();
+        assert_eq!(samples.values.len(), expected.values.len());
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(
+            bits(&samples.values),
+            bits(&expected.values),
+            "{}",
+            path.display()
+        );
+        assert_eq!(samples.flat, expected.flat, "{}", path.display());
+        // Tiles above a threshold half way up the range, grown by one.
+        let tiles = HotTiles {
+            size: host.mosaic.size(),
+            tile: 32,
+            thresholds: [0.5; 4],
+            grow: 1,
+        };
+        let plane = gpu
+            .try_gather_tiles(&parked.resident, &tiles, &mut route)
+            .unwrap()
+            .expect("the parked mosaic is claimable");
+        let width = host.mosaic.size().width;
+        let (mut kept, mut zeroed) = (0, 0);
+        for (i, (&g, &h)) in plane.data().iter().zip(host.mosaic.samples()).enumerate() {
+            if g.to_bits() == h.to_bits() {
+                kept += 1;
+            } else {
+                assert_eq!(g, 0., "sample ({}, {})", i % width, i / width);
+                zeroed += 1;
+            }
+        }
+        assert!(kept > 0, "{}", path.display());
+        // Every sample above the threshold is in a gathered tile.
+        for (&g, &h) in plane.data().iter().zip(host.mosaic.samples()) {
+            if h > 0.5 {
+                assert_eq!(g.to_bits(), h.to_bits());
+            }
+        }
+        eprintln!("{}: {kept} gathered, {zeroed} not", path.display());
+        // The parked copy stays claimable for the demosaic.
+        assert!(
+            gpu.try_gather_tiles(&parked.resident, &tiles, &mut route)
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+/// A full-size frame developed with RHI from a parked mosaic and only its
+/// highlight tiles equals the frame decoded in full and developed on the
+/// same GPU, bit for bit, in every orientation, f32 and half.
+#[test]
+fn sparse_develops_equal_the_full_develop() {
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let options = DevelopOptions::default();
+    // The bright frames exceed binary16; frames at the default white level
+    // develop to half output too.
+    let normal = dir.path().join("normal.mov");
+    write_clip(
+        &normal,
+        &Spec {
+            width: 256,
+            height: 160,
+            ..spec()
+        },
+        1,
+        (25, 1),
+    );
+    let cases = bright_clips(dir.path())
+        .into_iter()
+        .map(|p| (p, ExrSampleType::Float))
+        .chain([
+            (normal.clone(), ExrSampleType::Float),
+            (normal, ExrSampleType::Half),
+        ]);
+    for (path, sample_type) in cases {
+        {
+            let what = format!("{} {sample_type:?}", path.display());
+            let sparse = develop::develop_deferred(
+                deferred_mosaic(&path, &gpu),
+                &options,
+                &gpu,
+                sample_type,
+            )
+            .unwrap();
+            let (host, _) = mosaic(&path, 0, &CpuBackend);
+            let full = develop::develop_for_output(host, &options, &gpu, sample_type).unwrap();
+            let bits = |p: &DevelopedPixels| -> Vec<u32> {
+                match p {
+                    DevelopedPixels::Rgb(rgb) => rgb
+                        .planes()
+                        .iter()
+                        .flat_map(|p| p.data().iter().map(|v| v.to_bits()))
+                        .collect(),
+                    DevelopedPixels::RgbHalf(half) => half
+                        .planes()
+                        .iter()
+                        .flat_map(|p| p.iter().map(|&v| u32::from(v)))
+                        .collect(),
+                    _ => panic!("RGB output"),
+                }
+            };
+            assert_eq!(bits(&sparse.pixels), bits(&full.pixels), "{what}");
+            assert_eq!(sparse.crop, full.crop, "{what}");
+            for key in ["highlight-clipping", "highlight-clipping-source"] {
+                assert_eq!(
+                    sparse.metadata.get(key),
+                    full.metadata.get(key),
+                    "{what} {key}"
+                );
+            }
+            let steps: Vec<_> = sparse
+                .trace
+                .steps
+                .iter()
+                .map(|s| (s.name, s.note.clone()))
+                .collect();
+            assert!(
+                sparse.trace.step("decode (sparse)").is_some(),
+                "{what}: {steps:?}"
+            );
+            let claimed: u64 = sparse
+                .trace
+                .steps
+                .iter()
+                .filter_map(|s| s.gpu.as_ref())
+                .map(|g| g.claimed)
+                .sum();
+            assert!(
+                claimed > 0,
+                "{what}: the demosaic claimed the parked mosaic"
+            );
+        }
+    }
+}

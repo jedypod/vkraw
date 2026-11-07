@@ -837,7 +837,7 @@ impl super::VulkanBackend {
             if allocation.is_none() && validation.is_none() && crate::keeps_buffers(&execution) {
                 // A complete run leaves the corrected mosaic in its block,
                 // which the frame's demosaic may claim.
-                let tag = crate::resident::tag(frame_id, size.pixels() as u64 * 4);
+                let tag = crate::resident::tag(frame_id, size.pixels() as u64 * 4, false);
                 let park = execution.is_ok().then_some((&corrected, tag));
                 self.restore_lease(state, lease, park)
             } else {

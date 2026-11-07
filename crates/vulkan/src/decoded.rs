@@ -292,6 +292,8 @@ impl VulkanBackend {
                 None,
                 route,
             ),
+            // A mosaic's develop parks it and gathers its tiles instead.
+            DecodeJob::ProResRawMosaic { .. } => Ok(None),
             DecodeJob::ProResRawLevel {
                 packet,
                 scale,

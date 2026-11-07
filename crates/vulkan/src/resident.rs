@@ -18,11 +18,15 @@ pub(crate) fn next_frame() -> u64 {
     FRAMES.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The tag of a parked mosaic of `bytes` named `frame`.
-pub(crate) fn tag(frame: u64, bytes: u64) -> arena::Tag {
+/// The tag of a parked mosaic of `bytes` named `frame`, `sparse` when its
+/// host frame holds only some tiles ([`Resident::sparse`]).
+pub(crate) fn tag(frame: u64, bytes: u64, sparse: bool) -> arena::Tag {
     arena::Tag {
         frame,
-        stage: arena::Stage::Mosaic,
+        stage: match sparse {
+            true => arena::Stage::SparseMosaic,
+            false => arena::Stage::Mosaic,
+        },
         bytes,
     }
 }
@@ -49,9 +53,13 @@ impl Pipelines {
 const WORKGROUP: u32 = 256;
 
 /// The patch of `resident` when it may be claimed for a plane of `pixels`:
-/// no unrecorded write since the park, and at most a quarter of the sites.
+/// no unrecorded write since the park, and at most a quarter of the sites,
+/// beyond which uploading the plane is cheaper; a sparse copy has no plane
+/// to upload, so any patch is claimed.
 fn claimable_patch(resident: &Resident, pixels: usize) -> Option<&[u32]> {
-    resident.patch().filter(|patch| patch.len() * 4 <= pixels)
+    resident
+        .patch()
+        .filter(|patch| resident.is_sparse() || patch.len() * 4 <= pixels)
 }
 
 /// The bytes a claim's patch adds to the frame's declaration: its sites
@@ -94,7 +102,7 @@ impl super::VulkanBackend {
         if let Some(resident) = resident
             && let Some(patch) = claimable_patch(resident, samples.len())
         {
-            let tag = tag(resident.frame(), bytes);
+            let tag = tag(resident.frame(), bytes, resident.is_sparse());
             let claimed = {
                 let mut held = state.borrow_mut();
                 let crate::DeviceState { arena, frame, .. } = &mut *held;
@@ -128,6 +136,9 @@ impl super::VulkanBackend {
                     // A patch the plane cannot take is the token's fault, not
                     // the GPU's: overwrite the claimed block with the plane,
                     // which then no longer holds what was parked.
+                    Err(_) if resident.is_sparse() => {
+                        return Err(vkraw_core::backend::SparseDeclined.into());
+                    }
                     Err(error) => {
                         eprintln!("warning: {error:#}; uploading the plane instead");
                         self.upload_into(state, &parked, bytemuck::cast_slice(samples))?;
@@ -135,6 +146,10 @@ impl super::VulkanBackend {
                     }
                 };
             }
+        }
+        // A sparse frame's host samples are not the mosaic.
+        if resident.is_some_and(Resident::is_sparse) {
+            return Err(vkraw_core::backend::SparseDeclined.into());
         }
         self.upload_plane(state, label, bytemuck::cast_slice(samples), usage)
     }

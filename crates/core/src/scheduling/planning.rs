@@ -214,15 +214,13 @@ impl<'a> FrameResourcePlan<'a> {
     pub(super) fn after_decode_deferred(
         self,
         size: Size,
+        layout: Layout,
         admitted_total: usize,
         backend: &dyn ComputeBackend,
     ) -> Result<ProcessingResources> {
         let options = self.options;
-        let stored = Probed {
-            size,
-            layout: Layout::Rgb,
-        };
-        let replanned = self.layout != Layout::Rgb;
+        let stored = Probed { size, layout };
+        let replanned = self.layout != layout;
         self.after_decode_with_scratch(options, replanned, stored, admitted_total, backend, None)
     }
 

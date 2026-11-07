@@ -660,6 +660,26 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     fn develops_deferred(&self) -> bool {
         self.inner.develops_deferred()
     }
+    fn develops_sparse(&self) -> bool {
+        self.inner.develops_sparse()
+    }
+    /// Whole frames in the device's own leases.
+    fn try_park_mosaic(
+        &self,
+        job: crate::backend::MosaicJob<'_>,
+        sampling: Option<&crate::backend::ClipSampling>,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::ParkedMosaic>> {
+        self.inner.try_park_mosaic(job, sampling, route)
+    }
+    fn try_gather_tiles(
+        &self,
+        resident: &crate::backend::Resident,
+        tiles: &crate::backend::HotTiles,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::image::Plane>> {
+        self.inner.try_gather_tiles(resident, tiles, route)
+    }
     /// A whole frame in the device's own lease.
     fn try_decode_mosaic(
         &self,
@@ -769,6 +789,11 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
                         resident,
                         route,
                     );
+                }
+                // Tiles upload the host's samples, which a sparse frame
+                // does not have in full.
+                Plan::Tiles(..) if resident.is_some_and(crate::backend::Resident::is_sparse) => {
+                    return Err(crate::backend::SparseDeclined.into());
                 }
                 Plan::Tiles(..) => match self
                     .develop_tiles(algorithm, input, curve, color, plan, route)

@@ -144,6 +144,7 @@ pub trait Clip: Send + Sync {
         _index: u32,
         _source: &FrameSource,
         _request: DecodeRequest,
+        _allow: Deferral,
     ) -> Result<Option<raw::DeferredFrame>> {
         Ok(None)
     }
@@ -289,8 +290,23 @@ pub fn decode_on(
             .with_context(|| format!("decode {source}")),
     }
 }
-/// `source` as `request` asks, deferred to the develop when its clip can be
-/// decoded with it ([`Clip::deferred`]); otherwise decoded as
+/// Which deferred frames a develop takes ([`Clip::deferred`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deferral {
+    /// RGB decoded and developed in one go: no host stage reads the RGB
+    /// ([`crate::develop::defers`]).
+    pub rgb: bool,
+    /// A mosaic kept on the GPU whose host stages read only its highlights
+    /// ([`crate::develop::defers_sparse`]).
+    pub mosaic: bool,
+}
+impl Deferral {
+    pub fn any(self) -> bool {
+        self.rgb || self.mosaic
+    }
+}
+/// `source` as `request` asks, its RGB deferred to the develop when its clip
+/// can be decoded with it ([`Clip::deferred`]); otherwise decoded as
 /// [`decode_on`] decodes it.
 pub fn decode_deferred(
     source: &FrameSource,
@@ -298,9 +314,23 @@ pub fn decode_deferred(
     backend: &dyn ComputeBackend,
     route: &mut Route,
 ) -> Result<Decoded> {
+    let allow = Deferral {
+        rgb: true,
+        mosaic: false,
+    };
+    decode_deferred_with(source, request, allow, backend, route)
+}
+/// [`decode_deferred`] for the deferred frames `allow` names.
+pub fn decode_deferred_with(
+    source: &FrameSource,
+    request: DecodeRequest,
+    allow: Deferral,
+    backend: &dyn ComputeBackend,
+    route: &mut Route,
+) -> Result<Decoded> {
     if let Some(i) = source.index
         && let Some(frame) = clip_frame(source, i)?
-            .deferred(i, source, request)
+            .deferred(i, source, request, allow)
             .with_context(|| format!("decode {source}"))?
     {
         return Ok(Decoded::Deferred(frame));

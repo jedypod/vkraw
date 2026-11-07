@@ -174,7 +174,14 @@ impl AutoBackend {
                     }
                     return Ok(output);
                 }
-                Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => {
+                // The frame's own: every route would fail it alike, or (a
+                // sparse frame) its caller decodes it in full instead.
+                Err(error)
+                    if error.downcast_ref::<SampleRangeError>().is_some()
+                        || error
+                            .downcast_ref::<vkraw_core::backend::SparseDeclined>()
+                            .is_some() =>
+                {
                     return Err(error);
                 }
                 Err(error) => error,
@@ -334,6 +341,67 @@ impl ComputeBackend for AutoBackend {
         }
         Ok(None)
     }
+    /// As [`Self::try_decode_mosaic`].
+    fn try_park_mosaic(
+        &self,
+        job: vkraw_core::backend::MosaicJob<'_>,
+        sampling: Option<&vkraw_core::backend::ClipSampling>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::ParkedMosaic>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            let vkraw_core::backend::MosaicJob::ProResRaw {
+                packet,
+                header,
+                table,
+                size,
+                orientation,
+            } = job;
+            match gpu.gpu_park_prores_raw(
+                packet,
+                header,
+                table,
+                (size, orientation),
+                sampling,
+                route,
+            ) {
+                Ok(parked) => {
+                    if parked.is_some() {
+                        self.succeeded();
+                        route.ran_on_gpu();
+                    }
+                    return Ok(parked);
+                }
+                Err(error) => route.note = Some(self.fall_back("ProRes RAW decode", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
+    fn try_gather_tiles(
+        &self,
+        resident: &vkraw_core::backend::Resident,
+        tiles: &vkraw_core::backend::HotTiles,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::image::Plane>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.gpu_gather_tiles(resident, tiles, route) {
+                Ok(plane) => return Ok(plane),
+                Err(error) => route.note = Some(self.fall_back("highlight tiles", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
+    /// While the GPU is enabled.
+    fn develops_sparse(&self) -> bool {
+        self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)
+    }
     /// While the GPU is enabled.
     fn develops_deferred(&self) -> bool {
         self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)
@@ -464,6 +532,13 @@ impl ComputeBackend for AutoBackend {
                     resident,
                     part,
                 ),
+                // Tiles upload the host's samples, which a sparse frame
+                // does not have in full.
+                Step::DeviceTiles(_)
+                    if resident.is_some_and(vkraw_core::backend::Resident::is_sparse) =>
+                {
+                    Err(vkraw_core::backend::SparseDeclined.into())
+                }
                 Step::DeviceTiles(plan) => gpu
                     .working_bytes(size, algorithm)
                     .and_then(|limit| {
@@ -472,7 +547,8 @@ impl ComputeBackend for AutoBackend {
                     })
                     .map(Some),
             },
-            // The caller's host path reuses the untouched linear mosaic.
+            // The caller's host path reuses the untouched linear mosaic (and
+            // refuses a sparse one).
             || Ok(None),
         )
     }

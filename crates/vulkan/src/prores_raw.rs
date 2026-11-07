@@ -20,7 +20,7 @@ use proresraw_rs::{
 };
 use std::time::{Duration, Instant};
 use vkraw_core::{
-    backend::{DecodedMosaic, Resident},
+    backend::{ClipSampling, DecodedMosaic, ParkedMosaic, Resident},
     image::{Orientation, Plane, Size},
     trace::Route,
 };
@@ -29,11 +29,13 @@ use vkraw_core::{
 const OWNER: &str = "ProRes RAW decode";
 /// Timestamps of a timed call: the start and the end of its work.
 const QUERIES: u32 = 2;
-/// The decode's six buffers, the table, the mosaic and its readback.
-const BUFFERS: usize = 9;
+/// The decode's six buffers, the table, the mosaic, the readback (of the
+/// mosaic, or of the clip estimator's samples) and the samples.
+const BUFFERS: usize = 10;
 const TABLE: usize = 6;
 const MOSAIC: usize = 7;
 const READBACK: usize = 8;
+const SAMPLES: usize = 9;
 /// The uploaded buffers: the decode's parameters, packet, streams and
 /// skipped squares, and the table.
 const UPLOADED: [usize; 5] = [0, 1, 2, 4, TABLE];
@@ -45,12 +47,29 @@ pub(crate) struct Pipelines {
     mosaic: wgpu::ComputePipeline,
     levels_layout: wgpu::BindGroupLayout,
     levels: wgpu::ComputePipeline,
+    sampling_layout: wgpu::BindGroupLayout,
+    sampling: wgpu::ComputePipeline,
+}
+
+/// What a parked decode samples for the clip estimate: nothing (an area too
+/// small to sample), or `sampling`.
+#[derive(Clone, Copy)]
+enum Sampling<'a> {
+    None,
+    Clip(&'a ClipSampling),
 }
 
 /// Every buffer a frame with `header` in a packet of `packet_len` bytes
 /// takes to decode a mosaic of `pixels` sensels: the decode's, in
 /// [`DecodeBuffers`] order, then the table, the mosaic and its readback.
-fn footprint(header: &FrameHeader, packet_len: usize, pixels: u64) -> Footprint<BUFFERS> {
+/// With `samples` bytes of the clip estimator's samples, those are read
+/// back instead of the mosaic.
+fn footprint(
+    header: &FrameHeader,
+    packet_len: usize,
+    pixels: u64,
+    clip_samples: Option<u64>,
+) -> Footprint<BUFFERS> {
     use wgpu::BufferUsages as U;
     let request = |r: BufferRequest| Request {
         label: r.label,
@@ -81,10 +100,27 @@ fn footprint(header: &FrameHeader, packet_len: usize, pixels: u64) -> Footprint<
         },
         Request {
             label: "ProRes RAW readback",
-            bytes: pixels * 4,
+            bytes: clip_samples.unwrap_or(pixels * 4),
             usage: U::COPY_DST | U::MAP_READ,
         },
+        Request {
+            label: "ProRes RAW clip samples",
+            bytes: clip_samples.unwrap_or(4),
+            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
+        },
     ])
+}
+
+/// Bytes of `count` clip samples and their flat bits.
+fn sample_bytes(count: usize) -> u64 {
+    (count + count.div_ceil(32)) as u64 * 4
+}
+
+/// What a decode reads back: the mosaic, or (its mosaic only parked) the
+/// clip estimator's samples.
+enum Readback {
+    Mosaic(Plane),
+    Samples(Option<vkraw_core::highlight::clipping::Samples>),
 }
 
 /// A failure of the crate: a malformed frame is the frame's, which the host
@@ -110,6 +146,65 @@ impl super::VulkanBackend {
         orientation: Orientation,
         route: &mut Route,
     ) -> Result<Option<DecodedMosaic>> {
+        let decoded =
+            self.decode_prores_raw(packet, header, table, (size, orientation), None, route)?;
+        Ok(
+            decoded.map(|(readback, parked, skipped_tiles)| match readback {
+                Readback::Mosaic(plane) => DecodedMosaic {
+                    plane,
+                    resident: parked.map(Resident::new),
+                    skipped_tiles,
+                },
+                Readback::Samples(_) => unreachable!("the mosaic was asked for"),
+            }),
+        )
+    }
+
+    /// [`vkraw_core::backend::ComputeBackend::try_park_mosaic`] for a ProRes
+    /// RAW frame: the mosaic parked, only `sampling`'s samples read back;
+    /// None when the frame does not fit or the mosaic could not be parked.
+    pub(crate) fn gpu_park_prores_raw(
+        &self,
+        packet: &[u8],
+        header: &FrameHeader,
+        table: &[f32],
+        (size, orientation): (Size, Orientation),
+        sampling: Option<&ClipSampling>,
+        route: &mut Route,
+    ) -> Result<Option<ParkedMosaic>> {
+        let sampling = sampling.map_or(Sampling::None, Sampling::Clip);
+        let decoded = self.decode_prores_raw(
+            packet,
+            header,
+            table,
+            (size, orientation),
+            Some(sampling),
+            route,
+        )?;
+        Ok(decoded.and_then(|(readback, parked, skipped_tiles)| {
+            let Readback::Samples(samples) = readback else {
+                unreachable!("only samples were asked for");
+            };
+            Some(ParkedMosaic {
+                resident: Resident::sparse(parked?),
+                samples,
+                skipped_tiles,
+            })
+        }))
+    }
+
+    /// The decode, its readback (the mosaic, or with `parking` only the clip
+    /// samples it asks for), the name of the parked mosaic and the skipped
+    /// tiles.
+    fn decode_prores_raw(
+        &self,
+        packet: &[u8],
+        header: &FrameHeader,
+        table: &[f32],
+        (size, orientation): (Size, Orientation),
+        parking: Option<Sampling<'_>>,
+        route: &mut Route,
+    ) -> Result<Option<(Readback, Option<u64>, usize)>> {
         ensure!(table.len() == 65536, "a table of every 16-bit code");
         ensure!(
             (usize::from(header.width), usize::from(header.height)) == (size.width, size.height),
@@ -120,7 +215,15 @@ impl super::VulkanBackend {
             size.height
         );
         let pixels = size.pixels() as u64;
-        let footprint = footprint(header, packet.len(), pixels);
+        let grid = match parking {
+            Some(Sampling::Clip(sampling)) => {
+                let (bx, by) = sampling.grid.blocks();
+                Some((sampling, bx, by))
+            }
+            _ => None,
+        };
+        let samples = parking.map(|_| sample_bytes(grid.map_or(0, |(_, bx, by)| 4 * bx * by)));
+        let footprint = footprint(header, packet.len(), pixels, samples);
         let limits = &self.limits;
         let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         // Stream offsets are addressed in bits with 32-bit arithmetic.
@@ -160,8 +263,8 @@ impl super::VulkanBackend {
             packet,
             header,
             table,
-            size,
-            orientation,
+            (size, orientation),
+            parking.map(|_| grid),
             &buffers,
             &mut frame,
         );
@@ -193,21 +296,23 @@ impl super::VulkanBackend {
         // until it returns.
         self.publish(state);
         drop(guard);
-        let plane = self.read_mosaic(
+        let readback = self.read_prores_raw(
             &buffers[READBACK],
             submission,
             mapped,
-            size,
-            orientation,
+            match parking {
+                None => Err((size, orientation)),
+                Some(_) => Ok(grid.map(|(_, bx, by)| 4 * bx * by)),
+            },
             &mut frame,
         );
         let guard = self.lock_state("ProRes RAW return");
         frame.lock_wait(guard.wait());
         let state: &crate::State = &guard;
         let name = crate::resident::next_frame();
-        let parked = if crate::keeps_buffers(&plane) {
-            let tag = crate::resident::tag(name, pixels * 4);
-            let park = plane.is_ok().then_some((&buffers[MOSAIC], tag));
+        let parked = if crate::keeps_buffers(&readback) {
+            let tag = crate::resident::tag(name, pixels * 4, parking.is_some());
+            let park = readback.is_ok().then_some((&buffers[MOSAIC], tag));
             self.restore_lease(state, lease, park)
         } else {
             drop(lease);
@@ -215,13 +320,9 @@ impl super::VulkanBackend {
         };
         self.publish(state);
         drop(buffers);
-        let plane = plane?;
+        let readback = readback?;
         route.gpu = Some(frame.detail());
-        Ok(Some(DecodedMosaic {
-            plane,
-            resident: parked.then(|| Resident::new(name)),
-            skipped_tiles: skipped,
-        }))
+        Ok(Some((readback, parked.then_some(name), skipped)))
     }
 
     /// The crate's pipelines and the lookup's, compiled on first use.
@@ -252,6 +353,14 @@ impl super::VulkanBackend {
             include_str!("levels.wgsl"),
             ["levels"],
         );
+        let sampling_layout = gpu::layout(&self.device, "clip sampling", &[Read, Write, Uniform]);
+        let [sampling] = gpu::pipelines(
+            &self.device,
+            &sampling_layout,
+            "clip sampling",
+            include_str!("sampling.wgsl"),
+            ["sample"],
+        );
         if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
             anyhow::bail!("ProRes RAW shader initialization failed: {error}");
         }
@@ -261,6 +370,8 @@ impl super::VulkanBackend {
             mosaic,
             levels_layout,
             levels,
+            sampling_layout,
+            sampling,
         }))
     }
 
@@ -275,8 +386,8 @@ impl super::VulkanBackend {
         packet: &[u8],
         header: &FrameHeader,
         table: &[f32],
-        size: Size,
-        orientation: Orientation,
+        (size, orientation): (Size, Orientation),
+        sampling: Option<Option<(&ClipSampling, usize, usize)>>,
         buffers: &[wgpu::Buffer; BUFFERS],
         frame: &mut crate::profile::Frame,
     ) -> Result<(wgpu::SubmissionIndex, crate::Mapped, usize)> {
@@ -349,8 +460,39 @@ impl super::VulkanBackend {
             &[],
             [gx, gy],
         );
-        let bytes = size.pixels() as u64 * 4;
-        encoder.copy_buffer_to_buffer(&buffers[MOSAIC], 0, &buffers[READBACK], 0, bytes);
+        let bytes = match sampling {
+            // The mosaic itself.
+            None => {
+                let bytes = size.pixels() as u64 * 4;
+                encoder.copy_buffer_to_buffer(&buffers[MOSAIC], 0, &buffers[READBACK], 0, bytes);
+                bytes
+            }
+            // Parked: only the clip samples, if any.
+            Some(grid) => {
+                let (n, bytes) = grid.map_or((0, 4), |(_, bx, by)| {
+                    (4 * bx * by, sample_bytes(4 * bx * by))
+                });
+                if let Some((sampling, bx, by)) = grid {
+                    encoder.clear_buffer(&buffers[SAMPLES], 0, Some(bytes));
+                    self.record_clip_samples(
+                        pipelines,
+                        &mut encoder,
+                        (&buffers[MOSAIC], &buffers[SAMPLES]),
+                        orientation.output_size(size),
+                        sampling,
+                        (bx, by, n),
+                    )?;
+                    encoder.copy_buffer_to_buffer(
+                        &buffers[SAMPLES],
+                        0,
+                        &buffers[READBACK],
+                        0,
+                        bytes,
+                    );
+                }
+                bytes
+            }
+        };
         frame.stamp(&mut encoder, 1);
         if let Some(timestamps) = &frame.timestamps {
             timestamps.resolve(&mut encoder, QUERIES);
@@ -368,16 +510,82 @@ impl super::VulkanBackend {
         Ok((submission, mapped, info.skipped_tiles.len()))
     }
 
-    /// Wait for a submitted frame's readback and copy its mosaic out.
-    fn read_mosaic(
+    /// Record the clip estimator's sampling of `mosaic` (of `size`, output
+    /// orientation) into `out`: `n` values of `bx` × `by` blocks, then their
+    /// flat bits.
+    fn record_clip_samples(
+        &self,
+        pipelines: &Pipelines,
+        encoder: &mut wgpu::CommandEncoder,
+        (mosaic, out): (&wgpu::Buffer, &wgpu::Buffer),
+        size: Size,
+        sampling: &ClipSampling,
+        (bx, by, n): (usize, usize, usize),
+    ) -> Result<()> {
+        let blocks = u32::try_from(bx * by)?;
+        let groups = blocks.div_ceil(WORKGROUP);
+        let gx = groups
+            .min(self.limits.max_compute_workgroups_per_dimension)
+            .max(1);
+        let gy = groups.div_ceil(gx).max(1);
+        let words: [u32; 16] = [
+            u32::try_from(size.width)?,
+            u32::try_from(bx)?,
+            u32::try_from(by)?,
+            u32::try_from(sampling.grid.xs.start)?,
+            u32::try_from(sampling.grid.ys.start)?,
+            u32::try_from(n)?,
+            gx * WORKGROUP,
+            0,
+            sampling.ranges[0].to_bits(),
+            sampling.ranges[1].to_bits(),
+            sampling.ranges[2].to_bits(),
+            0,
+            sampling.channels[0] as u32,
+            sampling.channels[1] as u32,
+            sampling.channels[2] as u32,
+            sampling.channels[3] as u32,
+        ];
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ProRes RAW clip sampling parameters"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&uniform, 0, bytemuck::cast_slice(&words));
+        let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ProRes RAW clip sampling"),
+            layout: &pipelines.sampling_layout,
+            entries: &[(0, mosaic), (1, out), (2, &uniform)].map(|(binding, buffer)| {
+                wgpu::BindGroupEntry {
+                    binding,
+                    resource: buffer.as_entire_binding(),
+                }
+            }),
+        });
+        gpu::dispatch(
+            encoder,
+            "clip sampling",
+            &pipelines.sampling,
+            &bindings,
+            &[],
+            [gx, gy],
+        );
+        Ok(())
+    }
+
+    /// Wait for a submitted frame's readback and copy it out: the mosaic of
+    /// `Err((size, orientation))`, or `Ok(count)` clip samples (none when
+    /// the area was too small to sample).
+    fn read_prores_raw(
         &self,
         readback: &wgpu::Buffer,
         submission: wgpu::SubmissionIndex,
         mapped: crate::Mapped,
-        size: Size,
-        orientation: Orientation,
+        what: std::result::Result<Option<usize>, (Size, Orientation)>,
         frame: &mut crate::profile::Frame,
-    ) -> Result<Plane> {
+    ) -> Result<Readback> {
         let waiting = Instant::now();
         self.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
@@ -391,13 +599,36 @@ impl super::VulkanBackend {
         if let Some(ticks) = frame.timestamps.as_mut().and_then(|t| t.read(self)) {
             frame.profile.gpu_execution_ms = Some(ticks.span(0, 1));
         }
-        let bytes = size.pixels() as u64 * 4;
-        let mapped = readback.slice(..bytes).get_mapped_range();
-        let (samples, _) = crate::readback::copy_plane(&mapped);
-        drop(mapped);
-        readback.unmap();
+        let readback_of = |bytes: u64| -> Vec<u32> {
+            let mapped = readback.slice(..bytes).get_mapped_range();
+            let words = bytemuck::cast_slice::<u8, u32>(&mapped).to_vec();
+            drop(mapped);
+            readback.unmap();
+            words
+        };
+        let out = match what {
+            Err((size, orientation)) => {
+                let bytes = size.pixels() as u64 * 4;
+                let mapped = readback.slice(..bytes).get_mapped_range();
+                let (samples, _) = crate::readback::copy_plane(&mapped);
+                drop(mapped);
+                readback.unmap();
+                Readback::Mosaic(Plane::new(orientation.output_size(size), samples)?)
+            }
+            Ok(None) => {
+                readback_of(4);
+                Readback::Samples(None)
+            }
+            Ok(Some(n)) => {
+                let words = readback_of(sample_bytes(n));
+                Readback::Samples(Some(vkraw_core::highlight::clipping::Samples {
+                    values: words[..n].iter().map(|&w| f32::from_bits(w)).collect(),
+                    flat: words[n..].to_vec(),
+                }))
+            }
+        };
         frame.profile.host_copy_ms += copying.elapsed().as_secs_f64() * 1000.;
-        Plane::new(orientation.output_size(size), samples)
+        Ok(out)
     }
 
     /// [`crate::decoded`]'s adapter for ProRes RAW at a decoder downscale

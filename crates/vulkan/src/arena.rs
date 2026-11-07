@@ -73,6 +73,10 @@ pub(crate) enum Stage {
     /// A frame's normalized mosaic: decoded, or corrected by the axial CA
     /// pass.
     Mosaic,
+    /// A decoded mosaic whose host frame holds only some tiles: losing it
+    /// costs the frame a full decode, so reuse never takes it; eviction
+    /// still may.
+    SparseMosaic,
 }
 /// The name of a parked block's contents: whose frame, after which stage,
 /// and how many bytes of it.
@@ -293,7 +297,9 @@ impl<A: Allocate> Arena<A> {
         let fit = (0..self.free.len())
             .filter(|&i| {
                 let block = &self.free[i];
-                block.usage == usage && (bytes..=bytes.saturating_mul(2)).contains(&block.bytes)
+                block.usage == usage
+                    && (bytes..=bytes.saturating_mul(2)).contains(&block.bytes)
+                    && block.tag.is_none_or(|tag| tag.stage != Stage::SparseMosaic)
             })
             .min_by_key(|&i| (self.free[i].tag.is_some(), self.free[i].bytes));
         let block = match fit {
@@ -743,6 +749,34 @@ mod tests {
                 )
             ]
         );
+    }
+
+    #[test]
+    fn reuse_never_takes_a_sparse_mosaic_but_eviction_may() {
+        let (mut arena, _) = arena();
+        let mut lease = arena.open("a", 0, 1000).unwrap();
+        let parked = arena.buffer(&mut lease, "x", 100, STORAGE);
+        let tag = Tag {
+            frame: 1,
+            stage: Stage::SparseMosaic,
+            bytes: 100,
+        };
+        assert!(arena.park(lease, &parked, tag).1);
+        // A request it would fit gets a new block instead.
+        let mut lease = arena.open("b", 0, 1000).unwrap();
+        let taken = arena.buffer(&mut lease, "y", 100, STORAGE);
+        assert_ne!(taken.0.id, parked.0.id);
+        arena.restore(lease);
+        let mut lease = arena.open("c", 0, 1000).unwrap();
+        assert_eq!(
+            arena.claim(&mut lease, tag, STORAGE).map(|b| b.0.id),
+            Some(parked.0.id)
+        );
+        arena.park(lease, &parked, tag);
+        // Under pressure it is evicted like any free block.
+        arena.evict_to(0);
+        let mut lease = arena.open("d", 0, 1000).unwrap();
+        assert!(arena.claim(&mut lease, tag, STORAGE).is_none());
     }
 
     #[test]

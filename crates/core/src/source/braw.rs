@@ -725,7 +725,11 @@ impl Clip for Braw {
         index: u32,
         source: &FrameSource,
         request: DecodeRequest,
+        allow: super::Deferral,
     ) -> Result<Option<DeferredFrame>> {
+        if !allow.rgb {
+            return Ok(None);
+        }
         let level = match request.samples {
             Samples::Downscaled(l) => self.levels.resolve(l),
             Samples::Mosaic => None,

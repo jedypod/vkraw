@@ -1070,9 +1070,12 @@ fn decode_frame(
             let request = raw::DecodeRequest::for_options(options);
             let mut route = crate::trace::Route::timed(options.gpu_timing);
             // Previews keep the frames they pass, as pixels.
-            let defer = cache.is_none() && develop::defers(options, backend);
-            let mut frame = pool.install(|| match defer {
-                true => source::decode_deferred(input, request, backend, &mut route),
+            let allow = source::Deferral {
+                rgb: cache.is_none() && develop::defers(options, backend),
+                mosaic: cache.is_none() && develop::defers_sparse(options, backend),
+            };
+            let mut frame = pool.install(|| match allow.any() {
+                true => source::decode_deferred_with(input, request, allow, backend, &mut route),
                 false => source::decode_on(input, request, backend, &mut route),
             })?;
             frame.trace_mut().push("decode", route, start.elapsed());
@@ -1134,8 +1137,12 @@ fn decode_frame(
             (Prepared::Rgb(highlights), resources)
         }
         raw::Decoded::Deferred(frame) => {
-            let resources =
-                plan.after_decode_deferred(frame.oriented_size(), lease.share.total(), backend)?;
+            let resources = plan.after_decode_deferred(
+                frame.oriented_size(),
+                frame.layout(),
+                lease.share.total(),
+                backend,
+            )?;
             (Prepared::Deferred, resources)
         }
     };

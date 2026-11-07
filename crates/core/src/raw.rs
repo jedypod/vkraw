@@ -113,6 +113,13 @@ pub struct DeferredFrame {
     pub trace: crate::trace::Trace,
 }
 impl DeferredFrame {
+    /// The layout the develop decodes: a mosaic for a deferred mosaic.
+    pub fn layout(&self) -> Layout {
+        match self.job {
+            crate::backend::DecodeJob::ProResRawMosaic { .. } => Layout::Mosaic,
+            _ => Layout::Rgb,
+        }
+    }
     /// The size of the frame in output orientation.
     pub fn oriented_size(&self) -> Size {
         self.applied_orientation.output_size(self.size)
@@ -136,7 +143,8 @@ impl Decoded {
     pub fn layout(&self) -> Layout {
         match self {
             Self::Cfa(_) => Layout::Mosaic,
-            Self::Rgb(_) | Self::Deferred(_) => Layout::Rgb,
+            Self::Rgb(_) => Layout::Rgb,
+            Self::Deferred(frame) => frame.layout(),
         }
     }
     /// The steps run on the frame so far.
@@ -489,6 +497,24 @@ impl Sensor<'_> {
         }
         let scale = checked_scale(n.white.max(), statistics.max_black)?;
         Ok(Some((statistics.max_black, scale)))
+    }
+    /// The clip margins [`Self::frame`] gives a frame, in normalized units.
+    pub fn normalized_clipping(&self) -> Result<[f32; 3]> {
+        let n = &self.normalization;
+        let statistics = n.statistics()?;
+        let scale = checked_scale(n.white.max(), statistics.max_black)?;
+        Ok(statistics.margins.map(|v| v / scale))
+    }
+    /// The crop, the active area and the CFA pattern [`Self::frame`] gives a
+    /// frame in `applied` orientation.
+    pub fn geometry(&self, applied: Orientation) -> Result<(Rect, Rect, CfaPattern)> {
+        let n = &self.normalization;
+        n.active.validate(self.size)?;
+        Ok((
+            applied.rect(self.crop, self.size),
+            applied.rect(n.active, self.size),
+            n.pattern.oriented(applied, self.size),
+        ))
     }
     /// The frame of `plane`, samples already normalized as [`Self::frame`]
     /// normalizes them and in `applied` orientation (decoded elsewhere, such

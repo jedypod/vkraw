@@ -66,6 +66,22 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         summary,
     }))
 }
+/// The normalized value of every 16-bit code of a frame with `header`, as
+/// `sensor` normalizes the curve's output: the table a GPU decode looks codes
+/// up in; None when the sensor's black level is not one value.
+fn table(sensor: &Sensor<'_>, header: &FrameHeader) -> Result<Option<Vec<f32>>> {
+    let Some((black, scale)) = sensor.uniform_levels()? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        header
+            .curve
+            .lut()
+            .iter()
+            .map(|&v| (f32::from(v) - black) / scale)
+            .collect(),
+    ))
+}
 /// The reduced decode of `level`.
 fn scale(level: Level) -> Scale {
     match level {
@@ -199,27 +215,11 @@ impl ProResRaw {
         route: &mut Route,
     ) -> Result<RawFrame> {
         let header = parse_header(packet)?;
-        let sensor = |white_level: u16| Sensor {
-            size: self.size,
-            crop: self.crop,
-            normalization: Normalization {
-                active: Rect::full(self.size),
-                pattern: self.pattern.into(),
-                black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
-                white: White::Channel([f32::from(white_level); 3]),
-                dh: None,
-                dv: None,
-            },
-        };
+        let sensor = |white_level| self.sensor(white_level);
         if normalize == Normalize::Yes {
             self.check_frame(index, &header)?;
             let sensor = sensor(header.white_level);
-            if let Some((black, scale)) = sensor.uniform_levels()? {
-                let curve = header.curve.lut();
-                let table: Vec<f32> = curve
-                    .iter()
-                    .map(|&v| (f32::from(v) - black) / scale)
-                    .collect();
+            if let Some(table) = table(&sensor, &header)? {
                 let job = MosaicJob::ProResRaw {
                     packet,
                     header: &header,
@@ -263,6 +263,115 @@ impl ProResRaw {
             applied,
             metadata,
         )
+    }
+    /// The sensor of a frame whose header says `white_level`.
+    fn sensor(&self, white_level: u16) -> Sensor<'static> {
+        Sensor {
+            size: self.size,
+            crop: self.crop,
+            normalization: Normalization {
+                active: Rect::full(self.size),
+                pattern: self.pattern.into(),
+                black: BlackPattern::uniform(f32::from(BLACK_LEVEL)),
+                white: White::Channel([f32::from(white_level); 3]),
+                dh: None,
+                dv: None,
+            },
+        }
+    }
+    /// A frame at decoder downscale `level`, of `size`, deferred.
+    fn deferred_level(
+        &self,
+        index: u32,
+        source: &FrameSource,
+        request: DecodeRequest,
+        (level, size): (Level, Size),
+    ) -> Result<Option<DeferredFrame>> {
+        let sample = self.sample(index)?;
+        let mut packet = vec![0u8; sample.size as usize];
+        read_at(&self.file, sample.offset, &mut packet)?;
+        let header = parse_header(&packet)?;
+        let mut metadata = self.frame_metadata(index, &header, 0)?;
+        metadata
+            .exif
+            .insert("decoder-downscale".into(), level.number().to_string());
+        let sensor = self.level_sensor(&header, (level, size))?;
+        let recorded = Orientation(self.track.orientation.exif());
+        let applied = request.orient.resolve(recorded);
+        let (crop, active_area) = sensor.geometry(applied)?;
+        let scale_by = sensor.white - sensor.black;
+        ensure!(scale_by > 0., "invalid normalization scale");
+        let table: Vec<f32> = header
+            .curve
+            .lut()
+            .iter()
+            .map(|&v| (f32::from(v) - sensor.black) / scale_by)
+            .collect();
+        Ok(Some(DeferredFrame {
+            job: DecodeJob::ProResRawLevel {
+                packet: packet.into(),
+                scale: scale(level),
+                table: table.into(),
+                size,
+                stride: sensor.stride,
+            },
+            source: source.clone(),
+            request,
+            size,
+            crop,
+            active_area,
+            source_orientation: recorded,
+            applied_orientation: applied,
+            white_level: sensor.white,
+            clipping: sensor.clipping,
+            demosaic: sensor.demosaic,
+            metadata,
+            trace: Default::default(),
+        }))
+    }
+    /// A full-size frame's mosaic, deferred for a develop whose host stages
+    /// read only its highlights; None when its levels cannot be tabled.
+    fn deferred_mosaic(
+        &self,
+        index: u32,
+        source: &FrameSource,
+        request: DecodeRequest,
+    ) -> Result<Option<DeferredFrame>> {
+        let sample = self.sample(index)?;
+        let mut packet = vec![0u8; sample.size as usize];
+        read_at(&self.file, sample.offset, &mut packet)?;
+        let header = parse_header(&packet)?;
+        let metadata = self.frame_metadata(index, &header, 0)?;
+        let sensor = self.sensor(header.white_level);
+        let Some(table) = table(&sensor, &header)? else {
+            return Ok(None);
+        };
+        let recorded = Orientation(self.track.orientation.exif());
+        let applied = request.orient.resolve(recorded);
+        let (crop, active_area, pattern) = sensor.geometry(applied)?;
+        let margins = sensor.normalized_clipping()?;
+        Ok(Some(DeferredFrame {
+            job: DecodeJob::ProResRawMosaic {
+                packet: packet.into(),
+                table: table.into(),
+                size: self.size,
+                orientation: applied,
+                pattern,
+                margins,
+            },
+            source: source.clone(),
+            request,
+            size: self.size,
+            crop,
+            active_area,
+            source_orientation: recorded,
+            applied_orientation: applied,
+            white_level: f32::from(header.white_level),
+            clipping: Some(margins),
+            demosaic: String::new(),
+            metadata,
+            trace: Default::default(),
+        }))
     }
     /// The geometry and levels of frame `header`'s RGB at `level`, of
     /// `size`.
@@ -417,57 +526,20 @@ impl Clip for ProResRaw {
         index: u32,
         source: &FrameSource,
         request: DecodeRequest,
+        allow: super::Deferral,
     ) -> Result<Option<DeferredFrame>> {
-        let Samples::Downscaled(l) = request.samples else {
-            return Ok(None);
-        };
-        let Some((level, size)) = self.levels.resolve(l) else {
-            return Ok(None);
-        };
         if request.normalize != Normalize::Yes {
             return Ok(None);
         }
-        let sample = self.sample(index)?;
-        let mut packet = vec![0u8; sample.size as usize];
-        read_at(&self.file, sample.offset, &mut packet)?;
-        let header = parse_header(&packet)?;
-        let mut metadata = self.frame_metadata(index, &header, 0)?;
-        metadata
-            .exif
-            .insert("decoder-downscale".into(), level.number().to_string());
-        let sensor = self.level_sensor(&header, (level, size))?;
-        let recorded = Orientation(self.track.orientation.exif());
-        let applied = request.orient.resolve(recorded);
-        let (crop, active_area) = sensor.geometry(applied)?;
-        let scale_by = sensor.white - sensor.black;
-        ensure!(scale_by > 0., "invalid normalization scale");
-        let table: Vec<f32> = header
-            .curve
-            .lut()
-            .iter()
-            .map(|&v| (f32::from(v) - sensor.black) / scale_by)
-            .collect();
-        Ok(Some(DeferredFrame {
-            job: DecodeJob::ProResRawLevel {
-                packet: packet.into(),
-                scale: scale(level),
-                table: table.into(),
-                size,
-                stride: sensor.stride,
-            },
-            source: source.clone(),
-            request,
-            size,
-            crop,
-            active_area,
-            source_orientation: recorded,
-            applied_orientation: applied,
-            white_level: sensor.white,
-            clipping: sensor.clipping,
-            demosaic: sensor.demosaic,
-            metadata,
-            trace: Default::default(),
-        }))
+        let level = match request.samples {
+            Samples::Downscaled(l) => self.levels.resolve(l),
+            Samples::Mosaic => None,
+        };
+        match level {
+            Some(level) if allow.rgb => self.deferred_level(index, source, request, level),
+            None if allow.mosaic => self.deferred_mosaic(index, source, request),
+            _ => Ok(None),
+        }
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
         let header = frame_header(&self.file, self.sample(index)?)?;

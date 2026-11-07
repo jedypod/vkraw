@@ -244,6 +244,19 @@ pub enum DecodeJob {
         black: f32,
         white: f32,
     },
+    /// A full-size ProRes RAW frame's mosaic, for a develop whose host
+    /// stages read only its highlights ([`crate::develop::defers_sparse`]):
+    /// as [`MosaicJob::ProResRaw`] (`size` as stored, the mosaic coming out
+    /// in `orientation`), with the oriented `pattern` and the sensor's
+    /// normalized clip `margins`.
+    ProResRawMosaic {
+        packet: std::sync::Arc<[u8]>,
+        table: std::sync::Arc<[f32]>,
+        size: Size,
+        orientation: crate::image::Orientation,
+        pattern: crate::image::CfaPattern,
+        margins: [f32; 3],
+    },
     /// A ProRes RAW frame at a decoder downscale level: `packet` decoded at
     /// `scale` to red, green and blue code values, each looked up in
     /// `table` (the header curve and the normalization, 65536 entries),
@@ -261,7 +274,8 @@ impl DecodeJob {
     pub fn input_bytes(&self) -> usize {
         match self {
             Self::Braw { sample, .. } => sample.len(),
-            Self::ProResRawLevel { packet, table, .. } => packet.len() + table.len() * 4,
+            Self::ProResRawLevel { packet, table, .. }
+            | Self::ProResRawMosaic { packet, table, .. } => packet.len() + table.len() * 4,
         }
     }
     /// The warning about `skipped` tiles of frame `index` the decode could
@@ -271,7 +285,7 @@ impl DecodeJob {
             Self::Braw { .. } => format!(
                 "{skipped} tiles of frame {index} were incomplete and decode as far as their data goes"
             ),
-            Self::ProResRawLevel { .. } => {
+            Self::ProResRawLevel { .. } | Self::ProResRawMosaic { .. } => {
                 format!("{skipped} tiles of frame {index} were invalid and decode as black")
             }
         }
@@ -293,6 +307,40 @@ pub enum MosaicJob<'a> {
         size: Size,
         orientation: crate::image::Orientation,
     },
+}
+
+/// What [`ComputeBackend::try_park_mosaic`] measures on the mosaic for the
+/// host besides parking it: the CFA clip estimator's samples
+/// ([`crate::highlight::clipping::sample`]) on `grid`, a patch being flat
+/// when its range is at most `ranges[channel]`, the channel of each 2×2
+/// phase `(y & 1) * 2 + (x & 1)` being `channels[phase]`.
+#[derive(Clone, Debug)]
+pub struct ClipSampling {
+    pub grid: crate::highlight::clipping::SampleGrid,
+    pub ranges: [f32; 3],
+    pub channels: [usize; 4],
+}
+
+/// A mosaic decoded and parked by [`ComputeBackend::try_park_mosaic`], none
+/// of it read back but the clip estimator's samples.
+pub struct ParkedMosaic {
+    /// The copy, [`Resident::sparse`]: its host frame will hold only the
+    /// tiles [`ComputeBackend::try_gather_tiles`] brings back.
+    pub resident: Resident,
+    pub samples: Option<crate::highlight::clipping::Samples>,
+    pub skipped_tiles: usize,
+}
+
+/// The tiles of a parked mosaic of `size` (output orientation) a highlight
+/// method reads: the `tile`-square tiles holding a sample above the
+/// threshold of its 2×2 phase, `(y & 1) * 2 + (x & 1)`, grown by `grow`
+/// tiles each way.
+#[derive(Clone, Copy, Debug)]
+pub struct HotTiles {
+    pub size: Size,
+    pub tile: usize,
+    pub thresholds: [f32; 4],
+    pub grow: usize,
 }
 
 /// A mosaic decoded by [`ComputeBackend::try_decode_mosaic`].
@@ -341,6 +389,7 @@ pub struct Resident {
     frame: u64,
     revision: u32,
     patch: Vec<u32>,
+    sparse: bool,
 }
 impl Resident {
     /// The copy a backend kept under `frame`, which names it among all the
@@ -350,7 +399,21 @@ impl Resident {
             frame,
             revision: 0,
             patch: Vec::new(),
+            sparse: false,
         }
+    }
+    /// A copy whose host frame holds only some of the mosaic (the tiles a
+    /// highlight method reads): the develop must claim the copy, and any
+    /// route that would use the host's samples instead fails with
+    /// [`SparseDeclined`].
+    pub fn sparse(frame: u64) -> Self {
+        Self {
+            sparse: true,
+            ..Self::new(frame)
+        }
+    }
+    pub fn is_sparse(&self) -> bool {
+        self.sparse
     }
     pub fn frame(&self) -> u64 {
         self.frame
@@ -379,6 +442,18 @@ impl Resident {
         (self.revision == 0).then_some(&self.patch)
     }
 }
+
+/// A develop of a frame whose host mosaic is sparse ([`Resident::sparse`])
+/// could not use its GPU copy; the caller decodes the frame in full and
+/// develops it again.
+#[derive(Debug)]
+pub struct SparseDeclined;
+impl std::fmt::Display for SparseDeclined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the frame's GPU copy could not be used")
+    }
+}
+impl std::error::Error for SparseDeclined {}
 
 /// A frame decoded and reconstructed to RGB by
 /// [`ComputeBackend::try_develop_braw`].
@@ -452,10 +527,40 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<Option<DecodedMosaic>> {
         Ok(None)
     }
+    /// [`Self::try_decode_mosaic`] without its readback: the mosaic parked
+    /// for the demosaic to claim, and only `sampling`'s samples read back;
+    /// or None when it takes no such frame. A GPU error is an error.
+    fn try_park_mosaic(
+        &self,
+        _job: MosaicJob<'_>,
+        _sampling: Option<&ClipSampling>,
+        _route: &mut Route,
+    ) -> Result<Option<ParkedMosaic>> {
+        Ok(None)
+    }
+    /// The host frame of a parked mosaic ([`Self::try_park_mosaic`]): a
+    /// plane of `tiles.size` holding the parked samples in the tiles
+    /// `tiles` names and 0 elsewhere; or None when the copy is gone or the
+    /// backend takes no such request.
+    fn try_gather_tiles(
+        &self,
+        _resident: &Resident,
+        _tiles: &HotTiles,
+        _route: &mut Route,
+    ) -> Result<Option<Plane>> {
+        Ok(None)
+    }
     /// Whether this backend may take frames
     /// [`Self::try_develop_deferred`], so a develop asks clips for deferred
     /// frames ([`crate::develop::defers`]).
     fn develops_deferred(&self) -> bool {
+        false
+    }
+    /// Whether this backend parks mosaics and gathers their tiles
+    /// ([`Self::try_park_mosaic`], [`Self::try_gather_tiles`]), so a develop
+    /// whose host stages read only highlights asks clips for deferred
+    /// mosaics.
+    fn develops_sparse(&self) -> bool {
         false
     }
     /// Decode `job` and develop the RGB that needs no host stage, all on
