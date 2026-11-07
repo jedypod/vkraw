@@ -118,6 +118,67 @@ fn frame_error(error: braw_rs::Error) -> anyhow::Error {
     crate::FrameError(format!("Blackmagic RAW frame: {error}")).into()
 }
 
+/// Record the transforms and the reconstruction of `crop` into `encoder`,
+/// in the buffers of [`footprint`]'s order (without the readback): the
+/// planes land in `buffers[RED..RED + 3]`.
+#[allow(clippy::too_many_arguments)]
+fn record_braw(
+    device: &wgpu::Device,
+    pipelines: &GpuPipelines,
+    encoder: &mut wgpu::CommandEncoder,
+    coefficients: &Coefficients,
+    params: &CameraParams,
+    crop: Rect,
+    band_rows: usize,
+    buffers: &[&wgpu::Buffer; READBACK],
+) -> Result<()> {
+    let b = |i: usize| buffers[i].as_entire_buffer_binding();
+    let decode = DecodeBuffers {
+        params: b(0),
+        coefs: b(1),
+        decoded: b(2),
+        side: b(3),
+        luma: b(4),
+        chroma0: b(5),
+        chroma1: b(6),
+    };
+    pipelines
+        .record_decode(
+            device,
+            encoder,
+            coefficients,
+            &DecodeOptions::default(),
+            &decode,
+        )
+        .map_err(gpu_error)?;
+    let develop = DevelopBuffers {
+        params: b(7),
+        tables: b(8),
+        luma: b(4),
+        chroma0: b(5),
+        chroma1: b(6),
+        ys: b(9),
+        red: b(RED),
+        green: b(RED + 1),
+        blue: b(RED + 2),
+    };
+    let shape = FrameShape::new(&coefficients.header, Scale::Full);
+    pipelines
+        .record_develop(
+            device,
+            encoder,
+            &shape,
+            params,
+            crop,
+            None,
+            Stage::Camera,
+            band_rows,
+            &develop,
+        )
+        .map_err(gpu_error)?;
+    Ok(())
+}
+
 /// What a submitted frame still needs: its readback mapped, then copied.
 struct Submitted {
     readback: wgpu::Buffer,
@@ -127,17 +188,20 @@ struct Submitted {
 }
 
 impl super::VulkanBackend {
-    /// The band height and footprint of a frame, or None when it is left
-    /// to the host: beyond the device's limits, or not fitting the GPU
-    /// memory limit even in [`MIN_BAND_ROWS`]-row bands. `band_rows` forces
-    /// the band height.
+    /// The band height and footprint of a frame, and the bytes its lease
+    /// declares, or None when it is left to the host: beyond the device's
+    /// limits, or not fitting the GPU memory limit even in
+    /// [`MIN_BAND_ROWS`]-row bands. `band_rows` forces the band height.
+    /// With `tail`, the bytes of a deferred develop's tail take the place of
+    /// the planes' readback.
     fn braw_plan(
         &self,
         header: &FrameHeader,
         params: &CameraParams,
         crop: Rect,
         band_rows: Option<usize>,
-    ) -> Option<(usize, Footprint<BUFFERS>)> {
+        tail: Option<u64>,
+    ) -> Option<(usize, Footprint<BUFFERS>, u64)> {
         let limits = &self.limits;
         let limit = self
             .memory
@@ -150,8 +214,14 @@ impl super::VulkanBackend {
             if !within_limits(&footprint, limits) {
                 return None;
             }
-            if usize::try_from(footprint.bytes).is_ok_and(|bytes| bytes <= limit) {
-                return Some((rows, footprint));
+            let bytes = match tail {
+                None => footprint.bytes,
+                Some(tail) => {
+                    (footprint.bytes - footprint.requests[READBACK].bytes).saturating_add(tail)
+                }
+            };
+            if usize::try_from(bytes).is_ok_and(|bytes| bytes <= limit) {
+                return Some((rows, footprint, bytes));
             }
             let half = rows / 2 / 16 * 16;
             if band_rows.is_some() || half < MIN_BAND_ROWS {
@@ -186,7 +256,8 @@ impl super::VulkanBackend {
         let header = split_sample(sample)
             .and_then(|s| parse_header(s.picture))
             .map_err(frame_error)?;
-        let Some((rows, footprint)) = self.braw_plan(&header, params, crop, band_rows) else {
+        let Some((rows, footprint, _)) = self.braw_plan(&header, params, crop, band_rows, None)
+        else {
             return Ok(None);
         };
         // The long serial part, on this thread before the GPU lock, so
@@ -267,6 +338,200 @@ impl super::VulkanBackend {
         }))
     }
 
+    /// [`crate::decoded`]'s Blackmagic RAW adapter, in bands of `band_rows`
+    /// rows when given: the entropy decode on this thread before the GPU
+    /// lock, then one submission records the transforms, the reconstruction,
+    /// the normalization by `levels` and [`Self::read_rgb`]'s tail, and only
+    /// the output is read back. None when [`Self::braw_plan`] leaves the
+    /// frame to the host.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn develop_braw_deferred(
+        &self,
+        sample: &[u8],
+        params: &CameraParams,
+        crop: Rect,
+        levels: (f32, f32),
+        develop: crate::decoded::Develop<'_>,
+        band_rows: Option<usize>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        use crate::{Epilogue, Output, Tail};
+        use vkraw_core::{
+            backend::{Developed, GpuDeveloped},
+            image::{Orientation, Plane, RgbImage, Size},
+        };
+        let header = split_sample(sample)
+            .and_then(|s| parse_header(s.picture))
+            .map_err(frame_error)?;
+        let size = Size::new(crop.width, crop.height)?;
+        let half = develop.half(size, &self.limits);
+        let plane = gpu::rgb_plane_bytes(crop);
+        let Some(tail) =
+            crate::decoded::tail_bytes(size, plane, half, develop.correction.is_some())
+        else {
+            return Ok(None);
+        };
+        let Some((rows, footprint, budget)) =
+            self.braw_plan(&header, params, crop, band_rows, Some(tail))
+        else {
+            return Ok(None);
+        };
+        let lateral = develop
+            .correction
+            .map(|correction| -> Result<_> {
+                Ok(crate::lateral_ca::Lateral {
+                    rect: vkraw_core::lateral_ca::analysis(correction.area, size)?,
+                    correction,
+                    native_log: false,
+                })
+            })
+            .transpose()?;
+        // The long serial part, on this thread before the GPU lock, so
+        // several frames' entropy decodes overlap.
+        let coefficients = braw_rs::decoder::decode_coefficients(sample).map_err(frame_error)?;
+        let incomplete = coefficients.incomplete_tiles.len();
+        let guard = self.lock_state(OWNER);
+        let state: &crate::State = &guard;
+        let mut frame =
+            crate::profile::Frame::new(self, route.timing, crate::profile::QUERY_CAPACITY);
+        frame.lock_wait(guard.wait());
+        let pipelines = self.braw_pipelines()?;
+        let lease = self.open_lease(state, OWNER, budget)?;
+        frame.profile.processed_pixels = size.pixels();
+        {
+            // The tail's helpers take their buffers through the frame's
+            // lease and add to its record, as in a demosaic.
+            let mut held = state.borrow_mut();
+            held.frame = Some(lease);
+            held.profile = Some(frame);
+        }
+        // Admission cannot prevent another process consuming VRAM between the
+        // check and the allocation: balance both scopes on every return path.
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let recorded = (|| -> Result<crate::Readback> {
+            let recording = Instant::now();
+            let buffers: [wgpu::Buffer; READBACK] = std::array::from_fn(|i| {
+                let request = &footprint.requests[i];
+                self.workspace_buffer(state, request.label, request.bytes, request.usage)
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Blackmagic RAW deferred develop"),
+                });
+            self.begin_profiled_encoder(state, &mut encoder);
+            let stage = self.profile_stage_started(state, &mut encoder, || "braw".into());
+            record_braw(
+                &self.device,
+                pipelines,
+                &mut encoder,
+                &coefficients,
+                params,
+                crop,
+                rows,
+                &std::array::from_fn(|i| &buffers[i]),
+            )?;
+            let planes = [&buffers[RED], &buffers[RED + 1], &buffers[RED + 2]];
+            self.dispatch_normalize(state, &mut encoder, planes, size.pixels(), levels)?;
+            self.profile_stage_finished(state, &mut encoder, stage);
+            let uploaded = UPLOADED.map(|i| footprint.requests[i].bytes as usize);
+            self.profile(state, |frame| {
+                frame.uploaded(recording, uploaded.iter().sum())
+            });
+            let tail = Tail {
+                transfer: None,
+                post: None,
+                lateral,
+                mosaic: None,
+                resident: None,
+                orientation: develop.orientation,
+                // As close to the host's develop as the normalization allows.
+                epilogue: Epilogue::Color {
+                    color: develop.color,
+                    half,
+                    unfused: true,
+                },
+            };
+            self.read_rgb(state, encoder, planes, size, plane, tail)
+        })();
+        drop(coefficients);
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let allocation = pollster::block_on(self.device.pop_error_scope());
+        let recorded = match allocation.or(validation) {
+            Some(error) => Err(anyhow::Error::new(error).context("Blackmagic RAW on the GPU")),
+            None => recorded,
+        };
+        let lease = state.borrow_mut().frame.take();
+        // Invariant: put in place above, before the recording.
+        let mut frame = state
+            .borrow_mut()
+            .profile
+            .take()
+            .expect("the frame's record is in place");
+        let (readback, lease) = match (recorded, lease) {
+            (Ok(readback), Some(lease)) => (readback, lease),
+            (recorded, lease) => {
+                let error = recorded
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("GPU frame lease missing"));
+                // A frame the crate refuses fails before anything is
+                // submitted, so its buffers are untouched; after any other
+                // failure they are dropped.
+                if let Some(lease) = lease {
+                    if crate::classify(&error) == crate::Failure::Frame {
+                        self.restore_lease(state, lease, None);
+                    } else {
+                        drop(lease);
+                    }
+                }
+                self.publish(state);
+                return Err(error);
+            }
+        };
+        // Wait for the download and copy it out without the GPU lock, as a
+        // demosaic does: the readback is this lease's.
+        self.publish(state);
+        drop(guard);
+        let output = readback.finish(self, &mut frame);
+        #[cfg(test)]
+        let output = output.and_then(|output| self.hooks.fault().map(|()| output));
+        let counts = lease.counts();
+        let guard = self.lock_state("Blackmagic RAW return");
+        frame.lock_wait(guard.wait());
+        let state: &crate::State = &guard;
+        if crate::keeps_buffers(&output) {
+            self.restore_lease(state, lease, None);
+        } else {
+            drop(lease);
+        }
+        self.publish(state);
+        if output.is_ok() {
+            route.gpu = Some(frame.detail());
+        }
+        self.finish_profile(state, counts, frame);
+        drop(guard);
+        let orientation = develop.orientation;
+        let developed = match output? {
+            Output::Half(half) => Developed::Half(half),
+            // Coloured in place as stored: turned here, as the host turns
+            // the planes it decodes.
+            Output::Rgb(rgb) => {
+                Developed::Rgb(RgbImage::from_planes(rgb.into_planes().map(|plane| {
+                    if orientation == Orientation::IDENTITY {
+                        return plane;
+                    }
+                    let samples = plane.data();
+                    Plane::from_fn_oriented(size, orientation, |x, y| samples[y * size.width + x])
+                }))?)
+            }
+        };
+        Ok(Some(GpuDeveloped {
+            developed,
+            skipped_tiles: incomplete,
+        }))
+    }
+
     /// The crate's pipelines, compiled on first use.
     fn braw_pipelines(&self) -> Result<&GpuPipelines> {
         if let Some(pipelines) = self.braw.get() {
@@ -300,50 +565,16 @@ impl super::VulkanBackend {
                 label: Some("Blackmagic RAW develop"),
             });
         frame.stamp(&mut encoder, 0);
-        let b = |i: usize| buffers[i].as_entire_buffer_binding();
-        let decode = DecodeBuffers {
-            params: b(0),
-            coefs: b(1),
-            decoded: b(2),
-            side: b(3),
-            luma: b(4),
-            chroma0: b(5),
-            chroma1: b(6),
-        };
-        pipelines
-            .record_decode(
-                &self.device,
-                &mut encoder,
-                coefficients,
-                &DecodeOptions::default(),
-                &decode,
-            )
-            .map_err(gpu_error)?;
-        let develop = DevelopBuffers {
-            params: b(7),
-            tables: b(8),
-            luma: b(4),
-            chroma0: b(5),
-            chroma1: b(6),
-            ys: b(9),
-            red: b(RED),
-            green: b(RED + 1),
-            blue: b(RED + 2),
-        };
-        let shape = FrameShape::new(&coefficients.header, Scale::Full);
-        pipelines
-            .record_develop(
-                &self.device,
-                &mut encoder,
-                &shape,
-                params,
-                crop,
-                None,
-                Stage::Camera,
-                band_rows,
-                &develop,
-            )
-            .map_err(gpu_error)?;
+        record_braw(
+            &self.device,
+            pipelines,
+            &mut encoder,
+            coefficients,
+            params,
+            crop,
+            band_rows,
+            &std::array::from_fn(|i| &buffers[i]),
+        )?;
         let plane = gpu::rgb_plane_bytes(crop);
         let readback = &buffers[READBACK];
         for (i, source) in buffers[RED..RED + 3].iter().enumerate() {
@@ -569,7 +800,7 @@ mod tests {
         let banded = footprint(&header, &params, crop, MIN_BAND_ROWS, limits).bytes;
         assert!(banded < full);
         let gpu = base.with_memory_limit(banded as usize).unwrap();
-        let (rows, _) = gpu.braw_plan(&header, &params, crop, None).unwrap();
+        let (rows, _, _) = gpu.braw_plan(&header, &params, crop, None, None).unwrap();
         assert!((MIN_BAND_ROWS..whole).contains(&rows), "{rows}");
         let expected = host(&sample, &params, crop);
         assert_identical(
@@ -723,5 +954,176 @@ mod tests {
             }
         }
         assert!(!seen.is_empty(), "no clip of a known camera in the dataset");
+    }
+
+    /// What a deferred develop must equal: the host's reconstruction,
+    /// normalized by `levels` as the host's decode normalizes it, coloured
+    /// as the host colours it and turned to `orientation`.
+    fn host_developed(
+        planes: &[Vec<f32>; 3],
+        crop: Rect,
+        (black, white): (f32, f32),
+        color: &vkraw_core::color::processing::PixelColor,
+        orientation: vkraw_core::image::Orientation,
+    ) -> vkraw_core::image::RgbImage<vkraw_core::image::Linear> {
+        use vkraw_core::image::{Plane, RgbImage, Size};
+        let size = Size::new(crop.width, crop.height).unwrap();
+        let planes = planes.each_ref().map(|p| {
+            Plane::from_fn_oriented(size, orientation, |x, y| {
+                (p[y * size.width + x] - black) / (white - black)
+            })
+        });
+        let mut rgb = RgbImage::from_planes(planes).unwrap();
+        color.apply(&mut rgb).unwrap();
+        rgb
+    }
+
+    /// Every fixture frame developed in one submission, decode to output,
+    /// equals the host's decode, normalization and colour within the GPU's
+    /// division rounding, in f32 and half output and in turned orientations;
+    /// the lease declares what the develop takes.
+    #[test]
+    fn deferred_develops_match_the_host_develop() {
+        use vkraw_core::{
+            backend::Developed,
+            color::processing::PixelColor,
+            encoding::ExrSampleType,
+            image::{HalfRgbImage, Orientation},
+        };
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let color = PixelColor {
+            gains: [1.9, 1., 1.4],
+            matrix: [
+                [1.62, -0.48, -0.14],
+                [-0.21, 1.37, -0.16],
+                [0.04, -0.33, 1.29],
+            ],
+        };
+        let levels = |params: &CameraParams| (params.black, 65535.);
+        let mut taken = 0;
+        let mut worst = 0f32;
+        for (i, f) in braw_rs::fixtures::FIXTURES.iter().enumerate() {
+            let (sample, params, crop) = frame(&dir, f);
+            // Turned frames on some, to keep the run short.
+            let orientation = [Orientation::IDENTITY, Orientation(6), Orientation(3)][i % 3];
+            let (planes, incomplete) = host(&sample, &params, crop);
+            let expected = host_developed(&planes, crop, levels(&params), &color, orientation);
+            drop(planes);
+            for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+                let mut route = Route::default();
+                let develop = crate::decoded::Develop {
+                    orientation,
+                    color: &color,
+                    sample_type,
+                    correction: None,
+                };
+                let Some(developed) = gpu
+                    .develop_braw_deferred(
+                        &sample,
+                        &params,
+                        crop,
+                        levels(&params),
+                        develop,
+                        None,
+                        &mut route,
+                    )
+                    .unwrap()
+                else {
+                    eprintln!("{}: left to the host", f.name);
+                    continue;
+                };
+                assert!(route.gpu.is_some());
+                taken += 1;
+                assert_eq!(developed.skipped_tiles, incomplete);
+                match developed.developed {
+                    Developed::Rgb(rgb) => {
+                        assert_eq!(sample_type, ExrSampleType::Float);
+                        assert_eq!(rgb.size(), expected.size(), "{}", f.name);
+                        for (a, b) in rgb.planes().iter().zip(expected.planes()) {
+                            for (a, b) in a.data().iter().zip(b.data()) {
+                                let error = (a - b).abs() / b.abs().max(1.);
+                                worst = worst.max(error);
+                                assert!(error <= 1e-6, "{}: {a} against {b}", f.name);
+                            }
+                        }
+                    }
+                    Developed::Half(half) => {
+                        assert_eq!(sample_type, ExrSampleType::Half);
+                        let expected = HalfRgbImage::from_rgb(&expected);
+                        assert_eq!(half.size(), expected.size(), "{}", f.name);
+                        for (a, b) in half.planes().iter().zip(expected.planes()) {
+                            // One binary16 step where the division rounds
+                            // a sample across a rounding boundary; a sum
+                            // near zero may change sign.
+                            let off = a
+                                .iter()
+                                .zip(b)
+                                .filter(|&(&a, &b)| {
+                                    let (a, b) = (f16_value(a), f16_value(b));
+                                    (a - b).abs() > b.abs().max(1. / 16384.) / 1024. + 1e-7
+                                })
+                                .count();
+                            assert_eq!(off, 0, "{}: {off} samples beyond one step", f.name);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("worst relative difference {worst:.2e}");
+        assert!(
+            taken * 4 >= braw_rs::fixtures::FIXTURES.len() * 2 * 3,
+            "only {taken} develops fit"
+        );
+    }
+
+    /// The value of binary16 `bits`.
+    fn f16_value(bits: u16) -> f32 {
+        let sign = if bits & 0x8000 != 0 { -1. } else { 1. };
+        let exponent = i32::from((bits >> 10) & 0x1f);
+        let mantissa = f32::from(bits & 0x3ff);
+        sign * match exponent {
+            0 => mantissa * 2f32.powi(-24),
+            31 => f32::INFINITY,
+            e => (1. + mantissa / 1024.) * 2f32.powi(e - 15),
+        }
+    }
+
+    /// A deferred develop that does not fit the GPU memory limit, even in
+    /// the shortest bands, is declined for the host.
+    #[test]
+    fn a_deferred_develop_beyond_the_memory_limit_is_declined() {
+        use vkraw_core::{
+            color::processing::PixelColor, encoding::ExrSampleType, image::Orientation,
+        };
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let (sample, params, crop) = frame(&dir, braw_rs::fixtures::find("pocket4k").unwrap());
+        let gpu = gpu.with_memory_limit(1 << 20).unwrap();
+        let color = PixelColor {
+            gains: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        };
+        let develop = crate::decoded::Develop {
+            orientation: Orientation::IDENTITY,
+            color: &color,
+            sample_type: ExrSampleType::Half,
+            correction: None,
+        };
+        let mut route = Route::default();
+        let developed = gpu
+            .develop_braw_deferred(
+                &sample,
+                &params,
+                crop,
+                (params.black, 65535.),
+                develop,
+                None,
+                &mut route,
+            )
+            .unwrap();
+        assert!(developed.is_none());
     }
 }

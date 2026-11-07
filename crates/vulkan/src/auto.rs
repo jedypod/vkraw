@@ -265,6 +265,48 @@ impl ComputeBackend for AutoBackend {
         }
         Ok(None)
     }
+    /// As [`Self::try_develop_braw`]; a sample beyond binary16 is the
+    /// frame's on every route and is returned, as for a demosaic.
+    fn try_develop_deferred(
+        &self,
+        job: &vkraw_core::backend::DecodeJob,
+        orientation: vkraw_core::image::Orientation,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            let develop = crate::decoded::Develop {
+                orientation,
+                color,
+                sample_type,
+                correction,
+            };
+            match gpu.gpu_develop_deferred(job, develop, route) {
+                Ok(developed) => {
+                    if developed.is_some() {
+                        self.succeeded();
+                        route.ran_on_gpu();
+                    }
+                    return Ok(developed);
+                }
+                Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => {
+                    return Err(error);
+                }
+                Err(error) => route.note = Some(self.fall_back("deferred develop", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
+    /// While the GPU is enabled.
+    fn develops_deferred(&self) -> bool {
+        self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)
+    }
     fn axial_ca_bytes(
         &self,
         size: Size,

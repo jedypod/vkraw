@@ -3,6 +3,7 @@ mod arena;
 mod auto;
 mod axial_ca;
 mod braw;
+mod decoded;
 mod dmodx;
 mod gpu;
 mod laplacian;
@@ -174,6 +175,8 @@ pub struct VulkanBackend {
     axial_ca: OnceLock<axial_ca::Pipelines>,
     /// `braw_rs`'s transforms and reconstruction.
     braw: OnceLock<braw_rs::gpu::GpuPipelines>,
+    /// The normalization of decoded planes.
+    decoded: OnceLock<decoded::Pipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
     /// The same PCG for directional (X-Trans) hierarchies: 8 neighbor slots.
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
@@ -308,6 +311,7 @@ impl VulkanBackend {
             patch: OnceLock::new(),
             axial_ca: OnceLock::new(),
             braw: OnceLock::new(),
+            decoded: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state,
@@ -1229,6 +1233,27 @@ impl ComputeBackend for VulkanBackend {
     ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
         let planes = self.gpu_develop_braw(sample, params, crop, route);
         on_gpu(planes, route)
+    }
+    fn develops_deferred(&self) -> bool {
+        true
+    }
+    fn try_develop_deferred(
+        &self,
+        job: &vkraw_core::backend::DecodeJob,
+        orientation: Orientation,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        let develop = decoded::Develop {
+            orientation,
+            color,
+            sample_type,
+            correction,
+        };
+        let developed = self.gpu_develop_deferred(job, develop, route);
+        on_gpu(developed, route)
     }
     fn solve_laplacian(
         &self,
