@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_app::{
+    clip_exposure::ClipExposures,
     clip_solves::ClipSolves,
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
@@ -175,6 +176,8 @@ pub struct VKrawApp {
     last_edit: Instant,
     pub queue: Queue,
     pub removed: Vec<PathBuf>,
+    /// Exposures chosen for individual clips, kept in the session.
+    pub clip_exposures: ClipExposures,
     pub queue_view: QueueView,
     pub settings_view: SettingsView,
     records: HashMap<FrameId, FrameRecord>,
@@ -264,6 +267,7 @@ impl VKrawApp {
             last_edit: Instant::now(),
             queue: Queue::new(),
             removed: Vec::new(),
+            clip_exposures: ClipExposures::default(),
             queue_view: QueueView::default(),
             settings_view: SettingsView::new(&registries),
             records: HashMap::new(),
@@ -345,7 +349,10 @@ impl VKrawApp {
     // ---- settings ----------------------------------------------------
     /// Call after any settings change.
     pub fn settings_changed(&mut self) {
-        self.effective = self.settings.resolve(&self.registries);
+        self.effective = self
+            .settings
+            .resolve(&self.registries)
+            .map(|e| e.with_clip_exposures(&self.clip_exposures));
         self.last_edit = Instant::now();
         self.settings_revision += 1;
         self.plan.changed_at = Some(Instant::now());
@@ -1287,6 +1294,7 @@ impl VKrawApp {
                 self.queue_view.expanded = s.expanded.into_iter().collect();
                 self.output_directory = s.output_directory;
                 self.removed = s.removed;
+                self.clip_exposures = s.clip_exposures;
                 {
                     let mut viewer = self.viewer.lock().unwrap();
                     viewer.state.display = s.display;
@@ -1326,6 +1334,7 @@ impl VKrawApp {
             viewer: viewer.geometry,
             viewer_open: viewer.state.open,
             removed: &self.removed,
+            clip_exposures: &self.clip_exposures,
         })
     }
     /// Changes whenever the saved session would.

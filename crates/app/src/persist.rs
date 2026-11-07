@@ -6,6 +6,7 @@
 //! affected submissions until the user resolves them. Sessions hold no
 //! pixels and never resume work: active frames restore as interrupted.
 use crate::{
+    clip_exposure::ClipExposures,
     display::Display,
     queue::{Frame, FrameId, NodeKey, Queue, Root, Status},
     registry::Registries,
@@ -311,6 +312,13 @@ pub struct Geometry {
     pub width: f32,
     pub height: f32,
 }
+/// An exposure the user chose for the clip at `path`, in stops.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct StoredClipExposure {
+    path: StoredPath,
+    ev: f64,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct SessionFile {
@@ -336,6 +344,9 @@ struct SessionFile {
     /// Paths the user removed from the queue, kept as the session's outcome.
     #[serde(default)]
     removed: Vec<StoredPath>,
+    /// Exposures chosen for individual clips, only for clips that changed.
+    #[serde(default)]
+    clip_exposure: Vec<StoredClipExposure>,
     settings: toml::Value,
 }
 fn sequences_default() -> bool {
@@ -352,6 +363,7 @@ pub struct Session {
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
     pub removed: Vec<PathBuf>,
+    pub clip_exposures: ClipExposures,
 }
 pub struct SessionRef<'a> {
     pub settings: &'a Settings,
@@ -362,6 +374,7 @@ pub struct SessionRef<'a> {
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
     pub removed: &'a [PathBuf],
+    pub clip_exposures: &'a ClipExposures,
 }
 pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
     let status = |s: &Status| match s {
@@ -422,6 +435,14 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
             })
             .collect(),
         removed: session.removed.iter().map(|p| StoredPath::new(p)).collect(),
+        clip_exposure: session
+            .clip_exposures
+            .iter()
+            .map(|(path, ev)| StoredClipExposure {
+                path: StoredPath::new(path),
+                ev,
+            })
+            .collect(),
         settings: toml::Value::try_from(session.settings)?,
     };
     Ok(toml::to_string_pretty(&file)?)
@@ -514,6 +535,12 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             })),
         })
         .collect();
+    let mut clip_exposures = ClipExposures::default();
+    for stored in &file.clip_exposure {
+        if let Some(p) = path(&stored.path, &mut info) {
+            clip_exposures.set(p, stored.ev);
+        }
+    }
     Ok(Loaded {
         value: Session {
             settings,
@@ -524,6 +551,7 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             viewer: file.viewer,
             viewer_open: file.viewer_open,
             removed: file.removed.iter().filter_map(|p| p.path().ok()).collect(),
+            clip_exposures,
         },
         notes,
         info,
@@ -653,6 +681,7 @@ mod tests {
             viewer: None,
             viewer_open: false,
             removed: &[],
+            clip_exposures: &ClipExposures::default(),
         })
         .unwrap();
         let restored = parse_session(&session, &Registries::BUILTIN).unwrap();
@@ -686,6 +715,39 @@ mod tests {
         let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap().value.1;
         assert_eq!(loaded.clip_exposure, ClipExposureMode::Metadata);
         assert_eq!(loaded.clip_exposure_ev, 0.);
+    }
+    #[test]
+    fn clip_exposures_round_trip_in_sessions_and_older_sessions_have_none() {
+        let mut exposures = ClipExposures::default();
+        exposures.set("/clips/a.braw".into(), 1.5);
+        exposures.set("/clips/b c.mov".into(), -2.);
+        let text = session_text(&SessionRef {
+            settings: &Settings::default(),
+            queue: &Queue::new(),
+            expanded: &[],
+            output_directory: None,
+            display: Display::default(),
+            viewer: None,
+            viewer_open: false,
+            removed: &[],
+            clip_exposures: &exposures,
+        })
+        .unwrap();
+        assert!(text.contains("[[clip-exposure]]"), "{text}");
+        let restored = parse_session(&text, &Registries::BUILTIN).unwrap();
+        assert!(restored.notes.is_empty(), "{:?}", restored.notes);
+        assert_eq!(restored.value.clip_exposures, exposures);
+        // A session saved before per-clip exposure has none.
+        let start = text.find("[[clip-exposure]]").unwrap();
+        let end = text.find("[settings]").unwrap();
+        let old = format!("{}{}", &text[..start], &text[end..]);
+        assert!(
+            parse_session(&old, &Registries::BUILTIN)
+                .unwrap()
+                .value
+                .clip_exposures
+                .is_empty()
+        );
     }
     #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
@@ -833,6 +895,7 @@ mod tests {
             }),
             viewer_open: true,
             removed: &[root.join("gone.dng")],
+            clip_exposures: &ClipExposures::default(),
         })
         .unwrap();
         let loaded = parse_session(&text, &Registries::BUILTIN).unwrap();
