@@ -69,6 +69,89 @@ impl Estimate {
     }
 }
 
+/// The samples [`estimate`] reads, in the order it reads them: four per 2×2
+/// block at a stride of [`STEP`] over the active area (inset by 2 on the top
+/// and left, 3 on the bottom and right), each with whether its 3×3
+/// same-phase patch (±2 px) is flat and finite. A GPU can compute them
+/// without reading the mosaic back ([`SampleGrid`]); [`decide`] then gives
+/// exactly [`estimate`]'s result.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Samples {
+    pub values: Vec<f32>,
+    /// One bit per value, 32 per word, value `i` in bit `i % 32` of word
+    /// `i / 32`.
+    pub flat: Vec<u32>,
+}
+
+/// Where [`Samples`] are taken: blocks at (`x0`, `y0`) for `x0` in
+/// `xs` and `y0` in `ys`, both stepping by [`STEP`], rows of blocks outer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SampleGrid {
+    pub xs: std::ops::Range<usize>,
+    pub ys: std::ops::Range<usize>,
+}
+impl SampleGrid {
+    pub const STEP: usize = STEP;
+    /// The grid over `active`, or None for an area too small to sample.
+    pub fn new(active: Rect) -> Option<Self> {
+        (active.width >= 8 && active.height >= 8).then(|| Self {
+            xs: active.x + 2..active.x + active.width - 3,
+            ys: active.y + 2..active.y + active.height - 3,
+        })
+    }
+    /// Blocks along x and along y.
+    pub fn blocks(&self) -> (usize, usize) {
+        (self.xs.len().div_ceil(STEP), self.ys.len().div_ceil(STEP))
+    }
+    /// The flatness tolerance per channel: a patch is flat when its range
+    /// is at most this ([`FLAT_RANGE`] times the channel's reference).
+    pub fn flat_ranges(fallback: [f32; 3]) -> [f32; 3] {
+        fallback.map(|r| FLAT_RANGE * r)
+    }
+}
+
+/// [`Samples`] of `image` over `active` for references `fallback`.
+pub fn sample(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> Samples {
+    let Some(grid) = SampleGrid::new(active) else {
+        return Samples::default();
+    };
+    let ranges = SampleGrid::flat_ranges(fallback);
+    let width = image.size().width;
+    let samples = image.samples();
+    let (bx, by) = grid.blocks();
+    let mut out = Samples {
+        values: Vec::with_capacity(4 * bx * by),
+        flat: vec![0; (4 * bx * by).div_ceil(32)],
+    };
+    for y0 in grid.ys.clone().step_by(STEP) {
+        for x0 in grid.xs.clone().step_by(STEP) {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let (x, y) = (x0 + dx, y0 + dy);
+                    let value = samples[y * width + x];
+                    let mut min = value;
+                    let mut max = value;
+                    let mut finite = true;
+                    for yy in [y - 2, y, y + 2] {
+                        for xx in [x - 2, x, x + 2] {
+                            let v = samples[yy * width + xx];
+                            finite &= v.is_finite();
+                            min = min.min(v);
+                            max = max.max(v);
+                        }
+                    }
+                    let i = out.values.len();
+                    if finite && max - min <= ranges[image.pattern.channel(x, y)] {
+                        out.flat[i / 32] |= 1 << (i % 32);
+                    }
+                    out.values.push(value);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Find strong upper plateaus without modifying the mosaic. Masked pixels are
 /// excluded by `active`, regardless of the requested output crop. Sparse 3x3
 /// same-phase patches prevent isolated defects/edges from voting as plateaus.
@@ -80,6 +163,22 @@ pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> R
         image.pattern.kind() == CfaKind::Bayer,
         "clipping estimation needs a Bayer sensor"
     );
+    decide(
+        &sample(image, active, fallback),
+        image.pattern,
+        active,
+        fallback,
+    )
+}
+
+/// [`estimate`]'s decision from its `samples` of a Bayer mosaic with
+/// `pattern` over `active`.
+pub fn decide(
+    samples: &Samples,
+    pattern: crate::image::CfaPattern,
+    active: Rect,
+    fallback: [f32; 3],
+) -> Result<Estimate> {
     ensure!(
         fallback.iter().all(|v| v.is_finite() && *v > 0.),
         "invalid clipping references"
@@ -89,23 +188,30 @@ pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> R
         phases: [None; 4],
         changed: [false; 3],
     };
-    if active.width < 8 || active.height < 8 {
+    let Some(grid) = SampleGrid::new(active) else {
         return Ok(result);
-    }
+    };
+    let (bx, by) = grid.blocks();
+    ensure!(
+        samples.values.len() == 4 * bx * by
+            && samples.flat.len() >= samples.values.len().div_ceil(32),
+        "clipping samples do not match the active area"
+    );
     let mut histogram = vec![Bin::default(); 4 * BINS];
     let mut eligible = [0u32; 4];
     let mut overflow = [0u32; 4];
     let mut below = [0u32; 4];
-    let width = image.size().width;
-    let samples = image.samples();
-    for y0 in (active.y + 2..active.y + active.height - 3).step_by(STEP) {
-        for x0 in (active.x + 2..active.x + active.width - 3).step_by(STEP) {
+    let mut i = 0;
+    for y0 in grid.ys.clone().step_by(STEP) {
+        for x0 in grid.xs.clone().step_by(STEP) {
             for dy in 0..2 {
                 for dx in 0..2 {
                     let (x, y) = (x0 + dx, y0 + dy);
+                    let value = samples.values[i];
+                    let flat = samples.flat[i / 32] >> (i % 32) & 1 != 0;
+                    i += 1;
                     let phase = (y & 1) * 2 + (x & 1);
-                    let reference = fallback[image.pattern.channel(x, y)];
-                    let value = samples[y * width + x];
+                    let reference = fallback[pattern.channel(x, y)];
                     if !value.is_finite() {
                         continue;
                     }
@@ -127,18 +233,7 @@ pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> R
                     let index = SHOULDER + ((ratio - LOWER) * SCALE) as usize;
                     let bin = &mut histogram[phase * BINS + index.min(BINS - 1)];
                     bin.count += 1;
-                    let mut min = value;
-                    let mut max = value;
-                    let mut finite = true;
-                    for yy in [y - 2, y, y + 2] {
-                        for xx in [x - 2, x, x + 2] {
-                            let v = samples[yy * width + xx];
-                            finite &= v.is_finite();
-                            min = min.min(v);
-                            max = max.max(v);
-                        }
-                    }
-                    if finite && max - min <= FLAT_RANGE * reference {
+                    if flat {
                         bin.flat += 1;
                         bin.sum += value as f64;
                     }
@@ -160,7 +255,7 @@ pub fn estimate(image: &CfaImage<Linear>, active: Rect, fallback: [f32; 3]) -> R
     let mut greens = [None; 2];
     let mut green = 0;
     for phase in 0..4 {
-        let c = image.pattern.channel(phase % 2, phase / 2);
+        let c = pattern.channel(phase % 2, phase / 2);
         if c == 1 {
             greens[green] = result.phases[phase];
             green += 1;
