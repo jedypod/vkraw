@@ -4,7 +4,7 @@ use crate::{
     queue_ui::QueueView,
     render::ImageRenderer,
     settings_ui::{self, SettingsView},
-    viewer_ui::{self, ViewerShared},
+    viewer_ui::{self, ClipExposureStatus, ViewerShared},
 };
 use eframe::egui;
 use std::{
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_app::{
-    clip_exposure::ClipExposures,
+    clip_exposure::{self, ClipExposureView, ClipExposures},
     clip_solves::ClipSolves,
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
@@ -31,6 +31,7 @@ use vkraw_app::{
     viewer::ViewTarget,
 };
 use vkraw_core::{
+    color::exposure::ClipExposure,
     image::PixelAspect,
     lateral_ca::Solve,
     raw,
@@ -120,6 +121,18 @@ struct SessionVersion {
     display: vkraw_app::display::Display,
     geometry: Option<vkraw_app::persist::Geometry>,
     viewer_open: bool,
+}
+/// What the clip exposure control shows and acts on.
+pub struct ClipExposureRow {
+    /// The viewed clip, as the queue names it.
+    pub name: String,
+    /// The files a choice applies to ([`clip_exposure::clip_paths`]).
+    pub paths: Vec<PathBuf>,
+    pub view: ClipExposureView,
+    /// The exposure the source records, once the frame has loaded.
+    pub recorded: Option<f64>,
+    /// Why it cannot be changed now.
+    pub disabled: Option<&'static str>,
 }
 /// Command-line choices applied once the window starts.
 #[derive(Default)]
@@ -1105,6 +1118,17 @@ impl VKrawApp {
             aspect => aspect,
         };
         viewer.correction = effective.as_ref().and_then(|e| viewer.state.correction(e));
+        viewer.clip_exposure = self
+            .clip_exposure_row_of(viewer)
+            .map(|row| ClipExposureStatus {
+                text: format!(
+                    "{} {:+.2} EV ({})",
+                    row.name,
+                    row.view.stops,
+                    row.view.origin.label()
+                ),
+                disabled: row.disabled.map(str::to_owned),
+            });
         viewer.mode_label = match self.settings.cfa() {
             Some(mode) => format!("CFA mosaic, level {}", mode.number()),
             None => "Developed".into(),
@@ -1128,6 +1152,60 @@ impl VKrawApp {
             request.neighbours = self.neighbours(request.frame);
             self.attach_clip_solves(&mut request);
             self.coordinator.request_preview(request);
+        }
+    }
+
+    // ---- clip exposure ----------------------------------------------------
+    /// The viewed clip's exposure control: None until a frame is viewed.
+    pub fn clip_exposure_row(&self) -> Option<ClipExposureRow> {
+        self.clip_exposure_row_of(&self.viewer.lock().unwrap())
+    }
+    /// [`Self::clip_exposure_row`] for a viewer the caller has locked.
+    fn clip_exposure_row_of(&self, viewer: &ViewerShared) -> Option<ClipExposureRow> {
+        let frame = viewer.state.target()?.frame;
+        let recorded = viewer
+            .state
+            .image()
+            .filter(|image| image.frame == frame)
+            .and_then(|image| image.recorded_exposure());
+        let name = match self.queue.sequence_for(frame) {
+            Some(sequence) => sequence.label(),
+            None => self.queue.frame(frame)?.name(),
+        };
+        let paths = clip_exposure::clip_paths(&self.queue, frame);
+        let view = ClipExposureView::new(&self.settings, &self.clip_exposures, &paths, recorded);
+        let disabled = if !self.settings.clip_exposure_applies() {
+            Some("CFA export stays sensor-referred")
+        } else if self.queue_view.selects_several_clips(&self.queue) {
+            Some("several clips are selected; select one")
+        } else {
+            None
+        };
+        Some(ClipExposureRow {
+            name,
+            paths,
+            view,
+            recorded,
+            disabled,
+        })
+    }
+    /// Give the viewed clip an exposure of its own, or with None return it to
+    /// the default.
+    pub fn change_clip_exposure(&mut self, paths: &[PathBuf], stops: Option<f64>) {
+        match stops {
+            Some(stops) => self.clip_exposures.set_all(paths, stops),
+            None => self.clip_exposures.reset_all(paths),
+        }
+        self.settings_changed();
+    }
+    /// Apply the stops the viewer's Shift+E drag collected.
+    fn apply_clip_exposure_drag(&mut self, delta: f64) {
+        if let Some(row) = self.clip_exposure_row()
+            && row.disabled.is_none()
+        {
+            let range = ClipExposure::RANGE;
+            let stops = (row.view.stops + delta).clamp(*range.start(), *range.end());
+            self.change_clip_exposure(&row.paths, Some(stops));
         }
     }
 
@@ -1240,7 +1318,7 @@ impl VKrawApp {
             let shared = self.viewer.clone();
             self.update_preview(ctx, &mut shared.lock().unwrap());
         }
-        let (requested, step, clip_step, current, drops) = {
+        let (requested, step, clip_step, current, drops, exposure_drag) = {
             let mut viewer = self.viewer.lock().unwrap();
             let current = viewer.state.target().map(|t| t.frame);
             (
@@ -1249,8 +1327,12 @@ impl VKrawApp {
                 std::mem::take(&mut viewer.clip_step),
                 current,
                 std::mem::take(&mut viewer.drops),
+                std::mem::take(&mut viewer.clip_exposure_delta),
             )
         };
+        if exposure_drag != 0. {
+            self.apply_clip_exposure_drag(exposure_drag);
+        }
         if let Some(frame) = requested
             && self.queue.frame(frame).is_some()
         {

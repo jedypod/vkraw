@@ -111,8 +111,9 @@ impl SettingsView {
             .fill(ui.visuals().faint_bg_color)
             .show(ui, |ui| {
                 ui.label(RichText::new("ℹ Settings apply to all queued frames").strong())
-                    .on_hover_text("Selecting a frame only chooses what the viewer previews. Per-frame overrides are not available.");
+                    .on_hover_text("Selecting a frame only chooses what the viewer previews. The exposure of a clip is the one setting that can differ per clip.");
             });
+        clip_exposure_row(app, ui);
         if !app.compatibility.is_empty() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.colored_label(
@@ -349,6 +350,111 @@ pub fn reset_click(ui: &Ui, response: &egui::Response) -> bool {
     });
     let held = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
     ctrl_event || (held && (response.clicked() || response.dragged()))
+}
+/// The viewed clip's own exposure: a slider over -6..+6 stops with a tick at
+/// the exposure it would have without a choice of its own (what the source
+/// records, by default), which Reset returns to. The accent colour marks it
+/// as the clip's, unlike every other setting, which applies to all clips.
+fn clip_exposure_row(app: &mut VKrawApp, ui: &mut Ui) {
+    use vkraw_app::clip_exposure::Origin;
+    use vkraw_core::color::exposure::ClipExposure;
+    let accent = crate::viewer_ui::CLIP_ACCENT;
+    let row = app.clip_exposure_row();
+    egui::Frame::group(ui.style())
+        .stroke(egui::Stroke::new(1.5_f32, accent))
+        .show(ui, |ui| {
+            let Some(row) = row else {
+                ui.colored_label(accent, RichText::new("Clip exposure").strong());
+                ui.weak("Select a clip to view it and set its exposure");
+                return;
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(accent, RichText::new("Clip exposure").strong());
+                ui.label(RichText::new(format!("for {}", row.name)).strong());
+                ui.label(
+                    RichText::new(format!("[{}]", row.view.origin.label()))
+                        .color(if row.view.origin == Origin::Clip {
+                            accent
+                        } else {
+                            ui.visuals().weak_text_color()
+                        }),
+                );
+            });
+            let (min, max) = (*ClipExposure::RANGE.start(), *ClipExposure::RANGE.end());
+            let mut stops = row.view.stops;
+            let mut reset = false;
+            let mut changed = false;
+            ui.add_enabled_ui(row.disabled.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    let reserved = 150.;
+                    ui.spacing_mut().slider_width = (ui.available_width() - reserved).max(80.);
+                    let slider = numeric::slider(
+                        ui,
+                        egui::Slider::new(&mut stops, min..=max).show_value(false),
+                    )
+                    .on_hover_text(
+                        "Exposure of this clip in stops, applied in linear light before the output gamut. The tick is the default. Ctrl-click or double-click resets. Hold Shift+E and drag over the image to adjust.",
+                    );
+                    // The handle keeps a margin of its own height at each end.
+                    let margin = slider.rect.height() / 2.5;
+                    let fraction = ((row.view.default - min) / (max - min)).clamp(0., 1.) as f32;
+                    let x = egui::lerp(
+                        slider.rect.left() + margin..=slider.rect.right() - margin,
+                        fraction,
+                    );
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(x, slider.rect.top() + 1.),
+                            egui::pos2(x, slider.rect.bottom() - 1.),
+                        ],
+                        egui::Stroke::new(1.5_f32, accent),
+                    );
+                    changed |= slider.changed();
+                    if slider.double_clicked() || reset_click(ui, &slider) {
+                        reset = true;
+                    }
+                    let typed = ui.add(
+                        egui::DragValue::new(&mut stops)
+                            .range(min..=max)
+                            .speed(0.01)
+                            .fixed_decimals(2)
+                            .suffix(" EV"),
+                    );
+                    changed |= typed.changed();
+                    if ui
+                        .add_enabled(row.view.origin == Origin::Clip, egui::Button::new("Reset"))
+                        .on_hover_text(format!(
+                            "Back to the default, {:+.2} EV ({})",
+                            row.view.default,
+                            app_default_label(app)
+                        ))
+                        .clicked()
+                    {
+                        reset = true;
+                    }
+                });
+            });
+            if let Some(recorded) = row.recorded {
+                ui.weak(format!("Source records {recorded:+.2} EV"));
+            }
+            if let Some(reason) = row.disabled {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Disabled: {reason}"));
+            }
+            if reset {
+                app.change_clip_exposure(&row.paths, None);
+            } else if changed {
+                app.change_clip_exposure(&row.paths, Some(stops));
+            }
+        });
+}
+/// Where a clip's default exposure comes from, in words.
+fn app_default_label(app: &VKrawApp) -> &'static str {
+    use vkraw_app::settings::ClipExposureMode;
+    match app.settings.clip_exposure {
+        ClipExposureMode::Metadata => "from the source's metadata",
+        ClipExposureMode::Off => "exposure is off",
+        ClipExposureMode::Custom => "the Exposure setting",
+    }
 }
 pub(crate) fn set(app: &mut VKrawApp, id: &str, value: Value) {
     if let Err(e) = app.settings.set(&app.registries, id, value) {

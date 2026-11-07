@@ -2568,3 +2568,52 @@ fn the_viewer_stretches_by_the_pixel_aspect_ratio_and_reports_it() {
     }
     assert!(h.query_all_by_label_contains("PAR").count() == 0);
 }
+
+#[test]
+fn the_clip_exposure_row_follows_the_viewed_clip_and_its_drag_and_reset() {
+    use vkraw_app::settings::Mode;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("one.dng");
+    std::fs::write(&file, dng::fixture_with_size(64, 48)).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let file = file.canonicalize().unwrap();
+    h.state_mut().pending_view = Some(file.clone());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    h.get_by_label("Clip exposure");
+    h.get_by_label("for one.dng");
+    let first = revision(h.state());
+    let row = h.state().clip_exposure_row().unwrap();
+    assert_eq!(row.view.stops, 0.);
+    assert!(row.disabled.is_none());
+    // A Shift+E drag of the viewer changes the clip's own exposure and
+    // develops the image again.
+    viewer(h.state()).clip_exposure_delta = 1.5;
+    h.step();
+    assert_eq!(h.state().clip_exposures.get(&file), Some(1.5));
+    until(&mut h, "redeveloped preview", |a| revision(a) > first);
+    let row = h.state().clip_exposure_row().unwrap();
+    assert_eq!(row.view.stops, 1.5);
+    h.get_by_label_contains("[custom]");
+    // Drags stop at the slider's range.
+    viewer(h.state()).clip_exposure_delta = 20.;
+    h.step();
+    assert_eq!(h.state().clip_exposures.get(&file), Some(6.));
+    // Reset returns to the default and leaves nothing stored.
+    h.get_by_label("Reset").click();
+    h.step();
+    assert!(h.state().clip_exposures.is_empty());
+    // A CFA export stays sensor-referred: the control is disabled and a drag
+    // changes nothing.
+    h.state_mut().settings.mode = Mode::Cfa;
+    h.state_mut().settings_changed();
+    h.step();
+    assert!(h.state().clip_exposure_row().unwrap().disabled.is_some());
+    viewer(h.state()).clip_exposure_delta = 1.;
+    h.step();
+    assert!(h.state().clip_exposures.is_empty());
+}

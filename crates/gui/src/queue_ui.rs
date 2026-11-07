@@ -157,6 +157,21 @@ impl QueueView {
             .filter(|f| set.contains(f))
             .collect()
     }
+    /// Whether the selection spans more than one clip: a file sequence or a
+    /// clip file counts once however many of its frames are selected.
+    pub fn selects_several_clips(&self, queue: &Queue) -> bool {
+        let mut first = None;
+        for frame in self.selected_set(queue) {
+            let clip = match queue.sequence_for(frame) {
+                Some(sequence) => Ok(sequence.key.clone()),
+                None => Err(queue.frame(frame).map(|f| f.source.path.clone())),
+            };
+            if *first.get_or_insert(clip.clone()) != clip {
+                return true;
+            }
+        }
+        false
+    }
     /// How many frames [`Self::selected_frames`] lists, without ordering them.
     pub fn selected_count(&self, queue: &Queue) -> usize {
         self.selected_set(queue).len()
