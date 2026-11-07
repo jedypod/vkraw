@@ -69,9 +69,9 @@ struct Cli {
     #[arg(short = 'a', long, default_value = "dmod", value_name = "SPEC", value_parser = algorithm_spec,
         help_heading = "Demosaic", help = algorithm_help())]
     algorithm: String,
-    #[arg(long, default_value = "off", value_name = "MODE", value_parser = choices("decoder-demosaic"),
-        help_heading = "Demosaic", help = help("decoder-demosaic"))]
-    decoder_demosaic: String,
+    #[arg(long, default_value = "full", value_name = "LEVEL", value_parser = choices("decoder-downscale"),
+        help_heading = "Demosaic", help = help("decoder-downscale"))]
+    decoder_downscale: String,
     #[arg(
         long,
         value_name = "BOOL",
@@ -176,7 +176,7 @@ struct Cli {
     )]
     gamut: String,
     #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "2", value_parser = cfa_mode,
-        conflicts_with_all=["algorithm","decoder_demosaic","demosaic_transfer","highlight"],
+        conflicts_with_all=["algorithm","decoder_downscale","demosaic_transfer","highlight"],
         help_heading = "CFA export", help = cfa_help())]
     cfa: Option<CfaMode>,
     #[arg(long, value_name = "LAYOUT", requires = "cfa", value_parser = cfa_layout,
@@ -429,7 +429,7 @@ fn settings(c: &Cli) -> Result<Settings> {
         ("axial-ca-mode", choice(&c.axial_ca_mode)),
         ("axial-ca-sharp-gate", Value::Bool(c.axial_ca_sharp_gate)),
         ("mode", Value::Bool(c.cfa.is_some())),
-        ("decoder-demosaic", choice(&c.decoder_demosaic)),
+        ("decoder-downscale", choice(&c.decoder_downscale)),
         ("algorithm", choice(&spec.name)),
         ("lowpass", Value::Bool(c.lowpass)),
         ("sharpen", Value::Float(c.sharpen)),
@@ -1447,7 +1447,8 @@ mod tests {
         assert!(error.to_string().contains("--algorithm"));
     }
     #[test]
-    fn decoder_demosaic_reaches_the_develop_options() {
+    fn decoder_downscale_reaches_the_develop_options() {
+        use vkraw_core::raw::{Level, Samples};
         let samples = |args: &[&str]| {
             let cli = Cli::try_parse_from([&["vkraw", "clip.mov"], args].concat()).unwrap();
             settings(&cli)
@@ -1457,18 +1458,20 @@ mod tests {
                 .develop
                 .samples
         };
-        assert_eq!(samples(&[]), vkraw_core::raw::Samples::Mosaic);
+        assert_eq!(samples(&[]), Samples::Mosaic);
+        assert_eq!(samples(&["--decoder-downscale", "full"]), Samples::Mosaic);
         assert_eq!(
-            samples(&["--decoder-demosaic", "full"]),
-            vkraw_core::raw::Samples::Mosaic
+            samples(&["--decoder-downscale", "2"]),
+            Samples::Downscaled(Level::Two)
         );
-        assert_eq!(
-            samples(&["--decoder-demosaic", "quarter"]),
-            vkraw_core::raw::Samples::Downscaled(vkraw_core::raw::Level::Two)
-        );
-        assert!(Cli::try_parse_from(["vkraw", "clip.mov", "--decoder-demosaic", "third"]).is_err());
+        for bad in ["quarter", "4", "0"] {
+            assert!(
+                Cli::try_parse_from(["vkraw", "clip.mov", "--decoder-downscale", bad]).is_err(),
+                "{bad}"
+            );
+        }
         assert!(
-            Cli::try_parse_from(["vkraw", "clip.mov", "--decoder-demosaic", "full", "--cfa"])
+            Cli::try_parse_from(["vkraw", "clip.mov", "--decoder-downscale", "1", "--cfa"])
                 .is_err()
         );
     }

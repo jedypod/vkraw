@@ -8,7 +8,7 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, Crop, DecoderDemosaic, Existing, Format, GamutMode, GpuMemory, Inactive,
+        BackendChoice, Crop, DecoderDownscale, Existing, Format, GamutMode, GpuMemory, Inactive,
         KELVIN, LateralCaMode, LutOutput, Mode, SampleType, Settings, WhiteBalanceMode,
         parse_cfa_layout,
     },
@@ -316,13 +316,13 @@ fn demosaic_bypassed(s: &Settings) -> Inactive {
         .then_some("CFA export bypasses demosaicing and highlight reconstruction")
 }
 /// A setting of vkraw's own demosaic or the mosaic before it, which a
-/// decoder that demosaics skips.
-fn decoder_demosaics(s: &Settings) -> Inactive {
-    (s.mode == Mode::Developed && s.decoder_demosaic != DecoderDemosaic::Off)
-        .then_some("Demosaic in decoder bypasses this")
+/// clip decoded to RGB at a decoder downscale level skips.
+fn decoder_downscales(s: &Settings) -> Inactive {
+    (s.mode == Mode::Developed && s.decoder_downscale != DecoderDownscale::Full)
+        .then_some("A decoder downscale level skips this for ProRes RAW and Blackmagic RAW")
 }
 fn vkraw_demosaics(s: &Settings) -> Inactive {
-    demosaic_bypassed(s).or_else(|| decoder_demosaics(s))
+    demosaic_bypassed(s).or_else(|| decoder_downscales(s))
 }
 fn axial_ca_off(s: &Settings) -> Inactive {
     raw_cfa(s).or_else(|| (!s.axial_ca).then_some("Enable axial CA correction to use"))
@@ -436,7 +436,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Bool(s.hot_pixels),
         set: |s, v| v.bool().map(|b| s.hot_pixels = b),
-        inactive: |s| raw_cfa(s).or_else(|| decoder_demosaics(s)),
+        inactive: |s| raw_cfa(s).or_else(|| decoder_downscales(s)),
     },
     Field {
         id: "hot-pixel-color-difference",
@@ -451,7 +451,7 @@ static FIELDS: &[Field] = &[
         set: |s, v| v.bool().map(|b| s.hot_pixel_color_difference = b),
         inactive: |s| {
             raw_cfa(s)
-                .or_else(|| decoder_demosaics(s))
+                .or_else(|| decoder_downscales(s))
                 .or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
         },
     },
@@ -473,7 +473,7 @@ static FIELDS: &[Field] = &[
         set: |s, v| v.float().map(|v| s.hot_pixel_threshold = v as f32),
         inactive: |s| {
             raw_cfa(s)
-                .or_else(|| decoder_demosaics(s))
+                .or_else(|| decoder_downscales(s))
                 .or_else(|| (!s.hot_pixels).then_some("Enable hot pixel repair to use"))
         },
     },
@@ -617,13 +617,13 @@ static FIELDS: &[Field] = &[
         inactive: cfa_only,
     },
     Field {
-        id: "decoder-demosaic",
-        label: "Demosaic in decoder",
+        id: "decoder-downscale",
+        label: "Decoder downscale",
         group: Group::Demosaic,
-        help: "Formats whose decoder can demosaic (ProRes RAW) hand vkraw linear camera RGB; half, quarter and eighth decode reduced-resolution RGB straight from the bitstream. vkraw's pre-demosaic repair, mosaic lateral CA and algorithm are bypassed, as for any source stored demosaiced. Blackmagic RAW always decodes demosaiced, reduced where its codec layout has that size; MLV and stills always give their mosaic.",
+        help: "Decode ProRes RAW and Blackmagic RAW clips smaller, straight from the bitstream, much faster than at full size. Full: ProRes RAW gives its mosaic, which vkraw demosaics; Blackmagic RAW is reconstructed at full size. Levels 1, 2 and 3 are the decoder's reduced decodes, whose size depends on the clip: ProRes RAW and most Blackmagic RAW 1/2, 1/4 and 1/8; Blackmagic RAW from the URSA Cine 12K LF and 17K (large-block layout) 2/3, 1/3 and 1/6; banded and four-colour Blackmagic RAW (such as the URSA Mini Pro 12K) 1/2 and 1/4, with level 3 giving 1/4. A level a clip lacks gives its smallest. At a level the frames arrive as RGB, so vkraw's pre-demosaic repair, mosaic lateral CA and demosaic algorithm are skipped. MLV clips and stills always decode at full size.",
         kind: |_| {
             Kind::Choice(
-                DecoderDemosaic::ALL
+                DecoderDownscale::ALL
                     .iter()
                     .map(|d| choice(d.id(), d.label(), ""))
                     .collect(),
@@ -632,10 +632,10 @@ static FIELDS: &[Field] = &[
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Choice(s.decoder_demosaic.id().into()),
+        get: |s| Value::Choice(s.decoder_downscale.id().into()),
         set: |s, v| {
-            find(&DecoderDemosaic::ALL, DecoderDemosaic::id, &v.choice()?)
-                .map(|d| s.decoder_demosaic = d)
+            find(&DecoderDownscale::ALL, DecoderDownscale::id, &v.choice()?)
+                .map(|d| s.decoder_downscale = d)
         },
         inactive: demosaic_bypassed,
     },
@@ -1520,7 +1520,7 @@ impl Settings {
                 if self.mode != Mode::Developed {
                     return Some("CFA export bypasses demosaicing");
                 }
-                if let Some(reason) = decoder_demosaics(self) {
+                if let Some(reason) = decoder_downscales(self) {
                     return Some(reason);
                 }
                 (name != self.algorithm).then_some("Only configures its own algorithm")

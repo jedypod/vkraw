@@ -208,54 +208,50 @@ impl Crop {
         self.core().name()
     }
 }
-/// Whether a clip's decoder demosaics, and at what size.
+/// Whether a clip's decoder downscales: full size, or one of its reduced
+/// decodes ([`Level`]), whose size depends on the clip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum DecoderDemosaic {
-    /// vkraw demosaics the clip's mosaic.
+pub enum DecoderDownscale {
+    /// Full size: vkraw demosaics a clip that has its mosaic.
     #[default]
-    Off,
-    /// The decoder demosaics at full resolution.
+    #[serde(rename = "full")]
     Full,
-    Half,
-    Quarter,
-    Eighth,
+    #[serde(rename = "1")]
+    Level1,
+    #[serde(rename = "2")]
+    Level2,
+    #[serde(rename = "3")]
+    Level3,
 }
-impl DecoderDemosaic {
-    pub const ALL: [Self; 5] = [
-        Self::Off,
-        Self::Full,
-        Self::Half,
-        Self::Quarter,
-        Self::Eighth,
-    ];
+impl DecoderDownscale {
+    pub const ALL: [Self; 4] = [Self::Full, Self::Level1, Self::Level2, Self::Level3];
+    /// The decoder level, if any.
+    pub fn level(self) -> Option<Level> {
+        match self {
+            Self::Full => None,
+            Self::Level1 => Some(Level::One),
+            Self::Level2 => Some(Level::Two),
+            Self::Level3 => Some(Level::Three),
+        }
+    }
     /// What a clip is asked to decode.
     pub fn samples(self) -> Samples {
-        match self {
-            Self::Off => Samples::Mosaic,
-            // vkraw demosaics: the decoder's own demosaic is no longer used.
-            Self::Full => Samples::Mosaic,
-            Self::Half => Samples::Downscaled(Level::One),
-            Self::Quarter => Samples::Downscaled(Level::Two),
-            Self::Eighth => Samples::Downscaled(Level::Three),
-        }
+        self.level().map_or(Samples::Mosaic, Samples::Downscaled)
     }
     pub fn id(self) -> &'static str {
         match self {
-            Self::Off => "off",
             Self::Full => "full",
-            Self::Half => "half",
-            Self::Quarter => "quarter",
-            Self::Eighth => "eighth",
+            Self::Level1 => "1",
+            Self::Level2 => "2",
+            Self::Level3 => "3",
         }
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off",
-            Self::Full => "Full resolution",
-            Self::Half => "Half resolution",
-            Self::Quarter => "Quarter resolution",
-            Self::Eighth => "Eighth resolution",
+            Self::Full => "Full",
+            Self::Level1 => "Level 1",
+            Self::Level2 => "Level 2",
+            Self::Level3 => "Level 3",
         }
     }
 }
@@ -465,8 +461,8 @@ pub struct Settings {
     pub mode: Mode,
     /// CFA export level 1–4, retained while developing.
     pub cfa_level: u8,
-    /// Let a clip's decoder demosaic, at full or reduced size.
-    pub decoder_demosaic: DecoderDemosaic,
+    /// Decode clips at full size or at one of their decoder's levels.
+    pub decoder_downscale: DecoderDownscale,
     pub algorithm: String,
     /// Algorithm id → setting id → value. Missing entries use the default.
     pub algorithm_settings: BTreeMap<String, BTreeMap<String, f64>>,
@@ -524,7 +520,7 @@ impl Default for Settings {
             axial_ca_sharp_gate: vkraw_core::axial_ca::Settings::default().sharp_gate,
             mode: Mode::Developed,
             cfa_level: CfaMode::Normalized.number(),
-            decoder_demosaic: DecoderDemosaic::Off,
+            decoder_downscale: DecoderDownscale::Full,
             algorithm: develop.algorithm.name().into(),
             algorithm_settings: BTreeMap::new(),
             lowpass: develop.algorithm.post_filter().is_some(),
@@ -813,9 +809,9 @@ impl Settings {
         let mut highlight = defaults.highlight.clone();
         let mut samples = Samples::Mosaic;
         if self.developed() {
-            // Every value, `off` too, so a change always changes the keys.
-            record("decoder-demosaic", self.decoder_demosaic.id().into());
-            samples = self.decoder_demosaic.samples();
+            // Every value, `full` too, so a change always changes the keys.
+            record("decoder-downscale", self.decoder_downscale.id().into());
+            samples = self.decoder_downscale.samples();
             match registries.algorithm(&self.algorithm) {
                 Some(found) => {
                     let mut values = Vec::new();
@@ -1244,24 +1240,24 @@ mod tests {
         assert_eq!(loaded, s);
     }
     #[test]
-    fn decoder_demosaic_reaches_develop_and_greys_vkraws_demosaic() {
+    fn decoder_downscale_reaches_develop_and_greys_vkraws_demosaic() {
         let mut s = Settings::default();
         let recorded = |s: &Settings| {
             resolved(s)
                 .processing
                 .into_iter()
-                .find(|(id, _)| id == "decoder-demosaic")
+                .find(|(id, _)| id == "decoder-downscale")
                 .map(|(_, value)| value)
         };
-        // Off is recorded too, so turning it on always changes the keys.
-        assert_eq!(recorded(&s).as_deref(), Some("off"));
+        // Full is recorded too, so choosing a level always changes the keys.
+        assert_eq!(recorded(&s).as_deref(), Some("full"));
         assert_eq!(resolved(&s).develop.samples, Samples::Mosaic);
         let before = resolved(&s).processing_key();
         for id in ["algorithm", "hot-pixels", "lowpass", "lateral-ca"] {
             assert_eq!(s.inactive(id), None, "{id}");
         }
-        s.decoder_demosaic = DecoderDemosaic::Half;
-        assert_eq!(recorded(&s).as_deref(), Some("half"));
+        s.decoder_downscale = DecoderDownscale::Level1;
+        assert_eq!(recorded(&s).as_deref(), Some("1"));
         assert_eq!(
             resolved(&s).develop.samples,
             Samples::Downscaled(Level::One)
@@ -1279,7 +1275,7 @@ mod tests {
         ] {
             assert_eq!(
                 s.inactive(id),
-                Some("Demosaic in decoder bypasses this"),
+                Some("A decoder downscale level skips this for ProRes RAW and Blackmagic RAW"),
                 "{id}"
             );
         }
@@ -1289,16 +1285,16 @@ mod tests {
         }
         // A CFA export always takes the mosaic.
         s.mode = Mode::Cfa;
-        assert!(s.inactive("decoder-demosaic").is_some());
+        assert!(s.inactive("decoder-downscale").is_some());
         assert_eq!(s.inactive("hot-pixels"), None);
         assert_eq!(recorded(&s), None);
         assert_eq!(resolved(&s).develop.samples, Samples::Mosaic);
-        // Saved settings round-trip; older ones without the key load off.
+        // Saved settings round-trip; older ones without the key load full.
         let saved = toml::to_string(&s).unwrap();
-        assert!(saved.contains("decoder-demosaic = \"half\""), "{saved}");
+        assert!(saved.contains("decoder-downscale = \"1\""), "{saved}");
         assert_eq!(toml::from_str::<Settings>(&saved).unwrap(), s);
         let old: Settings = toml::from_str("crop = \"active\"").unwrap();
-        assert_eq!(old.decoder_demosaic, DecoderDemosaic::Off);
+        assert_eq!(old.decoder_downscale, DecoderDownscale::Full);
     }
     #[test]
     fn defaults_match_the_command_line() {

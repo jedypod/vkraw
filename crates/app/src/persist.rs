@@ -175,6 +175,27 @@ fn settings_from(mut raw: toml::Value, registries: &Registries) -> Result<(Setti
             "flatten-sequence is replaced by sequence-name = \"{name}\""
         ));
     }
+    // Before decoder downscale levels, decoder-demosaic named the sizes and
+    // could let ProRes RAW's decoder demosaic at full size.
+    if let toml::Value::Table(table) = &mut raw
+        && let Some(old) = table.remove("decoder-demosaic")
+        && !table.contains_key("decoder-downscale")
+    {
+        let level = match old.as_str() {
+            Some("half") => "1",
+            Some("quarter") => "2",
+            Some("eighth") => "3",
+            _ => "full",
+        };
+        table.insert("decoder-downscale".into(), level.into());
+        if old.as_str() == Some("full") {
+            notes.push(
+                "decoder-demosaic = \"full\" (ProRes RAW's own demosaic) is no longer \
+                 available; vkraw demosaics those clips (decoder-downscale = \"full\")"
+                    .into(),
+            );
+        }
+    }
     let settings: Settings = raw.clone().try_into().context("invalid settings values")?;
     if let (toml::Value::Table(found), toml::Value::Table(known)) =
         (&raw, toml::Value::try_from(&settings)?)
@@ -657,6 +678,33 @@ mod tests {
         let kept = preset(false);
         assert_eq!(kept.value.1.sequence_name, crate::sequence_name::DEFAULT);
         assert!(kept.notes.is_empty(), "{:?}", kept.notes);
+    }
+    #[test]
+    fn decoder_demosaic_presets_become_a_decoder_downscale() {
+        use crate::settings::DecoderDownscale;
+        let preset = |old: &str| {
+            parse_preset(
+                &format!(
+                    "format = \"{PRESET_FORMAT}\"\nversion = 1\n[settings]\ndecoder-demosaic = \"{old}\"\n"
+                ),
+                &Registries::BUILTIN,
+            )
+            .unwrap()
+        };
+        for (old, new) in [
+            ("off", DecoderDownscale::Full),
+            ("half", DecoderDownscale::Level1),
+            ("quarter", DecoderDownscale::Level2),
+            ("eighth", DecoderDownscale::Level3),
+        ] {
+            let loaded = preset(old);
+            assert_eq!(loaded.value.1.decoder_downscale, new, "{old}");
+            assert!(loaded.notes.is_empty(), "{old}: {:?}", loaded.notes);
+        }
+        // The decoder's own demosaic is gone: vkraw demosaics, with a note.
+        let full = preset("full");
+        assert_eq!(full.value.1.decoder_downscale, DecoderDownscale::Full);
+        assert_eq!(full.notes.len(), 1, "{:?}", full.notes);
     }
     #[test]
     fn sessions_restore_queue_ids_missing_sources_and_interrupt_active_work() {
