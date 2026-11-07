@@ -16,7 +16,7 @@ use vkraw_app::{
 use vkraw_core::{
     algorithms,
     backend::widen,
-    color::{camera::WhiteBalance, gamut::Gamut},
+    color::{camera::WhiteBalance, exposure::ClipExposure, gamut::Gamut},
     develop::CfaMode,
     image::{BayerPattern, PixelAspect},
     scheduling,
@@ -165,6 +165,9 @@ struct Cli {
     #[arg(long, value_name = "STOPS", conflicts_with = "cfa", help_heading = "Color",
         help = help_with_default("highlight.rhi.extrapolate"))]
     rhi_extrapolate: Option<f64>,
+    #[arg(long, value_name = "metadata|off|STOPS", allow_hyphen_values = true,
+        value_parser = exposure, help_heading = "Color", help = exposure_help())]
+    exposure: Option<ClipExposure>,
     #[arg(
         short = 'g',
         long,
@@ -421,6 +424,23 @@ fn pixel_aspect_help() -> String {
         help("pixel-aspect")
     )
 }
+/// `metadata`, `off` or a number of stops; the range is checked when
+/// settings resolve.
+fn exposure(text: &str) -> std::result::Result<ClipExposure, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "metadata" => Ok(ClipExposure::Metadata),
+        "off" => Ok(ClipExposure::Off),
+        _ => text.parse().map(ClipExposure::Custom).map_err(|_| {
+            format!("expected metadata, off or stops such as 1.5 or -2, not '{text}'")
+        }),
+    }
+}
+fn exposure_help() -> String {
+    format!(
+        "{} Stops (-6 to 6) set the same exposure for every input; off applies none. [default: metadata]",
+        help("clip-exposure")
+    )
+}
 fn algorithm_spec(spec: &str) -> std::result::Result<String, String> {
     parse_algorithm_spec(spec).map(|_| spec.to_string())
 }
@@ -510,6 +530,15 @@ fn settings(c: &Cli) -> Result<Settings> {
             ("pixel-aspect-ratio", Value::Float(ratio)),
         ]);
     }
+    match c.exposure {
+        None => {}
+        Some(ClipExposure::Metadata) => values.push(("clip-exposure", choice("metadata"))),
+        Some(ClipExposure::Off) => values.push(("clip-exposure", choice("off"))),
+        Some(ClipExposure::Custom(stops)) => values.extend([
+            ("clip-exposure", choice("custom")),
+            ("clip-exposure-ev", Value::Float(stops)),
+        ]),
+    }
     match white_balance::with_tint(c.white_balance.clone().unwrap_or_default(), c.tint)? {
         WhiteBalance::AsShot => {}
         WhiteBalance::None => values.push(("white-balance", choice("none"))),
@@ -583,6 +612,11 @@ fn settings(c: &Cli) -> Result<Settings> {
                 c.white_balance.is_some(),
                 "white-balance",
                 "--white-balance requires --cfa 3 or 4",
+            ),
+            (
+                c.exposure.is_some(),
+                "clip-exposure",
+                "--exposure does not apply to CFA export, which stays sensor-referred",
             ),
             (c.gamut != "native", "gamut", "--gamut requires --cfa 4"),
             (
@@ -1187,6 +1221,32 @@ mod tests {
             .map_err(|issues| issues[0].message.clone())
     }
     #[test]
+    fn exposure_is_metadata_off_or_stops() {
+        let exposure = |args: &[&str]| resolve(args).map(|e| e.develop.clip_exposure);
+        assert_eq!(exposure(&["vkraw", "a.dng"]), Ok(ClipExposure::Metadata));
+        for (text, expected) in [
+            ("metadata", ClipExposure::Metadata),
+            ("OFF", ClipExposure::Off),
+            ("1.5", ClipExposure::Custom(1.5)),
+            ("-2", ClipExposure::Custom(-2.)),
+        ] {
+            assert_eq!(
+                exposure(&["vkraw", "a.dng", "--exposure", text]),
+                Ok(expected),
+                "{text}"
+            );
+        }
+        let error = exposure(&["vkraw", "a.dng", "--exposure", "bright"]).unwrap_err();
+        assert!(error.contains("expected metadata, off or stops"), "{error}");
+        let error = exposure(&["vkraw", "a.dng", "--exposure=7"]).unwrap_err();
+        assert!(error.contains("clip exposure must be"), "{error}");
+        let error = exposure(&["vkraw", "a.dng", "--cfa", "2", "--exposure", "1"]).unwrap_err();
+        assert!(
+            error.contains("--exposure does not apply to CFA export"),
+            "{error}"
+        );
+    }
+    #[test]
     fn pixel_aspect_is_auto_or_a_custom_ratio() {
         let aspect = |args: &[&str]| resolve(args).map(|e| e.exr.pixel_aspect);
         assert_eq!(aspect(&["vkraw", "a.dng"]), Ok(PixelAspect::Auto));
@@ -1408,6 +1468,7 @@ mod tests {
                 }
                 "overwrite" => "existing",
                 "tint" => "wb-tint",
+                "exposure" => "clip-exposure",
                 "cfa" => "cfa-level",
                 "rhi_iterations" => "highlight.rhi.iterations",
                 "rhi_tolerance" => "highlight.rhi.tolerance",

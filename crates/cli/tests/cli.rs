@@ -302,6 +302,51 @@ fn pixel_aspect_reaches_the_exr_header() {
 }
 
 #[test]
+fn exposure_scales_the_developed_output_and_is_recorded() {
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("frame.DNG");
+    fs::write(
+        &source,
+        dng::fixture_with_orientation(9, 7, [0, 0], [8, 6], 1),
+    )
+    .unwrap();
+    let read = |option: &str| {
+        let output = d.path().join(format!("{option}.exr"));
+        let args = vec![
+            arg(&source),
+            "--backend",
+            "cpu",
+            "--highlight",
+            "off",
+            "--exposure",
+            option,
+            "-o",
+            arg(&output),
+        ];
+        run_ok(&args);
+        let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
+        let attributes = format!("{:?}", image.layer_data.attributes);
+        let pixels: Vec<f32> = image
+            .layer_data
+            .channel_data
+            .list
+            .iter()
+            .flat_map(|c| c.sample_data.values_as_f32().collect::<Vec<_>>())
+            .collect();
+        (pixels, attributes)
+    };
+    let (base, off) = read("off");
+    let (up, attributes) = read("2");
+    assert!(base.iter().any(|v| *v > 0.));
+    assert!(base.iter().zip(&up).all(|(a, b)| *b == 4. * a), "two stops");
+    assert!(
+        off.contains("clip-exposure-source") && off.contains("off"),
+        "{off}"
+    );
+    assert!(attributes.contains("clip-exposure-ev") && attributes.contains("custom"));
+}
+
+#[test]
 fn individual_file_mode_skips_by_default_and_overwrites_with_short_option() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
