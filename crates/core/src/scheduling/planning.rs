@@ -208,6 +208,24 @@ impl<'a> FrameResourcePlan<'a> {
         self.after_decode_with_scratch(options, replanned, stored, admitted_total, backend, scratch)
     }
 
+    /// A deferred frame that develops to `size`: planned as the RGB frame it
+    /// decodes to, which the host route develops when the backend declines
+    /// it. Nothing measures clip levels on it.
+    pub(super) fn after_decode_deferred(
+        self,
+        size: Size,
+        admitted_total: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<ProcessingResources> {
+        let options = self.options;
+        let stored = Probed {
+            size,
+            layout: Layout::Rgb,
+        };
+        let replanned = self.layout != Layout::Rgb;
+        self.after_decode_with_scratch(options, replanned, stored, admitted_total, backend, None)
+    }
+
     /// `replanned` marks options or a layout that differ from those
     /// admitted: like a measured scratch, the reservation then grows to the
     /// new requirement.

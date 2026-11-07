@@ -227,6 +227,31 @@ pub struct ResourceEstimate {
     pub device_bytes: usize,
 }
 
+/// A clip frame's decode, which a backend may run on its GPU with the rest of
+/// the develop ([`ComputeBackend::try_develop_deferred`]): what the decoder
+/// needs, and the levels its RGB is normalized by, `(v − black) / (white −
+/// black)` as the host's decode normalizes it.
+#[derive(Clone)]
+pub enum DecodeJob {
+    /// A full-size Blackmagic RAW frame: its `sample`, reconstructed to
+    /// linear camera RGB of `crop` with `params`.
+    Braw {
+        sample: std::sync::Arc<[u8]>,
+        params: braw_rs::reconstruct::CameraParams,
+        crop: braw_rs::reconstruct::Rect,
+        black: f32,
+        white: f32,
+    },
+}
+
+/// A frame developed by [`ComputeBackend::try_develop_deferred`].
+pub struct GpuDeveloped {
+    /// The output in its orientation, colour applied.
+    pub developed: Developed,
+    /// Tiles the decode could not finish.
+    pub skipped_tiles: usize,
+}
+
 /// Output RGB from [`ComputeBackend::try_develop`], colour applied.
 pub enum Developed {
     Rgb(RgbImage<Linear>),
@@ -351,6 +376,31 @@ pub trait ComputeBackend: Send + Sync {
         _crop: braw_rs::reconstruct::Rect,
         _route: &mut Route,
     ) -> Result<Option<DecoderPlanes>> {
+        Ok(None)
+    }
+    /// Whether this backend may take frames
+    /// [`Self::try_develop_deferred`], so a develop asks clips for deferred
+    /// frames ([`crate::develop::defers`]).
+    fn develops_deferred(&self) -> bool {
+        false
+    }
+    /// Decode `job` and develop the RGB that needs no host stage, all on
+    /// this backend's GPU: `correction` (a lateral CA warp with a known
+    /// solve, of the planes as stored), `color`, `orientation` and, for half
+    /// output, the binary16 rounding, returning the developed frame as
+    /// [`Self::try_develop`] does; or None when it takes no such frame,
+    /// which the host then decodes and develops. A GPU error is an error:
+    /// falling back is the caller's policy.
+    #[allow(clippy::too_many_arguments)]
+    fn try_develop_deferred(
+        &self,
+        _job: &DecodeJob,
+        _orientation: crate::image::Orientation,
+        _color: &crate::color::processing::PixelColor,
+        _sample_type: crate::encoding::ExrSampleType,
+        _correction: Option<crate::lateral_ca::Correction>,
+        _route: &mut Route,
+    ) -> Result<Option<GpuDeveloped>> {
         Ok(None)
     }
     fn supports_transfer(

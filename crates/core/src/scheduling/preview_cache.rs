@@ -107,6 +107,9 @@ impl Entry {
         let frame = match &self.frame {
             raw::Decoded::Cfa(f) => std::mem::size_of_val(f.mosaic.samples()),
             raw::Decoded::Rgb(f) => f.rgb.size().pixels() * 3 * std::mem::size_of::<f32>(),
+            raw::Decoded::Deferred(f) => match &f.job {
+                crate::backend::DecodeJob::Braw { sample, .. } => sample.len(),
+            },
         };
         frame
             + match &self.resume {

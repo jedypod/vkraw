@@ -949,12 +949,16 @@ enum Prepared {
     /// A cached frame's interpolation, before the post-filter.
     Demosaiced(develop::Reconstructed, RgbImage<Interpolation>),
     Rgb(develop::PreparedRgb),
+    /// A deferred frame: nothing that reads its pixels runs.
+    Deferred,
 }
 impl Prepared {
     fn time(&self) -> Duration {
         match self {
             Self::Cfa(h) => h.time(),
-            Self::Solved(_) | Self::Reconstructed(_) | Self::Demosaiced(..) => Duration::ZERO,
+            Self::Solved(_) | Self::Reconstructed(_) | Self::Demosaiced(..) | Self::Deferred => {
+                Duration::ZERO
+            }
             Self::Rgb(h) => h.time(),
         }
     }
@@ -1065,8 +1069,12 @@ fn decode_frame(
         None => {
             let request = raw::DecodeRequest::for_options(options);
             let mut route = crate::trace::Route::timed(options.gpu_timing);
-            let mut frame =
-                pool.install(|| source::decode_on(input, request, backend, &mut route))?;
+            // Previews keep the frames they pass, as pixels.
+            let defer = cache.is_none() && develop::defers(options, backend);
+            let mut frame = pool.install(|| match defer {
+                true => source::decode_deferred(input, request, backend, &mut route),
+                false => source::decode_on(input, request, backend, &mut route),
+            })?;
             frame.trace_mut().push("decode", route, start.elapsed());
             (frame, Resume::Frame)
         }
@@ -1124,6 +1132,11 @@ fn decode_frame(
             let resources =
                 plan.after_decode_rgb(frame, highlights.clipping, lease.share.total(), backend)?;
             (Prepared::Rgb(highlights), resources)
+        }
+        raw::Decoded::Deferred(frame) => {
+            let resources =
+                plan.after_decode_deferred(frame.oriented_size(), lease.share.total(), backend)?;
+            (Prepared::Deferred, resources)
         }
     };
     // Reservation waits are queueing, not RAW decode work.
@@ -1199,7 +1212,7 @@ fn develop_frame(
     // The transfer of the algorithm this frame's CFA runs.
     let transfer = match &frame {
         raw::Decoded::Cfa(frame) => options.for_cfa(frame.mosaic.pattern.kind())?.transfer(),
-        raw::Decoded::Rgb(_) => options.transfer(),
+        raw::Decoded::Rgb(_) | raw::Decoded::Deferred(_) => options.transfer(),
     };
     let limited = MemoryLimitedBackend {
         inner: backend,
@@ -1240,6 +1253,9 @@ fn develop_frame(
         ),
         (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
             develop::develop_rgb_prepared(frame, options, &limited, highlights)
+        }
+        (raw::Decoded::Deferred(frame), Prepared::Deferred) => {
+            develop::develop_deferred(frame, options, &limited, resources.settings.sample_type)
         }
         _ => unreachable!("highlights prepared for the decoded layout"),
     });
@@ -1300,7 +1316,7 @@ fn develop_resumed(
                 sample_type,
             );
         }
-        Prepared::Rgb(_) => {
+        Prepared::Rgb(_) | Prepared::Deferred => {
             unreachable!("an RGB frame's highlights prepared for a mosaic")
         }
     };
@@ -1550,13 +1566,14 @@ fn develop_at<T>(
         } = decoded;
         let mut warnings: Vec<_> = match &frame {
             raw::Decoded::Cfa(cfa) => options.algorithm_fallback(cfa.mosaic.pattern.kind()),
-            raw::Decoded::Rgb(_) => None,
+            raw::Decoded::Rgb(_) | raw::Decoded::Deferred(_) => None,
         }
         .into_iter()
         .collect();
         let camera = match &frame {
             raw::Decoded::Cfa(frame) => frame.metadata.clone(),
             raw::Decoded::Rgb(frame) => frame.metadata.clone(),
+            raw::Decoded::Deferred(frame) => frame.metadata.clone(),
         };
         let turn = enter_develop(&frame, options, backend, shared, cancel, priority)?;
         let frame = develop_frame(

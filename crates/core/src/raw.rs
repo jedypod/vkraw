@@ -84,22 +84,59 @@ pub struct RgbFrame {
     /// The steps run on the frame so far, reported with the developed frame.
     pub trace: crate::trace::Trace,
 }
+/// A clip frame whose decode the develop may run on a GPU together with
+/// the rest of the develop ([`crate::backend::ComputeBackend::try_develop_deferred`]),
+/// so its pixels never come to the host: what [`RgbFrame`] knows about the
+/// frame without its pixels, the decoder's job, and the request that decodes
+/// it on the host when the backend declines.
+#[derive(Clone)]
+pub struct DeferredFrame {
+    pub job: crate::backend::DecodeJob,
+    /// The frame, decoded on the host by `request` when the backend declines.
+    pub source: crate::source::FrameSource,
+    pub request: DecodeRequest,
+    /// The planes' size, before orientation.
+    pub size: Size,
+    /// As [`RgbFrame`]'s: in output orientation.
+    pub crop: Rect,
+    pub active_area: Rect,
+    pub source_orientation: Orientation,
+    pub applied_orientation: Orientation,
+    pub white_level: f32,
+    /// The decoder's clip levels, in normalized units, when it knows them.
+    pub clipping: Option<[f32; 3]>,
+    /// Where the RGB comes from, as [`RgbFrame::demosaic`] of a host decode.
+    pub demosaic: String,
+    /// The frame's metadata, without the warning about tiles the decode
+    /// could not finish, which only the decode finds.
+    pub metadata: CameraMetadata,
+    pub trace: crate::trace::Trace,
+}
+impl DeferredFrame {
+    /// The size of the frame in output orientation.
+    pub fn oriented_size(&self) -> Size {
+        self.applied_orientation.output_size(self.size)
+    }
+}
 #[derive(Clone)]
 pub enum Decoded {
     Cfa(RawFrame),
     Rgb(RgbFrame),
+    /// RGB still to be decoded, by the develop.
+    Deferred(DeferredFrame),
 }
 impl Decoded {
     pub fn size(&self) -> Size {
         match self {
             Self::Cfa(frame) => frame.mosaic.size(),
             Self::Rgb(frame) => frame.rgb.size(),
+            Self::Deferred(frame) => frame.oriented_size(),
         }
     }
     pub fn layout(&self) -> Layout {
         match self {
             Self::Cfa(_) => Layout::Mosaic,
-            Self::Rgb(_) => Layout::Rgb,
+            Self::Rgb(_) | Self::Deferred(_) => Layout::Rgb,
         }
     }
     /// The steps run on the frame so far.
@@ -107,6 +144,7 @@ impl Decoded {
         match self {
             Self::Cfa(frame) => &mut frame.trace,
             Self::Rgb(frame) => &mut frame.trace,
+            Self::Deferred(frame) => &mut frame.trace,
         }
     }
 }
@@ -313,7 +351,7 @@ pub fn load(path: &Path) -> Result<RawFrame> {
 pub fn load_with(path: &Path, normalize: Normalize) -> Result<RawFrame> {
     match decode(path, normalize, OrientOptions::default())? {
         Decoded::Cfa(frame) => Ok(frame),
-        Decoded::Rgb(_) => bail!("unsupported multichannel sensor"),
+        Decoded::Rgb(_) | Decoded::Deferred(_) => bail!("unsupported multichannel sensor"),
     }
 }
 /// [`load_with`], also accepting sources stored as linear RGB. Those are

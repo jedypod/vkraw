@@ -657,6 +657,22 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     ) -> Result<Option<crate::backend::DecoderPlanes>> {
         self.inner.try_develop_braw(sample, params, crop, route)
     }
+    fn develops_deferred(&self) -> bool {
+        self.inner.develops_deferred()
+    }
+    /// A whole frame in the device's own lease, as the Blackmagic RAW decode.
+    fn try_develop_deferred(
+        &self,
+        job: &crate::backend::DecodeJob,
+        orientation: crate::image::Orientation,
+        color: &PixelColor,
+        sample_type: ExrSampleType,
+        correction: Option<crate::lateral_ca::Correction>,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::GpuDeveloped>> {
+        self.inner
+            .try_develop_deferred(job, orientation, color, sample_type, correction, route)
+    }
     fn solve_laplacian(
         &self,
         system: &crate::laplacian::Hierarchy,

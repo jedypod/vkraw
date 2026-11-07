@@ -135,6 +135,18 @@ pub trait Clip: Send + Sync {
         backend: &dyn ComputeBackend,
         route: &mut Route,
     ) -> Result<Decoded>;
+    /// Frame `index` as `request` asks, deferred for a backend that decodes
+    /// it with the rest of the develop ([`raw::DeferredFrame`]); None for a
+    /// frame whose decode only runs on the host, which [`Self::decode`]
+    /// then decodes.
+    fn deferred(
+        &self,
+        _index: u32,
+        _source: &FrameSource,
+        _request: DecodeRequest,
+    ) -> Result<Option<raw::DeferredFrame>> {
+        Ok(None)
+    }
     fn shot_info(&self, index: u32) -> Result<ShotInfo>;
     /// Bytes read from storage to decode frame `index`.
     fn stored_bytes(&self, index: u32) -> Result<usize>;
@@ -276,6 +288,24 @@ pub fn decode_on(
             .decode(i, request, backend, route)
             .with_context(|| format!("decode {source}")),
     }
+}
+/// `source` as `request` asks, deferred to the develop when its clip can be
+/// decoded with it ([`Clip::deferred`]); otherwise decoded as
+/// [`decode_on`] decodes it.
+pub fn decode_deferred(
+    source: &FrameSource,
+    request: DecodeRequest,
+    backend: &dyn ComputeBackend,
+    route: &mut Route,
+) -> Result<Decoded> {
+    if let Some(i) = source.index
+        && let Some(frame) = clip_frame(source, i)?
+            .deferred(i, source, request)
+            .with_context(|| format!("decode {source}"))?
+    {
+        return Ok(Decoded::Deferred(frame));
+    }
+    decode_on(source, request, backend, route)
 }
 /// Dimensions and layout from metadata of what [`decode`] yields for
 /// `samples`; see [`raw::probe`].

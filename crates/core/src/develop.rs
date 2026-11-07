@@ -13,7 +13,7 @@ use crate::{
         BayerPattern, CfaImage, CfaKind, CfaPattern, HalfRgbImage, Interpolation, Linear,
         OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
     },
-    raw::{RawFrame, RgbFrame},
+    raw::{DeferredFrame, RawFrame, RgbFrame},
     trace::{Route, Trace},
     transfer::{self, DemosaicTransfer},
 };
@@ -1548,6 +1548,140 @@ pub(crate) fn develop_rgb_prepared(
         warnings,
         trace: frame.trace,
     })
+}
+
+/// Whether a develop with `options` on `backend` asks clips for deferred
+/// frames ([`crate::raw::DeferredFrame`]): the backend takes them, and no
+/// stage on the host reads the RGB. That is no CFA export, no highlight
+/// method that reads clip levels, no axial CA, and lateral CA off or with a
+/// solve already known, so nothing is measured on the frame.
+pub fn defers(options: &DevelopOptions, backend: &dyn ComputeBackend) -> bool {
+    options.cfa.is_none()
+        && !options.highlight.uses_clipping()
+        && options.axial_ca.is_none()
+        && (options.lateral_ca_rgb_source().is_none()
+            || options.lateral_ca_source.known().is_some())
+        && backend.develops_deferred()
+}
+
+/// Develop a deferred frame: on `backend`'s GPU in one go, decode, lateral
+/// CA with a known solve, colour, orientation and the output's rounding,
+/// when the backend takes it ([`ComputeBackend::try_develop_deferred`]);
+/// otherwise the frame is decoded on the host as its clip decodes it and
+/// developed as [`develop_rgb`] develops it, with that result exactly. The
+/// metadata is the host route's but for `backend` and `demosaic`.
+pub fn develop_deferred(
+    frame: DeferredFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    sample_type: ExrSampleType,
+) -> Result<DevelopedFrame> {
+    let mut route = Route::timed(options.gpu_timing);
+    let geometry = RgbGeometry {
+        size: frame.oriented_size(),
+        crop: frame.crop,
+        active_area: frame.active_area,
+        applied_orientation: frame.applied_orientation,
+    };
+    let slot = lateral_ca_slot(&options.lateral_ca_source);
+    let correction = rgb_source_correction(geometry, options, &slot)?;
+    // The GPU warps the planes as stored, so a correction applies only to
+    // frames shown as stored.
+    let on_gpu = correction
+        .as_ref()
+        .is_none_or(|_| slot.get().is_some() && frame.applied_orientation == Orientation::IDENTITY);
+    if !on_gpu {
+        return develop_on_host(frame, options, backend, route);
+    }
+    let start = Instant::now();
+    let crop = output_crop(options.crop, geometry.size, frame.active_area, frame.crop)?;
+    let mut warnings = frame.metadata.warnings.clone();
+    // Where the decode's warning about unfinished tiles goes, as on the host.
+    let decoder_warnings = warnings.len();
+    let color = rgb_color(options, &frame.metadata, &mut warnings)?;
+    let pixel_color = crate::color::processing::PixelColor::new(color.gains, color.matrix);
+    let Some(developed) = backend.try_develop_deferred(
+        &frame.job,
+        frame.applied_orientation,
+        &pixel_color,
+        sample_type,
+        correction,
+        &mut route,
+    )?
+    else {
+        return develop_on_host(frame, options, backend, route);
+    };
+    let DeferredFrame {
+        source,
+        source_orientation,
+        applied_orientation,
+        white_level,
+        demosaic,
+        metadata,
+        mut trace,
+        ..
+    } = frame;
+    if developed.skipped_tiles > 0 {
+        let index = source.index.unwrap_or_default();
+        warnings.insert(
+            decoder_warnings,
+            format!(
+                "{} tiles of frame {index} were incomplete and decode as far as their data goes",
+                developed.skipped_tiles
+            ),
+        );
+    }
+    let time = start.elapsed();
+    trace.push("decode and develop", route, time);
+    let source = RgbSource {
+        geometry,
+        source_orientation,
+        white_level,
+        demosaic: demosaic + " (GPU)",
+    };
+    let highlight = (options.highlight.name().into(), Vec::new());
+    let metadata = rgb_metadata(
+        metadata,
+        source,
+        options,
+        &color,
+        crop,
+        highlight,
+        &slot,
+        backend.name(),
+    );
+    Ok(DevelopedFrame {
+        pixels: match developed.developed {
+            Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
+            Developed::Half(half) => DevelopedPixels::RgbHalf(half),
+        },
+        crop,
+        applied_orientation,
+        metadata,
+        output_gamut: color.output_gamut,
+        demosaic_time: Duration::ZERO,
+        color_time: time,
+        highlight_time: None,
+        warnings,
+        trace,
+    })
+}
+/// [`develop_deferred`]'s host route: decode `frame` as its clip does,
+/// continuing `route`, then develop it as [`develop_rgb`] does.
+fn develop_on_host(
+    frame: DeferredFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    mut route: Route,
+) -> Result<DevelopedFrame> {
+    let start = Instant::now();
+    let decoded = crate::source::decode_on(&frame.source, frame.request, backend, &mut route)?;
+    let crate::raw::Decoded::Rgb(mut rgb) = decoded else {
+        anyhow::bail!("{} did not decode to RGB", frame.source);
+    };
+    rgb.trace = frame.trace;
+    rgb.trace.push("decode", route, start.elapsed());
+    develop_rgb(rgb, options, backend)
 }
 
 /// An RGB source's colour step under `options` and the names the metadata

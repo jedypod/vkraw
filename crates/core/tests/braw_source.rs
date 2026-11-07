@@ -857,3 +857,289 @@ fn gpu_incomplete_tiles_are_warned_about() {
         frame.metadata.warnings
     );
 }
+
+/// A backend standing in for a GPU that develops deferred frames: it takes
+/// every one and returns a black frame of the planned size with `incomplete`
+/// tiles, or declines; it records the jobs' frame sizes.
+struct Deferring {
+    develops: bool,
+    incomplete: usize,
+    jobs: std::sync::Mutex<Vec<(usize, usize)>>,
+}
+impl Deferring {
+    fn new(develops: bool, incomplete: usize) -> Self {
+        Self {
+            develops,
+            incomplete,
+            jobs: Default::default(),
+        }
+    }
+    fn jobs(&self) -> Vec<(usize, usize)> {
+        self.jobs.lock().unwrap().clone()
+    }
+}
+impl vkraw_core::backend::ComputeBackend for Deferring {
+    fn develops_deferred(&self) -> bool {
+        true
+    }
+    fn try_develop_deferred(
+        &self,
+        job: &vkraw_core::backend::DecodeJob,
+        orientation: Orientation,
+        _color: &vkraw_core::color::processing::PixelColor,
+        _sample_type: vkraw_core::encoding::ExrSampleType,
+        _correction: Option<vkraw_core::lateral_ca::Correction>,
+        route: &mut vkraw_core::trace::Route,
+    ) -> anyhow::Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        let vkraw_core::backend::DecodeJob::Braw { crop, .. } = job;
+        self.jobs.lock().unwrap().push((crop.width, crop.height));
+        if !self.develops {
+            route.note = Some("declined".into());
+            return Ok(None);
+        }
+        route.ran_on_gpu();
+        let size = orientation.output_size(Size::new(crop.width, crop.height)?);
+        let plane = || vkraw_core::image::Plane::new(size, vec![0.; size.pixels()]);
+        Ok(Some(vkraw_core::backend::GpuDeveloped {
+            developed: vkraw_core::backend::Developed::Rgb(
+                vkraw_core::image::RgbImage::from_planes([plane()?, plane()?, plane()?])?,
+            ),
+            skipped_tiles: self.incomplete,
+        }))
+    }
+    fn name(&self) -> &'static str {
+        "deferring"
+    }
+    fn supports(&self, _: &dyn vkraw_core::backend::DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+    ) -> anyhow::Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn vkraw_core::backend::DemosaicAlgorithm,
+        input: &vkraw_core::image::CfaImage<vkraw_core::image::Interpolation>,
+    ) -> anyhow::Result<vkraw_core::image::RgbImage<vkraw_core::image::Interpolation>> {
+        CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+/// Options under which no host stage reads the RGB.
+fn deferrable() -> DevelopOptions {
+    DevelopOptions {
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    }
+}
+
+/// Only a backend that develops deferred frames, with nothing on the host
+/// reading the RGB, has them deferred.
+#[test]
+fn deferral_needs_a_willing_backend_and_no_host_stage() {
+    assert!(develop::defers(&deferrable(), &Deferring::new(true, 0)));
+    assert!(!develop::defers(&deferrable(), &CpuBackend));
+    // RHI, the default, reads clip levels on the host.
+    assert!(!develop::defers(
+        &DevelopOptions::default(),
+        &Deferring::new(true, 0)
+    ));
+    let cfa = DevelopOptions {
+        cfa: Some(CfaMode::Normalized),
+        ..deferrable()
+    };
+    assert!(!develop::defers(&cfa, &Deferring::new(true, 0)));
+    let axial = DevelopOptions {
+        axial_ca: Some(Default::default()),
+        ..deferrable()
+    };
+    assert!(!develop::defers(&axial, &Deferring::new(true, 0)));
+}
+
+/// A deferred frame knows what the decoded frame knows but its pixels, in
+/// every orientation; levels are never deferred.
+#[test]
+fn deferred_frames_carry_the_decoded_frames_geometry_and_metadata() {
+    let Some(dir) = fixtures("deferred_frames_carry_the_decoded_frames_geometry_and_metadata")
+    else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("A001.braw");
+    write_clip(&dir, &path, fixture("cc6k_c116"), 1);
+    let source = frame(&path, 0);
+    let backend = Deferring::new(true, 0);
+    for orient in [
+        OrientOptions::default(),
+        OrientOptions {
+            ignore_metadata: true,
+        },
+    ] {
+        let request = DecodeRequest {
+            orient,
+            ..request(Samples::Mosaic, Normalize::Yes)
+        };
+        let mut route = vkraw_core::trace::Route::default();
+        let Decoded::Deferred(deferred) =
+            source::decode_deferred(&source, request, &backend, &mut route).unwrap()
+        else {
+            panic!("a full-size frame defers");
+        };
+        let Decoded::Rgb(host) = source::decode(&source, request).unwrap() else {
+            panic!("a Blackmagic RAW frame is RGB");
+        };
+        assert_eq!(deferred.oriented_size(), host.rgb.size());
+        assert_eq!(deferred.crop, host.crop);
+        assert_eq!(deferred.active_area, host.active_area);
+        assert_eq!(deferred.source_orientation, host.source_orientation);
+        assert_eq!(deferred.applied_orientation, host.applied_orientation);
+        assert_eq!(deferred.white_level, host.white_level);
+        assert_eq!(deferred.clipping, host.clipping);
+        assert_eq!(deferred.demosaic, host.demosaic);
+        assert_eq!(deferred.metadata.exif, host.metadata.exif);
+        assert_eq!(deferred.metadata.tags, host.metadata.tags);
+        assert_eq!(deferred.metadata.warnings, host.metadata.warnings);
+        assert_eq!(deferred.request, request);
+        assert_eq!(deferred.source, source);
+    }
+    let mut route = vkraw_core::trace::Route::default();
+    let level = request(Samples::Downscaled(Level::One), Normalize::Yes);
+    let decoded = source::decode_deferred(&source, level, &backend, &mut route).unwrap();
+    assert!(matches!(decoded, Decoded::Rgb(_)));
+}
+
+/// A deferred frame the backend develops gets the host develop's metadata
+/// but for the backend and "(GPU)", with the decode's incomplete tiles
+/// warned about in place; one it declines is decoded and developed on the
+/// host exactly as an undeferred frame.
+#[test]
+fn deferred_frames_develop_on_the_gpu_or_as_on_the_host() {
+    let Some(dir) = fixtures("deferred_frames_develop_on_the_gpu_or_as_on_the_host") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("A001.braw");
+    write_clip(&dir, &path, fixture("pocket4k"), 1);
+    let source = frame(&path, 0);
+    let options = deferrable();
+    let request = DecodeRequest::for_options(&options);
+    let host = develop::develop_rgb(
+        rgb(&path, 0, Samples::Mosaic, Normalize::Yes),
+        &options,
+        &CpuBackend,
+    )
+    .unwrap();
+    let deferred = |backend: &Deferring| {
+        let mut route = vkraw_core::trace::Route::default();
+        match source::decode_deferred(&source, request, backend, &mut route).unwrap() {
+            Decoded::Deferred(frame) => frame,
+            _ => panic!("a full-size frame defers"),
+        }
+    };
+    let pixels = |frame: &develop::DevelopedFrame| match &frame.pixels {
+        DevelopedPixels::Rgb(rgb) => rgb
+            .planes()
+            .iter()
+            .flat_map(|p| p.data().iter().map(|v| v.to_bits()))
+            .collect::<Vec<_>>(),
+        _ => panic!("f32 output"),
+    };
+    let declining = Deferring::new(false, 0);
+    let fallback = develop::develop_deferred(
+        deferred(&declining),
+        &options,
+        &declining,
+        vkraw_core::encoding::ExrSampleType::Float,
+    )
+    .unwrap();
+    assert_eq!(declining.jobs().len(), 1);
+    assert_eq!(pixels(&fallback), pixels(&host));
+    assert_eq!(fallback.crop, host.crop);
+    assert_eq!(fallback.warnings, host.warnings);
+    let without_backend = |m: &vkraw_core::encoding::Metadata| {
+        let mut m = m.clone();
+        m.remove("backend");
+        m
+    };
+    assert_eq!(
+        without_backend(&fallback.metadata),
+        without_backend(&host.metadata)
+    );
+
+    let gpu = Deferring::new(true, 2);
+    let developed = develop::develop_deferred(
+        deferred(&gpu),
+        &options,
+        &gpu,
+        vkraw_core::encoding::ExrSampleType::Float,
+    )
+    .unwrap();
+    assert_eq!(
+        gpu.jobs(),
+        [(host_size(&host).width, host_size(&host).height)]
+    );
+    assert_eq!(developed.crop, host.crop);
+    assert_eq!(developed.metadata["backend"], "deferring");
+    assert_eq!(
+        developed.metadata["demosaic"],
+        format!("{} (GPU)", host.metadata["demosaic"])
+    );
+    for key in ["white-balance", "output-gamut", "highlight"] {
+        assert_eq!(developed.metadata.get(key), host.metadata.get(key), "{key}");
+    }
+    assert!(
+        developed
+            .warnings
+            .iter()
+            .any(|w| w.contains("2 tiles of frame 0 were incomplete")),
+        "{:?}",
+        developed.warnings
+    );
+}
+fn host_size(frame: &develop::DevelopedFrame) -> Size {
+    match &frame.pixels {
+        DevelopedPixels::Rgb(rgb) => rgb.size(),
+        _ => panic!("f32 output"),
+    }
+}
+
+/// A batch on a backend that takes deferred frames hands them to it without
+/// decoding their pixels first, and develops every frame; with RHI (the
+/// default) frames decode as before.
+#[test]
+fn batches_hand_deferred_frames_to_the_develop() {
+    let Some(dir) = fixtures("batches_hand_deferred_frames_to_the_develop") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("A001.braw");
+    write_clip(&dir, &path, fixture("pocket4k"), 2);
+    for (run, (options, deferred)) in [(deferrable(), 2), (DevelopOptions::default(), 0)]
+        .into_iter()
+        .enumerate()
+    {
+        let jobs: Vec<_> = (0..2)
+            .map(|i| Job {
+                input: frame(&path, i),
+                output: temp.path().join(format!("out{run}.{i:05}.exr")),
+            })
+            .collect();
+        let backend = Deferring::new(true, 0);
+        let report = scheduling::run(
+            &jobs,
+            &options,
+            &ExrSettings::default(),
+            &ScheduleOptions::default(),
+            &backend,
+        )
+        .unwrap();
+        for frame in &report.frames {
+            assert!(frame.result.is_ok(), "{:?}", frame.result);
+        }
+        assert_eq!(backend.jobs().len(), deferred);
+    }
+}
