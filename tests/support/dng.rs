@@ -78,6 +78,40 @@ pub fn fixture_with_cfa(
     orientation: u16,
     pattern: &[u8],
 ) -> Vec<u8> {
+    fixture_build(
+        width,
+        height,
+        origin,
+        crop_size,
+        orientation,
+        pattern,
+        false,
+    )
+}
+/// A `width` x `height` LinearRaw DNG: three 16-bit samples per pixel, stored
+/// demosaiced, so it develops as an RGB source.
+#[allow(dead_code)]
+pub fn fixture_linear(width: u32, height: u32) -> Vec<u8> {
+    let pattern = [0, 1, 1, 2];
+    fixture_build(
+        width,
+        height,
+        [0, 0],
+        [width - 1, height - 1],
+        6,
+        &pattern,
+        true,
+    )
+}
+fn fixture_build(
+    width: u32,
+    height: u32,
+    origin: [u32; 2],
+    crop_size: [u32; 2],
+    orientation: u16,
+    pattern: &[u8],
+    linear: bool,
+) -> Vec<u8> {
     assert!(width > 1 && height > 1);
     let dim = (1..=6)
         .find(|d| d * d == pattern.len())
@@ -154,6 +188,18 @@ pub fn fixture_with_cfa(
         (50778, 3, 1, words(&[21])),
         (50829, 4, 4, longs(&[1, 1, height, width])),
     ];
+    if linear {
+        tags.retain(|t| ![33421, 33422, 50713, 50714].contains(&t.0));
+        for tag in &mut tags {
+            match tag.0 {
+                258 => *tag = (258, 3, 3, words(&[16, 16, 16])),
+                262 => *tag = (262, 3, 1, words(&[34892])),
+                277 => *tag = (277, 3, 1, words(&[3])),
+                279 => *tag = (279, 4, 1, longs(&[6 * width * height])),
+                _ => {}
+            }
+        }
+    }
     tags.sort_by_key(|t| t.0);
     let count = tags.len();
     let mut file = vec![0u8; 8 + 2 + 12 * count + 4];
@@ -182,7 +228,7 @@ pub fn fixture_with_cfa(
     let strip_offset = file.len() as u32;
     file[strip_slot..strip_slot + 4].copy_from_slice(&strip_offset.to_le_bytes());
     file.extend(words(
-        &(0..width * height)
+        &(0..width * height * if linear { 3 } else { 1 })
             .map(|i| 16 + (i % 25) as u16 * 211)
             .collect::<Vec<_>>(),
     ));
