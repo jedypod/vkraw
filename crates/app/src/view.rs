@@ -247,6 +247,7 @@ mod tests {
             pixels,
             crop,
             applied_orientation: Orientation(orientation),
+            pixel_aspect: None,
             metadata: Metadata::new(),
             output_gamut: None,
             demosaic_time: Duration::ZERO,

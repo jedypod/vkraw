@@ -36,6 +36,10 @@ pub struct CameraMetadata {
     pub exif: crate::encoding::Metadata,
     /// Conditions the decoder found, reported with the developed frame.
     pub warnings: Vec<String>,
+    /// The pixel aspect ratio the source records (displayed width over
+    /// height of a stored pixel, 2 for a 2x anamorphic lens), in the
+    /// sensor's orientation; None when it records none.
+    pub pixel_aspect: Option<f64>,
 }
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.

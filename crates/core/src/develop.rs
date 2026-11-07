@@ -294,6 +294,10 @@ pub struct DevelopedFrame {
     pub crop: Rect,
     /// The orientation applied at decode, for display.
     pub applied_orientation: Orientation,
+    /// The source's recorded pixel aspect ratio, in the sensor's
+    /// orientation ([`crate::raw::CameraMetadata::pixel_aspect`]); the
+    /// output resolves it ([`crate::image::PixelAspect::resolve`]).
+    pub pixel_aspect: Option<f64>,
     pub metadata: Metadata,
     pub output_gamut: Option<Gamut>,
     pub demosaic_time: Duration,
@@ -1214,6 +1218,7 @@ pub(crate) fn develop_reconstructed(
         pixels,
         crop: downsampled(crop, scale),
         applied_orientation: frame.applied_orientation,
+        pixel_aspect: frame.metadata.pixel_aspect,
         metadata,
         output_gamut: options.gamut.clone().or(color.camera_gamut),
         demosaic_time,
@@ -1417,6 +1422,7 @@ fn develop_cfa(
         },
         crop,
         applied_orientation: frame.applied_orientation,
+        pixel_aspect: frame.metadata.pixel_aspect,
         metadata,
         output_gamut,
         demosaic_time: Duration::ZERO,
@@ -1542,6 +1548,7 @@ pub(crate) fn develop_rgb_prepared(
         white_level: frame.white_level,
         demosaic: std::mem::take(&mut frame.demosaic),
     };
+    let pixel_aspect = frame.metadata.pixel_aspect;
     let metadata = rgb_metadata(
         frame.metadata,
         source,
@@ -1556,6 +1563,7 @@ pub(crate) fn develop_rgb_prepared(
         pixels: DevelopedPixels::Rgb(frame.rgb),
         crop,
         applied_orientation: frame.applied_orientation,
+        pixel_aspect,
         metadata,
         output_gamut: color.output_gamut,
         demosaic_time: Duration::ZERO,
@@ -1798,6 +1806,7 @@ pub fn develop_deferred(
         demosaic: demosaic + " (GPU)",
     };
     let highlight = (options.highlight.name().into(), Vec::new());
+    let pixel_aspect = metadata.pixel_aspect;
     let metadata = rgb_metadata(
         metadata,
         source,
@@ -1815,6 +1824,7 @@ pub fn develop_deferred(
         },
         crop,
         applied_orientation,
+        pixel_aspect,
         metadata,
         output_gamut: color.output_gamut,
         demosaic_time: Duration::ZERO,
