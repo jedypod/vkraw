@@ -6,6 +6,7 @@ path, expected_path, compression = sys.argv[1:]
 f = OpenEXR.File(path, separate_channels=True)
 header = f.header()
 assert header['vkraw/output-transfer'] == 'linear'
+assert header['pixelAspectRatio'] == 2.0
 expected = np.fromfile(expected_path, dtype='<f2').reshape(33, 40, 3)
 actual = np.stack([f.channels()[c].pixels for c in 'RGB'], axis=-1)
 assert actual.dtype == np.float16

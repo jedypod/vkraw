@@ -9,7 +9,7 @@ use crate::{
     backend::{ComputeBackend, CpuBackend},
     develop::{self, DevelopOptions},
     encoding::{self, ExrSettings},
-    image::{Interpolation, RgbImage, Size},
+    image::{Interpolation, PixelAspect, RgbImage, Size},
     memory::{MemoryPolicy, format_bytes},
     raw::{self, RawFrame},
     source::{self, FrameSource, Identity},
@@ -1416,7 +1416,26 @@ fn encode_frame(
     settings: &ExrSettings,
     lanes: usize,
 ) -> Result<encoding::PendingFile> {
+    let mode = match settings.pixel_aspect {
+        PixelAspect::Auto => "auto",
+        PixelAspect::Custom(_) => "custom",
+    };
+    // The writer knows no source: hand it this frame's ratio.
+    let aspect = settings
+        .pixel_aspect
+        .resolve(frame.pixel_aspect, frame.applied_orientation);
+    let settings = &ExrSettings {
+        pixel_aspect: PixelAspect::Custom(aspect),
+        ..settings.clone()
+    };
+    if let Some(recorded) = frame.pixel_aspect {
+        frame
+            .metadata
+            .insert("source-pixel-aspect".into(), recorded.to_string());
+    }
     for (key, value) in [
+        ("pixel-aspect", aspect.to_string()),
+        ("pixel-aspect-mode", mode.into()),
         ("source", job.input.to_string()),
         ("compression", settings.compression.name().into()),
         ("dwaa-level", settings.dwa_level.to_string()),

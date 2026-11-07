@@ -1,6 +1,6 @@
 use vkraw_core::{
     encoding::{self, ExrCompression, ExrSettings, Metadata},
-    image::{Plane, Rect, RgbImage, Size},
+    image::{PixelAspect, Plane, Rect, RgbImage, Size},
 };
 #[test]
 fn reference_openexr_interoperability() {
@@ -43,6 +43,8 @@ fn reference_openexr_interoperability() {
             Rect::full(size),
             &ExrSettings {
                 compression,
+                // The reference reads the standard attribute back.
+                pixel_aspect: PixelAspect::Custom(2.),
                 ..Default::default()
             },
             &metadata,

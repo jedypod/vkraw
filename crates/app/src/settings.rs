@@ -1184,6 +1184,7 @@ impl Settings {
                 overwrite: self.existing == Existing::Replace,
                 parallel_blocks: self.encoder_blocks,
                 codec_bytes_per_pixel: 0,
+                pixel_aspect: Default::default(),
             },
             movie: movie_options,
             memory_policy,

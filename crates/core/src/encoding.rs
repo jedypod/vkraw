@@ -1,7 +1,9 @@
 //! EXR adapter with adjacent temporary files and atomic publication.
 use crate::{
     color::{gamut::Gamut, matrix::Matrix},
-    image::{CfaPattern, HalfRgbImage, Linear, Plane, Rect, RgbImage, Size},
+    image::{
+        CfaPattern, HalfRgbImage, Linear, Orientation, PixelAspect, Plane, Rect, RgbImage, Size,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use exr::{
@@ -127,6 +129,10 @@ pub struct ExrSettings {
     /// (its YCbCr planes and packet), reserved on top of the EXR codec allowance.
     /// Zero for EXR output.
     pub codec_bytes_per_pixel: usize,
+    /// The pixel aspect ratio the header declares. A writer knows no
+    /// source, so it records a custom ratio and Auto as 1; a batch resolves
+    /// Auto for each frame from its source ([`PixelAspect::resolve`]).
+    pub pixel_aspect: PixelAspect,
 }
 impl ExrSettings {
     /// Concurrent encoder slots, each with a 32-scanline codec allowance.
@@ -158,6 +164,7 @@ impl Default for ExrSettings {
             overwrite: false,
             parallel_blocks: None,
             codec_bytes_per_pixel: 0,
+            pixel_aspect: PixelAspect::Auto,
         }
     }
 }
@@ -264,7 +271,7 @@ pub fn write_pending(
         encoding(settings),
         channels,
     ));
-    set_chromaticities(&mut output.attributes, gamut);
+    image_attributes(&mut output.attributes, gamut, settings);
     write_image(path, &output, size, settings)
 }
 /// [`write`] for samples already rounded to binary16; requires half output.
@@ -320,10 +327,16 @@ pub fn write_half_pending(
         encoding(settings),
         channels,
     ));
-    set_chromaticities(&mut output.attributes, gamut);
+    image_attributes(&mut output.attributes, gamut, settings);
     write_image(path, &output, size, settings)
 }
-fn set_chromaticities(attributes: &mut ImageAttributes, gamut: Option<&Gamut>) {
+/// The header's standard chromaticities and pixel aspect ratio.
+fn image_attributes(
+    attributes: &mut ImageAttributes,
+    gamut: Option<&Gamut>,
+    settings: &ExrSettings,
+) {
+    attributes.pixel_aspect = settings.pixel_aspect.resolve(None, Orientation::IDENTITY) as f32;
     if let Some(g) = gamut
         && let Some(p) = g.primaries
     {
@@ -406,7 +419,7 @@ pub fn write_bayer_pending(
         encoding(settings),
         channels,
     ));
-    set_chromaticities(&mut output.attributes, gamut);
+    image_attributes(&mut output.attributes, gamut, settings);
     write_image(path, &output, size, settings)
 }
 fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttributes> {
@@ -445,6 +458,11 @@ fn write_image<'a, C: WritableChannels<'a>>(
     ensure!(
         settings.dwa_level.is_finite() && settings.dwa_level >= 0.,
         "DWAA level must be finite and nonnegative"
+    );
+    let aspect = output.attributes.pixel_aspect;
+    ensure!(
+        aspect.is_finite() && aspect > 0.,
+        "pixel aspect ratio must be finite and positive, not {aspect}"
     );
     let mut temporary = temporary_beside(path)?;
     {
@@ -644,5 +662,38 @@ mod tests {
         .unwrap();
         read_first_rgba_layer_from_file(path, |_, _| (), |_, _, _: (f32, f32, f32, f32)| {})
             .unwrap();
+    }
+    #[test]
+    fn the_header_records_the_pixel_aspect_ratio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aspect.exr");
+        let size = Size::new(6, 4).unwrap();
+        let image = RgbImage::from_planes(std::array::from_fn(|_| Plane::from_fn(size, |_, _| 0.)))
+            .unwrap();
+        let written = |pixel_aspect| {
+            write(
+                &path,
+                &image,
+                Rect::full(size),
+                &ExrSettings {
+                    pixel_aspect,
+                    overwrite: true,
+                    ..Default::default()
+                },
+                &Metadata::new(),
+                None,
+            )
+            .map(|()| {
+                let meta = exr::meta::MetaData::read_from_file(&path, false).unwrap();
+                meta.headers[0].shared_attributes.pixel_aspect
+            })
+        };
+        assert_eq!(written(PixelAspect::Custom(2.)).unwrap(), 2.);
+        assert_eq!(written(PixelAspect::Custom(0.75)).unwrap(), 0.75);
+        // A writer knows no source: Auto is square.
+        assert_eq!(written(PixelAspect::Auto).unwrap(), 1.);
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            assert!(written(PixelAspect::Custom(bad)).is_err(), "{bad}");
+        }
     }
 }
