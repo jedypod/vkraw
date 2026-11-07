@@ -21,6 +21,7 @@ use vkraw_core::{
     encoding::ExrCompression,
     image::BayerPattern,
     prores::encode::Profile,
+    raw::Layout,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -321,6 +322,18 @@ fn decoder_downscales(s: &Settings) -> Inactive {
     (s.mode == Mode::Developed && s.decoder_downscale != DecoderDownscale::Full)
         .then_some("A decoder downscale level skips this for ProRes RAW and Blackmagic RAW")
 }
+/// The fixed settings of vkraw's own demosaic or the mosaic before it: those
+/// [`decoder_downscales`] greys, and the ones an RGB source never reaches.
+/// The settings of each algorithm are skipped the same way.
+const MOSAIC_ONLY: [&str; 7] = [
+    "algorithm",
+    "demosaic-transfer",
+    "lowpass",
+    "sharpen",
+    "hot-pixels",
+    "hot-pixel-threshold",
+    "hot-pixel-color-difference",
+];
 fn vkraw_demosaics(s: &Settings) -> Inactive {
     demosaic_bypassed(s).or_else(|| decoder_downscales(s))
 }
@@ -1509,6 +1522,18 @@ impl Settings {
             Owned::Highlight(name, setting) => self.set_highlight_value(name, setting, number),
         }
         Ok(())
+    }
+    /// [`Self::inactive`] for a viewer showing a frame stored as `viewed`:
+    /// an RGB source arrives demosaiced, so vkraw's demosaic settings do not
+    /// apply to it. None (no frame viewed, the command line) adds nothing.
+    pub fn inactive_for(&self, id: &str, viewed: Option<Layout>) -> Inactive {
+        self.inactive(id).or_else(|| {
+            let mosaic_only =
+                MOSAIC_ONLY.contains(&id) || matches!(Owned::parse(id), Some(Owned::Algorithm(..)));
+            (viewed == Some(Layout::Rgb) && mosaic_only).then_some(
+                "This source is stored demosaiced (RGB); the demosaic settings do not apply",
+            )
+        })
     }
     /// None when `id` (a descriptor id) applies, otherwise the reason.
     pub fn inactive(&self, id: &str) -> Inactive {

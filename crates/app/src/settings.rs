@@ -1297,6 +1297,48 @@ mod tests {
         assert_eq!(old.decoder_downscale, DecoderDownscale::Full);
     }
     #[test]
+    fn an_rgb_source_greys_the_demosaic_settings_at_any_downscale() {
+        use vkraw_core::raw::Layout;
+        let mut s = Settings {
+            algorithm: "dmod".into(),
+            hot_pixels: true,
+            ..Settings::default()
+        };
+        let demosaic = [
+            "algorithm",
+            "demosaic-transfer",
+            "lowpass",
+            "sharpen",
+            "hot-pixels",
+            "hot-pixel-threshold",
+            "hot-pixel-color-difference",
+            "algorithm.dmod.diag",
+        ];
+        let rgb_only = ["lateral-ca", "axial-ca", "highlight", "wb-kelvin", "gamut"];
+        for id in demosaic {
+            assert_eq!(s.inactive_for(id, Some(Layout::Mosaic)), None, "{id}");
+            assert_eq!(s.inactive_for(id, None), None, "{id}");
+            assert!(
+                s.inactive_for(id, Some(Layout::Rgb))
+                    .is_some_and(|r| r.contains("demosaiced")),
+                "{id}"
+            );
+        }
+        for id in rgb_only {
+            assert_eq!(
+                s.inactive_for(id, Some(Layout::Rgb)),
+                s.inactive(id),
+                "{id}"
+            );
+        }
+        // A downscale level or CFA export keeps its own, earlier reason.
+        s.decoder_downscale = DecoderDownscale::Level1;
+        assert_eq!(
+            s.inactive_for("algorithm", Some(Layout::Rgb)),
+            s.inactive("algorithm")
+        );
+    }
+    #[test]
     fn defaults_match_the_command_line() {
         let s = Settings::default();
         assert_eq!(s.algorithm, "dmod");
