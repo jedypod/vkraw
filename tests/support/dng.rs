@@ -78,7 +78,7 @@ pub fn fixture_with_cfa(
     orientation: u16,
     pattern: &[u8],
 ) -> Vec<u8> {
-    fixture_build(
+    build(
         width,
         height,
         origin,
@@ -86,6 +86,7 @@ pub fn fixture_with_cfa(
         orientation,
         pattern,
         false,
+        Vec::new(),
     )
 }
 /// A `width` x `height` LinearRaw DNG: three 16-bit samples per pixel, stored
@@ -93,7 +94,7 @@ pub fn fixture_with_cfa(
 #[allow(dead_code)]
 pub fn fixture_linear(width: u32, height: u32) -> Vec<u8> {
     let pattern = [0, 1, 1, 2];
-    fixture_build(
+    build(
         width,
         height,
         [0, 0],
@@ -101,9 +102,34 @@ pub fn fixture_linear(width: u32, height: u32) -> Vec<u8> {
         6,
         &pattern,
         true,
+        Vec::new(),
     )
 }
-fn fixture_build(
+/// A `width` x `height` RGGB frame recording EXIF `orientation` and the
+/// DNG DefaultScale (50718) `[horizontal, vertical]` as rationals.
+#[allow(dead_code)]
+pub fn fixture_with_default_scale(
+    width: u32,
+    height: u32,
+    orientation: u16,
+    scale: [(i32, i32); 2],
+) -> Vec<u8> {
+    build(
+        width,
+        height,
+        [0, 0],
+        [width - 1, height - 1],
+        orientation,
+        &[0, 1, 1, 2],
+        false,
+        vec![(50718, 5, 2, rationals(&scale))],
+    )
+}
+type Tag = (u32, u32, u32, Vec<u8>);
+/// A DNG: `linear` stores three samples per pixel (LinearRaw); `extra`
+/// tags are added to the IFD.
+#[allow(clippy::too_many_arguments)]
+fn build(
     width: u32,
     height: u32,
     origin: [u32; 2],
@@ -111,6 +137,7 @@ fn fixture_build(
     orientation: u16,
     pattern: &[u8],
     linear: bool,
+    extra: Vec<Tag>,
 ) -> Vec<u8> {
     assert!(width > 1 && height > 1);
     let dim = (1..=6)
@@ -126,7 +153,7 @@ fn fixture_build(
     } else {
         rationals(&vec![(0, 1); height as usize - 1])
     };
-    let mut tags = vec![
+    let mut tags: Vec<Tag> = vec![
         (254, 4, 1, longs(&[0])),
         (256, 4, 1, longs(&[width])),
         (257, 4, 1, longs(&[height])),
@@ -200,6 +227,7 @@ fn fixture_build(
             }
         }
     }
+    tags.extend(extra);
     tags.sort_by_key(|t| t.0);
     let count = tags.len();
     let mut file = vec![0u8; 8 + 2 + 12 * count + 4];

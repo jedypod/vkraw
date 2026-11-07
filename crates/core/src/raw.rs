@@ -343,8 +343,17 @@ fn numbers(v: &Value) -> Option<Vec<f64>> {
     })
 }
 const TAGS: &[u16] = &[
-    50715, 50716, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50778, 50779, 50964, 50965,
+    50715, 50716, 50718, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50778, 50779, 50964,
+    50965,
 ];
+/// The pixel aspect ratio of DNG DefaultScale (50718): the horizontal over
+/// the vertical scale that makes pixels square. None without a valid tag.
+fn default_scale_aspect(tags: &BTreeMap<u16, Vec<f64>>) -> Option<f64> {
+    match tags.get(&50718)?.as_slice() {
+        &[h, v] if h.is_finite() && v.is_finite() && h > 0. && v > 0. => Some(h / v),
+        _ => None,
+    }
+}
 /// How decoding scales the samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Normalize {
@@ -879,6 +888,7 @@ fn camera_metadata(decoder: &dyn Decoder, raw: &rawler::RawImage) -> Result<Came
             }
         }
     }
+    metadata.pixel_aspect = default_scale_aspect(&metadata.tags);
     if !metadata.tags.contains_key(&50721)
         && let Some(profile) = raw.as_shot_camera_profile()
     {
