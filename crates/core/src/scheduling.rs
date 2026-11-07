@@ -1400,6 +1400,9 @@ pub struct Preview<T> {
     pub start: Option<Boundary>,
     /// The frame's camera metadata, to compile other colour settings for it.
     pub camera: raw::CameraMetadata,
+    /// How the source stores its pixels: an RGB source skips vkraw's own
+    /// demosaic.
+    pub layout: raw::Layout,
 }
 /// One decoder and one encoder thread per frame that may be in flight.
 fn frame_lanes(schedule: &ScheduleOptions, frames: usize) -> usize {
@@ -1582,6 +1585,7 @@ fn develop_at<T>(
             raw::Decoded::Rgb(frame) => frame.metadata.clone(),
             raw::Decoded::Deferred(frame) => frame.metadata.clone(),
         };
+        let layout = frame.layout();
         let turn = enter_develop(&frame, options, backend, shared, cancel, priority)?;
         let frame = develop_frame(
             turn,
@@ -1615,6 +1619,7 @@ fn develop_at<T>(
             retention,
             start,
             camera,
+            layout,
         })
     })
 }

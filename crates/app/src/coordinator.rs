@@ -38,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_core::{
+    raw::Layout,
     scheduling::{
         self, Boundary, CacheUse, Event as CoreEvent, Retention, SharedResources, Stage, StageKeys,
     },
@@ -182,6 +183,8 @@ pub struct PreviewImage {
     pub view: Arc<ViewImage>,
     pub timings: FrameTimings,
     pub warnings: Vec<String>,
+    /// How the source stores its pixels.
+    pub layout: Layout,
     /// Actual execution, which may differ from the request while a batch
     /// owns the backend.
     pub backend: String,
@@ -712,6 +715,7 @@ struct Prefetch {
 struct Finished {
     view: Arc<ViewImage>,
     warnings: Vec<String>,
+    layout: Layout,
     /// The steps that developed it.
     trace: vkraw_core::trace::Trace,
     backend: String,
@@ -798,6 +802,7 @@ fn run_preview(
         let finished = Finished {
             view: image.view.clone(),
             warnings: image.warnings.clone(),
+            layout: image.layout,
             trace: image.timings.trace.clone(),
             backend: image.backend.clone(),
             live: image.live.clone(),
@@ -834,6 +839,7 @@ fn run_preview(
                 ..FrameTimings::default()
             },
             warnings: finished.warnings.clone(),
+            layout: finished.layout,
             backend: finished.backend.clone(),
             processing: effective.processing.clone(),
             start: Some(Boundary::Developed),
@@ -887,6 +893,7 @@ fn run_preview(
                 view: Arc::new(preview.value),
                 timings: (&preview.timings).into(),
                 warnings: preview.warnings,
+                layout: preview.layout,
                 backend: backend.describe(),
                 processing: effective.processing.clone(),
                 start: preview.start,
@@ -972,6 +979,7 @@ fn develop_neighbour(
     let finished = Finished {
         view: Arc::new(value),
         warnings: preview.warnings,
+        layout: preview.layout,
         trace: preview.timings.trace,
         backend: backend.describe(),
         live: LiveColor::new(preview.camera, &effective.develop).map(Arc::new),
