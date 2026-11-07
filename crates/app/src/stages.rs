@@ -39,7 +39,11 @@ fn white_balance_id(id: &str) -> bool {
 /// Whether a recorded setting only changes the colour matrix a develop ends
 /// with ([`crate::live_color`]).
 pub fn colour_matrix_id(id: &str) -> bool {
-    white_balance_id(id) || matches!(id, "gamut" | "clip-exposure" | "clip-exposure-ev")
+    white_balance_id(id)
+        || matches!(
+            id,
+            "gamut" | "clip-exposure" | "clip-exposure-ev" | "clip-exposure-clips"
+        )
 }
 
 /// The first stage a recorded processing setting feeds, or None for an id
@@ -74,9 +78,13 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
         "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
-        "lowpass" | "sharpen" | "gamut" | "colorspace" | "clip-exposure" | "clip-exposure-ev" => {
-            Stage::Develop
-        }
+        "lowpass"
+        | "sharpen"
+        | "gamut"
+        | "colorspace"
+        | "clip-exposure"
+        | "clip-exposure-ev"
+        | "clip-exposure-clips" => Stage::Develop,
         _ => return None,
     })
 }
@@ -241,6 +249,25 @@ mod tests {
         // revision changes what the sensor stage measures.
         assert_eq!(processing_stage("lateral-ca-solve"), Some(Stage::Sensor));
         assert_eq!(processing_stage("decoder-downscale"), Some(Stage::Decode));
+    }
+
+    #[test]
+    fn clip_exposures_feed_only_the_develop_stage_and_the_live_colour() {
+        use crate::clip_exposure::ClipExposures;
+        assert_eq!(
+            processing_stage("clip-exposure-clips"),
+            Some(Stage::Develop)
+        );
+        assert!(colour_matrix_id("clip-exposure-clips"));
+        let base = resolved(&Settings::default());
+        let mut exposures = ClipExposures::default();
+        exposures.set("/clips/a.braw".into(), -2.);
+        let (a, b) = (
+            stage_keys(&base),
+            stage_keys(&base.clone().with_clip_exposures(&exposures)),
+        );
+        assert_eq!(a.demosaiced, b.demosaiced);
+        assert_ne!(a.developed, b.developed);
     }
 
     #[test]

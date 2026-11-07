@@ -6,6 +6,7 @@
 //! switching back restores them, but they are omitted from [`Effective`] and
 //! never cause validation errors.
 use crate::{
+    clip_exposure::ClipExposures,
     registry::Registries,
     schema::format_list,
     sequence_name::{Naming, Template},
@@ -660,6 +661,17 @@ impl Effective {
     }
     pub fn export_key(&self) -> u64 {
         key(&self.export)
+    }
+    /// These settings with the exposures chosen for individual clips. They
+    /// are part of the processing key, as a develop stage setting, and do
+    /// not apply to CFA exports, which stay sensor-referred.
+    pub fn with_clip_exposures(mut self, exposures: &ClipExposures) -> Self {
+        if self.develop.cfa.is_none() && !exposures.is_empty() {
+            self.develop.clip_exposure_overrides = exposures.develop();
+            self.processing
+                .push(("clip-exposure-clips".into(), exposures.describe()));
+        }
+        self
     }
     /// Scheduler options; the automatic host limit is measured now.
     pub fn schedule(&self, cancellation: Arc<AtomicBool>) -> ScheduleOptions {
@@ -1369,6 +1381,36 @@ mod tests {
                 .iter()
                 .all(|(id, _)| !id.starts_with("clip-exposure"))
         );
+    }
+    #[test]
+    fn clip_exposures_reach_the_develop_options_and_the_processing_key() {
+        use vkraw_core::{color::exposure::ClipExposure, source::FrameSource};
+        let mut exposures = ClipExposures::default();
+        exposures.set("/clips/a.braw".into(), 1.);
+        let plain = resolved(&Settings::default());
+        let with = plain.clone().with_clip_exposures(&exposures);
+        assert_ne!(with.processing_key(), plain.processing_key());
+        let own = FrameSource::clip_frame("/clips/a.braw", 3);
+        let other = FrameSource::clip_frame("/clips/b.braw", 3);
+        assert_eq!(
+            with.develop.for_frame(&own).clip_exposure,
+            ClipExposure::Custom(1.)
+        );
+        assert_eq!(
+            with.develop.for_frame(&other).clip_exposure,
+            ClipExposure::Metadata
+        );
+        // Without overrides nothing changes; a CFA export ignores them.
+        let none = plain.clone().with_clip_exposures(&ClipExposures::default());
+        assert_eq!(none.processing_key(), plain.processing_key());
+        let cfa = Settings {
+            mode: Mode::Cfa,
+            ..Default::default()
+        };
+        let cfa = resolved(&cfa);
+        let with = cfa.clone().with_clip_exposures(&exposures);
+        assert_eq!(with.processing_key(), cfa.processing_key());
+        assert!(with.develop.clip_exposure_overrides.is_empty());
     }
     #[test]
     fn pixel_aspect_is_an_output_setting_that_never_redevelops() {
