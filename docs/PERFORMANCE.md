@@ -286,3 +286,23 @@ hundred megabytes before its parallel copy. A staging buffer the caller keeps
 (a braw_rs API change) would remove most of it. GPU execution here is above
 braw_rs's own figures (140 + 114 ms for a 12K large-block frame), the GPU being
 shared with other work during the run.
+
+### Decoded and developed on the GPU in one go (2026-11-06)
+
+With `--highlight off` a full-size Blackmagic RAW frame is decoded,
+normalized, coloured and rounded to half floats in one GPU submission, and
+only the output comes back ([ARCHITECTURE.md](ARCHITECTURE.md)); before, the
+three f32 planes came back and the colour step ran on the CPU. Decode and
+develop (no encode) of the first 12 frames of the URSA Cine 17K 65 clip
+`A001_02161654_C155.braw` (17520x8040, large-block), one frame at a time, auto
+backend, RTX 3060, release build, two rounds on a machine at load average
+11-17:
+
+| Route | Per frame |
+|---|---:|
+| GPU decode, planes read back, CPU develop | 1769-2013 ms |
+| Deferred: decode and develop on the GPU | 1200-1212 ms |
+
+RHI (the default) still needs the planes on the CPU, so such exports keep
+the readback route until RHI runs on the GPU.
+

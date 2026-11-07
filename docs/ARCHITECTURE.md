@@ -410,6 +410,31 @@ Design choices on the GPU side:
   a device limit, is decoded on the host. The values are the host's bit for
   bit. The planes then develop on the host like any RGB source. Decoder
   downscale levels stay on the host.
+- **Deferred clip frames, decoded and developed on the GPU in one go.** When
+  no host stage reads a frame's RGB (no CFA export, a highlight method that
+  reads no clip levels, no axial CA, lateral CA off or with a known solve:
+  `develop::defers`) and the backend takes such frames
+  (`develops_deferred`), a batch asks the clip for a deferred frame
+  (`source::decode_deferred`, `Clip::deferred`): `Decoded::Deferred
+  (DeferredFrame)` carries a `backend::DecodeJob` (the decoder's input,
+  parameters and normalization levels), the frame's geometry in output
+  orientation, its metadata, and the source and request that decode it on
+  the host. Only full-size Blackmagic RAW frames defer so far. The develop
+  (`develop::develop_deferred`) builds the colour step and the metadata as
+  the host RGB develop does and passes the job to `try_develop_deferred`.
+  On the Vulkan backend (`crates/vulkan/src/decoded.rs`) the decoder's
+  adapter records its decode into the frame's lease (Blackmagic RAW:
+  `record_braw`, shared with the readback route), a kernel normalizes the
+  planes in place, and `read_rgb`'s tail follows: the lateral CA warp with
+  the known solve, the colour epilogue unfused, the orientation and binary16
+  rounding. One submission; only the output is read back. The host
+  normalizes with an f32 division that GPUs do not round correctly, so the
+  output equals the host develop within a few f32 ulps (half output within
+  one binary16 step), not bit for bit. A turned frame with lateral CA, a
+  backend that declines (memory or device limits) or an auto backend's
+  failure decodes the frame on the host from its source and develops it
+  with `develop_rgb`, with exactly that result. Previews keep decoding to
+  pixels; the planner reserves a deferred frame's host route.
 - **Hot-pixel repair stays on the CPU in auto mode.** The next stage (clipping
   analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
   would cost more than it saves. With `--backend gpu` it runs on the device.
