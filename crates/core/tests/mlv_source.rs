@@ -292,6 +292,61 @@ fn clip_frames_run_through_a_batch() {
     assert!(jobs.iter().all(|j| j.output.is_file()));
 }
 
+/// A clip recording its sensor readout (RAWC) gives the stored pixels'
+/// aspect ratio: sensor columns over sensor rows per pixel. A 1x3 readout
+/// (every column, one row in three) is a third; 3x3 binning is square; a
+/// clip without the block records none. The batch declares it in the EXR.
+#[test]
+fn the_sensor_readout_is_the_pixel_aspect_ratio() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file per clip: the clip cache keeps a path it has opened.
+    let aspect = |readout: Option<[u8; 4]>| {
+        let name = readout.map_or("none".into(), |r| format!("{r:?}"));
+        let path = dir.path().join(format!("{name}.MLV"));
+        let mut w = MlvWriter::new(24000, 1001);
+        w.rawi((W, H), (64, 40), 14, (BLACK, WHITE), GEOMETRY)
+            .idnt("Canon EOS 5D Mark III", "1")
+            .wbal(0, [458, 1024, 600]);
+        if let Some(readout) = readout {
+            w.rawc(readout);
+        }
+        w.vidf(0, 0, GEOMETRY, &samples(0), 14);
+        std::fs::write(&path, w.finish()).unwrap();
+        let Decoded::Cfa(raw) =
+            decode(&frame(&path, 0), Normalize::Yes, OrientOptions::default()).unwrap()
+        else {
+            panic!("an MLV frame is a mosaic");
+        };
+        raw.metadata.pixel_aspect
+    };
+    assert_eq!(aspect(Some([1, 0, 1, 2])), Some(1. / 3.));
+    assert_eq!(aspect(Some([3, 0, 1, 2])), Some(1.));
+    assert_eq!(aspect(Some([1, 2, 1, 0])), Some(3.));
+    assert_eq!(aspect(Some([0, 0, 0, 0])), None);
+    assert_eq!(aspect(None), None);
+
+    let output = dir.path().join("readout.exr");
+    let jobs = [Job {
+        input: frame(&dir.path().join("[1, 0, 1, 2].MLV"), 0),
+        output: output.clone(),
+    }];
+    let report = scheduling::run(
+        &jobs,
+        &DevelopOptions::default(),
+        &ExrSettings::default(),
+        &ScheduleOptions::default(),
+        &CpuBackend,
+    )
+    .unwrap();
+    assert!(
+        report.frames[0].result.is_ok(),
+        "{:?}",
+        report.frames[0].result
+    );
+    let meta = exr::meta::MetaData::read_from_file(&output, false).unwrap();
+    assert_eq!(meta.headers[0].shared_attributes.pixel_aspect, 1. / 3.);
+}
+
 /// Real clips, when `VKRAW_MLV_DATASET` names a directory of them: every
 /// clip's first and last frames decode to the clip's size.
 #[test]

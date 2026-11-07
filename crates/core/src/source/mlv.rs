@@ -157,6 +157,18 @@ struct Mlv {
     pattern: CfaPattern,
     active: Rect,
     crop: Rect,
+    /// The pixel aspect ratio of the sensor readout ([`readout_aspect`]).
+    pixel_aspect: Option<f64>,
+}
+/// The pixel aspect ratio of a RAWC sensor readout: the sensor columns over
+/// the sensor rows each stored pixel spans, binned or skipped. Magic
+/// Lantern's 1x3 modes read every column but one row in three, so their
+/// pixels are a third as wide as they are tall. None for an incomplete
+/// block.
+fn readout_aspect(capture: &mlvio::block::RawCapture) -> Option<f64> {
+    let columns = u32::from(capture.binning_x) + u32::from(capture.skipping_x);
+    let rows = u32::from(capture.binning_y) + u32::from(capture.skipping_y);
+    (columns > 0 && rows > 0).then(|| f64::from(columns) / f64::from(rows))
 }
 impl Mlv {
     /// `recorded` is the frame count the headers gave.
@@ -203,6 +215,7 @@ impl Mlv {
             ));
         }
         warnings.extend(clip.warnings().iter().map(|w| format!("{:?}", w.kind)));
+        let pixel_aspect = info.raw_capture.as_ref().and_then(readout_aspect);
         Ok(Self {
             clip,
             warnings,
@@ -210,6 +223,7 @@ impl Mlv {
             pattern,
             active,
             crop,
+            pixel_aspect,
         })
     }
     fn summary(&self) -> ClipSummary {
@@ -228,6 +242,7 @@ impl Mlv {
             make: make.into(),
             model: model.into(),
             warnings: self.warnings.clone(),
+            pixel_aspect: self.pixel_aspect,
             ..Default::default()
         };
         // WBAL records the camera's gains as 1024 over the multiplier.

@@ -92,6 +92,18 @@ impl MlvWriter {
         i32s(&mut p, &[0]); // dynamic_range
         self.block(*b"RAWI", 0, &p)
     }
+    /// RAWC with the readout's horizontal and vertical binning and
+    /// skipping, `[binning_x, skipping_x, binning_y, skipping_y]`.
+    #[allow(dead_code)]
+    pub fn rawc(&mut self, readout: [u8; 4]) -> &mut Self {
+        let mut p = Vec::new();
+        for v in [5568u16, 3708, 100, 0] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&readout);
+        p.extend_from_slice(&[0; 4]); // offsets
+        self.block(*b"RAWC", 0, &p)
+    }
     pub fn idnt(&mut self, name: &str, serial: &str) -> &mut Self {
         let mut p = Vec::new();
         p.extend_from_slice(&fixed::<32>(name));
