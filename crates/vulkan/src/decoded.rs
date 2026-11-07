@@ -1,8 +1,9 @@
 //! Clip frames decoded and developed on the GPU in one submission
 //! ([`vkraw_core::backend::ComputeBackend::try_develop_deferred`]): a
 //! decoder's adapter records its decode into buffers of the frame's lease
-//! (Blackmagic RAW: [`crate::braw`]), the planes are normalized in place as
-//! the host normalizes them, and [`VulkanBackend::read_rgb`]'s tail (lateral
+//! (Blackmagic RAW: [`crate::braw`], normalized in place by a kernel as the
+//! host normalizes them; ProRes RAW at a decoder downscale level:
+//! [`crate::prores_raw`], looked up in a table of the host's values), and [`VulkanBackend::read_rgb`]'s tail (lateral
 //! CA with a known solve, colour, orientation and half rounding) follows, so
 //! only the output is read back.
 //!
@@ -81,7 +82,12 @@ impl Develop<'_> {
     /// [`tail_bytes`] of this develop for planes of `size`, `plane` bytes
     /// each.
     pub(crate) fn tail_bytes(&self, size: Size, plane: u64, limits: &wgpu::Limits) -> Option<u64> {
-        tail_bytes(size, plane, self.half(size, limits), self.correction.is_some())
+        tail_bytes(
+            size,
+            plane,
+            self.half(size, limits),
+            self.correction.is_some(),
+        )
     }
 }
 
@@ -160,9 +166,7 @@ impl VulkanBackend {
                 .collect();
             let mut encoder = self
                 .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some(owner),
-                });
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(owner) });
             self.begin_profiled_encoder(state, &mut encoder);
             let stage = self.profile_stage_started(state, &mut encoder, || owner.into());
             let Recorded {
@@ -284,6 +288,20 @@ impl VulkanBackend {
                 (*black, *white),
                 develop,
                 None,
+                route,
+            ),
+            DecodeJob::ProResRawLevel {
+                packet,
+                scale,
+                table,
+                size,
+                stride,
+            } => self.develop_prores_raw_level(
+                packet,
+                *scale,
+                table,
+                (*size, *stride),
+                develop,
                 route,
             ),
         }

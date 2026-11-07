@@ -1632,10 +1632,7 @@ pub fn develop_deferred(
         let index = source.index.unwrap_or_default();
         warnings.insert(
             decoder_warnings,
-            format!(
-                "{} tiles of frame {index} were incomplete and decode as far as their data goes",
-                developed.skipped_tiles
-            ),
+            frame.job.skipped_warning(index, developed.skipped_tiles),
         );
     }
     let time = start.elapsed();

@@ -891,7 +891,9 @@ impl vkraw_core::backend::ComputeBackend for Deferring {
         _correction: Option<vkraw_core::lateral_ca::Correction>,
         route: &mut vkraw_core::trace::Route,
     ) -> anyhow::Result<Option<vkraw_core::backend::GpuDeveloped>> {
-        let vkraw_core::backend::DecodeJob::Braw { crop, .. } = job;
+        let vkraw_core::backend::DecodeJob::Braw { crop, .. } = job else {
+            panic!("a Blackmagic RAW job");
+        };
         self.jobs.lock().unwrap().push((crop.width, crop.height));
         if !self.develops {
             route.note = Some("declined".into());

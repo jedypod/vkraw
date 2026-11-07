@@ -43,6 +43,8 @@ pub(crate) struct Pipelines {
     decode: GpuPipelines,
     layout: wgpu::BindGroupLayout,
     mosaic: wgpu::ComputePipeline,
+    levels_layout: wgpu::BindGroupLayout,
+    levels: wgpu::ComputePipeline,
 }
 
 /// Every buffer a frame with `header` in a packet of `packet_len` bytes
@@ -238,6 +240,18 @@ impl super::VulkanBackend {
             include_str!("mosaic.wgsl"),
             ["mosaic"],
         );
+        let levels_layout = gpu::layout(
+            &self.device,
+            "levels",
+            &[Read, Read, Write, Write, Write, Uniform],
+        );
+        let [levels] = gpu::pipelines(
+            &self.device,
+            &levels_layout,
+            "levels",
+            include_str!("levels.wgsl"),
+            ["levels"],
+        );
         if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
             anyhow::bail!("ProRes RAW shader initialization failed: {error}");
         }
@@ -245,6 +259,8 @@ impl super::VulkanBackend {
             decode,
             layout,
             mosaic,
+            levels_layout,
+            levels,
         }))
     }
 
@@ -382,5 +398,155 @@ impl super::VulkanBackend {
         readback.unmap();
         frame.profile.host_copy_ms += copying.elapsed().as_secs_f64() * 1000.;
         Plane::new(orientation.output_size(size), samples)
+    }
+
+    /// [`crate::decoded`]'s adapter for ProRes RAW at a decoder downscale
+    /// level: proresraw_rs's reduced decode at `scale`, then one pass that
+    /// looks each code up in `table` into three planes of `size`, as stored,
+    /// then the develop's tail, in one submission. None when the frame does
+    /// not fit the device's limits or the GPU memory limit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn develop_prores_raw_level(
+        &self,
+        packet: &[u8],
+        scale: proresraw_rs::Scale,
+        table: &[f32],
+        (size, stride): (Size, usize),
+        develop: crate::decoded::Develop<'_>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        use wgpu::BufferUsages as U;
+        ensure!(table.len() == 65536, "a table of every 16-bit code");
+        let header =
+            proresraw_rs::parse_header(packet).map_err(|e| gpu_error(GpuError::Format(e)))?;
+        let plane = size.pixels() as u64 * 4;
+        let request = |r: BufferRequest| Request {
+            label: r.label,
+            bytes: r.bytes,
+            usage: r.usage,
+        };
+        let decode = proresraw_rs::gpu::reduced_footprint(&header, packet.len(), scale)
+            .requests()
+            .map(request);
+        let planes = Request {
+            label: "ProRes RAW level plane",
+            bytes: plane,
+            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
+        };
+        let requests: Vec<Request> = decode
+            .into_iter()
+            .chain([
+                Request {
+                    label: "ProRes RAW table",
+                    bytes: 65536 * 4,
+                    usage: U::STORAGE | U::COPY_DST,
+                },
+                planes,
+                planes,
+                planes,
+            ])
+            .collect();
+        let limits = &self.limits;
+        let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        // Stream offsets are addressed in bits with 32-bit arithmetic.
+        let fits = requests.iter().all(|r| r.bytes <= binding)
+            && requests[1].bytes <= u64::from(u32::MAX / 8);
+        let Some(tail) = develop.tail_bytes(size, plane, limits) else {
+            return Ok(None);
+        };
+        let budget = requests
+            .iter()
+            .map(|r| r.bytes)
+            .fold(tail, u64::saturating_add);
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        if !fits || usize::try_from(budget).map_or(true, |bytes| bytes > limit) {
+            return Ok(None);
+        }
+        let pipelines = self.prores_raw_pipelines()?;
+        // The decode's parameters, packet, streams and skipped squares, and
+        // the table.
+        let uploaded = [0, 1, 2, 4, TABLE]
+            .map(|i| requests[i].bytes as usize)
+            .iter()
+            .sum();
+        let developed = self.run_deferred(
+            OWNER,
+            &requests,
+            budget,
+            (size, plane),
+            develop,
+            |state, encoder, buffers| {
+                let b = |i: usize| buffers[i].as_entire_buffer_binding();
+                let info = pipelines
+                    .decode
+                    .record_decode_reduced(
+                        &self.device,
+                        encoder,
+                        packet,
+                        scale,
+                        &DecodeBuffers {
+                            params: b(0),
+                            packet: b(1),
+                            streams: b(2),
+                            coefs: b(3),
+                            skipped: b(4),
+                            samples: b(5),
+                        },
+                    )
+                    .map_err(gpu_error)?;
+                self.queue
+                    .write_buffer(&buffers[TABLE], 0, bytemuck::cast_slice(table));
+                let count = u32::try_from(size.pixels())?;
+                let groups = count.div_ceil(WORKGROUP);
+                let gx = groups.min(self.limits.max_compute_workgroups_per_dimension);
+                let gy = groups.div_ceil(gx);
+                let parameters = self.workspace_upload(
+                    state,
+                    "ProRes RAW level parameters",
+                    bytemuck::cast_slice(&[
+                        u32::try_from(size.width)?,
+                        u32::try_from(size.height)?,
+                        u32::try_from(stride)?,
+                        u32::try_from(proresraw_rs::gpu::reduced_plane_codes(&header, scale))?,
+                        gx * WORKGROUP,
+                        0,
+                        0,
+                        0,
+                    ]),
+                    U::UNIFORM,
+                );
+                let bindings = gpu::group(
+                    self,
+                    state,
+                    &pipelines.levels_layout,
+                    "ProRes RAW levels",
+                    &[
+                        &buffers[5],
+                        &buffers[TABLE],
+                        &buffers[TABLE + 1],
+                        &buffers[TABLE + 2],
+                        &buffers[TABLE + 3],
+                        &parameters,
+                    ],
+                );
+                gpu::dispatch(
+                    encoder,
+                    "ProRes RAW levels",
+                    &pipelines.levels,
+                    &bindings,
+                    &[],
+                    [gx, gy],
+                );
+                Ok(crate::decoded::Recorded {
+                    planes: [TABLE + 1, TABLE + 2, TABLE + 3],
+                    uploaded,
+                    skipped_tiles: info.skipped_tiles.len(),
+                })
+            },
+            route,
+        )?;
+        Ok(Some(developed))
     }
 }

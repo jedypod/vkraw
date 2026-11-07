@@ -2,14 +2,14 @@
 //! video track is `aprn` or `aprh`. The recorder stores white-balanced
 //! sensel values; each frame's header carries the levels, the pattern, a
 //! camera-to-XYZ (D65) matrix and a rendering gain.
-use super::{Clip, ClipSummary, Format, Layouts, Levels, read_at};
+use super::{Clip, ClipSummary, Format, FrameSource, Layouts, Levels, read_at};
 use crate::{
-    backend::{ComputeBackend, MosaicJob, Route},
+    backend::{ComputeBackend, DecodeJob, MosaicJob, Route},
     color::matrix::inverse,
     image::{BayerPattern, Orientation, Rect, Size},
     raw::{
-        BlackPattern, CameraMetadata, DecodeRequest, Decoded, Level, Normalization, Normalize,
-        RawFrame, RgbFrame, RgbSensor, Samples, Sensor, ShotInfo, White,
+        BlackPattern, CameraMetadata, DecodeRequest, Decoded, DeferredFrame, Level, Normalization,
+        Normalize, RawFrame, RgbFrame, RgbSensor, Samples, Sensor, ShotInfo, White,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -65,6 +65,14 @@ fn open(path: &Path) -> Result<Arc<dyn Clip>> {
         levels,
         summary,
     }))
+}
+/// The reduced decode of `level`.
+fn scale(level: Level) -> Scale {
+    match level {
+        Level::One => Scale::Half,
+        Level::Two => Scale::Quarter,
+        Level::Three => Scale::Eighth,
+    }
 }
 /// Sensels per pixel along each axis of the decode at `level`: 2, 4 or 8.
 fn factor(level: Level) -> usize {
@@ -243,16 +251,26 @@ impl ProResRaw {
         (level, size): (Level, Size),
         (recorded, applied): (Orientation, Orientation),
     ) -> Result<RgbFrame> {
-        let scale = match level {
-            Level::One => Scale::Half,
-            Level::Two => Scale::Quarter,
-            Level::Three => Scale::Eighth,
-        };
-        let frame = decode_frame_reduced(packet, scale)?;
+        let frame = decode_frame_reduced(packet, scale(level))?;
         let mut metadata = self.frame_metadata(index, &frame.header, frame.skipped_tiles.len())?;
         metadata
             .exif
             .insert("decoder-downscale".into(), level.number().to_string());
+        self.level_sensor(&frame.header, (level, size))?.frame(
+            &frame.samples,
+            Normalize::Yes,
+            recorded,
+            applied,
+            metadata,
+        )
+    }
+    /// The geometry and levels of frame `header`'s RGB at `level`, of
+    /// `size`.
+    fn level_sensor(
+        &self,
+        header: &FrameHeader,
+        (level, size): (Level, Size),
+    ) -> Result<RgbSensor> {
         let f = factor(level);
         let (x, y) = (self.crop.x / f, self.crop.y / f);
         let crop = Rect {
@@ -266,21 +284,20 @@ impl ProResRaw {
             "the recommended crop leaves no picture at level {}",
             level.number()
         );
-        RgbSensor {
+        Ok(RgbSensor {
             size,
             // Rows include the padding of the last tiles.
-            stride: frame.stride(),
+            stride: header.coded_width() / f,
             crop,
             active: Rect::full(size),
             black: f32::from(BLACK_LEVEL),
-            white: f32::from(frame.header.white_level),
+            white: f32::from(header.white_level),
             clipping: Some([1.; 3]),
             demosaic: format!(
                 "proresraw_rs decoder downscale level {} (1 pixel per {f}×{f} sensels)",
                 level.number()
             ),
-        }
-        .frame(&frame.samples, Normalize::Yes, recorded, applied, metadata)
+        })
     }
     /// The metadata of frame `index`, whose decode read `header` and
     /// skipped `skipped` invalid tiles, after checking the frame matches
@@ -392,6 +409,65 @@ impl Clip for ProResRaw {
                 )
                 .map(Decoded::Cfa),
         }
+    }
+    /// A frame at a decoder downscale level, normalized; full size is the
+    /// mosaic, which the develop needs on the host.
+    fn deferred(
+        &self,
+        index: u32,
+        source: &FrameSource,
+        request: DecodeRequest,
+    ) -> Result<Option<DeferredFrame>> {
+        let Samples::Downscaled(l) = request.samples else {
+            return Ok(None);
+        };
+        let Some((level, size)) = self.levels.resolve(l) else {
+            return Ok(None);
+        };
+        if request.normalize != Normalize::Yes {
+            return Ok(None);
+        }
+        let sample = self.sample(index)?;
+        let mut packet = vec![0u8; sample.size as usize];
+        read_at(&self.file, sample.offset, &mut packet)?;
+        let header = parse_header(&packet)?;
+        let mut metadata = self.frame_metadata(index, &header, 0)?;
+        metadata
+            .exif
+            .insert("decoder-downscale".into(), level.number().to_string());
+        let sensor = self.level_sensor(&header, (level, size))?;
+        let recorded = Orientation(self.track.orientation.exif());
+        let applied = request.orient.resolve(recorded);
+        let (crop, active_area) = sensor.geometry(applied)?;
+        let scale_by = sensor.white - sensor.black;
+        ensure!(scale_by > 0., "invalid normalization scale");
+        let table: Vec<f32> = header
+            .curve
+            .lut()
+            .iter()
+            .map(|&v| (f32::from(v) - sensor.black) / scale_by)
+            .collect();
+        Ok(Some(DeferredFrame {
+            job: DecodeJob::ProResRawLevel {
+                packet: packet.into(),
+                scale: scale(level),
+                table: table.into(),
+                size,
+                stride: sensor.stride,
+            },
+            source: source.clone(),
+            request,
+            size,
+            crop,
+            active_area,
+            source_orientation: recorded,
+            applied_orientation: applied,
+            white_level: sensor.white,
+            clipping: sensor.clipping,
+            demosaic: sensor.demosaic,
+            metadata,
+            trace: Default::default(),
+        }))
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
         let header = frame_header(&self.file, self.sample(index)?)?;

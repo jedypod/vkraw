@@ -182,9 +182,99 @@ fn gpu_decoded_frames_develop_as_host_decoded_ones() {
                     .map(|g| g.claimed)
                     .sum()
             };
-            assert_eq!(claimed(&a) > 0, what != "hot pixels", "{what} {sample_type:?}");
+            assert_eq!(
+                claimed(&a) > 0,
+                what != "hot pixels",
+                "{what} {sample_type:?}"
+            );
             assert_eq!(claimed(&b), 0, "{what}");
             assert_eq!(a.crop, b.crop, "{what}");
+        }
+    }
+}
+
+/// A frame at each decoder downscale level, deferred to the develop and
+/// decoded and developed on the GPU in one go, equals the CPU's decode and
+/// develop of the same level: its geometry and metadata, and its output
+/// bit for bit (the table holds the host's values and the colour runs
+/// unfused), in every orientation, f32 and half.
+#[test]
+fn deferred_levels_develop_as_on_the_cpu() {
+    use vkraw_core::raw::Level;
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let options = DevelopOptions {
+        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        ..Default::default()
+    };
+    for exif in [1u8, 3, 6, 8] {
+        let path = dir.path().join(format!("A{exif}.mov"));
+        let spec = Spec {
+            width: 256,
+            height: 128,
+            crop: proresraw_rs::Crop {
+                left: 16,
+                right: 8,
+                top: 8,
+                bottom: 4,
+            },
+            ..spec()
+        };
+        write_clip(&path, &spec, 1, (25, 1));
+        set_display_matrix(&path, display_matrix(exif));
+        let source = FrameSource::clip_frame(&path, 0);
+        for level in Level::ALL {
+            let options = DevelopOptions {
+                samples: Samples::Downscaled(level),
+                ..options.clone()
+            };
+            let request = DecodeRequest::for_options(&options);
+            let Decoded::Rgb(host) = source::decode(&source, request).unwrap() else {
+                panic!("a level is RGB");
+            };
+            for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+                let what = format!("level {} turned {exif} {sample_type:?}", level.number());
+                let mut route = Route::default();
+                let Decoded::Deferred(deferred) =
+                    source::decode_deferred(&source, request, &gpu, &mut route).unwrap()
+                else {
+                    panic!("{what}: a level defers");
+                };
+                assert_eq!(deferred.oriented_size(), host.rgb.size(), "{what}");
+                assert_eq!(deferred.crop, host.crop, "{what}");
+                assert_eq!(deferred.active_area, host.active_area, "{what}");
+                assert_eq!(deferred.clipping, host.clipping, "{what}");
+                assert_eq!(deferred.demosaic, host.demosaic, "{what}");
+                assert_eq!(deferred.metadata.exif, host.metadata.exif, "{what}");
+                let developed =
+                    develop::develop_deferred(deferred, &options, &gpu, sample_type).unwrap();
+                let mut cpu = develop::develop_rgb(host.clone(), &options, &CpuBackend).unwrap();
+                if sample_type == ExrSampleType::Half
+                    && let DevelopedPixels::Rgb(rgb) = &cpu.pixels
+                {
+                    cpu.pixels =
+                        DevelopedPixels::RgbHalf(vkraw_core::image::HalfRgbImage::from_rgb(rgb));
+                }
+                let bits = |p: &DevelopedPixels| -> Vec<u32> {
+                    match p {
+                        DevelopedPixels::Rgb(rgb) => rgb
+                            .planes()
+                            .iter()
+                            .flat_map(|p| p.data().iter().map(|v| v.to_bits()))
+                            .collect(),
+                        DevelopedPixels::RgbHalf(half) => half
+                            .planes()
+                            .iter()
+                            .flat_map(|p| p.iter().map(|&v| u32::from(v)))
+                            .collect(),
+                        _ => panic!("RGB output"),
+                    }
+                };
+                assert_eq!(bits(&developed.pixels), bits(&cpu.pixels), "{what}");
+                assert_eq!(developed.crop, cpu.crop, "{what}");
+                let step = developed.trace.step("decode and develop").unwrap();
+                assert_eq!(step.ran, Ran::Gpu, "{what}");
+            }
         }
     }
 }

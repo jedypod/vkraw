@@ -242,6 +242,38 @@ pub enum DecodeJob {
         black: f32,
         white: f32,
     },
+    /// A ProRes RAW frame at a decoder downscale level: `packet` decoded at
+    /// `scale` to red, green and blue code values, each looked up in
+    /// `table` (the header curve and the normalization, 65536 entries),
+    /// planes of `size` read from rows of `stride` pixels.
+    ProResRawLevel {
+        packet: std::sync::Arc<[u8]>,
+        scale: proresraw_rs::Scale,
+        table: std::sync::Arc<[f32]>,
+        size: Size,
+        stride: usize,
+    },
+}
+impl DecodeJob {
+    /// Bytes of the job's input, held until the develop.
+    pub fn input_bytes(&self) -> usize {
+        match self {
+            Self::Braw { sample, .. } => sample.len(),
+            Self::ProResRawLevel { packet, table, .. } => packet.len() + table.len() * 4,
+        }
+    }
+    /// The warning about `skipped` tiles of frame `index` the decode could
+    /// not decode, in the decoder's words as its host decode warns.
+    pub fn skipped_warning(&self, index: u32, skipped: usize) -> String {
+        match self {
+            Self::Braw { .. } => format!(
+                "{skipped} tiles of frame {index} were incomplete and decode as far as their data goes"
+            ),
+            Self::ProResRawLevel { .. } => {
+                format!("{skipped} tiles of frame {index} were invalid and decode as black")
+            }
+        }
+    }
 }
 
 /// A clip frame's mosaic decode, which a backend may run on its GPU
