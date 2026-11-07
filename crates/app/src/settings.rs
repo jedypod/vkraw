@@ -1111,6 +1111,7 @@ impl Settings {
                         profile,
                         rate,
                         tags,
+                        pixel_aspect: self.pixel_aspect(),
                     },
                     colorspace,
                     lut: p.lut.clone(),
@@ -1138,13 +1139,14 @@ impl Settings {
                 export.push(("dwa-level".into(), self.dwa_level.to_string()));
             }
             export.push(("sample-type".into(), sample_type.name().into()));
-            export.push(("pixel-aspect".into(), self.pixel_aspect.id().into()));
-            if self.pixel_aspect == PixelAspectMode::Custom {
-                export.push((
-                    "pixel-aspect-ratio".into(),
-                    self.pixel_aspect_ratio.to_string(),
-                ));
-            }
+        }
+        // Both formats record it: EXR as `pixelAspectRatio`, ProRes as `pasp`.
+        export.push(("pixel-aspect".into(), self.pixel_aspect.id().into()));
+        if self.pixel_aspect == PixelAspectMode::Custom {
+            export.push((
+                "pixel-aspect-ratio".into(),
+                self.pixel_aspect_ratio.to_string(),
+            ));
         }
         // The viewer applies a custom ratio for every format.
         if self.pixel_aspect == PixelAspectMode::Custom
@@ -1311,7 +1313,14 @@ mod tests {
         assert_eq!(s.inactive("pixel-aspect"), None);
         assert!(s.resolve(&Registries::BUILTIN).is_err());
         s.pixel_aspect_ratio = 1.5;
-        assert_eq!(resolved(&s).exr.pixel_aspect, PixelAspect::Custom(1.5));
+        let prores = resolved(&s);
+        assert_eq!(prores.exr.pixel_aspect, PixelAspect::Custom(1.5));
+        // Movies write it as `pasp`, so it reaches their settings and key.
+        let movie = prores.movie.as_ref().unwrap().settings;
+        assert_eq!(movie.pixel_aspect, PixelAspect::Custom(1.5));
+        s.pixel_aspect_ratio = 2.;
+        assert_ne!(resolved(&s).export_key(), prores.export_key());
+        assert_eq!(resolved(&s).processing_key(), prores.processing_key());
     }
     #[test]
     fn ignoring_orientation_reaches_develop_and_changes_the_processing_key() {

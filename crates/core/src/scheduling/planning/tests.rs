@@ -1052,6 +1052,7 @@ fn decoder_downscaled_clips_are_planned_as_the_rgb_they_deliver() {
         height: spec.height,
         rate: FrameRate::new(25, 1).unwrap(),
         color: ColorTags::UNSPECIFIED,
+        pixel_aspect: (1, 1),
     };
     let mut writer = mov::MovWriter::create(&path, format, 1, true).unwrap();
     writer

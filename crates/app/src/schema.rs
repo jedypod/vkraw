@@ -1234,7 +1234,7 @@ static FIELDS: &[Field] = &[
         id: "pixel-aspect",
         label: "Pixel aspect ratio",
         group: Group::Output,
-        help: "The width over the height of a stored pixel, 2 for a 2x anamorphic lens. Pixels are never resampled: the viewer shows them stretched and EXRs record the ratio (pixelAspectRatio). Auto takes the ratio the source records (Blackmagic RAW anamorphic squeeze, DNG DefaultScale, MLV sensor readout), 1 when it records none. ProRes movies do not carry it.",
+        help: "The width over the height of a stored pixel, 2 for a 2x anamorphic lens. Pixels are never resampled: the viewer shows them stretched and EXRs (pixelAspectRatio) and ProRes movies (pasp) record the ratio. Auto takes the ratio the source records (Blackmagic RAW anamorphic squeeze, DNG DefaultScale, MLV sensor readout), 1 when it records none.",
         kind: |_| {
             Kind::Choice(vec![
                 choice(

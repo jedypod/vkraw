@@ -90,11 +90,14 @@ impl Profile {
 }
 
 /// How frames of one movie are coded and tagged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub profile: Profile,
     pub rate: FrameRate,
     pub tags: ColorTags,
+    /// The movie's pixel aspect ratio, resolved against the first frame's
+    /// recorded ratio and orientation and written as its `pasp`.
+    pub pixel_aspect: crate::image::PixelAspect,
 }
 
 /// Scene-linear RGB, already in the colorspace's gamut, to RGB code values.
@@ -365,6 +368,7 @@ mod tests {
 
     fn settings(profile: Profile) -> Settings {
         Settings {
+            pixel_aspect: crate::image::PixelAspect::Auto,
             profile,
             rate: FrameRate::new(24, 1).unwrap(),
             tags: ColorTags {

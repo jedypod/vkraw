@@ -333,6 +333,7 @@ fn invalid_tiles_are_reported_on_the_frame() {
         height: spec.height,
         rate: vkraw_core::prores::FrameRate::new(25, 1).unwrap(),
         color: vkraw_core::prores::ColorTags::UNSPECIFIED,
+        pixel_aspect: (1, 1),
     };
     let mut writer = vkraw_core::prores::mov::MovWriter::create(&path, format, 1, true).unwrap();
     writer.write(0, &packets[0]).unwrap();

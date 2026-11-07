@@ -71,6 +71,7 @@ pub fn write_movie(path: &Path, samples: &[Vec<u8>], fps: (u32, u32), metadata: 
         height,
         rate: FrameRate::new(fps.0, fps.1).unwrap(),
         color: ColorTags::UNSPECIFIED,
+        pixel_aspect: (1, 1),
     };
     let mut writer = MovWriter::create(path, format, samples.len(), true).unwrap();
     for index in (0..samples.len()).rev() {

@@ -22,6 +22,9 @@ pub struct VideoFormat {
     pub height: u16,
     pub rate: FrameRate,
     pub color: ColorTags,
+    /// Horizontal and vertical spacing of a pixel (`pasp`): 1:1 for square
+    /// pixels, 2:1 for a 2× anamorphic squeeze.
+    pub pixel_aspect: (u32, u32),
 }
 
 /// Where a frame's bytes are in the file.
@@ -254,7 +257,9 @@ fn sample_table(out: &mut Vec<u8>, format: &VideoFormat, samples: &[Sample]) {
                 });
                 // Progressive.
                 atom(d, b"fiel", |f| f.extend([1, 0]));
-                atom(d, b"pasp", |p| u32s(p, &[1, 1]));
+                atom(d, b"pasp", |p| {
+                    u32s(p, &[format.pixel_aspect.0, format.pixel_aspect.1])
+                });
             });
         });
         full_atom(stbl, b"stts", 0, |a| {
@@ -295,6 +300,7 @@ mod tests {
                 transfer: 1,
                 matrix: 1,
             },
+            pixel_aspect: (2, 1),
         }
     }
     /// Child atoms of `data` as (kind, body).
@@ -342,6 +348,7 @@ mod tests {
             height: 32,
             rate: FrameRate::new(24000, 1001).unwrap(),
             color: ColorTags::UNSPECIFIED,
+            pixel_aspect: (1, 1),
         };
         let frames: [&[u8]; 3] = [b"first frame", b"second", b"the third frame!"];
         let mut writer = MovWriter::create(&path, format, 3, false).unwrap();
@@ -414,6 +421,8 @@ mod tests {
         let extensions = atoms(&entry[0].1[78..]);
         assert_eq!(extensions[0].0, *b"colr");
         assert_eq!(extensions[0].1, b"nclc\0\x01\0\x01\0\x01");
+        let pasp = extensions.iter().find(|(kind, _)| kind == b"pasp").unwrap();
+        assert_eq!(words(pasp.1), [2, 1]);
     }
     #[test]
     fn ffprobe_reads_the_movie() {
@@ -425,7 +434,7 @@ mod tests {
         let path = movie_in_order(dir.path(), &[1, 0, 2]);
         let output = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-            .arg("stream=codec_tag_string,width,height,r_frame_rate,nb_frames,color_primaries,color_transfer,color_space:packet=pts,size")
+            .arg("stream=codec_tag_string,width,height,sample_aspect_ratio,r_frame_rate,nb_frames,color_primaries,color_transfer,color_space:packet=pts,size")
             .args(["-of", "compact"])
             .arg(&path)
             .output()
@@ -440,6 +449,7 @@ mod tests {
             "codec_tag_string=apch",
             "width=64",
             "height=32",
+            "sample_aspect_ratio=2:1",
             "r_frame_rate=24000/1001",
             "nb_frames=3",
             "color_space=bt709",

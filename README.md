@@ -309,8 +309,11 @@ sensor as the camera held it: a frame turned a quarter by its recorded
 orientation gets the reciprocal (0.5 for a 2x squeeze shot in portrait), and
 `--ignore-orientation` keeps the ratio as recorded. The written ratio is kept
 as `pixel-aspect` metadata, with `pixel-aspect-mode` (auto or custom) and the
-source's own `source-pixel-aspect` when it records one. ProRes movies are
-written without a pixel aspect ratio.
+source's own `source-pixel-aspect` when it records one. ProRes movies carry
+the ratio as the sample description's `pasp` atom (horizontal:vertical
+spacing, the nearest fraction with a denominator of at most 1000: 2 → 2:1,
+1.33 → 133:100), which QuickTime, Resolve and ffmpeg read as the sample
+aspect ratio.
 
 `-o`/`--output` accepts a file or directory; omitted output uses the current
 directory. Existing directories, trailing separators and new extensionless

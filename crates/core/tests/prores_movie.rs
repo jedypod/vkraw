@@ -1,4 +1,5 @@
-//! A sequence with a gap and an undecodable member becomes one movie with black frames.
+//! A sequence with a gap and an undecodable member becomes one movie with black frames
+//! and the pixel aspect ratio it was given.
 #[path = "../../../tests/support/dng.rs"]
 #[allow(dead_code)]
 mod dng;
@@ -7,6 +8,7 @@ use vkraw_core::{
     backend::CpuBackend,
     color::curve::{Curve, CurveTable},
     develop::DevelopOptions,
+    image::PixelAspect,
     prores::{
         ColorTags, FrameRate,
         encode::{Profile, Settings, Transform},
@@ -24,6 +26,7 @@ fn settings() -> Settings {
             transfer: 2,
             matrix: 1,
         },
+        pixel_aspect: PixelAspect::Custom(1.5),
     }
 }
 fn transform() -> Transform {
@@ -100,7 +103,7 @@ fn gaps_and_failures_become_black_frames() {
     }
     let probe = Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
-        .arg("stream=codec_name,codec_tag_string,r_frame_rate,nb_frames:packet=size")
+        .arg("stream=codec_name,codec_tag_string,sample_aspect_ratio,r_frame_rate,nb_frames:packet=size")
         .args(["-of", "compact"])
         .arg(&output)
         .output()
@@ -109,6 +112,9 @@ fn gaps_and_failures_become_black_frames() {
     for expected in [
         "codec_name=prores",
         "codec_tag_string=apch",
+        // The custom 1.5 written as `pasp`, reciprocal because the
+        // fixtures record a quarter turn (EXIF 6), as EXRs do.
+        "sample_aspect_ratio=2:3",
         "r_frame_rate=25/1",
         "nb_frames=5",
     ] {

@@ -30,6 +30,7 @@ pub fn write_movie(
         height: spec.height,
         rate: FrameRate::new(fps.0, fps.1).unwrap(),
         color: ColorTags::UNSPECIFIED,
+        pixel_aspect: (1, 1),
     };
     let mut writer = MovWriter::create(path, format, frames, true).unwrap();
     let mut rng = Rng::new(7);
