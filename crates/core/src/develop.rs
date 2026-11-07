@@ -4,6 +4,7 @@ use crate::{
     backend::{ComputeBackend, CpuBackend, Developed},
     color::{
         camera::{self, WhiteBalance},
+        exposure::{ClipExposure, scale_output},
         gamut::Gamut,
         matrix::{IDENTITY, Matrix},
     },
@@ -134,6 +135,9 @@ pub struct DevelopOptions {
     pub algorithm: crate::backend::Algorithm,
     pub demosaic_transfer: &'static dyn DemosaicTransfer,
     pub white_balance: WhiteBalance,
+    /// The clip's exposure, applied in linear light just before the output
+    /// gamut conversion. CFA exports stay sensor-referred.
+    pub clip_exposure: ClipExposure,
     /// Highlight method and its settings.
     pub highlight: highlight::Method,
     pub gamut: Option<Gamut>,
@@ -266,6 +270,7 @@ impl Default for DevelopOptions {
             algorithm: algorithms::default_bayer(),
             demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
+            clip_exposure: ClipExposure::Off,
             highlight: std::sync::Arc::new(highlight::RHI),
             gamut: None,
             crop: CropMode::ActiveArea,
@@ -870,7 +875,8 @@ pub(crate) fn develop_reconstructed(
         options.gamut.as_ref(),
     )?;
     let gains = color.gains;
-    let matrix = color.camera_to_output;
+    let exposure = options.clip_exposure.stops(frame.metadata.exposure_ev);
+    let matrix = scale_output(color.camera_to_output, exposure);
     let bayer_highlights = cfa_highlights.is_some();
     let mut trace = std::mem::take(&mut frame.trace);
     let start = Instant::now();
@@ -1109,6 +1115,7 @@ pub(crate) fn develop_reconstructed(
     } else {
         options.highlight.name().into()
     };
+    clip_exposure_metadata(&mut metadata, options, exposure);
     hot_pixel_metadata(&mut metadata, options, kind);
     lateral_ca_metadata(
         &mut metadata,
@@ -1864,7 +1871,10 @@ fn develop_on_host(
 /// gives it.
 struct RgbColor {
     gains: [f32; 3],
+    /// Includes the clip exposure's gain.
     matrix: Matrix,
+    /// The clip exposure applied in stops; None for a CFA export's RGB.
+    exposure: Option<f64>,
     native: Option<Gamut>,
     output_gamut: Option<Gamut>,
     white_balance: String,
@@ -1898,6 +1908,7 @@ fn rgb_color(
             RgbColor {
                 gains: color.gains,
                 matrix: color.matrix,
+                exposure: None,
                 native: color.native,
                 output_gamut: color.output_gamut,
                 white_balance: if color.balanced {
@@ -1922,9 +1933,11 @@ fn rgb_color(
                 &options.white_balance,
                 options.gamut.as_ref(),
             )?;
+            let exposure = options.clip_exposure.stops(metadata.exposure_ev);
             RgbColor {
                 gains: color.gains,
-                matrix: color.camera_to_output,
+                matrix: scale_output(color.camera_to_output, exposure),
+                exposure: Some(exposure),
                 native: color.camera_gamut.clone(),
                 output_gamut: options.gamut.clone().or(color.camera_gamut),
                 white_balance: format!("{:?}", options.white_balance),
@@ -2046,6 +2059,9 @@ fn rgb_metadata(
         metadata.insert("bayer".into(), format!("{} (applied to RGB)", cfa.name()));
     }
     output_gamut_metadata(&mut metadata, color.output_gamut.as_ref());
+    if let Some(exposure) = color.exposure {
+        clip_exposure_metadata(&mut metadata, options, exposure);
+    }
     metadata
 }
 
@@ -2351,6 +2367,14 @@ impl Common {
             metadata.insert(key.into(), value);
         }
     }
+}
+/// What the clip exposure applied, in stops, and where it came from.
+fn clip_exposure_metadata(metadata: &mut Metadata, options: &DevelopOptions, stops: f64) {
+    metadata.insert("clip-exposure-ev".into(), stops.to_string());
+    metadata.insert(
+        "clip-exposure-source".into(),
+        options.clip_exposure.source().into(),
+    );
 }
 fn output_gamut_metadata(metadata: &mut Metadata, gamut: Option<&Gamut>) {
     if let Some(gamut) = gamut {
