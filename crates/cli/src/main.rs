@@ -1107,7 +1107,6 @@ fn solve(cli: &Cli) -> Result<()> {
             normalize: vkraw_core::raw::Normalize::Yes,
             orient: options.orient,
             samples: vkraw_core::raw::Samples::Mosaic,
-            resident: false,
         };
         let decoded = vkraw_core::source::decode(&source, request)
             .with_context(|| format!("decode {}", path.display()))?;
@@ -1461,7 +1460,7 @@ mod tests {
         assert_eq!(samples(&[]), vkraw_core::raw::Samples::Mosaic);
         assert_eq!(
             samples(&["--decoder-demosaic", "full"]),
-            vkraw_core::raw::Samples::DecoderRgb
+            vkraw_core::raw::Samples::Mosaic
         );
         assert_eq!(
             samples(&["--decoder-demosaic", "quarter"]),

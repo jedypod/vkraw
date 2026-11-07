@@ -949,17 +949,12 @@ enum Prepared {
     /// A cached frame's interpolation, before the post-filter.
     Demosaiced(develop::Reconstructed, RgbImage<Interpolation>),
     Rgb(develop::PreparedRgb),
-    /// A ProRes RAW packet: its clip levels are the decoder's, and nothing
-    /// that reads them runs.
-    Packet,
 }
 impl Prepared {
     fn time(&self) -> Duration {
         match self {
             Self::Cfa(h) => h.time(),
-            Self::Solved(_) | Self::Reconstructed(_) | Self::Demosaiced(..) | Self::Packet => {
-                Duration::ZERO
-            }
+            Self::Solved(_) | Self::Reconstructed(_) | Self::Demosaiced(..) => Duration::ZERO,
             Self::Rgb(h) => h.time(),
         }
     }
@@ -1068,11 +1063,7 @@ fn decode_frame(
             (hit.frame, hit.resume)
         }
         None => {
-            // Previews keep the frames they pass, as pixels.
-            let request = match cache {
-                None => raw::DecodeRequest::for_develop(options, backend),
-                Some(_) => raw::DecodeRequest::for_options(options),
-            };
+            let request = raw::DecodeRequest::for_options(options);
             let mut route = crate::trace::Route::timed(options.gpu_timing);
             let mut frame =
                 pool.install(|| source::decode_on(input, request, backend, &mut route))?;
@@ -1134,11 +1125,6 @@ fn decode_frame(
                 plan.after_decode_rgb(frame, highlights.clipping, lease.share.total(), backend)?;
             (Prepared::Rgb(highlights), resources)
         }
-        raw::Decoded::Packet(frame) => {
-            let resources =
-                plan.after_decode_packet(frame.oriented_size(), lease.share.total(), backend)?;
-            (Prepared::Packet, resources)
-        }
     };
     // Reservation waits are queueing, not RAW decode work.
     let decode_time = start.elapsed() - highlights.time();
@@ -1178,11 +1164,6 @@ fn enter_develop<'a>(
             let options = options.for_cfa(frame.mosaic.pattern.kind())?;
             backend.develop_lanes(frame.mosaic.size(), options.algorithm.as_ref())
         }
-        raw::Decoded::Packet(frame) => backend.prores_raw_resident_lanes(
-            &frame.header,
-            frame.packet.len(),
-            options.lateral_ca_rgb_source().is_some(),
-        ),
         _ => 1,
     };
     Ok((shared.enter_develop(priority, cancel, lanes)?, lanes))
@@ -1218,7 +1199,7 @@ fn develop_frame(
     // The transfer of the algorithm this frame's CFA runs.
     let transfer = match &frame {
         raw::Decoded::Cfa(frame) => options.for_cfa(frame.mosaic.pattern.kind())?.transfer(),
-        raw::Decoded::Rgb(_) | raw::Decoded::Packet(_) => options.transfer(),
+        raw::Decoded::Rgb(_) => options.transfer(),
     };
     let limited = MemoryLimitedBackend {
         inner: backend,
@@ -1259,9 +1240,6 @@ fn develop_frame(
         ),
         (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
             develop::develop_rgb_prepared(frame, options, &limited, highlights)
-        }
-        (raw::Decoded::Packet(frame), Prepared::Packet) => {
-            develop::develop_packet(frame, options, &limited, resources.settings.sample_type)
         }
         _ => unreachable!("highlights prepared for the decoded layout"),
     });
@@ -1322,7 +1300,7 @@ fn develop_resumed(
                 sample_type,
             );
         }
-        Prepared::Rgb(_) | Prepared::Packet => {
+        Prepared::Rgb(_) => {
             unreachable!("an RGB frame's highlights prepared for a mosaic")
         }
     };
@@ -1572,14 +1550,13 @@ fn develop_at<T>(
         } = decoded;
         let mut warnings: Vec<_> = match &frame {
             raw::Decoded::Cfa(cfa) => options.algorithm_fallback(cfa.mosaic.pattern.kind()),
-            raw::Decoded::Rgb(_) | raw::Decoded::Packet(_) => None,
+            raw::Decoded::Rgb(_) => None,
         }
         .into_iter()
         .collect();
         let camera = match &frame {
             raw::Decoded::Cfa(frame) => frame.metadata.clone(),
             raw::Decoded::Rgb(frame) => frame.metadata.clone(),
-            raw::Decoded::Packet(frame) => frame.metadata.clone(),
         };
         let turn = enter_develop(&frame, options, backend, shared, cancel, priority)?;
         let frame = develop_frame(

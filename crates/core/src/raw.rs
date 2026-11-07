@@ -63,7 +63,8 @@ pub struct RawFrame {
     pub trace: crate::trace::Trace,
 }
 /// A source stored already demosaiced (Canon sRAW/mRAW and LinearRaw DNG),
-/// or a clip whose decoder demosaics: one linear camera-RGB triple per pixel.
+/// or a clip decoded to RGB (Blackmagic RAW, or a decoder downscale level):
+/// one linear camera-RGB triple per pixel.
 /// Like [`RawFrame`], already in output orientation.
 #[derive(Clone)]
 pub struct RgbFrame {
@@ -83,61 +84,22 @@ pub struct RgbFrame {
     /// The steps run on the frame so far, reported with the developed frame.
     pub trace: crate::trace::Trace,
 }
-/// A ProRes RAW frame whose decoder demosaic the develop may run on a GPU,
-/// planes and all ([`crate::backend::ComputeBackend::develops_prores_raw_resident`]):
-/// what [`RgbFrame`] knows about the frame without its pixels, and the
-/// packet to decode them from. [`Self::materialize`] decodes it into the
-/// [`RgbFrame`] the clip would have delivered.
-#[derive(Clone)]
-pub struct PacketFrame {
-    pub packet: Vec<u8>,
-    /// The packet's header, checked against the clip.
-    pub header: proresraw_rs::FrameHeader,
-    pub index: u32,
-    /// The planes' size, before orientation.
-    pub size: Size,
-    /// The camera default crop before orientation, for [`Self::materialize`].
-    pub(crate) sensor_crop: Rect,
-    /// As [`RgbFrame`]'s: in output orientation.
-    pub crop: Rect,
-    pub active_area: Rect,
-    pub source_orientation: Orientation,
-    pub applied_orientation: Orientation,
-    pub white_level: f32,
-    /// The decoder's clip levels, in normalized units.
-    pub clipping: [f32; 3],
-    /// Where the RGB comes from, as [`RgbFrame::demosaic`] of a host decode.
-    pub demosaic: String,
-    /// The frame's metadata, without the warning for tiles the decode
-    /// skips, which only the decode finds.
-    pub metadata: CameraMetadata,
-    pub trace: crate::trace::Trace,
-}
-impl PacketFrame {
-    /// The size of the frame in output orientation.
-    pub fn oriented_size(&self) -> Size {
-        self.applied_orientation.output_size(self.size)
-    }
-}
 #[derive(Clone)]
 pub enum Decoded {
     Cfa(RawFrame),
     Rgb(RgbFrame),
-    /// Decoder RGB still to be decoded, by the develop.
-    Packet(PacketFrame),
 }
 impl Decoded {
     pub fn size(&self) -> Size {
         match self {
             Self::Cfa(frame) => frame.mosaic.size(),
             Self::Rgb(frame) => frame.rgb.size(),
-            Self::Packet(frame) => frame.oriented_size(),
         }
     }
     pub fn layout(&self) -> Layout {
         match self {
             Self::Cfa(_) => Layout::Mosaic,
-            Self::Rgb(_) | Self::Packet(_) => Layout::Rgb,
+            Self::Rgb(_) => Layout::Rgb,
         }
     }
     /// The steps run on the frame so far.
@@ -145,7 +107,6 @@ impl Decoded {
         match self {
             Self::Cfa(frame) => &mut frame.trace,
             Self::Rgb(frame) => &mut frame.trace,
-            Self::Packet(frame) => &mut frame.trace,
         }
     }
 }
@@ -178,8 +139,6 @@ pub enum Samples {
     /// The mosaic; vkraw demosaics.
     #[default]
     Mosaic,
-    /// The decoder demosaics at full resolution.
-    DecoderRgb,
     /// The decoder's reduced-resolution RGB at this level, or the clip's
     /// smallest level when it has fewer.
     Downscaled(Level),
@@ -212,9 +171,6 @@ pub struct DecodeRequest {
     pub normalize: Normalize,
     pub orient: OrientOptions,
     pub samples: Samples,
-    /// A frame the backend may keep on its GPU: a clip that can delivers
-    /// its decoder RGB as [`Decoded::Packet`], for the develop to decode.
-    pub resident: bool,
 }
 impl DecodeRequest {
     /// The request a develop with `options` makes: raw codes for a raw CFA
@@ -233,30 +189,6 @@ impl DecodeRequest {
             } else {
                 options.samples
             },
-            resident: false,
-        }
-    }
-    /// [`Self::for_options`] for a develop on `backend`, which may take a
-    /// frame resident: full-resolution decoder RGB on a backend that
-    /// develops ProRes RAW frames on its GPU, when the develop runs no host
-    /// stage on the RGB. That is no CFA export, no highlight method that
-    /// reads clip levels, no axial CA, and lateral CA off or with a solve
-    /// already known, so nothing is measured on the frame.
-    pub fn for_develop(
-        options: &crate::develop::DevelopOptions,
-        backend: &dyn crate::backend::ComputeBackend,
-    ) -> Self {
-        let request = Self::for_options(options);
-        let resident = request.samples == Samples::DecoderRgb
-            && options.cfa.is_none()
-            && !options.highlight.uses_clipping()
-            && options.axial_ca.is_none()
-            && (options.lateral_ca_rgb_source().is_none()
-                || options.lateral_ca_source.known().is_some())
-            && backend.develops_prores_raw_resident();
-        Self {
-            resident,
-            ..request
         }
     }
 }
@@ -381,7 +313,7 @@ pub fn load(path: &Path) -> Result<RawFrame> {
 pub fn load_with(path: &Path, normalize: Normalize) -> Result<RawFrame> {
     match decode(path, normalize, OrientOptions::default())? {
         Decoded::Cfa(frame) => Ok(frame),
-        Decoded::Rgb(_) | Decoded::Packet(_) => bail!("unsupported multichannel sensor"),
+        Decoded::Rgb(_) => bail!("unsupported multichannel sensor"),
     }
 }
 /// [`load_with`], also accepting sources stored as linear RGB. Those are
@@ -1071,7 +1003,7 @@ mod tests {
             ),
             (
                 Some(CfaMode::Gamut),
-                Samples::DecoderRgb,
+                Samples::Downscaled(Level::Two),
                 Normalize::Yes,
                 Samples::Mosaic,
             ),

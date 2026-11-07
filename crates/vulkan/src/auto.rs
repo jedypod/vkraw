@@ -238,31 +238,6 @@ impl ComputeBackend for AutoBackend {
     }
     /// As the axial CA pass: an unavailable or failing GPU leaves the frame
     /// to the host's decoder.
-    fn try_develop_prores_raw(
-        &self,
-        packet: &[u8],
-        header: &proresraw_rs::FrameHeader,
-        stage: proresraw_rs::Stage,
-        route: &mut Route,
-    ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
-        if !self.disabled.load(Ordering::Relaxed)
-            && let Some(gpu) = &self.gpu
-        {
-            match gpu.gpu_develop_prores_raw(packet, header, stage, route) {
-                Ok(planes) => {
-                    if planes.is_some() {
-                        self.succeeded();
-                        route.ran_on_gpu();
-                    }
-                    return Ok(planes);
-                }
-                Err(error) => route.note = Some(self.fall_back("ProRes RAW develop", &error)),
-            }
-        } else {
-            route.note = self.refused();
-        }
-        Ok(None)
-    }
     fn try_develop_braw(
         &self,
         sample: &[u8],
@@ -289,66 +264,6 @@ impl ComputeBackend for AutoBackend {
             route.note = self.refused();
         }
         Ok(None)
-    }
-    /// As [`Self::try_develop_prores_raw`]; a sample beyond binary16 is the
-    /// frame's on every route and is returned, as for a demosaic.
-    fn try_develop_prores_raw_resident(
-        &self,
-        packet: &[u8],
-        header: &proresraw_rs::FrameHeader,
-        orientation: vkraw_core::image::Orientation,
-        color: &PixelColor,
-        sample_type: ExrSampleType,
-        correction: Option<vkraw_core::lateral_ca::Correction>,
-        route: &mut Route,
-    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
-        if !self.disabled.load(Ordering::Relaxed)
-            && let Some(gpu) = &self.gpu
-        {
-            match gpu.gpu_develop_prores_raw_resident(
-                packet,
-                header,
-                orientation,
-                color,
-                sample_type,
-                correction,
-                route,
-            ) {
-                Ok(developed) => {
-                    if developed.is_some() {
-                        self.succeeded();
-                        route.ran_on_gpu();
-                    }
-                    return Ok(developed);
-                }
-                Err(error) if error.downcast_ref::<SampleRangeError>().is_some() => {
-                    return Err(error);
-                }
-                Err(error) => {
-                    route.note = Some(self.fall_back("ProRes RAW resident develop", &error))
-                }
-            }
-        } else {
-            route.note = self.refused();
-        }
-        Ok(None)
-    }
-    /// While the GPU is enabled.
-    fn develops_prores_raw_resident(&self) -> bool {
-        self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)
-    }
-    fn prores_raw_resident_lanes(
-        &self,
-        header: &proresraw_rs::FrameHeader,
-        packet_len: usize,
-        lateral: bool,
-    ) -> usize {
-        match &self.gpu {
-            Some(gpu) if !self.disabled.load(Ordering::Relaxed) => {
-                gpu.gpu_prores_raw_resident_lanes(header, packet_len, lateral)
-            }
-            _ => 1,
-        }
     }
     fn axial_ca_bytes(
         &self,

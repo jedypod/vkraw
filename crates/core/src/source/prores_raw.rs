@@ -9,20 +9,17 @@ use crate::{
     image::{BayerPattern, Orientation, Rect, Size},
     raw::{
         BlackPattern, CameraMetadata, DecodeRequest, Decoded, Level, Normalization, Normalize,
-        PacketFrame, RawFrame, RgbFrame, RgbSensor, Samples, Sensor, ShotInfo, White,
+        RawFrame, RgbFrame, RgbSensor, Samples, Sensor, ShotInfo, White,
     },
 };
 use anyhow::{Context, Result, ensure};
 use proresraw_rs::{
-    BLACK_LEVEL, DemosaicParams, FrameHeader, PREFIX_LEN, Scale, Stage, decode_frame_reduced,
-    develop_planar_into, header_len, is_prores_raw_fourcc,
+    BLACK_LEVEL, FrameHeader, PREFIX_LEN, Scale, decode_frame_reduced, header_len,
+    is_prores_raw_fourcc,
     mov::{self, Sample, Track},
     parse_header,
 };
 use std::{fs::File, path::Path, sync::Arc};
-
-/// How the frames' full-resolution RGB is demosaiced, for the metadata.
-const DEMOSAIC: &str = "proresraw_rs Apple-compatible demosaic";
 
 pub(super) const FORMAT: Format = Format {
     extensions: &["mov"],
@@ -151,98 +148,12 @@ fn timestamp(seconds: u64) -> String {
 
 /// The warning that the decode of frame `index` skipped `skipped` invalid
 /// tiles, if it skipped any.
-pub(crate) fn skipped_warning(index: u32, skipped: usize) -> Option<String> {
+fn skipped_warning(index: u32, skipped: usize) -> Option<String> {
     (skipped > 0)
         .then(|| format!("{skipped} tiles of frame {index} were invalid and decode as black"))
 }
 fn warn_skipped(metadata: &mut CameraMetadata, index: u32, skipped: usize) {
     metadata.warnings.extend(skipped_warning(index, skipped));
-}
-/// The geometry and levels of a frame's decoder RGB: `size` and the
-/// camera default `crop`, normalized and clipped at 1.
-fn decoder_sensor(size: Size, crop: Rect, demosaic: String) -> RgbSensor {
-    RgbSensor {
-        size,
-        stride: size.width,
-        crop,
-        active: Rect::full(size),
-        black: 0.,
-        white: 1.,
-        clipping: Some([1.; 3]),
-        demosaic,
-    }
-}
-/// Decode frame `index` from `packet`, whose header is `header`, and run
-/// Apple's conversion, on `backend`'s GPU when it takes the frame and on
-/// the host otherwise: the frame of a clip of `size` with the camera
-/// default `crop`, with `metadata` and the warning for skipped tiles.
-#[allow(clippy::too_many_arguments)]
-fn decoder_frame(
-    packet: Vec<u8>,
-    header: &FrameHeader,
-    index: u32,
-    (size, crop): (Size, Rect),
-    (recorded, applied): (Orientation, Orientation),
-    mut metadata: CameraMetadata,
-    backend: &dyn ComputeBackend,
-    route: &mut Route,
-) -> Result<RgbFrame> {
-    let developed = backend.try_develop_prores_raw(&packet, header, Stage::Demosaiced, route)?;
-    let (planes, skipped, demosaic) = match developed {
-        Some(gpu) => (
-            gpu.planes,
-            gpu.skipped_tiles,
-            DEMOSAIC.to_owned() + " (GPU)",
-        ),
-        None => {
-            let frame = proresraw_rs::decode_frame(&packet)?;
-            let params = DemosaicParams::new(&frame.header, frame.quantizer());
-            drop(packet);
-            let mut planes: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0.; size.pixels()]);
-            let [r, g, b] = &mut planes;
-            develop_planar_into(&frame, &params, Stage::Demosaiced, [r, g, b]);
-            (planes, frame.skipped_tiles.len(), DEMOSAIC.to_owned())
-        }
-    };
-    warn_skipped(&mut metadata, index, skipped);
-    decoder_sensor(size, crop, demosaic).frame_planes(
-        planes,
-        Normalize::Yes,
-        recorded,
-        applied,
-        metadata,
-    )
-}
-impl PacketFrame {
-    /// Decode the frame on `backend`'s GPU when it takes it, or on the host:
-    /// the [`RgbFrame`] the clip delivers when not asked for a packet, with
-    /// this frame's trace.
-    pub fn materialize(self, backend: &dyn ComputeBackend, route: &mut Route) -> Result<RgbFrame> {
-        let Self {
-            packet,
-            header,
-            index,
-            size,
-            sensor_crop,
-            source_orientation,
-            applied_orientation,
-            metadata,
-            trace,
-            ..
-        } = self;
-        let mut frame = decoder_frame(
-            packet,
-            &header,
-            index,
-            (size, sensor_crop),
-            (source_orientation, applied_orientation),
-            metadata,
-            backend,
-            route,
-        )?;
-        frame.trace = trace;
-        Ok(frame)
-    }
 }
 
 struct ProResRaw {
@@ -288,61 +199,6 @@ impl ProResRaw {
             },
         };
         sensor.frame(&linear, normalize, recorded, applied, metadata)
-    }
-    /// Frame `index` through Apple's conversion up to demosaiced camera RGB:
-    /// normalized to (v − black) / (white − black), every channel clipped at
-    /// 1, no white balance or gain. The frame's quantizer drives its noise
-    /// model. `backend` decodes and converts it on its GPU when it takes the
-    /// frame, with the same values; otherwise the host does.
-    fn decoder_rgb(
-        &self,
-        index: u32,
-        packet: Vec<u8>,
-        orientation: (Orientation, Orientation),
-        backend: &dyn ComputeBackend,
-        route: &mut Route,
-    ) -> Result<RgbFrame> {
-        let header = parse_header(&packet)?;
-        let metadata = self.frame_metadata(index, &header, 0)?;
-        decoder_frame(
-            packet,
-            &header,
-            index,
-            (self.size, self.crop),
-            orientation,
-            metadata,
-            backend,
-            route,
-        )
-    }
-    /// Frame `index` as [`Self::decoder_rgb`] would deliver it, but not yet
-    /// decoded: its packet, checked header, geometry and metadata.
-    fn packet_frame(
-        &self,
-        index: u32,
-        packet: Vec<u8>,
-        (recorded, applied): (Orientation, Orientation),
-    ) -> Result<PacketFrame> {
-        let header = parse_header(&packet)?;
-        let metadata = self.frame_metadata(index, &header, 0)?;
-        let sensor = decoder_sensor(self.size, self.crop, DEMOSAIC.into());
-        let (crop, active_area) = sensor.geometry(applied)?;
-        Ok(PacketFrame {
-            packet,
-            header,
-            index,
-            size: self.size,
-            sensor_crop: self.crop,
-            crop,
-            active_area,
-            source_orientation: recorded,
-            applied_orientation: applied,
-            white_level: sensor.white,
-            clipping: sensor.clipping.unwrap_or([1.; 3]),
-            demosaic: sensor.demosaic,
-            metadata,
-            trace: Default::default(),
-        })
     }
     /// Frame `index` decoded at `level` straight from the bitstream, of
     /// `size`: linearized sensels with the full-resolution levels, one
@@ -473,36 +329,29 @@ impl Clip for ProResRaw {
         &self,
         index: u32,
         request: DecodeRequest,
-        backend: &dyn ComputeBackend,
-        route: &mut Route,
+        _backend: &dyn ComputeBackend,
+        _route: &mut Route,
     ) -> Result<Decoded> {
         let sample = self.sample(index)?;
         let mut packet = vec![0u8; sample.size as usize];
         read_at(&self.file, sample.offset, &mut packet)?;
         let recorded = Orientation(self.track.orientation.exif());
         let orientation = (recorded, request.orient.resolve(recorded));
-        if request.samples == Samples::Mosaic {
-            return self
-                .mosaic(index, &packet, request.normalize, orientation)
-                .map(Decoded::Cfa);
-        }
-        ensure!(
-            request.normalize == Normalize::Yes,
-            "raw codes are only available from the mosaic"
-        );
+        // Full size is the mosaic, which vkraw demosaics; so is a level of a
+        // clip too small for any.
         match request.samples {
             Samples::Downscaled(l) if let Some(level) = self.levels.resolve(l) => {
+                ensure!(
+                    request.normalize == Normalize::Yes,
+                    "raw codes are only available from the mosaic"
+                );
                 self.downscaled(index, &packet, level, orientation)
+                    .map(Decoded::Rgb)
             }
-            // Full size, also for a clip too small for any level.
-            _ if request.resident => {
-                return self
-                    .packet_frame(index, packet, orientation)
-                    .map(Decoded::Packet);
-            }
-            _ => self.decoder_rgb(index, packet, orientation, backend, route),
+            _ => self
+                .mosaic(index, &packet, request.normalize, orientation)
+                .map(Decoded::Cfa),
         }
-        .map(Decoded::Rgb)
     }
     fn shot_info(&self, index: u32) -> Result<ShotInfo> {
         let header = frame_header(&self.file, self.sample(index)?)?;

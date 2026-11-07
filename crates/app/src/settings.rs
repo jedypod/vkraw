@@ -233,7 +233,8 @@ impl DecoderDemosaic {
     pub fn samples(self) -> Samples {
         match self {
             Self::Off => Samples::Mosaic,
-            Self::Full => Samples::DecoderRgb,
+            // vkraw demosaics: the decoder's own demosaic is no longer used.
+            Self::Full => Samples::Mosaic,
             Self::Half => Samples::Downscaled(Level::One),
             Self::Quarter => Samples::Downscaled(Level::Two),
             Self::Eighth => Samples::Downscaled(Level::Three),

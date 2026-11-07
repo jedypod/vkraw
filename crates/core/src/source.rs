@@ -68,22 +68,21 @@ pub struct ClipSummary {
 }
 impl ClipSummary {
     /// What [`Clip::decode`] yields for `samples`: layout and size. A level
-    /// the clip lacks gives its smallest; a clip without levels decodes at
-    /// full size.
+    /// the clip lacks gives its smallest. Without levels an RGB-only clip
+    /// decodes at full size and a clip that has its mosaic gives that.
     pub fn probed(&self, samples: Samples) -> Probed {
         let rgb = |size| Probed {
             size,
             layout: Layout::Rgb,
         };
-        match (self.layouts, samples) {
-            (Layouts::Mosaic, _) | (Layouts::Either { .. }, Samples::Mosaic) => Probed {
-                size: self.size,
-                layout: Layout::Mosaic,
-            },
-            (Layouts::Rgb { levels } | Layouts::Either { levels }, Samples::Downscaled(l)) => {
-                rgb(levels.resolve(l).map_or(self.size, |(_, size)| size))
-            }
-            (Layouts::Rgb { .. } | Layouts::Either { .. }, _) => rgb(self.size),
+        let level = |levels: Levels| match samples {
+            Samples::Downscaled(l) => levels.resolve(l).map(|(_, size)| size),
+            Samples::Mosaic => None,
+        };
+        match self.layouts {
+            Layouts::Mosaic => Probed::mosaic(self.size),
+            Layouts::Rgb { levels } => rgb(level(levels).unwrap_or(self.size)),
+            Layouts::Either { levels } => level(levels).map_or(Probed::mosaic(self.size), rgb),
         }
     }
 }
@@ -95,7 +94,7 @@ pub enum Layouts {
     /// Only demosaiced RGB (a decoder that cannot give its mosaic, such as
     /// Blackmagic RAW's): at full size for every request but these levels.
     Rgb { levels: Levels },
-    /// The mosaic or the decoder's RGB, with these levels.
+    /// The mosaic at full size, or the decoder's RGB at these levels.
     Either { levels: Levels },
 }
 /// The sizes of a clip's reduced decodes ([`Level`]), level 1 first. A clip
@@ -264,8 +263,7 @@ pub fn decode(source: &FrameSource, request: DecodeRequest) -> Result<Decoded> {
 }
 /// Decode `source`; see [`raw::decode`]. A still ignores
 /// `request.samples`. A clip whose decoder can run on a GPU asks `backend`
-/// (ProRes RAW's decoder demosaic, Blackmagic RAW's full-size decode) and
-/// reports where it ran in `route`.
+/// (Blackmagic RAW's full-size decode) and reports where it ran in `route`.
 pub fn decode_on(
     source: &FrameSource,
     request: DecodeRequest,
@@ -408,40 +406,43 @@ mod tests {
             size: Size::new(width, height).unwrap(),
             layout,
         };
+        let one = Samples::Downscaled(Level::One);
         let two = Samples::Downscaled(Level::Two);
         let three = Samples::Downscaled(Level::Three);
         let mosaic = summary(Layouts::Mosaic);
-        for samples in [Samples::Mosaic, Samples::DecoderRgb, two] {
+        for samples in [Samples::Mosaic, two] {
             assert_eq!(mosaic.probed(samples), probed(Layout::Mosaic, 4000, 2250));
         }
         let rgb = summary(Layouts::Rgb {
             levels: Levels::default(),
         });
-        for samples in [Samples::Mosaic, Samples::DecoderRgb, two] {
+        for samples in [Samples::Mosaic, two] {
             assert_eq!(rgb.probed(samples), probed(Layout::Rgb, 4000, 2250));
         }
         // Two levels at a large-block clip's two thirds and third.
         let levels =
             Levels::new([(2666, 1500), (1333, 750)].map(|(w, h)| Size::new(w, h).unwrap()));
         let leveled = summary(Layouts::Rgb { levels });
-        for samples in [Samples::Mosaic, Samples::DecoderRgb] {
-            assert_eq!(leveled.probed(samples), probed(Layout::Rgb, 4000, 2250));
-        }
-        let one = Samples::Downscaled(Level::One);
+        assert_eq!(
+            leveled.probed(Samples::Mosaic),
+            probed(Layout::Rgb, 4000, 2250)
+        );
         assert_eq!(leveled.probed(one), probed(Layout::Rgb, 2666, 1500));
         assert_eq!(leveled.probed(two), probed(Layout::Rgb, 1333, 750));
         // A level the clip lacks gives its smallest.
         assert_eq!(leveled.probed(three), probed(Layout::Rgb, 1333, 750));
+        // A clip with its mosaic gives that at full size, RGB at its levels,
+        // and the mosaic again when it has no levels.
         let either = summary(Layouts::Either { levels });
         assert_eq!(
             either.probed(Samples::Mosaic),
             probed(Layout::Mosaic, 4000, 2250)
         );
-        assert_eq!(
-            either.probed(Samples::DecoderRgb),
-            probed(Layout::Rgb, 4000, 2250)
-        );
         assert_eq!(either.probed(three), probed(Layout::Rgb, 1333, 750));
+        let tiny = summary(Layouts::Either {
+            levels: Levels::default(),
+        });
+        assert_eq!(tiny.probed(one), probed(Layout::Mosaic, 4000, 2250));
     }
 
     #[test]

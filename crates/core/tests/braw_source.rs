@@ -53,7 +53,6 @@ fn request(samples: Samples, normalize: Normalize) -> DecodeRequest {
         normalize,
         orient: OrientOptions::default(),
         samples,
-        resident: false,
     }
 }
 fn rgb(path: &Path, index: u32, samples: Samples, normalize: Normalize) -> RgbFrame {
@@ -133,20 +132,20 @@ fn frames_decode_to_braw_rs_reconstruction() {
         );
         assert_eq!(summary.size, size);
         // Every request yields the decoder's RGB at the crop's size.
-        for samples in [Samples::Mosaic, Samples::DecoderRgb] {
-            assert_eq!(
-                source::probe(&frame(&path, 1), samples).unwrap().unwrap(),
-                Probed {
-                    size,
-                    layout: Layout::Rgb
-                },
-                "{name}"
-            );
-        }
+        assert_eq!(
+            source::probe(&frame(&path, 1), Samples::Mosaic)
+                .unwrap()
+                .unwrap(),
+            Probed {
+                size,
+                layout: Layout::Rgb
+            },
+            "{name}"
+        );
         let (expected, black) = reconstruction(f, &sample);
         let scale = 65535. - black;
         for index in 0..2 {
-            let decoded = rgb(&path, index, Samples::DecoderRgb, Normalize::Yes);
+            let decoded = rgb(&path, index, Samples::Mosaic, Normalize::Yes);
             assert_eq!(decoded.rgb.size(), size, "{name}");
             assert_eq!(decoded.crop, Rect::full(size));
             assert_eq!(decoded.active_area, Rect::full(size));
@@ -189,7 +188,7 @@ fn frames_decode_to_braw_rs_reconstruction() {
         let mosaic = rgb(&path, 0, Samples::Mosaic, Normalize::Yes);
         assert_planes(&mosaic, &expected, |v| (v - black) / scale);
         // Raw codes keep the black level: the 16-bit values over the top.
-        let codes = rgb(&path, 0, Samples::DecoderRgb, Normalize::RawCodes);
+        let codes = rgb(&path, 0, Samples::Mosaic, Normalize::RawCodes);
         assert_eq!(codes.clipping, None);
         assert_planes(&codes, &expected, |v| v / 65535.);
         let shot = source::shot_info(&frame(&path, 1)).unwrap();
@@ -218,7 +217,7 @@ fn clips_without_a_crop_deliver_the_coded_picture() {
     write_movie(&path, &[sample], (24, 1), &metadata);
     let size = Size::new(width.into(), height.into()).unwrap();
     assert_eq!(source::open_clip(&path).unwrap().summary().size, size);
-    let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+    let decoded = rgb(&path, 0, Samples::Mosaic, Normalize::Yes);
     assert_eq!(decoded.rgb.size(), size);
     assert!(
         decoded.metadata.warnings[0].contains("records no crop"),
@@ -239,7 +238,7 @@ fn bad_clips_and_requests_fail_clearly() {
     assert!(source::supported(&path) && source::is_clip(&path));
     assert!(!source::is_companion(&path));
     assert!(source::supported_extensions().any(|e| e == "braw"));
-    let request = request(Samples::DecoderRgb, Normalize::Yes);
+    let request = request(Samples::Mosaic, Normalize::Yes);
     let Err(error) = source::decode(&frame(&path, 2), request) else {
         panic!("the frame decoded");
     };
@@ -262,7 +261,7 @@ fn bad_clips_and_requests_fail_clearly() {
     let mixed = temp.path().join("mixed.braw");
     let banded = fixture("cc6k_c116").read(&dir).unwrap();
     write_movie(&mixed, &[sample, banded], (24, 1), &clip_metadata(pocket));
-    rgb(&mixed, 0, Samples::DecoderRgb, Normalize::Yes);
+    rgb(&mixed, 0, Samples::Mosaic, Normalize::Yes);
     let Err(error) = source::decode(&frame(&mixed, 1), request) else {
         panic!("the frame decoded");
     };
@@ -310,7 +309,7 @@ fn frames_decode_concurrently() {
         for index in 0..4 {
             let (path, expected) = (&path, &expected);
             s.spawn(move || {
-                let codes = rgb(path, index, Samples::DecoderRgb, Normalize::RawCodes);
+                let codes = rgb(path, index, Samples::Mosaic, Normalize::RawCodes);
                 assert_planes(&codes, expected, |v| v / 65535.);
             });
         }
@@ -331,7 +330,7 @@ fn clipped_highlights_sit_at_the_reported_level() {
     for (name, clipped) in [("hadefilms", [false, true, true]), ("cc6k_c013", [true; 3])] {
         let path = temp.path().join(format!("{name}.braw"));
         write_clip(&dir, &path, fixture(name), 1);
-        let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+        let decoded = rgb(&path, 0, Samples::Mosaic, Normalize::Yes);
         let level = decoded.clipping.expect("a clip level");
         assert!(level[0] > 0.999 && level[0] < 1., "{name}: {level:?}");
         for (c, plane) in decoded.rgb.planes().iter().enumerate() {
@@ -345,7 +344,7 @@ fn clipped_highlights_sit_at_the_reported_level() {
     // The four-colour lattice converts linear planes: no level is claimed.
     let path = temp.path().join("lattice.braw");
     write_clip(&dir, &path, fixture("ump_a001"), 1);
-    let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+    let decoded = rgb(&path, 0, Samples::Mosaic, Normalize::Yes);
     assert_eq!(decoded.clipping, None);
 }
 
@@ -365,7 +364,7 @@ fn frames_carry_braw_rs_colour_and_develop() {
     );
     let cc = braw_rs::color::calibration(f.camera_type, f.viewing_bmdgen as u8).unwrap();
     let gains = braw_rs::color::white_balance_gains(cc, settings.kelvin as f32, settings.tint);
-    let decoded = rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes);
+    let decoded = rgb(&path, 0, Samples::Mosaic, Normalize::Yes);
     let m = &decoded.metadata;
     assert_eq!(m.as_shot_gains, Some(gains));
     let flat =
@@ -379,7 +378,7 @@ fn frames_carry_braw_rs_colour_and_develop() {
     assert!(m.exif.contains_key("braw/baseline-exposure-ev"));
 
     let options = DevelopOptions {
-        samples: Samples::DecoderRgb,
+        samples: Samples::Mosaic,
         ..Default::default()
     };
     let developed = develop::develop_rgb(decoded, &options, &CpuBackend).unwrap();
@@ -575,7 +574,7 @@ fn dataset_clips_decode() {
         let clip = source::open_clip(&path).unwrap();
         let summary = clip.summary().clone();
         for index in [0, summary.frames - 1] {
-            let decoded = rgb(&path, index, Samples::DecoderRgb, Normalize::Yes);
+            let decoded = rgb(&path, index, Samples::Mosaic, Normalize::Yes);
             assert_eq!(decoded.rgb.size(), summary.size, "{name}");
             assert!(decoded.metadata.tags.contains_key(&50964), "{name}");
         }
@@ -602,7 +601,7 @@ fn dataset_wide_gamut_matches_braw_rs() {
     };
     let wide = vkraw_core::color::gamut::Gamut::builtin("bmdwg5").unwrap();
     let options = DevelopOptions {
-        samples: Samples::DecoderRgb,
+        samples: Samples::Mosaic,
         highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
         gamut: Some(wide),
         ..Default::default()
@@ -656,7 +655,7 @@ fn dataset_wide_gamut_matches_braw_rs() {
         // exposure scale and its green gain (vkraw's is 1).
         let factor = (65535. - f64::from(params.black)) * pipeline.scale * pipeline.gains[1];
         let developed = develop::develop_rgb(
-            rgb(&path, 0, Samples::DecoderRgb, Normalize::Yes),
+            rgb(&path, 0, Samples::Mosaic, Normalize::Yes),
             &options,
             &CpuBackend,
         )
@@ -811,10 +810,10 @@ fn full_size_frames_ask_the_backend() {
         let f = fixture(name);
         let path = temp.path().join(format!("{name}.braw"));
         write_clip(&dir, &path, f, 1);
-        let (host, _) = decode_with(&path, Samples::DecoderRgb, &CpuBackend);
+        let (host, _) = decode_with(&path, Samples::Mosaic, &CpuBackend);
 
         let gpu = Planted::new(true, 0);
-        let (developed, route) = decode_with(&path, Samples::DecoderRgb, &gpu);
+        let (developed, route) = decode_with(&path, Samples::Mosaic, &gpu);
         assert_eq!(gpu.calls(), 1, "{name}");
         assert_eq!(route.ran, vkraw_core::trace::Ran::Gpu, "{name}");
         assert_eq!(developed.demosaic, format!("{} (GPU)", host.demosaic));
@@ -823,7 +822,7 @@ fn full_size_frames_ask_the_backend() {
         same_planes(&developed, &host, name);
 
         let declining = Planted::new(false, 0);
-        let (fallback, route) = decode_with(&path, Samples::DecoderRgb, &declining);
+        let (fallback, route) = decode_with(&path, Samples::Mosaic, &declining);
         assert_eq!(declining.calls(), 1, "{name}");
         assert_eq!(route.note.as_deref(), Some("declined"));
         assert_eq!(fallback.demosaic, host.demosaic);
@@ -847,7 +846,7 @@ fn gpu_incomplete_tiles_are_warned_about() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("A001.braw");
     write_clip(&dir, &path, fixture("pocket4k"), 1);
-    let (frame, _) = decode_with(&path, Samples::DecoderRgb, &Planted::new(true, 3));
+    let (frame, _) = decode_with(&path, Samples::Mosaic, &Planted::new(true, 3));
     assert!(
         frame
             .metadata

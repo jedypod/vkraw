@@ -49,7 +49,7 @@ fn clip(path: &Path, frames: u16) {
     }
     std::fs::write(path, w.finish()).unwrap();
 }
-/// The mosaic of `source`, as every develop before decoder demosaic asked.
+/// `source` decoded as a develop asks by default: the mosaic.
 fn decode(
     source: &FrameSource,
     normalize: Normalize,
@@ -59,7 +59,6 @@ fn decode(
         normalize,
         orient,
         samples: Samples::Mosaic,
-        resident: false,
     };
     source::decode(source, request)
 }
@@ -140,12 +139,11 @@ fn mlv_clips_give_their_mosaic_whatever_is_asked() {
     let path = dir.path().join("A001.mlv");
     clip(&path, 1);
     let size = Size::new(W.into(), H.into()).unwrap();
-    for samples in [Samples::DecoderRgb, Samples::Downscaled(Level::One)] {
+    for samples in Level::ALL.map(Samples::Downscaled) {
         let request = DecodeRequest {
             normalize: Normalize::Yes,
             orient: OrientOptions::default(),
             samples,
-            resident: false,
         };
         let decoded = source::decode(&frame(&path, 0), request).unwrap();
         assert!(matches!(decoded, Decoded::Cfa(_)));

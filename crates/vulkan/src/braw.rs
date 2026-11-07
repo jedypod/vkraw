@@ -663,8 +663,7 @@ mod tests {
         let request = || DecodeRequest {
             normalize: Normalize::Yes,
             orient: OrientOptions::default(),
-            samples: Samples::DecoderRgb,
-            resident: false,
+            samples: Samples::Mosaic,
         };
         let decode = |path: &std::path::Path, backend: &dyn ComputeBackend| {
             let mut route = Route::default();

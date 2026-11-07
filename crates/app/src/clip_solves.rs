@@ -89,7 +89,6 @@ pub fn presolve(
     let solve = match source::decode(first, DecodeRequest::for_options(develop))? {
         Decoded::Cfa(frame) => vkraw_core::develop::solve_lateral_ca(frame, &options)?,
         Decoded::Rgb(frame) => vkraw_core::develop::solve_lateral_ca_rgb(frame, &options)?,
-        Decoded::Packet(_) => anyhow::bail!("a lateral CA solve needs the frame's pixels"),
     };
     if let Some(solve) = solve {
         let _ = slot.set(solve);
@@ -123,7 +122,7 @@ mod tests {
     use vkraw_core::{backend::CpuBackend, raw::Samples};
 
     #[test]
-    fn a_clip_its_decoder_demosaics_is_solved_from_its_first_frame() {
+    fn a_downscaled_clip_is_solved_from_its_first_frame() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("A001.mov");
         let spec = Spec {
@@ -134,7 +133,7 @@ mod tests {
         write_clip(&path, &spec, 2, (25, 1));
         let develop = DevelopOptions {
             lateral_ca: Some(Default::default()),
-            samples: Samples::DecoderRgb,
+            samples: Samples::Downscaled(vkraw_core::raw::Level::One),
             ..Default::default()
         };
         let slot = Shared::default();

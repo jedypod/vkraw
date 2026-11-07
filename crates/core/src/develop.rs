@@ -13,7 +13,7 @@ use crate::{
         BayerPattern, CfaImage, CfaKind, CfaPattern, HalfRgbImage, Interpolation, Linear,
         OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
     },
-    raw::{PacketFrame, RawFrame, RgbFrame},
+    raw::{RawFrame, RgbFrame},
     trace::{Route, Trace},
     transfer::{self, DemosaicTransfer},
 };
@@ -1548,122 +1548,6 @@ pub(crate) fn develop_rgb_prepared(
         warnings,
         trace: frame.trace,
     })
-}
-
-/// Develop a ProRes RAW frame from its packet: on `backend`'s GPU in one
-/// go, decode, conversion, lateral CA with a known solve, colour,
-/// orientation and the output's rounding, when the backend takes it
-/// ([`ComputeBackend::try_develop_prores_raw_resident`]); otherwise the
-/// frame is decoded as the clip decodes it and developed as
-/// [`develop_rgb`] develops it, with that result exactly. The metadata is
-/// the host route's but for `backend` and `demosaic`.
-pub fn develop_packet(
-    frame: PacketFrame,
-    options: &DevelopOptions,
-    backend: &dyn ComputeBackend,
-    sample_type: ExrSampleType,
-) -> Result<DevelopedFrame> {
-    let mut route = Route::timed(options.gpu_timing);
-    let geometry = RgbGeometry {
-        size: frame.oriented_size(),
-        crop: frame.crop,
-        active_area: frame.active_area,
-        applied_orientation: frame.applied_orientation,
-    };
-    let slot = lateral_ca_slot(&options.lateral_ca_source);
-    let correction = rgb_source_correction(geometry, options, &slot)?;
-    // Nothing on the host may read the RGB. The GPU warps the planes as
-    // stored, so a correction applies only to frames shown as stored.
-    let on_gpu = options.cfa.is_none()
-        && !options.highlight.uses_clipping()
-        && options.axial_ca.is_none()
-        && correction.as_ref().is_none_or(|_| {
-            slot.get().is_some() && frame.applied_orientation == Orientation::IDENTITY
-        });
-    if !on_gpu {
-        return develop_materialized(frame, options, backend, route);
-    }
-    let start = Instant::now();
-    let crop = output_crop(options.crop, geometry.size, frame.active_area, frame.crop)?;
-    let mut warnings = frame.metadata.warnings.clone();
-    // Where the decode's warning about skipped tiles goes, as on the host.
-    let decoder_warnings = warnings.len();
-    let color = rgb_color(options, &frame.metadata, &mut warnings)?;
-    let pixel_color = crate::color::processing::PixelColor::new(color.gains, color.matrix);
-    let Some(developed) = backend.try_develop_prores_raw_resident(
-        &frame.packet,
-        &frame.header,
-        frame.applied_orientation,
-        &pixel_color,
-        sample_type,
-        correction,
-        &mut route,
-    )?
-    else {
-        return develop_materialized(frame, options, backend, route);
-    };
-    let PacketFrame {
-        index,
-        source_orientation,
-        applied_orientation,
-        white_level,
-        demosaic,
-        metadata,
-        mut trace,
-        ..
-    } = frame;
-    if let Some(warning) =
-        crate::source::prores_raw::skipped_warning(index, developed.skipped_tiles)
-    {
-        warnings.insert(decoder_warnings, warning);
-    }
-    let time = start.elapsed();
-    trace.push("ProRes RAW develop", route, time);
-    let source = RgbSource {
-        geometry,
-        source_orientation,
-        white_level,
-        demosaic: demosaic + " (GPU)",
-    };
-    let highlight = (options.highlight.name().into(), Vec::new());
-    let metadata = rgb_metadata(
-        metadata,
-        source,
-        options,
-        &color,
-        crop,
-        highlight,
-        &slot,
-        backend.name(),
-    );
-    Ok(DevelopedFrame {
-        pixels: match developed.developed {
-            Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
-            Developed::Half(half) => DevelopedPixels::RgbHalf(half),
-        },
-        crop,
-        applied_orientation,
-        metadata,
-        output_gamut: color.output_gamut,
-        demosaic_time: Duration::ZERO,
-        color_time: time,
-        highlight_time: None,
-        warnings,
-        trace,
-    })
-}
-/// [`develop_packet`]'s host route: decode `frame` as the clip does,
-/// continuing `route`, then develop it as [`develop_rgb`] does.
-fn develop_materialized(
-    frame: PacketFrame,
-    options: &DevelopOptions,
-    backend: &dyn ComputeBackend,
-    mut route: Route,
-) -> Result<DevelopedFrame> {
-    let start = Instant::now();
-    let mut rgb = frame.materialize(backend, &mut route)?;
-    rgb.trace.push("ProRes RAW decode", route, start.elapsed());
-    develop_rgb(rgb, options, backend)
 }
 
 /// An RGB source's colour step under `options` and the names the metadata

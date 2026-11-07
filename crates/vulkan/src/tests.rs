@@ -1332,10 +1332,6 @@ impl Hooks {
             hook();
         }
     }
-    /// Fail the calling thread's next download as a device fault would.
-    pub(crate) fn fail_next_download(&self) {
-        *lock(&self.fault) = Some(std::thread::current().id());
-    }
     /// Fail the calling thread's download once, if a fault is injected.
     pub(crate) fn fault(&self) -> Result<()> {
         let mut fault = lock(&self.fault);

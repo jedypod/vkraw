@@ -1,4 +1,4 @@
-//! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, the post-filter, lateral CA correction and ProRes RAW decoder demosaic. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, the post-filter, lateral CA correction and Blackmagic RAW decode. Transfer definitions live in core; Vulkan executes them in-place.
 mod arena;
 mod auto;
 mod axial_ca;
@@ -12,7 +12,6 @@ mod mlri;
 mod output;
 mod postfilter;
 mod profile;
-mod prores_raw;
 mod readback;
 mod resident;
 mod residual;
@@ -173,8 +172,6 @@ pub struct VulkanBackend {
     lateral_ca_mosaic: OnceLock<lateral_ca::MosaicPipelines>,
     patch: OnceLock<resident::Pipelines>,
     axial_ca: OnceLock<axial_ca::Pipelines>,
-    /// `proresraw_rs`'s decode and conversion.
-    prores_raw: OnceLock<proresraw_rs::gpu::GpuPipelines>,
     /// `braw_rs`'s transforms and reconstruction.
     braw: OnceLock<braw_rs::gpu::GpuPipelines>,
     laplacian_pipelines: OnceLock<laplacian::Pipelines>,
@@ -310,7 +307,6 @@ impl VulkanBackend {
             lateral_ca_mosaic: OnceLock::new(),
             patch: OnceLock::new(),
             axial_ca: OnceLock::new(),
-            prores_raw: OnceLock::new(),
             braw: OnceLock::new(),
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
@@ -1224,16 +1220,6 @@ impl ComputeBackend for VulkanBackend {
     ) -> Option<usize> {
         self.gpu_axial_ca_bytes(size, settings)
     }
-    fn try_develop_prores_raw(
-        &self,
-        packet: &[u8],
-        header: &proresraw_rs::FrameHeader,
-        stage: proresraw_rs::Stage,
-        route: &mut Route,
-    ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
-        let planes = self.gpu_develop_prores_raw(packet, header, stage, route);
-        on_gpu(planes, route)
-    }
     fn try_develop_braw(
         &self,
         sample: &[u8],
@@ -1243,38 +1229,6 @@ impl ComputeBackend for VulkanBackend {
     ) -> Result<Option<vkraw_core::backend::DecoderPlanes>> {
         let planes = self.gpu_develop_braw(sample, params, crop, route);
         on_gpu(planes, route)
-    }
-    fn try_develop_prores_raw_resident(
-        &self,
-        packet: &[u8],
-        header: &proresraw_rs::FrameHeader,
-        orientation: Orientation,
-        color: &PixelColor,
-        sample_type: ExrSampleType,
-        correction: Option<vkraw_core::lateral_ca::Correction>,
-        route: &mut Route,
-    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
-        let developed = self.gpu_develop_prores_raw_resident(
-            packet,
-            header,
-            orientation,
-            color,
-            sample_type,
-            correction,
-            route,
-        );
-        on_gpu(developed, route)
-    }
-    fn develops_prores_raw_resident(&self) -> bool {
-        true
-    }
-    fn prores_raw_resident_lanes(
-        &self,
-        header: &proresraw_rs::FrameHeader,
-        packet_len: usize,
-        lateral: bool,
-    ) -> usize {
-        self.gpu_prores_raw_resident_lanes(header, packet_len, lateral)
     }
     fn solve_laplacian(
         &self,
