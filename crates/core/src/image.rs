@@ -664,8 +664,13 @@ impl OrientOptions {
 
 impl Orientation {
     pub const IDENTITY: Self = Self(1);
+    /// Whether it turns the frame by 90 degrees (EXIF 5-8), swapping width
+    /// and height.
+    pub fn transposes(self) -> bool {
+        (5..=8).contains(&self.0)
+    }
     pub fn output_size(self, s: Size) -> Size {
-        if self.0 >= 5 && self.0 <= 8 {
+        if self.transposes() {
             Size {
                 width: s.height,
                 height: s.width,
@@ -724,9 +729,61 @@ impl Orientation {
     }
 }
 
+/// The pixel aspect ratio an output declares: the displayed width over the
+/// height of one stored pixel, 2 for a 2x anamorphic lens. Pixels are never
+/// resampled; the ratio is recorded for the viewer and the EXR header.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum PixelAspect {
+    /// The ratio the source records, 1 when it records none.
+    #[default]
+    Auto,
+    /// A ratio for sources shot anamorphic that do not record it.
+    Custom(f64),
+}
+impl PixelAspect {
+    /// The typed range of a custom ratio.
+    pub const RANGE: std::ops::RangeInclusive<f64> = 0.1..=10.;
+    /// The ratio of a frame whose source records `recorded` and that was
+    /// turned by `applied` at decode. Both the recorded and the custom ratio
+    /// describe the sensor as stored, so a quarter turn takes the
+    /// reciprocal.
+    pub fn resolve(self, recorded: Option<f64>, applied: Orientation) -> f64 {
+        let ratio = match self {
+            Self::Auto => recorded.unwrap_or(1.),
+            Self::Custom(ratio) => ratio,
+        };
+        if applied.transposes() {
+            1. / ratio
+        } else {
+            ratio
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pixel_aspect_auto_takes_the_recorded_ratio_and_quarter_turns_invert_it() {
+        let upright = Orientation::IDENTITY;
+        assert_eq!(PixelAspect::Auto.resolve(None, upright), 1.);
+        assert_eq!(PixelAspect::Auto.resolve(Some(2.), upright), 2.);
+        assert_eq!(PixelAspect::Custom(1.33).resolve(Some(2.), upright), 1.33);
+        assert_eq!(PixelAspect::Custom(1.5).resolve(None, upright), 1.5);
+        // Upside down and mirrored keep the ratio; quarter turns invert it.
+        for o in 1..=8 {
+            let expected = if o >= 5 { 0.5 } else { 2. };
+            assert_eq!(
+                PixelAspect::Auto.resolve(Some(2.), Orientation(o)),
+                expected
+            );
+            assert_eq!(
+                PixelAspect::Custom(2.).resolve(None, Orientation(o)),
+                expected
+            );
+        }
+        assert_eq!(PixelAspect::Auto.resolve(None, Orientation(6)), 1.);
+    }
     #[test]
     fn cloned_planes_share_storage_until_written() {
         let size = Size::new(4, 2).unwrap();
