@@ -110,8 +110,6 @@ pub struct ViewerShared {
     pub lut: Option<Arc<crate::render::ViewerLut>>,
     /// The pixel aspect ratio setting the image is shown with.
     pub pixel_aspect: PixelAspect,
-    /// The export writes ProRes movies, which do not carry the ratio.
-    pub movie: bool,
     /// The viewer is its own native window (keys apply whenever it has focus).
     native: bool,
     /// Screen point a modifier zoom keeps fixed while it lasts.
@@ -137,7 +135,7 @@ struct Shown {
     display: display::Display,
     lut: Option<u64>,
     view: (Framing, f32, [f32; 2]),
-    pixel_aspect: (PixelAspect, bool),
+    pixel_aspect: PixelAspect,
 }
 /// Inner window sizes (points) before and as requested by a window fit.
 #[derive(Clone, Copy)]
@@ -180,7 +178,6 @@ impl ViewerShared {
             requested_frame: None,
             lut: None,
             pixel_aspect: PixelAspect::Auto,
-            movie: false,
             native: false,
             zoom_anchor: None,
             resize_window: false,
@@ -338,7 +335,7 @@ pub fn changed(s: &mut ViewerShared) -> bool {
         display: s.state.display,
         lut: s.lut.as_ref().map(|l| l.id),
         view: (s.framing, s.zoom, s.center),
-        pixel_aspect: (s.pixel_aspect, s.movie),
+        pixel_aspect: s.pixel_aspect,
     };
     if s.shown.as_ref() == Some(&shown) {
         return false;
@@ -1090,7 +1087,7 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
                 return;
             };
             let aspect = image.view.pixel_aspect(s.pixel_aspect);
-            let shown = if aspect != 1. && !s.movie {
+            let shown = if aspect != 1. {
                 format!(" · PAR {aspect:.2}")
             } else {
                 String::new()
@@ -1099,16 +1096,6 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
                 "{}×{}{shown} · r{}",
                 image.view.width, image.view.height, image.revision,
             ));
-            if aspect != 1. && s.movie {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("⚠ PAR {aspect:.2} — not written to ProRes"),
-                )
-                .on_hover_text(
-                    "The viewer shows the pixel aspect ratio, but QuickTime movies are \
-                     written without it: set the ratio in the edit or player.",
-                );
-            }
             ui.label("|");
             let timing = egui::Label::new(
                 RichText::new(timing_summary(&image.timings, image.start)).strong(),

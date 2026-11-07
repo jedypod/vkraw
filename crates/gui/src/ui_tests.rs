@@ -2551,16 +2551,15 @@ fn the_viewer_stretches_by_the_pixel_aspect_ratio_and_reports_it() {
     }
     assert_eq!(layout(&h).1.aspect, 1.5);
 
-    // ProRes previews the ratio and warns that the movie drops it.
+    // ProRes previews and reports the ratio like EXR: the movie carries it.
     h.state_mut().settings.pixel_aspect_ratio = 2.;
     h.state_mut().settings.format = Format::ProRes;
     h.state_mut().settings_changed();
-    until(&mut h, "ProRes preview", |a| viewer(a).movie);
     for _ in 0..3 {
         h.step();
     }
     assert_eq!(layout(&h).1.aspect, 2.);
-    h.get_by_label("⚠ PAR 2.00 — not written to ProRes");
+    h.get_by_label(&format!("{w}×{ht} · PAR 2.00 · r{revision}"));
     // Square pixels say nothing.
     h.state_mut().settings.pixel_aspect_ratio = 1.;
     h.state_mut().settings_changed();

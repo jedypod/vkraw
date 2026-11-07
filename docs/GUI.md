@@ -279,14 +279,13 @@ The first preview uses a placeholder until its pixels arrive. Encoder settings
 do not re-render.
 
 Non-square pixels are drawn stretched across by the frame's pixel aspect
-ratio, as the EXR declares it: a 2x anamorphic frame appears twice as wide as
+ratio, as the EXR or movie declares it: a 2x anamorphic frame appears twice as wide as
 it is stored. The zoom shown is per stored row (at 100% a 2x frame's pixels
 are two screen pixels wide and one tall); fit, fill and the window fit use the
 stretched width. Changing the ratio applies at once, without developing again.
 The pixel inspector still reports stored pixel coordinates. The status line
 shows the ratio after the resolution when it is not 1 (`4096×2160 · PAR
-2.00`); with ProRes output it shows *⚠ PAR 2.00 — not written to ProRes*
-instead, since the movie will be written without it.
+2.00`), for EXR and ProRes output alike.
 
 ### Snapshot comparison
 

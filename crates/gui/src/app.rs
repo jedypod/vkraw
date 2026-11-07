@@ -1097,7 +1097,6 @@ impl VKrawApp {
             PixelAspect::Custom(r) if !PixelAspect::RANGE.contains(&r) => viewer.pixel_aspect,
             aspect => aspect,
         };
-        viewer.movie = self.settings.movie();
         viewer.correction = effective.as_ref().and_then(|e| viewer.state.correction(e));
         viewer.mode_label = match self.settings.cfa() {
             Some(mode) => format!("CFA mosaic, level {}", mode.number()),
