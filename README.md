@@ -365,7 +365,11 @@ bitstream, at a fraction of a full decode's cost:
 | Blackmagic RAW, large-block layout (URSA Cine 12K LF, 17K) | 2/3 | 1/3 | 1/6 |
 
 A level a clip lacks gives its smallest; a ProRes RAW clip too small for any
-level gives its mosaic. ProRes RAW's own full-size demosaic is not used.
+level gives its mosaic. ProRes RAW's own full-size demosaic is not used. With
+`--backend auto` or `gpu` the mosaic is decoded on the GPU, with the same
+samples, and stays there for the demosaic: it is read back once for the CPU's
+stages (highlight reconstruction by default) and not uploaded again, which
+about halves the CPU time per frame.
 
 Blackmagic RAW has no mosaic to give: braw_rs reconstructs it (luma-guided,
 colour-ratio or four-colour lattice, by sensor and codec layout). With

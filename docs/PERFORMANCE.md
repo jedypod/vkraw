@@ -306,3 +306,23 @@ backend, RTX 3060, release build, two rounds on a machine at load average
 RHI (the default) still needs the planes on the CPU, so such exports keep
 the readback route until RHI runs on the GPU.
 
+## ProRes RAW mosaics decoded on the GPU (2026-11-06)
+
+A full-size ProRes RAW frame is decoded on the GPU, read back once for the
+host stages and parked, and its demosaic claims the parked mosaic instead of
+uploading it ([ARCHITECTURE.md](ARCHITECTURE.md)); before, the CPU decoded,
+linearized and normalized it and the demosaic uploaded it. Decode and develop
+(no encode) of the first 12 frames at the default settings (RHI on, half
+output), one frame at a time, auto backend, RTX 3060, release build, two
+rounds on a machine at load average 12-17:
+
+| Clip | Wall per frame, CPU decode | GPU decode | CPU per frame, CPU decode | GPU decode |
+|---|---:|---:|---:|---:|
+| a7S III 4264x2408 | 153-216 ms | 143-167 ms | 988-1047 ms | 477-486 ms |
+| Lumix S5 5888x3312 | 272-298 ms | 257-258 ms | 1601-1665 ms | 828-892 ms |
+| iPhone 17 4224x3024 (turned) | 192-210 ms | 177-185 ms | 1143-1165 ms | 567-618 ms |
+
+CPU time per frame halves; wall time drops 5-25 % for a frame decoded alone,
+and an export decoding several frames at once gains from the freed threads.
+Every frame's demosaic claimed its parked mosaic.
+

@@ -63,7 +63,7 @@ produces the same pixels in either.
 
 | # | Stage | What it does | Where it runs |
 |---|---|---|---|
-| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`, Blackmagic RAW through `braw_rs`, which only gives RGB), and unpacks sensor values. A ProRes RAW or Blackmagic RAW clip can be asked for a decoder downscale level instead: the decoder's reduced RGB, at a size that depends on the clip (`Levels`); stages 3 to 8 then run as for a source stored demosaiced. A full-size Blackmagic RAW frame is decoded on the GPU when the backend takes it (`try_develop_braw`) | CPU; full-size Blackmagic RAW GPU |
+| 1 | **Decode** | Reads a still RAW file with the `rawler` decoder, or one frame of a clip (MLV through `mlvio`, ProRes RAW through `proresraw_rs`, Blackmagic RAW through `braw_rs`, which only gives RGB), and unpacks sensor values. A ProRes RAW or Blackmagic RAW clip can be asked for a decoder downscale level instead: the decoder's reduced RGB, at a size that depends on the clip (`Levels`); stages 3 to 8 then run as for a source stored demosaiced. A full-size Blackmagic RAW frame is decoded on the GPU when the backend takes it (`try_develop_braw`); so is a full-size ProRes RAW mosaic (`try_decode_mosaic`), which stays parked on the GPU for the demosaic | CPU; full-size Blackmagic RAW and ProRes RAW GPU |
 | 2 | **Normalize + orient** | Subtracts the black level and scales so the white level is 1.0, writing the mosaic already turned to the recorded EXIF orientation (or as stored, with `--ignore-orientation`). Signed values (below black) and values above white are kept. Every later step works in output orientation | CPU |
 | 3 | **Hot-pixel repair** *(off by default)* | Replaces isolated stuck-bright or stuck-dark photosites with a bound from their neighbours | CPU |
 | 3b | **Lateral CA measurement** *(off by default)* | Solves the radial shift of red and blue against green on the repaired mosaic; the solve is applied before reconstruction (4b) | CPU |
@@ -480,17 +480,24 @@ that is at least the request and at most twice it, or allocates a new one.
   so a reused block is idle. `queue.write_buffer`, which wgpu backs with a
   fresh staging buffer per call, is about six times slower for a 24 MP
   plane (`examples/bus.rs`); small uniforms keep it.
-- **Residency.** The axial CA pass *parks* its lease: its blocks return
-  to the free list, and the one holding the corrected mosaic keeps a tag
-  naming the frame. The host frame carries a matching token
-  (`RawFrame::gpu_resident`). Every host write to the mosaic after the
-  pass reaches the token: the highlight method's repairs and the mirrored
-  border record their sites, and any other write bumps its revision. The
+- **Residency.** A ProRes RAW mosaic decoded on the GPU
+  (`crates/vulkan/src/prores_raw.rs`: proresraw_rs's `record_decode`, then
+  one pass that gathers each output sensel in the frame's orientation and
+  looks its code up in a host-built table of the curve and the
+  normalization, so the samples are the host's bit for bit) and the axial
+  CA pass both *park* their lease: its blocks return to the free list, and
+  the one holding the mosaic keeps a tag naming the frame. The host frame
+  carries a matching token (`RawFrame::gpu_resident`) next to its copy of
+  the mosaic, read back for the host stages. Every host write to the
+  mosaic after the park reaches the token: the highlight method's repairs
+  and the mirrored border record their sites, and any other write (hot
+  pixel repair, the host lateral CA warp, another CFA stage) bumps its
+  revision. The
   demosaic then *claims* the tagged block into its own lease instead of
   uploading the plane, copies it into a working plane (the demosaic
   transforms its input in place) and scatters the recorded sites' current
   values into the copy (one small staged upload and one dispatch). The
-  claimed block still holds the axial pass's mosaic, so it is parked again
+  claimed block still holds the parked mosaic, so it is parked again
   under the same tag when the frame's lease returns: every develop of the
   same frame, such as a preview edit resumed from the cache, claims it and
   sends its own patch, which a white balance edit changes through RHI's
