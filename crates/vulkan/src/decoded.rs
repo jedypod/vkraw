@@ -9,7 +9,7 @@
 //! The host normalizes with an f32 division, which GPUs do not round
 //! correctly (Vulkan allows 2.5 ulp), so the output equals the host develop's
 //! to that precision rather than bit for bit.
-use crate::{VulkanBackend, gpu, lateral_ca, output};
+use crate::{VulkanBackend, arena::Request, gpu, lateral_ca, output};
 use anyhow::Result;
 use vkraw_core::{
     backend::{DecodeJob, GpuDeveloped},
@@ -78,9 +78,190 @@ impl Develop<'_> {
             && output::packed_bytes(size)
                 <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
     }
+    /// [`tail_bytes`] of this develop for planes of `size`, `plane` bytes
+    /// each.
+    pub(crate) fn tail_bytes(&self, size: Size, plane: u64, limits: &wgpu::Limits) -> Option<u64> {
+        tail_bytes(size, plane, self.half(size, limits), self.correction.is_some())
+    }
+}
+
+/// What a decoder's adapter recorded before the tail: which of its buffers
+/// hold the red, green and blue planes, normalized as the host normalizes
+/// them, the bytes it uploaded and the tiles its decode skipped.
+pub(crate) struct Recorded {
+    pub planes: [usize; 3],
+    pub uploaded: usize,
+    pub skipped_tiles: usize,
 }
 
 impl VulkanBackend {
+    /// One deferred develop under `owner`'s lease of `budget` bytes: the
+    /// buffers of `requests` taken through the lease, `record` recording
+    /// the decoder's work into them, then the tail on the planes it names
+    /// (each of `size`, `plane` bytes), in one submission; only the output
+    /// is read back, waited for and copied without the GPU lock. f32
+    /// output, coloured as stored, is turned here as the host turns the
+    /// planes it decodes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_deferred(
+        &self,
+        owner: &'static str,
+        requests: &[Request],
+        budget: u64,
+        (size, plane): (Size, u64),
+        develop: Develop<'_>,
+        record: impl FnOnce(
+            &crate::State,
+            &mut wgpu::CommandEncoder,
+            &[wgpu::Buffer],
+        ) -> Result<Recorded>,
+        route: &mut Route,
+    ) -> Result<GpuDeveloped> {
+        use crate::{Epilogue, Output, Tail};
+        use std::time::Instant;
+        use vkraw_core::{
+            backend::Developed,
+            image::{Plane, RgbImage},
+        };
+        let half = develop.half(size, &self.limits);
+        let lateral = develop
+            .correction
+            .map(|correction| -> Result<_> {
+                Ok(lateral_ca::Lateral {
+                    rect: vkraw_core::lateral_ca::analysis(correction.area, size)?,
+                    correction,
+                    native_log: false,
+                })
+            })
+            .transpose()?;
+        let guard = self.lock_state(owner);
+        let state: &crate::State = &guard;
+        let mut frame =
+            crate::profile::Frame::new(self, route.timing, crate::profile::QUERY_CAPACITY);
+        frame.lock_wait(guard.wait());
+        let lease = self.open_lease(state, owner, budget)?;
+        frame.profile.processed_pixels = size.pixels();
+        {
+            // The tail's helpers take their buffers through the frame's
+            // lease and add to its record, as in a demosaic.
+            let mut held = state.borrow_mut();
+            held.frame = Some(lease);
+            held.profile = Some(frame);
+        }
+        // Admission cannot prevent another process consuming VRAM between the
+        // check and the allocation: balance both scopes on every return path.
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let recorded = (|| -> Result<(crate::Readback, usize)> {
+            let recording = Instant::now();
+            let buffers: Vec<wgpu::Buffer> = requests
+                .iter()
+                .map(|r| self.workspace_buffer(state, r.label, r.bytes, r.usage))
+                .collect();
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(owner),
+                });
+            self.begin_profiled_encoder(state, &mut encoder);
+            let stage = self.profile_stage_started(state, &mut encoder, || owner.into());
+            let Recorded {
+                planes,
+                uploaded,
+                skipped_tiles,
+            } = record(state, &mut encoder, &buffers)?;
+            self.profile_stage_finished(state, &mut encoder, stage);
+            self.profile(state, |frame| frame.uploaded(recording, uploaded));
+            let tail = Tail {
+                transfer: None,
+                post: None,
+                lateral,
+                mosaic: None,
+                resident: None,
+                orientation: develop.orientation,
+                // As close to the host's develop as the decode allows.
+                epilogue: Epilogue::Color {
+                    color: develop.color,
+                    half,
+                    unfused: true,
+                },
+            };
+            let planes = planes.map(|i| &buffers[i]);
+            let readback = self.read_rgb(state, encoder, planes, size, plane, tail)?;
+            Ok((readback, skipped_tiles))
+        })();
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let allocation = pollster::block_on(self.device.pop_error_scope());
+        let recorded = match allocation.or(validation) {
+            Some(error) => Err(anyhow::Error::new(error).context(owner)),
+            None => recorded,
+        };
+        let lease = state.borrow_mut().frame.take();
+        // Invariant: put in place above, before the recording.
+        let mut frame = state
+            .borrow_mut()
+            .profile
+            .take()
+            .expect("the frame's record is in place");
+        let ((readback, skipped_tiles), lease) = match (recorded, lease) {
+            (Ok(recorded), Some(lease)) => (recorded, lease),
+            (recorded, lease) => {
+                let error = recorded
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("GPU frame lease missing"));
+                // A frame the decoder refuses fails before anything is
+                // submitted, so its buffers are untouched; after any other
+                // failure they are dropped.
+                if let Some(lease) = lease {
+                    if crate::classify(&error) == crate::Failure::Frame {
+                        self.restore_lease(state, lease, None);
+                    } else {
+                        drop(lease);
+                    }
+                }
+                self.publish(state);
+                return Err(error);
+            }
+        };
+        self.publish(state);
+        drop(guard);
+        let output = readback.finish(self, &mut frame);
+        #[cfg(test)]
+        let output = output.and_then(|output| self.hooks.fault().map(|()| output));
+        let counts = lease.counts();
+        let guard = self.lock_state(owner);
+        frame.lock_wait(guard.wait());
+        let state: &crate::State = &guard;
+        if crate::keeps_buffers(&output) {
+            self.restore_lease(state, lease, None);
+        } else {
+            drop(lease);
+        }
+        self.publish(state);
+        if output.is_ok() {
+            route.gpu = Some(frame.detail());
+        }
+        self.finish_profile(state, counts, frame);
+        drop(guard);
+        let orientation = develop.orientation;
+        let developed = match output? {
+            Output::Half(half) => Developed::Half(half),
+            Output::Rgb(rgb) => {
+                Developed::Rgb(RgbImage::from_planes(rgb.into_planes().map(|plane| {
+                    if orientation == Orientation::IDENTITY {
+                        return plane;
+                    }
+                    let samples = plane.data();
+                    Plane::from_fn_oriented(size, orientation, |x, y| samples[y * size.width + x])
+                }))?)
+            }
+        };
+        Ok(GpuDeveloped {
+            developed,
+            skipped_tiles,
+        })
+    }
+
     /// [`vkraw_core::backend::ComputeBackend::try_develop_deferred`] for
     /// each decoder this backend decodes.
     pub(crate) fn gpu_develop_deferred(

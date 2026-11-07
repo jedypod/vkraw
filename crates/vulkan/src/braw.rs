@@ -341,9 +341,9 @@ impl super::VulkanBackend {
     /// [`crate::decoded`]'s Blackmagic RAW adapter, in bands of `band_rows`
     /// rows when given: the entropy decode on this thread before the GPU
     /// lock, then one submission records the transforms, the reconstruction,
-    /// the normalization by `levels` and [`Self::read_rgb`]'s tail, and only
-    /// the output is read back. None when [`Self::braw_plan`] leaves the
-    /// frame to the host.
+    /// the normalization by `levels` and the develop's tail, and only the
+    /// output is read back. None when [`Self::braw_plan`] leaves the frame
+    /// to the host.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn develop_braw_deferred(
         &self,
@@ -355,20 +355,13 @@ impl super::VulkanBackend {
         band_rows: Option<usize>,
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
-        use crate::{Epilogue, Output, Tail};
-        use vkraw_core::{
-            backend::{Developed, GpuDeveloped},
-            image::{Orientation, Plane, RgbImage, Size},
-        };
+        use vkraw_core::image::Size;
         let header = split_sample(sample)
             .and_then(|s| parse_header(s.picture))
             .map_err(frame_error)?;
         let size = Size::new(crop.width, crop.height)?;
-        let half = develop.half(size, &self.limits);
         let plane = gpu::rgb_plane_bytes(crop);
-        let Some(tail) =
-            crate::decoded::tail_bytes(size, plane, half, develop.correction.is_some())
-        else {
+        let Some(tail) = develop.tail_bytes(size, plane, &self.limits) else {
             return Ok(None);
         };
         let Some((rows, footprint, budget)) =
@@ -376,160 +369,43 @@ impl super::VulkanBackend {
         else {
             return Ok(None);
         };
-        let lateral = develop
-            .correction
-            .map(|correction| -> Result<_> {
-                Ok(crate::lateral_ca::Lateral {
-                    rect: vkraw_core::lateral_ca::analysis(correction.area, size)?,
-                    correction,
-                    native_log: false,
-                })
-            })
-            .transpose()?;
         // The long serial part, on this thread before the GPU lock, so
         // several frames' entropy decodes overlap.
         let coefficients = braw_rs::decoder::decode_coefficients(sample).map_err(frame_error)?;
         let incomplete = coefficients.incomplete_tiles.len();
-        let guard = self.lock_state(OWNER);
-        let state: &crate::State = &guard;
-        let mut frame =
-            crate::profile::Frame::new(self, route.timing, crate::profile::QUERY_CAPACITY);
-        frame.lock_wait(guard.wait());
+        let uploaded = UPLOADED
+            .map(|i| footprint.requests[i].bytes as usize)
+            .iter()
+            .sum();
         let pipelines = self.braw_pipelines()?;
-        let lease = self.open_lease(state, OWNER, budget)?;
-        frame.profile.processed_pixels = size.pixels();
-        {
-            // The tail's helpers take their buffers through the frame's
-            // lease and add to its record, as in a demosaic.
-            let mut held = state.borrow_mut();
-            held.frame = Some(lease);
-            held.profile = Some(frame);
-        }
-        // Admission cannot prevent another process consuming VRAM between the
-        // check and the allocation: balance both scopes on every return path.
-        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let recorded = (|| -> Result<crate::Readback> {
-            let recording = Instant::now();
-            let buffers: [wgpu::Buffer; READBACK] = std::array::from_fn(|i| {
-                let request = &footprint.requests[i];
-                self.workspace_buffer(state, request.label, request.bytes, request.usage)
-            });
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("Blackmagic RAW deferred develop"),
-                });
-            self.begin_profiled_encoder(state, &mut encoder);
-            let stage = self.profile_stage_started(state, &mut encoder, || "braw".into());
-            record_braw(
-                &self.device,
-                pipelines,
-                &mut encoder,
-                &coefficients,
-                params,
-                crop,
-                rows,
-                &std::array::from_fn(|i| &buffers[i]),
-            )?;
-            let planes = [&buffers[RED], &buffers[RED + 1], &buffers[RED + 2]];
-            self.dispatch_normalize(state, &mut encoder, planes, size.pixels(), levels)?;
-            self.profile_stage_finished(state, &mut encoder, stage);
-            let uploaded = UPLOADED.map(|i| footprint.requests[i].bytes as usize);
-            self.profile(state, |frame| {
-                frame.uploaded(recording, uploaded.iter().sum())
-            });
-            let tail = Tail {
-                transfer: None,
-                post: None,
-                lateral,
-                mosaic: None,
-                resident: None,
-                orientation: develop.orientation,
-                // As close to the host's develop as the normalization allows.
-                epilogue: Epilogue::Color {
-                    color: develop.color,
-                    half,
-                    unfused: true,
-                },
-            };
-            self.read_rgb(state, encoder, planes, size, plane, tail)
-        })();
-        drop(coefficients);
-        let validation = pollster::block_on(self.device.pop_error_scope());
-        let allocation = pollster::block_on(self.device.pop_error_scope());
-        let recorded = match allocation.or(validation) {
-            Some(error) => Err(anyhow::Error::new(error).context("Blackmagic RAW on the GPU")),
-            None => recorded,
-        };
-        let lease = state.borrow_mut().frame.take();
-        // Invariant: put in place above, before the recording.
-        let mut frame = state
-            .borrow_mut()
-            .profile
-            .take()
-            .expect("the frame's record is in place");
-        let (readback, lease) = match (recorded, lease) {
-            (Ok(readback), Some(lease)) => (readback, lease),
-            (recorded, lease) => {
-                let error = recorded
-                    .err()
-                    .unwrap_or_else(|| anyhow::anyhow!("GPU frame lease missing"));
-                // A frame the crate refuses fails before anything is
-                // submitted, so its buffers are untouched; after any other
-                // failure they are dropped.
-                if let Some(lease) = lease {
-                    if crate::classify(&error) == crate::Failure::Frame {
-                        self.restore_lease(state, lease, None);
-                    } else {
-                        drop(lease);
-                    }
-                }
-                self.publish(state);
-                return Err(error);
-            }
-        };
-        // Wait for the download and copy it out without the GPU lock, as a
-        // demosaic does: the readback is this lease's.
-        self.publish(state);
-        drop(guard);
-        let output = readback.finish(self, &mut frame);
-        #[cfg(test)]
-        let output = output.and_then(|output| self.hooks.fault().map(|()| output));
-        let counts = lease.counts();
-        let guard = self.lock_state("Blackmagic RAW return");
-        frame.lock_wait(guard.wait());
-        let state: &crate::State = &guard;
-        if crate::keeps_buffers(&output) {
-            self.restore_lease(state, lease, None);
-        } else {
-            drop(lease);
-        }
-        self.publish(state);
-        if output.is_ok() {
-            route.gpu = Some(frame.detail());
-        }
-        self.finish_profile(state, counts, frame);
-        drop(guard);
-        let orientation = develop.orientation;
-        let developed = match output? {
-            Output::Half(half) => Developed::Half(half),
-            // Coloured in place as stored: turned here, as the host turns
-            // the planes it decodes.
-            Output::Rgb(rgb) => {
-                Developed::Rgb(RgbImage::from_planes(rgb.into_planes().map(|plane| {
-                    if orientation == Orientation::IDENTITY {
-                        return plane;
-                    }
-                    let samples = plane.data();
-                    Plane::from_fn_oriented(size, orientation, |x, y| samples[y * size.width + x])
-                }))?)
-            }
-        };
-        Ok(Some(GpuDeveloped {
-            developed,
-            skipped_tiles: incomplete,
-        }))
+        let developed = self.run_deferred(
+            OWNER,
+            &footprint.requests[..READBACK],
+            budget,
+            (size, plane),
+            develop,
+            |state, encoder, buffers| {
+                record_braw(
+                    &self.device,
+                    pipelines,
+                    encoder,
+                    &coefficients,
+                    params,
+                    crop,
+                    rows,
+                    &std::array::from_fn(|i| &buffers[i]),
+                )?;
+                let planes = [&buffers[RED], &buffers[RED + 1], &buffers[RED + 2]];
+                self.dispatch_normalize(state, encoder, planes, size.pixels(), levels)?;
+                Ok(crate::decoded::Recorded {
+                    planes: [RED, RED + 1, RED + 2],
+                    uploaded,
+                    skipped_tiles: incomplete,
+                })
+            },
+            route,
+        )?;
+        Ok(Some(developed))
     }
 
     /// The crate's pipelines, compiled on first use.
