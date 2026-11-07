@@ -277,6 +277,7 @@ impl VulkanBackend {
         match job {
             DecodeJob::Braw {
                 sample,
+                scale,
                 params,
                 crop,
                 black,
@@ -285,6 +286,7 @@ impl VulkanBackend {
                 sample,
                 params,
                 *crop,
+                *scale,
                 (*black, *white),
                 develop,
                 None,

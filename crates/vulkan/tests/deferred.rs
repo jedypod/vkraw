@@ -11,7 +11,7 @@ use vkraw_core::{
     backend::{ComputeBackend, CpuBackend},
     develop::{self, DevelopOptions, DevelopedFrame, DevelopedPixels},
     encoding::ExrSampleType,
-    raw::{DecodeRequest, Decoded},
+    raw::{DecodeRequest, Decoded, Level, Samples},
     source::{self, FrameSource},
     trace::Route,
 };
@@ -27,9 +27,10 @@ fn gpu() -> Option<VulkanBackend> {
     }
 }
 
-fn options() -> DevelopOptions {
+fn options(samples: Samples) -> DevelopOptions {
     DevelopOptions {
         highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+        samples,
         ..Default::default()
     }
 }
@@ -37,10 +38,11 @@ fn options() -> DevelopOptions {
 /// Frame 0 of `path` developed as a batch develops it on `backend`.
 fn develop_on(
     path: &Path,
+    samples: Samples,
     backend: &dyn ComputeBackend,
     sample_type: ExrSampleType,
 ) -> DevelopedFrame {
-    let options = options();
+    let options = options(samples);
     let source = FrameSource::clip_frame(path, 0);
     let request = DecodeRequest::for_options(&options);
     let mut route = Route::default();
@@ -53,7 +55,7 @@ fn develop_on(
     }
 }
 
-fn samples(frame: &DevelopedFrame) -> Vec<f32> {
+fn values(frame: &DevelopedFrame) -> Vec<f32> {
     match &frame.pixels {
         DevelopedPixels::Rgb(rgb) => rgb
             .planes()
@@ -93,22 +95,30 @@ fn deferred_frames_develop_on_the_gpu_as_on_the_cpu() {
     for name in ["pocket4k", "cc6k_c116"] {
         let path = temp.path().join(format!("{name}.braw"));
         write_clip(&dir, &path, fixture(name), 1);
-        for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
-            let cpu = develop_on(&path, &CpuBackend, sample_type);
+        let cases = std::iter::once(Samples::Mosaic)
+            .chain(Level::ALL.map(Samples::Downscaled))
+            .flat_map(|s| [(s, ExrSampleType::Float), (s, ExrSampleType::Half)]);
+        for (samples, sample_type) in cases {
+            let cpu = develop_on(&path, samples, &CpuBackend, sample_type);
             for backend in [&gpu as &dyn ComputeBackend, &auto] {
-                let developed = develop_on(&path, backend, sample_type);
+                let developed = develop_on(&path, samples, backend, sample_type);
                 let step = match sample_type {
                     ExrSampleType::Float => 1e-6,
                     ExrSampleType::Half => 1. / 1024.,
                 };
-                let (a, b) = (samples(&developed), samples(&cpu));
+                let (a, b) = (values(&developed), values(&cpu));
                 assert_eq!(a.len(), b.len(), "{name}");
                 let off = a
                     .iter()
                     .zip(&b)
                     .filter(|&(a, b)| (a - b).abs() > b.abs().max(1. / 16384.) * step + 1e-7)
                     .count();
-                assert_eq!(off, 0, "{name} {sample_type:?} on {}", backend.name());
+                assert_eq!(
+                    off,
+                    0,
+                    "{name} {samples:?} {sample_type:?} on {}",
+                    backend.name()
+                );
                 assert_eq!(developed.crop, cpu.crop);
                 assert_eq!(developed.warnings, cpu.warnings);
                 assert_eq!(

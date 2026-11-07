@@ -461,23 +461,25 @@ impl Braw {
         }
         .frame_planes(rgb, request.normalize, recorded, applied, metadata)
     }
-    /// The rectangle of frame `index`'s coded picture a full-size decode
+    /// The rectangle of frame `index`'s coded picture a decode at `scale`
     /// reconstructs, after checking the frame's header against the clip.
-    fn full_crop(&self, index: u32, sample: &[u8]) -> Result<braw_rs::reconstruct::Rect> {
+    fn crop_at(
+        &self,
+        index: u32,
+        sample: &[u8],
+        scale: Scale,
+    ) -> Result<braw_rs::reconstruct::Rect> {
         let header = picture_header(sample)?;
         self.check_frame(index, &header)?;
-        Ok(self
-            .meta
-            .crop_rect(self.mode, Scale::Full)
-            .unwrap_or_else(|| {
-                let (width, height) = braw_rs::Frame::plane_sizes(&header, Scale::Full).luma;
-                braw_rs::reconstruct::Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                }
-            }))
+        Ok(self.meta.crop_rect(self.mode, scale).unwrap_or_else(|| {
+            let (width, height) = braw_rs::Frame::plane_sizes(&header, scale).luma;
+            braw_rs::reconstruct::Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            }
+        }))
     }
     /// The planes of full-size frame `index` from `backend`'s GPU, or None
     /// when it does not take the frame.
@@ -489,7 +491,7 @@ impl Braw {
         backend: &dyn ComputeBackend,
         route: &mut Route,
     ) -> Result<Option<DecoderPlanes>> {
-        let crop = self.full_crop(index, sample)?;
+        let crop = self.crop_at(index, sample, Scale::Full)?;
         let Some(gpu) = backend.try_develop_braw(sample, params, crop, route)? else {
             return Ok(None);
         };
@@ -717,7 +719,7 @@ impl Clip for Braw {
         self.rgb(index, sample, level, &request, orientation, backend, route)
             .map(Decoded::Rgb)
     }
-    /// A full-size, normalized frame; levels decode on the host.
+    /// A normalized frame, at full size or at a decoder downscale level.
     fn deferred(
         &self,
         index: u32,
@@ -728,42 +730,58 @@ impl Clip for Braw {
             Samples::Downscaled(l) => self.levels.resolve(l),
             Samples::Mosaic => None,
         };
-        if level.is_some() || request.normalize != Normalize::Yes {
+        if request.normalize != Normalize::Yes {
             return Ok(None);
         }
+        let size = level.map_or(self.size, |(_, size)| size);
+        let decode_scale = scale(level.map(|(l, _)| l));
         let sample = self.read(index)?;
-        let crop = self.full_crop(index, &sample)?;
+        let crop = self.crop_at(index, &sample, decode_scale)?;
         // The probe planned this size from the clip's.
         ensure!(
-            (crop.width, crop.height) == (self.size.width, self.size.height),
+            (crop.width, crop.height) == (size.width, size.height),
             "frame {index} decodes to {}x{}, not the planned size",
             crop.width,
             crop.height
         );
         let frame_meta = Self::frame_metadata(&sample)?;
-        let metadata = self.camera_metadata(index, frame_meta.as_ref());
+        let mut metadata = self.camera_metadata(index, frame_meta.as_ref());
         let params = self.params(
             metadata
                 .as_shot_gains
                 .context("frame without as-shot white balance gains")?,
             self.analog_gain(frame_meta.as_ref()),
         );
+        let mut demosaic = demosaic(params.method);
+        // As the host decode at a level says.
+        if let Some((l, size)) = level {
+            metadata
+                .exif
+                .insert("decoder-downscale".into(), l.number().to_string());
+            demosaic += &format!(
+                " at decoder downscale level {} ({}x{})",
+                l.number(),
+                size.width,
+                size.height
+            );
+        }
         let recorded = Orientation::IDENTITY;
         let applied = request.orient.resolve(recorded);
         let sensor = RgbSensor {
-            size: self.size,
-            stride: self.size.width,
-            crop: Rect::full(self.size),
-            active: Rect::full(self.size),
+            size,
+            stride: size.width,
+            crop: Rect::full(size),
+            active: Rect::full(size),
             black: params.black,
             white: WHITE,
             clipping: clipping(&params),
-            demosaic: demosaic(params.method),
+            demosaic,
         };
         let (crop_out, active_area) = sensor.geometry(applied)?;
         Ok(Some(DeferredFrame {
             job: DecodeJob::Braw {
                 sample: sample.into(),
+                scale: decode_scale,
                 params,
                 crop,
                 black: sensor.black,
@@ -771,7 +789,7 @@ impl Clip for Braw {
             },
             source: source.clone(),
             request,
-            size: self.size,
+            size,
             crop: crop_out,
             active_area,
             source_orientation: recorded,

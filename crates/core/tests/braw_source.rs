@@ -963,7 +963,7 @@ fn deferral_needs_a_willing_backend_and_no_host_stage() {
 }
 
 /// A deferred frame knows what the decoded frame knows but its pixels, in
-/// every orientation; levels are never deferred.
+/// every orientation and at every decoder downscale level.
 #[test]
 fn deferred_frames_carry_the_decoded_frames_geometry_and_metadata() {
     let Some(dir) = fixtures("deferred_frames_carry_the_decoded_frames_geometry_and_metadata")
@@ -1008,10 +1008,31 @@ fn deferred_frames_carry_the_decoded_frames_geometry_and_metadata() {
         assert_eq!(deferred.request, request);
         assert_eq!(deferred.source, source);
     }
-    let mut route = vkraw_core::trace::Route::default();
-    let level = request(Samples::Downscaled(Level::One), Normalize::Yes);
-    let decoded = source::decode_deferred(&source, level, &backend, &mut route).unwrap();
-    assert!(matches!(decoded, Decoded::Rgb(_)));
+    // Levels defer too, at their own size and with the host's metadata.
+    for l in Level::ALL {
+        let level = request(Samples::Downscaled(l), Normalize::Yes);
+        let mut route = vkraw_core::trace::Route::default();
+        let Decoded::Deferred(deferred) =
+            source::decode_deferred(&source, level, &backend, &mut route).unwrap()
+        else {
+            panic!("level {} defers", l.number());
+        };
+        let Decoded::Rgb(host) = source::decode(&source, level).unwrap() else {
+            panic!("a Blackmagic RAW frame is RGB");
+        };
+        assert_eq!(deferred.oriented_size(), host.rgb.size());
+        assert_eq!(deferred.demosaic, host.demosaic);
+        assert_eq!(deferred.metadata.exif, host.metadata.exif);
+        assert_eq!(deferred.clipping, host.clipping);
+        let vkraw_core::backend::DecodeJob::Braw { scale, crop, .. } = &deferred.job else {
+            panic!("a Blackmagic RAW job");
+        };
+        assert_ne!(*scale, braw_rs::Scale::Full);
+        assert_eq!(
+            (crop.width, crop.height),
+            (host.rgb.size().width, host.rgb.size().height)
+        );
+    }
 }
 
 /// A deferred frame the backend develops gets the host develop's metadata

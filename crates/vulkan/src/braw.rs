@@ -54,6 +54,7 @@ fn footprint(
     crop: Rect,
     band_rows: usize,
     limits: &wgpu::Limits,
+    scale: Scale,
 ) -> Footprint<BUFFERS> {
     use wgpu::BufferUsages as U;
     let request = |r: BufferRequest| Request {
@@ -66,8 +67,8 @@ fn footprint(
         usage: r.usage | usage,
         ..request(r)
     };
-    let shape = FrameShape::new(header, Scale::Full);
-    let d = gpu::decode_footprint(header, limits);
+    let shape = FrameShape::new(header, scale);
+    let d = gpu::decode_footprint(header, scale, limits);
     let v = gpu::develop_footprint(&shape, params, crop, band_rows, limits);
     Footprint::new([
         request(d.params),
@@ -162,7 +163,7 @@ fn record_braw(
         green: b(RED + 1),
         blue: b(RED + 2),
     };
-    let shape = FrameShape::new(&coefficients.header, Scale::Full);
+    let shape = FrameShape::new(&coefficients.header, coefficients.scale);
     pipelines
         .record_develop(
             device,
@@ -201,16 +202,17 @@ impl super::VulkanBackend {
         crop: Rect,
         band_rows: Option<usize>,
         tail: Option<u64>,
+        scale: Scale,
     ) -> Option<(usize, Footprint<BUFFERS>, u64)> {
         let limits = &self.limits;
         let limit = self
             .memory
             .limit(self.memory_policy, self.retained_bytes(), false);
-        let shape = FrameShape::new(header, Scale::Full);
+        let shape = FrameShape::new(header, scale);
         let mut rows =
             band_rows.unwrap_or_else(|| gpu::default_band_rows(&shape, params, crop, limits));
         loop {
-            let footprint = footprint(header, params, crop, rows, limits);
+            let footprint = footprint(header, params, crop, rows, limits, scale);
             if !within_limits(&footprint, limits) {
                 return None;
             }
@@ -256,7 +258,8 @@ impl super::VulkanBackend {
         let header = split_sample(sample)
             .and_then(|s| parse_header(s.picture))
             .map_err(frame_error)?;
-        let Some((rows, footprint, _)) = self.braw_plan(&header, params, crop, band_rows, None)
+        let Some((rows, footprint, _)) =
+            self.braw_plan(&header, params, crop, band_rows, None, Scale::Full)
         else {
             return Ok(None);
         };
@@ -350,6 +353,7 @@ impl super::VulkanBackend {
         sample: &[u8],
         params: &CameraParams,
         crop: Rect,
+        scale: Scale,
         levels: (f32, f32),
         develop: crate::decoded::Develop<'_>,
         band_rows: Option<usize>,
@@ -365,13 +369,14 @@ impl super::VulkanBackend {
             return Ok(None);
         };
         let Some((rows, footprint, budget)) =
-            self.braw_plan(&header, params, crop, band_rows, Some(tail))
+            self.braw_plan(&header, params, crop, band_rows, Some(tail), scale)
         else {
             return Ok(None);
         };
         // The long serial part, on this thread before the GPU lock, so
         // several frames' entropy decodes overlap.
-        let coefficients = braw_rs::decoder::decode_coefficients(sample).map_err(frame_error)?;
+        let coefficients =
+            braw_rs::decoder::decode_coefficients_scaled(sample, scale).map_err(frame_error)?;
         let incomplete = coefficients.incomplete_tiles.len();
         let uploaded = UPLOADED
             .map(|i| footprint.requests[i].bytes as usize)
@@ -672,11 +677,13 @@ mod tests {
         let limits = &base.limits;
         let shape = FrameShape::new(&header, Scale::Full);
         let whole = gpu::default_band_rows(&shape, &params, crop, limits);
-        let full = footprint(&header, &params, crop, whole, limits).bytes;
-        let banded = footprint(&header, &params, crop, MIN_BAND_ROWS, limits).bytes;
+        let full = footprint(&header, &params, crop, whole, limits, Scale::Full).bytes;
+        let banded = footprint(&header, &params, crop, MIN_BAND_ROWS, limits, Scale::Full).bytes;
         assert!(banded < full);
         let gpu = base.with_memory_limit(banded as usize).unwrap();
-        let (rows, _, _) = gpu.braw_plan(&header, &params, crop, None, None).unwrap();
+        let (rows, _, _) = gpu
+            .braw_plan(&header, &params, crop, None, None, Scale::Full)
+            .unwrap();
         assert!((MIN_BAND_ROWS..whole).contains(&rows), "{rows}");
         let expected = host(&sample, &params, crop);
         assert_identical(
@@ -900,6 +907,7 @@ mod tests {
                         &sample,
                         &params,
                         crop,
+                        Scale::Full,
                         levels(&params),
                         develop,
                         None,
@@ -994,6 +1002,7 @@ mod tests {
                 &sample,
                 &params,
                 crop,
+                Scale::Full,
                 (params.black, 65535.),
                 develop,
                 None,

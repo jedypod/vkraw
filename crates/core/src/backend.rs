@@ -233,10 +233,12 @@ pub struct ResourceEstimate {
 /// black)` as the host's decode normalizes it.
 #[derive(Clone)]
 pub enum DecodeJob {
-    /// A full-size Blackmagic RAW frame: its `sample`, reconstructed to
-    /// linear camera RGB of `crop` with `params`.
+    /// A Blackmagic RAW frame: its `sample`, decoded at `scale` (full size
+    /// or a decoder downscale level) and reconstructed to linear camera RGB
+    /// of `crop` (at that scale) with `params`.
     Braw {
         sample: std::sync::Arc<[u8]>,
+        scale: braw_rs::Scale,
         params: braw_rs::reconstruct::CameraParams,
         crop: braw_rs::reconstruct::Rect,
         black: f32,
