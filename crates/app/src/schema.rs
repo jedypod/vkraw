@@ -8,15 +8,15 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, Crop, DecoderDownscale, Existing, Format, GamutMode, GpuMemory, Inactive,
-        KELVIN, LateralCaMode, LutOutput, Mode, PixelAspectMode, SampleType, Settings,
-        WhiteBalanceMode, parse_cfa_layout,
+        BackendChoice, ClipExposureMode, Crop, DecoderDownscale, Existing, Format, GamutMode,
+        GpuMemory, Inactive, KELVIN, LateralCaMode, LutOutput, Mode, PixelAspectMode, SampleType,
+        Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use std::path::PathBuf;
 use vkraw_core::{
     backend::SettingKind,
-    color::{colorspace::COLORSPACES, gamut::Gamut},
+    color::{colorspace::COLORSPACES, exposure::ClipExposure, gamut::Gamut},
     develop::CfaMode,
     encoding::ExrCompression,
     image::{BayerPattern, PixelAspect},
@@ -30,6 +30,7 @@ pub enum Group {
     Demosaic,
     Highlights,
     WhiteBalance,
+    Exposure,
     Gamut,
     Geometry,
     Cfa,
@@ -39,11 +40,12 @@ pub enum Group {
     Performance,
 }
 impl Group {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Sensor,
         Self::Demosaic,
         Self::Highlights,
         Self::WhiteBalance,
+        Self::Exposure,
         Self::Gamut,
         Self::Geometry,
         Self::Cfa,
@@ -58,6 +60,7 @@ impl Group {
             Self::Demosaic => "Demosaic",
             Self::Highlights => "Highlights",
             Self::WhiteBalance => "White balance",
+            Self::Exposure => "Exposure",
             Self::Gamut => "Output gamut",
             Self::Geometry => "Geometry",
             Self::Cfa => "CFA export",
@@ -75,6 +78,7 @@ impl Group {
                 | Self::Demosaic
                 | Self::Highlights
                 | Self::WhiteBalance
+                | Self::Exposure
                 | Self::Gamut
                 | Self::Cfa
                 // The output format, with the output gamut or colorspace.
@@ -350,6 +354,20 @@ fn white_balance_off(s: &Settings) -> Inactive {
 }
 fn white_balance_mode(s: &Settings, mode: WhiteBalanceMode, reason: &'static str) -> Inactive {
     white_balance_off(s).or_else(|| (s.white_balance.mode != mode).then_some(reason))
+}
+fn clip_exposure_off(s: &Settings) -> Inactive {
+    (!s.clip_exposure_applies()).then_some("CFA export stays sensor-referred")
+}
+fn clip_exposure_choice(mode: ClipExposureMode) -> Choice {
+    let (label, help) = match mode {
+        ClipExposureMode::Metadata => (
+            "Metadata",
+            "What each clip records (Blackmagic RAW and ProRes RAW baseline exposure, DNG BaselineExposure); none for a source that records none.",
+        ),
+        ClipExposureMode::Off => ("Off", "No exposure change; output stays sensor-referred."),
+        ClipExposureMode::Custom => ("Custom", "The same stops for every clip."),
+    };
+    choice(mode.id(), label, help)
 }
 fn gamut_off(s: &Settings) -> Inactive {
     if s.movie() {
@@ -822,6 +840,45 @@ static FIELDS: &[Field] = &[
                 WhiteBalanceMode::Kelvin,
                 "Applies to Kelvin white balance",
             )
+        },
+    },
+    Field {
+        id: "clip-exposure",
+        label: "Default exposure",
+        group: Group::Exposure,
+        help: "A gain in stops applied in linear light just before the gamut conversion, for every clip that has no exposure of its own. Highlight reconstruction still works in sensor terms. CFA exports are not affected.",
+        kind: |_| Kind::Choice(ClipExposureMode::ALL.map(clip_exposure_choice).to_vec()),
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.clip_exposure.id().into()),
+        set: |s, v| {
+            find(&ClipExposureMode::ALL, ClipExposureMode::id, &v.choice()?)
+                .map(|m| s.clip_exposure = m)
+        },
+        inactive: clip_exposure_off,
+    },
+    Field {
+        id: "clip-exposure-ev",
+        label: "Custom exposure",
+        group: Group::Exposure,
+        help: "Stops applied to every clip without its own exposure.",
+        kind: |_| Kind::Float {
+            min: *ClipExposure::RANGE.start(),
+            max: *ClipExposure::RANGE.end(),
+            log: false,
+            slider: Some((-6., 6.)),
+        },
+        unit: "EV",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.clip_exposure_ev),
+        set: |s, v| v.float().map(|v| s.clip_exposure_ev = v),
+        inactive: |s| {
+            clip_exposure_off(s).or_else(|| {
+                (s.clip_exposure != ClipExposureMode::Custom)
+                    .then_some("Applies to custom exposure")
+            })
         },
     },
     Field {

@@ -39,7 +39,7 @@ fn white_balance_id(id: &str) -> bool {
 /// Whether a recorded setting only changes the colour matrix a develop ends
 /// with ([`crate::live_color`]).
 pub fn colour_matrix_id(id: &str) -> bool {
-    white_balance_id(id) || id == "gamut"
+    white_balance_id(id) || matches!(id, "gamut" | "clip-exposure" | "clip-exposure-ev")
 }
 
 /// The first stage a recorded processing setting feeds, or None for an id
@@ -74,7 +74,9 @@ pub fn processing_stage(id: &str) -> Option<Stage> {
         // Only a method that reads it ([`effective_stage`]).
         "white-balance" | "wb-gains" | "wb-kelvin" | "wb-tint" => Stage::Tint,
         "algorithm" | "demosaic-transfer" | "cfa-layout" => Stage::Demosaic,
-        "lowpass" | "sharpen" | "gamut" | "colorspace" => Stage::Develop,
+        "lowpass" | "sharpen" | "gamut" | "colorspace" | "clip-exposure" | "clip-exposure-ev" => {
+            Stage::Develop
+        }
         _ => return None,
     })
 }
@@ -116,7 +118,10 @@ mod tests {
     use super::*;
     use crate::{
         registry::Registries,
-        settings::{Crop, Format, GamutMode, LateralCaMode, Mode, Settings, WhiteBalanceMode},
+        settings::{
+            ClipExposureMode, Crop, Format, GamutMode, LateralCaMode, Mode, Settings,
+            WhiteBalanceMode,
+        },
     };
 
     fn resolved(settings: &Settings) -> Effective {
@@ -163,6 +168,12 @@ mod tests {
             WhiteBalanceMode::Kelvin,
         ] {
             with(&|s| s.white_balance.mode = mode);
+        }
+        for mode in ClipExposureMode::ALL {
+            with(&|s| {
+                s.clip_exposure = mode;
+                s.clip_exposure_ev = 1.5;
+            });
         }
         for mode in [
             GamutMode::Native,
@@ -212,6 +223,8 @@ mod tests {
             "wb-gains",
             "wb-kelvin",
             "wb-tint",
+            "clip-exposure",
+            "clip-exposure-ev",
             "backend",
             "cfa-clip-normalize",
             "algorithm",
@@ -291,6 +304,11 @@ mod tests {
         develop_only(keys(&|s| s.lowpass = !s.lowpass));
         develop_only(keys(&|s| s.sharpen = 0.3));
         develop_only(keys(&|s| s.gamut.mode = GamutMode::Builtin));
+        develop_only(keys(&|s| s.clip_exposure = ClipExposureMode::Off));
+        develop_only(keys(&|s| {
+            s.clip_exposure = ClipExposureMode::Custom;
+            s.clip_exposure_ev = 1.;
+        }));
         // RHI reads no white balance until neutralize is on.
         develop_only(keys(&|s| s.white_balance.mode = WhiteBalanceMode::None));
     }

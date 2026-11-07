@@ -667,6 +667,27 @@ mod tests {
         assert_eq!(loaded.pixel_aspect_ratio, 1.);
     }
     #[test]
+    fn clip_exposure_round_trips_and_older_files_use_the_metadata() {
+        use crate::settings::ClipExposureMode;
+        let s = Settings {
+            clip_exposure: ClipExposureMode::Custom,
+            clip_exposure_ev: -1.5,
+            ..Default::default()
+        };
+        let text = preset_text("scope", &s).unwrap();
+        assert!(text.contains("clip-exposure = \"custom\""), "{text}");
+        assert!(text.contains("clip-exposure-ev = -1.5"), "{text}");
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        assert_eq!(loaded.value.1, s);
+        let old = format!(
+            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+        );
+        let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap().value.1;
+        assert_eq!(loaded.clip_exposure, ClipExposureMode::Metadata);
+        assert_eq!(loaded.clip_exposure_ev, 0.);
+    }
+    #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
         let text = format!(
             "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"

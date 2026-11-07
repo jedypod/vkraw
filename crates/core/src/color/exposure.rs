@@ -15,6 +15,8 @@ pub enum ClipExposure {
     Custom(f64),
 }
 impl ClipExposure {
+    /// The stops a custom exposure may be set to.
+    pub const RANGE: std::ops::RangeInclusive<f64> = -6.0..=6.0;
     /// The exposure to apply, in stops, to a source recording `recorded`.
     pub fn stops(self, recorded: Option<f64>) -> f64 {
         match self {

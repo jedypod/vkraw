@@ -398,6 +398,28 @@ pub fn is_cube(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cube"))
 }
+/// Where the exposure of a clip with none of its own comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipExposureMode {
+    /// What the source records, none when it records none.
+    #[default]
+    Metadata,
+    /// No exposure change: output stays sensor-referred.
+    Off,
+    /// [`Settings::clip_exposure_ev`].
+    Custom,
+}
+impl ClipExposureMode {
+    pub const ALL: [Self; 3] = [Self::Metadata, Self::Off, Self::Custom];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Metadata => "metadata",
+            Self::Off => "off",
+            Self::Custom => "custom",
+        }
+    }
+}
 /// How the output's pixel aspect ratio is chosen ([`PixelAspect`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -495,6 +517,10 @@ pub struct Settings {
     /// Method id → setting id → value. Missing entries use the default.
     pub highlight_settings: BTreeMap<String, BTreeMap<String, f64>>,
     pub white_balance: WhiteBalanceSettings,
+    /// The exposure of a clip that has none of its own.
+    pub clip_exposure: ClipExposureMode,
+    /// The stops [`ClipExposureMode::Custom`] applies.
+    pub clip_exposure_ev: f64,
     pub gamut: GamutSettings,
     pub crop: Crop,
     pub orientation: OrientationSettings,
@@ -560,6 +586,8 @@ impl Default for Settings {
             highlight: develop.highlight.name().into(),
             highlight_settings: BTreeMap::new(),
             white_balance: WhiteBalanceSettings::default(),
+            clip_exposure: ClipExposureMode::Metadata,
+            clip_exposure_ev: 0.,
             gamut: GamutSettings::default(),
             crop: Crop::Active,
             orientation: OrientationSettings::default(),
@@ -699,6 +727,11 @@ impl Settings {
     }
     fn developed(&self) -> bool {
         self.mode == Mode::Developed
+    }
+    /// Whether the clip exposure contributes: developed output only, as CFA
+    /// exports stay sensor-referred.
+    pub fn clip_exposure_applies(&self) -> bool {
+        self.developed()
     }
     /// Whether white balance contributes to the result.
     pub fn white_balance_applies(&self) -> bool {
@@ -958,6 +991,29 @@ impl Settings {
             }
         } else {
             WhiteBalance::AsShot
+        };
+        let clip_exposure = if self.clip_exposure_applies() {
+            record("clip-exposure", self.clip_exposure.id().into());
+            match self.clip_exposure {
+                ClipExposureMode::Metadata => ClipExposure::Metadata,
+                ClipExposureMode::Off => ClipExposure::Off,
+                ClipExposureMode::Custom => {
+                    if !ClipExposure::RANGE.contains(&self.clip_exposure_ev) {
+                        issue(
+                            "clip-exposure-ev",
+                            format!(
+                                "clip exposure must be {}–{} stops",
+                                ClipExposure::RANGE.start(),
+                                ClipExposure::RANGE.end()
+                            ),
+                        );
+                    }
+                    record("clip-exposure-ev", self.clip_exposure_ev.to_string());
+                    ClipExposure::Custom(self.clip_exposure_ev)
+                }
+            }
+        } else {
+            ClipExposure::Off
         };
         let movie = self.movie();
         let colorspace = if movie {
@@ -1225,7 +1281,7 @@ impl Settings {
                 algorithm,
                 demosaic_transfer,
                 white_balance,
-                clip_exposure: ClipExposure::Off,
+                clip_exposure,
                 clip_exposure_overrides: Default::default(),
                 highlight,
                 gamut,
@@ -1278,6 +1334,41 @@ mod tests {
         settings
             .resolve(&Registries::BUILTIN)
             .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+    #[test]
+    fn clip_exposure_defaults_to_metadata_and_only_applies_to_developed_output() {
+        use vkraw_core::color::exposure::ClipExposure;
+        let mut s = Settings::default();
+        let metadata = resolved(&s);
+        assert_eq!(metadata.develop.clip_exposure, ClipExposure::Metadata);
+        s.clip_exposure = ClipExposureMode::Off;
+        let off = resolved(&s);
+        assert_eq!(off.develop.clip_exposure, ClipExposure::Off);
+        assert_ne!(off.processing_key(), metadata.processing_key());
+        // The custom value is kept but ignored until selected.
+        s.clip_exposure_ev = 2.;
+        assert_eq!(resolved(&s).processing_key(), off.processing_key());
+        assert_eq!(
+            s.inactive("clip-exposure-ev"),
+            Some("Applies to custom exposure")
+        );
+        s.clip_exposure = ClipExposureMode::Custom;
+        assert_eq!(s.inactive("clip-exposure-ev"), None);
+        assert_eq!(resolved(&s).develop.clip_exposure, ClipExposure::Custom(2.));
+        for bad in [-6.5, 7., f64::NAN] {
+            s.clip_exposure_ev = bad;
+            let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+            assert_eq!(issues[0].field, "clip-exposure-ev", "{bad}");
+        }
+        // CFA exports stay sensor-referred and record nothing.
+        s.mode = Mode::Cfa;
+        let cfa = resolved(&s);
+        assert_eq!(cfa.develop.clip_exposure, ClipExposure::Off);
+        assert!(
+            cfa.processing
+                .iter()
+                .all(|(id, _)| !id.starts_with("clip-exposure"))
+        );
     }
     #[test]
     fn pixel_aspect_is_an_output_setting_that_never_redevelops() {
