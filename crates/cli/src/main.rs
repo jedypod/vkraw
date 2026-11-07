@@ -18,7 +18,7 @@ use vkraw_core::{
     backend::widen,
     color::{camera::WhiteBalance, gamut::Gamut},
     develop::CfaMode,
-    image::BayerPattern,
+    image::{BayerPattern, PixelAspect},
     scheduling,
 };
 #[derive(Parser)]
@@ -66,6 +66,9 @@ struct Cli {
     sequence_name: Option<String>,
     #[arg(long, value_name = "N", help_heading = "Output", help = help("start-frame"))]
     start_frame: Option<u64>,
+    #[arg(long, value_name = "auto|RATIO", value_parser = pixel_aspect, help_heading = "Output",
+        help = pixel_aspect_help())]
+    pixel_aspect: Option<PixelAspect>,
     #[arg(short = 'a', long, default_value = "dmod", value_name = "SPEC", value_parser = algorithm_spec,
         help_heading = "Demosaic", help = algorithm_help())]
     algorithm: String,
@@ -402,6 +405,22 @@ fn fps(text: &str) -> std::result::Result<f64, String> {
     vkraw_core::prores::FrameRate::from_fps(value).map_err(|e| format!("{e:#}"))?;
     Ok(value)
 }
+/// `auto`, or a custom ratio such as 2 or 1.33; the range is checked when
+/// settings resolve.
+fn pixel_aspect(text: &str) -> std::result::Result<PixelAspect, String> {
+    if text.eq_ignore_ascii_case("auto") {
+        return Ok(PixelAspect::Auto);
+    }
+    text.parse()
+        .map(PixelAspect::Custom)
+        .map_err(|_| format!("expected auto or a ratio such as 2 or 1.33, not '{text}'"))
+}
+fn pixel_aspect_help() -> String {
+    format!(
+        "{} A number such as 2 or 1.33 sets a custom ratio. [default: auto]",
+        help("pixel-aspect")
+    )
+}
 fn algorithm_spec(spec: &str) -> std::result::Result<String, String> {
     parse_algorithm_spec(spec).map(|_| spec.to_string())
 }
@@ -484,6 +503,12 @@ fn settings(c: &Cli) -> Result<Settings> {
     }
     if let Some(start) = c.start_frame {
         values.push(("start-frame", Value::Integer(Some(start))));
+    }
+    if let Some(PixelAspect::Custom(ratio)) = c.pixel_aspect {
+        values.extend([
+            ("pixel-aspect", choice("custom")),
+            ("pixel-aspect-ratio", Value::Float(ratio)),
+        ]);
     }
     match white_balance::with_tint(c.white_balance.clone().unwrap_or_default(), c.tint)? {
         WhiteBalance::AsShot => {}
@@ -1160,6 +1185,46 @@ mod tests {
             .map_err(|e| e.to_string())?
             .resolve(&Registries::BUILTIN)
             .map_err(|issues| issues[0].message.clone())
+    }
+    #[test]
+    fn pixel_aspect_is_auto_or_a_custom_ratio() {
+        let aspect = |args: &[&str]| resolve(args).map(|e| e.exr.pixel_aspect);
+        assert_eq!(aspect(&["vkraw", "a.dng"]), Ok(PixelAspect::Auto));
+        for auto in ["auto", "AUTO"] {
+            assert_eq!(
+                aspect(&["vkraw", "a.dng", "--pixel-aspect", auto]),
+                Ok(PixelAspect::Auto)
+            );
+        }
+        for (text, ratio) in [("2", 2.), ("1.33", 1.33), ("0.5", 0.5)] {
+            assert_eq!(
+                aspect(&["vkraw", "a.dng", "--pixel-aspect", text]),
+                Ok(PixelAspect::Custom(ratio))
+            );
+        }
+        let error = aspect(&["vkraw", "a.dng", "--pixel-aspect", "wide"]).unwrap_err();
+        assert!(error.contains("expected auto or a ratio"), "{error}");
+        for bad in ["0", "-2", "20", "NaN"] {
+            let arg = format!("--pixel-aspect={bad}");
+            let error = aspect(&["vkraw", "a.dng", &arg]).unwrap_err();
+            assert!(
+                error.contains("pixel aspect ratio must be"),
+                "{bad}: {error}"
+            );
+        }
+        // The same setting as the GUI's: a custom ratio reaches a movie's
+        // settings too, where only the viewer uses it.
+        assert_eq!(
+            aspect(&[
+                "vkraw",
+                "a.dng",
+                "--format",
+                "prores",
+                "--pixel-aspect",
+                "2"
+            ]),
+            Ok(PixelAspect::Custom(2.))
+        );
     }
     #[test]
     fn sequence_detection_defaults_on_and_can_be_disabled() {

@@ -278,6 +278,30 @@ fn numeric_gamuts_and_all_crop_modes_reach_the_saved_exr() {
 }
 
 #[test]
+fn pixel_aspect_reaches_the_exr_header() {
+    let d = tempfile::tempdir().unwrap();
+    let source = d.path().join("frame.DNG");
+    // Upright, so the custom ratio is written as given.
+    fs::write(
+        &source,
+        dng::fixture_with_orientation(9, 7, [0, 0], [8, 6], 1),
+    )
+    .unwrap();
+    for (option, expected) in [(None, 1.), (Some("auto"), 1.), (Some("1.5"), 1.5)] {
+        let output = d
+            .path()
+            .join(format!("{}.exr", option.unwrap_or("default")));
+        let mut args = vec![arg(&source), "--backend", "cpu", "-o", arg(&output)];
+        if let Some(option) = option {
+            args.extend(["--pixel-aspect", option]);
+        }
+        run_ok(&args);
+        let image = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
+        assert_eq!(image.attributes.pixel_aspect, expected, "{option:?}");
+    }
+}
+
+#[test]
 fn individual_file_mode_skips_by_default_and_overwrites_with_short_option() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
