@@ -171,11 +171,16 @@ its smallest; the viewer stats show the size delivered. At a level the
 algorithm and its settings, the interpolation transfer, the post-filter and
 hot pixel repair are disabled with "A decoder downscale level skips this for
 ProRes RAW and Blackmagic RAW"; lateral and axial CA and highlight
-reconstruction stay, since they apply to RGB. The greying does not know the
-source: an MLV clip or a still in the queue keeps its mosaic and is still
+reconstruction stay, since they apply to RGB. The level greying does not know
+the source: an MLV clip or a still in the queue keeps its mosaic and is still
 demosaiced and repaired by vkraw with the disabled settings' values. A
 Blackmagic RAW clip has no mosaic: it always hands over braw_rs's RGB, which
-the settings above never touch. A CFA export always takes the mosaic, so the
+the settings above never touch. So the same settings are also disabled, at any
+level, while the viewer shows a source stored as RGB (Blackmagic RAW, Canon
+sRAW, linear DNG), with "This source is stored demosaiced (RGB); the demosaic
+settings do not apply". This follows the frame on show, so stepping between a
+mosaic frame and an RGB one in the queue toggles it; with no frame shown only
+the level greys them. A CFA export always takes the mosaic, so the
 choice is disabled while *Export CFA* is on.
 
 CFA export is a checkbox, *Export CFA*, in the CFA export group; while it is
