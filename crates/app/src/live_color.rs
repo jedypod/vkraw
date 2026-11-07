@@ -1,6 +1,6 @@
 //! Colour edits shown at once, while their develop runs.
 //!
-//! White balance and gamut are one matrix `C`, the last linear step of a
+//! White balance, clip exposure and gamut are one matrix `C`, the last linear step of a
 //! develop, and the viewer's pyramid is box-filtered in linear light. So the
 //! matrix `C_new * inverse(C_applied)` on the displayed samples gives the
 //! colour a develop with the new settings would, at every pyramid level, up to
@@ -11,6 +11,7 @@ use anyhow::Result;
 use vkraw_core::{
     color::{
         camera::compile_with_camera,
+        exposure::scale_output,
         matrix::{Matrix, inverse, multiply},
     },
     develop::DevelopOptions,
@@ -55,10 +56,44 @@ impl LiveColor {
     }
 }
 
-/// `PixelColor`'s transform as one matrix: gains first, then the output matrix.
+/// `PixelColor`'s transform as one matrix: gains first, then the output
+/// matrix, which carries the clip exposure.
 fn colour_matrix(camera: &CameraMetadata, develop: &DevelopOptions) -> Result<Matrix> {
     let color = compile_with_camera(camera, &develop.white_balance, develop.gamut.as_ref())?;
-    Ok(color
-        .camera_to_output
+    let stops = develop.clip_exposure.stops(camera.exposure_ev);
+    Ok(scale_output(color.camera_to_output, stops)
         .map(|row| std::array::from_fn(|c| row[c] * f64::from(color.gains[c]))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vkraw_core::color::{camera::WhiteBalance, exposure::ClipExposure};
+
+    fn develop(clip_exposure: ClipExposure) -> DevelopOptions {
+        DevelopOptions {
+            white_balance: WhiteBalance::None,
+            clip_exposure,
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn an_exposure_edit_is_a_gain_on_the_displayed_colour() {
+        let camera = CameraMetadata {
+            exposure_ev: Some(1.),
+            ..Default::default()
+        };
+        let live = LiveColor::new(camera, &develop(ClipExposure::Off)).unwrap();
+        let rgb = [0.1, 0.2, 0.4];
+        for (to, stops) in [
+            (ClipExposure::Custom(2.), 2.),
+            (ClipExposure::Custom(-1.), -1.),
+            (ClipExposure::Metadata, 1.),
+            (ClipExposure::Off, 0.),
+        ] {
+            let correction = live.correction(&develop(to)).unwrap();
+            let expected = rgb.map(|v| v * (stops as f32).exp2());
+            assert_eq!(correction.apply(rgb), expected, "{to:?}");
+        }
+    }
 }
