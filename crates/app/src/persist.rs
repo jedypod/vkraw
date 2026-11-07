@@ -631,6 +631,42 @@ mod tests {
         );
     }
     #[test]
+    fn pixel_aspect_round_trips_in_presets_and_sessions_and_defaults_to_auto() {
+        use crate::settings::PixelAspectMode;
+        let s = Settings {
+            pixel_aspect: PixelAspectMode::Custom,
+            pixel_aspect_ratio: 1.33,
+            ..Default::default()
+        };
+        let text = preset_text("scope", &s).unwrap();
+        assert!(text.contains("pixel-aspect = \"custom\""), "{text}");
+        assert!(text.contains("pixel-aspect-ratio = 1.33"), "{text}");
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        assert_eq!(loaded.value.1, s);
+        let session = session_text(&SessionRef {
+            settings: &s,
+            queue: &Queue::new(),
+            expanded: &[],
+            output_directory: None,
+            display: Display::default(),
+            viewer: None,
+            viewer_open: false,
+            removed: &[],
+        })
+        .unwrap();
+        let restored = parse_session(&session, &Registries::BUILTIN).unwrap();
+        assert!(restored.notes.is_empty(), "{:?}", restored.notes);
+        assert_eq!(restored.value.settings, s);
+        // Presets saved before the setting existed are Auto.
+        let old = format!(
+            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+        );
+        let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap().value.1;
+        assert_eq!(loaded.pixel_aspect, PixelAspectMode::Auto);
+        assert_eq!(loaded.pixel_aspect_ratio, 1.);
+    }
+    #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
         let text = format!(
             "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"

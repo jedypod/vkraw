@@ -9,8 +9,8 @@ use crate::{
     registry::Registries,
     settings::{
         BackendChoice, Crop, DecoderDownscale, Existing, Format, GamutMode, GpuMemory, Inactive,
-        KELVIN, LateralCaMode, LutOutput, Mode, SampleType, Settings, WhiteBalanceMode,
-        parse_cfa_layout,
+        KELVIN, LateralCaMode, LutOutput, Mode, PixelAspectMode, SampleType, Settings,
+        WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use vkraw_core::{
     color::{colorspace::COLORSPACES, gamut::Gamut},
     develop::CfaMode,
     encoding::ExrCompression,
-    image::BayerPattern,
+    image::{BayerPattern, PixelAspect},
     prores::encode::Profile,
     raw::Layout,
 };
@@ -1229,6 +1229,55 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Integer(s.start_frame),
         set: |s, v| v.integer().map(|n| s.start_frame = n),
         inactive: exr_only,
+    },
+    Field {
+        id: "pixel-aspect",
+        label: "Pixel aspect ratio",
+        group: Group::Output,
+        help: "The width over the height of a stored pixel, 2 for a 2x anamorphic lens. Pixels are never resampled: the viewer shows them stretched and EXRs record the ratio (pixelAspectRatio). Auto takes the ratio the source records (Blackmagic RAW anamorphic squeeze, DNG DefaultScale, MLV sensor readout), 1 when it records none. ProRes movies do not carry it.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(
+                    PixelAspectMode::Auto.id(),
+                    "Auto",
+                    "The source's recorded ratio, or square pixels.",
+                ),
+                choice(
+                    PixelAspectMode::Custom.id(),
+                    "Custom",
+                    "For footage shot anamorphic whose files do not say so.",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.pixel_aspect.id().into()),
+        set: |s, v| {
+            find(&PixelAspectMode::ALL, PixelAspectMode::id, &v.choice()?)
+                .map(|m| s.pixel_aspect = m)
+        },
+        inactive: applies,
+    },
+    Field {
+        id: "pixel-aspect-ratio",
+        label: "Custom ratio",
+        group: Group::Output,
+        help: "The lens squeeze, as the camera holds it: a frame turned a quarter by its orientation gets the reciprocal.",
+        kind: |_| Kind::Float {
+            min: *PixelAspect::RANGE.start(),
+            max: *PixelAspect::RANGE.end(),
+            log: false,
+            slider: Some((0.5, 3.)),
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.pixel_aspect_ratio),
+        set: |s, v| v.float().map(|v| s.pixel_aspect_ratio = v),
+        inactive: |s| {
+            (s.pixel_aspect != PixelAspectMode::Custom).then_some("Applies to a custom ratio")
+        },
     },
     Field {
         id: "backend",

@@ -29,7 +29,7 @@ use vkraw_core::{
     },
     develop::{CfaMode, CropMode, DevelopOptions},
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
-    image::BayerPattern,
+    image::{BayerPattern, PixelAspect},
     memory::MemoryPolicy,
     prores::{
         ColorTags, FrameRate,
@@ -397,6 +397,25 @@ pub fn is_cube(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cube"))
 }
+/// How the output's pixel aspect ratio is chosen ([`PixelAspect`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PixelAspectMode {
+    /// The source's recorded ratio, 1 when it records none.
+    #[default]
+    Auto,
+    /// [`Settings::pixel_aspect_ratio`].
+    Custom,
+}
+impl PixelAspectMode {
+    pub const ALL: [Self; 2] = [Self::Auto, Self::Custom];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Custom => "custom",
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Existing {
@@ -492,6 +511,11 @@ pub struct Settings {
     /// First output frame number; None keeps file sequences' numbers and
     /// starts clips at 1001.
     pub start_frame: Option<u64>,
+    /// Where the declared pixel aspect ratio comes from.
+    pub pixel_aspect: PixelAspectMode,
+    /// The ratio [`PixelAspectMode::Custom`] declares: displayed width over
+    /// height of a stored pixel, in the sensor's orientation.
+    pub pixel_aspect_ratio: f64,
     pub existing: Existing,
     pub backend: BackendChoice,
     /// Most frames in flight.
@@ -548,6 +572,8 @@ impl Default for Settings {
             prores: ProResSettings::default(),
             sequence_name: crate::sequence_name::DEFAULT.into(),
             start_frame: None,
+            pixel_aspect: PixelAspectMode::Auto,
+            pixel_aspect_ratio: 1.,
             existing: Existing::Skip,
             backend: BackendChoice::Auto,
             parallel: schedule.max_inflight,
@@ -680,6 +706,13 @@ impl Settings {
     /// ProRes movies are made from developed output; CFA export writes EXR.
     pub fn movie(&self) -> bool {
         self.format == Format::ProRes && self.developed()
+    }
+    /// The pixel aspect ratio setting, as the viewer and the EXR apply it.
+    pub fn pixel_aspect(&self) -> PixelAspect {
+        match self.pixel_aspect {
+            PixelAspectMode::Auto => PixelAspect::Auto,
+            PixelAspectMode::Custom => PixelAspect::Custom(self.pixel_aspect_ratio),
+        }
     }
     pub fn gamut_applies(&self) -> bool {
         self.developed() || self.cfa() == Some(CfaMode::Gamut)
@@ -1105,6 +1138,26 @@ impl Settings {
                 export.push(("dwa-level".into(), self.dwa_level.to_string()));
             }
             export.push(("sample-type".into(), sample_type.name().into()));
+            export.push(("pixel-aspect".into(), self.pixel_aspect.id().into()));
+            if self.pixel_aspect == PixelAspectMode::Custom {
+                export.push((
+                    "pixel-aspect-ratio".into(),
+                    self.pixel_aspect_ratio.to_string(),
+                ));
+            }
+        }
+        // The viewer applies a custom ratio for every format.
+        if self.pixel_aspect == PixelAspectMode::Custom
+            && !PixelAspect::RANGE.contains(&self.pixel_aspect_ratio)
+        {
+            issue(
+                "pixel-aspect-ratio",
+                format!(
+                    "pixel aspect ratio must be {}–{}",
+                    PixelAspect::RANGE.start(),
+                    PixelAspect::RANGE.end()
+                ),
+            );
         }
         export.push((
             "existing".into(),
@@ -1184,7 +1237,7 @@ impl Settings {
                 overwrite: self.existing == Existing::Replace,
                 parallel_blocks: self.encoder_blocks,
                 codec_bytes_per_pixel: 0,
-                pixel_aspect: Default::default(),
+                pixel_aspect: self.pixel_aspect(),
             },
             movie: movie_options,
             memory_policy,
@@ -1220,6 +1273,45 @@ mod tests {
         settings
             .resolve(&Registries::BUILTIN)
             .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+    #[test]
+    fn pixel_aspect_is_an_output_setting_that_never_redevelops() {
+        let mut s = Settings::default();
+        let auto = resolved(&s);
+        assert_eq!(auto.exr.pixel_aspect, PixelAspect::Auto);
+        assert_eq!(s.pixel_aspect(), PixelAspect::Auto);
+        // The custom value is kept, but Auto ignores it.
+        s.pixel_aspect_ratio = 2.;
+        assert_eq!(resolved(&s).exr.pixel_aspect, PixelAspect::Auto);
+        assert_eq!(resolved(&s).export_key(), auto.export_key());
+        assert_eq!(
+            s.inactive("pixel-aspect-ratio"),
+            Some("Applies to a custom ratio")
+        );
+        s.set(
+            &Registries::BUILTIN,
+            "pixel-aspect",
+            crate::schema::Value::Choice("Custom".into()),
+        )
+        .unwrap();
+        assert_eq!(s.inactive("pixel-aspect-ratio"), None);
+        let custom = resolved(&s);
+        assert_eq!(custom.exr.pixel_aspect, PixelAspect::Custom(2.));
+        assert_eq!(s.pixel_aspect(), PixelAspect::Custom(2.));
+        assert_eq!(custom.processing_key(), auto.processing_key());
+        assert_ne!(custom.export_key(), auto.export_key());
+        for bad in [0., 0.05, 11., f64::NAN] {
+            s.pixel_aspect_ratio = bad;
+            let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+            assert_eq!(issues[0].field, "pixel-aspect-ratio", "{bad}");
+        }
+        // The viewer previews a ProRes export's ratio, so it is validated
+        // and stays active there too.
+        s.format = Format::ProRes;
+        assert_eq!(s.inactive("pixel-aspect"), None);
+        assert!(s.resolve(&Registries::BUILTIN).is_err());
+        s.pixel_aspect_ratio = 1.5;
+        assert_eq!(resolved(&s).exr.pixel_aspect, PixelAspect::Custom(1.5));
     }
     #[test]
     fn ignoring_orientation_reaches_develop_and_changes_the_processing_key() {
