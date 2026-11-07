@@ -177,6 +177,10 @@ developing, so its encodes meet the most pool contention; they no longer queue b
 
 ## ProRes RAW frames developed whole on the GPU (2026-11-05)
 
+*Removed 2026-11-06 with ProRes RAW's decoder demosaic (decoder downscale plan
+v2); kept as the record, and the reference, f97f702, for the decoder-agnostic
+GPU-resident route planned to replace it.*
+
 With `--decoder-demosaic full --highlight off` on a GPU backend, a ProRes RAW
 frame is decoded, converted, coloured, oriented and rounded to half floats in
 one GPU submission, and only the output (6 bytes per pixel) is read back
@@ -235,8 +239,10 @@ ones from the second:
 | URSA Cine 17K 65 11680x5360 (four-colour) | 776-791 ms | 194 ms | 55 ms |
 | URSA Cine 12K LF 12288x8040 (large-block) | 1209-1246 ms | (none) | (none) |
 
-The large-block layout has no reductions vkraw can name (its reduced decodes
-are 2/3, 1/3 and 1/6 of the size), so its frames always decode in full. Of a
+The large-block layout's reduced decodes are 2/3, 1/3 and 1/6 of the size.
+When this was measured vkraw could not name them, so its frames always decoded
+in full; since 2026-11-06 they are decoder downscale levels 1 to 3 (not
+measured here). Of a
 full decode, braw_rs's own stages take (medians of 8): Pocket 4K 20 ms decode,
 32 ms interpolation, 13 ms conversion; URSA Mini Pro 12K 67-76, 176-177 and
 51-52 ms; URSA Cine 12K LF 284-285, 421-447 and 144-160 ms. The rest is

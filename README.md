@@ -211,8 +211,8 @@ header. The header's gain, which other applications apply as a baseline
 exposure, is recorded as `prores-raw/gain` and `prores-raw/baseline-exposure-ev`
 and not applied, so output stays sensor-referred as for every other format. The
 recommended crop is kept as the frame's camera crop; output keeps every sensel
-unless cropped. `--decoder-demosaic` lets proresraw_rs demosaic instead (see
-the table below). Make comes from the header's vendor tag (Atomos, Apple,
+unless cropped. `--decoder-downscale` decodes it smaller, as RGB (see the
+table below). Make comes from the header's vendor tag (Atomos, Apple,
 Panasonic); the model is empty. Other `prores-raw/*` keys record the version,
 frame index, frame rate, white level, crop and white balance CCT. Presentation
 starts at the movie's first edit, a clip with variable frame durations takes the
@@ -232,8 +232,8 @@ Blackmagic RAW clips (`.braw`) are read with
 vkraw needs an SSH key with read access to it (`.cargo/config.toml` fetches git
 dependencies with the git command line). braw_rs rebuilds linear camera RGB
 from the coded luma and colour-difference planes and gives no mosaic, so every
-frame arrives demosaiced whatever `--decoder-demosaic` says (see the table
-below): the clip's crop, the recorded picture inside the coded area (3840×2160
+frame arrives demosaiced, at full size unless `--decoder-downscale` asks for a
+level (see the table below): the clip's crop, the recorded picture inside the coded area (3840×2160
 inside 3872×2176, say), on a 16-bit scale with the sensor's black. On the
 luma-guided and colour-ratio sensors every channel clips at the companding
 curve's top, just under 1 normalized on most and 0.78 on the URSA Mini Pro
@@ -349,47 +349,43 @@ strength, default 0.2).
 The [algorithm guide](docs/ALGORITHMS.md) is a beginner's introduction with
 approaches, advantages, limitations, paper authors and source links.
 
-A clip whose decoder can demosaic (ProRes RAW) can be asked to:
+ProRes RAW and Blackmagic RAW clips can be decoded smaller, straight from the
+bitstream, at a fraction of a full decode's cost:
 
-| `--decoder-demosaic` | What the clip hands vkraw |
+| `--decoder-downscale` | What the clip hands vkraw |
 | --- | --- |
-| `off` (default) | Its mosaic; vkraw demosaics with `--algorithm` |
-| `full` | proresraw_rs's Apple-compatible, noise-aware demosaic: linear camera RGB, every channel clipping at 1. With `--backend auto` or `gpu` the frame is decoded and converted on the GPU, with the same values bit for bit; `--backend cpu`, or a frame the GPU declines, converts on the CPU |
-| `half`, `quarter`, `eighth` | Reduced-resolution RGB decoded straight from the bitstream, one pixel per 2×2, 4×4 or 8×8 sensels, at a fraction of a full decode's cost |
+| `full` (default) | ProRes RAW: its mosaic; vkraw demosaics with `--algorithm`. Blackmagic RAW: braw_rs's full-size reconstruction |
+| `1`, `2`, `3` | The decoder's reduced-resolution RGB at that level; its size depends on the clip (below) |
 
-Blackmagic RAW has no mosaic to give: `off` and `full` both hand over
-braw_rs's reconstruction (luma-guided, colour-ratio or four-colour lattice, by
-sensor and codec layout). With `--backend auto` or `gpu` a full-size frame is
-decoded on the GPU after its entropy decode on the CPU, with the same values bit
-for bit and about half the CPU time; `--backend cpu`, or a frame the GPU
-declines, decodes on the CPU. `half`, `quarter` and `eighth`
-decode reduced straight from the coefficients where the codec layout has that
-size: all three in the classic layout, `half` and `quarter` in the banded and
-four-colour layouts, none in the large-block layout (its reduced decodes are
-2/3, 1/3 and 1/6 of the size); a reduction a clip lacks gives full-size RGB.
-A CFA export of a Blackmagic RAW frame writes its RGB, with a warning, as for
-any source stored demosaiced.
+| Clip | Level 1 | Level 2 | Level 3 |
+| --- | --- | --- | --- |
+| ProRes RAW | 1/2 | 1/4 | 1/8 |
+| Blackmagic RAW, classic layout (most cameras) | 1/2 | 1/4 | 1/8 |
+| Blackmagic RAW, banded and four-colour layouts (URSA Mini Pro 12K, ...) | 1/2 | 1/4 | 1/4 |
+| Blackmagic RAW, large-block layout (URSA Cine 12K LF, 17K) | 2/3 | 1/3 | 1/6 |
 
-The frame then develops like any source stored demosaiced: hot pixel repair,
-the algorithm, the post-filter and the interpolation transfer are bypassed;
-highlight reconstruction (at the decoder's own clip levels), lateral and axial
-CA correction, white balance and the output gamut apply. With `full` on the
-GPU and nothing left for the CPU to do on the RGB (`--highlight off`, no axial
-CA, and lateral CA off or with a solve already known: `--lateral-ca-model`, or
-a clip's shared solve once its first frame has measured it), an export
-develops the whole frame on the GPU in one go: decode, conversion, lateral CA,
-white balance, gamut, orientation and half-float rounding, reading back only
-the output, with the CPU path's values bit for bit (lateral CA within its
-usual GPU tolerance; a turned frame's lateral CA stays on the CPU). With
-highlight reconstruction on (the default), the planes come back for it and the
-stages after it run on the CPU. Previews decode as before. A reduced decode is a
-smaller source: the crop is divided with it and the output has the reduced
-size; reduced decodes and the mosaic always decode on the CPU. The EXR's
-`demosaic` metadata names where its RGB came from (with "(GPU)" when the GPU
-converted it), and `decoder-reduction` the reduction. MLV clips and stills ignore the option, and
-a CFA export always takes the mosaic. With `--lateral-ca`, sources that arrive
-as RGB (decoder demosaic, linear DNG, Canon sRAW) are corrected after the
-demosaic, as X-Trans frames are.
+A level a clip lacks gives its smallest; a ProRes RAW clip too small for any
+level gives its mosaic. ProRes RAW's own full-size demosaic is not used.
+
+Blackmagic RAW has no mosaic to give: braw_rs reconstructs it (luma-guided,
+colour-ratio or four-colour lattice, by sensor and codec layout). With
+`--backend auto` or `gpu` a full-size frame is decoded on the GPU after its
+entropy decode on the CPU, with the same values bit for bit and about half the
+CPU time; `--backend cpu`, or a frame the GPU declines, decodes on the CPU.
+Levels decode on the CPU. A CFA export of a Blackmagic RAW frame writes its
+RGB, with a warning, as for any source stored demosaiced.
+
+A frame at a level, and every Blackmagic RAW frame, then develops like any
+source stored demosaiced: hot pixel repair, the algorithm, the post-filter and
+the interpolation transfer are bypassed; highlight reconstruction (at the
+decoder's own clip levels), lateral and axial CA correction, white balance and
+the output gamut apply. A level is a smaller source: the crop is divided with
+it and the output has the level's size. The EXR's `demosaic` metadata names
+where its RGB came from (with "(GPU)" when the GPU decoded it), and
+`decoder-downscale` the level. MLV clips and stills ignore the option, and a
+CFA export always takes the mosaic. With `--lateral-ca`, sources that arrive as
+RGB (a decoder downscale level, Blackmagic RAW, linear DNG, Canon sRAW) are
+corrected after the demosaic, as X-Trans frames are.
 
 `--backend auto` selects GPU when available and falls back to CPU after device
 or resource failure. `--backend gpu` explicitly selects Vulkan; `--backend cpu`
