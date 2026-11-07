@@ -70,20 +70,34 @@ pub struct Quad {
     pub source: [f32; 4],
 }
 /// Where the image sits: `origin` is the framebuffer pixel of image
-/// coordinate (0, 0) and `zoom` is framebuffer pixels per image pixel.
+/// coordinate (0, 0), `zoom` is framebuffer pixels per image pixel down
+/// and `zoom * aspect` across, `aspect` being the pixel aspect ratio the
+/// image is shown at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
     pub origin: [f32; 2],
     pub zoom: f32,
+    pub aspect: f32,
 }
 impl Placement {
-    /// The pyramid level drawn: full resolution from 100% up, otherwise the
-    /// finest level that is downsampled by at most 2.
+    /// Framebuffer pixels per image pixel across and down.
+    pub fn scale(&self) -> [f32; 2] {
+        [self.zoom * self.aspect, self.zoom]
+    }
+    /// The image coordinate, in stored pixels, at framebuffer point `p`.
+    pub fn image_point(&self, p: [f32; 2]) -> [f32; 2] {
+        let [x, y] = self.scale();
+        [(p[0] - self.origin[0]) / x, (p[1] - self.origin[1]) / y]
+    }
+    /// The pyramid level drawn: full resolution once either axis reaches
+    /// 100%, otherwise the finest level that is downsampled by at most 2
+    /// along the more magnified axis.
     pub fn level(&self, levels: usize) -> usize {
-        if self.zoom >= 1. {
+        let zoom = self.zoom * self.aspect.max(1.);
+        if zoom >= 1. {
             0
         } else {
-            ((1. / self.zoom).log2().floor() as usize).min(levels - 1)
+            ((1. / zoom).log2().floor() as usize).min(levels - 1)
         }
     }
 }
@@ -91,12 +105,13 @@ impl Placement {
 pub fn layout(view: &ViewImage, placement: Placement, clip: [f32; 4]) -> Vec<Quad> {
     let level = placement.level(view.levels.len());
     let l = &view.levels[level];
-    let step = placement.zoom * (1u32 << level) as f32;
-    let to_level = |screen: f32, origin: f32| (screen - origin) / step;
-    let x0 = to_level(clip[0], placement.origin[0]).floor().max(0.) as usize;
-    let y0 = to_level(clip[1], placement.origin[1]).floor().max(0.) as usize;
-    let x1 = (to_level(clip[2], placement.origin[0]).ceil().max(0.) as usize).min(l.width);
-    let y1 = (to_level(clip[3], placement.origin[1]).ceil().max(0.) as usize).min(l.height);
+    let [step_x, step] = placement.scale().map(|s| s * (1u32 << level) as f32);
+    let to_level = |screen: f32, origin: f32, step: f32| (screen - origin) / step;
+    let [ox, oy] = placement.origin;
+    let x0 = to_level(clip[0], ox, step_x).floor().max(0.) as usize;
+    let y0 = to_level(clip[1], oy, step).floor().max(0.) as usize;
+    let x1 = (to_level(clip[2], ox, step_x).ceil().max(0.) as usize).min(l.width);
+    let y1 = (to_level(clip[3], oy, step).ceil().max(0.) as usize).min(l.height);
     let mut quads = Vec::new();
     if x0 >= x1 || y0 >= y1 {
         return quads;
@@ -112,10 +127,10 @@ pub fn layout(view: &ViewImage, placement: Placement, clip: [f32; 4]) -> Vec<Qua
                 tx,
                 ty,
                 screen: [
-                    placement.origin[0] + sx0 * step,
-                    placement.origin[1] + sy0 * step,
-                    placement.origin[0] + sx1 * step,
-                    placement.origin[1] + sy1 * step,
+                    ox + sx0 * step_x,
+                    oy + sy0 * step,
+                    ox + sx1 * step_x,
+                    oy + sy1 * step,
                 ],
                 source: [sx0, sy0, sx1, sy1],
             });
@@ -734,6 +749,7 @@ mod tests {
         let full = Placement {
             origin: [0., 0.],
             zoom: 1.,
+            aspect: 1.,
         };
         let quads = layout(&v, full, [0., 0., 600., 400.]);
         assert_eq!(quads.len(), 2, "two 512 tiles across 600 px, one row");
@@ -743,6 +759,7 @@ mod tests {
         let fit = Placement {
             origin: [10., 10.],
             zoom: 0.3,
+            aspect: 1.,
         };
         assert_eq!(fit.level(v.levels.len()), 1);
         let quads = layout(&v, fit, [0., 0., 2000., 2000.]);
@@ -752,11 +769,47 @@ mod tests {
         let zoomed = Placement {
             origin: [-100., 0.],
             zoom: 2.,
+            aspect: 1.,
         };
         let quads = layout(&v, zoomed, [0., 0., 100., 100.]);
         assert_eq!(quads.len(), 1);
         assert_eq!(quads[0].screen, [-100., 0., 924., 1024.]);
         assert!(layout(&v, full, [2000., 0., 2100., 10.]).is_empty());
+    }
+    #[test]
+    fn layout_stretches_tiles_across_by_the_pixel_aspect() {
+        let v = view(1500, 700, |_, _| 0.5);
+        // A 2x squeeze at 100% down: each stored pixel is two framebuffer
+        // pixels wide, so 600 px across show 300 stored columns.
+        let squeezed = Placement {
+            origin: [0., 0.],
+            zoom: 1.,
+            aspect: 2.,
+        };
+        assert_eq!(squeezed.scale(), [2., 1.]);
+        // Framebuffer points map back to stored pixels.
+        assert_eq!(squeezed.image_point([601., 40.]), [300.5, 40.]);
+        let quads = layout(&v, squeezed, [0., 0., 600., 400.]);
+        assert_eq!(quads.len(), 1);
+        assert_eq!(quads[0].screen, [0., 0., 1024., 512.]);
+        assert_eq!(quads[0].source, [0., 0., 512., 512.]);
+        // The level follows the magnified axis: 0.4 down is 0.8 across,
+        // still level 0, where a square view at 0.4 drops to level 1.
+        let fit = Placement {
+            origin: [0., 0.],
+            zoom: 0.4,
+            aspect: 2.,
+        };
+        assert_eq!(fit.level(v.levels.len()), 0);
+        assert_eq!(Placement { aspect: 1., ..fit }.level(v.levels.len()), 1);
+        // A ratio below 1 narrows the columns instead.
+        let narrow = Placement {
+            origin: [10., 0.],
+            zoom: 1.,
+            aspect: 0.5,
+        };
+        let quads = layout(&v, narrow, [0., 0., 2000., 100.]);
+        assert_eq!(quads.last().unwrap().screen[2], 10. + 1500. * 0.5);
     }
     /// A device for presentation tests, or None when no adapter exists
     /// (VKRAW_REQUIRE_VULKAN=1 turns that into a failure).
@@ -832,6 +885,7 @@ mod tests {
         let placement = Placement {
             origin: [0., 0.],
             zoom: 1.,
+            aspect: 1.,
         };
         let display = Display {
             exposure: 1.,
@@ -976,6 +1030,7 @@ mod tests {
         let placement = Placement {
             origin: [0., 0.],
             zoom: 1.,
+            aspect: 1.,
         };
         let quads = layout(&a, placement, [0., 0., width as f32, height as f32]);
         let display = Display {
@@ -1090,6 +1145,7 @@ mod tests {
         let placement = Placement {
             origin: [0., 0.],
             zoom: 1.,
+            aspect: 1.,
         };
         let quads = layout(&a, placement, [0., 0., width as f32, height as f32]);
         let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -1139,6 +1195,7 @@ mod tests {
         let at_100 = Placement {
             origin: [0., 0.],
             zoom: 1.,
+            aspect: 1.,
         };
         for format in [
             wgpu::TextureFormat::Rgba8Unorm,
@@ -1254,6 +1311,7 @@ mod tests {
         let at_100 = Placement {
             origin: [0., 0.],
             zoom: 1.,
+            aspect: 1.,
         };
         for format in [
             wgpu::TextureFormat::Rgba8Unorm,
@@ -1335,6 +1393,7 @@ mod tests {
             Placement {
                 origin: [0., 0.],
                 zoom: 0.5,
+                aspect: 1.,
             },
             [2, 1],
         );

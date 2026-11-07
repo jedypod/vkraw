@@ -11,7 +11,7 @@ use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use vkraw_core::{
     develop::{DevelopedFrame, DevelopedPixels},
-    image::{CfaPattern, Orientation, Plane, Rect, Size},
+    image::{CfaPattern, Orientation, PixelAspect, Plane, Rect, Size},
 };
 
 /// One level of the pyramid: interleaved RGB rows.
@@ -77,6 +77,9 @@ pub struct ViewImage {
     /// The lateral CA solve the frame was developed with, which the viewer
     /// offers as a fixed one.
     pub lateral_ca: Option<vkraw_core::lateral_ca::Solve>,
+    /// The source's recorded pixel aspect ratio, in the sensor's
+    /// orientation ([`Self::pixel_aspect`]).
+    recorded_pixel_aspect: Option<f64>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Inspection {
@@ -168,7 +171,13 @@ impl ViewImage {
             nonfinite,
             gamut,
             lateral_ca,
+            recorded_pixel_aspect: frame.pixel_aspect,
         })
+    }
+    /// The pixel aspect ratio `setting` gives the displayed pixels, as the
+    /// EXR records it: the viewer stretches them horizontally by it.
+    pub fn pixel_aspect(&self, setting: PixelAspect) -> f64 {
+        setting.resolve(self.recorded_pixel_aspect, self.orientation)
     }
     /// The orientation applied at decode (1–8): the recorded one, or 1 when
     /// it is ignored.
@@ -261,6 +270,29 @@ mod tests {
         let planes = [0., 1000., 2000.]
             .map(|offset| Plane::from_fn(size, move |x, y| offset + (y * size.width + x) as f32));
         RgbImage::from_planes(planes).unwrap()
+    }
+    #[test]
+    fn the_pixel_aspect_follows_the_setting_and_the_orientation() {
+        let size = Size::new(4, 2).unwrap();
+        for (orientation, recorded, setting, expected) in [
+            (1, None, PixelAspect::Auto, 1.),
+            (1, Some(2.), PixelAspect::Auto, 2.),
+            (6, Some(2.), PixelAspect::Auto, 0.5),
+            (1, Some(2.), PixelAspect::Custom(1.5), 1.5),
+            (8, None, PixelAspect::Custom(2.), 0.5),
+        ] {
+            let o = Orientation(orientation);
+            let mut frame = developed(
+                DevelopedPixels::Rgb(rgb(o.output_size(size))),
+                Rect::full(o.output_size(size)),
+                orientation,
+            );
+            frame.pixel_aspect = recorded;
+            let view = ViewImage::from_developed(frame).unwrap();
+            assert_eq!(view.pixel_aspect(setting), expected);
+            // Inspection stays in stored pixels.
+            assert_eq!(view.inspect(1, 1).unwrap().x, 1);
+        }
     }
     #[test]
     fn crop_orientation_and_inspection_match_export_coordinates() {

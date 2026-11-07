@@ -2490,3 +2490,82 @@ fn full_half_and_different_stills_keep_the_inspected_area() {
     assert!((v.center[0] / i.view.width as f32 - 0.7).abs() < 0.00001);
     assert!((v.center[1] / i.view.height as f32 - 0.3).abs() < 0.00001);
 }
+
+/// An anamorphic source is shown stretched across by its pixel aspect
+/// ratio, which the info bar reports; a custom ratio replaces it live
+/// without developing again, and a ProRes export warns that the movie
+/// will not carry it.
+#[test]
+fn the_viewer_stretches_by_the_pixel_aspect_ratio_and_reports_it() {
+    use vkraw_app::settings::{Format, PixelAspectMode};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    std::fs::create_dir_all(&root).unwrap();
+    // Upright with DefaultScale 2/1: a 2x anamorphic frame.
+    let file = root.join("squeezed.dng");
+    std::fs::write(
+        &file,
+        dng::fixture_with_default_scale(200, 150, 1, [(2, 1), (1, 1)]),
+    )
+    .unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    for _ in 0..3 {
+        h.step();
+    }
+    let revision = viewer(h.state()).state.image().unwrap().revision;
+    let (w, ht) = {
+        let v = viewer(h.state());
+        let view = &v.state.image().unwrap().view;
+        (view.width as f32, view.height as f32)
+    };
+    let layout = |h: &Harness<'static, VKrawApp>| viewer(h.state()).last_layout.unwrap();
+    let (area, placement) = layout(&h);
+    assert_eq!(placement.aspect, 2.);
+    // Fit frames the stretched image: twice as wide as it is stored.
+    let shown = [w * placement.zoom * 2., ht * placement.zoom];
+    let room = [area[2] - area[0], area[3] - area[1]];
+    assert!(
+        (shown[0] - room[0]).abs() <= 1. || (shown[1] - room[1]).abs() <= 1.,
+        "{shown:?} fits {room:?}"
+    );
+    h.get_by_label(&format!("{w}×{ht} · PAR 2.00 · r{revision}"));
+    // A custom ratio applies at once, with no new develop.
+    h.state_mut().settings.pixel_aspect = PixelAspectMode::Custom;
+    h.state_mut().settings.pixel_aspect_ratio = 1.5;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(layout(&h).1.aspect, 1.5);
+    h.get_by_label(&format!("{w}×{ht} · PAR 1.50 · r{revision}"));
+    // An invalid ratio keeps the last valid one.
+    h.state_mut().settings.pixel_aspect_ratio = 0.;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(layout(&h).1.aspect, 1.5);
+
+    // ProRes previews the ratio and warns that the movie drops it.
+    h.state_mut().settings.pixel_aspect_ratio = 2.;
+    h.state_mut().settings.format = Format::ProRes;
+    h.state_mut().settings_changed();
+    until(&mut h, "ProRes preview", |a| viewer(a).movie);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(layout(&h).1.aspect, 2.);
+    h.get_by_label("⚠ PAR 2.00 — not written to ProRes");
+    // Square pixels say nothing.
+    h.state_mut().settings.pixel_aspect_ratio = 1.;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_all_by_label_contains("PAR").count() == 0);
+}

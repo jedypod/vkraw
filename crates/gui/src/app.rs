@@ -30,6 +30,7 @@ use vkraw_app::{
     viewer::ViewTarget,
 };
 use vkraw_core::{
+    image::PixelAspect,
     lateral_ca::Solve,
     raw,
     source::{self, FrameSource},
@@ -1090,6 +1091,13 @@ impl VKrawApp {
         viewer.settings_error = problem;
         viewer.batch_active = batch;
         viewer.processing_key = effective.as_ref().map(|e| e.processing_key());
+        // An invalid custom ratio keeps the last valid one, as invalid
+        // settings keep the last preview.
+        viewer.pixel_aspect = match self.settings.pixel_aspect() {
+            PixelAspect::Custom(r) if !PixelAspect::RANGE.contains(&r) => viewer.pixel_aspect,
+            aspect => aspect,
+        };
+        viewer.movie = self.settings.movie();
         viewer.correction = effective.as_ref().and_then(|e| viewer.state.correction(e));
         viewer.mode_label = match self.settings.cfa() {
             Some(mode) => format!("CFA mosaic, level {}", mode.number()),

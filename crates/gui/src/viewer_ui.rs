@@ -12,7 +12,10 @@ use vkraw_app::{
     sequence::Sequence,
     viewer::{Presentation, ViewTarget, ViewerState},
 };
-use vkraw_core::scheduling::{Boundary, Stage};
+use vkraw_core::{
+    image::PixelAspect,
+    scheduling::{Boundary, Stage},
+};
 
 /// Zoom bounds, in framebuffer pixels per image pixel. Fit never magnifies
 /// beyond `FIT_ZOOM_MAX`.
@@ -105,6 +108,10 @@ pub struct ViewerShared {
     /// The loaded movie LUT, shown in place of tonescale and gamma while the
     /// display's LUT switch is on ([`ViewerShared::applied_lut`]).
     pub lut: Option<Arc<crate::render::ViewerLut>>,
+    /// The pixel aspect ratio setting the image is shown with.
+    pub pixel_aspect: PixelAspect,
+    /// The export writes ProRes movies, which do not carry the ratio.
+    pub movie: bool,
     /// The viewer is its own native window (keys apply whenever it has focus).
     native: bool,
     /// Screen point a modifier zoom keeps fixed while it lasts.
@@ -130,6 +137,7 @@ struct Shown {
     display: display::Display,
     lut: Option<u64>,
     view: (Framing, f32, [f32; 2]),
+    pixel_aspect: (PixelAspect, bool),
 }
 /// Inner window sizes (points) before and as requested by a window fit.
 #[derive(Clone, Copy)]
@@ -171,6 +179,8 @@ impl ViewerShared {
             sequence: None,
             requested_frame: None,
             lut: None,
+            pixel_aspect: PixelAspect::Auto,
+            movie: false,
             native: false,
             zoom_anchor: None,
             resize_window: false,
@@ -328,6 +338,7 @@ pub fn changed(s: &mut ViewerShared) -> bool {
         display: s.state.display,
         lut: s.lut.as_ref().map(|l| l.id),
         view: (s.framing, s.zoom, s.center),
+        pixel_aspect: (s.pixel_aspect, s.movie),
     };
     if s.shown.as_ref() == Some(&shown) {
         return false;
@@ -1078,10 +1089,26 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
             let Some(image) = image else {
                 return;
             };
+            let aspect = image.view.pixel_aspect(s.pixel_aspect);
+            let shown = if aspect != 1. && !s.movie {
+                format!(" · PAR {aspect:.2}")
+            } else {
+                String::new()
+            };
             ui.label(format!(
-                "{}×{} · r{}",
+                "{}×{}{shown} · r{}",
                 image.view.width, image.view.height, image.revision,
             ));
+            if aspect != 1. && s.movie {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!("⚠ PAR {aspect:.2} — not written to ProRes"),
+                )
+                .on_hover_text(
+                    "The viewer shows the pixel aspect ratio, but QuickTime movies are \
+                     written without it: set the ratio in the edit or player.",
+                );
+            }
             ui.label("|");
             let timing = egui::Label::new(
                 RichText::new(timing_summary(&image.timings, image.start)).strong(),
@@ -1164,11 +1191,16 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let view = &image.view;
     let (w, h) = (view.width as f32, view.height as f32);
     s.rescale_view([w, h]);
+    // Stored pixels are shown `aspect` times as wide as they are tall:
+    // `zoom` is framebuffer pixels per stored pixel down, `zoom * aspect`
+    // across, and `center` stays in stored pixels.
+    let aspect = view.pixel_aspect(s.pixel_aspect) as f32;
+    let shown_w = w * aspect;
     let px = |p: egui::Pos2| [p.x * ppp, p.y * ppp];
     let [left, top] = px(rect.min);
     let [right, bottom] = px(rect.max);
     let centre_px = [(left + right) / 2., (top + bottom) / 2.];
-    let image_size = vec2(w, h) * s.zoom / ppp;
+    let image_size = vec2(shown_w, h) * s.zoom / ppp;
     if std::mem::take(&mut s.resize_window) {
         s.pending_fit = fit_window(&ctx, rect.size(), image_size);
         s.framing = Framing::Manual;
@@ -1186,7 +1218,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         }
     }
     if s.framing != Framing::Manual {
-        let (x, y) = ((right - left) / w, (bottom - top) / h);
+        let (x, y) = ((right - left) / shown_w, (bottom - top) / h);
         let zoom = if s.framing == Framing::Fit {
             x.min(y)
         } else {
@@ -1203,13 +1235,13 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     {
         let p = px(pointer);
         let image_point = [
-            s.center[0] + (p[0] - centre_px[0]) / s.zoom,
+            s.center[0] + (p[0] - centre_px[0]) / (s.zoom * aspect),
             s.center[1] + (p[1] - centre_px[1]) / s.zoom,
         ];
-        let min = ((right - left) / w).min((bottom - top) / h).min(1.) / 4.;
+        let min = ((right - left) / shown_w).min((bottom - top) / h).min(1.) / 4.;
         s.zoom = (s.zoom * (scroll * WHEEL_ZOOM).exp()).clamp(min, ZOOM_MAX);
         s.center = [
-            image_point[0] - (p[0] - centre_px[0]) / s.zoom,
+            image_point[0] - (p[0] - centre_px[0]) / (s.zoom * aspect),
             image_point[1] - (p[1] - centre_px[1]) / s.zoom,
         ];
         s.framing = Framing::Manual;
@@ -1250,7 +1282,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let pan_middle = response.dragged_by(egui::PointerButton::Middle) && !modifiers.alt;
     if pan_left || pan_middle {
         let d = response.drag_delta();
-        s.center[0] -= d.x * ppp / s.zoom;
+        s.center[0] -= d.x * ppp / (s.zoom * aspect);
         s.center[1] -= d.y * ppp / s.zoom;
         s.framing = Framing::Manual;
     }
@@ -1264,13 +1296,13 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         let amount = delta.x - delta.y;
         if amount != 0. {
             let image_point = [
-                s.center[0] + (anchor[0] - centre_px[0]) / s.zoom,
+                s.center[0] + (anchor[0] - centre_px[0]) / (s.zoom * aspect),
                 s.center[1] + (anchor[1] - centre_px[1]) / s.zoom,
             ];
-            let min = ((right - left) / w).min((bottom - top) / h).min(1.) / 4.;
+            let min = ((right - left) / shown_w).min((bottom - top) / h).min(1.) / 4.;
             s.zoom = (s.zoom * (amount * DRAG_ZOOM).exp()).clamp(min, ZOOM_MAX);
             s.center = [
-                image_point[0] - (anchor[0] - centre_px[0]) / s.zoom,
+                image_point[0] - (anchor[0] - centre_px[0]) / (s.zoom * aspect),
                 image_point[1] - (anchor[1] - centre_px[1]) / s.zoom,
             ];
             s.framing = Framing::Manual;
@@ -1279,7 +1311,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         s.zoom_anchor = None;
     }
     let mut origin = [
-        centre_px[0] - s.center[0] * s.zoom,
+        centre_px[0] - s.center[0] * s.zoom * aspect,
         centre_px[1] - s.center[1] * s.zoom,
     ];
     if s.zoom >= 1. {
@@ -1289,6 +1321,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let placement = Placement {
         origin,
         zoom: s.zoom,
+        aspect,
     };
     s.last_layout = Some(([left, top, right, bottom], placement));
     let quads = layout(view, placement, [left, top, right, bottom]);
@@ -1357,8 +1390,8 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     // Pixel inspector from the retained float data, not display pixels.
     if let Some(pointer) = response.hover_pos() {
         let p = px(pointer);
-        let x = (p[0] - origin[0]) / s.zoom;
-        let y = (p[1] - origin[1]) / s.zoom;
+        // Back to stored pixels, which the inspector reports.
+        let [x, y] = placement.image_point(p);
         if x >= 0.
             && y >= 0.
             && let Some(i) = view.inspect(x as usize, y as usize)
