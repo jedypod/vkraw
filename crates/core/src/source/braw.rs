@@ -568,6 +568,7 @@ impl Braw {
         if let Some(balance) = analog_balance(cc, &settings) {
             tags.insert(50727, balance.to_vec());
         }
+        let baseline = baseline_exposure(cc, self.sensor.black, settings.iso);
         let mut metadata = CameraMetadata {
             make: make(&self.meta),
             model: self.camera_type.clone(),
@@ -575,6 +576,7 @@ impl Braw {
             tags,
             warnings: self.warnings.clone(),
             pixel_aspect: self.meta.anamorphic().and_then(squeeze),
+            exposure_ev: Some(baseline).filter(|ev| ev.is_finite()),
             ..Default::default()
         };
         if frame.is_none() {
@@ -629,13 +631,7 @@ impl Braw {
             format!("{:.6} {:.6} {:.6}", gains[0], gains[1], gains[2]),
         );
         put("base-iso", cc.base_iso.to_string());
-        put(
-            "baseline-exposure-ev",
-            format!(
-                "{:.4}",
-                baseline_exposure(cc, self.sensor.black, settings.iso)
-            ),
-        );
+        put("baseline-exposure-ev", format!("{baseline:.4}"));
         if let Some(f) = frame {
             if let Some(v) = f.iso() {
                 put("iso", v.to_string());
@@ -670,8 +666,8 @@ impl Braw {
 /// Stops from vkraw's normalized values (black 0, the 16-bit top 1) to
 /// Resolve's scene-linear scale (18% grey at 0.18) at ISO `iso`, before
 /// the exposure setting: `(65535 − black) × linear_scale / 2 × ISO /
-/// base ISO`, braw_rs's `Pipeline::scale` over the code range. Recorded,
-/// not applied: vkraw stays sensor-referred, as for ProRes RAW's gain.
+/// base ISO`, braw_rs's `Pipeline::scale` over the code range. Recorded
+/// and the clip's default exposure, as for ProRes RAW's gain.
 fn baseline_exposure(cc: &CameraColor, black: f32, iso: u32) -> f64 {
     let per_code = cc.linear_scale.map_or(1. / 6305.6, |s| f64::from(s) * 0.5);
     (f64::from(WHITE - black) * per_code * f64::from(iso) / f64::from(cc.base_iso.max(1))).log2()

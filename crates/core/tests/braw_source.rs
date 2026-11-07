@@ -375,6 +375,8 @@ fn frames_carry_braw_rs_colour_and_develop() {
     assert_eq!(m.exif["braw/base-iso"], cc.base_iso.to_string());
     assert!(m.exif.contains_key("braw/wb-gains"));
     assert!(m.exif.contains_key("braw/baseline-exposure-ev"));
+    let recorded: f64 = m.exif["braw/baseline-exposure-ev"].parse().unwrap();
+    assert!((m.exposure_ev.unwrap() - recorded).abs() < 1e-4);
 
     let options = DevelopOptions {
         samples: Samples::Mosaic,

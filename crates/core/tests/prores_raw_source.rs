@@ -105,6 +105,7 @@ fn frames_decode_to_the_linearized_sensels() {
         assert_eq!(m.exif["prores-raw/white-level"], "4351");
         assert_eq!(m.exif["prores-raw/gain"], "8");
         assert_eq!(m.exif["prores-raw/baseline-exposure-ev"], "3.0000");
+        assert_eq!(m.exposure_ev, Some(3.));
         assert_eq!(m.exif["prores-raw/wb-cct"], "5235");
         assert!(m.warnings.is_empty(), "{:?}", m.warnings);
         assert_eq!(

@@ -40,6 +40,11 @@ pub struct CameraMetadata {
     /// height of a stored pixel, 2 for a 2x anamorphic lens), in the
     /// sensor's orientation; None when it records none.
     pub pixel_aspect: Option<f64>,
+    /// The exposure adjustment in stops the source records for a normal
+    /// rendering (DNG BaselineExposure, a Blackmagic RAW or ProRes RAW
+    /// baseline exposure); None when it records none. Applying it is the
+    /// clip exposure's default ([`crate::develop::ClipExposure`]).
+    pub exposure_ev: Option<f64>,
 }
 /// A decoded frame, already in output orientation: the mosaic, pattern and
 /// rectangles are expressed after `applied_orientation`.
@@ -343,9 +348,16 @@ fn numbers(v: &Value) -> Option<Vec<f64>> {
     })
 }
 const TAGS: &[u16] = &[
-    50715, 50716, 50718, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50778, 50779, 50964,
-    50965,
+    50715, 50716, 50718, 50721, 50722, 50723, 50724, 50727, 50728, 50729, 50730, 50778, 50779,
+    50964, 50965,
 ];
+/// DNG BaselineExposure (50730) in stops. None without a finite tag.
+fn baseline_exposure(tags: &BTreeMap<u16, Vec<f64>>) -> Option<f64> {
+    match tags.get(&50730)?.as_slice() {
+        &[ev] if ev.is_finite() => Some(ev),
+        _ => None,
+    }
+}
 /// The pixel aspect ratio of DNG DefaultScale (50718): the horizontal over
 /// the vertical scale that makes pixels square. None without a valid tag.
 fn default_scale_aspect(tags: &BTreeMap<u16, Vec<f64>>) -> Option<f64> {
@@ -889,6 +901,7 @@ fn camera_metadata(decoder: &dyn Decoder, raw: &rawler::RawImage) -> Result<Came
         }
     }
     metadata.pixel_aspect = default_scale_aspect(&metadata.tags);
+    metadata.exposure_ev = baseline_exposure(&metadata.tags);
     if !metadata.tags.contains_key(&50721)
         && let Some(profile) = raw.as_shot_camera_profile()
     {
@@ -1130,6 +1143,15 @@ fn normalize_sample(sample: f32, black: f32, scale: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dng_baseline_exposure_is_one_finite_number() {
+        let tags = |v: Vec<f64>| BTreeMap::from([(50730, v)]);
+        assert_eq!(baseline_exposure(&tags(vec![0.5])), Some(0.5));
+        assert_eq!(baseline_exposure(&tags(vec![-1.25])), Some(-1.25));
+        assert_eq!(baseline_exposure(&tags(vec![f64::NAN])), None);
+        assert_eq!(baseline_exposure(&tags(vec![1., 2.])), None);
+        assert_eq!(baseline_exposure(&BTreeMap::new()), None);
+    }
     #[test]
     fn cfa_exports_always_request_the_mosaic() {
         use crate::develop::{CfaMode, DevelopOptions};

@@ -438,8 +438,10 @@ impl ProResRaw {
         Ok(())
     }
     fn camera_metadata(&self, header: &FrameHeader, index: u32) -> Result<CameraMetadata> {
+        let gain_ev = f64::from(header.gain).log2();
         let mut metadata = CameraMetadata {
             make: make(header.vendor),
+            exposure_ev: Some(gain_ev).filter(|ev| ev.is_finite()),
             warnings: self.warnings.clone(),
             ..Default::default()
         };
@@ -473,10 +475,7 @@ impl ProResRaw {
         put("crop-bottom", header.crop.bottom.to_string());
         put("wb-cct", header.wb_cct.to_string());
         put("gain", header.gain.to_string());
-        put(
-            "baseline-exposure-ev",
-            format!("{:.4}", f64::from(header.gain).log2()),
-        );
+        put("baseline-exposure-ev", format!("{gain_ev:.4}"));
         Ok(metadata)
     }
 }
