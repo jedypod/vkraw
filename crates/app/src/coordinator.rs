@@ -198,6 +198,11 @@ pub struct PreviewImage {
     _retention: Retention,
 }
 impl PreviewImage {
+    /// The exposure the shown frame's source records, in stops; None when
+    /// it records none or the view is not developed colour.
+    pub fn recorded_exposure(&self) -> Option<f64> {
+        self.live.as_ref()?.recorded_exposure()
+    }
     /// The matrix showing this image in `effective`'s colour while its develop
     /// runs, when colour is all that differs.
     pub fn correction(&self, effective: &Effective) -> Option<Correction> {

@@ -55,6 +55,10 @@ impl LiveColor {
             undo,
         })
     }
+    /// The exposure the shown frame's source records, in stops.
+    pub fn recorded_exposure(&self) -> Option<f64> {
+        self.camera.exposure_ev
+    }
     /// The matrix from this preview's colour to `develop`'s, when it compiles.
     pub fn correction(&self, develop: &DevelopOptions) -> Option<Correction> {
         let develop = develop.for_frame(&self.source);
