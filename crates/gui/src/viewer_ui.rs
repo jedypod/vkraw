@@ -27,6 +27,8 @@ const WHEEL_ZOOM: f32 = 0.004;
 const DRAG_ZOOM: f32 = 0.01;
 /// Exposure (stops) and gamma per point dragged with E or Y held.
 const DRAG_EXPOSURE: f32 = 0.02;
+/// The colour of whatever belongs to the clip, not to all settings.
+pub const CLIP_ACCENT: Color32 = Color32::from_rgb(232, 160, 64);
 const DRAG_GAMMA: f32 = 0.01;
 /// Zooms offered in the zoom menu.
 const ZOOM_PRESETS: [f32; 3] = [1., 2., 4.];
@@ -99,6 +101,13 @@ pub struct ViewerShared {
     pub step: i32,
     /// Move the viewer by this many clips: sequences, or frames outside one.
     pub clip_step: i32,
+    /// The viewed clip's exposure, set by the main window: what the status
+    /// line says and whether Shift+E may change it.
+    pub clip_exposure: Option<ClipExposureStatus>,
+    /// Stops dragged with Shift+E, for the main window to apply.
+    pub clip_exposure_delta: f64,
+    /// Which exposure the E or Shift+E drag in progress changes.
+    adjusting: Option<Adjusting>,
     /// Hide the main window's other panes and the settings column.
     pub full_frame: bool,
     /// The processing details panel is open ([`crate::details_ui`]).
@@ -121,6 +130,20 @@ pub struct ViewerShared {
     /// What the viewer last drew, to repaint it only after a change.
     shown: Option<Shown>,
 }
+/// The viewed clip's exposure as the status line shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipExposureStatus {
+    /// The clip's name and its exposure, such as `A001.braw +1.50 EV`.
+    pub text: String,
+    /// False while the exposure cannot be changed, with the reason.
+    pub disabled: Option<String>,
+}
+/// The exposure a held E key (with Shift for the clip's) changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Adjusting {
+    Display,
+    Clip,
+}
 /// What the viewer draws from state the main window can change; the viewer
 /// repaints itself for its own input.
 #[derive(PartialEq)]
@@ -136,6 +159,8 @@ struct Shown {
     lut: Option<u64>,
     view: (Framing, f32, [f32; 2]),
     pixel_aspect: PixelAspect,
+    clip_exposure: Option<ClipExposureStatus>,
+    adjusting: Option<Adjusting>,
 }
 /// Inner window sizes (points) before and as requested by a window fit.
 #[derive(Clone, Copy)]
@@ -172,6 +197,9 @@ impl ViewerShared {
             last_layout: None,
             step: 0,
             clip_step: 0,
+            clip_exposure: None,
+            clip_exposure_delta: 0.,
+            adjusting: None,
             full_frame: false,
             details_open: false,
             sequence: None,
@@ -318,6 +346,7 @@ pub fn pending(s: &ViewerShared) -> bool {
     s.snapshot_command.is_some()
         || s.step != 0
         || s.clip_step != 0
+        || s.clip_exposure_delta != 0.
         || s.requested_frame.is_some()
         || !s.drops.is_empty()
 }
@@ -336,6 +365,8 @@ pub fn changed(s: &mut ViewerShared) -> bool {
         lut: s.lut.as_ref().map(|l| l.id),
         view: (s.framing, s.zoom, s.center),
         pixel_aspect: s.pixel_aspect,
+        clip_exposure: s.clip_exposure.clone(),
+        adjusting: s.adjusting,
     };
     if s.shown.as_ref() == Some(&shown) {
         return false;
@@ -866,7 +897,7 @@ fn exposure_slider(ui: &mut Ui, exposure: &mut f32) -> bool {
             .custom_formatter(|u, _| format!("{:+.2} EV", display::exposure_from_slider(u as f32))),
     );
     let response = response.on_hover_text(
-        "Ctrl-click or double-click resets to 0. Hold E and drag over the image to adjust.",
+        "Ctrl-click or double-click resets to 0. Hold E and drag over the image to adjust. This is the display only; Shift+E changes the clip's exposure.",
     );
     if response.double_clicked() || crate::settings_ui::reset_click(ui, &response) {
         *exposure = 0.;
@@ -1077,6 +1108,23 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
             format!("⚠ Settings are invalid; the preview is not updated: {error}"),
         );
     }
+    if let Some(adjusting) = s.adjusting {
+        let (label, accent) = match (adjusting, &s.clip_exposure) {
+            (Adjusting::Display, _) => (
+                format!(
+                    "Display exposure {:+.2} EV (preview only)",
+                    s.state.display.exposure
+                ),
+                None,
+            ),
+            (Adjusting::Clip, Some(status)) => match &status.disabled {
+                None => (format!("Clip exposure: {}", status.text), Some(CLIP_ACCENT)),
+                Some(reason) => (format!("Clip exposure cannot change: {reason}"), None),
+            },
+            (Adjusting::Clip, None) => ("No clip to change the exposure of".to_owned(), None),
+        };
+        ui.colored_label(accent.unwrap_or(ui.visuals().text_color()), label);
+    }
     let image = s.displayed_image();
     let mut open_details = false;
     if let Some(target) = s.displayed_target().or_else(|| s.state.target()) {
@@ -1250,10 +1298,20 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     // Gamma is fixed at 1 under an applied LUT.
     let hold_y = hold_y && s.applied_lut().is_none();
     let adjusting = !typing && !ctrl && (hold_e || hold_y);
+    // Shift+E changes the clip's exposure, which develops with the image;
+    // E alone stays the display exposure.
+    let clip_exposure = hold_e && modifiers.shift;
+    s.adjusting = (adjusting && hold_e).then_some(if clip_exposure {
+        Adjusting::Clip
+    } else {
+        Adjusting::Display
+    });
     if adjusting && response.dragged_by(egui::PointerButton::Primary) {
         let dx = response.drag_delta().x;
         if dx != 0. {
-            if hold_e {
+            if clip_exposure {
+                s.clip_exposure_delta += f64::from(dx * DRAG_EXPOSURE);
+            } else if hold_e {
                 s.state.display.exposure = (s.state.display.exposure + dx * DRAG_EXPOSURE)
                     .clamp(display::EXPOSURE_MIN, display::EXPOSURE_MAX);
             } else {
