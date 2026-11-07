@@ -5,6 +5,7 @@ use vkraw_core::{
     highlight,
     image::{BayerPattern, CfaImage, Orientation, Plane, Rect, RgbImage, Size},
     raw::{CameraMetadata, RawFrame, RgbFrame},
+    source::FrameSource,
 };
 
 fn rgb_frame(recorded: Option<f64>) -> RgbFrame {
@@ -130,4 +131,35 @@ fn cfa_exports_stay_sensor_referred() {
     let rgb = develop::develop_rgb(rgb_frame(Some(2.)), &exposed, &CpuBackend).unwrap();
     assert!(!rgb.metadata.contains_key("clip-exposure-ev"));
     assert_eq!(pixel(&rgb, 1, 2), [3. / 8., 4. / 8., 5. / 8.]);
+}
+
+#[test]
+fn a_clip_with_its_own_exposure_overrides_the_default_for_its_frames_only() {
+    let options = DevelopOptions {
+        clip_exposure_overrides: std::sync::Arc::new(
+            [("/clips/a.braw".into(), 2.)].into_iter().collect(),
+        ),
+        ..options(ClipExposure::Metadata)
+    };
+    for index in [0, 7] {
+        let own = FrameSource::clip_frame("/clips/a.braw", index);
+        assert_eq!(
+            options.for_frame(&own).clip_exposure,
+            ClipExposure::Custom(2.)
+        );
+    }
+    for other in [
+        FrameSource::clip_frame("/clips/b.braw", 0),
+        FrameSource::still("/clips/a.braw.dng"),
+    ] {
+        assert_eq!(
+            options.for_frame(&other).clip_exposure,
+            ClipExposure::Metadata
+        );
+    }
+    let own = FrameSource::still("/clips/a.braw");
+    let developed =
+        develop::develop_rgb(rgb_frame(Some(-3.)), &options.for_frame(&own), &CpuBackend).unwrap();
+    assert_eq!(developed.metadata["clip-exposure-ev"], "2");
+    assert_eq!(developed.metadata["clip-exposure-source"], "custom");
 }

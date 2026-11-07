@@ -15,6 +15,7 @@ use crate::{
         OrientOptions, Orientation, Plane, Rect, RgbImage, Size,
     },
     raw::{DeferredFrame, RawFrame, RgbFrame},
+    source::FrameSource,
     trace::{Route, Trace},
     transfer::{self, DemosaicTransfer},
 };
@@ -23,6 +24,9 @@ use rayon::prelude::*;
 use std::{
     borrow::Cow,
     cell::Cell,
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -138,6 +142,10 @@ pub struct DevelopOptions {
     /// The clip's exposure, applied in linear light just before the output
     /// gamut conversion. CFA exports stay sensor-referred.
     pub clip_exposure: ClipExposure,
+    /// Clips whose exposure is their own, in stops, keyed by the frame's
+    /// file path ([`FrameSource::path`]); [`Self::for_frame`] gives their
+    /// frames [`ClipExposure::Custom`].
+    pub clip_exposure_overrides: Arc<BTreeMap<PathBuf, f64>>,
     /// Highlight method and its settings.
     pub highlight: highlight::Method,
     pub gamut: Option<Gamut>,
@@ -182,16 +190,21 @@ impl DevelopOptions {
         Ok(options)
     }
     /// These options for one frame: a keyed lateral CA source becomes the
-    /// frame's own.
-    pub fn for_frame(&self, input: &crate::source::FrameSource) -> Cow<'_, Self> {
-        match &self.lateral_ca_source {
-            crate::lateral_ca::Source::Keyed(_) => {
-                let mut options = self.clone();
-                options.lateral_ca_source = self.lateral_ca_source.for_frame(input);
-                Cow::Owned(options)
-            }
-            _ => Cow::Borrowed(self),
+    /// frame's own, and a clip with its own exposure gets it.
+    pub fn for_frame(&self, input: &FrameSource) -> Cow<'_, Self> {
+        let keyed = matches!(self.lateral_ca_source, crate::lateral_ca::Source::Keyed(_));
+        let exposure = self.clip_exposure_overrides.get(&input.path);
+        if !keyed && exposure.is_none() {
+            return Cow::Borrowed(self);
         }
+        let mut options = self.clone();
+        if keyed {
+            options.lateral_ca_source = self.lateral_ca_source.for_frame(input);
+        }
+        if let Some(&stops) = exposure {
+            options.clip_exposure = ClipExposure::Custom(stops);
+        }
+        Cow::Owned(options)
     }
     /// Lateral CA correction of a `kind` frame on its mosaic, before
     /// demosaicing: Bayer frames, whose red and blue sites form regular
@@ -271,6 +284,7 @@ impl Default for DevelopOptions {
             demosaic_transfer: &transfer::LOG,
             white_balance: WhiteBalance::AsShot,
             clip_exposure: ClipExposure::Off,
+            clip_exposure_overrides: Default::default(),
             highlight: std::sync::Arc::new(highlight::RHI),
             gamut: None,
             crop: CropMode::ActiveArea,

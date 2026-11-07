@@ -1226,6 +1226,7 @@ impl Settings {
                 demosaic_transfer,
                 white_balance,
                 clip_exposure: ClipExposure::Off,
+                clip_exposure_overrides: Default::default(),
                 highlight,
                 gamut,
                 crop: self.crop.core(),
