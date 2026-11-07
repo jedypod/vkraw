@@ -898,7 +898,8 @@ fn run_preview(
                 processing: effective.processing.clone(),
                 start: preview.start,
                 gpu: backend.compute.gpu_status(),
-                live: LiveColor::new(preview.camera, &effective.develop).map(Arc::new),
+                live: LiveColor::new(preview.camera, source.clone(), &effective.develop)
+                    .map(Arc::new),
                 _retention: preview.retention,
             });
             Some(prefetch(effective, shared, backend))
@@ -982,7 +983,7 @@ fn develop_neighbour(
         layout: preview.layout,
         trace: preview.timings.trace,
         backend: backend.describe(),
-        live: LiveColor::new(preview.camera, &effective.develop).map(Arc::new),
+        live: LiveColor::new(preview.camera, neighbour.clone(), &effective.develop).map(Arc::new),
     };
     shared.keep_developed(neighbour, identity, key, Arc::new(finished), bytes);
     Ok(())

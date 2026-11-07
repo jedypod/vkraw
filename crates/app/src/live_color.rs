@@ -16,6 +16,7 @@ use vkraw_core::{
     },
     develop::DevelopOptions,
     raw::CameraMetadata,
+    source::FrameSource,
 };
 
 /// A matrix from displayed samples to the colour of newer settings.
@@ -31,22 +32,33 @@ impl Correction {
 /// What a developed preview needs to follow later colour edits.
 pub struct LiveColor {
     camera: CameraMetadata,
+    /// The frame shown, whose clip may have an exposure of its own.
+    source: FrameSource,
     /// Output colour back to camera RGB, before white balance.
     undo: Matrix,
 }
 impl LiveColor {
     /// None for a CFA view, which is not developed colour, and for a colour
     /// transform that cannot be undone.
-    pub fn new(camera: CameraMetadata, develop: &DevelopOptions) -> Option<Self> {
+    pub fn new(
+        camera: CameraMetadata,
+        source: FrameSource,
+        develop: &DevelopOptions,
+    ) -> Option<Self> {
         if develop.cfa.is_some() {
             return None;
         }
-        let undo = inverse(colour_matrix(&camera, develop).ok()?).ok()?;
-        Some(Self { camera, undo })
+        let undo = inverse(colour_matrix(&camera, &develop.for_frame(&source)).ok()?).ok()?;
+        Some(Self {
+            camera,
+            source,
+            undo,
+        })
     }
     /// The matrix from this preview's colour to `develop`'s, when it compiles.
     pub fn correction(&self, develop: &DevelopOptions) -> Option<Correction> {
-        let matrix = multiply(colour_matrix(&self.camera, develop).ok()?, self.undo);
+        let develop = develop.for_frame(&self.source);
+        let matrix = multiply(colour_matrix(&self.camera, &develop).ok()?, self.undo);
         let matrix = matrix.map(|row| row.map(|v| v as f32));
         matrix
             .iter()
@@ -83,7 +95,12 @@ mod tests {
             exposure_ev: Some(1.),
             ..Default::default()
         };
-        let live = LiveColor::new(camera, &develop(ClipExposure::Off)).unwrap();
+        let live = LiveColor::new(
+            camera,
+            FrameSource::still("/clips/a.dng"),
+            &develop(ClipExposure::Off),
+        )
+        .unwrap();
         let rgb = [0.1, 0.2, 0.4];
         for (to, stops) in [
             (ClipExposure::Custom(2.), 2.),
@@ -95,5 +112,28 @@ mod tests {
             let expected = rgb.map(|v| v * (stops as f32).exp2());
             assert_eq!(correction.apply(rgb), expected, "{to:?}");
         }
+    }
+    #[test]
+    fn a_clip_with_its_own_exposure_is_corrected_from_that_exposure() {
+        let camera = CameraMetadata::default();
+        let (own, other) = (
+            FrameSource::still("/clips/a.dng"),
+            FrameSource::still("/clips/b.dng"),
+        );
+        let mut options = develop(ClipExposure::Off);
+        options.clip_exposure_overrides = std::sync::Arc::new([("/clips/a.dng".into(), 1.)].into());
+        let rgb = [0.1, 0.2, 0.4];
+        // Shown with the override, then the default is edited to 3 stops.
+        let target = DevelopOptions {
+            clip_exposure: ClipExposure::Custom(3.),
+            ..options.clone()
+        };
+        let live = LiveColor::new(camera.clone(), own, &options).unwrap();
+        assert_eq!(live.correction(&target).unwrap().apply(rgb), rgb);
+        let live = LiveColor::new(camera, other, &options).unwrap();
+        assert_eq!(
+            live.correction(&target).unwrap().apply(rgb),
+            rgb.map(|v| v * 8.)
+        );
     }
 }
