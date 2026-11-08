@@ -14,7 +14,7 @@ use vkraw_core::{
 };
 
 /// The width, in pixels, a scrubbing preview aims for.
-pub const TARGET: usize = 1024;
+pub const TARGET: usize = 1920;
 
 /// How a clip is developed while scrubbing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,11 +111,12 @@ mod tests {
 
     #[test]
     fn the_nearest_size_in_ratio_wins() {
-        // 1080p halves to 960; 17k at its smallest level is 2190.
-        assert!(distance(960) < distance(1920));
-        assert!(distance(2190) < distance(8760));
-        assert!(distance(1024) < distance(960));
-        assert!(distance(1095) < distance(2190));
+        // 4K halved is 2048, nearer HD than its quarter; 17K at its
+        // smallest level is 2190, nearer than any larger one.
+        assert!(distance(2048) < distance(1024));
+        assert!(distance(2048) < distance(4096));
+        assert!(distance(2190) < distance(4380));
+        assert!(distance(1920) < distance(2048));
     }
     #[test]
     fn scrubbing_settings_keep_colour_and_drop_the_heavy_stages() {

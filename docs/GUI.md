@@ -432,11 +432,12 @@ clicks in the queue (each change within a third of a second of the last),
 frames are developed cheaply so they follow the drag: only
 white balance, exposure, the gamut conversion and any LUT apply, with
 highlight reconstruction, chromatic aberration correction, hot pixel repair
-and the post-filter off. Each clip is decoded as near 1024 pixels across as
+and the post-filter off. Each clip is decoded as near HD (1920 pixels across) as
 its source allows: at the decoder level (ProRes RAW, Blackmagic RAW) or with
-the half-size demosaic (stills, MLV) that comes nearest, so a 1080p clip is
-shown at 960 pixels across and a 17K Blackmagic RAW clip at its smallest
-level. When you let go, or stop for a third of a second, the frame is developed
+the half-size demosaic (stills, MLV) that comes nearest, so a 4K clip is
+shown at 2048 pixels across, a 1080p mosaic clip at 960 (the half-size
+demosaic is the cheapest it has) and a 17K Blackmagic RAW clip at its
+smallest level. When you let go, or stop for a third of a second, the frame is developed
 again with your settings and replaces the quick one. CFA mosaic views are not changed.
 **Fit window** (Ctrl+Shift+R; Cmd+Shift+R on macOS) resizes the viewer window
 to the image at the current zoom, keeping it within the monitor and
