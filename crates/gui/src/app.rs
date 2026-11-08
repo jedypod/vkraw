@@ -919,6 +919,8 @@ impl VKrawApp {
                 Event::Preview(p) => {
                     self.viewer.lock().unwrap().state.apply(p);
                 }
+                // Nothing requests playback yet.
+                Event::Playback(_) => {}
                 Event::Plan(outcome) => {
                     if outcome.revision == self.plan.revision {
                         self.plan.outputs = outcome

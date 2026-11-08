@@ -9,7 +9,8 @@ use std::{
 use vkraw_app::{
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, PREFETCH_DEVELOP_IDLE, PREFETCH_IDLE,
-        PlanRequest, PreviewEvent, PreviewImage, PreviewRequest, RunKind, RunSpec, RunSummary,
+        PlanRequest, PlaybackEvent, PlaybackRequest, PreviewEvent, PreviewImage, PreviewRequest,
+        RunKind, RunSpec, RunSummary,
     },
     queue::{Candidate, FrameId, Queue},
     registry::Registries,
@@ -972,4 +973,110 @@ fn a_correction_matches_the_develop_of_a_colour_edit() {
     cfa.white_balance.mode = WhiteBalanceMode::None;
     let effective = cfa.resolve(&Registries::BUILTIN).unwrap();
     assert!(shown.correction(&effective).is_none());
+}
+
+fn playback_frames(
+    queue: &Queue,
+    ids: &[FrameId],
+) -> Vec<(FrameId, vkraw_core::source::FrameSource)> {
+    ids.iter()
+        .map(|id| (*id, queue.frame(*id).unwrap().source.clone()))
+        .collect()
+}
+fn playback_ready(events: &[Event]) -> Vec<Arc<PreviewImage>> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Playback(PlaybackEvent::Ready(image)) => Some(image.clone()),
+            Event::Playback(PlaybackEvent::Failed { message, .. }) => panic!("{message}"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn playback_develops_every_listed_frame_as_the_preview_does_and_leaves_its_cache_alone() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng", "c.dng", "d.dng", "e.dng"]);
+    let h = Harness::new();
+    let effective = settings().resolve(&Registries::BUILTIN).unwrap();
+    h.coordinator.request_playback(PlaybackRequest {
+        revision: 1,
+        effective: effective.clone(),
+        frames: playback_frames(&queue, &ids),
+        workers: 3,
+    });
+    let mut seen = 0;
+    let events = h.until(|e| {
+        seen += matches!(e, Event::Playback(PlaybackEvent::Ready(_))) as usize;
+        seen == ids.len()
+    });
+    let images = playback_ready(&events);
+    let mut frames: Vec<_> = images.iter().map(|i| i.frame).collect();
+    frames.sort();
+    assert_eq!(frames, ids);
+    assert!(
+        images
+            .iter()
+            .all(|i| i.revision == 1 && i.processing_key == effective.processing_key())
+    );
+
+    // The preview of a played frame reads the file and shows the same pixels.
+    let second = images.iter().find(|i| i.frame == ids[1]).unwrap();
+    h.coordinator.request_preview(PreviewRequest {
+        frame: ids[1],
+        source: queue.frame(ids[1]).unwrap().source.clone(),
+        revision: 2,
+        effective,
+        neighbours: Vec::new(),
+        presolve: None,
+        gpu_timing: false,
+    });
+    let events = h.until(|e| matches!(e, Event::Preview(PreviewEvent::Ready(_))));
+    let Some(Event::Preview(PreviewEvent::Ready(preview))) = events.last() else {
+        panic!()
+    };
+    assert_eq!(preview.start, None);
+    assert_eq!(preview.view.levels[0].rgb, second.view.levels[0].rgb);
+}
+
+#[test]
+fn a_new_playback_list_for_other_settings_cancels_the_old_one() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng", "c.dng", "d.dng", "e.dng"]);
+    let h = Harness::new();
+    let old = settings().resolve(&Registries::BUILTIN).unwrap();
+    let mut edited = settings();
+    edited.white_balance.mode = WhiteBalanceMode::None;
+    let new = edited.resolve(&Registries::BUILTIN).unwrap();
+    assert_ne!(old.processing_key(), new.processing_key());
+    h.coordinator.request_playback(PlaybackRequest {
+        revision: 1,
+        effective: old,
+        frames: playback_frames(&queue, &ids),
+        workers: 1,
+    });
+    h.coordinator.request_playback(PlaybackRequest {
+        revision: 2,
+        effective: new.clone(),
+        frames: playback_frames(&queue, &ids[4..]),
+        workers: 1,
+    });
+    let events =
+        h.until(|e| matches!(e, Event::Playback(PlaybackEvent::Ready(i)) if i.revision == 2));
+    let latest: Vec<_> = playback_ready(&events)
+        .into_iter()
+        .filter(|i| i.processing_key == new.processing_key())
+        .map(|i| i.frame)
+        .collect();
+    assert_eq!(latest, [ids[4]]);
+    // At most the frame that was developing finishes under the old list.
+    assert!(playback_ready(&events).len() <= 2, "{events:?}");
+
+    h.coordinator.cancel_playback();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.coordinator.idle() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

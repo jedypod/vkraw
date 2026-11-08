@@ -28,6 +28,7 @@ use crate::{
 };
 use anyhow::Result;
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -262,11 +263,35 @@ pub struct PlanOutcome {
     /// Prospective outputs, or the first blocking problem.
     pub result: Result<Vec<(FrameId, PathBuf, Action)>, String>,
 }
+/// Frames to develop ahead of playback, several at once.
+#[derive(Clone)]
+pub struct PlaybackRequest {
+    pub revision: u64,
+    pub effective: Effective,
+    /// The frames wanted next, in display order, replacing the previous
+    /// list. Frames still developing for the same processing key and
+    /// listed again carry on; the others are cancelled.
+    pub frames: Vec<(FrameId, FrameSource)>,
+    /// Frames developed at once; at least one.
+    pub workers: usize,
+}
+#[derive(Clone, Debug)]
+pub enum PlaybackEvent {
+    /// A frame developed for playback, in completion order, not display
+    /// order. Its `revision` is the request's that started it.
+    Ready(Arc<PreviewImage>),
+    Failed {
+        revision: u64,
+        frame: FrameId,
+        message: String,
+    },
+}
 #[derive(Clone, Debug)]
 pub enum Event {
     Export(ExportEvent),
     Preview(PreviewEvent),
     Plan(PlanOutcome),
+    Playback(PlaybackEvent),
 }
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
@@ -376,6 +401,114 @@ impl<T> Latest<T> {
         }
     }
 }
+/// The playback lane: an ordered list of frames to develop and the ones
+/// developing, each with its own cancellation.
+#[derive(Default)]
+struct LaneState {
+    /// The latest request's revision, settings and worker count.
+    request: Option<(u64, Arc<Effective>, usize)>,
+    queue: VecDeque<(FrameId, FrameSource)>,
+    running: Vec<(FrameSource, Arc<AtomicBool>)>,
+    shutdown: bool,
+}
+#[derive(Default)]
+struct Lane {
+    state: Mutex<LaneState>,
+    changed: Condvar,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+}
+struct LaneJob {
+    frame: FrameId,
+    source: FrameSource,
+    revision: u64,
+    effective: Arc<Effective>,
+    cancel: Arc<AtomicBool>,
+}
+impl Lane {
+    fn request(&self, request: PlaybackRequest) {
+        let mut s = self.state.lock().unwrap();
+        let key = request.effective.processing_key();
+        let same = s
+            .request
+            .as_ref()
+            .is_some_and(|(_, e, _)| e.processing_key() == key);
+        s.running.retain(|(source, cancel)| {
+            let keep = same && request.frames.iter().any(|(_, f)| f == source);
+            if !keep {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            keep
+        });
+        let running: Vec<_> = s.running.iter().map(|(f, _)| f.clone()).collect();
+        s.queue = request
+            .frames
+            .into_iter()
+            .filter(|(_, f)| !running.contains(f))
+            .collect();
+        s.request = Some((
+            request.revision,
+            Arc::new(request.effective),
+            request.workers.max(1),
+        ));
+        self.changed.notify_all();
+    }
+    fn cancel(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.request = None;
+        s.queue.clear();
+        for (_, cancel) in s.running.drain(..) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.changed.notify_all();
+    }
+    /// The next frame to develop, waiting while an export runs; None at
+    /// shutdown.
+    fn next(&self, export_running: impl Fn() -> bool) -> Option<LaneJob> {
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.shutdown {
+                return None;
+            }
+            let exporting = export_running();
+            if !exporting
+                && let Some((revision, effective, workers)) = s.request.clone()
+                && s.running.len() < workers
+                && let Some((frame, source)) = s.queue.pop_front()
+            {
+                let cancel = Arc::new(AtomicBool::new(false));
+                s.running.push((source.clone(), cancel.clone()));
+                return Some(LaneJob {
+                    frame,
+                    source,
+                    revision,
+                    effective,
+                    cancel,
+                });
+            }
+            // An export's end sends no notification: look again shortly.
+            s = match exporting {
+                true => self.changed.wait_timeout(s, LANE_EXPORT_POLL).unwrap().0,
+                false => self.changed.wait(s).unwrap(),
+            };
+        }
+    }
+    fn done(&self, job: &LaneJob) {
+        let mut s = self.state.lock().unwrap();
+        s.running.retain(|(_, c)| !Arc::ptr_eq(c, &job.cancel));
+        self.changed.notify_all();
+    }
+    fn busy(&self) -> bool {
+        let s = self.state.lock().unwrap();
+        !s.running.is_empty() || (s.request.is_some() && !s.queue.is_empty())
+    }
+    fn shutdown(&self) {
+        self.cancel();
+        self.state.lock().unwrap().shutdown = true;
+        self.changed.notify_all();
+    }
+}
+/// How often an idle playback worker looks for the end of an export.
+const LANE_EXPORT_POLL: Duration = Duration::from_millis(100);
 /// How long the preview worker waits after a preview, without a new request,
 /// before prefetching neighbours: an edit that follows at once is not
 /// delayed by a prefetch decode.
@@ -410,6 +543,7 @@ struct Inner {
     /// The neighbour and processing key the worker is developing in the
     /// background.
     prefetching: Mutex<Option<(FrameSource, u64)>>,
+    playback: Lane,
 }
 impl Inner {
     fn emit(&self, event: Event) {
@@ -490,6 +624,7 @@ impl Coordinator {
             preview: Latest::new(),
             plan: Latest::new(),
             prefetching: Mutex::new(None),
+            playback: Lane::default(),
         });
         let preview = {
             let inner = inner.clone();
@@ -591,6 +726,35 @@ impl Coordinator {
     pub fn cancel_preview(&self) {
         self.inner.preview.submit(None);
     }
+    /// Develop `request`'s frames ahead of playback, up to its worker count
+    /// at once, starting workers as needed. Results arrive as
+    /// [`Event::Playback`].
+    pub fn request_playback(&self, request: PlaybackRequest) {
+        let workers = request.workers.max(1);
+        let mut threads = self.inner.playback.threads.lock().unwrap();
+        while threads.len() < workers {
+            let inner = self.inner.clone();
+            let thread = std::thread::Builder::new()
+                .name(format!("vkraw-playback-{}", threads.len()))
+                .spawn(move || {
+                    while let Some(job) = inner.playback.next(|| inner.export_running()) {
+                        let event = run_playback_frame(&inner, &job);
+                        inner.playback.done(&job);
+                        if let Some(event) = event {
+                            inner.emit(Event::Playback(event));
+                        }
+                    }
+                })
+                .expect("spawn playback worker");
+            threads.push(thread);
+        }
+        drop(threads);
+        self.inner.playback.request(request);
+    }
+    /// Drop the playback list and cancel the frames developing for it.
+    pub fn cancel_playback(&self) {
+        self.inner.playback.cancel();
+    }
     pub fn preview_busy(&self) -> bool {
         self.inner.preview.busy()
     }
@@ -606,13 +770,14 @@ impl Coordinator {
     }
     /// Whether every worker has drained (for a safe shutdown).
     pub fn idle(&self) -> bool {
-        self.export_active().is_none() && !self.inner.preview.busy()
+        self.export_active().is_none() && !self.inner.preview.busy() && !self.inner.playback.busy()
     }
     /// Request a safe shutdown; poll [`Self::idle`] before exiting.
     pub fn shutdown(&self) {
         self.cancel_export();
         self.inner.preview.shutdown();
         self.inner.plan.shutdown();
+        self.inner.playback.shutdown();
     }
 }
 impl Drop for Coordinator {
@@ -624,6 +789,10 @@ impl Drop for Coordinator {
             let _ = active.thread.join();
         }
         for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        let lane = std::mem::take(&mut *self.inner.playback.threads.lock().unwrap());
+        for worker in lane {
             let _ = worker.join();
         }
     }
@@ -915,6 +1084,67 @@ fn run_preview(
             fail(format!("{e:#}"));
             None
         }
+    }
+}
+
+/// Develop one playback frame. It skips the preview cache: playback frames
+/// would evict the viewer's, and without a cache the decoder may defer its
+/// work to the GPU. None when cancelled.
+fn run_playback_frame(inner: &Inner, job: &LaneJob) -> Option<PlaybackEvent> {
+    let LaneJob {
+        frame,
+        source,
+        revision,
+        effective,
+        cancel,
+    } = job;
+    let fail = |message: String| PlaybackEvent::Failed {
+        revision: *revision,
+        frame: *frame,
+        message,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (shared, backend) = match inner.resources(effective) {
+        Ok(r) => r,
+        Err(e) => return Some(fail(format!("{e:#}"))),
+    };
+    let pool = shared.pool();
+    let result = scheduling::develop_preview(
+        source,
+        &effective.develop,
+        &effective.exr,
+        &effective.schedule(cancel.clone()),
+        backend.compute.as_ref(),
+        &shared,
+        cancel,
+        None,
+        |developed| {
+            let view = pool.install(|| ViewImage::from_developed(developed))?;
+            let bytes = view.bytes();
+            Ok((view, bytes))
+        },
+        |_| {},
+    );
+    match result {
+        Ok(preview) => Some(PlaybackEvent::Ready(Arc::new(PreviewImage {
+            frame: *frame,
+            revision: *revision,
+            processing_key: effective.processing_key(),
+            view: Arc::new(preview.value),
+            timings: (&preview.timings).into(),
+            warnings: preview.warnings,
+            layout: preview.layout,
+            backend: backend.describe(),
+            processing: effective.processing.clone(),
+            start: preview.start,
+            gpu: backend.compute.gpu_status(),
+            live: LiveColor::new(preview.camera, source.clone(), &effective.develop).map(Arc::new),
+            _retention: preview.retention,
+        }))),
+        Err(_) if cancel.load(Ordering::Relaxed) => None,
+        Err(e) => Some(fail(format!("{e:#}"))),
     }
 }
 
