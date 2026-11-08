@@ -2571,6 +2571,7 @@ fn the_viewer_stretches_by_the_pixel_aspect_ratio_and_reports_it() {
 
 #[test]
 fn the_clip_exposure_row_follows_the_viewed_clip_and_its_drag_and_reset() {
+    use vkraw_app::clip_exposure::ClipKey;
     use vkraw_app::settings::Mode;
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("shoot");
@@ -2594,7 +2595,10 @@ fn the_clip_exposure_row_follows_the_viewed_clip_and_its_drag_and_reset() {
     // develops the image again.
     viewer(h.state()).clip_exposure_delta = 1.5;
     h.step();
-    assert_eq!(h.state().clip_exposures.get(&file), Some(1.5));
+    assert_eq!(
+        h.state().clip_exposures.get(&ClipKey::File(file.clone())),
+        Some(1.5)
+    );
     until(&mut h, "redeveloped preview", |a| revision(a) > first);
     let row = h.state().clip_exposure_row().unwrap();
     assert_eq!(row.view.stops, 1.5);
@@ -2602,7 +2606,10 @@ fn the_clip_exposure_row_follows_the_viewed_clip_and_its_drag_and_reset() {
     // Drags stop at the slider's range.
     viewer(h.state()).clip_exposure_delta = 20.;
     h.step();
-    assert_eq!(h.state().clip_exposures.get(&file), Some(6.));
+    assert_eq!(
+        h.state().clip_exposures.get(&ClipKey::File(file.clone())),
+        Some(6.)
+    );
     // Reset returns to the default and leaves nothing stored.
     h.get_by_label("Reset").click();
     h.step();

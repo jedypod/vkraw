@@ -253,7 +253,10 @@ mod tests {
 
     #[test]
     fn clip_exposures_feed_only_the_develop_stage_and_the_live_colour() {
-        use crate::clip_exposure::ClipExposures;
+        use crate::{
+            clip_exposure::{ClipExposures, ClipKey},
+            queue::Queue,
+        };
         assert_eq!(
             processing_stage("clip-exposure-clips"),
             Some(Stage::Develop)
@@ -261,10 +264,10 @@ mod tests {
         assert!(colour_matrix_id("clip-exposure-clips"));
         let base = resolved(&Settings::default());
         let mut exposures = ClipExposures::default();
-        exposures.set("/clips/a.braw".into(), -2.);
+        exposures.set(ClipKey::File("/clips/a.braw".into()), -2.);
         let (a, b) = (
             stage_keys(&base),
-            stage_keys(&base.clone().with_clip_exposures(&exposures)),
+            stage_keys(&base.clone().with_clip_exposures(&exposures, &Queue::new())),
         );
         assert_eq!(a.demosaiced, b.demosaiced);
         assert_ne!(a.developed, b.developed);

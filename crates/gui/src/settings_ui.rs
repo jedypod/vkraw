@@ -441,9 +441,9 @@ fn clip_exposure_row(app: &mut VKrawApp, ui: &mut Ui) {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("Disabled: {reason}"));
             }
             if reset {
-                app.change_clip_exposure(&row.paths, None);
+                app.change_clip_exposure(&row.key, None);
             } else if changed {
-                app.change_clip_exposure(&row.paths, Some(stops));
+                app.change_clip_exposure(&row.key, Some(stops));
             }
         });
 }

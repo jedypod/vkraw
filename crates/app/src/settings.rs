@@ -7,6 +7,7 @@
 //! never cause validation errors.
 use crate::{
     clip_exposure::ClipExposures,
+    queue::Queue,
     registry::Registries,
     schema::format_list,
     sequence_name::{Naming, Template},
@@ -665,9 +666,9 @@ impl Effective {
     /// These settings with the exposures chosen for individual clips. They
     /// are part of the processing key, as a develop stage setting, and do
     /// not apply to CFA exports, which stay sensor-referred.
-    pub fn with_clip_exposures(mut self, exposures: &ClipExposures) -> Self {
+    pub fn with_clip_exposures(mut self, exposures: &ClipExposures, queue: &Queue) -> Self {
         if self.develop.cfa.is_none() && !exposures.is_empty() {
-            self.develop.clip_exposure_overrides = exposures.develop();
+            self.develop.clip_exposure_overrides = exposures.develop(queue);
             self.processing
                 .push(("clip-exposure-clips".into(), exposures.describe()));
         }
@@ -1384,11 +1385,13 @@ mod tests {
     }
     #[test]
     fn clip_exposures_reach_the_develop_options_and_the_processing_key() {
+        use crate::clip_exposure::ClipKey;
         use vkraw_core::{color::exposure::ClipExposure, source::FrameSource};
         let mut exposures = ClipExposures::default();
-        exposures.set("/clips/a.braw".into(), 1.);
+        exposures.set(ClipKey::File("/clips/a.braw".into()), 1.);
         let plain = resolved(&Settings::default());
-        let with = plain.clone().with_clip_exposures(&exposures);
+        let queue = Queue::new();
+        let with = plain.clone().with_clip_exposures(&exposures, &queue);
         assert_ne!(with.processing_key(), plain.processing_key());
         let own = FrameSource::clip_frame("/clips/a.braw", 3);
         let other = FrameSource::clip_frame("/clips/b.braw", 3);
@@ -1401,14 +1404,16 @@ mod tests {
             ClipExposure::Metadata
         );
         // Without overrides nothing changes; a CFA export ignores them.
-        let none = plain.clone().with_clip_exposures(&ClipExposures::default());
+        let none = plain
+            .clone()
+            .with_clip_exposures(&ClipExposures::default(), &queue);
         assert_eq!(none.processing_key(), plain.processing_key());
         let cfa = Settings {
             mode: Mode::Cfa,
             ..Default::default()
         };
         let cfa = resolved(&cfa);
-        let with = cfa.clone().with_clip_exposures(&exposures);
+        let with = cfa.clone().with_clip_exposures(&exposures, &queue);
         assert_eq!(with.processing_key(), cfa.processing_key());
         assert!(with.develop.clip_exposure_overrides.is_empty());
     }

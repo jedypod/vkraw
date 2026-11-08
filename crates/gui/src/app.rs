@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_app::{
-    clip_exposure::{self, ClipExposureView, ClipExposures},
+    clip_exposure::{ClipExposureView, ClipExposures, ClipKey},
     clip_solves::ClipSolves,
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
@@ -126,8 +126,8 @@ struct SessionVersion {
 pub struct ClipExposureRow {
     /// The viewed clip, as the queue names it.
     pub name: String,
-    /// The files a choice applies to ([`clip_exposure::clip_paths`]).
-    pub paths: Vec<PathBuf>,
+    /// What a choice applies to: the clip file or the whole file sequence.
+    pub key: ClipKey,
     pub view: ClipExposureView,
     /// The exposure the source records, once the frame has loaded.
     pub recorded: Option<f64>,
@@ -365,7 +365,7 @@ impl VKrawApp {
         self.effective = self
             .settings
             .resolve(&self.registries)
-            .map(|e| e.with_clip_exposures(&self.clip_exposures));
+            .map(|e| e.with_clip_exposures(&self.clip_exposures, &self.queue));
         self.last_edit = Instant::now();
         self.settings_revision += 1;
         self.plan.changed_at = Some(Instant::now());
@@ -450,6 +450,10 @@ impl VKrawApp {
                         }
                     }
                     self.plan.changed_at = Some(Instant::now());
+                    if self.clip_exposures.has_sequences() {
+                        // New frames may join a sequence with an exposure.
+                        self.settings_changed();
+                    }
                 }
                 ImportEvent::Unsupported { path, reason } => {
                     self.scan.unsupported += 1;
@@ -1172,8 +1176,8 @@ impl VKrawApp {
             Some(sequence) => sequence.label(),
             None => self.queue.frame(frame)?.name(),
         };
-        let paths = clip_exposure::clip_paths(&self.queue, frame);
-        let view = ClipExposureView::new(&self.settings, &self.clip_exposures, &paths, recorded);
+        let key = ClipKey::of(&self.queue, frame)?;
+        let view = ClipExposureView::new(&self.settings, &self.clip_exposures, &key, recorded);
         let disabled = if !self.settings.clip_exposure_applies() {
             Some("CFA export stays sensor-referred")
         } else if self.queue_view.selects_several_clips(&self.queue) {
@@ -1183,7 +1187,7 @@ impl VKrawApp {
         };
         Some(ClipExposureRow {
             name,
-            paths,
+            key,
             view,
             recorded,
             disabled,
@@ -1191,10 +1195,10 @@ impl VKrawApp {
     }
     /// Give the viewed clip an exposure of its own, or with None return it to
     /// the default.
-    pub fn change_clip_exposure(&mut self, paths: &[PathBuf], stops: Option<f64>) {
+    pub fn change_clip_exposure(&mut self, key: &ClipKey, stops: Option<f64>) {
         match stops {
-            Some(stops) => self.clip_exposures.set_all(paths, stops),
-            None => self.clip_exposures.reset_all(paths),
+            Some(stops) => self.clip_exposures.set(key.clone(), stops),
+            None => self.clip_exposures.reset(key),
         }
         self.settings_changed();
     }
@@ -1205,7 +1209,7 @@ impl VKrawApp {
         {
             let range = ClipExposure::RANGE;
             let stops = (row.view.stops + delta).clamp(*range.start(), *range.end());
-            self.change_clip_exposure(&row.paths, Some(stops));
+            self.change_clip_exposure(&row.key, Some(stops));
         }
     }
 

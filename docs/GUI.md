@@ -235,9 +235,13 @@ sensor-referred). Two controls set it:
   the clip would have without a choice of its own (usually what the source
   records), a badge saying where the value comes from (*metadata*, *off*,
   *setting* or *custom*) and *Reset*, which also answers double-click or
-  Ctrl+click on the slider. A file sequence is one clip. Only clips you change
-  keep a value, which is saved in the session (see
-  [Presets and sessions](#presets-and-sessions)). The row is disabled, with the
+  Ctrl+click on the slider. A file sequence is one clip, with one value for
+  all its frames. Only clips you change keep a value, which is saved in the
+  session (see [Presets and sessions](#presets-and-sessions)): a file or clip
+  by its path, a file sequence by one entry naming its frames with the frame
+  number as `%0Nd`, such as `/shoot/A_%04d.dng`, however many frames it has.
+  A sequence's value applies while **Image sequences** groups it; with
+  grouping off its frames are individual images. The row is disabled, with the
   reason, for a CFA export and while the selection spans several clips.
   Edits show at once and develop again; the demosaic is not redone.
 

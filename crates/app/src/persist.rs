@@ -6,7 +6,7 @@
 //! affected submissions until the user resolves them. Sessions hold no
 //! pixels and never resume work: active frames restore as interrupted.
 use crate::{
-    clip_exposure::ClipExposures,
+    clip_exposure::{ClipExposures, ClipKey},
     display::Display,
     queue::{Frame, FrameId, NodeKey, Queue, Root, Status},
     registry::Registries,
@@ -312,7 +312,8 @@ pub struct Geometry {
     pub width: f32,
     pub height: f32,
 }
-/// An exposure the user chose for the clip at `path`, in stops.
+/// An exposure the user chose, in stops, for the clip file at `path` or, for
+/// a file sequence, the pattern naming its frames, like `/shoot/A_%04d.dng`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct StoredClipExposure {
@@ -438,8 +439,8 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
         clip_exposure: session
             .clip_exposures
             .iter()
-            .map(|(path, ev)| StoredClipExposure {
-                path: StoredPath::new(path),
+            .map(|(key, ev)| StoredClipExposure {
+                path: StoredPath::new(&key.pattern()),
                 ev,
             })
             .collect(),
@@ -538,7 +539,7 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
     let mut clip_exposures = ClipExposures::default();
     for stored in &file.clip_exposure {
         if let Some(p) = path(&stored.path, &mut info) {
-            clip_exposures.set(p, stored.ev);
+            clip_exposures.set(ClipKey::parse(&p), stored.ev);
         }
     }
     Ok(Loaded {
@@ -719,8 +720,10 @@ mod tests {
     #[test]
     fn clip_exposures_round_trip_in_sessions_and_older_sessions_have_none() {
         let mut exposures = ClipExposures::default();
-        exposures.set("/clips/a.braw".into(), 1.5);
-        exposures.set("/clips/b c.mov".into(), -2.);
+        exposures.set(ClipKey::File("/clips/a.braw".into()), 1.5);
+        exposures.set(ClipKey::File("/clips/b c.mov".into()), -2.);
+        // A sequence is one entry, named by a pattern, not one per frame.
+        exposures.set(ClipKey::parse("/clips/shot_%06d.dng".as_ref()), 0.5);
         let text = session_text(&SessionRef {
             settings: &Settings::default(),
             queue: &Queue::new(),
@@ -734,6 +737,8 @@ mod tests {
         })
         .unwrap();
         assert!(text.contains("[[clip-exposure]]"), "{text}");
+        assert!(text.contains("/clips/shot_%06d.dng"), "{text}");
+        assert_eq!(text.matches("[[clip-exposure]]").count(), 3);
         let restored = parse_session(&text, &Registries::BUILTIN).unwrap();
         assert!(restored.notes.is_empty(), "{:?}", restored.notes);
         assert_eq!(restored.value.clip_exposures, exposures);
