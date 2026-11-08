@@ -26,22 +26,28 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 
 ## Main window
 
-- **Toolbar**: Add files, Add folder, Add glob (a pattern as `vkraw` accepts
-  it), Detect image sequences and the queue count. The menu saves and loads presets and sessions and shows diagnostics.
-- **Queue** (left): imported folders are roots with nested folders; files
-  added on their own appear under *Loose files*. Rows show status as an icon
-  and text, the elapsed time, the destination and a details button.
-- **Settings** (right): grouped processing and performance settings and a
+- **Toolbar** (top of the queue column): Add files, Add folder, Add glob (a pattern as `vkraw` accepts
+  it), Image sequences and the Log toggle. The menu saves and loads presets and sessions and shows diagnostics.
+- **Queue** (left, full height, resizable): imported folders are roots with
+  nested folders; files added on their own appear under *Loose files*. Rows
+  show status as an icon and text, the elapsed time and a details button; the
+  destination appears when the column is wide, and always in the row's
+  tooltip.
+- **Settings** (right of the viewer, above the output settings): grouped processing and performance settings and a
   search field (Ctrl/Cmd+F over the panel). Scroll with the wheel or
   Alt+left-drag, which stops at either end; a plain drag never scrolls.
-- **Output** (below the queue): the output folder, *Replace existing files*,
+- **Output** (right column, below the settings, with a draggable divider): the output folder, *Replace existing files*,
   the sequence name and start frame, a summary of the outputs to write, then
   the file format with its output gamut (EXR) or colorspace (ProRes), and
   performance. *Retry failed*, *Cancel batch* and **Render queue** are
-  pinned at the bottom. Each row of the queue shows its own destination.
+  pinned at the bottom.
+- With the viewer floated, the main window shows the queue at the left and
+  the output settings at the right; the process settings stay beside the
+  floating viewer.
 - **Status strip** (bottom): scanning, batch progress, elapsed time, the
-  actual backend and processing memory. **Log** opens errors, warnings,
-  per-frame timings and run summaries.
+  actual backend and processing memory. **Log**, from the toolbar, opens a
+  panel at the bottom of the queue column with errors, warnings, per-frame
+  timings and run summaries.
 
 Drop files or folders anywhere on the main window, or on the viewer. Drops on
 the viewer are added to the queue without changing the viewer's frame.
@@ -86,7 +92,7 @@ dropped folder, such as ProRes 422 renders, are skipped. A Blackmagic RAW
 `.braw` clip is added the same way (`A001.braw [0-289]`). A clip is a sequence
 whether or not detection is on.
 
-**Detect image sequences** is enabled by default in the main toolbar and saved
+**Image sequences** is enabled by default in the main toolbar and saved
 with the session. Files in the same directory form a sequence when their
 basenames have the same prefix followed by a final decimal frame number and
 the same extension (case-insensitive). For example,
@@ -108,7 +114,7 @@ range and aggregate status; its frames are not listed. Double-click or press
 Enter to open it in the viewer and step through its frames there; viewing any
 of its frames selects the row. Selecting a sequence includes all of its frames
 for rendering the selection and **Remove from queue**; to drop single frames
-of a file sequence, turn **Detect image sequences** off. A filter keeps the
+of a file sequence, turn **Image sequences** off. A filter keeps the
 row while any of its frames matches. Each frame keeps its own status, source
 identity and output filename. **Render queue** includes
 every queued frame with grouping either on or off.

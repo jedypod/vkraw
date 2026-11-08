@@ -461,7 +461,9 @@ fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
                 .hint_text("file name")
                 .desired_width(150.),
         );
-        response.on_hover_text("Filters change only what is shown; Process queue includes every queued frame");
+        response.on_hover_text(
+            "Filters change only what is shown; Process queue includes every queued frame",
+        );
         let label = match &app.queue_view.filter.statuses {
             None => "All statuses".to_owned(),
             Some(s) => format!("{} statuses", s.len()),
@@ -495,7 +497,8 @@ fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
         if app.queue_view.filter.is_active() && ui.small_button("✖ Clear").clicked() {
             app.queue_view.filter = Filter::default();
         }
-        ui.separator();
+    });
+    ui.horizontal_wrapped(|ui| {
         if ui.small_button("⊞ Expand all").clicked() {
             let mut keys = Vec::new();
             Node::folders(&app.queue_view.tree, &mut keys);
@@ -509,7 +512,7 @@ fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
         if ui
             .add_enabled(
                 selected > 0,
-                egui::Button::new(format!("🗑 Remove from queue ({selected})")),
+                egui::Button::new(format!("🗑 Remove ({selected})")),
             )
             .on_hover_text("Remove the selected frames, or every frame in selected folders, from the queue. Source files are never deleted. (Delete)")
             .clicked()
@@ -651,7 +654,14 @@ fn row(
     let mid = rect.center().y;
     let folder = node.is_folder();
     let disclosure = Rect::from_min_size(pos2(x, rect.top()), vec2(INDENT, ROW));
-    let name_width = (width * 0.42).max(140.);
+    // A narrow column keeps only a status icon beside the details button, so
+    // the name gets the rest; a wide one shows status, time and destination.
+    let narrow = width < 600.;
+    let name_width = if narrow {
+        width - 64.
+    } else {
+        (width * 0.42).max(140.)
+    };
     let status_x = rect.left() + name_width + 8.;
     let time_x = status_x + 150.;
     let dest_x = time_x + 70.;
@@ -679,21 +689,26 @@ fn row(
             text,
         );
         let summary = app.queue_view.summaries.get(&node.key);
-        clip(Rect::from_x_y_ranges(
-            status_x..=rect.right(),
-            rect.y_range(),
-        ))
-        .text(
-            pos2(status_x, mid),
-            Align2::LEFT_CENTER,
-            summary.map_or("", String::as_str),
-            FontId::proportional(12.),
-            visuals.weak_text_color(),
-        );
+        if !narrow {
+            clip(Rect::from_x_y_ranges(
+                status_x..=rect.right(),
+                rect.y_range(),
+            ))
+            .text(
+                pos2(status_x, mid),
+                Align2::LEFT_CENTER,
+                summary.map_or("", String::as_str),
+                FontId::proportional(12.),
+                visuals.weak_text_color(),
+            );
+        }
         tooltip = format!(
             "{} frames below this folder. Double-click or Left/Right to expand; selecting a folder selects its frames for Remove from queue.",
             node.frames.len()
         );
+        if narrow && let Some(summary) = summary.filter(|s| !s.is_empty()) {
+            tooltip.push_str(&format!("\n{summary}"));
+        }
     } else if node.is_sequence() {
         clip(Rect::from_x_y_ranges(x..=status_x - 8., rect.y_range())).text(
             pos2(x + INDENT + 2., mid),
@@ -703,21 +718,26 @@ fn row(
             text,
         );
         let summary = app.queue_view.summaries.get(&node.key);
-        clip(Rect::from_x_y_ranges(
-            status_x..=rect.right(),
-            rect.y_range(),
-        ))
-        .text(
-            pos2(status_x, mid),
-            Align2::LEFT_CENTER,
-            summary.map_or("", String::as_str),
-            FontId::proportional(12.),
-            visuals.weak_text_color(),
-        );
+        if !narrow {
+            clip(Rect::from_x_y_ranges(
+                status_x..=rect.right(),
+                rect.y_range(),
+            ))
+            .text(
+                pos2(status_x, mid),
+                Align2::LEFT_CENTER,
+                summary.map_or("", String::as_str),
+                FontId::proportional(12.),
+                visuals.weak_text_color(),
+            );
+        }
         tooltip = format!(
             "A sequence of {} frames. Double-click or Enter to inspect it; Left/Right step its frames in the viewer. Selecting the sequence includes all its frames for export and removal.",
             node.frames.len()
         );
+        if narrow && let Some(summary) = summary.filter(|s| !s.is_empty()) {
+            tooltip.push_str(&format!("\n{summary}"));
+        }
     } else if let NodeKey::Frame(id) = node.key
         && let Some(frame) = app.queue.frame(id)
     {
@@ -733,11 +753,16 @@ fn row(
         painter.text(
             pos2(status_x, mid),
             Align2::LEFT_CENTER,
-            format!("{icon} {label}"),
+            if narrow {
+                icon.to_owned()
+            } else {
+                format!("{icon} {label}")
+            },
             font.clone(),
             status_color(ui, frame.status_kind()),
         );
-        if let Status::Succeeded { elapsed, .. } = &frame.status
+        if !narrow
+            && let Status::Succeeded { elapsed, .. } = &frame.status
             && !elapsed.is_zero()
         {
             painter.text(
@@ -788,6 +813,9 @@ fn row(
             visuals.weak_text_color(),
         );
         tooltip = format!("{}\n{label}", frame.source);
+        if let Some((path, _)) = &destination {
+            tooltip.push_str(&format!("\n➡ {}", path.display()));
+        }
         if let Status::Failed(message) = &frame.status {
             tooltip.push_str(&format!(": {message}"));
         }

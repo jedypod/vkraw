@@ -331,7 +331,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     h.step();
     let first = revision(h.state());
     // Toggling grouping preserves selection, image and all export paths.
-    h.get_by_label("Detect image sequences").click_accesskit();
+    h.get_by_label("Image sequences").click_accesskit();
     h.step();
     h.step();
     assert!(!h.state().queue.detect_sequences());
@@ -341,7 +341,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
         4
     );
     assert_eq!(revision(h.state()), first);
-    h.get_by_label("Detect image sequences").click_accesskit();
+    h.get_by_label("Image sequences").click_accesskit();
     h.step();
     assert!(viewer(h.state()).sequence.is_some());
     render_selected(&mut h, &group.label());
@@ -1568,12 +1568,19 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
     assert!(h.query_by_label("Interpolation transfer").is_none());
     assert!(h.query_by_label("Repair hot and cold pixels").is_some());
     // EXR settings are in the settings panel beside the viewer; Replace
-    // existing files is in the output pane under the queue, which no longer
+    // existing files is in the output pane below them, which no longer
     // lists outputs.
     let replace = h.get_by_label("Replace existing files").rect();
     let exr = h.get_by_label("Format").rect();
-    let docked = h.state().docked_viewer.unwrap();
-    assert!(exr.left() > docked.right() && replace.top() > docked.bottom());
+    let queue = h
+        .get_by_label_contains("Folders are searched recursively")
+        .rect();
+    let process = h.get_by_label("Process Settings").rect();
+    assert!(queue.right() < exr.left(), "queue left of the settings");
+    assert!(
+        replace.left() >= process.left() && replace.top() > process.bottom(),
+        "output settings in the same column, below the process heading"
+    );
     assert!(h.query_by_label("Prospective outputs").is_none());
     assert!(h.query_by_label_contains("Render frame").is_none());
 
@@ -1729,7 +1736,7 @@ fn the_viewer_docks_and_floats() {
     let queue = h
         .get_by_label_contains("Folders are searched recursively")
         .rect();
-    assert!(docked.bottom() <= queue.top(), "viewer above the queue");
+    assert!(queue.right() <= docked.left(), "queue left of the viewer");
     assert!(h.query_by_label("⛶ Fit window").is_none());
     h.get_by_label("Float Viewer").click();
     h.step();
@@ -1906,10 +1913,7 @@ fn space_toggles_full_frame() {
     assert!(h.query_by_label("Process Settings").is_none());
     assert!(h.query_all_by_label("➕ Add files…").next().is_none());
     let full = h.state().docked_viewer.unwrap().size();
-    assert!(
-        full.x > docked.x && full.y > docked.y,
-        "{full:?} > {docked:?}"
-    );
+    assert!(full.x > docked.x, "{full:?} > {docked:?}");
     h.key_press(egui::Key::Space);
     h.step();
     h.step();

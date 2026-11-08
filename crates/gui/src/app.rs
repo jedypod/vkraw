@@ -68,6 +68,8 @@ const LOG_DROP: usize = 1000;
 pub const SESSION_EXTENSION: &str = "vkraw";
 /// Default width of the process and output settings columns.
 const SETTINGS_WIDTH: f32 = 430.;
+const QUEUE_WIDTH: f32 = 440.;
+const OUTPUT_HEIGHT: f32 = 320.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -241,9 +243,6 @@ pub struct VKrawApp {
     /// A frame whose next preview measures its own lateral CA for its clip,
     /// after a reset, instead of the clip's first frame.
     measure_viewed: Option<FrameId>,
-    /// The process settings column's width, which the output settings
-    /// column below it follows.
-    settings_width: f32,
 }
 
 impl VKrawApp {
@@ -330,7 +329,6 @@ impl VKrawApp {
             clip_frames: HashMap::new(),
             clip_solves: ClipSolves::default(),
             measure_viewed: None,
-            settings_width: SETTINGS_WIDTH,
         };
         app.restore_session();
         app.saved = Some(app.session_version());
@@ -1733,25 +1731,18 @@ impl eframe::App for VKrawApp {
         };
         if floating {
             self.docked_viewer = None;
-            if self.show_log {
-                self.log_panel(ctx);
-            }
-            egui::CentralPanel::default().show(ctx, |ui| self.workspace(ui));
+            self.queue_panel(ctx);
+            let style = ctx.style();
+            egui::CentralPanel::default()
+                .frame(egui::Frame::side_top_panel(&style).fill(style.visuals.faint_bg_color))
+                .show(ctx, |ui| SettingsView::output_settings(self, ui));
         } else {
             if !full_frame {
-                if self.show_log {
-                    self.log_panel(ctx);
-                }
-                egui::TopBottomPanel::bottom("workspace")
-                    .resizable(true)
-                    .default_height(360.)
-                    .min_height(160.)
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| self.workspace(ui));
+                self.queue_panel(ctx);
             }
             let panel = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| self.viewer_area(ui, false));
+                .show(ctx, |ui| self.viewer_area(ui, false, true));
             self.docked_viewer = Some(panel.inner);
         }
         self.windows(ctx);
@@ -1880,23 +1871,20 @@ impl VKrawApp {
                 }
                 ui.separator();
                 let mut detect = self.queue.detect_sequences();
-                if ui.checkbox(&mut detect, "Detect image sequences")
+                if ui.checkbox(&mut detect, "Image sequences")
                     .on_hover_text("Group imported files with a common basename and trailing frame numbers. Disable to treat each RAW as an individual image. Does not add unselected sibling files.")
                     .changed()
                 {
                     self.set_detect_sequences(detect);
                 }
                 ui.separator();
-                ui.label(format!("{} frames queued", self.queue.len()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .selectable_label(self.show_log, "📋 Log")
-                        .on_hover_text("Errors, warnings, per-frame timings and run summaries")
-                        .clicked()
-                    {
-                        self.show_log = !self.show_log;
-                    }
-                });
+                if ui
+                    .selectable_label(self.show_log, "📋 Log")
+                    .on_hover_text("Errors, warnings, per-frame timings and run summaries")
+                    .clicked()
+                {
+                    self.show_log = !self.show_log;
+                }
             });
             ui.add_space(2.);
         });
@@ -2042,11 +2030,11 @@ impl VKrawApp {
             });
         });
     }
-    fn log_panel(&mut self, ctx: &egui::Context) {
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
         egui::TopBottomPanel::bottom("log")
             .resizable(true)
             .default_height(180.)
-            .show(ctx, |ui| {
+            .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.strong("Log");
                     if ui.small_button("Clear").clicked() {
@@ -2092,35 +2080,39 @@ impl VKrawApp {
                     });
             });
     }
-    /// The toolbar and queue, with the output settings to their right.
-    fn workspace(&mut self, ui: &mut egui::Ui) {
-        let style = ui.style().clone();
-        egui::SidePanel::right("output")
-            .resizable(false)
-            .exact_width(self.settings_width)
-            .frame(egui::Frame::side_top_panel(&style).fill(style.visuals.faint_bg_color))
-            .show_inside(ui, |ui| SettingsView::output_settings(self, ui));
-        egui::CentralPanel::default().show_inside(ui, |ui| {
-            self.toolbar(ui);
-            QueueView::show(self, ui);
-        });
+    /// The toolbar and queue, full height at the left.
+    fn queue_panel(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("queue")
+            .resizable(true)
+            .default_width(QUEUE_WIDTH)
+            .min_width(300.)
+            .show(ctx, |ui| {
+                if self.show_log {
+                    self.log_panel(ui);
+                }
+                self.toolbar(ui);
+                QueueView::show(self, ui);
+            });
     }
-    /// The viewer with the settings to its right; returns the viewer's area.
-    fn viewer_area(&mut self, ui: &mut egui::Ui, native: bool) -> egui::Rect {
+    /// The viewer with the process settings to its right, and the output
+    /// settings below them when `output`; returns the viewer's area.
+    fn viewer_area(&mut self, ui: &mut egui::Ui, native: bool, output: bool) -> egui::Rect {
         if !self.viewer.lock().unwrap().full_frame {
-            let width = egui::SidePanel::right("settings")
+            egui::SidePanel::right("settings")
                 .resizable(true)
                 .default_width(SETTINGS_WIDTH)
                 .min_width(340.)
-                .show_inside(ui, |ui| SettingsView::show(self, ui))
-                .response
-                .rect
-                .width();
-            if width != self.settings_width {
-                self.settings_width = width;
-                // The output column, drawn earlier this frame, follows.
-                ui.ctx().request_repaint();
-            }
+                .show_inside(ui, |ui| {
+                    if output {
+                        egui::TopBottomPanel::bottom("output")
+                            .resizable(true)
+                            .default_height(OUTPUT_HEIGHT)
+                            .min_height(160.)
+                            .frame(egui::Frame::NONE)
+                            .show_inside(ui, |ui| SettingsView::output_settings(self, ui));
+                    }
+                    SettingsView::show(self, ui);
+                });
         }
         let viewer = self.viewer.clone();
         egui::CentralPanel::default()
@@ -2143,7 +2135,7 @@ impl VKrawApp {
                     .id(egui::Id::new("vkraw-viewer-embedded"))
                     .open(&mut open)
                     .default_size([1200., 640.])
-                    .show(ctx, |ui| self.viewer_area(ui, false));
+                    .show(ctx, |ui| self.viewer_area(ui, false, false));
                 if !open {
                     viewer_ui::dock(&mut self.viewer.lock().unwrap());
                 }
@@ -2151,7 +2143,7 @@ impl VKrawApp {
                 viewer_ui::window_input(ctx, &mut self.viewer.lock().unwrap());
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| self.viewer_area(ui, true));
+                    .show(ctx, |ui| self.viewer_area(ui, true, false));
                 viewer_ui::drop_overlay(ctx);
             }
         });
