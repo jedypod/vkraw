@@ -114,6 +114,9 @@ pub struct ViewerShared {
     pub details_open: bool,
     pub sequence: Option<Arc<Sequence<FrameId>>>,
     pub requested_frame: Option<FrameId>,
+    /// A left drag on the image that scrubs the sequence: the pointer's x and
+    /// the member index where it started.
+    scrub: Option<(f32, usize)>,
     /// The loaded movie LUT, shown in place of tonescale and gamma while the
     /// display's LUT switch is on ([`ViewerShared::applied_lut`]).
     pub lut: Option<Arc<crate::render::ViewerLut>>,
@@ -206,6 +209,7 @@ impl ViewerShared {
             details_open: false,
             sequence: None,
             requested_frame: None,
+            scrub: None,
             lut: None,
             pixel_aspect: PixelAspect::Auto,
             native: false,
@@ -1159,6 +1163,15 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
     }
     s.details_open |= open_details;
 }
+/// The member a scrub drag of `dx` points reaches from member `start`, when
+/// a drag across `width` points spans every one of the `len` members.
+fn scrub_index(start: usize, dx: f32, width: f32, len: usize) -> usize {
+    if len == 0 || width <= 0. {
+        return 0;
+    }
+    let steps = (dx / width * (len - 1) as f32).round();
+    (start as f32 + steps).clamp(0., (len - 1) as f32) as usize
+}
 /// The overlay text for the value being adjusted, and its colour.
 fn adjusting_label(s: &ViewerShared, adjusting: Adjusting) -> (String, Color32) {
     match (adjusting, &s.clip_exposure) {
@@ -1334,9 +1347,29 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             s.sync_display_text();
         }
     }
-    // Any other left drag pans, with or without Alt; so does a middle drag
-    // without Alt (with Alt it zooms).
-    let pan_left = response.dragged_by(egui::PointerButton::Primary) && !ctrl && !adjusting;
+    // A plain left drag on a clip or sequence scrubs its frames, like
+    // dragging the sequence slider: the image's width spans the whole clip.
+    let scrubbing = s.sequence.is_some() && !adjusting && !ctrl && !modifiers.alt;
+    if !scrubbing || !response.dragged_by(egui::PointerButton::Primary) {
+        s.scrub = None;
+    } else if let (Some(sequence), Some(pointer)) = (&s.sequence, response.interact_pointer_pos()) {
+        let current = s
+            .requested_frame
+            .or_else(|| s.state.target().map(|t| t.frame));
+        let members = &sequence.members;
+        let (start_x, start) = *s.scrub.get_or_insert_with(|| {
+            let index = members.iter().position(|m| Some(m.id) == current);
+            (pointer.x, index.unwrap_or(0))
+        });
+        let index = scrub_index(start, pointer.x - start_x, rect.width(), members.len());
+        if members[index].id != current.unwrap_or(members[index].id) {
+            s.requested_frame = Some(members[index].id);
+        }
+    }
+    // Any other left drag pans, as does Alt+left-drag; so does a middle drag
+    // without Alt (with Alt it zooms). A still image pans with a plain drag.
+    let pan_left =
+        response.dragged_by(egui::PointerButton::Primary) && !ctrl && !adjusting && !scrubbing;
     let pan_middle = response.dragged_by(egui::PointerButton::Middle) && !modifiers.alt;
     if pan_left || pan_middle {
         let d = response.drag_delta();
@@ -1491,6 +1524,18 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_scrub_drag_across_the_image_spans_the_clip_and_clamps() {
+        use super::scrub_index;
+        assert_eq!(scrub_index(0, 0., 800., 101), 0);
+        assert_eq!(scrub_index(0, 800., 800., 101), 100);
+        assert_eq!(scrub_index(0, 400., 800., 101), 50);
+        assert_eq!(scrub_index(50, -200., 800., 101), 25);
+        assert_eq!(scrub_index(90, 800., 800., 101), 100);
+        assert_eq!(scrub_index(10, -800., 800., 101), 0);
+        assert_eq!(scrub_index(0, 100., 800., 1), 0);
+        assert_eq!(scrub_index(0, 100., 0., 5), 0);
+    }
     use super::*;
     use egui::Rect;
     use std::time::Duration;

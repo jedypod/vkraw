@@ -422,7 +422,10 @@ the resident float image. They are kept across frames and sessions.
 
 Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,
 or Ctrl+left-drag or Alt+middle-drag: right or up zooms in, around where the
-drag started. Any other left drag pans, with or without Alt.
+drag started. A left drag on a clip or file sequence scrubs its frames,
+like dragging the sequence slider: the width of the image spans the whole
+clip, right moves forward, and gaps in a sequence are skipped. Panning is
+Alt+left-drag or middle-drag, and a still image pans with a plain left drag.
 **Fit window** (Ctrl+Shift+R; Cmd+Shift+R on macOS) resizes the viewer window
 to the image at the current zoom, keeping it within the monitor and
 correcting once if the toolbar or status line rewraps at the new width.
