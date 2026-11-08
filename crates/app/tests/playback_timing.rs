@@ -287,6 +287,17 @@ fn playback_throughput() {
                 match event {
                     Event::Playback(PlaybackEvent::Ready(image)) => {
                         decode.push(image.timings.decode);
+                        if decode.len() == frames.len() / 2 {
+                            for step in &image.timings.trace.steps {
+                                println!(
+                                    "  {:<18} {:?} {:.1} ms {:?}",
+                                    step.name,
+                                    step.ran,
+                                    step.time.as_secs_f64() * 1000.,
+                                    step.gpu
+                                );
+                            }
+                        }
                         ready.insert(image.frame, image);
                     }
                     Event::Playback(PlaybackEvent::Failed { message, .. }) => panic!("{message}"),
