@@ -99,6 +99,9 @@ impl Settings {
             s.algorithm = "half".into();
         }
         s.lowpass = false;
+        // The half-size demosaic averages; a log round trip would only cost
+        // two passes over the frame.
+        s.demosaic_transfer = "linear".into();
         s.highlight = "off".into();
         s.hot_pixels = false;
         s.lateral_ca = LateralCaMode::Off;
