@@ -243,8 +243,10 @@ sensor-referred). Two controls set it:
 
 Holding **Shift+E** and dragging over the image changes the viewed clip's
 exposure (left darkens, right brightens); **E** alone changes the viewer's
-display exposure, which never reaches an export. The status line says which
-one is changing.
+display exposure, which never reaches an export, and **Y** changes the
+display gamma. An overlay at the top of the image names the value being
+changed and shows it as you drag; it floats over the image, so the viewer
+does not move.
 
 ### Exports
 
@@ -384,7 +386,8 @@ count is in the status line).
   either side of centre covers 2 stops and the rest 4 more (ticks at −6, −2, 0,
   +2, +6). Type an exact value; Ctrl+click or double-click the slider, or
   press *0*, to reset. Hold **E** and drag over the image: left darkens,
-  right brightens. This is the display only; **Shift+E** changes the clip's
+  right brightens (hold **Y** and drag to change gamma the same way; an
+  overlay on the image shows the value). This is the display only; **Shift+E** changes the clip's
   exposure (see [Clip exposure](#clip-exposure)).
 - **tonescale**: on by default; unavailable while a LUT is shown. Compresses
   highlights to help with preview and evaluation, after exposure and before gamma. Values below 0.18 pass

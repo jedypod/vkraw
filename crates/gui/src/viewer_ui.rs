@@ -138,11 +138,13 @@ pub struct ClipExposureStatus {
     /// False while the exposure cannot be changed, with the reason.
     pub disabled: Option<String>,
 }
-/// The exposure a held E key (with Shift for the clip's) changes.
+/// The value a held E key (with Shift for the clip's exposure) or Y key
+/// changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Adjusting {
     Display,
     Clip,
+    Gamma,
 }
 /// What the viewer draws from state the main window can change; the viewer
 /// repaints itself for its own input.
@@ -1108,23 +1110,6 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
             format!("⚠ Settings are invalid; the preview is not updated: {error}"),
         );
     }
-    if let Some(adjusting) = s.adjusting {
-        let (label, accent) = match (adjusting, &s.clip_exposure) {
-            (Adjusting::Display, _) => (
-                format!(
-                    "Display exposure {:+.2} EV (preview only)",
-                    s.state.display.exposure
-                ),
-                None,
-            ),
-            (Adjusting::Clip, Some(status)) => match &status.disabled {
-                None => (format!("Clip exposure: {}", status.text), Some(CLIP_ACCENT)),
-                Some(reason) => (format!("Clip exposure cannot change: {reason}"), None),
-            },
-            (Adjusting::Clip, None) => ("No clip to change the exposure of".to_owned(), None),
-        };
-        ui.colored_label(accent.unwrap_or(ui.visuals().text_color()), label);
-    }
     let image = s.displayed_image();
     let mut open_details = false;
     if let Some(target) = s.displayed_target().or_else(|| s.state.target()) {
@@ -1173,6 +1158,33 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
         ui.strong("Select a RAW frame");
     }
     s.details_open |= open_details;
+}
+/// The overlay text for the value being adjusted, and its colour.
+fn adjusting_label(s: &ViewerShared, adjusting: Adjusting) -> (String, Color32) {
+    match (adjusting, &s.clip_exposure) {
+        (Adjusting::Display, _) => (
+            format!(
+                "Display exposure {:+.2} EV (preview only)",
+                s.state.display.exposure
+            ),
+            Color32::WHITE,
+        ),
+        (Adjusting::Gamma, _) => (
+            format!("Gamma {:.2} (preview only)", s.state.display.gamma),
+            Color32::WHITE,
+        ),
+        (Adjusting::Clip, Some(status)) => match &status.disabled {
+            None => (format!("Clip exposure: {}", status.text), CLIP_ACCENT),
+            Some(reason) => (
+                format!("Clip exposure cannot change: {reason}"),
+                Color32::WHITE,
+            ),
+        },
+        (Adjusting::Clip, None) => (
+            "No clip to change the exposure of".to_owned(),
+            Color32::WHITE,
+        ),
+    }
 }
 fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let rect = ui.max_rect();
@@ -1301,11 +1313,12 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     // Shift+E changes the clip's exposure, which develops with the image;
     // E alone stays the display exposure.
     let clip_exposure = hold_e && modifiers.shift;
-    s.adjusting = (adjusting && hold_e).then_some(if clip_exposure {
-        Adjusting::Clip
-    } else {
-        Adjusting::Display
-    });
+    s.adjusting = match (adjusting, hold_e, clip_exposure) {
+        (false, ..) => None,
+        (true, true, true) => Some(Adjusting::Clip),
+        (true, true, false) => Some(Adjusting::Display),
+        (true, false, _) => Some(Adjusting::Gamma),
+    };
     if adjusting && response.dragged_by(egui::PointerButton::Primary) {
         let dx = response.drag_delta().x;
         if dx != 0. {
@@ -1431,6 +1444,21 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             Color32::from_black_alpha(180),
         );
         painter.galley(at + vec2(6., 4.), galley, Color32::WHITE);
+    }
+    // The value being adjusted, over the image so the layout stays put.
+    if let Some(adjusting) = s.adjusting {
+        let (label, accent) = adjusting_label(s, adjusting);
+        let galley = painter.layout_no_wrap(label, egui::FontId::proportional(16.), accent);
+        let at = pos2(
+            rect.center().x - galley.size().x / 2. - 8.,
+            rect.top() + 10.,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(at, galley.size() + vec2(16., 10.)),
+            4.,
+            Color32::from_black_alpha(190),
+        );
+        painter.galley(at + vec2(8., 5.), galley, accent);
     }
     // Pixel inspector from the retained float data, not display pixels.
     if let Some(pointer) = response.hover_pos() {
