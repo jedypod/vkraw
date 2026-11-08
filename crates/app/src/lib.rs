@@ -17,6 +17,7 @@ pub mod persist;
 pub mod queue;
 pub mod registry;
 pub mod schema;
+pub mod scrub;
 pub mod sequence;
 pub mod sequence_name;
 pub mod settings;
