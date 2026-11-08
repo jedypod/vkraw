@@ -4,13 +4,19 @@
 //! `VKRAW_BENCH=<clip file or folder of stills> cargo test --release -p vkraw-app
 //! --test playback_timing -- --ignored --nocapture`. `VKRAW_BENCH_BACKEND` is
 //! `cpu` or `auto` (the default), `VKRAW_BENCH_FRAMES` limits the frames.
+//! `playback_throughput` plays the frames in order through the playback lane
+//! at each worker count in `VKRAW_BENCH_WORKERS` (default `1,2,3,4,6,8`) with
+//! `VKRAW_BENCH_RING` frames wanted ahead (default 8).
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Mutex, mpsc},
     time::{Duration, Instant},
 };
 use vkraw_app::{
-    coordinator::{Coordinator, Event, PreviewEvent, PreviewRequest},
+    coordinator::{
+        Coordinator, Event, PlaybackEvent, PlaybackRequest, PreviewEvent, PreviewRequest,
+    },
     queue::{Added, Candidate, Queue},
     registry::Registries,
     scrub::Plan,
@@ -191,5 +197,126 @@ fn view_image_build_time() {
             drop(view);
         }
         println!("ViewImage {w}x{h}: {:.1} ms", mean(&times[1..]));
+    }
+}
+
+/// Frames per second through the playback lane, shown in order as soon as
+/// each is ready (no display clock), per worker count.
+#[test]
+#[ignore]
+fn playback_throughput() {
+    let Ok(path) = std::env::var("VKRAW_BENCH") else {
+        return;
+    };
+    let env = |name: &str| std::env::var(name).ok();
+    let limit = env("VKRAW_BENCH_FRAMES")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48);
+    let ring: usize = env("VKRAW_BENCH_RING")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let workers: Vec<usize> = env("VKRAW_BENCH_WORKERS")
+        .unwrap_or("1,2,3,4,6,8".into())
+        .split(',')
+        .map(|w| w.trim().parse().unwrap())
+        .collect();
+    let sources = sources(&PathBuf::from(path), limit);
+    assert!(sources.len() > ring);
+    let mut queue = Queue::new();
+    let frames: Vec<_> = sources
+        .iter()
+        .map(|s| {
+            let Added::New(id) = queue.add(Candidate {
+                located: s.path.clone(),
+                source: s.clone(),
+            }) else {
+                panic!("duplicate")
+            };
+            (id, s.clone())
+        })
+        .collect();
+    let cpu = env("VKRAW_BENCH_BACKEND").is_some_and(|b| b == "cpu");
+    let base = Settings {
+        backend: if cpu {
+            BackendChoice::Cpu
+        } else {
+            BackendChoice::Auto
+        },
+        ..Default::default()
+    };
+    let plan = Plan::of(&sources[0]).expect("plan");
+    let effective = base
+        .scrubbing(plan)
+        .unwrap()
+        .resolve(&Registries::BUILTIN)
+        .unwrap();
+    println!(
+        "{} frames, plan {plan:?}, backend {}, ring {ring}",
+        frames.len(),
+        if cpu { "cpu" } else { "auto" }
+    );
+    for (revision, &count) in workers.iter().enumerate() {
+        // A coordinator per run: no warm lane threads or cached backends
+        // carried from the previous count except through the OS file cache.
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let coordinator = Coordinator::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let revision = revision as u64 + 1;
+        let mut ready = HashMap::new();
+        let mut playhead = 0;
+        let mut shown = Vec::new();
+        let mut decode = Vec::new();
+        let request = |playhead: usize, ready: &HashMap<_, _>| {
+            coordinator.request_playback(PlaybackRequest {
+                revision,
+                effective: effective.clone(),
+                frames: frames[playhead..(playhead + ring).min(frames.len())]
+                    .iter()
+                    .filter(|(id, _)| !ready.contains_key(id))
+                    .cloned()
+                    .collect(),
+                workers: count,
+            })
+        };
+        request(playhead, &ready);
+        while playhead < frames.len() {
+            let mut advanced = false;
+            while let Some(event) = coordinator.try_event() {
+                match event {
+                    Event::Playback(PlaybackEvent::Ready(image)) => {
+                        decode.push(image.timings.decode);
+                        ready.insert(image.frame, image);
+                    }
+                    Event::Playback(PlaybackEvent::Failed { message, .. }) => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            while playhead < frames.len()
+                && let Some(_image) = ready.remove(&frames[playhead].0)
+            {
+                shown.push(Instant::now());
+                playhead += 1;
+                advanced = true;
+            }
+            if advanced {
+                request(playhead, &ready);
+            } else {
+                let _ = rx.recv_timeout(Duration::from_millis(20));
+            }
+        }
+        coordinator.cancel_playback();
+        // The first ring fills from a cold start; time the steady state.
+        let steady = &shown[ring.min(shown.len() - 2)..];
+        let span = steady.last().unwrap().duration_since(steady[0]);
+        let fps = (steady.len() - 1) as f64 / span.as_secs_f64();
+        let gaps: Vec<_> = steady.windows(2).map(|w| w[1] - w[0]).collect();
+        println!(
+            "workers {count}: {fps:5.1} fps  mean gap {:.1} ms  worst gap {:.1} ms  decode {:.1} ms",
+            mean(&gaps),
+            gaps.iter().max().unwrap().as_secs_f64() * 1000.,
+            mean(&decode)
+        );
     }
 }
