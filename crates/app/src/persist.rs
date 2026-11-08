@@ -21,8 +21,9 @@ use std::{
 };
 use vkraw_core::source::FrameSource;
 
-pub const PRESET_FORMAT: &str = "vkraw-preset";
-pub const SESSION_FORMAT: &str = "vkraw-session";
+/// The one format of every `.vkraw` file. A preset is a project that holds
+/// only settings (and a name); a session adds the queue and the rest.
+pub const FORMAT: &str = "vkraw";
 pub const VERSION: u32 = 1;
 
 /// A platform path: UTF-8 when it is valid, otherwise its native units.
@@ -102,7 +103,7 @@ struct PresetFile {
 }
 pub fn preset_text(name: &str, settings: &Settings) -> Result<String> {
     Ok(toml::to_string_pretty(&PresetFile {
-        format: PRESET_FORMAT.into(),
+        format: FORMAT.into(),
         version: VERSION,
         name: name.into(),
         settings: settings.clone(),
@@ -111,7 +112,7 @@ pub fn preset_text(name: &str, settings: &Settings) -> Result<String> {
 /// Parse a preset. Returns its name and settings with compatibility notes.
 pub fn parse_preset(text: &str, registries: &Registries) -> Result<Loaded<(String, Settings)>> {
     let table: toml::Table = text.parse().context("preset is not valid TOML")?;
-    header(&table, PRESET_FORMAT)?;
+    header(&table, FORMAT)?;
     let name = table
         .get("name")
         .and_then(|v| v.as_str())
@@ -325,6 +326,8 @@ struct StoredClipExposure {
 struct SessionFile {
     format: String,
     version: u32,
+    /// Empty in a preset, which holds no paths.
+    #[serde(default)]
     platform: String,
     #[serde(default)]
     output_directory: Option<StoredPath>,
@@ -385,7 +388,7 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
         Status::Queued | Status::Stage(_) | Status::Interrupted => StoredStatus::Interrupted,
     };
     let file = SessionFile {
-        format: SESSION_FORMAT.into(),
+        format: FORMAT.into(),
         version: VERSION,
         platform: platform().into(),
         output_directory: session.output_directory.map(StoredPath::new),
@@ -444,13 +447,13 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
 }
 pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Session>> {
     let table: toml::Table = text.parse().context("session is not valid TOML")?;
-    header(&table, SESSION_FORMAT)?;
+    header(&table, FORMAT)?;
     let file: SessionFile = toml::Value::Table(table)
         .try_into()
         .context("invalid session")?;
     let (settings, notes) = settings_from(file.settings, registries)?;
     let mut info = Vec::new();
-    if file.platform != platform() {
+    if !file.platform.is_empty() && file.platform != platform() {
         info.push(format!(
             "session was saved on {}; its paths may not exist on {}",
             file.platform,
@@ -643,7 +646,7 @@ mod tests {
         assert_eq!(loaded.value.1, s);
         // A preset saved before movies existed has neither key.
         let old = format!(
-            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
         );
         let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap();
         assert_eq!(loaded.value.1.format, crate::settings::Format::Exr);
@@ -682,7 +685,7 @@ mod tests {
         assert_eq!(restored.value.settings, s);
         // Presets saved before the setting existed are Auto.
         let old = format!(
-            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
         );
         let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap().value.1;
         assert_eq!(loaded.pixel_aspect, PixelAspectMode::Auto);
@@ -703,7 +706,7 @@ mod tests {
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
         assert_eq!(loaded.value.1, s);
         let old = format!(
-            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
         );
         let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap().value.1;
         assert_eq!(loaded.clip_exposure, ClipExposureMode::Metadata);
@@ -748,7 +751,7 @@ mod tests {
     #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
         let text = format!(
-            "format = \"{PRESET_FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
+            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
         );
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
         let (_, settings) = &loaded.value;
@@ -773,7 +776,7 @@ mod tests {
         );
         assert!(parse_preset("[settings]\nparallel = \"x\"", &Registries::BUILTIN).is_err());
         let invalid =
-            format!("format = \"{PRESET_FORMAT}\"\nversion = 1\n[settings]\nparallel = \"four\"\n");
+            format!("format = \"{FORMAT}\"\nversion = 1\n[settings]\nparallel = \"four\"\n");
         assert!(parse_preset(&invalid, &Registries::BUILTIN).is_err());
     }
     #[test]
@@ -781,7 +784,7 @@ mod tests {
         let preset = |flatten: bool| {
             parse_preset(
                 &format!(
-                    "format = \"{PRESET_FORMAT}\"\nversion = 1\n[settings]\nflatten-sequence = {flatten}\n"
+                    "format = \"{FORMAT}\"\nversion = 1\n[settings]\nflatten-sequence = {flatten}\n"
                 ),
                 &Registries::BUILTIN,
             )
@@ -800,7 +803,7 @@ mod tests {
         let preset = |old: &str| {
             parse_preset(
                 &format!(
-                    "format = \"{PRESET_FORMAT}\"\nversion = 1\n[settings]\ndecoder-demosaic = \"{old}\"\n"
+                    "format = \"{FORMAT}\"\nversion = 1\n[settings]\ndecoder-demosaic = \"{old}\"\n"
                 ),
                 &Registries::BUILTIN,
             )

@@ -501,16 +501,18 @@ the viewer.
 
 ## Presets and sessions
 
-*Save/Load processing preset* writes and reads versioned TOML with stable
-identifiers and full numeric precision; display preferences are not part of
-presets. The session (queue, folders, statuses, tree expansion, settings,
-output folder, viewer preferences and geometry, and the exposures chosen for
-individual clips, which make the session the project file, saved with the
-`.vkraw` extension: TOML text that `vkraw-gui project.vkraw` opens, as does
-dropping it on the window, so the extension can be associated with vkraw-gui) is saved automatically and
-atomically to the platform data folder (`session.vkraw`; About shows the path; a `session.toml` from an earlier
-version is renamed on first start)
-and restored on start without processing anything. Missing sources are shown
+Presets and sessions share one file type, `.vkraw`: versioned TOML text with
+stable identifiers and full numeric precision. A preset is a project that
+holds only settings, with no files; display preferences are not part of it.
+*Save/Load processing preset* writes and reads the settings of any `.vkraw`
+file, so a session can be loaded as a preset too. The session (queue,
+folders, statuses, tree expansion, settings, output folder, viewer
+preferences and geometry, and the exposures chosen for individual clips) is
+the project file. It is saved automatically and atomically to the platform
+data folder (`session.vkraw`; About shows the path), and *Save session as…*
+writes one anywhere. `vkraw-gui project.vkraw` opens a project, as does
+dropping it on the window, so the extension can be associated with vkraw-gui.
+The session is restored on start without processing anything. Missing sources are shown
 as Missing, and frames that were being processed restore as Interrupted.
 Paths are stored losslessly, including non-UTF-8 names; a session from
 another platform is reported. Unknown settings and algorithms not in this build

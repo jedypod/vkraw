@@ -78,19 +78,19 @@ impl Dialogs {
                     .collect(),
                 Request::SavePreset => dialog
                     .set_title("Save processing preset")
-                    .add_filter("vkraw preset", &["toml"])
+                    .add_filter("vkraw preset", &[crate::app::FILE_EXTENSION])
                     .save_file()
                     .into_iter()
                     .collect(),
                 Request::LoadPreset => dialog
                     .set_title("Load processing preset")
-                    .add_filter("vkraw preset", &["toml"])
+                    .add_filter("vkraw preset", &[crate::app::FILE_EXTENSION])
                     .pick_file()
                     .into_iter()
                     .collect(),
                 Request::SaveSession => dialog
                     .set_title("Save session")
-                    .add_filter("vkraw session", &[crate::app::SESSION_EXTENSION])
+                    .add_filter("vkraw project", &[crate::app::FILE_EXTENSION])
                     .save_file()
                     .into_iter()
                     .collect(),
@@ -102,7 +102,7 @@ impl Dialogs {
                     .collect(),
                 Request::OpenSession => dialog
                     .set_title("Open session")
-                    .add_filter("vkraw session", &[crate::app::SESSION_EXTENSION, "toml"])
+                    .add_filter("vkraw project", &[crate::app::FILE_EXTENSION])
                     .pick_file()
                     .into_iter()
                     .collect(),

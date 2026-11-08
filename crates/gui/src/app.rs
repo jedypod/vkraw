@@ -64,8 +64,9 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 /// The log keeps at most this many entries, dropping the oldest in blocks.
 const LOG_LIMIT: usize = 5000;
 const LOG_DROP: usize = 1000;
-/// The extension of session (project) files: TOML text that vkraw-gui opens.
-pub const SESSION_EXTENSION: &str = "vkraw";
+/// The extension of every vkraw file, a session (the project) or a preset:
+/// TOML text that vkraw-gui opens.
+pub const FILE_EXTENSION: &str = "vkraw";
 /// Default width of the process and output settings columns.
 const SETTINGS_WIDTH: f32 = 430.;
 const QUEUE_WIDTH: f32 = 440.;
@@ -303,15 +304,7 @@ impl VKrawApp {
             session_path: if startup.ephemeral {
                 None
             } else {
-                eframe::storage_dir("vkraw").map(|d| {
-                    let path = d.join(format!("session.{SESSION_EXTENSION}"));
-                    // Sessions were saved as session.toml before the extension.
-                    let old = d.join("session.toml");
-                    if !path.exists() && old.exists() {
-                        let _ = std::fs::rename(&old, &path);
-                    }
-                    path
-                })
+                eframe::storage_dir("vkraw").map(|d| d.join(format!("session.{FILE_EXTENSION}")))
             },
             settings_revision: 0,
             saved: None,
@@ -1525,7 +1518,7 @@ impl VKrawApp {
             _ => self.info(
                 Level::Error,
                 format!(
-                    "Open one session at a time; {} .{SESSION_EXTENSION} files were dropped",
+                    "Open one session at a time; {} .{FILE_EXTENSION} files were dropped",
                     sessions.len()
                 ),
             ),
@@ -1582,7 +1575,7 @@ impl VKrawApp {
             Request::AddFiles | Request::AddFolders => self.import(ctx, paths, ImportSource::Paths),
             Request::OutputDirectory => self.output_directory = Some(paths[0].clone()),
             Request::SavePreset => {
-                let path = paths[0].with_extension("toml");
+                let path = paths[0].with_extension(FILE_EXTENSION);
                 let name = path
                     .file_stem()
                     .map_or("preset".into(), |s| s.to_string_lossy().into_owned());
@@ -1609,7 +1602,7 @@ impl VKrawApp {
                 Err(e) => self.info(Level::Error, format!("Preset not loaded: {e:#}")),
             },
             Request::SaveSession => match self.session_text().and_then(|text| {
-                persist::write_atomic(&paths[0].with_extension(SESSION_EXTENSION), &text)
+                persist::write_atomic(&paths[0].with_extension(FILE_EXTENSION), &text)
             }) {
                 Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
                 Err(e) => self.info(Level::Error, format!("Session not saved: {e:#}")),
@@ -1635,7 +1628,7 @@ impl VKrawApp {
 /// Whether `path` is a session file, by its extension.
 fn is_session(path: &std::path::Path) -> bool {
     path.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case(SESSION_EXTENSION))
+        .is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION))
 }
 
 /// Grid rows for what a frame's headers record about the shot.
@@ -1894,8 +1887,12 @@ impl VKrawApp {
         let ctx = &ui.ctx().clone();
         ui.menu_button("☰ Menu", |ui| {
             if ui.button("Save processing preset…").clicked() {
-                self.dialogs
-                    .open(ctx, Request::SavePreset, None, Some("preset.toml".into()));
+                self.dialogs.open(
+                    ctx,
+                    Request::SavePreset,
+                    None,
+                    Some(format!("preset.{FILE_EXTENSION}")),
+                );
                 ui.close();
             }
             if ui.button("Load processing preset…").clicked() {
@@ -1908,7 +1905,7 @@ impl VKrawApp {
                     ctx,
                     Request::SaveSession,
                     None,
-                    Some(format!("session.{SESSION_EXTENSION}")),
+                    Some(format!("session.{FILE_EXTENSION}")),
                 );
                 ui.close();
             }
