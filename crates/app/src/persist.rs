@@ -945,7 +945,7 @@ mod tests {
     #[test]
     fn atomic_writes_replace_whole_files() {
         let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("nested/session.toml");
+        let path = d.path().join("nested/session.vkraw");
         write_atomic(&path, "one").unwrap();
         write_atomic(&path, "two").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");

@@ -64,6 +64,8 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 /// The log keeps at most this many entries, dropping the oldest in blocks.
 const LOG_LIMIT: usize = 5000;
 const LOG_DROP: usize = 1000;
+/// The extension of session (project) files: TOML text that vkraw-gui opens.
+pub const SESSION_EXTENSION: &str = "vkraw";
 /// Default width of the process and output settings columns.
 const SETTINGS_WIDTH: f32 = 430.;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -302,7 +304,15 @@ impl VKrawApp {
             session_path: if startup.ephemeral {
                 None
             } else {
-                eframe::storage_dir("vkraw").map(|d| d.join("session.toml"))
+                eframe::storage_dir("vkraw").map(|d| {
+                    let path = d.join(format!("session.{SESSION_EXTENSION}"));
+                    // Sessions were saved as session.toml before the extension.
+                    let old = d.join("session.toml");
+                    if !path.exists() && old.exists() {
+                        let _ = std::fs::rename(&old, &path);
+                    }
+                    path
+                })
             },
             settings_revision: 0,
             saved: None,
@@ -332,7 +342,7 @@ impl VKrawApp {
         }
         app.pending_view = startup.view.and_then(|p| p.canonicalize().ok());
         if !paths.is_empty() {
-            app.import(&cc.egui_ctx, paths, ImportSource::Paths);
+            app.drop_paths(&cc.egui_ctx, paths, ImportSource::Paths);
         }
         app
     }
@@ -1510,6 +1520,18 @@ impl VKrawApp {
         paths: Vec<PathBuf>,
         source: ImportSource,
     ) {
+        let (sessions, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_session(p));
+        match sessions.as_slice() {
+            [] => {}
+            [session] => self.open_session(session.clone()),
+            _ => self.info(
+                Level::Error,
+                format!(
+                    "Open one session at a time; {} .{SESSION_EXTENSION} files were dropped",
+                    sessions.len()
+                ),
+            ),
+        }
         let (luts, rest): (Vec<_>, Vec<_>) = paths
             .into_iter()
             .partition(|p| vkraw_app::settings::is_cube(p));
@@ -1588,27 +1610,34 @@ impl VKrawApp {
                 }
                 Err(e) => self.info(Level::Error, format!("Preset not loaded: {e:#}")),
             },
-            Request::SaveSession => match self
-                .session_text()
-                .and_then(|text| persist::write_atomic(&paths[0].with_extension("toml"), &text))
-            {
+            Request::SaveSession => match self.session_text().and_then(|text| {
+                persist::write_atomic(&paths[0].with_extension(SESSION_EXTENSION), &text)
+            }) {
                 Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
                 Err(e) => self.info(Level::Error, format!("Session not saved: {e:#}")),
             },
             Request::LoadLut => self.set_lut(Some(paths[0].clone())),
-            Request::OpenSession => {
-                if self.coordinator.export_active().is_some() {
-                    self.info(Level::Warning, "Open the session after the batch finishes");
-                    return;
-                }
-                let previous = self.session_path.replace(paths[0].clone());
-                self.restore_session();
-                self.session_path = previous;
-                // Saved to this app's own session file.
-                self.saved = None;
-            }
+            Request::OpenSession => self.open_session(paths[0].clone()),
         }
     }
+    /// Replace the queue and settings with those of the session at `path`.
+    fn open_session(&mut self, path: PathBuf) {
+        if self.coordinator.export_active().is_some() {
+            self.info(Level::Warning, "Open the session after the batch finishes");
+            return;
+        }
+        let previous = self.session_path.replace(path);
+        self.restore_session();
+        self.session_path = previous;
+        // Saved to this app's own session file.
+        self.saved = None;
+    }
+}
+
+/// Whether `path` is a session file, by its extension.
+fn is_session(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(SESSION_EXTENSION))
 }
 
 /// Grid rows for what a frame's headers record about the shot.
@@ -1887,8 +1916,12 @@ impl VKrawApp {
             }
             ui.separator();
             if ui.button("Save session as…").clicked() {
-                self.dialogs
-                    .open(ctx, Request::SaveSession, None, Some("session.toml".into()));
+                self.dialogs.open(
+                    ctx,
+                    Request::SaveSession,
+                    None,
+                    Some(format!("session.{SESSION_EXTENSION}")),
+                );
                 ui.close();
             }
             if ui.button("Open session…").clicked() {

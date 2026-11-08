@@ -499,8 +499,11 @@ the viewer.
 identifiers and full numeric precision; display preferences are not part of
 presets. The session (queue, folders, statuses, tree expansion, settings,
 output folder, viewer preferences and geometry, and the exposures chosen for
-individual clips, which make the session the project file) is saved automatically and
-atomically to the platform data folder (`session.toml`; About shows the path)
+individual clips, which make the session the project file, saved with the
+`.vkraw` extension: TOML text that `vkraw-gui project.vkraw` opens, as does
+dropping it on the window, so the extension can be associated with vkraw-gui) is saved automatically and
+atomically to the platform data folder (`session.vkraw`; About shows the path; a `session.toml` from an earlier
+version is renamed on first start)
 and restored on start without processing anything. Missing sources are shown
 as Missing, and frames that were being processed restore as Interrupted.
 Paths are stored losslessly, including non-UTF-8 names; a session from

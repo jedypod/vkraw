@@ -90,7 +90,7 @@ impl Dialogs {
                     .collect(),
                 Request::SaveSession => dialog
                     .set_title("Save session")
-                    .add_filter("vkraw session", &["toml"])
+                    .add_filter("vkraw session", &[crate::app::SESSION_EXTENSION])
                     .save_file()
                     .into_iter()
                     .collect(),
@@ -102,7 +102,7 @@ impl Dialogs {
                     .collect(),
                 Request::OpenSession => dialog
                     .set_title("Open session")
-                    .add_filter("vkraw session", &["toml"])
+                    .add_filter("vkraw session", &[crate::app::SESSION_EXTENSION, "toml"])
                     .pick_file()
                     .into_iter()
                     .collect(),
