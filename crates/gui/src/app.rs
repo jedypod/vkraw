@@ -1166,16 +1166,19 @@ impl VKrawApp {
     /// [`Self::clip_exposure_row`] for a viewer the caller has locked.
     fn clip_exposure_row_of(&self, viewer: &ViewerShared) -> Option<ClipExposureRow> {
         let frame = viewer.state.target()?.frame;
+        let key = ClipKey::of(&self.queue, frame)?;
+        // A clip's exposure does not change from frame to frame, so the image
+        // still shown from the same clip serves while another frame loads,
+        // as when scrubbing.
         let recorded = viewer
             .state
             .image()
-            .filter(|image| image.frame == frame)
+            .filter(|image| ClipKey::of(&self.queue, image.frame).as_ref() == Some(&key))
             .and_then(|image| image.recorded_exposure());
         let name = match self.queue.sequence_for(frame) {
             Some(sequence) => sequence.label(),
             None => self.queue.frame(frame)?.name(),
         };
-        let key = ClipKey::of(&self.queue, frame)?;
         let view = ClipExposureView::new(&self.settings, &self.clip_exposures, &key, recorded);
         let disabled = if !self.settings.clip_exposure_applies() {
             Some("CFA export stays sensor-referred")
