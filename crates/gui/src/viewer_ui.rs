@@ -1163,6 +1163,13 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
     }
     s.details_open |= open_details;
 }
+impl ViewerShared {
+    /// Whether a drag on the image is scrubbing through frames, which the
+    /// main window previews cheaply ([`vkraw_app::scrub`]).
+    pub fn scrubbing(&self) -> bool {
+        self.scrub.is_some()
+    }
+}
 /// The member a scrub drag of `dx` points reaches from member `start`, when
 /// a drag across `width` points spans every one of the `len` members.
 fn scrub_index(start: usize, dx: f32, width: f32, len: usize) -> usize {

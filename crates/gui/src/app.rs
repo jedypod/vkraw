@@ -8,7 +8,7 @@ use crate::{
 };
 use eframe::egui;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
@@ -192,6 +192,10 @@ pub struct VKrawApp {
     pub field_errors: HashMap<String, String>,
     pub compatibility: Vec<String>,
     last_edit: Instant,
+    /// How each clip is developed while scrubbing, found once.
+    scrub_plans: BTreeMap<ClipKey, Option<vkraw_app::scrub::Plan>>,
+    /// The last scrubbing settings, for the settings revision and clip.
+    scrub_effective: Option<(u64, ClipKey, Option<Effective>)>,
     pub queue: Queue,
     /// Exposures chosen for individual clips, kept in the session.
     pub clip_exposures: ClipExposures,
@@ -279,6 +283,8 @@ impl VKrawApp {
             field_errors: HashMap::new(),
             compatibility: Vec::new(),
             last_edit: Instant::now(),
+            scrub_plans: BTreeMap::new(),
+            scrub_effective: None,
             queue: Queue::new(),
             clip_exposures: ClipExposures::default(),
             queue_view: QueueView::default(),
@@ -1104,11 +1110,14 @@ impl VKrawApp {
     /// at once for a new frame or a finished edit, else after ~150 ms.
     fn update_preview(&mut self, ctx: &egui::Context, viewer: &mut ViewerShared) {
         self.sync_viewer_lut(viewer);
-        let effective = viewer
-            .state
-            .target()
-            .map(|t| t.frame)
-            .and_then(|frame| self.view_effective(frame));
+        let scrubbing = viewer.scrubbing();
+        let effective = viewer.state.target().map(|t| t.frame).and_then(|frame| {
+            if scrubbing {
+                self.scrub_effective(frame)
+            } else {
+                self.view_effective(frame)
+            }
+        });
         let problem = self.settings_problem();
         let batch = self.coordinator.export_active().is_some();
         viewer.settings_error = problem;
@@ -1153,7 +1162,10 @@ impl VKrawApp {
         }
         if let Some(mut request) = viewer.state.request(&effective) {
             request.neighbours = self.neighbours(request.frame);
-            self.attach_clip_solves(&mut request);
+            // A scrubbing preview corrects no aberration, so needs no solve.
+            if !scrubbing {
+                self.attach_clip_solves(&mut request);
+            }
             self.coordinator.request_preview(request);
         }
     }
@@ -1245,6 +1257,37 @@ impl VKrawApp {
             ));
         }
         Some(effective)
+    }
+    /// The effective settings of a cheap preview of `frame` while scrubbing:
+    /// small, without the heavy stages ([`vkraw_app::scrub`]). Falls back to
+    /// the full settings for a CFA export or a clip that cannot be probed.
+    fn scrub_effective(&mut self, frame: FrameId) -> Option<Effective> {
+        self.valid_effective()?;
+        let key = ClipKey::of(&self.queue, frame)?;
+        let revision = self.settings_revision;
+        let scrub = match &self.scrub_effective {
+            Some((r, k, scrub)) if *r == revision && *k == key => scrub.clone(),
+            _ => {
+                let plan = match self.scrub_plans.get(&key) {
+                    Some(plan) => *plan,
+                    None => {
+                        let plan = self
+                            .queue
+                            .frame(frame)
+                            .and_then(|f| vkraw_app::scrub::Plan::of(&f.source));
+                        self.scrub_plans.insert(key.clone(), plan);
+                        plan
+                    }
+                };
+                let scrub = plan
+                    .and_then(|plan| self.settings.scrubbing(plan))
+                    .and_then(|s| s.resolve(&self.registries).ok())
+                    .map(|e| e.with_clip_exposures(&self.clip_exposures, &self.queue));
+                self.scrub_effective = Some((revision, key, scrub.clone()));
+                scrub
+            }
+        };
+        scrub.or_else(|| self.view_effective(frame))
     }
     /// Give a preview request the session's clip slots, and the clip's first
     /// frame to solve it from unless this frame was asked to solve it.

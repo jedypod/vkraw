@@ -426,6 +426,16 @@ drag started. A left drag on a clip or file sequence scrubs its frames,
 like dragging the sequence slider: the width of the image spans the whole
 clip, right moves forward, and gaps in a sequence are skipped. Panning is
 Alt+left-drag or middle-drag, and a still image pans with a plain left drag.
+
+While you scrub, frames are developed cheaply so they follow the drag: only
+white balance, exposure, the gamut conversion and any LUT apply, with
+highlight reconstruction, chromatic aberration correction, hot pixel repair
+and the post-filter off. Each clip is decoded as near 1024 pixels across as
+its source allows: at the decoder level (ProRes RAW, Blackmagic RAW) or with
+the half-size demosaic (stills, MLV) that comes nearest, so a 1080p clip is
+shown at 960 pixels across and a 17K Blackmagic RAW clip at its smallest
+level. When you let go, the frame is developed again with your settings and
+replaces the quick one. CFA mosaic views are not changed.
 **Fit window** (Ctrl+Shift+R; Cmd+Shift+R on macOS) resizes the viewer window
 to the image at the current zoom, keeping it within the monitor and
 correcting once if the toolbar or status line rewraps at the new width.
