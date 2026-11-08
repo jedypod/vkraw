@@ -108,15 +108,21 @@ pub fn encode_bayer(
     mut image: CfaImage<Linear>,
     curve: &dyn DemosaicTransfer,
 ) -> CfaImage<Interpolation> {
-    curve.forward(image.plane.data_mut());
+    // The identity must not touch the samples: a mosaic shared with the
+    // decoded-frame cache would be copied whole just to be left alone.
+    if curve.builtin() != Some(BuiltinTransfer::Linear) {
+        curve.forward(image.plane.data_mut());
+    }
     image.into_domain()
 }
 pub fn decode_rgb(
     mut image: RgbImage<Interpolation>,
     curve: &dyn DemosaicTransfer,
 ) -> RgbImage<Linear> {
-    for plane in &mut image.planes {
-        curve.inverse(plane.data_mut());
+    if curve.builtin() != Some(BuiltinTransfer::Linear) {
+        for plane in &mut image.planes {
+            curve.inverse(plane.data_mut());
+        }
     }
     image.into_domain()
 }
@@ -137,6 +143,19 @@ mod tests {
     /// direct reference values.
     fn near_roundtrip(a: f32, b: f32) {
         assert!((a - b).abs() <= 4e-6 * b.abs().max(1.), "{a} != {b}");
+    }
+
+    #[test]
+    fn linear_encode_leaves_a_shared_mosaic_uncopied() {
+        let size = Size {
+            width: 4,
+            height: 4,
+        };
+        let plane = Plane::new(size, vec![0.5; 16]).unwrap();
+        let shared = plane.clone();
+        let image = CfaImage::new(plane, BayerPattern::ALL[0]).unwrap();
+        let encoded = encode_bayer(image, &LINEAR);
+        assert!(std::ptr::eq(encoded.plane.data(), shared.data()));
     }
 
     #[test]
