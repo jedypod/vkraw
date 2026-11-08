@@ -31,24 +31,10 @@ impl Plan {
     pub fn of(source: &FrameSource) -> Option<Self> {
         let full = source::probe(source, Samples::Mosaic).ok()??;
         let width = |s: vkraw_core::image::Size| s.width.max(s.height);
-        let mut candidates = Vec::new();
-        match full.layout {
-            Layout::Mosaic => candidates.push((
-                Self {
-                    decoder: DecoderDownscale::Full,
-                    half: true,
-                },
-                width(full.size) / 2,
-            )),
-            // A decoder that only gives RGB, at full size.
-            Layout::Rgb => candidates.push((
-                Self {
-                    decoder: DecoderDownscale::Full,
-                    half: false,
-                },
-                width(full.size),
-            )),
-        }
+        // A decoder's reduced levels come first: they arrive as RGB with no
+        // demosaic at all, so at equal size they beat the half-size demosaic
+        // ([`Iterator::min_by`] keeps the first of equal candidates).
+        let mut candidates: Vec<(Self, usize)> = Vec::new();
         for (decoder, level) in [
             (DecoderDownscale::Level1, Level::One),
             (DecoderDownscale::Level2, Level::Two),
@@ -71,6 +57,23 @@ impl Plan {
                 ));
             }
         }
+        candidates.push(match full.layout {
+            Layout::Mosaic => (
+                Self {
+                    decoder: DecoderDownscale::Full,
+                    half: true,
+                },
+                width(full.size) / 2,
+            ),
+            // A decoder that only gives RGB, at full size.
+            Layout::Rgb => (
+                Self {
+                    decoder: DecoderDownscale::Full,
+                    half: false,
+                },
+                width(full.size),
+            ),
+        });
         candidates
             .into_iter()
             .filter(|(_, w)| *w > 0)
