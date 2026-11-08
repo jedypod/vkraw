@@ -235,9 +235,13 @@ pub struct ResourceEstimate {
 pub enum DecodeJob {
     /// A Blackmagic RAW frame: its `sample`, decoded at `scale` (full size
     /// or a decoder downscale level) and reconstructed to linear camera RGB
-    /// of `crop` (at that scale) with `params`.
+    /// of `crop` (at that scale) with `params`. Its `coefficients` are
+    /// entropy decoded with the frame, before the develop's turn, so frames
+    /// waiting for the GPU decode them in parallel; the sample stays for a
+    /// develop on the host.
     Braw {
         sample: std::sync::Arc<[u8]>,
+        coefficients: std::sync::Arc<braw_rs::decoder::Coefficients>,
         scale: braw_rs::Scale,
         params: braw_rs::reconstruct::CameraParams,
         crop: braw_rs::reconstruct::Rect,
@@ -273,7 +277,15 @@ impl DecodeJob {
     /// Bytes of the job's input, held until the develop.
     pub fn input_bytes(&self) -> usize {
         match self {
-            Self::Braw { sample, .. } => sample.len(),
+            Self::Braw {
+                sample,
+                coefficients,
+                ..
+            } => {
+                sample.len()
+                    + std::mem::size_of_val(coefficients.blocks.as_slice())
+                    + coefficients.decoded.len()
+            }
             Self::ProResRawLevel { packet, table, .. }
             | Self::ProResRawMosaic { packet, table, .. } => packet.len() + table.len() * 4,
         }

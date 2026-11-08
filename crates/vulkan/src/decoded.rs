@@ -276,14 +276,15 @@ impl VulkanBackend {
     ) -> Result<Option<GpuDeveloped>> {
         match job {
             DecodeJob::Braw {
-                sample,
+                coefficients,
                 scale,
                 params,
                 crop,
                 black,
                 white,
+                ..
             } => self.develop_braw_deferred(
-                sample,
+                coefficients,
                 params,
                 *crop,
                 *scale,

@@ -767,6 +767,7 @@ impl Clip for Braw {
                 .context("frame without as-shot white balance gains")?,
             self.analog_gain(frame_meta.as_ref()),
         );
+        let coefficients = braw_rs::decoder::decode_coefficients_scaled(&sample, decode_scale)?;
         let mut demosaic = demosaic(params.method);
         // As the host decode at a level says.
         if let Some((l, size)) = level {
@@ -796,6 +797,7 @@ impl Clip for Braw {
         Ok(Some(DeferredFrame {
             job: DecodeJob::Braw {
                 sample: sample.into(),
+                coefficients: Arc::new(coefficients),
                 scale: decode_scale,
                 params,
                 crop,

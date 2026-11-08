@@ -342,15 +342,15 @@ impl super::VulkanBackend {
     }
 
     /// [`crate::decoded`]'s Blackmagic RAW adapter, in bands of `band_rows`
-    /// rows when given: the entropy decode on this thread before the GPU
-    /// lock, then one submission records the transforms, the reconstruction,
+    /// rows when given, from the frame's entropy decoded `coefficients`: one
+    /// submission records the transforms, the reconstruction,
     /// the normalization by `levels` and the develop's tail, and only the
     /// output is read back. None when [`Self::braw_plan`] leaves the frame
     /// to the host.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn develop_braw_deferred(
         &self,
-        sample: &[u8],
+        coefficients: &Coefficients,
         params: &CameraParams,
         crop: Rect,
         scale: Scale,
@@ -360,23 +360,17 @@ impl super::VulkanBackend {
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
         use vkraw_core::image::Size;
-        let header = split_sample(sample)
-            .and_then(|s| parse_header(s.picture))
-            .map_err(frame_error)?;
+        let header = &coefficients.header;
         let size = Size::new(crop.width, crop.height)?;
         let plane = gpu::rgb_plane_bytes(crop);
         let Some(tail) = develop.tail_bytes(size, plane, &self.limits) else {
             return Ok(None);
         };
         let Some((rows, footprint, budget)) =
-            self.braw_plan(&header, params, crop, band_rows, Some(tail), scale)
+            self.braw_plan(header, params, crop, band_rows, Some(tail), scale)
         else {
             return Ok(None);
         };
-        // The long serial part, on this thread before the GPU lock, so
-        // several frames' entropy decodes overlap.
-        let coefficients =
-            braw_rs::decoder::decode_coefficients_scaled(sample, scale).map_err(frame_error)?;
         let incomplete = coefficients.incomplete_tiles.len();
         let uploaded = UPLOADED
             .map(|i| footprint.requests[i].bytes as usize)
@@ -394,7 +388,7 @@ impl super::VulkanBackend {
                     &self.device,
                     pipelines,
                     encoder,
-                    &coefficients,
+                    coefficients,
                     params,
                     crop,
                     rows,
@@ -902,9 +896,11 @@ mod tests {
                     sample_type,
                     correction: None,
                 };
+                let coefficients =
+                    braw_rs::decoder::decode_coefficients_scaled(&sample, Scale::Full).unwrap();
                 let Some(developed) = gpu
                     .develop_braw_deferred(
-                        &sample,
+                        &coefficients,
                         &params,
                         crop,
                         Scale::Full,
@@ -997,9 +993,11 @@ mod tests {
             correction: None,
         };
         let mut route = Route::default();
+        let coefficients =
+            braw_rs::decoder::decode_coefficients_scaled(&sample, Scale::Full).unwrap();
         let developed = gpu
             .develop_braw_deferred(
-                &sample,
+                &coefficients,
                 &params,
                 crop,
                 Scale::Full,
