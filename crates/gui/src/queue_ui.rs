@@ -439,15 +439,7 @@ fn remove(app: &mut VKrawApp) {
     if frames.is_empty() {
         return;
     }
-    let mut paths: Vec<_> = frames
-        .iter()
-        .filter(|f| !app.queue.is_locked(**f))
-        .filter_map(|f| app.queue.frame(*f).map(|f| f.source.path.clone()))
-        .collect();
-    // A clip's frames share its path.
-    paths.dedup();
     let outcome = app.queue.remove(&frames);
-    app.removed.extend(paths);
     let mut text = format!(
         "Removed {} frames from the queue (source files are unchanged)",
         outcome.removed

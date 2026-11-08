@@ -188,7 +188,6 @@ pub struct VKrawApp {
     pub compatibility: Vec<String>,
     last_edit: Instant,
     pub queue: Queue,
-    pub removed: Vec<PathBuf>,
     /// Exposures chosen for individual clips, kept in the session.
     pub clip_exposures: ClipExposures,
     pub queue_view: QueueView,
@@ -279,7 +278,6 @@ impl VKrawApp {
             compatibility: Vec::new(),
             last_edit: Instant::now(),
             queue: Queue::new(),
-            removed: Vec::new(),
             clip_exposures: ClipExposures::default(),
             queue_view: QueueView::default(),
             settings_view: SettingsView::new(&registries),
@@ -1379,7 +1377,6 @@ impl VKrawApp {
                 self.queue = s.queue;
                 self.queue_view.expanded = s.expanded.into_iter().collect();
                 self.output_directory = s.output_directory;
-                self.removed = s.removed;
                 self.clip_exposures = s.clip_exposures;
                 {
                     let mut viewer = self.viewer.lock().unwrap();
@@ -1419,7 +1416,6 @@ impl VKrawApp {
             display: viewer.state.display,
             viewer: viewer.geometry,
             viewer_open: viewer.state.open,
-            removed: &self.removed,
             clip_exposures: &self.clip_exposures,
         })
     }

@@ -342,9 +342,6 @@ struct SessionFile {
     roots: Vec<StoredRoot>,
     #[serde(default)]
     frames: Vec<StoredFrame>,
-    /// Paths the user removed from the queue, kept as the session's outcome.
-    #[serde(default)]
-    removed: Vec<StoredPath>,
     /// Exposures chosen for individual clips, only for clips that changed.
     #[serde(default)]
     clip_exposure: Vec<StoredClipExposure>,
@@ -363,7 +360,6 @@ pub struct Session {
     pub display: Display,
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
-    pub removed: Vec<PathBuf>,
     pub clip_exposures: ClipExposures,
 }
 pub struct SessionRef<'a> {
@@ -374,7 +370,6 @@ pub struct SessionRef<'a> {
     pub display: Display,
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
-    pub removed: &'a [PathBuf],
     pub clip_exposures: &'a ClipExposures,
 }
 pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
@@ -435,7 +430,6 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
                 status: status(&f.status),
             })
             .collect(),
-        removed: session.removed.iter().map(|p| StoredPath::new(p)).collect(),
         clip_exposure: session
             .clip_exposures
             .iter()
@@ -551,7 +545,6 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             display: file.display,
             viewer: file.viewer,
             viewer_open: file.viewer_open,
-            removed: file.removed.iter().filter_map(|p| p.path().ok()).collect(),
             clip_exposures,
         },
         notes,
@@ -681,7 +674,6 @@ mod tests {
             display: Display::default(),
             viewer: None,
             viewer_open: false,
-            removed: &[],
             clip_exposures: &ClipExposures::default(),
         })
         .unwrap();
@@ -732,7 +724,6 @@ mod tests {
             display: Display::default(),
             viewer: None,
             viewer_open: false,
-            removed: &[],
             clip_exposures: &exposures,
         })
         .unwrap();
@@ -899,7 +890,6 @@ mod tests {
                 height: 600.,
             }),
             viewer_open: true,
-            removed: &[root.join("gone.dng")],
             clip_exposures: &ClipExposures::default(),
         })
         .unwrap();
