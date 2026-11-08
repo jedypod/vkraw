@@ -588,9 +588,10 @@ the sequence's folder. Existing movies are kept unless `-O` is given.
   primaries follow mucolor and the vendor documents it cites.
 - `--prores-profile` `proxy`, `lt`, `standard`, `hq` (default; 10-bit 4:2:2)
   or `4444`, `4444xq` (12-bit 4:4:4). Video-range YCbCr, BT.709 matrix.
-- `--fps` 24 by default for still sequences; `23.976`, `29.97` and other NTSC
-  rates, or ratios such as `24000/1001`, are stored exactly. A clip's movie keeps
-  the clip's recorded rate.
+- `--fps` 24 by default, for still sequences and for clips that record no rate;
+  `23.976`, `29.97` and other NTSC rates, or ratios such as `24000/1001`, are
+  stored exactly. A clip's movie keeps the clip's recorded rate unless
+  `--ignore-clip-fps` writes every movie at `--fps`.
 - `--lut look.cube` applies a 3D `.cube` LUT (DOMAIN_MIN/MAX supported, 1D LUTs
   rejected) to the log codes with tetrahedral interpolation, making the movie
   display-referred. `--lut-output` tags it `rec709` (default), `srgb`,

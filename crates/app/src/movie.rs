@@ -21,7 +21,8 @@ pub struct MoviePlan {
     pub slots: Vec<usize>,
     /// Movie length, gaps included.
     pub frames: usize,
-    /// A clip's own frame rate; file sequences use the configured rate.
+    /// The rate a clip records; None for a file sequence, or a clip that
+    /// records none, which use the configured rate.
     pub rate: Option<FrameRate>,
     pub action: Action,
 }
@@ -73,10 +74,7 @@ pub fn plan(inputs: &[DiscoveredInput], directory: &Path, existing: Existing) ->
             true => {
                 let path = &inputs[first.id].source.path;
                 let (numerator, denominator) = vkraw_core::source::open_clip(path)?.summary().fps;
-                Some(
-                    FrameRate::new(numerator, denominator)
-                        .with_context(|| format!("frame rate of {}", path.display()))?,
-                )
+                FrameRate::new(numerator, denominator).ok()
             }
             false => None,
         };

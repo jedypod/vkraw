@@ -205,8 +205,14 @@ struct Cli {
         help_heading = "ProRes", help = help_with_default("prores-profile"))]
     prores_profile: Option<String>,
     #[arg(long, value_name = "RATE", value_parser = fps,
-        help_heading = "ProRes", help = format!("{} A number such as 24 or 23.976, or a ratio such as 24000/1001 [default: 24]", help("fps")))]
+        help_heading = "ProRes", help = format!("{} A number such as 24 or 23.976, or a ratio such as 24000/1001; a clip keeps its own rate unless --ignore-clip-fps [default: 24]", help("fps")))]
     fps: Option<f64>,
+    #[arg(
+        long,
+        help_heading = "ProRes",
+        help = format!("{} This switch turns it off, writing every movie at --fps.", help("use-clip-fps"))
+    )]
+    ignore_clip_fps: bool,
     #[arg(long, value_parser = choices("colorspace"),
         help_heading = "ProRes", help = help_with_default("colorspace"))]
     colorspace: Option<String>,
@@ -556,6 +562,10 @@ fn settings(c: &Cli) -> Result<Settings> {
     let movie = [
         ("prores-profile", c.prores_profile.as_deref().map(choice)),
         ("fps", c.fps.map(Value::Float)),
+        (
+            "use-clip-fps",
+            c.ignore_clip_fps.then_some(Value::Bool(false)),
+        ),
         ("colorspace", c.colorspace.as_deref().map(choice)),
         ("lut", c.lut.clone().map(|p| Value::Path(Some(p)))),
         ("lut-output", c.lut_output.as_deref().map(choice)),
@@ -637,9 +647,20 @@ fn settings(c: &Cli) -> Result<Settings> {
         ],
     )?;
     for id in movie_given {
+        // The frame rate also drives playback in the GUI, but on the command
+        // line it only matters to movies.
+        let applies = match id {
+            "fps" | "use-clip-fps" => settings.movie(),
+            _ => settings.inactive(id).is_none(),
+        };
         ensure!(
-            settings.inactive(id).is_none(),
-            "--{id} requires --format prores{}",
+            applies,
+            "--{} requires --format prores{}",
+            if id == "use-clip-fps" {
+                "ignore-clip-fps"
+            } else {
+                id
+            },
             if id == "lut-output" { " and --lut" } else { "" }
         );
     }
@@ -854,7 +875,7 @@ fn convert_movies(
     let mut failures = 0;
     for movie in &plan.movies {
         let settings = &vkraw_core::prores::encode::Settings {
-            rate: movie.rate.unwrap_or(options.settings.rate),
+            rate: options.rate_of(movie.rate),
             ..options.settings
         };
         if movie.action == output::Action::Skip {
@@ -1469,6 +1490,7 @@ mod tests {
                 "overwrite" => "existing",
                 "tint" => "wb-tint",
                 "exposure" => "clip-exposure",
+                "ignore_clip_fps" => "use-clip-fps",
                 "cfa" => "cfa-level",
                 "rhi_iterations" => "highlight.rhi.iterations",
                 "rhi_tolerance" => "highlight.rhi.tolerance",

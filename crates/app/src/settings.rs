@@ -360,8 +360,6 @@ impl LutOutput {
 #[serde(default, rename_all = "kebab-case")]
 pub struct ProResSettings {
     pub profile: String,
-    /// Frames per second; NTSC rates such as 23.976 are stored as N·1000/1001.
-    pub fps: f64,
     /// A [`Colorspace`] id: the movie's gamut and log curve.
     pub colorspace: String,
     /// A 3D `.cube` LUT applied to the log codes, making the movie display-referred.
@@ -372,7 +370,6 @@ impl Default for ProResSettings {
     fn default() -> Self {
         Self {
             profile: Profile::default().name().into(),
-            fps: 24.,
             colorspace: "egamut2-tlog".into(),
             lut: None,
             lut_output: LutOutput::default(),
@@ -382,11 +379,21 @@ impl Default for ProResSettings {
 /// A resolved movie export.
 #[derive(Clone, Debug)]
 pub struct MovieOptions {
+    /// The movie's settings, with the rate of clips that record none.
     pub settings: vkraw_core::prores::encode::Settings,
+    /// Whether a clip's movie keeps the rate the clip records.
+    pub use_clip_rate: bool,
     pub colorspace: &'static Colorspace,
     pub lut: Option<PathBuf>,
 }
 impl MovieOptions {
+    /// The rate of a movie whose clip records `recorded`, if any.
+    pub fn rate_of(&self, recorded: Option<FrameRate>) -> FrameRate {
+        match recorded {
+            Some(rate) if self.use_clip_rate => rate,
+            _ => self.settings.rate,
+        }
+    }
     /// The per-pixel transform; reads the LUT file.
     pub fn transform(&self) -> anyhow::Result<Transform> {
         Ok(Transform {
@@ -537,6 +544,12 @@ pub struct Settings {
     /// Output name template for image-sequence frames; see
     /// [`crate::sequence_name`].
     pub sequence_name: String,
+    /// Frames per second of playback and of movies made from image files;
+    /// NTSC rates such as 23.976 are stored as N·1000/1001.
+    pub fps: f64,
+    /// Play a clip, and write its movie, at the rate the clip records, when
+    /// it records one; otherwise at [`Self::fps`].
+    pub use_clip_fps: bool,
     /// First output frame number; None keeps file sequences' numbers and
     /// starts clips at 1001.
     pub start_frame: Option<u64>,
@@ -602,6 +615,8 @@ impl Default for Settings {
             format: Format::Exr,
             prores: ProResSettings::default(),
             sequence_name: crate::sequence_name::DEFAULT.into(),
+            fps: 24.,
+            use_clip_fps: true,
             start_frame: None,
             pixel_aspect: PixelAspectMode::Auto,
             pixel_aspect_ratio: 1.,
@@ -1147,15 +1162,15 @@ impl Settings {
         let mut compression = ExrCompression::Zips;
         let sample_type = self.sample_type.core();
         let mut movie_options = None;
+        let rate = FrameRate::from_fps(self.fps);
+        if let Err(e) = &rate {
+            issue("fps", format!("{e:#}"));
+        }
         if movie {
             let p = &self.prores;
             let profile = Profile::parse(&p.profile);
             if let Err(e) = &profile {
                 issue("prores-profile", format!("{e:#}"));
-            }
-            let rate = FrameRate::from_fps(p.fps);
-            if let Err(e) = &rate {
-                issue("fps", format!("{e:#}"));
             }
             if let Some(lut) = &p.lut {
                 if !is_cube(lut) {
@@ -1169,7 +1184,8 @@ impl Settings {
                 None => ColorTags::UNSPECIFIED,
             };
             export.push(("prores-profile".into(), p.profile.clone()));
-            export.push(("fps".into(), p.fps.to_string()));
+            export.push(("fps".into(), self.fps.to_string()));
+            export.push(("use-clip-fps".into(), self.use_clip_fps.to_string()));
             export.push(("colorspace".into(), p.colorspace.clone()));
             if let Some(lut) = &p.lut {
                 export.push(("lut".into(), lut.display().to_string()));
@@ -1185,6 +1201,7 @@ impl Settings {
                     },
                     colorspace,
                     lut: p.lut.clone(),
+                    use_clip_rate: self.use_clip_fps,
                 });
             }
         } else {
@@ -1416,6 +1433,38 @@ mod tests {
         let with = cfa.clone().with_clip_exposures(&exposures, &queue);
         assert_eq!(with.processing_key(), cfa.processing_key());
         assert!(with.develop.clip_exposure_overrides.is_empty());
+    }
+    #[test]
+    fn a_clips_rate_is_its_own_unless_ignored_or_unrecorded() {
+        let rate = |n, d| FrameRate::new(n, d).unwrap();
+        let mut s = Settings {
+            format: Format::ProRes,
+            fps: 25.,
+            ..Default::default()
+        };
+        let movie = resolved(&s).movie.unwrap();
+        assert!(movie.use_clip_rate);
+        assert_eq!(movie.rate_of(Some(rate(24000, 1001))), rate(24000, 1001));
+        assert_eq!(movie.rate_of(None), rate(25, 1));
+        s.use_clip_fps = false;
+        let movie = resolved(&s).movie.unwrap();
+        assert_eq!(movie.rate_of(Some(rate(24000, 1001))), rate(25, 1));
+        // The rate is validated whatever the format, and is not a
+        // processing setting.
+        s.format = Format::Exr;
+        s.fps = 0.;
+        let fields: Vec<_> = s
+            .resolve(&Registries::BUILTIN)
+            .err()
+            .unwrap()
+            .into_iter()
+            .map(|i| i.field)
+            .collect();
+        assert_eq!(fields, ["fps"]);
+        s.fps = 30.;
+        let (a, b) = (resolved(&s), resolved(&Settings::default()));
+        assert_eq!(a.processing_key(), b.processing_key());
+        assert_eq!(a.export_key(), b.export_key());
     }
     #[test]
     fn pixel_aspect_is_an_output_setting_that_never_redevelops() {
@@ -1690,7 +1739,7 @@ mod tests {
         assert_eq!(e.develop.gamut.unwrap().name, "awg4");
         // Invalid movie settings are reported against their own fields.
         s.prores.lut = Some(dir.path().join("missing.cube"));
-        s.prores.fps = 0.;
+        s.fps = 0.;
         s.prores.profile = "huge".into();
         let fields: Vec<_> = s
             .resolve(&Registries::BUILTIN)
@@ -1699,7 +1748,7 @@ mod tests {
             .into_iter()
             .map(|i| i.field)
             .collect();
-        assert_eq!(fields, ["prores-profile", "fps", "lut"]);
+        assert_eq!(fields, ["fps", "prores-profile", "lut"]);
         // CFA export writes EXR and ignores the movie settings.
         s.mode = Mode::Cfa;
         s.compression = "zips".into();

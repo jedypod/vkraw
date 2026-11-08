@@ -1010,6 +1010,10 @@ fn movie_options_are_rejected_where_they_do_not_apply() {
     for (args, message) in [
         (vec!["--fps", "25"], "--fps requires --format prores"),
         (
+            vec!["--ignore-clip-fps"],
+            "--ignore-clip-fps requires --format prores",
+        ),
+        (
             vec!["--format", "prores", "--lut-output", "srgb"],
             "--lut-output requires --format prores and --lut",
         ),

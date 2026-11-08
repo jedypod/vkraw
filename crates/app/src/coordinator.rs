@@ -1289,7 +1289,7 @@ fn run_movies(
                 },
                 &develop,
                 &vkraw_core::prores::encode::Settings {
-                    rate: m.rate.unwrap_or(options.settings.rate),
+                    rate: options.rate_of(m.rate),
                     ..options.settings
                 },
                 &transform,

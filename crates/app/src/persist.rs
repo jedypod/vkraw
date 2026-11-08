@@ -636,7 +636,7 @@ mod tests {
             ..Default::default()
         };
         s.prores.profile = "4444xq".into();
-        s.prores.fps = 24000. / 1001.;
+        s.fps = 24000. / 1001.;
         s.prores.colorspace = "awg3-logc3".into();
         s.prores.lut = Some("/looks/show.cube".into());
         s.prores.lut_output = crate::settings::LutOutput::Rec2100Pq;
