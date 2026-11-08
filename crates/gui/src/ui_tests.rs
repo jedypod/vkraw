@@ -420,6 +420,7 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
         viewer(a).state.image().is_some()
     });
     let sequence = h.state().queue.sequences()[0].clone();
+    let full_width = viewer(h.state()).state.image().unwrap().view.width;
     {
         let mut viewer = viewer(h.state());
         viewer.framing = Framing::Manual;
@@ -455,10 +456,11 @@ fn sequence_shortcuts_step_one_or_ten_frames_and_preserve_the_view() {
                 .state
                 .target()
                 .is_some_and(|t| t.frame == sequence.members[index].id)
-                && viewer
-                    .state
-                    .image()
-                    .is_some_and(|i| i.frame == sequence.members[index].id)
+                // Quick steps show cheaper previews first; the view is
+                // compared once the full-size image has replaced them.
+                && viewer.state.image().is_some_and(|i| {
+                    i.frame == sequence.members[index].id && i.view.width == full_width
+                })
         });
         let viewer = viewer(h.state());
         assert_eq!(viewer.framing, Framing::Manual);

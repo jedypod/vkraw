@@ -54,6 +54,9 @@ pub fn solve_clipboard_text(name: &str, solve: &Solve) -> String {
 const PLAN_DEBOUNCE: Duration = Duration::from_millis(300);
 /// While a control is held or focused, previews wait this long after an edit.
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Frames shown within this long of each other, by keys or clicks, are
+/// previewed cheaply until the target stays put this long ([`vkraw_app::scrub`]).
+const BROWSE_SETTLE: Duration = Duration::from_millis(350);
 /// Repaint interval while scans, batches or a pending plan change state.
 const BUSY_REPAINT: Duration = Duration::from_millis(250);
 /// How long after a change a plan counts as pending.
@@ -193,6 +196,11 @@ pub struct VKrawApp {
     pub compatibility: Vec<String>,
     last_edit: Instant,
     /// How each clip is developed while scrubbing, found once.
+    /// The frame last targeted, when it last changed, and until when changes
+    /// in quick succession keep previews cheap.
+    browse_target: Option<FrameId>,
+    browse_changed: Instant,
+    browse_until: Option<Instant>,
     scrub_plans: BTreeMap<ClipKey, Option<vkraw_app::scrub::Plan>>,
     /// The last scrubbing settings, for the settings revision and clip.
     scrub_effective: Option<(u64, ClipKey, Option<Effective>)>,
@@ -283,6 +291,9 @@ impl VKrawApp {
             field_errors: HashMap::new(),
             compatibility: Vec::new(),
             last_edit: Instant::now(),
+            browse_target: None,
+            browse_changed: Instant::now() - BROWSE_SETTLE,
+            browse_until: None,
             scrub_plans: BTreeMap::new(),
             scrub_effective: None,
             queue: Queue::new(),
@@ -1110,7 +1121,28 @@ impl VKrawApp {
     /// at once for a new frame or a finished edit, else after ~150 ms.
     fn update_preview(&mut self, ctx: &egui::Context, viewer: &mut ViewerShared) {
         self.sync_viewer_lut(viewer);
-        let scrubbing = viewer.scrubbing();
+        let dragging = viewer.scrubbing();
+        // Toggling through frames quickly previews them cheaply too: a target
+        // that changes soon after the last change starts a window that each
+        // further change extends, and the full development follows once the
+        // target has been still for [`BROWSE_SETTLE`].
+        let target = viewer.state.target().map(|t| t.frame);
+        if target != self.browse_target {
+            self.browse_target = target;
+            let now = Instant::now();
+            if !dragging && now.duration_since(self.browse_changed) < BROWSE_SETTLE {
+                self.browse_until = Some(now + BROWSE_SETTLE);
+            }
+            self.browse_changed = now;
+        }
+        let browsing = self.browse_until.is_some_and(|until| {
+            let left = until.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                ctx.request_repaint_after(left);
+            }
+            !left.is_zero()
+        });
+        let scrubbing = dragging || browsing;
         let effective = viewer.state.target().map(|t| t.frame).and_then(|frame| {
             if scrubbing {
                 self.scrub_effective(frame)
