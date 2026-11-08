@@ -1749,7 +1749,9 @@ mod tests {
             .map(|i| i.field)
             .collect();
         assert_eq!(fields, ["fps", "prores-profile", "lut"]);
-        // CFA export writes EXR and ignores the movie settings.
+        // CFA export writes EXR and ignores the movie settings; the frame
+        // rate is a project setting, checked whatever the output.
+        s.fps = 24.;
         s.mode = Mode::Cfa;
         s.compression = "zips".into();
         let e = resolved(&s);
