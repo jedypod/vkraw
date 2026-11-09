@@ -764,6 +764,16 @@ impl VulkanBackend {
                     .get_or_init(|| residual::ResidualPipelines::new(&self.device))
                     .execute(state, self, input, bytes, tail);
             }
+            // The planes are allocated for the mosaic's size; a downsampling
+            // algorithm fills their first `output` pixels, and everything
+            // after the demosaic works at that size.
+            let scale = algorithm.descriptor().downsample;
+            ensure!(
+                scale == 1 || curve.is_none(),
+                "a downsampling algorithm cannot run through a transfer"
+            );
+            let output = Size::new(size.width.div_ceil(scale), size.height.div_ceil(scale))?;
+            let output_bytes = self.validate_size(output)?;
             let input_buffer = self.input_plane(
                 state,
                 "Bayer",
@@ -833,20 +843,22 @@ impl VulkanBackend {
                         .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
                     if kernel(algorithm) == Some(DeviceKernel::Dwi) {
                         &basic.dwi
+                    } else if kernel(algorithm) == Some(DeviceKernel::Half) {
+                        &basic.half
                     } else {
                         &basic.gdwi
                     }
                 };
             for pipeline in pipelines {
-                let groups = gpu::tiles(size.width, size.height);
+                let groups = gpu::tiles(output.width, output.height);
                 gpu::dispatch(&mut encoder, "demosaic", pipeline, &bindings, &[], groups);
             }
             self.read_rgb(
                 state,
                 encoder,
                 [&planes[3], &planes[0], &planes[4]],
-                size,
-                bytes,
+                output,
+                output_bytes,
                 tail,
             )
         })();

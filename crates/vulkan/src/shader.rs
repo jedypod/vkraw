@@ -17,6 +17,7 @@ pub(crate) fn source(source: &str) -> String {
 pub(crate) struct BasicPipelines {
     pub gdwi: [wgpu::ComputePipeline; 3],
     pub dwi: [wgpu::ComputePipeline; 3],
+    pub half: [wgpu::ComputePipeline; 1],
 }
 impl BasicPipelines {
     pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
@@ -35,6 +36,13 @@ impl BasicPipelines {
         Self {
             gdwi: [green, diagonal.clone(), axial.clone()],
             dwi: [dwi_green, diagonal, axial],
+            half: super::gpu::pipelines(
+                device,
+                layout,
+                "Half",
+                include_str!("half.wgsl"),
+                ["half_pass"],
+            ),
         }
     }
 }

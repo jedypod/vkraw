@@ -145,6 +145,8 @@ pub struct Padding {
 pub enum DeviceKernel {
     Dwi,
     Gdwi,
+    /// Half-resolution Bayer: [`crate::algorithms::HALF`].
+    Half,
     Mlri,
     Ri,
     Dmod,
