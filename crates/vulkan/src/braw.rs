@@ -434,7 +434,11 @@ impl super::VulkanBackend {
             return Ok(pipelines);
         }
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipelines = GpuPipelines::new(&self.device);
+        // Recording runs on the host pool (`Self::host`), entered from a
+        // plain thread, where no job takes the GPU lock: packing its
+        // uploads in parallel there is safe.
+        let pipelines =
+            GpuPipelines::new(&self.device).with_packing(braw_rs::gpu::Packing::Parallel);
         if let Some(error) = pollster::block_on(self.device.pop_error_scope()) {
             anyhow::bail!("Blackmagic RAW shader initialization failed: {error}");
         }
