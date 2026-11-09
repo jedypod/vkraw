@@ -815,7 +815,13 @@ fn demosaic_settings_grey_out_for_a_viewed_rgb_source() {
     );
     view(&mut h, "b_linear.dng", Layout::Rgb);
     assert!(
-        h.get_by_role_and_label(Role::CheckBox, "Lowpass")
+        h.get_by_role_and_label(Role::CheckBox, "Repair hot and cold pixels")
+            .accesskit_node()
+            .is_disabled()
+    );
+    // The post-filter runs on RGB sources too.
+    assert!(
+        !h.get_by_role_and_label(Role::CheckBox, "Lowpass")
             .accesskit_node()
             .is_disabled()
     );
@@ -826,7 +832,7 @@ fn demosaic_settings_grey_out_for_a_viewed_rgb_source() {
     );
     view(&mut h, "a_mosaic.dng", Layout::Mosaic);
     assert!(
-        !h.get_by_role_and_label(Role::CheckBox, "Lowpass")
+        !h.get_by_role_and_label(Role::CheckBox, "Repair hot and cold pixels")
             .accesskit_node()
             .is_disabled()
     );

@@ -328,12 +328,12 @@ fn decoder_downscales(s: &Settings) -> Inactive {
 }
 /// The fixed settings of vkraw's own demosaic or the mosaic before it: those
 /// [`decoder_downscales`] greys, and the ones an RGB source never reaches.
-/// The settings of each algorithm are skipped the same way.
-const MOSAIC_ONLY: [&str; 7] = [
+/// The settings of each algorithm are skipped the same way. The post-filter
+/// (lowpass, sharpen) is not among them: an RGB source runs it after its
+/// highlight reconstruction.
+const MOSAIC_ONLY: [&str; 5] = [
     "algorithm",
     "demosaic-transfer",
-    "lowpass",
-    "sharpen",
     "hot-pixels",
     "hot-pixel-threshold",
     "hot-pixel-color-difference",
@@ -742,7 +742,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Bool(s.lowpass),
         set: |s, v| v.bool().map(|b| s.lowpass = b),
-        inactive: vkraw_demosaics,
+        inactive: demosaic_bypassed,
     },
     Field {
         id: "sharpen",
@@ -756,7 +756,7 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Float(s.sharpen),
         set: |s, v| v.float().map(|v| s.sharpen = v),
         inactive: |s| {
-            vkraw_demosaics(s).or_else(|| (!s.lowpass).then_some("Enable the post-filter to use"))
+            demosaic_bypassed(s).or_else(|| (!s.lowpass).then_some("Enable the post-filter to use"))
         },
     },
     Field {

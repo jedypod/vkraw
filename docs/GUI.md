@@ -175,11 +175,12 @@ explains: 1/2, 1/4 and 1/8 for ProRes RAW and most Blackmagic RAW; 2/3, 1/3
 and 1/6 for the URSA Cine 12K LF and 17K; 1/2 and 1/4 for banded and
 four-colour Blackmagic RAW, whose level 3 gives 1/4. A level a clip lacks gives
 its smallest; the viewer stats show the size delivered. At a level the
-algorithm and its settings, the interpolation transfer, the post-filter and
-hot pixel repair are disabled with "A decoder downscale level skips this for
-ProRes RAW and Blackmagic RAW"; lateral and axial CA and highlight
-reconstruction stay, since they apply to RGB. The level greying does not know
-the source: an MLV clip or a still in the queue keeps its mosaic and is still
+algorithm and its settings, the interpolation transfer and hot pixel repair
+are disabled with "A decoder downscale level skips this for ProRes RAW and
+Blackmagic RAW"; the post-filter (lowpass and sharpen), lateral and axial CA
+and highlight reconstruction stay, since they apply to RGB. The post-filter
+runs in the configured interpolation transfer, greyed but still used. The
+level greying does not know the source: an MLV clip or a still in the queue keeps its mosaic and is still
 demosaiced and repaired by vkraw with the disabled settings' values. A
 Blackmagic RAW clip has no mosaic: it always hands over braw_rs's RGB, which
 the settings above never touch. So the same settings are also disabled, at any

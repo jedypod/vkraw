@@ -416,10 +416,10 @@ CPU. A CFA export of a Blackmagic RAW frame writes its
 RGB, with a warning, as for any source stored demosaiced.
 
 A frame at a level, and every Blackmagic RAW frame, then develops like any
-source stored demosaiced: hot pixel repair, the algorithm, the post-filter and
-the interpolation transfer are bypassed; highlight reconstruction (at the
-decoder's own clip levels), lateral and axial CA correction, white balance and
-the output gamut apply. A level is a smaller source: the crop is divided with
+source stored demosaiced: hot pixel repair and the algorithm are bypassed;
+highlight reconstruction (at the decoder's own clip levels), the lowpass/sharpen
+post-filter (in the interpolation transfer), lateral and axial CA correction,
+white balance and the output gamut apply. A level is a smaller source: the crop is divided with
 it and the output has the level's size. The EXR's `demosaic` metadata names
 where its RGB came from (with "(GPU)" when the GPU decoded it), and
 `decoder-downscale` the level. MLV clips and stills ignore the option, and a

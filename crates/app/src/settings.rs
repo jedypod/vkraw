@@ -1558,8 +1558,6 @@ mod tests {
         for id in [
             "algorithm",
             "demosaic-transfer",
-            "lowpass",
-            "sharpen",
             "hot-pixels",
             "hot-pixel-threshold",
             "hot-pixel-color-difference",
@@ -1571,8 +1569,9 @@ mod tests {
                 "{id}"
             );
         }
-        // Lateral and axial CA and highlights still apply to the RGB.
-        for id in ["lateral-ca", "axial-ca", "highlight"] {
+        // The post-filter, lateral and axial CA and highlights still apply
+        // to the RGB.
+        for id in ["lowpass", "sharpen", "lateral-ca", "axial-ca", "highlight"] {
             assert_eq!(s.inactive(id), None, "{id}");
         }
         // A CFA export always takes the mosaic.
@@ -1599,14 +1598,20 @@ mod tests {
         let demosaic = [
             "algorithm",
             "demosaic-transfer",
-            "lowpass",
-            "sharpen",
             "hot-pixels",
             "hot-pixel-threshold",
             "hot-pixel-color-difference",
             "algorithm.dmod.diag",
         ];
-        let rgb_only = ["lateral-ca", "axial-ca", "highlight", "wb-kelvin", "gamut"];
+        let rgb_too = [
+            "lowpass",
+            "sharpen",
+            "lateral-ca",
+            "axial-ca",
+            "highlight",
+            "wb-kelvin",
+            "gamut",
+        ];
         for id in demosaic {
             assert_eq!(s.inactive_for(id, Some(Layout::Mosaic)), None, "{id}");
             assert_eq!(s.inactive_for(id, None), None, "{id}");
@@ -1616,7 +1621,7 @@ mod tests {
                 "{id}"
             );
         }
-        for id in rgb_only {
+        for id in rgb_too {
             assert_eq!(
                 s.inactive_for(id, Some(Layout::Rgb)),
                 s.inactive(id),

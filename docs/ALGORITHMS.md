@@ -268,6 +268,16 @@ low-pass softens the top octave of real detail (half-size pixels) and the
 sharpen term works over four photosites. Designed with DMOD and
 available to every algorithm here, in demosaic-py and in dcraw_dmod.
 
+Sources that arrive as RGB (Blackmagic RAW, ProRes RAW at a decoder downscale
+level, Canon sRAW, linear DNG) are not demosaiced, but get the same filter
+with the same settings: after highlight reconstruction and before the CA
+corrections, encoded to the interpolation transfer (`--demosaic-transfer`,
+signed log by default), filtered and decoded. Their RGB has no Bayer-grid
+frequency left, so the low-pass softens the top octave a little and the sharpen
+term restores the mid band, as on `half` output. Frames decoded on the GPU are
+filtered there, on the host otherwise; both give the same values within float
+rounding. The EXR's `post-filter` and `demosaic-transfer` metadata record it.
+
 ## Choosing and comparing
 
 Start with dmod. Try dwi or gdwi for the plain directional interpolations, and
