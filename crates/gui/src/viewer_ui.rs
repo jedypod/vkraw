@@ -118,6 +118,8 @@ pub struct ViewerShared {
     /// A left drag on the image that scrubs the sequence: the pointer's x and
     /// the member index where it started.
     scrub: Option<(f32, usize)>,
+    /// The time bar's slider is being dragged.
+    time_bar_drag: bool,
     /// The loaded movie LUT, shown in place of tonescale and gamma while the
     /// display's LUT switch is on ([`ViewerShared::applied_lut`]).
     pub lut: Option<Arc<crate::render::ViewerLut>>,
@@ -232,6 +234,7 @@ impl ViewerShared {
             sequence: None,
             requested_frame: None,
             scrub: None,
+            time_bar_drag: false,
             lut: None,
             pixel_aspect: PixelAspect::Auto,
             native: false,
@@ -500,6 +503,7 @@ fn body(ui: &mut Ui, s: &mut ViewerShared) {
     navigation_keys(ui, s);
     egui::TopBottomPanel::top("viewer-controls").show_inside(ui, |ui| controls(ui, s));
     egui::TopBottomPanel::bottom("viewer-status").show_inside(ui, |ui| status(ui, s));
+    s.time_bar_drag = false;
     if s.sequence.is_some() {
         egui::TopBottomPanel::bottom("viewer-sequence")
             .show_inside(ui, |ui| sequence_slider(ui, s));
@@ -675,6 +679,7 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         index = (original_index as i64 + i64::from(jump))
             .clamp(0, sequence.members.len() as i64 - 1) as usize;
     }
+    s.time_bar_drag = response.dragged();
     if response.changed() || jump != 0 {
         s.requested_frame = Some(sequence.members[index].id);
     }
@@ -1250,10 +1255,11 @@ fn rate_text(fps: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 impl ViewerShared {
-    /// Whether a drag on the image is scrubbing through frames, which the
-    /// main window previews cheaply ([`vkraw_app::scrub`]).
+    /// Whether a drag on the image or along the time bar is scrubbing
+    /// through frames, which the main window develops cheaply
+    /// ([`vkraw_app::scrub`]) in the playback lane.
     pub fn scrubbing(&self) -> bool {
-        self.scrub.is_some()
+        self.scrub.is_some() || self.time_bar_drag
     }
 }
 /// The member a scrub drag of `dx` points reaches from member `start`, when

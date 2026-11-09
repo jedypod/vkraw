@@ -259,6 +259,7 @@ pub struct VKrawApp {
     measure_viewed: Option<FrameId>,
     /// The clip or sequence playing, if any ([`transport`]).
     playing: Option<transport::Playing>,
+    dragging: Option<transport::Dragging>,
     /// The rate each clip played records, read once.
     clip_rates: transport::ClipRates,
 }
@@ -345,6 +346,7 @@ impl VKrawApp {
             clip_solves: ClipSolves::default(),
             measure_viewed: None,
             playing: None,
+            dragging: None,
             clip_rates: Default::default(),
         };
         app.restore_session();
@@ -1185,6 +1187,9 @@ impl VKrawApp {
             Some(mode) => format!("CFA mosaic, level {}", mode.number()),
             None => "Developed".into(),
         };
+        if self.update_drag(viewer, scrubbing, effective.as_ref()) {
+            return;
+        }
         let Some(effective) = effective else {
             return;
         };

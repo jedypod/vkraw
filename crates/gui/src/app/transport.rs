@@ -3,15 +3,22 @@
 //! [`vkraw_app::playback`]; frames develop ahead in the coordinator's
 //! playback lane with the scrubbing development, and pausing develops the
 //! frame shown in full at once.
+//!
+//! Dragging through a clip (the time bar or the image) or stepping through
+//! it quickly develops in the same lane: the frame under the pointer joins
+//! the lane, frames already developing finish, and each arriving frame the
+//! pointer reached later than the one shown replaces it. When the drag
+//! ends, the frame it ended on develops in full.
 use super::{Level, VKrawApp};
 use crate::viewer_ui::{Meter, Transport, ViewerShared};
 use eframe::egui;
-use std::{sync::Arc, time::Instant};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use vkraw_app::{
     coordinator::{PlaybackEvent, PlaybackRequest, PreviewImage},
     playback::{Direction, Playback, Shown, Slot},
     queue::FrameId,
     sequence::{Key, Sequence},
+    settings::Effective,
 };
 use vkraw_core::{prores::FrameRate, source};
 
@@ -29,7 +36,130 @@ pub(crate) struct Playing {
     requested: Vec<FrameId>,
 }
 
+/// A drag through a clip, developing in the playback lane.
+pub(crate) struct Dragging {
+    sequence: Key,
+    processing_key: u64,
+    revision: u64,
+    /// The frame last asked of the lane.
+    target: Option<FrameId>,
+    /// When each frame still developing was reached, counting targets.
+    reached: HashMap<FrameId, u64>,
+    targets: u64,
+    /// When the frame shown was reached.
+    shown: u64,
+}
+
 impl VKrawApp {
+    /// While `scrubbing`, develop the viewer's target through the playback
+    /// lane with `effective` (the scrub development) and return true; the
+    /// preview request then waits until the drag ends.
+    pub(crate) fn update_drag(
+        &mut self,
+        viewer: &mut ViewerShared,
+        scrubbing: bool,
+        effective: Option<&Effective>,
+    ) -> bool {
+        let target = viewer.state.target().map(|t| t.frame);
+        let (true, false, Some(effective), Some(frame), Some(sequence)) = (
+            scrubbing,
+            self.is_playing(),
+            effective,
+            target,
+            viewer.sequence.as_ref(),
+        ) else {
+            self.end_drag();
+            return false;
+        };
+        let Some(source) = self.queue.frame(frame).map(|f| f.source.clone()) else {
+            self.end_drag();
+            return false;
+        };
+        let key = effective.processing_key();
+        let same = self
+            .dragging
+            .as_ref()
+            .is_some_and(|d| d.sequence == sequence.key && d.processing_key == key);
+        if !same {
+            // A full preview of the frame before the drag would compete
+            // with the drag's frames.
+            if self.dragging.is_none() {
+                self.coordinator.cancel_preview();
+            }
+            self.dragging = Some(Dragging {
+                sequence: sequence.key.clone(),
+                processing_key: key,
+                revision: viewer.state.next_revision(),
+                target: None,
+                reached: HashMap::new(),
+                targets: 0,
+                shown: 0,
+            });
+        }
+        let dragging = self.dragging.as_mut().expect("dragging");
+        if dragging.target != Some(frame) {
+            dragging.target = Some(frame);
+            dragging.targets += 1;
+            dragging.reached.insert(frame, dragging.targets);
+            self.coordinator.request_playback(PlaybackRequest {
+                revision: dragging.revision,
+                effective: effective.clone(),
+                frames: vec![(frame, source)],
+                workers: WORKERS,
+                finish_running: true,
+            });
+        }
+        true
+    }
+    #[cfg(test)]
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+    /// Stop developing frames for a drag; the target then develops in full.
+    pub(crate) fn end_drag(&mut self) {
+        if self.dragging.take().is_some() {
+            self.coordinator.cancel_playback();
+        }
+    }
+    /// Show a frame developed for the drag if the pointer reached it later
+    /// than the frame shown. Returns false for events of no drag.
+    fn on_drag_frame(&mut self, event: &PlaybackEvent) -> bool {
+        let Some(dragging) = &mut self.dragging else {
+            return false;
+        };
+        match event {
+            PlaybackEvent::Ready(image) if image.revision == dragging.revision => {
+                let reached = dragging.reached.get(&image.frame).copied().unwrap_or(0);
+                if reached <= dragging.shown {
+                    return true;
+                }
+                dragging.shown = reached;
+                dragging.reached.retain(|_, r| *r > reached);
+                if let Some(f) = self.queue.frame(image.frame) {
+                    let target = vkraw_app::viewer::ViewTarget {
+                        frame: image.frame,
+                        name: f.name(),
+                        source: f.source.clone(),
+                    };
+                    let mut viewer = self.viewer.lock().unwrap();
+                    viewer.state.show_passing(image.clone(), target);
+                }
+                true
+            }
+            PlaybackEvent::Failed {
+                revision,
+                frame,
+                message,
+            } if *revision == dragging.revision => {
+                if dragging.target == Some(*frame) {
+                    self.info(Level::Warning, format!("Frame not developed: {message}"));
+                }
+                true
+            }
+            // A frame of an earlier drag or playback.
+            _ => true,
+        }
+    }
     /// Act on a J, K or L press or a time bar button.
     pub(crate) fn transport(&mut self, command: Transport, viewer: &mut ViewerShared) {
         match command {
@@ -47,6 +177,7 @@ impl VKrawApp {
         }
     }
     fn start_playback(&mut self, viewer: &mut ViewerShared, direction: Direction) {
+        self.end_drag();
         self.stop_playback(viewer);
         let (Some(sequence), Some(current)) = (
             viewer.sequence.clone(),
@@ -159,6 +290,9 @@ impl VKrawApp {
         }
     }
     pub(crate) fn on_playback(&mut self, event: PlaybackEvent) {
+        if self.on_drag_frame(&event) {
+            return;
+        }
         let Some(playing) = &mut self.playing else {
             return;
         };

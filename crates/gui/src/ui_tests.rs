@@ -2708,3 +2708,82 @@ fn playing_a_sequence_shows_its_frames_and_gaps_in_order_then_pauses() {
     let v = viewer(h.state());
     assert!(v.playing.is_none() && v.meter.is_none() && !v.blank);
 }
+
+#[test]
+fn dragging_the_time_bar_develops_in_the_playback_lane_then_in_full() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("sequence");
+    std::fs::create_dir(&root).unwrap();
+    for i in 1..=6 {
+        std::fs::write(
+            root.join(format!("take_{i}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    add(&mut h, vec![root]);
+    until(&mut h, "sequence import", |a| {
+        !a.scanning() && a.queue.len() == 6
+    });
+    let group = h.state().queue.sequences()[0].clone();
+    h.get_by_label(&group.label()).click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "first sequence preview", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.frame == group.members[0].id)
+    });
+    let full = viewer(h.state()).state.image().unwrap().processing_key;
+
+    // Press at the time bar's start and drag to its end, holding there.
+    let slider = h.get_by_label("Sequence frame").rect();
+    let (from, to) = (
+        egui::pos2(slider.left() + 2., slider.center().y),
+        egui::pos2(slider.right() - 2., slider.center().y),
+    );
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(from),
+        egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    h.step();
+    for t in [0.2, 0.4, 0.6, 0.8, 1.] {
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(from + (to - from) * t));
+        h.step();
+    }
+    let last = group.members[5].id;
+    until(&mut h, "the drag's last frame", |a| {
+        viewer(a).state.image().is_some_and(|i| i.frame == last)
+    });
+    assert!(h.state().is_dragging(), "the pointer is still down");
+    let dragged = viewer(h.state()).state.image().unwrap().processing_key;
+    assert_ne!(dragged, full, "a drag develops the cheap scrub preview");
+
+    // Releasing develops the frame it ended on in full.
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.step();
+    until(&mut h, "the full preview after the drag", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.frame == last && i.processing_key == full)
+    });
+    assert!(!h.state().is_dragging());
+}
