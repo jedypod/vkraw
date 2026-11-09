@@ -1140,7 +1140,16 @@ fn run_playback_frame(inner: &Inner, job: &LaneJob) -> Option<PlaybackEvent> {
         Err(e) => return Some(fail(format!("{e:#}"))),
     };
     let pool = shared.pool();
-    let result = scheduling::develop_preview(
+    // A window sharing the processing device draws the frame where it was
+    // developed: no readback, host pyramid or upload. A backend that cannot
+    // keep it (the CPU, a frame too large for a texture) reads it back.
+    let output = if crate::backend::gpu_shared() {
+        vkraw_core::backend::Output::Gpu
+    } else {
+        vkraw_core::backend::Output::Float
+    };
+    let result = scheduling::develop_preview_to(
+        output,
         source,
         &effective.develop,
         &effective.exr,
@@ -1148,13 +1157,11 @@ fn run_playback_frame(inner: &Inner, job: &LaneJob) -> Option<PlaybackEvent> {
         backend.compute.as_ref(),
         &shared,
         cancel,
-        None,
         |developed| {
             let view = pool.install(|| ViewImage::from_developed(developed))?;
             let bytes = view.bytes();
             Ok((view, bytes))
         },
-        |_| {},
     );
     match result {
         Ok(preview) => Some(PlaybackEvent::Ready(Arc::new(PreviewImage {
