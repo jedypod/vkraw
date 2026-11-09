@@ -897,8 +897,8 @@ mod tests {
         let mut worst = 0f32;
         for (i, f) in braw_rs::fixtures::FIXTURES.iter().enumerate() {
             let (sample, params, crop) = frame(&dir, f);
-            // Turned frames on some, to keep the run short.
-            let orientation = [Orientation::IDENTITY, Orientation(6), Orientation(3)][i % 3];
+            // Every orientation in turn, to keep the run short.
+            let orientation = Orientation(1 + (i % 8) as u8);
             let (planes, incomplete) = host(&sample, &params, crop);
             let expected = host_developed(&planes, crop, levels(&params), &color, orientation);
             drop(planes);
