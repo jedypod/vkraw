@@ -298,6 +298,8 @@ pub enum DevelopedPixels {
     Rgb(RgbImage<Linear>),
     /// Output RGB already rounded to EXR half precision on the device.
     RgbHalf(HalfRgbImage),
+    /// Output RGB kept on the GPU for the window ([`Output::Gpu`]).
+    Gpu(crate::backend::GpuImage),
     /// Mosaic samples in output orientation; `pattern` maps plane
     /// coordinates to colors.
     Cfa {
@@ -1063,6 +1065,7 @@ pub(crate) fn develop_reconstructed(
             match developed {
                 Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
                 Developed::Half(half) => DevelopedPixels::RgbHalf(half),
+                Developed::Gpu(image) => DevelopedPixels::Gpu(image),
             },
             demosaic_time,
             Duration::ZERO,
@@ -1842,6 +1845,7 @@ pub fn develop_deferred(
         pixels: match developed.developed {
             Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
             Developed::Half(half) => DevelopedPixels::RgbHalf(half),
+            Developed::Gpu(image) => DevelopedPixels::Gpu(image),
         },
         crop,
         applied_orientation,

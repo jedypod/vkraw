@@ -134,7 +134,8 @@ fn half_matches(
         .try_develop(algorithm, input, curve, &color, Output::Half)
         .unwrap()
         .unwrap()
-        .into_half();
+        .into_half()
+        .unwrap();
     let mut host =
         RgbImage::from_planes(std::array::from_fn(|c| actual.planes()[c].clone())).unwrap();
     color.apply(&mut host).unwrap();

@@ -231,7 +231,7 @@ fn auto(gpu: VulkanBackend) -> AutoBackend {
 fn rgb(developed: Developed) -> RgbImage<Linear> {
     match developed {
         Developed::Rgb(rgb) => rgb,
-        Developed::Half(_) => panic!("float output"),
+        Developed::Half(_) | Developed::Gpu(_) => panic!("float output"),
     }
 }
 /// A whole frame that runs out of device memory is replanned as device
@@ -1227,7 +1227,8 @@ fn half_tiles_match_the_whole_frame_device_readback() {
             .try_develop(algorithm, &input, &LOG, &color, Output::Half)
             .unwrap()
             .unwrap()
-            .into_half();
+            .into_half()
+            .unwrap();
         let tile = auto
             .working_bytes(Size::new(160, 120).unwrap(), algorithm)
             .unwrap();
@@ -1242,7 +1243,8 @@ fn half_tiles_match_the_whole_frame_device_readback() {
             .try_develop(algorithm, &input, &LOG, &color, Output::Half)
             .unwrap()
             .unwrap()
-            .into_half();
+            .into_half()
+            .unwrap();
         assert_eq!(auto.name(), "gpu");
         // Seams may move f32 samples within tile tolerance (3e-4 for MLRI,
         // below two binary16 steps), so compare in sign-aware steps.
@@ -1340,7 +1342,8 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
                     .try_develop(algorithm, &input, curve, &color, Output::Half)
                     .unwrap()
                     .unwrap()
-                    .into_half();
+                    .into_half()
+                    .unwrap();
                 let mut rgb = gpu
                     .try_demosaic_with_transfer(algorithm, &input, curve, &mut Default::default())
                     .unwrap()
@@ -2633,4 +2636,158 @@ fn backends_share_a_window_device() {
             assert_eq!(a.data(), b.data());
         }
     }
+}
+/// Every level of `image`, read back as f32 RGBA rows.
+fn read_levels(gpu: &VulkanBackend, image: &ResidentImage) -> Vec<(u32, u32, Vec<[f32; 4]>)> {
+    image
+        .levels
+        .iter()
+        .map(|texture| {
+            let size = texture.size();
+            let row = (size.width * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(row * size.height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row),
+                        rows_per_image: None,
+                    },
+                },
+                size,
+            );
+            gpu.queue.submit([encoder.finish()]);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            gpu.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let bytes = buffer.slice(..).get_mapped_range();
+            let texels = (0..size.height as usize)
+                .flat_map(|y| {
+                    let start = y * row as usize;
+                    bytes[start..start + size.width as usize * 8]
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|t| {
+                            std::array::from_fn(|c| {
+                                half::f16::from_le_bytes([t[2 * c], t[2 * c + 1]]).to_f32()
+                            })
+                        })
+                        .collect::<Vec<[f32; 4]>>()
+                })
+                .collect();
+            (size.width, size.height, texels)
+        })
+        .collect()
+}
+/// A develop kept on the GPU holds the f32 develop's samples, rounded to
+/// half, with the host pyramid's level sizes and means.
+#[test]
+fn a_develop_kept_on_the_gpu_matches_the_host_readback() {
+    let Some(gpu) = test_gpu() else { return };
+    let size = Size::new(241, 133).unwrap();
+    let input = CfaImage::new(
+        Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 46. + 0.02),
+        BayerPattern::Grbg,
+    )
+    .unwrap();
+    let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+    let develop = |output| {
+        gpu.try_develop(&DWI, &input, &LOG, &color, output)
+            .unwrap()
+            .unwrap()
+    };
+    let Developed::Rgb(host) = develop(Output::Float) else {
+        panic!("f32 output")
+    };
+    let Developed::Gpu(kept) = develop(Output::Gpu) else {
+        panic!("kept on the GPU")
+    };
+    assert_eq!(kept.size, size);
+    let image = kept.image.downcast_ref::<ResidentImage>().unwrap();
+    assert_eq!(kept.bytes, resident_bytes(size));
+    let levels = read_levels(&gpu, image);
+    let sizes: Vec<_> = levels.iter().map(|(w, h, _)| (*w, *h)).collect();
+    assert_eq!(sizes[..3], [(241, 133), (121, 67), (61, 34)]);
+    assert_eq!(sizes.last(), Some(&(1, 1)));
+    let (_, _, level0) = &levels[0];
+    for (i, texel) in level0.iter().enumerate() {
+        for (c, plane) in host.planes().iter().enumerate() {
+            let expected = half::f16::from_f32(plane.data()[i]).to_f32();
+            assert!(
+                (texel[c] - expected).abs() <= expected.abs() * 1e-3,
+                "{i} {c}"
+            );
+        }
+        assert_eq!(texel[3], 1.);
+    }
+    // Level 1 is the mean of each 2x2 block of level 0 (one column at the
+    // odd right edge).
+    let (w1, _, level1) = &levels[1];
+    let at = |x: usize, y: usize| level0[y * 241 + x];
+    let mean = (at(240, 0)[0] + at(240, 1)[0]) / 2.;
+    assert!((level1[120][0] - mean).abs() <= mean * 2e-3);
+    let mean = (at(0, 0)[1] + at(1, 0)[1] + at(0, 1)[1] + at(1, 1)[1]) / 4.;
+    assert!((level1[0][1] - mean).abs() <= mean * 2e-3);
+    assert_eq!(*w1, 121);
+}
+/// Packing turns the planes to the output orientation, marks nonfinite
+/// samples and every coarser sample over them, and clamps to binary16.
+#[test]
+fn a_kept_frame_is_turned_marked_and_clamped() {
+    let Some(gpu) = test_gpu() else { return };
+    let size = Size::new(3, 2).unwrap();
+    // Stored rows: 0 1 2 / 3 4 5, red only; sample 4 is NaN, 5 too large.
+    let red = [0., 1., 2., 3., f32::NAN, 1e6];
+    let zeros = [0f32; 6];
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+    let plane = |data: &[f32]| {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (data.len() * 4) as u64,
+            usage,
+            mapped_at_creation: false,
+        });
+        gpu.queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(data));
+        buffer
+    };
+    let planes = [plane(&red), plane(&zeros), plane(&zeros)];
+    let image = {
+        let guard = gpu.lock_state("test");
+        let state: &State = &guard;
+        state.borrow_mut().open_test_frame();
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let image = gpu
+            .dispatch_present(state, &mut encoder, planes.each_ref(), size, Orientation(6))
+            .unwrap();
+        gpu.queue.submit([encoder.finish()]);
+        image
+    };
+    let levels = read_levels(&gpu, &image);
+    // Orientation 6 turns 3x2 into 2x3: output (x, y) shows stored
+    // (y, h - 1 - x).
+    let (w, h, level0) = &levels[0];
+    assert_eq!((*w, *h), (2, 3));
+    let red_at = |x: usize, y: usize| level0[y * 2 + x];
+    assert_eq!(red_at(0, 0)[0], 3.);
+    assert_eq!(red_at(1, 0)[0], 0.);
+    assert_eq!(red_at(0, 1), [0.; 4], "NaN is marked");
+    assert_eq!(red_at(1, 1)[0], 1.);
+    assert_eq!(red_at(0, 2)[0], 65504., "clamped to binary16");
+    assert_eq!(red_at(1, 2)[0], 2.);
+    let (_, _, level1) = &levels[1];
+    assert_eq!(level1[0], [0.; 4], "a block over a NaN is marked");
+    assert_eq!(levels.len(), 3);
 }

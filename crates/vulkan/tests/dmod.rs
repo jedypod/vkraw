@@ -101,7 +101,8 @@ fn dmod_device_parity_settings_post_filter_tiling_and_half_output() {
                             .try_develop(algorithm, &input, curve, &color, Output::Half)
                             .unwrap()
                             .unwrap()
-                            .into_half();
+                            .into_half()
+                            .unwrap();
                         let mut host =
                             vkraw_core::image::RgbImage::from_planes(std::array::from_fn(|c| {
                                 actual.planes()[c].clone()

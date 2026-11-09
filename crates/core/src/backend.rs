@@ -381,14 +381,37 @@ pub enum Developed {
     Rgb(RgbImage<Linear>),
     /// Already rounded to EXR binary16.
     Half(crate::image::HalfRgbImage),
+    /// Kept on the GPU ([`Output::Gpu`]).
+    Gpu(GpuImage),
 }
 impl Developed {
-    /// Binary16 samples, rounding f32 output as the EXR writer would.
-    pub fn into_half(self) -> crate::image::HalfRgbImage {
+    /// Binary16 samples, rounding f32 output as the EXR writer would; an
+    /// error for a frame kept on the GPU.
+    pub fn into_half(self) -> Result<crate::image::HalfRgbImage> {
         match self {
-            Self::Rgb(rgb) => crate::image::HalfRgbImage::from_rgb(&rgb),
-            Self::Half(half) => half,
+            Self::Rgb(rgb) => Ok(crate::image::HalfRgbImage::from_rgb(&rgb)),
+            Self::Half(half) => Ok(half),
+            Self::Gpu(_) => anyhow::bail!("a frame kept on the GPU has no host samples"),
         }
+    }
+}
+/// A developed frame a backend kept on its GPU ([`Output::Gpu`]) for a
+/// window drawing with the same device. Core does not look inside: the
+/// backend that made it and the window know its type.
+#[derive(Clone)]
+pub struct GpuImage {
+    /// The frame's size, in output orientation.
+    pub size: Size,
+    /// Device bytes it holds.
+    pub bytes: usize,
+    pub image: Arc<dyn std::any::Any + Send + Sync>,
+}
+impl std::fmt::Debug for GpuImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GpuImage")
+            .field("size", &self.size)
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
     }
 }
 
@@ -491,6 +514,11 @@ pub enum Output {
     Float,
     /// RGB rounded to EXR binary16 on the host.
     Half,
+    /// RGB kept on the GPU as a [`GpuImage`], for a window drawing with the
+    /// backend's device. A backend that cannot keep a frame there (the
+    /// host, a tiled develop, a frame beyond its texture size) returns
+    /// [`Developed::Rgb`] instead.
+    Gpu,
 }
 impl From<crate::encoding::ExrSampleType> for Output {
     fn from(sample_type: crate::encoding::ExrSampleType) -> Self {

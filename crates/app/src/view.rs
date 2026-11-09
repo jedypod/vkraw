@@ -117,6 +117,9 @@ impl ViewImage {
                 });
                 (image.size(), None, None)
             }
+            DevelopedPixels::Gpu(_) => {
+                anyhow::bail!("the viewer cannot show a frame kept on the GPU yet")
+            }
             DevelopedPixels::Cfa {
                 plane,
                 pattern,

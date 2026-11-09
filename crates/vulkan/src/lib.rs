@@ -12,6 +12,7 @@ mod memory;
 mod mlri;
 mod output;
 mod postfilter;
+mod present;
 mod profile;
 mod prores_raw;
 mod readback;
@@ -24,6 +25,7 @@ mod transfer;
 use anyhow::{Context, Result, ensure};
 pub use auto::AutoBackend;
 pub use output::SampleRangeError;
+pub use present::{ResidentImage, resident_bytes};
 pub use profile::{BenchmarkProfile, LeaseMark, LockStat, StageTiming};
 use rayon::prelude::*;
 use std::{
@@ -80,25 +82,48 @@ pub(crate) enum Epilogue<'a> {
         color: &'a PixelColor,
         half: bool,
         unfused: bool,
+        /// Keep the coloured f32 planes on the GPU as a [`ResidentImage`]
+        /// ([`Output::Gpu`]) instead of reading them back, when it fits.
+        keep: bool,
     },
 }
-/// A frame's demosaiced samples, copied out of its readback buffer.
+/// A frame's demosaiced samples, copied out of its readback buffer, or kept
+/// on the GPU.
 pub(crate) enum Readout {
     Rgb(RgbImage<Interpolation>),
     Half(HalfRgbImage),
+    Resident(ResidentImage),
 }
 impl Readout {
     fn rgb(self) -> RgbImage<Interpolation> {
         match self {
             Self::Rgb(rgb) => rgb,
-            Self::Half(_) => unreachable!("f32 readback requested"),
+            Self::Half(_) | Self::Resident(_) => unreachable!("f32 readback requested"),
         }
+    }
+    /// The develop's result, colour applied.
+    fn developed(self) -> Result<Developed> {
+        Ok(match self {
+            Self::Half(half) => Developed::Half(half),
+            Self::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
+            Self::Resident(image) => Developed::Gpu(vkraw_core::backend::GpuImage {
+                size: image.size(),
+                bytes: image.bytes(),
+                image: Arc::new(image),
+            }),
+        })
     }
 }
 pub(crate) type Mapped = Receiver<Result<(), wgpu::BufferAsyncError>>;
-/// A frame's download, submitted with its device work. [`Readback::finish`]
-/// waits for it and copies it out without holding the device lock.
-pub(crate) struct Readback {
+/// A frame's result, submitted with its device work: a download, which
+/// [`Readback::finish`] waits for and copies out without holding the device
+/// lock, or the frame kept on the GPU, ready as soon as it is submitted
+/// (the queue runs a later use after it).
+pub(crate) enum Readback {
+    Download(Download),
+    Resident(ResidentImage),
+}
+pub(crate) struct Download {
     buffer: wgpu::Buffer,
     download: u64,
     submission: wgpu::SubmissionIndex,
@@ -282,6 +307,7 @@ pub struct VulkanBackend {
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
+    present: OnceLock<present::Pipelines>,
     lateral_ca: OnceLock<lateral_ca::Pipelines>,
     lateral_ca_mosaic: OnceLock<lateral_ca::MosaicPipelines>,
     patch: OnceLock<resident::Pipelines>,
@@ -374,6 +400,7 @@ impl VulkanBackend {
             mlri: OnceLock::new(),
             residual: OnceLock::new(),
             output: OnceLock::new(),
+            present: OnceLock::new(),
             lateral_ca: OnceLock::new(),
             lateral_ca_mosaic: OnceLock::new(),
             patch: OnceLock::new(),
@@ -1077,11 +1104,28 @@ impl VulkanBackend {
                 self.dispatch_transfer(state, &mut encoder, plane, parameters, size, true);
             }
         }
+        // A frame kept on the GPU is coloured in place, then packed into its
+        // textures; nothing is read back and nothing waits for the device.
+        if let Epilogue::Color {
+            color,
+            half: false,
+            unfused,
+            keep: true,
+        } = tail.epilogue
+            && self.fits_texture(tail.orientation.output_size(size))
+        {
+            self.dispatch_color(state, &mut encoder, planes, size, color, unfused)?;
+            let image =
+                self.dispatch_present(state, &mut encoder, planes, size, tail.orientation)?;
+            self.queue.submit([encoder.finish()]);
+            return Ok(Readback::Resident(image));
+        }
         let packed = match tail.epilogue {
             Epilogue::Color {
                 color,
                 half: true,
                 unfused,
+                ..
             } => Some(self.dispatch_half(
                 state,
                 &mut encoder,
@@ -1095,6 +1139,7 @@ impl VulkanBackend {
                 color,
                 half: false,
                 unfused,
+                ..
             } => {
                 self.dispatch_color(state, &mut encoder, planes, size, color, unfused)?;
                 None
@@ -1164,7 +1209,7 @@ impl VulkanBackend {
             .map_async(wgpu::MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-        Ok(Readback {
+        Ok(Readback::Download(Download {
             buffer: readback.clone(),
             download,
             submission,
@@ -1174,7 +1219,12 @@ impl VulkanBackend {
             output: tail.orientation.output_size(size),
             bytes,
             mapping,
-        })
+        }))
+    }
+    /// Whether a frame of `size` (output orientation) fits one texture of
+    /// this device, so it can be kept on the GPU.
+    fn fits_texture(&self, size: Size) -> bool {
+        size.width.max(size.height) <= self.limits.max_texture_dimension_2d as usize
     }
 }
 impl VulkanBackend {
@@ -1213,6 +1263,7 @@ impl VulkanBackend {
             color,
             half,
             unfused: false,
+            keep: output == Output::Gpu,
         };
         let mosaic = mosaic
             .map(|mosaic| lateral_ca::MosaicWarp::new(mosaic, input))
@@ -1223,10 +1274,8 @@ impl VulkanBackend {
             resident,
         };
         Ok(Some(
-            match self.execute(algorithm, input, program, epilogue, extras, route)? {
-                Readout::Half(half) => Developed::Half(half),
-                Readout::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
-            },
+            self.execute(algorithm, input, program, epilogue, extras, route)?
+                .developed()?,
         ))
     }
 }
@@ -1235,7 +1284,11 @@ impl Readback {
     /// Needs no device lock: the buffer belongs to this frame's lease,
     /// which no other execution records into.
     fn finish(self, backend: &VulkanBackend, frame: &mut profile::Frame) -> Result<Readout> {
-        let Self {
+        let download = match self {
+            Self::Download(download) => download,
+            Self::Resident(image) => return Ok(Readout::Resident(image)),
+        };
+        let Download {
             buffer: readback,
             download,
             submission,
@@ -1245,7 +1298,7 @@ impl Readback {
             output,
             bytes,
             mapping,
-        } = self;
+        } = download;
         backend.device.poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
             timeout: Some(Duration::from_secs(60)),

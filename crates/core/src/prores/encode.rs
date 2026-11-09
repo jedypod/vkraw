@@ -245,6 +245,7 @@ fn convert(
             )
         }
         DevelopedPixels::Cfa { .. } => bail!("ProRes movies need demosaiced RGB, not CFA samples"),
+        DevelopedPixels::Gpu(_) => bail!("a movie frame was kept on the GPU"),
     };
     let (w, h) = (crop.width, crop.height);
     let (is444, bits) = (profile.is444(), profile.bits());

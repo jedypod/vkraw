@@ -1201,6 +1201,7 @@ fn develop_frame(
     highlights: Prepared,
     keep: Option<Keep>,
     resources: &planning::ProcessingResources,
+    output: Output,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
@@ -1238,14 +1239,7 @@ fn develop_frame(
             let reconstructed =
                 develop::reconstruct_highlights(&mut frame, options, &limited, highlights)?;
             ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
-            develop::develop_reconstructed(
-                frame,
-                options,
-                &limited,
-                resources.settings.sample_type.into(),
-                reconstructed,
-                None,
-            )
+            develop::develop_reconstructed(frame, options, &limited, output, reconstructed, None)
         }
         (
             raw::Decoded::Cfa(frame),
@@ -1260,18 +1254,15 @@ fn develop_frame(
             options,
             &limited,
             budget,
-            resources.settings.sample_type.into(),
+            output,
             cancel,
         ),
         (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
             develop::develop_rgb_prepared(frame, options, &limited, highlights)
         }
-        (raw::Decoded::Deferred(frame), Prepared::Deferred) => develop::develop_deferred(
-            frame,
-            options,
-            &limited,
-            resources.settings.sample_type.into(),
-        ),
+        (raw::Decoded::Deferred(frame), Prepared::Deferred) => {
+            develop::develop_deferred(frame, options, &limited, output)
+        }
         _ => unreachable!("highlights prepared for the decoded layout"),
     });
     budget.retain_cache(backend.cached_workspace_bytes(), || {
@@ -1466,6 +1457,9 @@ fn encode_frame(
             &frame.metadata,
             frame.output_gamut.as_ref(),
         ),
+        develop::DevelopedPixels::Gpu(_) => {
+            anyhow::bail!("an exported frame was kept on the GPU")
+        }
         develop::DevelopedPixels::Cfa {
             plane,
             pattern,
@@ -1502,6 +1496,7 @@ pub fn develop_preview<T>(
 ) -> Result<Preview<T>> {
     develop_at(
         Priority::Preview,
+        Output::Float,
         input,
         options,
         settings,
@@ -1512,6 +1507,35 @@ pub fn develop_preview<T>(
         cache,
         keep,
         on_stage,
+    )
+}
+/// [`develop_preview`] asking the backend for `output`: [`Output::Gpu`]
+/// keeps a frame the GPU develops there for a window sharing its device.
+#[allow(clippy::too_many_arguments)]
+pub fn develop_preview_to<T>(
+    output: Output,
+    input: &FrameSource,
+    options: &DevelopOptions,
+    settings: &ExrSettings,
+    schedule: &ScheduleOptions,
+    backend: &dyn ComputeBackend,
+    shared: &SharedResources,
+    cancel: &Arc<AtomicBool>,
+    keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
+) -> Result<Preview<T>> {
+    develop_at(
+        Priority::Preview,
+        output,
+        input,
+        options,
+        settings,
+        schedule,
+        backend,
+        shared,
+        cancel,
+        None,
+        keep,
+        |_| {},
     )
 }
 /// [`develop_preview`] for a neighbour nobody asked for yet, from its cached
@@ -1531,6 +1555,7 @@ pub fn prefetch_develop<T>(
 ) -> Result<Preview<T>> {
     develop_at(
         Priority::Prefetch,
+        Output::Float,
         input,
         options,
         settings,
@@ -1549,6 +1574,7 @@ pub fn prefetch_develop<T>(
 #[allow(clippy::too_many_arguments)]
 fn develop_at<T>(
     priority: Priority,
+    output: Output,
     input: &FrameSource,
     options: &DevelopOptions,
     settings: &ExrSettings,
@@ -1613,6 +1639,7 @@ fn develop_at<T>(
             highlights,
             keep_frames,
             &resources,
+            output,
             options,
             backend,
             shared,
@@ -1960,6 +1987,7 @@ fn run_with_events_and_probe<O: Send>(
                             highlights,
                             None,
                             &resources,
+                            resources.settings.sample_type.into(),
                             options,
                             backend,
                             shared,

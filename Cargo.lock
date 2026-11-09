@@ -4297,6 +4297,7 @@ dependencies = [
  "anyhow",
  "braw_rs",
  "bytemuck",
+ "half",
  "nvml-wrapper",
  "pollster",
  "proresraw_rs",

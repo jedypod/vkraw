@@ -598,10 +598,11 @@ impl<'a> MemoryLimitedBackend<'a> {
                         match render(tile)? {
                             Developed::Rgb(rgb) => Ok(rgb),
                             Developed::Half(_) => anyhow::bail!("f32 tile returned half samples"),
+                            Developed::Gpu(_) => anyhow::bail!("f32 tile stayed on the GPU"),
                         }
                     })?),
                     TileOutput::Half => Developed::Half(
-                        layout.render_half(input, |tile| Ok(render(tile)?.into_half()))?,
+                        layout.render_half(input, |tile| render(tile)?.into_half())?,
                     ),
                 })
             },

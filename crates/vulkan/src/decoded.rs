@@ -141,9 +141,8 @@ impl VulkanBackend {
         ) -> Result<Recorded>,
         route: &mut Route,
     ) -> Result<GpuDeveloped> {
-        use crate::{Epilogue, Readout, Tail};
+        use crate::{Epilogue, Tail};
         use std::time::Instant;
-        use vkraw_core::{backend::Developed, image::RgbImage};
         let half = develop.half(size, &self.limits);
         let lateral = develop
             .correction
@@ -203,6 +202,7 @@ impl VulkanBackend {
                     color: develop.color,
                     half,
                     unfused: true,
+                    keep: develop.output == Output::Gpu,
                 },
             };
             let planes = planes.map(|i| &buffers[i]);
@@ -262,10 +262,7 @@ impl VulkanBackend {
         }
         self.finish_profile(state, counts, frame);
         drop(guard);
-        let developed = match output? {
-            Readout::Half(half) => Developed::Half(half),
-            Readout::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
-        };
+        let developed = output?.developed()?;
         Ok(GpuDeveloped {
             developed,
             skipped_tiles,

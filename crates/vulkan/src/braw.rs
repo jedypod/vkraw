@@ -942,6 +942,7 @@ mod tests {
                             }
                         }
                     }
+                    Developed::Gpu(_) => unreachable!("host output requested"),
                     Developed::Half(half) => {
                         assert_eq!(output, Output::Half);
                         let expected = HalfRgbImage::from_rgb(&expected);
