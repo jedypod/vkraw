@@ -22,6 +22,7 @@ mod shader;
 mod sparse;
 mod staging;
 mod transfer;
+mod video;
 use anyhow::{Context, Result, ensure};
 pub use auto::AutoBackend;
 pub use output::SampleRangeError;
@@ -40,7 +41,9 @@ use std::{
 use vkraw_core::{
     backend::{ComputeBackend, DemosaicAlgorithm, Developed, DeviceKernel, Output, Route},
     color::processing::PixelColor,
-    image::{CfaImage, HalfRgbImage, Interpolation, Linear, Orientation, Plane, RgbImage, Size},
+    image::{
+        CfaImage, HalfRgbImage, Interpolation, Linear, Orientation, Plane, Rect, RgbImage, Size,
+    },
     lateral_ca::mosaic::MosaicCorrection,
     tiling::FRAME_BUFFER_BYTES_PER_PIXEL,
 };
@@ -86,6 +89,14 @@ pub(crate) enum Epilogue<'a> {
         /// ([`Output::Gpu`]) instead of reading them back, when it fits.
         keep: bool,
     },
+    /// The colour, then the movie conversion of `crop` of the frame turned
+    /// to the tail's orientation ([`video`]), read back as Y'CbCr codes.
+    Video {
+        color: &'a PixelColor,
+        unfused: bool,
+        target: &'a vkraw_core::prores::encode::VideoTarget,
+        crop: vkraw_core::image::Rect,
+    },
 }
 /// A frame's demosaiced samples, copied out of its readback buffer, or kept
 /// on the GPU.
@@ -93,18 +104,22 @@ pub(crate) enum Readout {
     Rgb(RgbImage<Interpolation>),
     Half(HalfRgbImage),
     Resident(ResidentImage),
+    Video(vkraw_core::prores::encode::VideoPlanes),
 }
 impl Readout {
     fn rgb(self) -> RgbImage<Interpolation> {
         match self {
             Self::Rgb(rgb) => rgb,
-            Self::Half(_) | Self::Resident(_) => unreachable!("f32 readback requested"),
+            Self::Half(_) | Self::Resident(_) | Self::Video(_) => {
+                unreachable!("f32 readback requested")
+            }
         }
     }
     /// The develop's result, colour applied.
     fn developed(self) -> Result<Developed> {
         Ok(match self {
             Self::Half(half) => Developed::Half(half),
+            Self::Video(planes) => Developed::Video(planes),
             Self::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
             Self::Resident(image) => Developed::Gpu(vkraw_core::backend::GpuImage {
                 size: image.size(),
@@ -130,6 +145,8 @@ pub(crate) struct Download {
     mapped: Mapped,
     /// Packed binary16 planes after a flag word, rather than three f32 planes.
     packed: bool,
+    /// Y'CbCr codes laid out so, rather than RGB.
+    video: Option<video::Layout>,
     size: Size,
     /// The size of the output, in its orientation.
     output: Size,
@@ -307,6 +324,7 @@ pub struct VulkanBackend {
     mlri: OnceLock<mlri::MlriPipelines>,
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
+    video: OnceLock<video::Pipelines>,
     present: OnceLock<present::Pipelines>,
     /// Device bytes of the frames this backend kept on the GPU and that are
     /// still alive ([`ResidentImage`] releases its share when dropped).
@@ -409,6 +427,7 @@ impl VulkanBackend {
             mlri: OnceLock::new(),
             residual: OnceLock::new(),
             output: OnceLock::new(),
+            video: OnceLock::new(),
             present: OnceLock::new(),
             resident: Arc::default(),
             lateral_ca: OnceLock::new(),
@@ -857,6 +876,12 @@ impl VulkanBackend {
                 None => Some(bytes),
             })
             .and_then(|bytes| bytes.checked_add(resident::patch_bytes(resident, size.pixels())))
+            .and_then(|bytes| match epilogue {
+                Epilogue::Video { target, crop, .. } => {
+                    bytes.checked_add(usize::try_from(video::extra_bytes(target, crop)).ok()?)
+                }
+                _ => Some(bytes),
+            })
             .context("GPU workspace overflow")?;
         let lease = self.open_lease(state, DEMOSAIC, required as u64)?;
         frame.profile.processed_pixels = size.pixels();
@@ -1200,10 +1225,30 @@ impl VulkanBackend {
                 self.dispatch_color(state, &mut encoder, planes, size, color, unfused)?;
                 None
             }
-            Epilogue::None => None,
+            Epilogue::Video { .. } | Epilogue::None => None,
+        };
+        let video = match tail.epilogue {
+            Epilogue::Video {
+                color,
+                unfused,
+                target,
+                crop,
+            } => Some(self.dispatch_video(
+                state,
+                &mut encoder,
+                planes,
+                size,
+                color,
+                tail.orientation,
+                unfused,
+                target,
+                crop,
+            )?),
+            _ => None,
         };
         // F32 output in another orientation reads back the turned planes.
         let turned = match (&packed, tail.orientation) {
+            _ if video.is_some() => None,
             (None, orientation) if orientation != Orientation::IDENTITY => {
                 Some(self.dispatch_orient(state, &mut encoder, planes, size, orientation)?)
             }
@@ -1214,10 +1259,13 @@ impl VulkanBackend {
         } else {
             bytes
         };
-        // Half output downloads its packed planes instead of three f32 planes.
-        let download = packed
-            .as_ref()
-            .map_or(bytes * 3, |_| output::packed_bytes(size));
+        // Half output downloads its packed planes instead of three f32 planes,
+        // video output its codes.
+        let download = match (&packed, &video) {
+            (_, Some((_, layout))) => layout.bytes(),
+            (Some(_), None) => output::packed_bytes(size),
+            (None, None) => bytes * 3,
+        };
         let allocation = Instant::now();
         let readback = &self.workspace_buffer(
             state,
@@ -1231,7 +1279,9 @@ impl VulkanBackend {
             frame.stamp(&mut encoder, 1);
             frame.stamp(&mut encoder, 2);
         });
-        if let Some(packed) = &packed {
+        if let Some((codes, _)) = &video {
+            encoder.copy_buffer_to_buffer(codes, 0, readback, 0, download);
+        } else if let Some(packed) = &packed {
             encoder.copy_buffer_to_buffer(packed, 0, readback, 0, download);
         } else if let Some(turned) = &turned {
             // Past the flags word, which the turn leaves unused.
@@ -1271,6 +1321,7 @@ impl VulkanBackend {
             submission,
             mapped: rx,
             packed: packed.is_some(),
+            video: video.map(|(_, layout)| layout),
             size,
             output: tail.orientation.output_size(size),
             bytes,
@@ -1320,11 +1371,28 @@ impl VulkanBackend {
         let program = curve
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
-        let epilogue = Epilogue::Color {
-            color,
-            half,
-            unfused: false,
-            keep: output == Output::Gpu,
+        let scale = algorithm.descriptor().downsample;
+        let produced = Size::new(
+            input.size().width.div_ceil(scale),
+            input.size().height.div_ceil(scale),
+        )?;
+        let epilogue = match &output {
+            Output::Video(vkraw_core::backend::VideoOutput { target, crop })
+                if video::fits(target, crop.unwrap_or(Rect::full(produced)), limits) =>
+            {
+                Epilogue::Video {
+                    color,
+                    unfused: false,
+                    target,
+                    crop: crop.unwrap_or(Rect::full(produced)),
+                }
+            }
+            _ => Epilogue::Color {
+                color,
+                half,
+                unfused: false,
+                keep: output == Output::Gpu,
+            },
         };
         let mosaic = mosaic
             .map(|mosaic| lateral_ca::MosaicWarp::new(mosaic, input))
@@ -1355,6 +1423,7 @@ impl Readback {
             submission,
             mapped: rx,
             packed,
+            video,
             size,
             output,
             bytes,
@@ -1377,6 +1446,16 @@ impl Readback {
         }
         let copying = Instant::now();
         let mapped = readback.slice(..download).get_mapped_range();
+        if let Some(layout) = video {
+            let (flags, planes) = layout.copy_out(&mapped);
+            drop(mapped);
+            readback.unmap();
+            frame.profile.host_copy_ms = copying.elapsed().as_secs_f64() * 1000.;
+            if flags & video::NONFINITE != 0 {
+                return Err(FrameError("processing produced nonfinite RGB".into()).into());
+            }
+            return Ok(Readout::Video(planes));
+        }
         if packed {
             let flags = u32::from_le_bytes(mapped[..4].try_into().unwrap());
             let words = output::words(size) as usize;
