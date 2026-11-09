@@ -1,4 +1,4 @@
-//! Vulkan DMOD (Bayer and X-Trans), DWI/GDWI, RI and MLRI, the post-filter, lateral CA correction and Blackmagic RAW decode. Transfer definitions live in core; Vulkan executes them in-place.
+//! Vulkan DMOD (Bayer and X-Trans), MHC, DWI/GDWI, RI and MLRI, the post-filter, lateral CA correction and Blackmagic RAW decode. Transfer definitions live in core; Vulkan executes them in-place.
 mod arena;
 mod auto;
 mod axial_ca;
@@ -946,6 +946,8 @@ impl VulkanBackend {
                         .get_or_init(|| shader::BasicPipelines::new(&self.device, &self.layout));
                     if kernel(algorithm) == Some(DeviceKernel::Dwi) {
                         &basic.dwi
+                    } else if kernel(algorithm) == Some(DeviceKernel::Mhc) {
+                        &basic.mhc
                     } else if kernel(algorithm) == Some(DeviceKernel::Half) {
                         &basic.half
                     } else {

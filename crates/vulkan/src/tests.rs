@@ -2,7 +2,7 @@ use super::*;
 use crate::auto::fallback_working_bytes;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use vkraw_core::{
-    algorithms::{DWI, GDWI, MLRI, RI},
+    algorithms::{DWI, GDWI, MHC, MLRI, RI},
     develop::DevelopOptions,
     encoding::ExrSettings,
     image::{BayerPattern, CfaKind},
@@ -24,10 +24,11 @@ fn per_algorithm_estimates_are_pinned() {
     let sizes = [(1, 1), (241, 233), (6064, 4042)];
     type Bytes = [(usize, usize, usize); 3];
     #[rustfmt::skip]
-    let expected: [(&str, usize, Bytes); 5] = [
+    let expected: [(&str, usize, Bytes); 6] = [
         ("dmod", 9, [(28, 328, 344), (1572284, 2246408, 3144856), (686299264, 980427808, 1372598816)]),
         ("dwi", 6, [(24, 328, 344), (1347672, 2246408, 3144856), (588256512, 980427808, 1372598816)]),
         ("gdwi", 7, [(24, 328, 344), (1347672, 2246408, 3144856), (588256512, 980427808, 1372598816)]),
+        ("mhc", 2, [(16, 328, 344), (898448, 2246408, 3144856), (392171008, 980427808, 1372598816)]),
         ("mlri", 27, [(240, 2464, 2480), (13476720, 8088352, 8986800), (5882565120, 3529541392, 3921712400)]),
         ("ri", 28, [(240, 8600, 8616), (13476720, 7645272, 8543720), (5882565120, 3333462032, 3725633040)]),
     ];
@@ -152,6 +153,34 @@ fn half_size_demosaic_matches_the_host() {
                 for (&a, &b) in a.data().iter().zip(b.data()) {
                     assert!(
                         (a - b).abs() <= 1e-6 * b.abs().max(1.),
+                        "{pattern:?} {w}x{h}: {a} {b}"
+                    );
+                }
+            }
+        }
+    }
+}
+/// MHC on the device is the host's fixed 5x5 stencil for every Bayer phase,
+/// including sizes narrower than the stencil, where every tap reflects.
+#[test]
+fn mhc_demosaic_matches_the_host_for_every_pattern() {
+    let Some(gpu) = test_gpu() else { return };
+    assert!(gpu.supports(&MHC));
+    for pattern in BayerPattern::ALL {
+        for (w, h) in [(2, 2), (3, 5), (9, 7), (16, 10), (33, 20), (40, 47)] {
+            let size = Size::new(w, h).unwrap();
+            let input = CfaImage::<Interpolation>::new(
+                Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
+                pattern,
+            )
+            .unwrap();
+            let expected = MHC.run_cpu(&input).unwrap();
+            let actual = gpu.demosaic(&MHC, &input).unwrap();
+            assert_eq!(actual.size(), size);
+            for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                for (&a, &b) in a.data().iter().zip(b.data()) {
+                    assert!(
+                        (a - b).abs() <= 1e-5 * b.abs().max(1.),
                         "{pattern:?} {w}x{h}: {a} {b}"
                     );
                 }
@@ -489,7 +518,7 @@ fn all_algorithms_admit_large_frames_with_tiling_and_cpu_fallback_under_4gib() {
         ..Default::default()
     };
     let limit = vkraw_core::memory::FALLBACK_BYTES;
-    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
         for fallback in [false, true] {
             let backend = ResidualAdmission { fallback };
             // Demosaic/tiling admission only: RHI's size-only graph
@@ -535,7 +564,7 @@ fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
         }
     };
     let mut auto = AutoBackend::with_gpu(Some(gpu));
-    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
         if !auto.gpu.as_ref().unwrap().supports(algorithm) {
             assert!(
                 std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
@@ -1222,7 +1251,7 @@ fn half_tiles_match_the_whole_frame_device_readback() {
         BayerPattern::Grbg,
     )
     .unwrap();
-    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
         let whole = gpu
             .try_develop(algorithm, &input, &LOG, &color, Output::Half)
             .unwrap()
@@ -1278,7 +1307,7 @@ fn float_output_matches_the_host_colour_path_for_every_algorithm() {
             [0.04, -0.33, 1.29],
         ],
     };
-    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
         if !gpu.supports(algorithm) {
             continue;
         }
@@ -1326,7 +1355,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
             [0.04, -0.33, 1.29],
         ],
     };
-    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
+    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
         if !gpu.supports(algorithm) {
             continue;
         }
