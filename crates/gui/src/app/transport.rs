@@ -128,6 +128,7 @@ impl VKrawApp {
                 effective,
                 frames: wanted,
                 workers: WORKERS,
+                finish_running: false,
             });
         }
         let now = Instant::now();

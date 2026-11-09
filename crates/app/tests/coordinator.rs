@@ -1005,6 +1005,7 @@ fn playback_develops_every_listed_frame_as_the_preview_does_and_leaves_its_cache
         effective: effective.clone(),
         frames: playback_frames(&queue, &ids),
         workers: 3,
+        finish_running: false,
     });
     let mut seen = 0;
     let events = h.until(|e| {
@@ -1051,6 +1052,7 @@ fn a_finished_frame_still_listed_is_not_developed_again() {
         effective: effective.clone(),
         frames: playback_frames(&queue, frames),
         workers: 1,
+        finish_running: false,
     };
     h.coordinator.request_playback(request(&ids));
     let mut events = h.until(|e| matches!(e, Event::Playback(PlaybackEvent::Ready(_))));
@@ -1088,12 +1090,14 @@ fn a_new_playback_list_for_other_settings_cancels_the_old_one() {
         effective: old,
         frames: playback_frames(&queue, &ids),
         workers: 1,
+        finish_running: false,
     });
     h.coordinator.request_playback(PlaybackRequest {
         revision: 2,
         effective: new.clone(),
         frames: playback_frames(&queue, &ids[4..]),
         workers: 1,
+        finish_running: false,
     });
     let events =
         h.until(|e| matches!(e, Event::Playback(PlaybackEvent::Ready(i)) if i.revision == 2));
@@ -1112,4 +1116,36 @@ fn a_new_playback_list_for_other_settings_cancels_the_old_one() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn a_drag_lets_the_frame_developing_finish_when_the_list_moves_on() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng", "c.dng"]);
+    let h = Harness::new();
+    let effective = settings().resolve(&Registries::BUILTIN).unwrap();
+    let request = |frames: &[FrameId]| PlaybackRequest {
+        revision: 1,
+        effective: effective.clone(),
+        frames: playback_frames(&queue, frames),
+        workers: 1,
+        finish_running: true,
+    };
+    // The pointer passes a and b before a has developed; c is where it stops.
+    h.coordinator.request_playback(request(&ids[..1]));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.coordinator.idle() && h.coordinator.playback_running() == 0 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    h.coordinator.request_playback(request(&ids[1..2]));
+    h.coordinator.request_playback(request(&ids[2..]));
+    let mut seen = 0;
+    let events = h.until(|e| {
+        seen += matches!(e, Event::Playback(PlaybackEvent::Ready(_))) as usize;
+        seen == 2
+    });
+    let frames: Vec<_> = playback_ready(&events).iter().map(|i| i.frame).collect();
+    // a finishes, b was only queued and is replaced, c follows.
+    assert_eq!(frames, [ids[0], ids[2]]);
 }

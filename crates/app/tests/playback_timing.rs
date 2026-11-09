@@ -278,6 +278,7 @@ fn playback_throughput() {
                     .cloned()
                     .collect(),
                 workers: count,
+                finish_running: false,
             })
         };
         request(playhead, &ready);

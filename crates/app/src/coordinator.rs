@@ -280,6 +280,11 @@ pub struct PlaybackRequest {
     pub frames: Vec<(FrameId, FrameSource)>,
     /// Frames developed at once; at least one.
     pub workers: usize,
+    /// Let frames developing for the same processing key finish even when
+    /// they are not listed again. A drag through a clip moves on faster than
+    /// a frame develops: cancelling would show nothing until it stops,
+    /// while a frame near the pointer is worth showing.
+    pub finish_running: bool,
 }
 #[derive(Clone, Debug)]
 pub enum PlaybackEvent {
@@ -442,8 +447,9 @@ impl Lane {
             .as_ref()
             .is_some_and(|(_, e, _)| e.processing_key() == key);
         let listed = |source: &FrameSource| same && request.frames.iter().any(|(_, f)| f == source);
+        let finish = same && request.finish_running;
         s.running.retain(|(source, cancel)| {
-            let keep = listed(source);
+            let keep = finish || listed(source);
             if !keep {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -773,6 +779,10 @@ impl Coordinator {
     /// Drop the playback list and cancel the frames developing for it.
     pub fn cancel_playback(&self) {
         self.inner.playback.cancel();
+    }
+    /// Frames developing in the playback lane now.
+    pub fn playback_running(&self) -> usize {
+        self.inner.playback.state.lock().unwrap().running.len()
     }
     pub fn preview_busy(&self) -> bool {
         self.inner.preview.busy()
