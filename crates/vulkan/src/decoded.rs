@@ -121,11 +121,47 @@ impl Develop<'_> {
             && output::packed_bytes(size)
                 <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
     }
+    /// The movie target and the crop of the turned frame the GPU converts
+    /// to Y'CbCr: video output whose codes fit one binding; beyond it the
+    /// half pack and the host convert, as for a demosaic.
+    pub(crate) fn video(
+        &self,
+        size: Size,
+        limits: &wgpu::Limits,
+    ) -> Option<(
+        &vkraw_core::prores::encode::VideoTarget,
+        vkraw_core::image::Rect,
+    )> {
+        let Output::Video(vkraw_core::backend::VideoOutput { target, crop }) = &self.output else {
+            return None;
+        };
+        let crop = crop.unwrap_or(vkraw_core::image::Rect::full(
+            self.orientation.output_size(size),
+        ));
+        crate::video::fits(target, crop, limits).then_some((&**target, crop))
+    }
     /// [`tail_bytes`] of this develop for planes of `size`, `plane` bytes
     /// each.
     /// None also when f32 output to turn exceeds one binding: the turned
     /// planes share one buffer, so such a frame develops on the host.
     pub(crate) fn tail_bytes(&self, size: Size, plane: u64, limits: &wgpu::Limits) -> Option<u64> {
+        if let Some((target, crop)) = self.video(size, limits) {
+            let lateral = match self.correction {
+                Some(_) => u64::try_from(lateral_ca::device_bytes(size, false)?).ok()?,
+                None => 0,
+            };
+            let post = match self.post {
+                Some(_) => plane.checked_add(PARAMETERS)?,
+                None => 0,
+            };
+            // The codes and their readback, and the tables.
+            let codes = crate::video::Layout::new(crop, target).bytes();
+            return lateral
+                .checked_add(post)?
+                .checked_add(codes.checked_mul(2)?)?
+                .checked_add(crate::video::table_bytes(target))?
+                .checked_add(PARAMETERS);
+        }
         let half = self.half(size, limits);
         let turned = self.orientation != Orientation::IDENTITY;
         let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
@@ -179,6 +215,7 @@ impl VulkanBackend {
         let half = develop.half(size, &self.limits);
         let lateral = develop
             .correction
+            .clone()
             .map(|correction| -> Result<_> {
                 Ok(lateral_ca::Lateral {
                     rect: vkraw_core::lateral_ca::analysis(correction.area, size)?,
@@ -235,11 +272,19 @@ impl VulkanBackend {
                 resident: None,
                 orientation: develop.orientation,
                 // As close to the host's develop as the decode allows.
-                epilogue: Epilogue::Color {
-                    color: develop.color,
-                    half,
-                    unfused: true,
-                    keep: develop.output == Output::Gpu,
+                epilogue: match develop.video(size, &self.limits) {
+                    Some((target, crop)) => Epilogue::Video {
+                        color: develop.color,
+                        unfused: true,
+                        target,
+                        crop,
+                    },
+                    None => Epilogue::Color {
+                        color: develop.color,
+                        half,
+                        unfused: true,
+                        keep: develop.output == Output::Gpu,
+                    },
                 },
             };
             let readback = self.read_rgb(state, encoder, planes, size, plane, tail)?;

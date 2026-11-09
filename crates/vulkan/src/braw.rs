@@ -1075,6 +1075,130 @@ mod tests {
         }
     }
 
+    /// A deferred develop asked for a movie's Y'CbCr codes returns what the
+    /// same develop's half readback converts to on the host, cropped and
+    /// turned, 4:2:2 and 4:4:4.
+    #[test]
+    fn a_deferred_video_develop_matches_its_half_readback_converted() {
+        use vkraw_core::{
+            backend::{Developed, Output, VideoOutput},
+            color::{
+                curve::{Curve, CurveTable},
+                processing::PixelColor,
+            },
+            develop::DevelopedPixels,
+            image::{Orientation, Rect},
+            prores::{
+                ColorTags, FrameRate,
+                encode::{Profile, Settings, Transform, VideoTarget, convert},
+            },
+        };
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let color = PixelColor {
+            gains: [1.9, 1., 1.4],
+            matrix: [
+                [1.62, -0.48, -0.14],
+                [-0.21, 1.37, -0.16],
+                [0.04, -0.33, 1.29],
+            ],
+        };
+        let f = braw_rs::fixtures::find("pocket4k").unwrap();
+        let (sample, params, crop) = frame(&dir, f);
+        let levels = (params.black, 65535.);
+        let coefficients =
+            braw_rs::decoder::decode_coefficients_scaled(&sample, Scale::Full).unwrap();
+        let develop = |orientation, output| {
+            let develop = crate::decoded::Develop {
+                orientation,
+                color: &color,
+                output,
+                correction: None,
+                post: None,
+            };
+            gpu.develop_braw_deferred(
+                &coefficients,
+                &params,
+                crop,
+                Scale::Full,
+                levels,
+                develop,
+                None,
+                &mut Route::default(),
+            )
+            .unwrap()
+            .expect("the frame fits")
+            .developed
+        };
+        let codes = |b: &[u8]| -> Vec<u16> {
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b))
+                .collect()
+        };
+        let (mut samples, mut differ) = (0usize, 0usize);
+        for (orientation, profile) in [
+            (Orientation::IDENTITY, Profile::Hq),
+            (Orientation(6), Profile::P4444),
+            (Orientation(3), Profile::Hq),
+        ] {
+            let settings = Settings {
+                profile,
+                rate: FrameRate::new(24, 1).unwrap(),
+                tags: ColorTags {
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                },
+                pixel_aspect: vkraw_core::image::PixelAspect::Auto,
+            };
+            let target = std::sync::Arc::new(VideoTarget::new(
+                std::sync::Arc::new(Transform {
+                    curve: CurveTable::new(Curve::LogC3),
+                    cube: None,
+                }),
+                &settings,
+            ));
+            let Developed::Half(half) = develop(orientation, Output::Half) else {
+                panic!("half readback")
+            };
+            let output = half.size();
+            let cropped = Rect {
+                x: 13,
+                y: 6,
+                width: output.width - 20,
+                height: output.height - 9,
+            };
+            let host = convert(&DevelopedPixels::RgbHalf(half), cropped, &target).unwrap();
+            let video = Output::Video(VideoOutput {
+                target: target.clone(),
+                crop: Some(cropped),
+            });
+            let Developed::Video(device) = develop(orientation, video) else {
+                panic!("Y'CbCr codes")
+            };
+            assert_eq!((device.width, device.height), (host.width, host.height));
+            for (p, (d, h)) in device.planes.iter().zip(&host.planes).enumerate() {
+                assert_eq!(d.len(), h.len(), "{orientation:?} plane {p}");
+                for (i, (d, h)) in codes(d).into_iter().zip(codes(h)).enumerate() {
+                    assert!(
+                        d.abs_diff(h) <= 1,
+                        "{orientation:?} plane {p} sample {i}: {d} vs {h}"
+                    );
+                    differ += usize::from(d != h);
+                    samples += 1;
+                }
+            }
+        }
+        eprintln!("{differ} of {samples} codes differ by one");
+        assert!(
+            differ * 1000 <= samples,
+            "{differ} of {samples} codes differ"
+        );
+    }
+
     /// The value of binary16 `bits`.
     fn f16_value(bits: u16) -> f32 {
         let sign = if bits & 0x8000 != 0 { -1. } else { 1. };
