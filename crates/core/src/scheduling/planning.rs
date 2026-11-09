@@ -208,9 +208,14 @@ impl<'a> FrameResourcePlan<'a> {
         self.after_decode_with_scratch(options, replanned, stored, admitted_total, backend, scratch)
     }
 
-    /// A deferred frame that develops to `size`: planned as the RGB frame it
+    /// A deferred frame that develops to `size`: planned as the frame it
     /// decodes to, which the host route develops when the backend declines
-    /// it. Nothing measures clip levels on it.
+    /// it. An RGB one measures no clip levels. A mosaic (ProRes RAW at full
+    /// size with RHI, `develop::defers_sparse`) keeps the scratch admission
+    /// planned with: its reconstruction runs on the gathered clipped tiles,
+    /// which nothing measures before develop. Planning it with the method's
+    /// per-pixel declaration instead doubled the requirement over the
+    /// admitted one and failed every such frame.
     pub(super) fn after_decode_deferred(
         self,
         size: Size,
@@ -221,7 +226,8 @@ impl<'a> FrameResourcePlan<'a> {
         let options = self.options;
         let stored = Probed { size, layout };
         let replanned = self.layout != layout;
-        self.after_decode_with_scratch(options, replanned, stored, admitted_total, backend, None)
+        let scratch = admission_scratch(layout, options);
+        self.after_decode_with_scratch(options, replanned, stored, admitted_total, backend, scratch)
     }
 
     /// `replanned` marks options or a layout that differ from those

@@ -1143,3 +1143,44 @@ fn decoder_downscaled_clips_are_planned_as_the_rgb_they_deliver() {
         );
     }
 }
+
+/// A deferred mosaic (ProRes RAW at full size, RHI on the gathered tiles)
+/// develops within what admission granted: it is planned with the same
+/// scratch, not RHI's per-pixel declaration.
+#[test]
+fn a_deferred_mosaic_fits_its_admission() {
+    let size = Size::new(4224, 3024).unwrap();
+    let file = 8 * 1024 * 1024;
+    let options = DevelopOptions::default();
+    assert!(options.highlight.measures_scratch());
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 64 * 1024 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let plan = FrameResourcePlan::prepare(
+        Some(Probed::mosaic(size)),
+        file,
+        &options,
+        &settings,
+        &schedule,
+        4,
+        &CpuBackend,
+    )
+    .unwrap();
+    let admitted = plan.decode_requirement().total_bytes;
+    let resources = plan
+        .after_decode_deferred(size, Layout::Mosaic, admitted, &CpuBackend)
+        .unwrap();
+    if let Some(target) = resources.reservation_target {
+        assert!(
+            target.total_bytes <= admitted,
+            "{} > {admitted}",
+            target.total_bytes
+        );
+    }
+}
