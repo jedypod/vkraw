@@ -138,8 +138,32 @@ pub fn layout(view: &ViewImage, placement: Placement, clip: [f32; 4]) -> Vec<Qua
     }
     quads
 }
+/// A tile's width and height with its apron, and its RGBA samples.
+type Texels = (u32, u32, Vec<f32>);
+/// [`tile_texels`] for each of `keys`, in order, spread over the cores: a
+/// new frame replaces every visible tile at once.
+fn pack_tiles(view: &ViewImage, keys: &[TileKey]) -> Vec<Texels> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let chunk = keys.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let packing: Vec<_> = keys
+            .chunks(chunk)
+            .map(|keys| {
+                scope.spawn(move || {
+                    keys.iter()
+                        .map(|k| tile_texels(view, k.1, k.2, k.3))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        packing
+            .into_iter()
+            .flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
 /// Linear RGB for one tile with its apron, RGBA, alpha 0 for nonfinite.
-fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> (u32, u32, Vec<f32>) {
+fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> Texels {
     let l = &view.levels[level];
     let (x0, y0) = (tx * TILE, ty * TILE);
     let w = ((tx + 1) * TILE).min(l.width) - x0 + 2;
@@ -446,10 +470,9 @@ impl ImageRenderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        view: &ViewImage,
         key: TileKey,
+        (width, height, texels): Texels,
     ) {
-        let (width, height, texels) = tile_texels(view, key.1, key.2, key.3);
         let texture = device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -558,10 +581,23 @@ impl ImageRenderer {
         }
         // The coarsest level is a single tile; keep it resident as fallback.
         let top = (image_id, view.levels.len() - 1, 0, 0);
+        // Missing visible tiles within the upload limit, packed at once.
+        let mut missing: Vec<TileKey> = Vec::new();
         if !self.tiles.contains_key(&top) {
-            self.upload(device, queue, view, top);
+            missing.push(top);
         }
         let mut uploads = 0;
+        for quad in quads {
+            let key = (image_id, quad.level, quad.tx, quad.ty);
+            if uploads < upload_limit && !self.tiles.contains_key(&key) && !missing.contains(&key) {
+                missing.push(key);
+                uploads += 1;
+            }
+        }
+        let packed = pack_tiles(view, &missing);
+        for (key, texels) in missing.into_iter().zip(packed) {
+            self.upload(device, queue, key, texels);
+        }
         self.pending = false;
         let mut vertices = Vec::with_capacity(quads.len() * 6);
         self.draws.clear();
@@ -574,20 +610,15 @@ impl ImageRenderer {
         for quad in quads {
             let mut key = (image_id, quad.level, quad.tx, quad.ty);
             if !self.tiles.contains_key(&key) {
-                if uploads < upload_limit {
-                    self.upload(device, queue, view, key);
-                    uploads += 1;
-                } else {
-                    self.pending = true;
-                    // The same region from the finest resident coarser level.
-                    key = (quad.level + 1..view.levels.len())
-                        .map(|l| {
-                            let shift = l - quad.level;
-                            (image_id, l, quad.tx >> shift, quad.ty >> shift)
-                        })
-                        .find(|k| self.tiles.contains_key(k))
-                        .unwrap_or(top);
-                }
+                self.pending = true;
+                // The same region from the finest resident coarser level.
+                key = (quad.level + 1..view.levels.len())
+                    .map(|l| {
+                        let shift = l - quad.level;
+                        (image_id, l, quad.tx >> shift, quad.ty >> shift)
+                    })
+                    .find(|k| self.tiles.contains_key(k))
+                    .unwrap_or(top);
             }
             let tile = self.tiles.get_mut(&key).expect("resident tile");
             tile.used = self.frame;
