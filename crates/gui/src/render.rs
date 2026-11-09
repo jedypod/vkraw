@@ -8,7 +8,9 @@
 //! encoded framebuffer value is still D. Surrounding widgets are unaffected.
 //! Tiles are uploaded on demand into a cache with its own GPU byte budget,
 //! separate from the processing budget; the rendering device may differ
-//! from the compute device.
+//! from the compute device. A frame processing kept on the GPU (on a device
+//! shared with the window) is drawn from its own levels: nothing is packed
+//! or uploaded.
 use eframe::egui;
 use std::collections::HashMap;
 use vkraw_app::{coordinator::ImageId, display::Display, live_color::Correction, view::ViewImage};
@@ -192,6 +194,13 @@ fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> Texels {
 
 /// A tile of an image: its level and column and row there.
 type TileKey = (ImageId, usize, usize, usize);
+/// What a draw samples: an uploaded tile, or a level of an image kept on
+/// the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Tile(TileKey),
+    Level(ImageId, usize),
+}
 /// The curve table buffer and the LUT texture.
 type LutResources = (wgpu::Buffer, wgpu::Texture);
 /// One-entry placeholders, bound while no LUT is shown.
@@ -314,7 +323,9 @@ pub struct ImageRenderer {
     /// Tile textures created so far.
     #[cfg(test)]
     created: usize,
-    draws: Vec<(TileKey, u32)>,
+    /// Bind groups over each level of the images kept on the GPU.
+    resident: HashMap<ImageId, Vec<wgpu::BindGroup>>,
+    draws: Vec<(Source, u32)>,
     frame: u64,
     budget: usize,
     /// Visible tiles still waiting for upload; draw again soon.
@@ -451,6 +462,7 @@ impl ImageRenderer {
             spare: HashMap::new(),
             #[cfg(test)]
             created: 0,
+            resident: HashMap::new(),
             draws: Vec::new(),
             frame: 0,
             budget: GPU_BUDGET,
@@ -478,6 +490,7 @@ impl ImageRenderer {
     #[cfg(test)]
     fn clear(&mut self) {
         self.tiles.clear();
+        self.resident.clear();
         self.draws.clear();
         self.image = None;
         self.pending = false;
@@ -571,6 +584,8 @@ impl ImageRenderer {
                 .or_default()
                 .push(tile);
         }
+        self.resident
+            .retain(|id, _| *id == image_id || Some(*id) == comparison_image);
         // Progressive loading is useful for panning and a first preview, but
         // revealing a replacement tile by tile flashes coarse blocks over the
         // image, so a replacement uploads every visible tile at once.
@@ -619,6 +634,10 @@ impl ImageRenderer {
                 }),
             );
             self.uniforms_for = Some((display, lut_id, correction));
+        }
+        if view.gpu.is_some() {
+            self.prepare_resident(device, queue, screen, view, image_id, quads);
+            return;
         }
         // The coarsest level is a single tile; keep it resident as fallback.
         let top = (image_id, view.levels.len() - 1, 0, 0);
@@ -683,10 +702,105 @@ impl ImageRenderer {
                     nearest,
                 });
             }
-            self.draws.push((key, 6));
+            self.draws.push((Source::Tile(key), 6));
         }
+        self.write_vertices(device, queue, &vertices);
+        self.evict(top);
+    }
+    /// Record the draws of `view`, kept on the GPU, from its own levels:
+    /// every visible quad at once, with nothing to upload.
+    fn prepare_resident(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen: [u32; 2],
+        view: &ViewImage,
+        image_id: ImageId,
+        quads: &[Quad],
+    ) {
+        self.pending = false;
+        self.draws.clear();
+        if !self.resident.contains_key(&image_id) {
+            let Some(groups) = self.level_groups(device, view) else {
+                // Another device's image: nothing this window can sample.
+                return;
+            };
+            self.resident.insert(image_id, groups);
+        }
+        let ndc = |x: f32, y: f32| {
+            [
+                x / screen[0] as f32 * 2. - 1.,
+                1. - y / screen[1] as f32 * 2.,
+            ]
+        };
+        let [ox, oy] = view.gpu_origin();
+        let mut vertices = Vec::with_capacity(quads.len() * 6);
+        for quad in quads {
+            // The levels hold the whole frame; the view starts at the crop.
+            let scale = (1u32 << quad.level) as f32;
+            let texel = |x: f32, y: f32| [x + ox as f32 / scale, y + oy as f32 / scale];
+            let nearest = u32::from(self.nearest_level0(quad));
+            let [sx0, sy0, sx1, sy1] = quad.source;
+            let [x0, y0, x1, y1] = quad.screen;
+            let corners = [
+                (ndc(x0, y0), texel(sx0, sy0)),
+                (ndc(x1, y0), texel(sx1, sy0)),
+                (ndc(x0, y1), texel(sx0, sy1)),
+                (ndc(x1, y1), texel(sx1, sy1)),
+            ];
+            for i in [0, 1, 2, 2, 1, 3] {
+                vertices.push(Vertex {
+                    ndc: corners[i].0,
+                    texel: corners[i].1,
+                    nearest,
+                });
+            }
+            self.draws.push((Source::Level(image_id, quad.level), 6));
+        }
+        self.write_vertices(device, queue, &vertices);
+    }
+    /// A bind group per level of `view`'s GPU image. Frames stay on the GPU
+    /// only when the window shares the processing device, so its textures
+    /// are this device's.
+    fn level_groups(
+        &self,
+        device: &wgpu::Device,
+        view: &ViewImage,
+    ) -> Option<Vec<wgpu::BindGroup>> {
+        #[cfg(feature = "vulkan")]
+        {
+            let image = view
+                .gpu
+                .as_ref()?
+                .image
+                .downcast_ref::<vkraw_app::backend::ResidentImage>()?;
+            Some(
+                image
+                    .levels
+                    .iter()
+                    .map(|texture| {
+                        let view = texture.create_view(&Default::default());
+                        device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("vkraw resident level"),
+                            layout: &self.tile_layout,
+                            entries: &[wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            }],
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = (device, view);
+            None
+        }
+    }
+    fn write_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vertices: &[Vertex]) {
         if !vertices.is_empty() {
-            let bytes: &[u8] = bytemuck::cast_slice(&vertices);
+            let bytes: &[u8] = bytemuck::cast_slice(vertices);
             let reuse = self
                 .vertices
                 .as_ref()
@@ -701,7 +815,9 @@ impl ImageRenderer {
             }
             queue.write_buffer(self.vertices.as_ref().unwrap(), 0, bytes);
         }
-        // Evict least recently used tiles beyond the budget.
+    }
+    /// Evict least recently used tiles beyond the budget, keeping `top`.
+    fn evict(&mut self, top: TileKey) {
         let mut resident = self.resident_bytes();
         if resident > self.budget {
             let mut by_age: Vec<_> = self
@@ -739,9 +855,13 @@ impl ImageRenderer {
         pass.set_bind_group(2, &self.lut_group, &[]);
         pass.set_vertex_buffer(0, vertices.slice(..));
         let mut first = 0;
-        for (key, count) in &self.draws {
-            if let Some(tile) = self.tiles.get(key) {
-                pass.set_bind_group(1, &tile.bind_group, &[]);
+        for (source, count) in &self.draws {
+            let group = match source {
+                Source::Tile(key) => self.tiles.get(key).map(|tile| &tile.bind_group),
+                Source::Level(id, level) => self.resident.get(id).and_then(|g| g.get(*level)),
+            };
+            if let Some(group) = group {
+                pass.set_bind_group(1, group, &[]);
                 pass.draw(first..first + count, 0..1);
             }
             first += count;
@@ -1489,6 +1609,126 @@ mod tests {
             // Green (1 at odd columns) replicated to grey, averaged to 0.5.
             for &v in &p[..3] {
                 assert!((v as i32 - 128).abs() <= 1, "{p:?}");
+            }
+        }
+    }
+    /// `view`'s levels as a frame kept on the GPU, as the shared device's
+    /// develop leaves it: Rgba16Float, the whole uncropped frame.
+    #[cfg(feature = "vulkan")]
+    fn resident(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        whole: &ViewImage,
+    ) -> vkraw_core::backend::GpuImage {
+        let levels: Vec<wgpu::Texture> = whole
+            .levels
+            .iter()
+            .map(|level| {
+                let size = wgpu::Extent3d {
+                    width: level.width as u32,
+                    height: level.height as u32,
+                    depth_or_array_layers: 1,
+                };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let texels: Vec<u16> = level
+                    .rgb
+                    .iter()
+                    .flat_map(|&[r, g, b]| [r, g, b, 1.].map(|v| half::f16::from_f32(v).to_bits()))
+                    .collect();
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    bytemuck::cast_slice(&texels),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size.width * 8),
+                        rows_per_image: None,
+                    },
+                    size,
+                );
+                texture
+            })
+            .collect();
+        let image = vkraw_app::backend::ResidentImage { levels };
+        vkraw_core::backend::GpuImage {
+            size: image.size(),
+            bytes: image.bytes(),
+            image: std::sync::Arc::new(image),
+        }
+    }
+    /// A frame kept on the GPU draws from its own levels, offset by the crop,
+    /// as the host-tiled frame draws: at 100%, zoomed out and cropped.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn a_frame_kept_on_the_gpu_draws_as_its_tiles() {
+        let Some((device, queue, _)) = device() else {
+            return;
+        };
+        let sample = |x: usize, y: usize| ((x * 7 + y * 13) % 29) as f32 / 29.;
+        let whole = view(700, 300, sample);
+        let size = Size::new(700, 300).unwrap();
+        let cropped = |crop: Rect| {
+            let planes = [0, 1, 2].map(|_| Plane::from_fn(size, sample));
+            ViewImage::from_developed(DevelopedFrame {
+                pixels: DevelopedPixels::Rgb(RgbImage::from_planes(planes).unwrap()),
+                crop,
+                applied_orientation: Orientation(1),
+                pixel_aspect: None,
+                metadata: Metadata::new(),
+                output_gamut: None,
+                demosaic_time: Default::default(),
+                color_time: Default::default(),
+                highlight_time: None,
+                warnings: Vec::new(),
+                trace: Default::default(),
+            })
+            .unwrap()
+        };
+        let display = Display {
+            gamma: 1.,
+            tonescale: false,
+            ..Default::default()
+        };
+        let crop = Rect {
+            x: 37,
+            y: 11,
+            width: 600,
+            height: 250,
+        };
+        for (crop, zoom, screen) in [
+            (Rect::full(size), 1., [700, 300]),
+            (Rect::full(size), 0.5, [350, 150]),
+            (crop, 1., [600, 250]),
+        ] {
+            let host = cropped(crop);
+            let mut kept = cropped(crop);
+            for level in &mut kept.levels {
+                level.rgb = Vec::new();
+            }
+            kept.gpu = Some(resident(&device, &queue, &whole));
+            let placement = Placement {
+                origin: [0., 0.],
+                zoom,
+                aspect: 1.,
+            };
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let expected = readback(&device, &queue, format, &host, display, placement, screen);
+            let drawn = readback(&device, &queue, format, &kept, display, placement, screen);
+            for (i, (a, b)) in expected.iter().zip(&drawn).enumerate() {
+                for c in 0..3 {
+                    assert!(
+                        (a[c] as i32 - b[c] as i32).abs() <= 1,
+                        "{crop:?} at {zoom}: pixel {i} {a:?} vs {b:?}"
+                    );
+                }
             }
         }
     }

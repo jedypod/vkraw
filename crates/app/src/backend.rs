@@ -35,7 +35,7 @@ pub fn vulkan_compiled() -> bool {
     cfg!(feature = "vulkan")
 }
 #[cfg(feature = "vulkan")]
-pub use vkraw_vulkan::SharedGpu;
+pub use vkraw_vulkan::{ResidentImage, SharedGpu};
 /// The device the window draws with, when it is the processing device too.
 #[cfg(feature = "vulkan")]
 static SHARED: std::sync::OnceLock<SharedGpu> = std::sync::OnceLock::new();
