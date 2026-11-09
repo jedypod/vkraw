@@ -198,7 +198,13 @@ pub struct PreviewImage {
     live: Option<Arc<LiveColor>>,
     _retention: Retention,
 }
+/// What identifies an image's pixels: a revision develops each frame once,
+/// and playback develops many frames under one revision.
+pub type ImageId = (u64, FrameId);
 impl PreviewImage {
+    pub fn id(&self) -> ImageId {
+        (self.revision, self.frame)
+    }
     /// The exposure the shown frame's source records, in stops; None when
     /// it records none or the view is not developed colour.
     pub fn recorded_exposure(&self) -> Option<f64> {

@@ -10,7 +10,7 @@
 //! from the compute device.
 use eframe::egui;
 use std::collections::HashMap;
-use vkraw_app::{display::Display, live_color::Correction, view::ViewImage};
+use vkraw_app::{coordinator::ImageId, display::Display, live_color::Correction, view::ViewImage};
 use vkraw_core::prores::encode::Transform;
 use wgpu::util::DeviceExt;
 
@@ -160,6 +160,8 @@ fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> (u32, u3
     (w as u32, h as u32, texels)
 }
 
+/// A tile of an image: its level and column and row there.
+type TileKey = (ImageId, usize, usize, usize);
 /// The curve table buffer and the LUT texture.
 type LutResources = (wgpu::Buffer, wgpu::Texture);
 /// One-entry placeholders, bound while no LUT is shown.
@@ -249,10 +251,10 @@ struct Tile {
 pub struct Frame<'a> {
     pub screen: [u32; 2],
     pub view: &'a ViewImage,
-    pub image_id: u64,
+    pub image_id: ImageId,
     /// Other comparison preview to retain. Comparison source switches present
     /// complete visible tiles, even if the other preview was evicted.
-    pub comparison_image: Option<u64>,
+    pub comparison_image: Option<ImageId>,
     pub quads: &'a [Quad],
     pub display: Display,
     pub lut: Option<&'a ViewerLut>,
@@ -273,9 +275,9 @@ pub struct ImageRenderer {
     lut_for: Option<u64>,
     vertices: Option<wgpu::Buffer>,
     srgb_target: bool,
-    image: Option<u64>,
-    tiles: HashMap<(u64, usize, usize, usize), Tile>,
-    draws: Vec<((u64, usize, usize, usize), u32)>,
+    image: Option<ImageId>,
+    tiles: HashMap<TileKey, Tile>,
+    draws: Vec<(TileKey, u32)>,
     frame: u64,
     budget: usize,
     /// Visible tiles still waiting for upload; draw again soon.
@@ -418,6 +420,11 @@ impl ImageRenderer {
     pub fn srgb_target(&self) -> bool {
         self.srgb_target
     }
+    /// The image prepared last.
+    #[cfg(test)]
+    pub fn shown(&self) -> Option<ImageId> {
+        self.image
+    }
     /// Tiles drawn in the last prepared frame.
     #[cfg(test)]
     pub fn draw_count(&self) -> usize {
@@ -440,7 +447,7 @@ impl ImageRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view: &ViewImage,
-        key: (u64, usize, usize, usize),
+        key: TileKey,
     ) {
         let (width, height, texels) = tile_texels(view, key.1, key.2, key.3);
         let texture = device.create_texture_with_data(
@@ -672,7 +679,7 @@ impl ImageRenderer {
 /// The viewer's paint callback.
 pub struct ImageCallback {
     pub image: std::sync::Arc<vkraw_app::coordinator::PreviewImage>,
-    pub comparison_image: Option<u64>,
+    pub comparison_image: Option<ImageId>,
     pub quads: Vec<Quad>,
     pub display: Display,
     pub lut: Option<std::sync::Arc<ViewerLut>>,
@@ -694,7 +701,7 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
                 Frame {
                     screen: screen.size_in_pixels,
                     view: &self.image.view,
-                    image_id: self.image.revision,
+                    image_id: self.image.id(),
                     comparison_image: self.comparison_image,
                     quads: &self.quads,
                     display: self.display,
@@ -862,7 +869,7 @@ mod tests {
             Frame {
                 screen: size,
                 view,
-                image_id: 1,
+                image_id: (1, 0),
                 comparison_image: None,
                 quads: &quads,
                 display,
@@ -902,7 +909,7 @@ mod tests {
                 Frame {
                     screen: size,
                     view: &view,
-                    image_id: 1,
+                    image_id: (1, 0),
                     comparison_image: None,
                     quads: &quads,
                     display,
@@ -1048,7 +1055,7 @@ mod tests {
                     screen: size,
                     view,
                     image_id,
-                    comparison_image: Some(if image_id == 1 { 2 } else { 1 }),
+                    comparison_image: Some(if image_id == (1, 0) { (2, 0) } else { (1, 0) }),
                     quads: &quads,
                     display,
                     lut: None,
@@ -1056,7 +1063,7 @@ mod tests {
                 },
             );
         };
-        for (view, id) in [(&a, 1), (&b, 2)] {
+        for (view, id) in [(&a, (1, 0)), (&b, (2, 0))] {
             for _ in 0..3 {
                 prepare(&mut renderer, view, id);
                 if !renderer.pending {
@@ -1067,7 +1074,7 @@ mod tests {
                 !renderer.pending,
                 "fixture must finish loading before comparing"
             );
-            if id == 1 {
+            if id == (1, 0) {
                 // Establish a GPU reference, not just expected cache bookkeeping.
                 let pixels = read_prepared(&device, &queue, format, &renderer, size);
                 assert!(pixels.iter().all(|p| p[0] == 32 || p[0] == 223));
@@ -1075,7 +1082,7 @@ mod tests {
         }
         // Switching back to the previously displayed image must be complete
         // on the first presentation, rather than revealing coarse tile blocks.
-        prepare(&mut renderer, &a, 1);
+        prepare(&mut renderer, &a, (1, 0));
         let pixels = read_prepared(&device, &queue, format, &renderer, size);
         let coarse_pixels = pixels.iter().filter(|p| p[0] != 32 && p[0] != 223).count();
         assert_eq!(
@@ -1086,9 +1093,9 @@ mod tests {
         // Force room for only one complete preview. Comparisons must still
         // draw complete first frames after the inactive tiles are evicted.
         renderer.budget = renderer.resident_bytes() / 2;
-        prepare(&mut renderer, &a, 1);
+        prepare(&mut renderer, &a, (1, 0));
         assert!(renderer.resident_bytes() <= renderer.budget);
-        for (view, id, low, high) in [(&b, 2, 64, 191), (&a, 1, 32, 223)] {
+        for (view, id, low, high) in [(&b, (2, 0), 64, 191), (&a, (1, 0), 32, 223)] {
             prepare(&mut renderer, view, id);
             assert!(
                 !renderer.pending,
@@ -1102,7 +1109,7 @@ mod tests {
                 .count();
             assert_eq!(
                 incorrect, 0,
-                "cold comparison {id} exposes partial or wrong-image tiles"
+                "cold comparison {id:?} exposes partial or wrong-image tiles"
             );
         }
         // Ordinary first previews keep the bounded progressive upload path.
@@ -1113,7 +1120,7 @@ mod tests {
             Frame {
                 screen: size,
                 view: &a,
-                image_id: 3,
+                image_id: (3, 0),
                 comparison_image: None,
                 quads: &quads,
                 display,
@@ -1175,10 +1182,10 @@ mod tests {
             )
         };
         // The first frame loads progressively.
-        assert!(prepare(&a, 1).0);
-        while prepare(&a, 1).0 {}
+        assert!(prepare(&a, (1, 0)).0);
+        while prepare(&a, (1, 0)).0 {}
         // The clip's next frame is complete on its first presentation.
-        let (pending, pixels) = prepare(&b, 2);
+        let (pending, pixels) = prepare(&b, (1, 1));
         let wrong = pixels.iter().filter(|p| p[0] != 64 && p[0] != 191).count();
         assert!(!pending);
         assert_eq!(wrong, 0, "the next frame exposes coarse or stale tiles");

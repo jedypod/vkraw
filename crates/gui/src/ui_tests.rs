@@ -2660,6 +2660,18 @@ fn playing_a_sequence_shows_its_frames_and_gaps_in_order_then_pauses() {
             .is_some_and(|i| i.frame == group.members[0].id)
     });
 
+    // The image the window's renderer last prepared.
+    let drawn = |h: &mut Harness<'static, VKrawApp>| {
+        h.render().expect("render");
+        let render = h.state().render_state.clone().unwrap();
+        let renderer = render.renderer.read();
+        renderer
+            .callback_resources
+            .get::<ImageRenderer>()
+            .unwrap()
+            .shown()
+    };
+    let first = drawn(&mut h);
     h.get_by_label("▶").click_accesskit();
     // Frame 2 is missing: it shows black, then frame 3 follows.
     until(&mut h, "the gap", |a| viewer(a).blank);
@@ -2675,6 +2687,10 @@ fn playing_a_sequence_shows_its_frames_and_gaps_in_order_then_pauses() {
         assert_eq!(v.playing, Some(vkraw_app::playback::Direction::Forward));
         assert_eq!(v.meter.map(|m| m.target), Some(30.));
     }
+    // Played frames share a revision; each is still drawn as its own image.
+    let later = drawn(&mut h);
+    assert!(first.is_some() && later.is_some());
+    assert_ne!(first, later, "the renderer drew the new frame");
 
     h.get_by_label("⏸").click_accesskit();
     h.step();

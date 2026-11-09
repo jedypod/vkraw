@@ -186,6 +186,7 @@ struct Shown {
     view: (Framing, f32, [f32; 2]),
     pixel_aspect: PixelAspect,
     clip_exposure: Option<ClipExposureStatus>,
+    blank: bool,
     adjusting: Option<Adjusting>,
 }
 /// Inner window sizes (points) before and as requested by a window fit.
@@ -398,6 +399,7 @@ pub fn changed(s: &mut ViewerShared) -> bool {
         pixel_aspect: s.pixel_aspect,
         clip_exposure: s.clip_exposure.clone(),
         adjusting: s.adjusting,
+        blank: s.blank,
     };
     if s.shown.as_ref() == Some(&shown) {
         return false;
@@ -1516,7 +1518,7 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             comparison_image: s
                 .snapshot
                 .as_ref()
-                .and_then(|snapshot| snapshot.cached.as_ref().map(|(image, _)| image.revision)),
+                .and_then(|snapshot| snapshot.cached.as_ref().map(|(image, _)| image.id())),
             quads,
             display: s.state.display,
             lut: s.applied_lut().cloned(),
