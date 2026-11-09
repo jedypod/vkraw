@@ -3,7 +3,7 @@
 A Bayer sensor measures one color at each pixel: red, green, or blue. Half of
 the pixels measure green; a quarter each measure red and blue. Demosaicing
 estimates the two missing colors so that every pixel has a complete RGB value.
-All five full-resolution methods here retain the measured color samples during
+All six full-resolution methods here retain the measured color samples during
 demosaicing; the post-filter that follows them by default does not (see below).
 Later white balance and color processing can change those values.
 
@@ -98,6 +98,25 @@ Sources: Lei Wang and Gwanggil Jeon, "Bayer Pattern CFA Demosaicking Based
 on Multi-Directional Weighted Interpolation and Guided Filter," IEEE Signal
 Processing Letters, 2015. [Paper](https://doi.org/10.1109/LSP.2015.2458934).
 Red/blue interpolation follows the Lu–Tan 2003 paper cited above.
+
+## mhc — Malvar–He–Cutler interpolation
+
+Approach: fixed 5×5 filters combine a neighborhood average with a correction
+from the measured color's local curvature. Filter coefficients depend on the
+Bayer position, rather than on an estimated edge direction.
+
+Advantages: simple arithmetic and no working storage beyond the output. It is
+the cheapest full-resolution method here on both CPU and GPU, which makes it
+the choice for playback of smaller raws.
+
+Limitations: fixed filters cannot adapt to each edge, so it is lower in
+quality than DWI. Sharp boundaries can show ringing (light/dark ripples), and
+fine textures can develop false colors. The coefficients here are alpha=1/2,
+beta=5/8, gamma=3/4.
+
+Source: Henrique S. Malvar, Li-wei He and Ross Cutler, "High-quality Linear
+Interpolation for Demosaicing of Bayer-patterned Color Images," ICASSP, 2004.
+[Paper](https://www.microsoft.com/en-us/research/publication/high-quality-linear-interpolation-for-demosaicing-of-bayer-patterned-color-images/).
 
 ## ri — Residual interpolation
 
@@ -252,10 +271,11 @@ available to every algorithm here, in demosaic-py and in dcraw_dmod.
 ## Choosing and comparing
 
 Start with dmod. Try dwi or gdwi for the plain directional interpolations, and
-compare ri and mlri on difficult detail. Compare with the post-filter off (`--lowpass off`) to see each method's
+compare ri and mlri on difficult detail. Use mhc when speed matters more than
+quality, such as playback of smaller raws. Compare with the post-filter off (`--lowpass off`) to see each method's
 own reconstruction. These are qualitative tradeoffs, not measured speed or
 quality rankings. Runtime depends on image size, CPU/GPU, memory caps and tiling.
-The five full-resolution methods and DMOD's X-Trans form support CPU and Vulkan;
+The six full-resolution methods and DMOD's X-Trans form support CPU and Vulkan;
 use half when a half-resolution image is enough.
 
 Inspect fabric, foliage, thin lines and high-contrast edges at 100% in the same

@@ -372,6 +372,7 @@ strength, default 0.2).
 | `dmod` (default) | Demodulation of the colour difference with a blend of four sides and four diagonals (`-a dmod:diag=0` turns the diagonals off); this project's method |
 | `dwi` | Lu–Tan directional interpolation, without median post-processing |
 | `gdwi` | Wang–Jeon gradient directional interpolation |
+| `mhc` | Malvar–He–Cutler fixed 5×5 stencil; the fastest full-resolution method, for playback of smaller raws, at lower quality than `dwi` |
 | `ri` | Residual interpolation, ICIP 2013 |
 | `mlri` | Weighted minimized-Laplacian residual interpolation, TIP 2016 MLRI2 |
 

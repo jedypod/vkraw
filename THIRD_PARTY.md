@@ -18,6 +18,9 @@ disable publishing.
   `dwi.rs`. Green follows Wang & Jeon (2015), DOI 10.1109/LSP.2015.2458934;
   chroma follows Lu & Tan (2003), DOI 10.1109/TIP.2003.816004. Reference parity
   uses the linear demosaic transfer. The default log wrapper changes the result.
+- MHC follows [Malvar, He & Cutler (2004)](https://www.microsoft.com/en-us/research/publication/high-quality-linear-interpolation-for-demosaicing-of-bayer-patterned-color-images/),
+  DOI 10.1109/ICASSP.2004.1326587, Fig. 2, and is ported from Jed Smith's
+  demosaic-rs `mhc.rs` at revision `00cf31927529735d9f27b23fac46b3bfc892580b`.
 - MLRI is ported from Jed Smith's demosaic-rs `mlri.rs`, `residual.rs` and
   `guided_filter.rs`, following Kiku, Monno, Tanaka & Okutomi (2016),
   DOI 10.1109/TIP.2016.2518082 (weighted MLRI2). The source's documented

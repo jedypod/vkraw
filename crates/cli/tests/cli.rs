@@ -232,7 +232,7 @@ fn every_algorithm_converts_a_dng_and_records_its_name() {
     let d = tempfile::tempdir().unwrap();
     raw(d.path(), "frame.DNG");
     let source = d.path().join("frame.DNG");
-    for algorithm in ["dwi", "gdwi", "mlri", "ri"] {
+    for algorithm in ["dwi", "gdwi", "mhc", "mlri", "ri"] {
         let output = d.path().join(format!("{algorithm}.exr"));
         run_ok(&[
             arg(&source),
