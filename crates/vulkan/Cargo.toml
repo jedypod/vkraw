@@ -13,6 +13,8 @@ pollster = "=0.4.0"
 bytemuck = "=1.25.2"
 nvml-wrapper.workspace = true
 rayon.workspace = true
+# The GPU lock, for its timed wait: see VulkanBackend::lock_state.
+parking_lot = "=0.12.5"
 # ProRes RAW's GPU decode; the host decoder comes through core.
 proresraw_rs = { workspace = true, features = ["gpu"] }
 # Blackmagic RAW's GPU transforms and reconstruction; the host decoder comes

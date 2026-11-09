@@ -328,7 +328,13 @@ pub struct VulkanBackend {
     laplacian_diagonal_pipelines: OnceLock<laplacian::Pipelines>,
     /// The one device lock: everything a device execution owns. Holding it
     /// serializes executions, so there is no lock order to get wrong.
-    state: Mutex<State>,
+    state: parking_lot::Mutex<State>,
+    /// The operation holding `state` and since when, for a stalled waiter's
+    /// report.
+    holding: Mutex<Option<(&'static str, Instant)>>,
+    /// How long a wait for `state` may take before it is reported as a
+    /// stall: see [`Self::lock_state`].
+    stall: Duration,
     /// Retained device bytes, mirrored from `state` whenever they change, so
     /// cache accounting never waits for a running execution.
     retained: AtomicUsize,
@@ -384,7 +390,7 @@ impl VulkanBackend {
         let info = adapter.get_info();
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let layout = gpu::frame_layout(&device, "demosaic buffers", 5);
-        let state = Mutex::new(State::new(DeviceState::new(device.clone())));
+        let state = parking_lot::Mutex::new(State::new(DeviceState::new(device.clone())));
         let basic = OnceLock::new();
         let _ = basic.set(shader::BasicPipelines::new(&device, &layout));
         if let Some(e) = device.pop_error_scope().await {
@@ -416,6 +422,8 @@ impl VulkanBackend {
             laplacian_pipelines: OnceLock::new(),
             laplacian_diagonal_pipelines: OnceLock::new(),
             state,
+            holding: Mutex::new(None),
+            stall: STALL,
             retained: AtomicUsize::new(0),
             ledger: Default::default(),
             memory: memory::DeviceMemory::new(&info),
@@ -578,36 +586,67 @@ impl VulkanBackend {
         let lease = held.frame.as_mut().expect("no frame lease is open");
         lease.group(&self.device, layout, label, bindings)
     }
-    /// The device lock for `holder`, recovering from a panicked holder: a
+    /// The device lock for `holder`. A panicked holder releases it: a
     /// discarded or partly built workspace is safe to reuse or rebuild. The
     /// wait and the hold are added to [`Self::lock_stats`] on release.
     ///
+    /// The lock is not reentrant, and rayon work under it can deadlock: a
+    /// thread waiting in a rayon join runs other jobs of its pool meanwhile,
+    /// and one may be another frame's develop, which waits for the lock its
+    /// own thread, or a thread it helps, holds (see [`Self::host`]).
+    ///
     /// # Panics
     ///
-    /// When this thread already holds it. The lock is not reentrant, so that
-    /// would hang the thread: it happens when host work under the lock waits
-    /// in a rayon join and the waiting thread picks up another GPU job.
+    /// When this thread already holds the lock, instead of hanging. A wait
+    /// longer than the stall limit (a deadlock across threads, or a holder
+    /// stuck) names the holder: debug builds panic, release builds print it
+    /// once and keep waiting.
     fn lock_state(&self, holder: &'static str) -> Held<'_> {
-        let id = &self.state as *const Mutex<State> as usize;
-        HELD.with_borrow_mut(|held| {
+        let id = &self.state as *const parking_lot::Mutex<State> as usize;
+        HELD.with_borrow(|held| {
             assert!(
                 !held.contains(&id),
                 "the GPU lock was taken again by the thread that holds it ({holder})"
             );
-            held.push(id);
         });
         let asked = Instant::now();
         #[cfg(test)]
         self.hooks.asking();
-        let guard = lock(&self.state);
+        let guard = match self.state.try_lock_for(self.stall) {
+            Some(guard) => guard,
+            None => {
+                self.stalled(holder, asked);
+                self.state.lock()
+            }
+        };
+        HELD.with_borrow_mut(|held| held.push(id));
+        *lock(&self.holding) = Some((holder, Instant::now()));
         Held {
             guard,
             id,
             stats: &self.lock_stats,
+            holding: &self.holding,
             holder,
             asked,
             acquired: Instant::now(),
         }
+    }
+    /// Report `waiter`'s wait for the GPU lock, asked for at `asked`, as a
+    /// stall: a panic in debug builds, a line on stderr in release builds.
+    fn stalled(&self, waiter: &'static str, asked: Instant) {
+        let holder = match *lock(&self.holding) {
+            Some((holder, since)) => format!("{holder}, held for {:.1?}", since.elapsed()),
+            None => "nobody".into(),
+        };
+        let message = format!(
+            "{waiter} has waited {:.1?} for the GPU lock (holder: {holder}); a deadlock if \
+             the holder runs rayon work on a pool that runs develops",
+            asked.elapsed()
+        );
+        if cfg!(debug_assertions) {
+            panic!("{message}");
+        }
+        eprintln!("vkraw: {message}");
     }
     /// Run `work`, host computation of an operation that holds the GPU lock,
     /// on the backend's own thread pool, entered from a new thread outside
@@ -1874,10 +1913,12 @@ fn device_working_bytes(size: Size, algorithm: &dyn DemosaicAlgorithm) -> Result
 }
 /// The GPU lock held by one operation, timed for [`VulkanBackend::lock_stats`].
 struct Held<'a> {
-    guard: MutexGuard<'a, State>,
+    guard: parking_lot::MutexGuard<'a, State>,
     /// The lock's address, for [`HELD`].
     id: usize,
     stats: &'a Mutex<Vec<LockStat>>,
+    /// [`VulkanBackend::holding`], cleared on release.
+    holding: &'a Mutex<Option<(&'static str, Instant)>>,
     holder: &'static str,
     asked: Instant,
     acquired: Instant,
@@ -1902,6 +1943,9 @@ thread_local! {
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         HELD.with_borrow_mut(|held| held.retain(|&id| id != self.id));
+        // Before the guard field drops, after this: a stalled waiter never
+        // names a holder that has released the lock.
+        *lock(self.holding) = None;
         let (wait, held) = (self.wait(), self.acquired.elapsed());
         let mut stats = lock(self.stats);
         let index = match stats.iter().position(|stat| stat.holder == self.holder) {
@@ -1917,6 +1961,10 @@ impl Drop for Held<'_> {
         stats[index].record(wait, held);
     }
 }
+/// How long a wait for the GPU lock may take before it is reported as a
+/// stall. The longest legitimate holds (a cold pipeline build, a full-size
+/// 12K develop in a debug build) take seconds.
+const STALL: Duration = Duration::from_secs(30);
 /// Lock `mutex`, recovering from a panicked holder: every value guarded in
 /// this crate stays valid if its update is cut short.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

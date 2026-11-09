@@ -2079,6 +2079,46 @@ fn relocking_on_the_holding_thread_panics_instead_of_hanging() {
     drop(gpu.lock_state("after"));
 }
 
+/// The deadlock across threads that hung BRAW playback: the lock holder
+/// gives work to a pool whose worker is already running a job that waits
+/// for the lock. The stalled job reports the holder instead of waiting
+/// forever, and the holder's work then runs.
+#[test]
+fn a_stalled_wait_for_the_lock_names_the_holder_instead_of_hanging() {
+    let Some(mut gpu) = test_gpu() else { return };
+    gpu.stall = Duration::from_millis(200);
+    let gpu = &gpu;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let (report, reported) = std::sync::mpsc::channel();
+    let held = gpu.lock_state("holder");
+    // Queued first, so the pool's one worker takes it before the holder's
+    // work and waits for the lock.
+    pool.in_place_scope(|scope| {
+        scope.spawn(|_| {
+            let wait = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(gpu.lock_state("stolen develop"))
+            }));
+            let message = wait.expect_err("a stalled wait must panic in tests");
+            report.send(*message.downcast::<String>().unwrap()).unwrap();
+        });
+        let sum: u64 = pool.install(|| {
+            use rayon::prelude::*;
+            (0..1000u64).into_par_iter().sum()
+        });
+        assert_eq!(sum, 499_500);
+        drop(held);
+    });
+    let message = reported.recv().unwrap();
+    assert!(
+        message.contains("stolen develop") && message.contains("holder: holder"),
+        "{message}"
+    );
+    drop(gpu.lock_state("after"));
+}
+
 /// Host work under the GPU lock runs outside the caller's pool, and the
 /// caller runs none of its pool's other jobs meanwhile: on a one-thread
 /// pool, a job queued before the work cannot run until the work returns.
