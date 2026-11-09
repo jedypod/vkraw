@@ -231,7 +231,26 @@ impl ViewImage {
     /// The sample at display coordinates; None outside the frame and for a
     /// frame kept on the GPU, which has no host samples.
     pub fn inspect(&self, x: usize, y: usize) -> Option<Inspection> {
-        if x >= self.width || y >= self.height || self.gpu.is_some() {
+        if self.gpu.is_some() {
+            return None;
+        }
+        self.inspect_with(x, y, |x, y| self.levels[0].get(x, y))
+    }
+    /// The level-0 texel of the GPU image showing display coordinates
+    /// (`x`, `y`); None outside the frame or for a frame on the host.
+    pub fn gpu_texel(&self, x: usize, y: usize) -> Option<[usize; 2]> {
+        (x < self.width && y < self.height && self.gpu.is_some())
+            .then(|| [self.crop.x + x, self.crop.y + y])
+    }
+    /// [`Self::inspect`] with the sample given by `rgb`, such as one read
+    /// back from the GPU image at [`Self::gpu_texel`].
+    pub fn inspect_with(
+        &self,
+        x: usize,
+        y: usize,
+        rgb: impl FnOnce(usize, usize) -> [f32; 3],
+    ) -> Option<Inspection> {
+        if x >= self.width || y >= self.height {
             return None;
         }
         let (fx, fy) = (self.crop.x + x, self.crop.y + y);
@@ -241,7 +260,7 @@ impl ViewImage {
             y,
             source_x,
             source_y,
-            rgb: self.levels[0].get(x, y),
+            rgb: rgb(x, y),
             site: self.sensor_pattern.map(|p| p.channel(fx, fy)),
         })
     }
@@ -449,6 +468,12 @@ mod tests {
         assert_eq!(view.bytes(), 0);
         assert_eq!(view.gpu_origin(), [1, 2]);
         assert!(view.inspect(0, 0).is_none());
+        // The inspector reads the level-0 texel under the crop's origin back
+        // and reports it at the display coordinates.
+        assert_eq!(view.gpu_texel(3, 4), Some([4, 6]));
+        assert_eq!(view.gpu_texel(7, 0), None);
+        let i = view.inspect_with(3, 4, |_, _| [0.5, 0.25, 1.]).unwrap();
+        assert_eq!((i.x, i.y, i.rgb), (3, 4, [0.5, 0.25, 1.]));
         assert_eq!(view.gpu.unwrap().size, size);
     }
 }

@@ -5,6 +5,7 @@ mod app;
 mod details_ui;
 mod dialogs;
 mod numeric;
+mod probe;
 mod queue_ui;
 mod render;
 mod settings_ui;

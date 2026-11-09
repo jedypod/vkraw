@@ -95,6 +95,8 @@ pub struct ViewerShared {
     exposure_error: Option<String>,
     gamma_error: Option<String>,
     pub render_state: Option<egui_wgpu::RenderState>,
+    /// Reads the inspected pixel of a frame kept on the GPU back.
+    probe: crate::probe::TexelProbe,
     /// The image area (framebuffer pixels: left, top, right, bottom) and
     /// placement of the last drawn frame.
     pub last_layout: Option<([f32; 4], Placement)>,
@@ -223,6 +225,7 @@ impl ViewerShared {
             exposure_error: None,
             gamma_error: None,
             render_state: None,
+            probe: Default::default(),
             last_layout: None,
             step: 0,
             clip_step: 0,
@@ -1596,15 +1599,28 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         );
         painter.galley(at + vec2(8., 5.), galley, accent);
     }
-    // Pixel inspector from the retained float data, not display pixels.
+    // Pixel inspector from the retained float data, not display pixels: on
+    // the host, or one texel read back from a frame kept on the GPU.
     if let Some(pointer) = response.hover_pos() {
         let p = px(pointer);
         // Back to stored pixels, which the inspector reports.
-        let [x, y] = placement.image_point(p);
-        if x >= 0.
-            && y >= 0.
-            && let Some(i) = view.inspect(x as usize, y as usize)
-        {
+        let [fx, fy] = placement.image_point(p);
+        let (x, y) = (fx as usize, fy as usize);
+        let inspection = if fx < 0. || fy < 0. {
+            None
+        } else if let Some(texel) = view.gpu_texel(x, y) {
+            let rgb = s
+                .render_state
+                .as_ref()
+                .and_then(|render| s.probe.sample(render, image.id(), view, texel));
+            if rgb.is_none() {
+                ctx.request_repaint();
+            }
+            rgb.and_then(|rgb| view.inspect_with(x, y, |_, _| rgb))
+        } else {
+            view.inspect(x, y)
+        };
+        if let Some(i) = inspection {
             let rgb = correction.map_or(i.rgb, |c| c.apply(i.rgb));
             let site = i.site.map_or(String::new(), |c| {
                 format!(" · CFA site {}", ["R", "G", "B"][c])
