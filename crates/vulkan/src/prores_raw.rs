@@ -631,37 +631,30 @@ impl super::VulkanBackend {
         Ok(out)
     }
 
-    /// [`crate::decoded`]'s adapter for ProRes RAW at a decoder downscale
-    /// level: proresraw_rs's reduced decode at `scale`, then one pass that
-    /// looks each code up in `table` into three planes of `size`, as stored,
-    /// then the develop's tail, in one submission. None when the frame does
-    /// not fit the device's limits or the GPU memory limit.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn develop_prores_raw_level(
+    /// The buffers of a level develop of a `packet_len`-byte packet with
+    /// `header` to planes of `size`, and their budget with a tail of `tail`
+    /// bytes; None when a buffer exceeds a binding or the budget the memory
+    /// limit.
+    pub(crate) fn prores_level_plan(
         &self,
-        packet: &[u8],
+        header: &FrameHeader,
+        packet_len: usize,
         scale: proresraw_rs::Scale,
-        table: &[f32],
-        (size, stride): (Size, usize),
-        develop: crate::decoded::Develop<'_>,
-        route: &mut Route,
-    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        size: Size,
+        tail: u64,
+    ) -> Option<(Vec<Request>, u64)> {
         use wgpu::BufferUsages as U;
-        ensure!(table.len() == 65536, "a table of every 16-bit code");
-        let header =
-            proresraw_rs::parse_header(packet).map_err(|e| gpu_error(GpuError::Format(e)))?;
-        let plane = size.pixels() as u64 * 4;
         let request = |r: BufferRequest| Request {
             label: r.label,
             bytes: r.bytes,
             usage: r.usage,
         };
-        let decode = proresraw_rs::gpu::reduced_footprint(&header, packet.len(), scale)
+        let decode = proresraw_rs::gpu::reduced_footprint(header, packet_len, scale)
             .requests()
             .map(request);
         let planes = Request {
             label: "ProRes RAW level plane",
-            bytes: plane,
+            bytes: size.pixels() as u64 * 4,
             usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
         };
         let requests: Vec<Request> = decode
@@ -682,9 +675,6 @@ impl super::VulkanBackend {
         // Stream offsets are addressed in bits with 32-bit arithmetic.
         let fits = requests.iter().all(|r| r.bytes <= binding)
             && requests[1].bytes <= u64::from(u32::MAX / 8);
-        let Some(tail) = develop.tail_bytes(size, plane, limits) else {
-            return Ok(None);
-        };
         let budget = requests
             .iter()
             .map(|r| r.bytes)
@@ -692,9 +682,38 @@ impl super::VulkanBackend {
         let limit = self
             .memory
             .limit(self.memory_policy, self.retained_bytes(), false);
-        if !fits || usize::try_from(budget).map_or(true, |bytes| bytes > limit) {
+        (fits && usize::try_from(budget).is_ok_and(|bytes| bytes <= limit))
+            .then_some((requests, budget))
+    }
+
+    /// [`crate::decoded`]'s adapter for ProRes RAW at a decoder downscale
+    /// level: proresraw_rs's reduced decode at `scale`, then one pass that
+    /// looks each code up in `table` into three planes of `size`, as stored,
+    /// then the develop's tail, in one submission. None when the frame does
+    /// not fit the device's limits or the GPU memory limit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn develop_prores_raw_level(
+        &self,
+        packet: &[u8],
+        scale: proresraw_rs::Scale,
+        table: &[f32],
+        (size, stride): (Size, usize),
+        develop: crate::decoded::Develop<'_>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        use wgpu::BufferUsages as U;
+        ensure!(table.len() == 65536, "a table of every 16-bit code");
+        let header =
+            proresraw_rs::parse_header(packet).map_err(|e| gpu_error(GpuError::Format(e)))?;
+        let plane = size.pixels() as u64 * 4;
+        let Some(tail) = develop.tail_bytes(size, plane, &self.limits) else {
             return Ok(None);
-        }
+        };
+        let Some((requests, budget)) =
+            self.prores_level_plan(&header, packet.len(), scale, size, tail)
+        else {
+            return Ok(None);
+        };
         let pipelines = self.prores_raw_pipelines()?;
         // The decode's parameters, packet, streams and skipped squares, and
         // the table.
