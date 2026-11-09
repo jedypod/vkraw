@@ -117,7 +117,7 @@ impl Develop<'_> {
     /// whose packed planes fit one binding; beyond it the host rounds, as
     /// for a demosaic.
     pub(crate) fn half(&self, size: Size, limits: &wgpu::Limits) -> bool {
-        self.output == Output::Half
+        self.output.half_fallback()
             && output::packed_bytes(size)
                 <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
     }

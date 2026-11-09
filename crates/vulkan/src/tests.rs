@@ -93,7 +93,7 @@ fn device_allocations_match_algorithm_descriptors() {
         };
         for output in [Output::Float, Output::Half] {
             gpu.release_workspace();
-            gpu.try_develop(algorithm, &input, curve, &color, output)
+            gpu.try_develop(algorithm, &input, curve, &color, output.clone())
                 .unwrap()
                 .unwrap();
             let held = gpu.lock_state("test");
@@ -260,7 +260,7 @@ fn auto(gpu: VulkanBackend) -> AutoBackend {
 fn rgb(developed: Developed) -> RgbImage<Linear> {
     match developed {
         Developed::Rgb(rgb) => rgb,
-        Developed::Half(_) | Developed::Gpu(_) => panic!("float output"),
+        Developed::Half(_) | Developed::Gpu(_) | Developed::Video(_) => panic!("float output"),
     }
 }
 /// A whole frame that runs out of device memory is replanned as device
@@ -415,7 +415,8 @@ fn cpu_fallback_reuses_the_linear_mosaic_and_matches_a_cpu_run() {
     let starved = auto(VulkanBackend::new().unwrap().with_memory_limit(1).unwrap());
     for output in [Output::Float, Output::Half] {
         let actual =
-            vkraw_core::develop::develop_for_output(frame(), &options, &starved, output).unwrap();
+            vkraw_core::develop::develop_for_output(frame(), &options, &starved, output.clone())
+                .unwrap();
         let expected =
             vkraw_core::develop::develop_for_output(frame(), &options, &CpuBackend, output)
                 .unwrap();

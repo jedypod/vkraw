@@ -86,7 +86,7 @@ pub fn run(
         |_, frame, _, lanes| {
             let threads = rayon::current_num_threads() / lanes;
             Ok(Packet {
-                data: encode::encode(&frame.pixels, frame.crop, &target, settings, threads)?,
+                data: encode::encode(&mut frame.pixels, frame.crop, &target, settings, threads)?,
                 width: frame.crop.width,
                 height: frame.crop.height,
                 pixel_aspect: settings

@@ -1461,6 +1461,9 @@ fn encode_frame(
         develop::DevelopedPixels::Gpu(_) => {
             anyhow::bail!("an exported frame was kept on the GPU")
         }
+        develop::DevelopedPixels::Video(_) => {
+            anyhow::bail!("an exported image frame was converted to Y'CbCr")
+        }
         develop::DevelopedPixels::Cfa {
             plane,
             pattern,

@@ -532,9 +532,15 @@ impl ComputeBackend for AutoBackend {
             "develop",
             route,
             |gpu, step, part| match step {
-                Step::Device => {
-                    gpu.try_develop_resident(algorithm, input, curve, color, output, resident, part)
-                }
+                Step::Device => gpu.try_develop_resident(
+                    algorithm,
+                    input,
+                    curve,
+                    color,
+                    output.clone(),
+                    resident,
+                    part,
+                ),
                 // Tiles upload the host's samples, which a sparse frame
                 // does not have in full.
                 Step::DeviceTiles(_)
@@ -584,7 +590,7 @@ impl ComputeBackend for AutoBackend {
                     input,
                     curve,
                     color,
-                    output,
+                    output.clone(),
                     correction.clone(),
                     part,
                 ),
@@ -629,7 +635,13 @@ impl ComputeBackend for AutoBackend {
             route,
             |gpu, step, part| match step {
                 Step::Device => gpu.try_develop_mosaic_lateral_ca(
-                    algorithm, input, curve, color, output, correction, part,
+                    algorithm,
+                    input,
+                    curve,
+                    color,
+                    output.clone(),
+                    correction,
+                    part,
                 ),
                 // Never planned: the route has no tiles.
                 Step::DeviceTiles(_) => Ok(None),

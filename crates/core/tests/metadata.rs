@@ -105,7 +105,7 @@ fn exif_and_gamut_metadata_survive_rgb_and_bayer_encoding() {
                 frame.output_gamut.as_ref(),
             )
             .unwrap(),
-            DevelopedPixels::Gpu(_) => unreachable!("a host develop"),
+            DevelopedPixels::Gpu(_) | DevelopedPixels::Video(_) => unreachable!("a host develop"),
             DevelopedPixels::Cfa {
                 plane,
                 pattern,

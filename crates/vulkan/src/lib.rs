@@ -1314,7 +1314,7 @@ impl VulkanBackend {
         let limits = &self.limits;
         // Packed half planes are bound as one buffer; beyond the binding
         // limit, round on the host instead.
-        let half = output == Output::Half
+        let half = output.half_fallback()
             && output::packed_bytes(input.size())
                 <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         let program = curve

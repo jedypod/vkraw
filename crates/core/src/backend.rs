@@ -385,6 +385,8 @@ pub enum Developed {
     Half(crate::image::HalfRgbImage),
     /// Kept on the GPU ([`Output::Gpu`]).
     Gpu(GpuImage),
+    /// Y'CbCr codes of [`Output::Video`]'s crop.
+    Video(crate::prores::encode::VideoPlanes),
 }
 impl Developed {
     /// Binary16 samples, rounding f32 output as the EXR writer would; an
@@ -394,6 +396,7 @@ impl Developed {
             Self::Rgb(rgb) => Ok(crate::image::HalfRgbImage::from_rgb(&rgb)),
             Self::Half(half) => Ok(half),
             Self::Gpu(_) => anyhow::bail!("a frame kept on the GPU has no host samples"),
+            Self::Video(_) => anyhow::bail!("a Y'CbCr frame has no RGB samples"),
         }
     }
 }
@@ -510,7 +513,7 @@ pub struct DecoderPlanes {
 pub use crate::trace::Route;
 
 /// The samples a GPU develop returns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Output {
     /// f32 RGB on the host.
     Float,
@@ -521,6 +524,36 @@ pub enum Output {
     /// host, a tiled develop, a frame beyond its texture size) returns
     /// [`Developed::Rgb`] instead.
     Gpu,
+    /// A movie frame's Y'CbCr codes ([`Developed::Video`]). A backend that
+    /// cannot convert this frame on its device returns [`Developed::Half`] or
+    /// [`Developed::Rgb`] instead, which the encoder converts on the host.
+    Video(VideoOutput),
+}
+impl Output {
+    /// Whether host RGB this output may fall back to is best rounded to
+    /// binary16: the movie encoder reads no more than half precision.
+    pub fn half_fallback(&self) -> bool {
+        matches!(self, Self::Half | Self::Video(_))
+    }
+    /// This output with [`VideoOutput::crop`] set to `crop` when unset.
+    pub fn cropped(self, crop: crate::image::Rect) -> Self {
+        match self {
+            Self::Video(VideoOutput { target, crop: None }) => Self::Video(VideoOutput {
+                target,
+                crop: Some(crop),
+            }),
+            output => output,
+        }
+    }
+}
+/// What [`Output::Video`] converts to, and which part of the frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoOutput {
+    pub target: std::sync::Arc<crate::prores::encode::VideoTarget>,
+    /// The rectangle of the developed frame to convert, in its output
+    /// orientation and pixels; None converts the whole frame. A develop sets
+    /// it to its output crop before asking the backend.
+    pub crop: Option<crate::image::Rect>,
 }
 impl From<crate::encoding::ExrSampleType> for Output {
     fn from(sample_type: crate::encoding::ExrSampleType) -> Self {

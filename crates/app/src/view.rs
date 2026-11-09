@@ -136,6 +136,7 @@ impl ViewImage {
                 (image.size(), None, None)
             }
             DevelopedPixels::Gpu(image) => (image.size, None, None),
+            DevelopedPixels::Video(_) => anyhow::bail!("a Y'CbCr movie frame cannot be viewed"),
             DevelopedPixels::Cfa {
                 plane,
                 pattern,

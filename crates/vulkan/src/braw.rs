@@ -920,7 +920,7 @@ mod tests {
                 let develop = crate::decoded::Develop {
                     orientation,
                     color: &color,
-                    output,
+                    output: output.clone(),
                     correction: None,
                     post: None,
                 };
@@ -957,7 +957,7 @@ mod tests {
                             }
                         }
                     }
-                    Developed::Gpu(_) => unreachable!("host output requested"),
+                    Developed::Gpu(_) | Developed::Video(_) => unreachable!("RGB output requested"),
                     Developed::Half(half) => {
                         assert_eq!(output, Output::Half);
                         let expected = HalfRgbImage::from_rgb(&expected);

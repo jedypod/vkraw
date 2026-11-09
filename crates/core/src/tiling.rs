@@ -551,7 +551,7 @@ impl<'a> MemoryLimitedBackend<'a> {
                 &tile,
                 curve,
                 color,
-                develop_output,
+                develop_output.clone(),
                 None,
                 &mut fused,
             )? {
@@ -599,6 +599,7 @@ impl<'a> MemoryLimitedBackend<'a> {
                             Developed::Rgb(rgb) => Ok(rgb),
                             Developed::Half(_) => anyhow::bail!("f32 tile returned half samples"),
                             Developed::Gpu(_) => anyhow::bail!("f32 tile stayed on the GPU"),
+                            Developed::Video(_) => anyhow::bail!("f32 tile became Y'CbCr"),
                         }
                     })?),
                     TileOutput::Half => Developed::Half(
@@ -767,7 +768,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         resident: Option<&crate::backend::Resident>,
         route: &mut trace::Route,
     ) -> Result<Option<Developed>> {
-        let half = output == Output::Half;
+        let half = output.half_fallback();
         // A device failure mid-frame changes the inner backend's costs; plan
         // once more for the host route within the same allowance.
         for retry in [false, true] {

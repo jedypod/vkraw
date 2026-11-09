@@ -158,7 +158,7 @@ fn matrix(bits: u8, tag: u8) -> [Row; 3] {
 /// [`Transform`], then the tagged matrix with video-range scaling, 4:2:2 pair
 /// averaging and rounding to the profile's bits. The host conversion reads it,
 /// and a backend that converts on its device ([`crate::backend::Output::Video`])
-/// may upload it once, keyed by [`Self::id`].
+/// uploads it once, keyed by [`Self::id`].
 pub struct VideoTarget {
     id: u64,
     transform: Arc<Transform>,
@@ -230,7 +230,7 @@ impl std::fmt::Debug for VideoTarget {
 /// A frame's Y'CbCr codes for [`VideoTarget`]: Y, Cb and Cr planes of
 /// little-endian u16 codes, rows tightly packed, chroma rows
 /// [`VideoTarget::chroma_width`] samples wide.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct VideoPlanes {
     pub width: usize,
     pub height: usize,
@@ -326,6 +326,7 @@ pub fn convert(pixels: &DevelopedPixels, crop: Rect, target: &VideoTarget) -> Re
         }
         DevelopedPixels::Cfa { .. } => bail!("ProRes movies need demosaiced RGB, not CFA samples"),
         DevelopedPixels::Gpu(_) => bail!("a movie frame was kept on the GPU"),
+        DevelopedPixels::Video(_) => bail!("a movie frame is already Y'CbCr"),
     };
     let (w, h) = (crop.width, crop.height);
     let (is444, m, limits) = (target.is444, &target.rows, target.limits);
@@ -426,15 +427,32 @@ fn compress(planes: VideoPlanes, settings: &Settings, threads: usize) -> Result<
     Ok(encoder.receive_packet().context("ProRes encode")?.data)
 }
 
-/// Encode `crop` of developed scene-linear RGB as one ProRes frame.
+/// Encode `crop` of a developed frame as one ProRes frame: scene-linear RGB
+/// converted on the host, or Y'CbCr a backend already converted for `target`
+/// (the crop applied, so it must match the crop's size), whose planes are moved
+/// out of `pixels`.
 pub fn encode(
-    pixels: &DevelopedPixels,
+    pixels: &mut DevelopedPixels,
     crop: Rect,
     target: &VideoTarget,
     settings: &Settings,
     threads: usize,
 ) -> Result<Vec<u8>> {
-    compress(convert(pixels, crop, target)?, settings, threads)
+    let planes = match pixels {
+        DevelopedPixels::Video(planes) => {
+            ensure!(
+                (planes.width, planes.height) == (crop.width, crop.height),
+                "Y'CbCr frame is {}x{}, its crop {}x{}",
+                planes.width,
+                planes.height,
+                crop.width,
+                crop.height
+            );
+            std::mem::take(planes)
+        }
+        pixels => convert(pixels, crop, target)?,
+    };
+    compress(planes, settings, threads)
 }
 
 /// A video-black frame (Y at 16, chroma at 128 in 8-bit terms), for missing frames.
@@ -515,7 +533,14 @@ mod tests {
         threads: usize,
     ) -> Result<Vec<u8>> {
         let target = VideoTarget::new(transform.clone(), settings);
-        super::encode(pixels, crop, &target, settings, threads)
+        let planes = convert(pixels, crop, &target)?;
+        super::encode(
+            &mut DevelopedPixels::Video(planes),
+            crop,
+            &target,
+            settings,
+            threads,
+        )
     }
 
     #[test]

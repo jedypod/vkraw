@@ -315,6 +315,8 @@ pub enum DevelopedPixels {
     RgbHalf(HalfRgbImage),
     /// Output RGB kept on the GPU for the window ([`Output::Gpu`]).
     Gpu(crate::backend::GpuImage),
+    /// A movie frame's Y'CbCr codes, its crop applied ([`Output::Video`]).
+    Video(crate::prores::encode::VideoPlanes),
     /// Mosaic samples in output orientation; `pattern` maps plane
     /// coordinates to colors.
     Cfa {
@@ -897,6 +899,8 @@ pub(crate) fn develop_reconstructed(
     if let Some(mode) = options.cfa {
         return develop_cfa(frame, options, mode, crop, highlights);
     }
+    // A movie frame converted on the device is cropped there.
+    let output = output.cropped(downsampled(crop, options.algorithm.descriptor().downsample));
     // Metadata keeps reporting rectangles in sensor coordinates.
     let (applied, size) = (frame.applied_orientation, frame.mosaic.size());
     let sensor = move |r: Rect| applied.inverse().rect(r, size);
@@ -1013,7 +1017,7 @@ pub(crate) fn develop_reconstructed(
                 &frame.mosaic,
                 options.transfer(),
                 &pixel_color,
-                output,
+                output.clone(),
                 correction.clone(),
                 &mut fused,
             )?;
@@ -1027,7 +1031,7 @@ pub(crate) fn develop_reconstructed(
             &frame.mosaic,
             options.transfer(),
             &pixel_color,
-            output,
+            output.clone(),
             mosaic,
             &mut fused,
         )? {
@@ -1052,7 +1056,7 @@ pub(crate) fn develop_reconstructed(
                     &frame.mosaic,
                     options.transfer(),
                     &pixel_color,
-                    output,
+                    output.clone(),
                     None,
                     &mut fused,
                 )?
@@ -1081,6 +1085,7 @@ pub(crate) fn develop_reconstructed(
                 Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
                 Developed::Half(half) => DevelopedPixels::RgbHalf(half),
                 Developed::Gpu(image) => DevelopedPixels::Gpu(image),
+                Developed::Video(planes) => DevelopedPixels::Video(planes),
             },
             demosaic_time,
             Duration::ZERO,
@@ -1758,7 +1763,7 @@ fn develop_sparse(
         mosaic_lateral_ca: None,
         time: Duration::ZERO,
     };
-    match develop_prepared(raw, options, backend, output, highlights) {
+    match develop_prepared(raw, options, backend, output.clone(), highlights) {
         Err(error)
             if error
                 .downcast_ref::<crate::backend::SparseDeclined>()
@@ -1817,7 +1822,7 @@ pub fn develop_deferred(
         &frame.job,
         frame.applied_orientation,
         &pixel_color,
-        output,
+        output.clone().cropped(crop),
         correction,
         options.rgb_post_filter(),
         &mut route,
@@ -1867,6 +1872,7 @@ pub fn develop_deferred(
             Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
             Developed::Half(half) => DevelopedPixels::RgbHalf(half),
             Developed::Gpu(image) => DevelopedPixels::Gpu(image),
+            Developed::Video(planes) => DevelopedPixels::Video(planes),
         },
         crop,
         applied_orientation,
