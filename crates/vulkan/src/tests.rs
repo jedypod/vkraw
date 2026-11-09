@@ -968,6 +968,91 @@ fn half_output_packs_every_orientation_as_the_host_turns_the_planes() {
         assert_eq!(&device, host.planes(), "orientation {exif}");
     }
 }
+/// Run only the turn of f32 planes of `size` to `orientation`.
+fn orient_on_device(
+    gpu: &VulkanBackend,
+    planes: [&[f32]; 3],
+    size: Size,
+    orientation: Orientation,
+) -> [Vec<f32>; 3] {
+    let buffers = planes.map(|data| {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (data.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue
+            .write_buffer(&buffer, 0, bytemuck::cast_slice(data));
+        buffer
+    });
+    let guard = gpu.lock_state("test");
+    let state: &State = &guard;
+    state.borrow_mut().open_test_frame();
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let turned = gpu
+        .dispatch_orient(
+            state,
+            &mut encoder,
+            [&buffers[0], &buffers[1], &buffers[2]],
+            size,
+            orientation,
+        )
+        .unwrap();
+    let bytes = output::oriented_bytes(size) - 4;
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: bytes,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    encoder.copy_buffer_to_buffer(&turned, 4, &readback, 0, bytes);
+    let submission = gpu.queue.submit([encoder.finish()]);
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, |r| r.unwrap());
+    gpu.device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })
+        .unwrap();
+    let mapped = readback.slice(..).get_mapped_range();
+    let samples: &[f32] = bytemuck::cast_slice(&mapped);
+    std::array::from_fn(|c| {
+        let n = size.pixels();
+        samples[c * n..(c + 1) * n].to_vec()
+    })
+}
+/// The turn writes each orientation's f32 planes exactly as the host turns
+/// them ([`Plane::from_fn_oriented`]), in a non-square size.
+#[test]
+fn float_output_turns_every_orientation_as_the_host_turns_the_planes() {
+    let Some(gpu) = test_gpu() else { return };
+    let size = Size::new(7, 5).unwrap();
+    let planes: [Vec<f32>; 3] = std::array::from_fn(|c| {
+        (0..size.pixels())
+            .map(|i| (i + 100 * c) as f32 / 4. - 3.)
+            .collect()
+    });
+    for exif in 1..=8 {
+        let orientation = Orientation(exif);
+        let device = orient_on_device(
+            &gpu,
+            planes.each_ref().map(Vec::as_slice),
+            size,
+            orientation,
+        );
+        let host = planes.each_ref().map(|plane| {
+            Plane::from_fn_oriented(size, orientation, |x, y| plane[y * size.width + x])
+        });
+        for (device, host) in device.iter().zip(&host) {
+            assert_eq!(device.as_slice(), host.data(), "orientation {exif}");
+        }
+    }
+}
 /// Run only the float colour stage over `planes`, `unfused` or not.
 fn color_on_device(
     gpu: &VulkanBackend,

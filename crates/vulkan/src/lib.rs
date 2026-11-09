@@ -58,8 +58,8 @@ pub(crate) struct Tail<'a> {
     pub mosaic: Option<&'a lateral_ca::MosaicWarp>,
     /// A copy of the input parked on the GPU, which the input plane claims.
     pub resident: Option<&'a vkraw_core::backend::Resident>,
-    /// The orientation half output is packed in; f32 planes come back as
-    /// they are.
+    /// The orientation the output comes back in, half or f32; an identity
+    /// orientation returns the planes as they are.
     pub orientation: Orientation,
     pub epilogue: Epilogue<'a>,
 }
@@ -107,7 +107,7 @@ pub(crate) struct Readback {
     /// Packed binary16 planes after a flag word, rather than three f32 planes.
     packed: bool,
     size: Size,
-    /// The size of packed output, in its orientation.
+    /// The size of the output, in its orientation.
     output: Size,
     /// The bytes of one f32 plane.
     bytes: u64,
@@ -1039,6 +1039,18 @@ impl VulkanBackend {
             }
             Epilogue::None => None,
         };
+        // F32 output in another orientation reads back the turned planes.
+        let turned = match (&packed, tail.orientation) {
+            (None, orientation) if orientation != Orientation::IDENTITY => {
+                Some(self.dispatch_orient(state, &mut encoder, planes, size, orientation)?)
+            }
+            _ => None,
+        };
+        let bytes = if turned.is_some() {
+            size.pixels() as u64 * 4
+        } else {
+            bytes
+        };
         // Half output downloads its packed planes instead of three f32 planes.
         let download = packed
             .as_ref()
@@ -1058,6 +1070,9 @@ impl VulkanBackend {
         });
         if let Some(packed) = &packed {
             encoder.copy_buffer_to_buffer(packed, 0, readback, 0, download);
+        } else if let Some(turned) = &turned {
+            // Past the flags word, which the turn leaves unused.
+            encoder.copy_buffer_to_buffer(turned, 4, readback, 0, download);
         } else {
             for (i, p) in planes.into_iter().enumerate() {
                 encoder.copy_buffer_to_buffer(p, 0, readback, bytes * i as u64, bytes);
@@ -1212,7 +1227,7 @@ impl Readback {
                 if !finite {
                     return Err(FrameError("processing produced nonfinite RGB".into()).into());
                 }
-                Plane::new(size, samples)
+                Plane::new(output, samples)
             })
             .collect();
         drop(mapped);

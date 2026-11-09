@@ -49,24 +49,34 @@ impl Pipelines {
 /// Bytes the tail of a deferred develop of a frame of `size`, whose f32
 /// planes are `plane` bytes each, takes after the decode: the lateral CA
 /// correction's workspace with `lateral`, then for half output the packed
-/// planes and their readback, or the three f32 planes' readback.
-pub(crate) fn tail_bytes(size: Size, plane: u64, half: bool, lateral: bool) -> Option<u64> {
+/// planes and their readback, or the three f32 planes' readback, preceded
+/// when `turned` by the planes turned to the output orientation.
+pub(crate) fn tail_bytes(
+    size: Size,
+    plane: u64,
+    half: bool,
+    turned: bool,
+    lateral: bool,
+) -> Option<u64> {
     let lateral = match lateral {
         true => u64::try_from(lateral_ca::device_bytes(size, false)?).ok()?,
         false => 0,
     };
     let output = match half {
         true => output::packed_bytes(size).checked_mul(2)?,
+        false if turned => plane
+            .checked_mul(3)?
+            .checked_add(output::oriented_bytes(size))?,
         false => plane.checked_mul(3)?,
     };
     lateral.checked_add(output)?.checked_add(PARAMETERS)
 }
 
-/// The larger [`tail_bytes`] of half and f32 output, for a budget planned
-/// before the sample type is known.
+/// The larger [`tail_bytes`] of half and turned f32 output, for a budget
+/// planned before the sample type and orientation are known.
 pub(crate) fn largest_tail(size: Size, plane: u64, lateral: bool) -> Option<u64> {
-    let half = tail_bytes(size, plane, true, lateral)?;
-    Some(half.max(tail_bytes(size, plane, false, lateral)?))
+    let half = tail_bytes(size, plane, true, false, lateral)?;
+    Some(half.max(tail_bytes(size, plane, false, true, lateral)?))
 }
 
 /// What a deferred develop asks of the tail: the output's orientation,
@@ -93,6 +103,7 @@ impl Develop<'_> {
             size,
             plane,
             self.half(size, limits),
+            self.orientation != Orientation::IDENTITY,
             self.correction.is_some(),
         )
     }
@@ -113,8 +124,7 @@ impl VulkanBackend {
     /// the decoder's work into them, then the tail on the planes it names
     /// (each of `size`, `plane` bytes), in one submission; only the output
     /// is read back, waited for and copied without the GPU lock. f32
-    /// output, coloured as stored, is turned here as the host turns the
-    /// planes it decodes.
+    /// output is turned to the orientation on the GPU too.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_deferred(
         &self,
@@ -132,10 +142,7 @@ impl VulkanBackend {
     ) -> Result<GpuDeveloped> {
         use crate::{Epilogue, Output, Tail};
         use std::time::Instant;
-        use vkraw_core::{
-            backend::Developed,
-            image::{Plane, RgbImage},
-        };
+        use vkraw_core::{backend::Developed, image::RgbImage};
         let half = develop.half(size, &self.limits);
         let lateral = develop
             .correction
@@ -254,18 +261,9 @@ impl VulkanBackend {
         }
         self.finish_profile(state, counts, frame);
         drop(guard);
-        let orientation = develop.orientation;
         let developed = match output? {
             Output::Half(half) => Developed::Half(half),
-            Output::Rgb(rgb) => {
-                Developed::Rgb(RgbImage::from_planes(rgb.into_planes().map(|plane| {
-                    if orientation == Orientation::IDENTITY {
-                        return plane;
-                    }
-                    let samples = plane.data();
-                    Plane::from_fn_oriented(size, orientation, |x, y| samples[y * size.width + x])
-                }))?)
-            }
+            Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
         };
         Ok(GpuDeveloped {
             developed,

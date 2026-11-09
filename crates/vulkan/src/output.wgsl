@@ -95,3 +95,13 @@ fn color(p:u32)->vec3<f32> {
  for(var ch=0u;ch<3u;ch++){packed.data[ch*u.words+i]=word[ch];}
  if(flags!=0u){atomicOr(&packed.flags,flags);}
 }
+// Float output: the three planes turned to the output orientation, stored as
+// f32 bits after the flags word (unused) in the buffer the pack writes.
+@compute @workgroup_size(256) fn orient(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32){
+ let p=(g.y*u.groups_x+g.x)*256u+lane;
+ if(p>=u.n){return;}
+ let q=source_index(p);
+ packed.data[p]=bitcast<u32>(red[q]);
+ packed.data[u.n+p]=bitcast<u32>(green[q]);
+ packed.data[2u*u.n+p]=bitcast<u32>(blue[q]);
+}
