@@ -266,6 +266,7 @@ fn lut_group(
 }
 
 struct Tile {
+    texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
     bytes: usize,
     used: u64,
@@ -301,6 +302,12 @@ pub struct ImageRenderer {
     srgb_target: bool,
     image: Option<ImageId>,
     tiles: HashMap<TileKey, Tile>,
+    /// Textures of a replaced image by size, for the new image's tiles to
+    /// write into; emptied at the end of each `prepare`.
+    spare: HashMap<(u32, u32), Vec<Tile>>,
+    /// Tile textures created so far.
+    #[cfg(test)]
+    created: usize,
     draws: Vec<(TileKey, u32)>,
     frame: u64,
     budget: usize,
@@ -435,6 +442,9 @@ impl ImageRenderer {
             srgb_target: target.is_srgb(),
             image: None,
             tiles: HashMap::new(),
+            spare: HashMap::new(),
+            #[cfg(test)]
+            created: 0,
             draws: Vec::new(),
             frame: 0,
             budget: GPU_BUDGET,
@@ -466,6 +476,7 @@ impl ImageRenderer {
         self.image = None;
         self.pending = false;
     }
+    /// Write `texels` into a spare texture of their size, or a new one.
     fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -473,42 +484,55 @@ impl ImageRenderer {
         key: TileKey,
         (width, height, texels): Texels,
     ) {
-        let texture = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let spare = self.spare.get_mut(&(width, height)).and_then(Vec::pop);
+        let mut tile = spare.unwrap_or_else(|| {
+            #[cfg(test)]
+            {
+                self.created += 1;
+            }
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("vkraw image tile"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba32Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            bytemuck::cast_slice(&texels),
-        );
-        let view = texture.create_view(&Default::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vkraw image tile"),
-            layout: &self.tile_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            }],
-        });
-        self.tiles.insert(
-            key,
+            });
+            let view = texture.create_view(&Default::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vkraw image tile"),
+                layout: &self.tile_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                }],
+            });
             Tile {
+                texture,
                 bind_group,
                 bytes: texels.len() * 4,
-                used: self.frame,
+                used: 0,
+            }
+        });
+        queue.write_texture(
+            tile.texture.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 16),
+                rows_per_image: Some(height),
             },
+            size,
         );
+        tile.used = self.frame;
+        self.tiles.insert(key, tile);
     }
     /// Upload what `frame.quads` need (within the per-frame limit), choose
     /// coarser resident tiles for the rest, and record this frame's draws.
@@ -528,8 +552,19 @@ impl ImageRenderer {
         // snapshot comparison.
         let replaced = self.image.is_some_and(|shown| shown != image_id);
         self.image = Some(image_id);
-        self.tiles
-            .retain(|key, _| key.0 == image_id || Some(key.0) == comparison_image);
+        // A replaced image's textures are rewritten with the new one's tiles:
+        // creating a texture per tile per played frame cost more than the
+        // copy itself.
+        for (_, tile) in self
+            .tiles
+            .extract_if(|key, _| key.0 != image_id && Some(key.0) != comparison_image)
+        {
+            let size = tile.texture.size();
+            self.spare
+                .entry((size.width, size.height))
+                .or_default()
+                .push(tile);
+        }
         // Progressive loading is useful for panning and a first preview, but
         // revealing a replacement tile by tile flashes coarse blocks over the
         // image, so a replacement uploads every visible tile at once.
@@ -598,6 +633,7 @@ impl ImageRenderer {
         for (key, texels) in missing.into_iter().zip(packed) {
             self.upload(device, queue, key, texels);
         }
+        self.spare.clear();
         self.pending = false;
         let mut vertices = Vec::with_capacity(quads.len() * 6);
         self.draws.clear();
@@ -1210,16 +1246,24 @@ mod tests {
             (
                 renderer.pending,
                 read_prepared(&device, &queue, format, &renderer, size),
+                renderer.created,
             )
         };
         // The first frame loads progressively.
         assert!(prepare(&a, (1, 0)).0);
-        while prepare(&a, (1, 0)).0 {}
-        // The clip's next frame is complete on its first presentation.
-        let (pending, pixels) = prepare(&b, (1, 1));
+        let created = loop {
+            let (pending, _, created) = prepare(&a, (1, 0));
+            if !pending {
+                break created;
+            }
+        };
+        // The clip's next frame is complete on its first presentation, and
+        // written into the previous frame's textures.
+        let (pending, pixels, now) = prepare(&b, (1, 1));
         let wrong = pixels.iter().filter(|p| p[0] != 64 && p[0] != 191).count();
         assert!(!pending);
         assert_eq!(wrong, 0, "the next frame exposes coarse or stale tiles");
+        assert_eq!(now, created, "textures were not reused");
     }
     #[test]
     fn presented_framebuffer_values_follow_the_display_formula() {
