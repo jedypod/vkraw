@@ -118,9 +118,13 @@ impl Settings {
             Demosaic::Fast => s.algorithm = FAST_ALGORITHM.into(),
         }
         s.lowpass = false;
-        // The half-size demosaic averages; for MHC in motion a log round
-        // trip is not worth its two passes over the frame either.
-        s.demosaic_transfer = "linear".into();
+        // The half-size demosaic averages, so a log round trip would only
+        // cost two passes over the frame. MHC keeps the configured transfer:
+        // in linear its fixed filters ring green and magenta along every
+        // fine dark edge against a bright sky.
+        if plan.demosaic != Demosaic::Fast {
+            s.demosaic_transfer = "linear".into();
+        }
         s.highlight = "off".into();
         s.hot_pixels = false;
         s.lateral_ca = LateralCaMode::Off;
@@ -167,6 +171,10 @@ mod tests {
         };
         let settings = Settings::default().scrubbing(fast).unwrap();
         assert_eq!(settings.algorithm, FAST_ALGORITHM);
+        assert_eq!(
+            settings.demosaic_transfer,
+            Settings::default().demosaic_transfer
+        );
         settings.resolve(&Registries::BUILTIN).unwrap();
     }
     #[test]
