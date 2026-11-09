@@ -409,6 +409,9 @@ struct LaneState {
     request: Option<(u64, Arc<Effective>, usize)>,
     queue: VecDeque<(FrameId, FrameSource)>,
     running: Vec<(FrameSource, Arc<AtomicBool>)>,
+    /// Frames finished for these settings and still listed: the window may
+    /// list one again before its result arrives.
+    done: Vec<FrameSource>,
     shutdown: bool,
 }
 #[derive(Default)]
@@ -432,19 +435,23 @@ impl Lane {
             .request
             .as_ref()
             .is_some_and(|(_, e, _)| e.processing_key() == key);
+        let listed = |source: &FrameSource| same && request.frames.iter().any(|(_, f)| f == source);
         s.running.retain(|(source, cancel)| {
-            let keep = same && request.frames.iter().any(|(_, f)| f == source);
+            let keep = listed(source);
             if !keep {
                 cancel.store(true, Ordering::Relaxed);
             }
             keep
         });
-        let running: Vec<_> = s.running.iter().map(|(f, _)| f.clone()).collect();
-        s.queue = request
+        s.done.retain(listed);
+        let LaneState { running, done, .. } = &*s;
+        let queue = request
             .frames
-            .into_iter()
-            .filter(|(_, f)| !running.contains(f))
+            .iter()
+            .filter(|(_, f)| !running.iter().any(|(r, _)| r == f) && !done.contains(f))
+            .cloned()
             .collect();
+        s.queue = queue;
         s.request = Some((
             request.revision,
             Arc::new(request.effective),
@@ -456,6 +463,7 @@ impl Lane {
         let mut s = self.state.lock().unwrap();
         s.request = None;
         s.queue.clear();
+        s.done.clear();
         for (_, cancel) in s.running.drain(..) {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -494,7 +502,12 @@ impl Lane {
     }
     fn done(&self, job: &LaneJob) {
         let mut s = self.state.lock().unwrap();
+        let before = s.running.len();
         s.running.retain(|(_, c)| !Arc::ptr_eq(c, &job.cancel));
+        // Still listed for the same settings (a cancelled job was removed).
+        if s.running.len() < before && !job.cancel.load(Ordering::Relaxed) {
+            s.done.push(job.source.clone());
+        }
         self.changed.notify_all();
     }
     fn busy(&self) -> bool {

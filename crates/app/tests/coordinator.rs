@@ -1041,6 +1041,39 @@ fn playback_develops_every_listed_frame_as_the_preview_does_and_leaves_its_cache
 }
 
 #[test]
+fn a_finished_frame_still_listed_is_not_developed_again() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng", "c.dng", "d.dng"]);
+    let h = Harness::new();
+    let effective = settings().resolve(&Registries::BUILTIN).unwrap();
+    let request = |frames: &[FrameId]| PlaybackRequest {
+        revision: 1,
+        effective: effective.clone(),
+        frames: playback_frames(&queue, frames),
+        workers: 1,
+    };
+    h.coordinator.request_playback(request(&ids));
+    let mut events = h.until(|e| matches!(e, Event::Playback(PlaybackEvent::Ready(_))));
+    // The window has not taken the first frame yet and lists it again.
+    h.coordinator.request_playback(request(&ids));
+    let mut seen = 1;
+    events.extend(h.until(|e| {
+        seen += matches!(e, Event::Playback(PlaybackEvent::Ready(_))) as usize;
+        seen == ids.len()
+    }));
+    let mut frames: Vec<_> = playback_ready(&events).iter().map(|i| i.frame).collect();
+    frames.sort();
+    assert_eq!(frames, ids, "each frame once");
+
+    // A frame that left the list and comes back, as at a loop, develops again.
+    h.coordinator.request_playback(request(&ids[1..2]));
+    h.coordinator.request_playback(request(&ids[..1]));
+    let events = h.until(|e| matches!(e, Event::Playback(PlaybackEvent::Ready(_))));
+    let again: Vec<_> = playback_ready(&events).iter().map(|i| i.frame).collect();
+    assert_eq!(again, [ids[0]]);
+}
+
+#[test]
 fn a_new_playback_list_for_other_settings_cancels_the_old_one() {
     let d = tempfile::tempdir().unwrap();
     let (queue, ids) = shoot(d.path(), &["a.dng", "b.dng", "c.dng", "d.dng", "e.dng"]);
