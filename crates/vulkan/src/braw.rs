@@ -122,6 +122,12 @@ fn frame_error(error: braw_rs::Error) -> anyhow::Error {
 /// Record the transforms and the reconstruction of `crop` into `encoder`,
 /// in the buffers of [`footprint`]'s order (without the readback): the
 /// planes land in `buffers[RED..RED + 3]`.
+///
+/// braw_rs packs the coefficients for upload with a rayon parallel loop on
+/// the calling pool. Callers hold the GPU lock, so they run this through
+/// [`VulkanBackend::host`]: on the frame pool a thread waiting in that loop
+/// can pick up another frame's decode, which then waits for the lock
+/// forever (seen as a hung preview after pausing BRAW playback).
 #[allow(clippy::too_many_arguments)]
 fn record_braw(
     device: &wgpu::Device,
@@ -396,16 +402,19 @@ impl super::VulkanBackend {
             (size, plane),
             develop,
             |state, encoder, buffers| {
-                record_braw(
-                    &self.device,
-                    pipelines,
-                    encoder,
-                    coefficients,
-                    params,
-                    crop,
-                    rows,
-                    &std::array::from_fn(|i| &buffers[i]),
-                )?;
+                // Under the GPU lock: its rayon upload runs on the host pool.
+                self.host(|| {
+                    record_braw(
+                        &self.device,
+                        pipelines,
+                        encoder,
+                        coefficients,
+                        params,
+                        crop,
+                        rows,
+                        &std::array::from_fn(|i| &buffers[i]),
+                    )
+                })?;
                 let planes = [&buffers[RED], &buffers[RED + 1], &buffers[RED + 2]];
                 self.dispatch_normalize(state, encoder, planes, size.pixels(), levels)?;
                 Ok(crate::decoded::Recorded {
@@ -452,16 +461,19 @@ impl super::VulkanBackend {
                 label: Some("Blackmagic RAW develop"),
             });
         frame.stamp(&mut encoder, 0);
-        record_braw(
-            &self.device,
-            pipelines,
-            &mut encoder,
-            coefficients,
-            params,
-            crop,
-            band_rows,
-            &std::array::from_fn(|i| &buffers[i]),
-        )?;
+        // Under the GPU lock: its rayon upload runs on the host pool.
+        self.host(|| {
+            record_braw(
+                &self.device,
+                pipelines,
+                &mut encoder,
+                coefficients,
+                params,
+                crop,
+                band_rows,
+                &std::array::from_fn(|i| &buffers[i]),
+            )
+        })?;
         let plane = gpu::rgb_plane_bytes(crop);
         let readback = &buffers[READBACK];
         for (i, source) in buffers[RED..RED + 3].iter().enumerate() {
