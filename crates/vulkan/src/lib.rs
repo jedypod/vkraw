@@ -1558,6 +1558,27 @@ impl ComputeBackend for VulkanBackend {
                 .is_ok_and(|bytes| bytes.checked_mul(2).is_some_and(|both| both <= limit));
         if overlaps { 2 } else { 1 }
     }
+    /// Two when two of the job's GPU budgets fit: `run_deferred` waits for
+    /// and copies one frame's download without the GPU lock while the next
+    /// records.
+    fn deferred_lanes(
+        &self,
+        job: &vkraw_core::backend::DecodeJob,
+        size: Size,
+        lateral: bool,
+    ) -> usize {
+        let limit = self
+            .memory
+            .limit(self.memory_policy, self.retained_bytes(), false);
+        let both = self
+            .deferred_budget(job, size, lateral)
+            .and_then(|bytes| usize::try_from(bytes.checked_mul(2)?).ok());
+        if both.is_some_and(|both| both <= limit) {
+            2
+        } else {
+            1
+        }
+    }
     /// Evict free blocks, the longest released first, until the retained
     /// bytes fit `limit` beside a frame of `size`'s host buffers: the most
     /// recent workspace, and a mosaic parked for the next develop, stay.

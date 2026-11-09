@@ -757,6 +757,19 @@ impl ComputeBackend for AutoBackend {
         self.device_for(algorithm)
             .map_or(1, |gpu| gpu.develop_lanes(size, algorithm))
     }
+    fn deferred_lanes(
+        &self,
+        job: &vkraw_core::backend::DecodeJob,
+        size: Size,
+        lateral: bool,
+    ) -> usize {
+        match &self.gpu {
+            Some(gpu) if !self.disabled.load(Ordering::Relaxed) => {
+                gpu.deferred_lanes(job, size, lateral)
+            }
+            _ => 1,
+        }
+    }
     fn trim_workspace(&self, limit: usize, size: Size) {
         if let Some(gpu) = &self.gpu {
             gpu.trim_workspace(limit, size);

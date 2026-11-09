@@ -62,6 +62,13 @@ pub(crate) fn tail_bytes(size: Size, plane: u64, half: bool, lateral: bool) -> O
     lateral.checked_add(output)?.checked_add(PARAMETERS)
 }
 
+/// The larger [`tail_bytes`] of half and f32 output, for a budget planned
+/// before the sample type is known.
+pub(crate) fn largest_tail(size: Size, plane: u64, lateral: bool) -> Option<u64> {
+    let half = tail_bytes(size, plane, true, lateral)?;
+    Some(half.max(tail_bytes(size, plane, false, lateral)?))
+}
+
 /// What a deferred develop asks of the tail: the output's orientation,
 /// colour, sample type and lateral CA correction.
 pub(crate) struct Develop<'a> {
@@ -309,6 +316,41 @@ impl VulkanBackend {
                 develop,
                 route,
             ),
+        }
+    }
+
+    /// The GPU bytes a deferred develop of `job` to planes of `size` leases,
+    /// at most: as its develop plans them, with the larger tail. None when
+    /// the job is not developed this way or does not fit.
+    pub(crate) fn deferred_budget(
+        &self,
+        job: &DecodeJob,
+        size: Size,
+        lateral: bool,
+    ) -> Option<u64> {
+        match job {
+            DecodeJob::Braw {
+                coefficients,
+                scale,
+                params,
+                crop,
+                ..
+            } => {
+                let tail = largest_tail(size, braw_rs::gpu::rgb_plane_bytes(*crop), lateral)?;
+                self.braw_deferred_budget(coefficients, params, *crop, *scale, tail)
+            }
+            DecodeJob::ProResRawMosaic { .. } => None,
+            DecodeJob::ProResRawLevel {
+                packet,
+                scale,
+                size,
+                ..
+            } => {
+                let header = proresraw_rs::parse_header(packet).ok()?;
+                let tail = largest_tail(*size, size.pixels() as u64 * 4, lateral)?;
+                self.prores_level_plan(&header, packet.len(), *scale, *size, tail)
+                    .map(|(_, budget)| budget)
+            }
         }
     }
 

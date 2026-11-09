@@ -744,6 +744,12 @@ pub trait ComputeBackend: Send + Sync {
     fn develop_lanes(&self, _: Size, _: &dyn DemosaicAlgorithm) -> usize {
         1
     }
+    /// As [`Self::develop_lanes`], for a deferred develop
+    /// ([`Self::try_develop_deferred`]) of `job` to planes of `size`, with a
+    /// lateral CA correction when `lateral`.
+    fn deferred_lanes(&self, _: &DecodeJob, _: Size, _: bool) -> usize {
+        1
+    }
     /// Trim idle storage to the admitted processing allowance, on the processing
     /// thread before execution (never from decoder admission).
     fn trim_workspace(&self, _: usize, _: Size) {}

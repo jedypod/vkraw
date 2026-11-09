@@ -341,6 +341,20 @@ impl super::VulkanBackend {
         }))
     }
 
+    /// The GPU bytes [`Self::develop_braw_deferred`] leases for these
+    /// `coefficients` with a tail of `tail` bytes, in its default bands.
+    pub(crate) fn braw_deferred_budget(
+        &self,
+        coefficients: &Coefficients,
+        params: &CameraParams,
+        crop: Rect,
+        scale: Scale,
+        tail: u64,
+    ) -> Option<u64> {
+        self.braw_plan(&coefficients.header, params, crop, None, Some(tail), scale)
+            .map(|(_, _, budget)| budget)
+    }
+
     /// [`crate::decoded`]'s Blackmagic RAW adapter, in bands of `band_rows`
     /// rows when given, from the frame's entropy decoded `coefficients`: one
     /// submission records the transforms, the reconstruction,
@@ -1008,5 +1022,50 @@ mod tests {
             )
             .unwrap();
         assert!(developed.is_none());
+    }
+
+    /// Two deferred develops run at once only while two of the frame's GPU
+    /// budgets fit the memory limit.
+    #[test]
+    fn deferred_frames_take_two_lanes_when_two_budgets_fit() {
+        use vkraw_core::{backend::ComputeBackend, image::Size};
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let (sample, params, crop) = frame(&dir, braw_rs::fixtures::find("pocket4k").unwrap());
+        let coefficients =
+            braw_rs::decoder::decode_coefficients_scaled(&sample, Scale::Full).unwrap();
+        let black = params.black;
+        let job = vkraw_core::backend::DecodeJob::Braw {
+            sample: sample.into(),
+            coefficients: std::sync::Arc::new(coefficients),
+            scale: Scale::Full,
+            params,
+            crop,
+            black,
+            white: 65535.,
+        };
+        let size = Size::new(crop.width, crop.height).unwrap();
+        let budget = gpu.deferred_budget(&job, size, false).unwrap() as usize;
+        let lanes = |limit| {
+            let gpu = VulkanBackend::new()
+                .unwrap()
+                .with_memory_limit(limit)
+                .unwrap();
+            gpu.deferred_lanes(&job, size, false)
+        };
+        assert_eq!(lanes(2 * budget), 2);
+        assert_eq!(lanes(2 * budget - 1), 1);
+        // A lateral CA correction's workspace counts too.
+        let lateral = gpu.deferred_budget(&job, size, true).unwrap() as usize;
+        assert!(lateral > budget);
+        assert_eq!(
+            VulkanBackend::new()
+                .unwrap()
+                .with_memory_limit(2 * budget)
+                .unwrap()
+                .deferred_lanes(&job, size, true),
+            1
+        );
     }
 }

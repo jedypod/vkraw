@@ -1184,6 +1184,11 @@ fn enter_develop<'a>(
             let options = options.for_cfa(frame.mosaic.pattern.kind())?;
             backend.develop_lanes(frame.mosaic.size(), options.algorithm.as_ref())
         }
+        raw::Decoded::Deferred(frame) => backend.deferred_lanes(
+            &frame.job,
+            frame.size,
+            options.lateral_ca_rgb_source().is_some(),
+        ),
         _ => 1,
     };
     Ok((shared.enter_develop(priority, cancel, lanes)?, lanes))
