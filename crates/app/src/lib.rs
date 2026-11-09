@@ -14,6 +14,7 @@ pub mod movie;
 pub mod naming;
 pub mod output;
 pub mod persist;
+pub mod playback;
 pub mod queue;
 pub mod registry;
 pub mod schema;
