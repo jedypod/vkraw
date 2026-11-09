@@ -8,6 +8,7 @@ use vkraw_app::{
     display::{self, Channels},
     live_color::Correction,
     persist::Geometry,
+    playback::Direction,
     queue::FrameId,
     sequence::Sequence,
     viewer::{Presentation, ViewTarget, ViewerState},
@@ -132,6 +133,26 @@ pub struct ViewerShared {
     pending_fit: Option<PendingFit>,
     /// What the viewer last drew, to repaint it only after a change.
     shown: Option<Shown>,
+    /// J, K or L, or a time bar button, for the main window.
+    pub transport: Option<Transport>,
+    /// The direction played in, set by the main window.
+    pub playing: Option<Direction>,
+    pub meter: Option<Meter>,
+    /// Playback reached a missing frame of a still sequence: show black.
+    pub blank: bool,
+}
+/// A playback command from the keys or the time bar, for the main window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Play(Direction),
+    Pause,
+}
+/// The playback meter: frames shown per second over the last second, once
+/// measured, and the rate played at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Meter {
+    pub fps: Option<f64>,
+    pub target: f64,
 }
 /// The viewed clip's exposure as the status line shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +238,10 @@ impl ViewerShared {
             resize_window: false,
             pending_fit: None,
             shown: None,
+            transport: None,
+            playing: None,
+            meter: None,
+            blank: false,
         };
         // Docked, the viewer is always shown.
         shared.state.open = true;
@@ -572,6 +597,27 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         return;
     };
     ui.horizontal(|ui| {
+        for (label, hover, command) in [
+            (
+                "◀",
+                "Play backwards (J)",
+                Transport::Play(Direction::Reverse),
+            ),
+            ("⏸", "Pause (K)", Transport::Pause),
+            ("▶", "Play (L)", Transport::Play(Direction::Forward)),
+        ] {
+            let active = match command {
+                Transport::Play(direction) => s.playing == Some(direction),
+                Transport::Pause => false,
+            };
+            if ui
+                .selectable_label(active, label)
+                .on_hover_text(hover)
+                .clicked()
+            {
+                s.transport = Some(command);
+            }
+        }
         let member = &sequence.members[index];
         ui.label(format!(
             "Frame {:0width$} · {} / {}",
@@ -604,7 +650,7 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
     // The slider visits only existing frames, including across gaps.
     let response = crate::numeric::slider(ui, slider
 ).on_hover_text(
-        "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. No realtime playback.",
+        "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. J, K and L play backwards, pause and play.",
     );
     let jump = if response.has_focus() {
         ui.input(|i| {
@@ -1030,6 +1076,17 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
         if i.key_pressed(egui::Key::Space) {
             s.full_frame = !s.full_frame;
         }
+        if s.sequence.is_some() {
+            for (key, command) in [
+                (egui::Key::J, Transport::Play(Direction::Reverse)),
+                (egui::Key::K, Transport::Pause),
+                (egui::Key::L, Transport::Play(Direction::Forward)),
+            ] {
+                if i.key_pressed(key) {
+                    s.transport = Some(command);
+                }
+            }
+        }
         if i.key_pressed(egui::Key::R) {
             toggle(s, Channels::Red);
         }
@@ -1161,7 +1218,32 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
     } else {
         ui.strong("Select a RAW frame");
     }
+    if let Some(meter) = s.meter {
+        meter_label(ui, meter);
+    }
     s.details_open |= open_details;
+}
+/// `23.9 / 24 fps`, red when playback falls behind its rate, green at it.
+fn meter_label(ui: &mut Ui, meter: Meter) {
+    let Some(fps) = meter.fps else {
+        ui.label(format!("Playing · – / {} fps", rate_text(meter.target)));
+        return;
+    };
+    let reached = (fps / meter.target).clamp(0., 1.) as f32;
+    // Full speed is green; below 80% of it red.
+    let t = ((reached - 0.8) / 0.2).clamp(0., 1.);
+    let color = Color32::from_rgb(
+        (230. * (1. - t) + 80. * t) as u8,
+        (70. * (1. - t) + 200. * t) as u8,
+        80,
+    );
+    let target = rate_text(meter.target);
+    ui.colored_label(color, format!("Playing · {fps:.1} / {target} fps"));
+}
+/// A rate as `24` or `23.976`.
+fn rate_text(fps: f64) -> String {
+    let text = format!("{fps:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 impl ViewerShared {
     /// Whether a drag on the image is scrubbing through frames, which the
@@ -1223,6 +1305,10 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     // over an embedded viewer; never while a text field is being edited.
     if !ui.memory(|m| m.focused().is_some()) && (s.native || response.hovered()) {
         keys(ui, s);
+    }
+    if s.blank {
+        painter.rect_filled(rect, 0., Color32::BLACK);
+        return;
     }
     let presentation = s.state.presentation(s.processing_key);
     let image = {

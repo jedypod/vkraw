@@ -2630,3 +2630,55 @@ fn the_clip_exposure_row_follows_the_viewed_clip_and_its_drag_and_reset() {
     h.step();
     assert!(h.state().clip_exposures.is_empty());
 }
+
+#[test]
+fn playing_a_sequence_shows_its_frames_and_gaps_in_order_then_pauses() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("sequence");
+    std::fs::create_dir(&root).unwrap();
+    for name in ["take_1.DNG", "take_3.DNG", "take_4.DNG", "take_5.DNG"] {
+        std::fs::write(root.join(name), dng::fixture_with_size(40, 30)).unwrap();
+    }
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().settings.fps = 30.;
+    h.state_mut().settings_changed();
+    add(&mut h, vec![root]);
+    until(&mut h, "sequence import", |a| {
+        !a.scanning() && a.queue.len() == 4
+    });
+    let group = h.state().queue.sequences()[0].clone();
+    h.get_by_label(&group.label()).click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "first sequence preview", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.frame == group.members[0].id)
+    });
+
+    h.get_by_label("▶").click_accesskit();
+    // Frame 2 is missing: it shows black, then frame 3 follows.
+    until(&mut h, "the gap", |a| viewer(a).blank);
+    until(&mut h, "the frame after the gap", |a| {
+        let v = viewer(a);
+        !v.blank
+            && v.state
+                .image()
+                .is_some_and(|i| i.frame == group.members[1].id)
+    });
+    {
+        let v = viewer(h.state());
+        assert_eq!(v.playing, Some(vkraw_app::playback::Direction::Forward));
+        assert_eq!(v.meter.map(|m| m.target), Some(30.));
+    }
+
+    h.get_by_label("⏸").click_accesskit();
+    h.step();
+    assert!(!h.state().is_playing());
+    let v = viewer(h.state());
+    assert!(v.playing.is_none() && v.meter.is_none() && !v.blank);
+}

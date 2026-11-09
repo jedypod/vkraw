@@ -1,4 +1,5 @@
 //! The main window: viewer, queue, settings, output planning and batch status.
+mod transport;
 use crate::{
     dialogs::{Dialogs, Request},
     queue_ui::QueueView,
@@ -256,6 +257,10 @@ pub struct VKrawApp {
     /// A frame whose next preview measures its own lateral CA for its clip,
     /// after a reset, instead of the clip's first frame.
     measure_viewed: Option<FrameId>,
+    /// The clip or sequence playing, if any ([`transport`]).
+    playing: Option<transport::Playing>,
+    /// The rate each clip played records, read once.
+    clip_rates: transport::ClipRates,
 }
 
 impl VKrawApp {
@@ -339,6 +344,8 @@ impl VKrawApp {
             clip_frames: HashMap::new(),
             clip_solves: ClipSolves::default(),
             measure_viewed: None,
+            playing: None,
+            clip_rates: Default::default(),
         };
         app.restore_session();
         app.saved = Some(app.session_version());
@@ -919,8 +926,7 @@ impl VKrawApp {
                 Event::Preview(p) => {
                     self.viewer.lock().unwrap().state.apply(p);
                 }
-                // Nothing requests playback yet.
-                Event::Playback(_) => {}
+                Event::Playback(p) => self.on_playback(p),
                 Event::Plan(outcome) => {
                     if outcome.revision == self.plan.revision {
                         self.plan.outputs = outcome
@@ -1416,6 +1422,12 @@ impl VKrawApp {
         if exposure_drag != 0. {
             self.apply_clip_exposure_drag(exposure_drag);
         }
+        // Stepping, the time bar or a scrub stops playback where it is.
+        let scrubbing = self.viewer.lock().unwrap().scrubbing();
+        if self.is_playing() && (requested.is_some() || step != 0 || clip_step != 0 || scrubbing) {
+            let shared = self.viewer.clone();
+            self.stop_playback(&mut shared.lock().unwrap());
+        }
         if let Some(frame) = requested
             && self.queue.frame(frame).is_some()
         {
@@ -1832,8 +1844,19 @@ impl eframe::App for VKrawApp {
         {
             let shared = self.viewer.clone();
             let mut viewer = shared.lock().unwrap();
-            self.follow_selection(&mut viewer);
-            self.update_preview(ctx, &mut viewer);
+            if let Some(command) = viewer.transport.take() {
+                self.transport(command, &mut viewer);
+            }
+            // Choosing another frame in the queue stops playback.
+            if self.is_playing() && self.queue_view.active != self.synced_target {
+                self.stop_playback(&mut viewer);
+            }
+            if self.is_playing() {
+                self.update_playback(ctx, &mut viewer);
+            } else {
+                self.follow_selection(&mut viewer);
+                self.update_preview(ctx, &mut viewer);
+            }
         }
         self.update_plan();
         if floating {
