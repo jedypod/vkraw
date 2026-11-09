@@ -2687,6 +2687,16 @@ fn playing_a_sequence_shows_its_frames_and_gaps_in_order_then_pauses() {
         assert_eq!(v.playing, Some(vkraw_app::playback::Direction::Forward));
         assert_eq!(v.meter.map(|m| m.target), Some(30.));
     }
+    // The meter sits after the range on the time bar's row rather than on
+    // a line of its own, which would move the image while playing.
+    h.step();
+    let meter = h.get_by_label_contains("Playing ·").rect();
+    let range = h.get_by_label_contains("Range ").rect();
+    assert!(meter.left() > range.right(), "{meter:?} {range:?}");
+    assert!(
+        (meter.center().y - range.center().y).abs() < 1.,
+        "{meter:?} {range:?}"
+    );
     // Played frames share a revision; each is still drawn as its own image.
     let later = drawn(&mut h);
     assert!(first.is_some() && later.is_some());

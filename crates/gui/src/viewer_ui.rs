@@ -631,6 +631,11 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         let first = &sequence.members[0];
         let last = &sequence.members[sequence.members.len() - 1];
         ui.label(format!("Range {}–{}", first.number, last.number));
+        // On the time bar's row, so starting and stopping playback does not
+        // add a status line and move the image.
+        if let Some(meter) = s.meter {
+            meter_label(ui, meter);
+        }
     });
     let label_width = ui
         .painter()
@@ -1219,9 +1224,6 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
         });
     } else {
         ui.strong("Select a RAW frame");
-    }
-    if let Some(meter) = s.meter {
-        meter_label(ui, meter);
     }
     s.details_open |= open_details;
 }
