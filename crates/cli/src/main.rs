@@ -848,7 +848,7 @@ fn convert_movies(
         );
     }
     plan.create_directories()?;
-    let transform = options.transform()?;
+    let transform = std::sync::Arc::new(options.transform()?);
     let schedule = effective.schedule(Default::default());
     let cancellation = schedule.cancellation.clone();
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;

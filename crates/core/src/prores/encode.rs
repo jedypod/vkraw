@@ -14,6 +14,8 @@ use oxideav_prores::{
     frame::{FrameMeta, Profile as Codec, frame_rate_code_from_rational},
 };
 use rayon::prelude::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Profile {
@@ -152,6 +154,89 @@ fn matrix(bits: u8, tag: u8) -> [Row; 3] {
     ]
 }
 
+/// One movie's conversion of developed scene-linear RGB to Y'CbCr codes: the
+/// [`Transform`], then the tagged matrix with video-range scaling, 4:2:2 pair
+/// averaging and rounding to the profile's bits. The host conversion reads it,
+/// and a backend that converts on its device ([`crate::backend::Output::Video`])
+/// may upload it once, keyed by [`Self::id`].
+pub struct VideoTarget {
+    id: u64,
+    transform: Arc<Transform>,
+    is444: bool,
+    bits: u8,
+    rows: [Row; 3],
+    limits: [f32; 4],
+}
+impl VideoTarget {
+    pub fn new(transform: Arc<Transform>, settings: &Settings) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let profile = settings.profile;
+        let bits = profile.bits();
+        let s = f32::from(1u16 << (bits - 8));
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            transform,
+            is444: profile.is444(),
+            bits,
+            rows: matrix(bits, settings.tags.matrix),
+            limits: [16. * s, 235. * s, 16. * s, 240. * s],
+        }
+    }
+    /// Distinct for every target made, so a device copy keyed by it is never stale.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn transform(&self) -> &Transform {
+        &self.transform
+    }
+    /// 4:4:4 chroma; otherwise 4:2:2, each chroma sample the average of a
+    /// horizontal pair (an odd final pixel alone).
+    pub fn is444(&self) -> bool {
+        self.is444
+    }
+    /// Code bits: 10 or 12.
+    pub fn bits(&self) -> u8 {
+        self.bits
+    }
+    /// Y, Cb and Cr as `code = r·m[0] + g·m[1] + b·m[2] + m[3]` of the RGB codes.
+    pub fn rows(&self) -> [[f32; 4]; 3] {
+        self.rows
+    }
+    /// The video range codes are clamped to: Y low and high, chroma low and high.
+    pub fn limits(&self) -> [f32; 4] {
+        self.limits
+    }
+    /// Chroma samples per row of a frame `width` pixels wide.
+    pub fn chroma_width(&self, width: usize) -> usize {
+        if self.is444 { width } else { width.div_ceil(2) }
+    }
+}
+impl PartialEq for VideoTarget {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+impl std::fmt::Debug for VideoTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoTarget")
+            .field("id", &self.id)
+            .field("bits", &self.bits)
+            .field("is444", &self.is444)
+            .field("cube", &self.transform.cube.is_some())
+            .finish()
+    }
+}
+
+/// A frame's Y'CbCr codes for [`VideoTarget`]: Y, Cb and Cr planes of
+/// little-endian u16 codes, rows tightly packed, chroma rows
+/// [`VideoTarget::chroma_width`] samples wide.
+#[derive(Debug)]
+pub struct VideoPlanes {
+    pub width: usize,
+    pub height: usize,
+    pub planes: [Vec<u8>; 3],
+}
+
 #[inline(always)]
 fn apply(m: &Row, [r, g, b]: [f32; 3]) -> f32 {
     r * m[0] + g * m[1] + b * m[2] + m[3]
@@ -221,14 +306,9 @@ impl Planes<'_> {
     }
 }
 
-/// YCbCr planes for `crop` of `pixels`, rows converted in parallel on the current pool.
-fn convert(
-    pixels: &DevelopedPixels,
-    crop: Rect,
-    transform: &Transform,
-    settings: &Settings,
-) -> Result<Vec<VideoPlane>> {
-    let profile = settings.profile;
+/// YCbCr planes for `crop` of `pixels`, rows converted in parallel on the current pool:
+/// the host route, and the reference for a device's conversion.
+pub fn convert(pixels: &DevelopedPixels, crop: Rect, target: &VideoTarget) -> Result<VideoPlanes> {
     let (stride, planes) = match pixels {
         DevelopedPixels::Rgb(image) => {
             crop.validate(image.size())?;
@@ -248,11 +328,9 @@ fn convert(
         DevelopedPixels::Gpu(_) => bail!("a movie frame was kept on the GPU"),
     };
     let (w, h) = (crop.width, crop.height);
-    let (is444, bits) = (profile.is444(), profile.bits());
-    let cw = if is444 { w } else { w.div_ceil(2) };
-    let s = f32::from(1u16 << (bits - 8));
-    let limits = [16. * s, 235. * s, 16. * s, 240. * s];
-    let m = matrix(bits, settings.tags.matrix);
+    let (is444, m, limits) = (target.is444, &target.rows, target.limits);
+    let transform = target.transform();
+    let cw = target.chroma_width(w);
     let mut y = vec![0u8; w * h * 2];
     let mut cb = vec![0u8; cw * h * 2];
     let mut cr = vec![0u8; cw * h * 2];
@@ -274,26 +352,45 @@ fn convert(
                 for p in rgb.iter_mut() {
                     *p = transform.apply(*p);
                 }
-                encode_row(rgb, is444, &m, limits, y, cb, cr);
+                encode_row(rgb, is444, m, limits, y, cb, cr);
             }
         });
-    Ok([(w, y), (cw, cb), (cw, cr)]
-        .map(|(width, data)| VideoPlane {
-            stride: width * 2,
-            data,
-        })
-        .into())
+    Ok(VideoPlanes {
+        width: w,
+        height: h,
+        planes: [y, cb, cr],
+    })
 }
 
 /// Encode one picture of `width`×`height`, its slices coded on up to `threads` threads.
-fn compress(
-    planes: Vec<VideoPlane>,
-    width: usize,
-    height: usize,
-    settings: &Settings,
-    threads: usize,
-) -> Result<Vec<u8>> {
+fn compress(planes: VideoPlanes, settings: &Settings, threads: usize) -> Result<Vec<u8>> {
     let profile = settings.profile;
+    let VideoPlanes {
+        width,
+        height,
+        planes,
+    } = planes;
+    let cw = if profile.is444() {
+        width
+    } else {
+        width.div_ceil(2)
+    };
+    for (plane, w) in planes.iter().zip([width, cw, cw]) {
+        ensure!(
+            plane.len() == w * height * 2,
+            "Y'CbCr plane of {} bytes for a {width}x{height} {} frame",
+            plane.len(),
+            profile.name()
+        );
+    }
+    let planes = planes
+        .into_iter()
+        .zip([width, cw, cw])
+        .map(|(data, w)| VideoPlane {
+            stride: w * 2,
+            data,
+        })
+        .collect();
     let rate = Rational::new(
         i64::from(settings.rate.numerator()),
         i64::from(settings.rate.denominator()),
@@ -333,12 +430,11 @@ fn compress(
 pub fn encode(
     pixels: &DevelopedPixels,
     crop: Rect,
-    transform: &Transform,
+    target: &VideoTarget,
     settings: &Settings,
     threads: usize,
 ) -> Result<Vec<u8>> {
-    let planes = convert(pixels, crop, transform, settings)?;
-    compress(planes, crop.width, crop.height, settings, threads)
+    compress(convert(pixels, crop, target)?, settings, threads)
 }
 
 /// A video-black frame (Y at 16, chroma at 128 in 8-bit terms), for missing frames.
@@ -351,12 +447,13 @@ pub fn black(width: usize, height: usize, settings: &Settings, threads: usize) -
     } else {
         width.div_ceil(2)
     };
-    let plane = |width: usize, value: u16| VideoPlane {
-        stride: width * 2,
-        data: value.to_le_bytes().repeat(width * height),
+    let plane = |width: usize, value: u16| value.to_le_bytes().repeat(width * height);
+    let planes = VideoPlanes {
+        width,
+        height,
+        planes: [plane(width, 16 * s), plane(cw, 128 * s), plane(cw, 128 * s)],
     };
-    let planes = vec![plane(width, 16 * s), plane(cw, 128 * s), plane(cw, 128 * s)];
-    compress(planes, width, height, settings, threads)
+    compress(planes, settings, threads)
 }
 
 #[cfg(test)]
@@ -410,10 +507,20 @@ mod tests {
             cube: None,
         }
     }
+    fn encode(
+        pixels: &DevelopedPixels,
+        crop: Rect,
+        transform: &Arc<Transform>,
+        settings: &Settings,
+        threads: usize,
+    ) -> Result<Vec<u8>> {
+        let target = VideoTarget::new(transform.clone(), settings);
+        super::encode(pixels, crop, &target, settings, threads)
+    }
 
     #[test]
     fn grey_frames_decode_to_the_curve_codes() {
-        let transform = logc3();
+        let transform = Arc::new(logc3());
         let grey = 0.18;
         let expected = f64::from(transform.curve.apply(grey));
         for profile in [Profile::Hq, Profile::P4444Xq] {
@@ -441,7 +548,7 @@ mod tests {
     }
     #[test]
     fn crop_odd_width_and_half_input_round_trip_a_ramp() {
-        let transform = logc3();
+        let transform = Arc::new(logc3());
         let (w, h) = (71, 18);
         let ramp = |x: usize, y: usize| [x as f32 / 70. * 2., y as f32 / 17., 0.05];
         let full = image(w + 4, h + 2, |x, y| {
@@ -479,10 +586,7 @@ mod tests {
     #[test]
     fn the_tagged_matrix_codes_colour() {
         // Pure red's luma is KR of the tagged matrix: BT.709 or BT.2020.
-        let transform = Transform {
-            curve: CurveTable::new(Curve::LogC3),
-            cube: None,
-        };
+        let transform = Arc::new(logc3());
         let red = transform.apply([1e9, 0., 0.]);
         assert_eq!(red[0], 1.);
         for (matrix, kr) in [(1, 0.2126), (9, 0.2627)] {
@@ -548,6 +652,15 @@ mod tests {
             width: 8,
             height: 8,
         };
-        assert!(encode(&pixels, outside, &logc3(), &settings(Profile::Hq), 1).is_err());
+        assert!(
+            encode(
+                &pixels,
+                outside,
+                &Arc::new(logc3()),
+                &settings(Profile::Hq),
+                1
+            )
+            .is_err()
+        );
     }
 }

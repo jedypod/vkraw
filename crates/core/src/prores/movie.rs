@@ -5,7 +5,7 @@
 //! source (gaps in the numbering) and frames that fail are black, so the movie keeps
 //! the sequence's timing; failures are still reported in the batch.
 use super::{
-    encode::{self, Settings, Transform},
+    encode::{self, Settings, Transform, VideoTarget},
     mov::{MovWriter, VideoFormat},
 };
 use crate::backend::ComputeBackend;
@@ -16,6 +16,7 @@ use crate::scheduling::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// The frames of one movie.
@@ -50,7 +51,7 @@ pub fn run(
     movie: &Movie,
     options: &DevelopOptions,
     settings: &Settings,
-    transform: &Transform,
+    transform: &Arc<Transform>,
     schedule: &ScheduleOptions,
     backend: &dyn ComputeBackend,
     shared: Option<&SharedResources>,
@@ -72,6 +73,7 @@ pub fn run(
         codec_bytes_per_pixel: settings.profile.codec_bytes_per_pixel(),
         ..ExrSettings::default()
     };
+    let target = VideoTarget::new(transform.clone(), settings);
     let mut writer: Option<MovWriter> = None;
     let batch = scheduling::run_with_encoder(
         movie.jobs,
@@ -84,7 +86,7 @@ pub fn run(
         |_, frame, _, lanes| {
             let threads = rayon::current_num_threads() / lanes;
             Ok(Packet {
-                data: encode::encode(&frame.pixels, frame.crop, transform, settings, threads)?,
+                data: encode::encode(&frame.pixels, frame.crop, &target, settings, threads)?,
                 width: frame.crop.width,
                 height: frame.crop.height,
                 pixel_aspect: settings

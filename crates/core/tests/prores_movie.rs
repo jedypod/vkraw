@@ -29,11 +29,11 @@ fn settings() -> Settings {
         pixel_aspect: PixelAspect::Custom(1.5),
     }
 }
-fn transform() -> Transform {
-    Transform {
+fn transform() -> std::sync::Arc<Transform> {
+    std::sync::Arc::new(Transform {
         curve: CurveTable::new(Curve::LogC3),
         cube: None,
-    }
+    })
 }
 
 #[test]

@@ -1482,7 +1482,7 @@ fn run_movies(
         None
     } else {
         let transform = match options.transform() {
-            Ok(transform) => transform,
+            Ok(transform) => std::sync::Arc::new(transform),
             Err(e) => return reject(format!("{e:#}")),
         };
         match inner.resources(&spec.effective) {
