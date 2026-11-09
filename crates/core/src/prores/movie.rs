@@ -66,19 +66,23 @@ pub fn run(
             && movie.slots.last().is_some_and(|&s| s < movie.frames),
         "movie frames must increase within the movie"
     );
-    // Half output is the device's compact form; ProRes holds at most 12 bits.
+    // Half sizes the plan, and is what a frame the backend cannot convert to
+    // Y'CbCr comes back as: ProRes holds at most 12 bits.
     let exr = ExrSettings {
         sample_type: ExrSampleType::Half,
         overwrite: movie.overwrite,
         codec_bytes_per_pixel: settings.profile.codec_bytes_per_pixel(),
         ..ExrSettings::default()
     };
-    let target = VideoTarget::new(transform.clone(), settings);
+    // The backend converts each frame to Y'CbCr where it can, reading back
+    // only the codes; frames it returns as RGB are converted on the host.
+    let target = Arc::new(VideoTarget::new(transform.clone(), settings));
     let mut writer: Option<MovWriter> = None;
     let batch = scheduling::run_with_encoder(
         movie.jobs,
         options,
         &exr,
+        Some(&target),
         schedule,
         backend,
         shared,

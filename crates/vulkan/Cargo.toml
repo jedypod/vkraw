@@ -23,6 +23,8 @@ braw_rs = { workspace = true, features = ["gpu"] }
 [lints]
 workspace = true
 [dev-dependencies]
+oxideav-core.workspace = true
+oxideav-prores.workspace = true
 proresraw_rs = { workspace = true, features = ["gpu", "testgen"] }
 tempfile.workspace = true
 half = "=2.7.1"

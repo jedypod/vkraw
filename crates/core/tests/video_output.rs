@@ -1,5 +1,9 @@
 //! Movie frames a backend converts to Y'CbCr itself ([`Output::Video`]): the
-//! crop the develop hands it, and the encoder taking its planes as they are.
+//! crop the develop hands it, the encoder taking its planes as they are, and
+//! a movie export asking for them.
+#[path = "../../../tests/support/dng.rs"]
+#[allow(dead_code)]
+mod dng;
 use std::sync::{Arc, Mutex};
 use vkraw_core::{
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Output, VideoOutput},
@@ -56,6 +60,9 @@ impl ComputeBackend for VideoBackend {
     }
     fn name(&self) -> &'static str {
         "video"
+    }
+    fn supports_transfer(&self, _: &dyn DemosaicAlgorithm, _: &dyn DemosaicTransfer) -> bool {
+        true
     }
     fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
         true
@@ -206,4 +213,86 @@ fn a_set_crop_is_kept_and_mismatched_planes_are_refused() {
     // 4:2:2 planes for a 4:4:4 movie.
     let p4444 = self::settings(Profile::P4444);
     assert!(encode::encode(&mut planes(8, 4), crop, &target, &p4444, 1).is_err());
+}
+
+/// A movie export asks the backend for each frame's Y'CbCr codes, and codes
+/// them as they come: the movie equals one a host backend makes.
+#[test]
+fn a_movie_export_asks_for_video_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs: Vec<_> = (0..3)
+        .map(|i| {
+            let input = dir.path().join(format!("clip_{i:04}.DNG"));
+            std::fs::write(&input, dng::fixture_with_size(66, 46)).unwrap();
+            vkraw_core::scheduling::Job {
+                input: input.into(),
+                output: dir.path().join("unused.exr"),
+            }
+        })
+        .collect();
+    let settings = settings(Profile::Hq);
+    let transform = Arc::new(Transform {
+        curve: CurveTable::new(Curve::LogC3),
+        cube: None,
+    });
+    let export = |backend: &dyn ComputeBackend, name: &str| {
+        let output = dir.path().join(name);
+        vkraw_core::prores::movie::run(
+            &vkraw_core::prores::movie::Movie {
+                jobs: &jobs,
+                slots: &[0, 1, 2],
+                frames: 3,
+                output: &output,
+                overwrite: false,
+            },
+            &DevelopOptions {
+                highlight: Arc::new(OFF),
+                ..Default::default()
+            },
+            &settings,
+            &transform,
+            &vkraw_core::scheduling::ScheduleOptions {
+                threads: 2,
+                max_inflight: 2,
+                ..Default::default()
+            },
+            backend,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        std::fs::read(output).unwrap()
+    };
+    let backend = VideoBackend::default();
+    let video = export(&backend, "video.mov");
+    let crops = backend.crops.lock().unwrap().clone();
+    assert_eq!(crops.len(), 3);
+    // The fixtures are turned a quarter (EXIF 6): the crop is the turned
+    // frame's.
+    assert!(
+        crops.iter().all(|c| c.is_some_and(|c| c.width < c.height)),
+        "{crops:?}"
+    );
+    // The coded frames, not the header's creation time.
+    assert_eq!(mdat(&video), mdat(&export(&CpuBackend, "host.mov")));
+}
+/// The payload of a QuickTime file's `mdat` box.
+fn mdat(file: &[u8]) -> &[u8] {
+    let mut at = 0;
+    while at + 8 <= file.len() {
+        let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+        let (header, size) = match size {
+            1 => (
+                16,
+                u64::from_be_bytes(file[at + 8..at + 16].try_into().unwrap()) as usize,
+            ),
+            0 => (8, file.len() - at),
+            size => (8, size),
+        };
+        if &file[at + 4..at + 8] == b"mdat" {
+            return &file[at + header..at + size];
+        }
+        at += size;
+    }
+    panic!("no mdat box")
 }

@@ -4299,6 +4299,8 @@ dependencies = [
  "bytemuck",
  "half",
  "nvml-wrapper",
+ "oxideav-core",
+ "oxideav-prores",
  "parking_lot",
  "pollster",
  "proresraw_rs",
