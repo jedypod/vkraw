@@ -2596,3 +2596,44 @@ fn timing_does_not_change_a_frames_route() {
     };
     assert_eq!(ran(&timed), Ran::Gpu);
 }
+/// Backends built on one device the window created (two settings, two
+/// backends) both develop on it, as a backend on its own device does.
+#[test]
+fn backends_share_a_window_device() {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some((adapter, descriptor)) = adapter
+        .ok()
+        .and_then(|a| SharedGpu::window_descriptor(&a).map(|d| (a, d)))
+    else {
+        assert!(
+            std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+            "no shareable adapter"
+        );
+        return;
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+    let shared = SharedGpu::from_window(adapter, device, queue);
+    let input = plan_input();
+    let encoded = transfer::encode_bayer(
+        CfaImage::new(
+            Plane::new(input.size(), input.samples().to_vec()).unwrap(),
+            input.pattern,
+        )
+        .unwrap(),
+        &LOG,
+    );
+    let own = VulkanBackend::new().unwrap();
+    let expected = own.demosaic(&DWI, &encoded).unwrap();
+    for _ in 0..2 {
+        let gpu = VulkanBackend::with_shared(&shared).unwrap();
+        let actual = gpu.demosaic(&DWI, &encoded).unwrap();
+        assert_eq!(gpu.name(), "gpu");
+        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+            assert_eq!(a.data(), b.data());
+        }
+    }
+}

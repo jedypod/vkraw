@@ -34,6 +34,24 @@ impl Backend {
 pub fn vulkan_compiled() -> bool {
     cfg!(feature = "vulkan")
 }
+#[cfg(feature = "vulkan")]
+pub use vkraw_vulkan::SharedGpu;
+/// The device the window draws with, when it is the processing device too.
+#[cfg(feature = "vulkan")]
+static SHARED: std::sync::OnceLock<SharedGpu> = std::sync::OnceLock::new();
+/// Build every later GPU and Auto backend on `gpu`, the device the window
+/// draws with, so developed frames can stay on it. Set once, at startup.
+#[cfg(feature = "vulkan")]
+pub fn share_gpu(gpu: SharedGpu) {
+    let _ = SHARED.set(gpu);
+}
+/// Whether GPU backends are built on the window's device.
+pub fn gpu_shared() -> bool {
+    #[cfg(feature = "vulkan")]
+    return SHARED.get().is_some();
+    #[cfg(not(feature = "vulkan"))]
+    false
+}
 pub fn build(request: BackendRequest) -> Result<Backend> {
     if request.choice == BackendChoice::Cpu {
         return Ok(Backend {
@@ -46,7 +64,10 @@ pub fn build(request: BackendRequest) -> Result<Backend> {
     #[cfg(feature = "vulkan")]
     {
         if request.choice == BackendChoice::Gpu {
-            let mut gpu = vkraw_vulkan::VulkanBackend::new()?;
+            let mut gpu = match SHARED.get() {
+                Some(shared) => vkraw_vulkan::VulkanBackend::with_shared(shared)?,
+                None => vkraw_vulkan::VulkanBackend::new()?,
+            };
             if let Some(limit) = request.gpu_memory {
                 gpu = gpu.with_memory_policy(limit)?;
             }
@@ -58,7 +79,10 @@ pub fn build(request: BackendRequest) -> Result<Backend> {
                 fallback: None,
             });
         }
-        let (mut auto, reason) = vkraw_vulkan::AutoBackend::detect();
+        let (mut auto, reason) = match SHARED.get() {
+            Some(shared) => vkraw_vulkan::AutoBackend::detect_shared(shared),
+            None => vkraw_vulkan::AutoBackend::detect(),
+        };
         if let Some(limit) = request.gpu_memory
             && let Some(gpu) = auto.gpu.take()
         {

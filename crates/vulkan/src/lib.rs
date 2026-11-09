@@ -157,6 +157,118 @@ const DEMOSAIC: &str = "demosaic";
 /// blocks), beyond the planes its descriptor counts.
 const PARAMETER_BYTES: usize = 256;
 
+/// A Vulkan device with the limits and features vkraw's kernels need. The
+/// window can create its device with [`SharedGpu::window_descriptor`] and
+/// hand it to the backends, so developed frames can be drawn where they are.
+#[derive(Clone, Debug)]
+pub struct SharedGpu {
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+impl SharedGpu {
+    /// The device to request on `adapter` so both the window and vkraw can
+    /// use it: None unless it is a discrete or virtual Vulkan adapter that
+    /// runs vkraw's kernels. Integrated and software adapters keep separate
+    /// devices, since vkraw's own guards their memory budget
+    /// ([`wgpu::MemoryBudgetThresholds`]).
+    pub fn window_descriptor(adapter: &wgpu::Adapter) -> Option<wgpu::DeviceDescriptor<'static>> {
+        let info = adapter.get_info();
+        let shareable = info.backend == wgpu::Backend::Vulkan
+            && !matches!(
+                info.device_type,
+                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+            );
+        shareable
+            .then(|| Self::descriptor(adapter, None).ok())
+            .flatten()
+    }
+    /// The window's device, created with [`Self::window_descriptor`].
+    pub fn from_window(adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> Self {
+        Self {
+            adapter,
+            device,
+            queue,
+        }
+    }
+    fn descriptor(
+        adapter: &wgpu::Adapter,
+        binding_limit: Option<u32>,
+    ) -> Result<wgpu::DeviceDescriptor<'static>> {
+        let mut limits = adapter.limits();
+        if let Some(limit) = binding_limit {
+            limits.max_storage_buffer_binding_size = limit;
+        }
+        ensure!(
+            limits.max_storage_buffers_per_shader_stage >= 8,
+            "Vulkan adapter needs eight storage bindings"
+        );
+        // Timestamps for calls that ask for GPU timing. Enabling the
+        // features allocates nothing; only a timed call creates queries.
+        let required_features = adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        Ok(wgpu::DeviceDescriptor {
+            label: Some("vkraw"),
+            required_limits: limits,
+            required_features,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        })
+    }
+    async fn request(binding_limit: Option<u32>) -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+                for_resource_creation: None,
+                for_device_loss: None,
+            },
+            ..Default::default()
+        });
+        let mut adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            })
+            .await
+            .context("no Vulkan adapter")?;
+        let info = adapter.get_info();
+        // wgpu 27 rejects a creation if ANY eligible heap exceeds its budget.
+        // On discrete cards that includes the small device-local BAR heap, even
+        // when the allocation belongs to the large VRAM heap. Use its guard on
+        // integrated/software adapters; discrete admission uses safe telemetry.
+        if matches!(
+            info.device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+        ) {
+            let guarded = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN,
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
+                    for_resource_creation: Some(90),
+                    for_device_loss: None,
+                },
+                ..Default::default()
+            });
+            adapter = guarded
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                })
+                .await
+                .context("no guarded Vulkan adapter")?;
+        }
+        let (device, queue) = adapter
+            .request_device(&Self::descriptor(&adapter, binding_limit)?)
+            .await?;
+        Ok(Self {
+            adapter,
+            device,
+            queue,
+        })
+    }
+}
+
 pub struct VulkanBackend {
     device: wgpu::Device,
     /// The device's limits, read once.
@@ -227,70 +339,21 @@ impl VulkanBackend {
     pub fn new() -> Result<Self> {
         pollster::block_on(Self::initialize(None))
     }
+    /// A backend on `gpu`'s device, which the window may draw with too.
+    pub fn with_shared(gpu: &SharedGpu) -> Result<Self> {
+        pollster::block_on(Self::on_device(gpu.clone()))
+    }
     async fn initialize(binding_limit: Option<u32>) -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
-                for_resource_creation: None,
-                for_device_loss: None,
-            },
-            ..Default::default()
-        });
-        let mut adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-            })
-            .await
-            .context("no Vulkan adapter")?;
+        Self::on_device(SharedGpu::request(binding_limit).await?).await
+    }
+    async fn on_device(gpu: SharedGpu) -> Result<Self> {
+        let SharedGpu {
+            adapter,
+            device,
+            queue,
+            ..
+        } = gpu;
         let info = adapter.get_info();
-        // wgpu 27 rejects a creation if ANY eligible heap exceeds its budget.
-        // On discrete cards that includes the small device-local BAR heap, even
-        // when the allocation belongs to the large VRAM heap. Use its guard on
-        // integrated/software adapters; discrete admission uses safe telemetry.
-        if matches!(
-            info.device_type,
-            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
-        ) {
-            let guarded = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
-                    for_resource_creation: Some(90),
-                    for_device_loss: None,
-                },
-                ..Default::default()
-            });
-            adapter = guarded
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    force_fallback_adapter: false,
-                    compatible_surface: None,
-                })
-                .await
-                .context("no guarded Vulkan adapter")?;
-        }
-        let mut limits = adapter.limits();
-        if let Some(limit) = binding_limit {
-            limits.max_storage_buffer_binding_size = limit;
-        }
-        ensure!(
-            limits.max_storage_buffers_per_shader_stage >= 8,
-            "Vulkan adapter needs eight storage bindings"
-        );
-        // Timestamps for calls that ask for GPU timing. Enabling the
-        // features allocates nothing; only a timed call creates queries.
-        let required_features = adapter.features()
-            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("vkraw"),
-                required_limits: limits,
-                required_features,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            })
-            .await?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let layout = gpu::frame_layout(&device, "demosaic buffers", 5);
         let state = Mutex::new(State::new(DeviceState::new(device.clone())));

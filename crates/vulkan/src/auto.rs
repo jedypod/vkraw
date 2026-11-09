@@ -57,6 +57,13 @@ impl AutoBackend {
             Err(e) => (Self::with_gpu(None), Some(e)),
         }
     }
+    /// [`Self::detect`] on `gpu`'s device, which the window draws with.
+    pub fn detect_shared(gpu: &crate::SharedGpu) -> (Self, Option<anyhow::Error>) {
+        match VulkanBackend::with_shared(gpu) {
+            Ok(gpu) => (Self::with_gpu(Some(gpu)), None),
+            Err(e) => (Self::with_gpu(None), Some(e)),
+        }
+    }
 }
 /// One device step of a frame's plan list; the host route always ends it.
 #[derive(Debug)]
