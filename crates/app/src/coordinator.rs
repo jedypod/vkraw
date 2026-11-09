@@ -1064,7 +1064,8 @@ fn run_preview(
         gpu_timing,
         ..effective.develop.clone()
     };
-    let result = scheduling::develop_preview(
+    let result = scheduling::develop_preview_to(
+        view_output(&effective),
         &source,
         &develop,
         &effective.exr,
@@ -1116,6 +1117,19 @@ fn run_preview(
     }
 }
 
+/// What the viewer asks a develop for. A window sharing the processing
+/// device draws a developed frame where it was made: no readback, host
+/// pyramid or upload, and the pixel inspector reads one texel back. A
+/// backend that cannot keep it (the CPU, a frame too large for a texture or
+/// for the device memory left) reads it back as usual. A CFA view shows the
+/// mosaic's exact samples, so it always comes back to the host.
+fn view_output(effective: &Effective) -> vkraw_core::backend::Output {
+    if crate::backend::gpu_shared() && effective.develop.cfa.is_none() {
+        vkraw_core::backend::Output::Gpu
+    } else {
+        vkraw_core::backend::Output::Float
+    }
+}
 /// Develop one playback frame. It skips the preview cache: playback frames
 /// would evict the viewer's, and without a cache the decoder may defer its
 /// work to the GPU. None when cancelled.
@@ -1140,16 +1154,8 @@ fn run_playback_frame(inner: &Inner, job: &LaneJob) -> Option<PlaybackEvent> {
         Err(e) => return Some(fail(format!("{e:#}"))),
     };
     let pool = shared.pool();
-    // A window sharing the processing device draws the frame where it was
-    // developed: no readback, host pyramid or upload. A backend that cannot
-    // keep it (the CPU, a frame too large for a texture) reads it back.
-    let output = if crate::backend::gpu_shared() {
-        vkraw_core::backend::Output::Gpu
-    } else {
-        vkraw_core::backend::Output::Float
-    };
     let result = scheduling::develop_preview_to(
-        output,
+        view_output(effective),
         source,
         &effective.develop,
         &effective.exr,
@@ -1157,11 +1163,13 @@ fn run_playback_frame(inner: &Inner, job: &LaneJob) -> Option<PlaybackEvent> {
         backend.compute.as_ref(),
         &shared,
         cancel,
+        None,
         |developed| {
             let view = pool.install(|| ViewImage::from_developed(developed))?;
             let bytes = view.bytes();
             Ok((view, bytes))
         },
+        |_| {},
     );
     match result {
         Ok(preview) => Some(PlaybackEvent::Ready(Arc::new(PreviewImage {
@@ -1230,6 +1238,7 @@ fn develop_neighbour(
     *inner.prefetching.lock().unwrap() = Some((neighbour.clone(), effective.processing_key()));
     let pool = shared.pool();
     let result = scheduling::prefetch_develop(
+        view_output(effective),
         neighbour,
         &effective.develop,
         &effective.exr,

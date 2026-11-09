@@ -1494,8 +1494,7 @@ pub fn develop_preview<T>(
     keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
     on_stage: impl FnMut(Stage),
 ) -> Result<Preview<T>> {
-    develop_at(
-        Priority::Preview,
+    develop_preview_to(
         Output::Float,
         input,
         options,
@@ -1521,7 +1520,9 @@ pub fn develop_preview_to<T>(
     backend: &dyn ComputeBackend,
     shared: &SharedResources,
     cancel: &Arc<AtomicBool>,
+    cache: Option<&CacheUse>,
     keep: impl FnOnce(develop::DevelopedFrame) -> Result<(T, usize)>,
+    on_stage: impl FnMut(Stage),
 ) -> Result<Preview<T>> {
     develop_at(
         Priority::Preview,
@@ -1533,9 +1534,9 @@ pub fn develop_preview_to<T>(
         backend,
         shared,
         cancel,
-        None,
+        cache,
         keep,
-        |_| {},
+        on_stage,
     )
 }
 /// [`develop_preview`] for a neighbour nobody asked for yet, from its cached
@@ -1543,6 +1544,7 @@ pub fn develop_preview_to<T>(
 /// wait for memory or evict anything.
 #[allow(clippy::too_many_arguments)]
 pub fn prefetch_develop<T>(
+    output: Output,
     input: &FrameSource,
     options: &DevelopOptions,
     settings: &ExrSettings,
@@ -1555,7 +1557,7 @@ pub fn prefetch_develop<T>(
 ) -> Result<Preview<T>> {
     develop_at(
         Priority::Prefetch,
-        Output::Float,
+        output,
         input,
         options,
         settings,

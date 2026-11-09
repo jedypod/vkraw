@@ -216,12 +216,17 @@ impl ViewImage {
         let frame = self.orientation.output_size(self.sensor_size);
         self.orientation.inverse().rect(self.crop, frame)
     }
-    /// Host bytes retained by every level.
+    /// Bytes this image holds: its host levels, or the device bytes of a
+    /// frame kept on the GPU. Caches and retentions charge them to the
+    /// processing budget, which so also bounds how many kept frames the
+    /// preview cache holds (the GPU budget sees them too, see vkraw-vulkan's
+    /// `can_keep`).
     pub fn bytes(&self) -> usize {
         self.levels
             .iter()
             .map(|l| l.rgb.len() * std::mem::size_of::<[f32; 3]>())
-            .sum()
+            .sum::<usize>()
+            + self.gpu.as_ref().map_or(0, |g| g.bytes)
     }
     /// Where the displayed (cropped) frame starts in the GPU image's level
     /// 0, which holds the whole frame.
@@ -465,7 +470,8 @@ mod tests {
         let sizes: Vec<_> = view.levels.iter().map(|l| (l.width, l.height)).collect();
         assert_eq!(sizes, [(7, 5), (4, 3), (2, 2), (1, 1)]);
         assert_eq!((view.width, view.height), (7, 5));
-        assert_eq!(view.bytes(), 0);
+        // Device bytes only: no host levels.
+        assert_eq!(view.bytes(), 560);
         assert_eq!(view.gpu_origin(), [1, 2]);
         assert!(view.inspect(0, 0).is_none());
         // The inspector reads the level-0 texel under the crop's origin back

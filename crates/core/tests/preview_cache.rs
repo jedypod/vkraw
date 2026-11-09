@@ -385,6 +385,7 @@ fn a_developed_neighbour_equals_a_preview_and_moves_its_charge() {
         scheduling::prefetch_preview(&source, &options, &shared, &cancel, keys.decoded).unwrap()
     );
     let developed = scheduling::prefetch_develop(
+        vkraw_core::backend::Output::Float,
         &source,
         &options,
         &ExrSettings::default(),
@@ -464,6 +465,7 @@ fn a_prefetch_that_does_not_fit_is_refused_and_evicts_nothing() {
     let schedule = schedule(cached + 1024);
     shared.reconfigure(&schedule).unwrap();
     let refused = scheduling::prefetch_develop(
+        vkraw_core::backend::Output::Float,
         &b_source,
         &options,
         &ExrSettings::default(),
