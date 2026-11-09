@@ -98,14 +98,16 @@ impl Develop<'_> {
     }
     /// [`tail_bytes`] of this develop for planes of `size`, `plane` bytes
     /// each.
+    /// None also when f32 output to turn exceeds one binding: the turned
+    /// planes share one buffer, so such a frame develops on the host.
     pub(crate) fn tail_bytes(&self, size: Size, plane: u64, limits: &wgpu::Limits) -> Option<u64> {
-        tail_bytes(
-            size,
-            plane,
-            self.half(size, limits),
-            self.orientation != Orientation::IDENTITY,
-            self.correction.is_some(),
-        )
+        let half = self.half(size, limits);
+        let turned = self.orientation != Orientation::IDENTITY;
+        let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        if turned && !half && output::oriented_bytes(size) > binding {
+            return None;
+        }
+        tail_bytes(size, plane, half, turned, self.correction.is_some())
     }
 }
 
@@ -399,5 +401,50 @@ impl VulkanBackend {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vkraw_core::color::processing::PixelColor;
+
+    /// F32 output to turn needs its three planes in one binding; beyond it
+    /// the develop is declined for the host, while half and stored-orientation
+    /// output are planned as before.
+    #[test]
+    fn turned_float_output_beyond_one_binding_is_declined() {
+        let size = Size::new(64, 32).unwrap();
+        let plane = size.pixels() as u64 * 4;
+        let limits = wgpu::Limits {
+            // One plane fits, three do not.
+            max_storage_buffer_binding_size: 2 * plane as u32,
+            ..Default::default()
+        };
+        let color = PixelColor {
+            gains: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        };
+        let develop = |orientation, sample_type| Develop {
+            orientation,
+            color: &color,
+            sample_type,
+            correction: None,
+        };
+        let turned = Orientation(6);
+        assert_eq!(
+            develop(turned, ExrSampleType::Float).tail_bytes(size, plane, &limits),
+            None
+        );
+        assert!(
+            develop(Orientation::IDENTITY, ExrSampleType::Float)
+                .tail_bytes(size, plane, &limits)
+                .is_some()
+        );
+        assert!(
+            develop(turned, ExrSampleType::Half)
+                .tail_bytes(size, plane, &limits)
+                .is_some()
+        );
     }
 }
