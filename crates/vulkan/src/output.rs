@@ -27,6 +27,8 @@ struct Params {
     /// The EXIF orientation of the output, then the planes' width and height.
     source: [u32; 4],
 }
+/// The binary16, orientation and colour functions the output kernels share.
+pub(crate) const COMMON: &str = include_str!("output_common.wgsl");
 /// Packed bytes: one flags word, then each plane's samples two per word.
 pub(crate) fn packed_bytes(size: Size) -> u64 {
     4 + 3 * words(size) * 4
@@ -81,7 +83,7 @@ impl Pipelines {
             device,
             &layout,
             "half output",
-            include_str!("output.wgsl"),
+            &include_str!("output.wgsl").replace("// OUTPUT_COMMON", COMMON),
             ["pack", "orient"],
         );
         let color_layout = gpu::layout(device, "float output", &[Write, Write, Write, Uniform]);
