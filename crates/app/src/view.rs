@@ -7,6 +7,10 @@
 //! filtering happens before display encoding. Pixel inspection maps display
 //! coordinates back through crop and the applied orientation to sensor
 //! coordinates.
+//!
+//! A frame kept on the GPU ([`DevelopedPixels::Gpu`]) has no host samples:
+//! its levels carry their sizes only, and the window draws the GPU image's
+//! levels, which hold the whole uncropped frame ([`ViewImage::gpu_origin`]).
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use vkraw_core::{
@@ -59,8 +63,11 @@ pub struct Mosaic {
 pub struct ViewImage {
     pub width: usize,
     pub height: usize,
-    /// levels[k] is downsampled by 2^k; levels[0] is full resolution.
+    /// levels[k] is downsampled by 2^k; levels[0] is full resolution. With
+    /// `gpu`, they hold their sizes and no samples.
     pub levels: Vec<Level>,
+    /// The pixels, when the frame was kept on the GPU.
+    pub gpu: Option<vkraw_core::backend::GpuImage>,
     /// The crop, in the developed (already oriented) frame.
     crop: Rect,
     /// The orientation applied at decode.
@@ -70,7 +77,8 @@ pub struct ViewImage {
     /// The developed frame's CFA pattern, for CFA exports.
     sensor_pattern: Option<CfaPattern>,
     pub mosaic: Option<Mosaic>,
-    /// NaN or infinite samples in level 0.
+    /// NaN or infinite samples in level 0; 0 for a frame kept on the GPU,
+    /// whose samples are not counted.
     pub nonfinite: usize,
     /// Output gamut name, or "native".
     pub gamut: String,
@@ -103,7 +111,17 @@ impl ViewImage {
         let crop = frame.crop;
         let out = Size::new(crop.width, crop.height)?;
         let orientation = frame.applied_orientation;
-        let mut rgb = vec![[0f32; 3]; out.pixels()];
+        let gpu = match &frame.pixels {
+            DevelopedPixels::Gpu(image) => {
+                crop.validate(image.size)?;
+                Some(image.clone())
+            }
+            _ => None,
+        };
+        let mut rgb = match gpu {
+            Some(_) => Vec::new(),
+            None => vec![[0f32; 3]; out.pixels()],
+        };
         let (frame_size, sensor_pattern, mosaic) = match &frame.pixels {
             DevelopedPixels::Rgb(image) => {
                 crop.validate(image.size())?;
@@ -117,9 +135,7 @@ impl ViewImage {
                 });
                 (image.size(), None, None)
             }
-            DevelopedPixels::Gpu(_) => {
-                anyhow::bail!("the viewer cannot show a frame kept on the GPU yet")
-            }
+            DevelopedPixels::Gpu(image) => (image.size, None, None),
             DevelopedPixels::Cfa {
                 plane,
                 pattern,
@@ -150,8 +166,15 @@ impl ViewImage {
             height: out.height,
             rgb,
         }];
-        while levels.last().is_some_and(|l| l.width.max(l.height) > 1) {
-            let next = levels.last().unwrap().half();
+        while let Some(last) = levels.last().filter(|l| l.width.max(l.height) > 1) {
+            let next = match gpu {
+                Some(_) => Level {
+                    width: last.width.div_ceil(2),
+                    height: last.height.div_ceil(2),
+                    rgb: Vec::new(),
+                },
+                None => last.half(),
+            };
             levels.push(next);
         }
         let gamut = frame
@@ -166,6 +189,7 @@ impl ViewImage {
             width: out.width,
             height: out.height,
             levels,
+            gpu,
             crop,
             orientation,
             sensor_size: orientation.inverse().output_size(frame_size),
@@ -199,8 +223,15 @@ impl ViewImage {
             .map(|l| l.rgb.len() * std::mem::size_of::<[f32; 3]>())
             .sum()
     }
+    /// Where the displayed (cropped) frame starts in the GPU image's level
+    /// 0, which holds the whole frame.
+    pub fn gpu_origin(&self) -> [usize; 2] {
+        [self.crop.x, self.crop.y]
+    }
+    /// The sample at display coordinates; None outside the frame and for a
+    /// frame kept on the GPU, which has no host samples.
     pub fn inspect(&self, x: usize, y: usize) -> Option<Inspection> {
-        if x >= self.width || y >= self.height {
+        if x >= self.width || y >= self.height || self.gpu.is_some() {
             return None;
         }
         let (fx, fy) = (self.crop.x + x, self.crop.y + y);
@@ -395,5 +426,29 @@ mod tests {
         assert_eq!(half_to_f32(0x0001), (-24f32).exp2());
         assert!(half_to_f32(0x7e00).is_nan());
         assert_eq!(half_to_f32(0x7c00), f32::INFINITY);
+    }
+    #[test]
+    fn a_frame_kept_on_the_gpu_has_level_sizes_and_no_samples() {
+        let size = Size::new(10, 7).unwrap();
+        let image = vkraw_core::backend::GpuImage {
+            size,
+            bytes: 560,
+            image: std::sync::Arc::new(()),
+        };
+        let crop = Rect {
+            x: 1,
+            y: 2,
+            width: 7,
+            height: 5,
+        };
+        let view =
+            ViewImage::from_developed(developed(DevelopedPixels::Gpu(image), crop, 1)).unwrap();
+        let sizes: Vec<_> = view.levels.iter().map(|l| (l.width, l.height)).collect();
+        assert_eq!(sizes, [(7, 5), (4, 3), (2, 2), (1, 1)]);
+        assert_eq!((view.width, view.height), (7, 5));
+        assert_eq!(view.bytes(), 0);
+        assert_eq!(view.gpu_origin(), [1, 2]);
+        assert!(view.inspect(0, 0).is_none());
+        assert_eq!(view.gpu.unwrap().size, size);
     }
 }
