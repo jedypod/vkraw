@@ -81,9 +81,15 @@ fn device_allocations_match_algorithm_descriptors() {
         }
         .unwrap();
         let estimate = device_working_bytes(size, algorithm).unwrap();
+        // Half size must see scene-linear samples, as a develop supplies.
+        let curve: &dyn DemosaicTransfer = if algorithm.descriptor().linear {
+            &LINEAR
+        } else {
+            &LOG
+        };
         for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
             gpu.release_workspace();
-            gpu.try_develop(algorithm, &input, &LOG, &color, sample_type)
+            gpu.try_develop(algorithm, &input, curve, &color, sample_type)
                 .unwrap()
                 .unwrap();
             let held = gpu.lock_state("test");
@@ -110,11 +116,106 @@ fn cpu_only_algorithms_do_not_disable_the_gpu() {
         BayerPattern::Rggb,
     )
     .unwrap();
-    let half = &vkraw_core::algorithms::HALF;
+    let half = &vkraw_core::algorithms::HALFCD;
     assert!(!auto.supports_transfer(half, &LOG));
     let rgb = auto.demosaic(half, &input).unwrap();
     assert_eq!(rgb.size(), Size::new(5, 4).unwrap());
     assert_eq!(auto.name(), "gpu");
+}
+/// Half size on the device is the host's mean of each 2x2 window, for every
+/// Bayer phase and for odd sizes, whose last row and column read the window
+/// one site back.
+#[test]
+fn half_size_demosaic_matches_the_host() {
+    let Some(gpu) = test_gpu() else { return };
+    let half = &vkraw_core::algorithms::HALF;
+    assert!(gpu.supports(half));
+    assert!(!gpu.supports(&vkraw_core::algorithms::HALFX));
+    for pattern in BayerPattern::ALL {
+        for (w, h) in [(2, 2), (9, 7), (16, 10), (33, 20), (40, 47)] {
+            let size = Size::new(w, h).unwrap();
+            let input = CfaImage::<Interpolation>::new(
+                Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
+                pattern,
+            )
+            .unwrap();
+            let expected = half.run_cpu(&input).unwrap();
+            let actual = gpu.demosaic(half, &input).unwrap();
+            assert_eq!(
+                actual.size(),
+                Size::new(w.div_ceil(2), h.div_ceil(2)).unwrap()
+            );
+            for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                for (&a, &b) in a.data().iter().zip(b.data()) {
+                    assert!(
+                        (a - b).abs() <= 1e-6 * b.abs().max(1.),
+                        "{pattern:?} {w}x{h}: {a} {b}"
+                    );
+                }
+            }
+        }
+    }
+}
+/// A developed half-size frame, with and without the post-filter, has the
+/// host's size and pixels.
+#[test]
+fn half_size_develop_matches_the_host() {
+    let Some(gpu) = test_gpu() else { return };
+    let gpu = auto(gpu);
+    let size = Size::new(241, 233).unwrap();
+    let frame = || vkraw_core::raw::RawFrame {
+        mosaic: CfaImage::new(
+            Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 46. + 0.02),
+            BayerPattern::Grbg,
+        )
+        .unwrap(),
+        crop: vkraw_core::image::Rect::full(size),
+        active_area: vkraw_core::image::Rect::full(size),
+        source_orientation: vkraw_core::image::Orientation(1),
+        applied_orientation: vkraw_core::image::Orientation(1),
+        clipping: [1.; 3],
+        white_level: 1.,
+        lateral_ca: None,
+        metadata: Default::default(),
+        gpu_resident: None,
+        trace: Default::default(),
+    };
+    let plain = vkraw_core::algorithms::configure(&vkraw_core::algorithms::HALF, &[]).unwrap();
+    let filtered = vkraw_core::postfilter::Filtered::wrap(
+        plain.clone(),
+        vkraw_core::postfilter::PostFilter::DEFAULT,
+    );
+    for algorithm in [plain, filtered] {
+        let options = DevelopOptions {
+            algorithm,
+            white_balance: vkraw_core::color::camera::WhiteBalance::None,
+            highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+            ..Default::default()
+        };
+        let run = |backend: &dyn ComputeBackend| {
+            let developed = vkraw_core::develop::develop_for_output(
+                frame(),
+                &options,
+                backend,
+                ExrSampleType::Float,
+            )
+            .unwrap();
+            let vkraw_core::develop::DevelopedPixels::Rgb(rgb) = developed.pixels else {
+                panic!("float output is RGB")
+            };
+            (developed.crop, rgb)
+        };
+        let (device_crop, device) = run(&gpu);
+        let (host_crop, host) = run(&CpuBackend);
+        assert_eq!(gpu.name(), "gpu");
+        assert_eq!(device_crop, host_crop);
+        assert_eq!(device.size(), Size::new(121, 117).unwrap());
+        for (a, b) in device.planes().iter().zip(host.planes()) {
+            for (&a, &b) in a.data().iter().zip(b.data()) {
+                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.), "{a} {b}");
+            }
+        }
+    }
 }
 fn plan_input() -> CfaImage<Linear> {
     CfaImage::new(

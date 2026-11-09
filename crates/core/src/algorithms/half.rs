@@ -18,7 +18,7 @@
 //! greens are averaged, as for Bayer, and an edge window uses its one
 //! in-frame neighbour.
 use crate::{
-    backend::{DemosaicAlgorithm, Descriptor},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
     image::{CfaImage, CfaKind, CfaPattern, Interpolation, Plane, RgbImage, Size},
 };
 use anyhow::{Result, ensure};
@@ -52,7 +52,15 @@ impl DemosaicAlgorithm for Half {
             halo: None,
             scratch_bytes_per_pixel: 0,
             cfa: self.cfa,
-            device: None,
+            // Bayer only: X-Trans stays on the host.
+            device: (self.cfa == CfaKind::Bayer).then_some(DeviceLayout {
+                // The mosaic, five full-size planes and a quarter-size RGB
+                // readback.
+                kernel: DeviceKernel::Half,
+                bytes_per_pixel: 28,
+                fixed_bytes: 32,
+                padding: None,
+            }),
             downsample: 2,
             linear: true,
         }

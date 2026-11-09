@@ -588,7 +588,7 @@ flowchart TD
   decode), by the error's type, never its message.
 - A frame error, such as a value too bright for half-float output, is reported
   on every route rather than retried.
-- A method with no GPU implementation (such as `half`) simply runs on the CPU.
+- A method with no GPU implementation (such as `halfcd`, or `half` on X-Trans) simply runs on the CPU.
 - Fallback reuses the original linear mosaic, which vkraw keeps until the GPU
   finishes, so a CPU retry gives the same result as if the CPU had been used
   from the start.
