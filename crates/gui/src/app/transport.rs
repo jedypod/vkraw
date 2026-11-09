@@ -115,7 +115,7 @@ impl VKrawApp {
         let key = effective.processing_key();
         if playing.processing_key != Some(key) {
             playing.processing_key = Some(key);
-            playing.revision += 1;
+            playing.revision = viewer.state.next_revision();
             playing.playback.discard_ready();
             playing.requested.clear();
         }

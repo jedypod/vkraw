@@ -502,6 +502,19 @@ fn rapid_frame_changes_never_show_an_older_frame_under_a_newer_target() {
         }
     ));
     assert!(viewer.request(&changed).unwrap().revision > obsolete.revision);
+    // A frame passed during a drag is shown without answering the request:
+    // a late preview result is not accepted, and the target is requested
+    // again once the drag ends.
+    let pending = viewer.request(&changed).unwrap();
+    let passed = viewer.image_target().unwrap().clone();
+    viewer.show_passing(cached.clone(), passed);
+    assert!(!viewer.apply(PreviewEvent::Failed {
+        revision: pending.revision,
+        frame: pending.frame,
+        message: "late".into()
+    }));
+    assert!(viewer.needs_request(cached.processing_key));
+    assert!(viewer.next_revision() > pending.revision);
     // Removing the target clears the viewer.
     viewer.set_target(None);
     assert_eq!(viewer.presentation(None), Presentation::Empty);

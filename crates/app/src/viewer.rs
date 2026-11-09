@@ -170,6 +170,23 @@ impl ViewerState {
         }
         false
     }
+    /// A revision no request has used, for images developed elsewhere (the
+    /// playback lane), so every image's `(revision, frame)` stays unique.
+    pub fn next_revision(&mut self) -> u64 {
+        self.next_revision += 1;
+        self.next_revision
+    }
+    /// Show `image` of `image_target` while the target moves on, as during a
+    /// drag through a clip. The target is requested again afterwards, and no
+    /// outstanding preview result replaces the image meanwhile.
+    pub fn show_passing(&mut self, image: Arc<PreviewImage>, image_target: ViewTarget) {
+        self.next_revision = self.next_revision.max(image.revision);
+        self.requested = None;
+        self.image = Some(image);
+        self.image_target = Some(image_target);
+        self.stage = None;
+        self.error = None;
+    }
     /// Restore an already completed preview for this target. Revisions remain
     /// monotonic, so outstanding worker results cannot replace it.
     pub fn restore_cached(&mut self, image: Arc<PreviewImage>, target: ViewTarget) {
