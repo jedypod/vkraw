@@ -151,6 +151,7 @@ fn a_video_develop_is_cropped_by_the_backend_and_coded_as_the_host_codes_it() {
         let DevelopedPixels::Video(planes) = &video.pixels else {
             panic!("expected Y'CbCr planes")
         };
+        assert!(video.trace.step(vkraw_core::develop::VIDEO_STEP).is_some());
         assert_eq!((planes.width, planes.height), (crop.width, crop.height));
         let cw = target.chroma_width(crop.width);
         assert_eq!(

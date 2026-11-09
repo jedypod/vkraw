@@ -1075,11 +1075,15 @@ pub(crate) fn develop_reconstructed(
         drop(frame.mosaic);
         // Colour is part of the readback or each tile; it has no separate time.
         let demosaic_time = start.elapsed();
+        let video = matches!(developed, Developed::Video(_)).then(|| in_the_demosaic(&fused));
         trace.push(
             "demosaic + colour",
             fused,
             demosaic_time.saturating_sub(warp_time),
         );
+        if let Some(route) = video {
+            trace.push(VIDEO_STEP, route, Duration::ZERO);
+        }
         (
             match developed {
                 Developed::Rgb(rgb) => DevelopedPixels::Rgb(rgb),
@@ -1275,6 +1279,10 @@ pub(crate) fn develop_reconstructed(
 }
 /// A correction the GPU applied inside its demosaic submit: its time is the
 /// demosaic's.
+/// The trace step of a movie frame's Y'CbCr conversion done by the backend
+/// in the develop's readback ([`Output::Video`]); without it, the encoder
+/// converts the frame on the host.
+pub const VIDEO_STEP: &str = "Y'CbCr";
 fn in_the_demosaic(fused: &Route) -> Route {
     Route {
         ran: fused.ran,
@@ -1848,7 +1856,15 @@ pub fn develop_deferred(
         );
     }
     let time = start.elapsed();
+    let video = matches!(developed.developed, Developed::Video(_)).then(|| Route {
+        ran: route.ran,
+        note: Some("in the develop".into()),
+        ..Route::default()
+    });
     trace.push("decode and develop", route, time);
+    if let Some(route) = video {
+        trace.push(VIDEO_STEP, route, Duration::ZERO);
+    }
     let source = RgbSource {
         geometry,
         source_orientation,
