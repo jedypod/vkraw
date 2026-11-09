@@ -77,6 +77,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([760., 480.])
             .with_drag_and_drop(true),
         renderer: eframe::Renderer::Wgpu,
+        wgpu_options: wgpu_options(),
         persist_window: true,
         #[cfg(target_os = "linux")]
         event_loop_builder: x11_for_drops(wayland),
@@ -87,6 +88,47 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::VKrawApp::new(cc, paths, startup)))),
     )
+}
+
+/// Set `VKRAW_SHARE_GPU` to draw the window with the processing device.
+/// Opt-in until developed frames stay on the GPU: until then sharing only
+/// adds the processing's submissions to the window's queue (measured: the
+/// window drew about half as often during playback).
+fn share_gpu() -> bool {
+    cfg!(feature = "vulkan") && std::env::var_os("VKRAW_SHARE_GPU").is_some()
+}
+/// On an adapter that can also process (a discrete Vulkan GPU), the window
+/// creates its device with what processing needs, so that both share it:
+/// developed frames can then be drawn without leaving the GPU.
+fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
+    #[cfg(feature = "vulkan")]
+    if share_gpu() {
+        let window = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            vkraw_app::backend::SharedGpu::window_descriptor(adapter)
+                .unwrap_or_else(|| window(adapter))
+        });
+    }
+    egui_wgpu::WgpuConfiguration {
+        wgpu_setup: setup.into(),
+        ..Default::default()
+    }
+}
+/// Build GPU processing on the window's device when it was created for
+/// both ([`wgpu_options`]); returns whether it was.
+pub(crate) fn share_window_gpu(render: &egui_wgpu::RenderState) -> bool {
+    #[cfg(feature = "vulkan")]
+    if share_gpu() && vkraw_app::backend::SharedGpu::window_descriptor(&render.adapter).is_some() {
+        vkraw_app::backend::share_gpu(vkraw_app::backend::SharedGpu::from_window(
+            render.adapter.clone(),
+            render.device.clone(),
+            render.queue.clone(),
+        ));
+        return true;
+    }
+    let _ = render;
+    false
 }
 
 /// winit 0.30 delivers file drops on X11, Windows and macOS but not on

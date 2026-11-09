@@ -272,13 +272,19 @@ impl VKrawApp {
             let srgb_target = renderer.srgb_target();
             render.renderer.write().callback_resources.insert(renderer);
             let info = render.adapter.get_info();
+            let shared = crate::share_window_gpu(render);
             render_info = format!(
-                "{} ({:?}), target {:?}{}",
+                "{} ({:?}), target {:?}{}{}",
                 info.name,
                 info.backend,
                 render.target_format,
                 if srgb_target {
                     "; the shader compensates for its sRGB encoding"
+                } else {
+                    ""
+                },
+                if shared {
+                    "; GPU processing uses the same device"
                 } else {
                     ""
                 }
