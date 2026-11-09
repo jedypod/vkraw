@@ -1,14 +1,14 @@
 //! The ordered development pipeline. Only the demosaic stages see encoded data.
 use crate::{
     algorithms,
-    backend::{ComputeBackend, CpuBackend, Developed},
+    backend::{ComputeBackend, CpuBackend, Developed, Output},
     color::{
         camera::{self, WhiteBalance},
         exposure::{ClipExposure, scale_output},
         gamut::Gamut,
         matrix::{IDENTITY, Matrix},
     },
-    encoding::{ExrSampleType, Metadata},
+    encoding::Metadata,
     highlight,
     image::{
         BayerPattern, CfaImage, CfaKind, CfaPattern, HalfRgbImage, Interpolation, Linear,
@@ -334,9 +334,9 @@ pub fn develop(
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
 ) -> Result<DevelopedFrame> {
-    develop_for_output(frame, options, backend, ExrSampleType::Float)
+    develop_for_output(frame, options, backend, Output::Float)
 }
-/// [`develop`] for a known EXR sample type. Half output lets a backend fuse
+/// [`develop`] for a known output. Half output lets a backend fuse
 /// white balance, gamut and binary16 rounding into its readback, returning
 /// [`DevelopedPixels::RgbHalf`]; otherwise the result is identical to
 /// [`develop`]'s f32 RGB.
@@ -344,11 +344,11 @@ pub fn develop_for_output(
     mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    sample_type: ExrSampleType,
+    output: Output,
 ) -> Result<DevelopedFrame> {
     prepare_sensor(&mut frame, options, None)?;
     let highlights = prepare_highlights(&mut frame, options)?;
-    develop_prepared(frame, options, backend, sample_type, highlights)
+    develop_prepared(frame, options, backend, output, highlights)
 }
 
 /// The lateral CA solve of `frame` exactly as a develop under `options`
@@ -614,11 +614,11 @@ pub(crate) fn develop_prepared(
     mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    sample_type: ExrSampleType,
+    output: Output,
     highlights: PreparedHighlights,
 ) -> Result<DevelopedFrame> {
     let reconstructed = reconstruct_highlights(&mut frame, options, backend, highlights)?;
-    develop_reconstructed(frame, options, backend, sample_type, reconstructed, None)
+    develop_reconstructed(frame, options, backend, output, reconstructed, None)
 }
 
 /// What highlight reconstruction leaves besides the mosaic it repaired in
@@ -858,7 +858,7 @@ pub(crate) fn develop_reconstructed(
     mut frame: RawFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    sample_type: ExrSampleType,
+    output: Output,
     reconstructed: Reconstructed,
     host: Option<HostDemosaic<'_>>,
 ) -> Result<DevelopedFrame> {
@@ -996,7 +996,7 @@ pub(crate) fn develop_reconstructed(
                 &frame.mosaic,
                 options.transfer(),
                 &pixel_color,
-                sample_type,
+                output,
                 correction.clone(),
                 &mut fused,
             )?;
@@ -1010,7 +1010,7 @@ pub(crate) fn develop_reconstructed(
             &frame.mosaic,
             options.transfer(),
             &pixel_color,
-            sample_type,
+            output,
             mosaic,
             &mut fused,
         )? {
@@ -1035,7 +1035,7 @@ pub(crate) fn develop_reconstructed(
                     &frame.mosaic,
                     options.transfer(),
                     &pixel_color,
-                    sample_type,
+                    output,
                     None,
                     &mut fused,
                 )?
@@ -1046,7 +1046,7 @@ pub(crate) fn develop_reconstructed(
             &frame.mosaic,
             options.transfer(),
             &pixel_color,
-            sample_type,
+            output,
             frame.gpu_resident.as_ref(),
             &mut fused,
         )?,
@@ -1643,7 +1643,7 @@ fn develop_sparse(
     frame: DeferredFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    sample_type: ExrSampleType,
+    output: Output,
 ) -> Result<DevelopedFrame> {
     let crate::backend::DecodeJob::ProResRawMosaic {
         packet,
@@ -1678,7 +1678,7 @@ fn develop_sparse(
         route
             .note
             .get_or_insert_with(|| "the GPU did not park the mosaic".into());
-        return develop_on_host(frame, options, backend, sample_type, route);
+        return develop_on_host(frame, options, backend, output, route);
     };
     let estimate = highlight::clipping::decide(
         &parked.samples.unwrap_or_default(),
@@ -1704,7 +1704,7 @@ fn develop_sparse(
         route
             .note
             .get_or_insert_with(|| "the parked mosaic's tiles could not be read".into());
-        return develop_on_host(frame, options, backend, sample_type, route);
+        return develop_on_host(frame, options, backend, output, route);
     };
     let mut warnings = frame.metadata.warnings.clone();
     if parked.skipped_tiles > 0 {
@@ -1735,7 +1735,7 @@ fn develop_sparse(
         mosaic_lateral_ca: None,
         time: Duration::ZERO,
     };
-    match develop_prepared(raw, options, backend, sample_type, highlights) {
+    match develop_prepared(raw, options, backend, output, highlights) {
         Err(error)
             if error
                 .downcast_ref::<crate::backend::SparseDeclined>()
@@ -1745,7 +1745,7 @@ fn develop_sparse(
                 note: Some(format!("{error:#}; decoded in full")),
                 ..Route::default()
             };
-            develop_on_host(frame, options, backend, sample_type, route)
+            develop_on_host(frame, options, backend, output, route)
         }
         result => result,
     }
@@ -1761,10 +1761,10 @@ pub fn develop_deferred(
     frame: DeferredFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    sample_type: ExrSampleType,
+    output: Output,
 ) -> Result<DevelopedFrame> {
     if let crate::backend::DecodeJob::ProResRawMosaic { .. } = frame.job {
-        return develop_sparse(frame, options, backend, sample_type);
+        return develop_sparse(frame, options, backend, output);
     }
     let mut route = Route::timed(options.gpu_timing);
     let geometry = RgbGeometry {
@@ -1781,7 +1781,7 @@ pub fn develop_deferred(
         .as_ref()
         .is_none_or(|_| slot.get().is_some() && frame.applied_orientation == Orientation::IDENTITY);
     if !on_gpu {
-        return develop_on_host(frame, options, backend, sample_type, route);
+        return develop_on_host(frame, options, backend, output, route);
     }
     let start = Instant::now();
     let crop = output_crop(options.crop, geometry.size, frame.active_area, frame.crop)?;
@@ -1794,12 +1794,12 @@ pub fn develop_deferred(
         &frame.job,
         frame.applied_orientation,
         &pixel_color,
-        sample_type,
+        output,
         correction,
         &mut route,
     )?
     else {
-        return develop_on_host(frame, options, backend, sample_type, route);
+        return develop_on_host(frame, options, backend, output, route);
     };
     let DeferredFrame {
         source,
@@ -1861,7 +1861,7 @@ fn develop_on_host(
     frame: DeferredFrame,
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
-    sample_type: ExrSampleType,
+    output: Output,
     mut route: Route,
 ) -> Result<DevelopedFrame> {
     let start = Instant::now();
@@ -1875,7 +1875,7 @@ fn develop_on_host(
         crate::raw::Decoded::Cfa(mut raw) => {
             raw.trace = frame.trace;
             raw.trace.push("decode", route, start.elapsed());
-            develop_for_output(raw, options, backend, sample_type)
+            develop_for_output(raw, options, backend, output)
         }
         crate::raw::Decoded::Deferred(_) => anyhow::bail!("{} decoded deferred", frame.source),
     }
@@ -2500,7 +2500,7 @@ mod tests {
             _: &CfaImage<Linear>,
             _: &dyn transfer::DemosaicTransfer,
             _: &crate::color::processing::PixelColor,
-            _: ExrSampleType,
+            _: Output,
             _: &crate::lateral_ca::mosaic::MosaicCorrection,
             _: &mut Route,
         ) -> Result<Option<Developed>> {
@@ -2666,7 +2666,7 @@ mod tests {
             _: &CfaImage<Linear>,
             _: &dyn DemosaicTransfer,
             _: &crate::color::processing::PixelColor,
-            _: ExrSampleType,
+            _: Output,
             resident: Option<&crate::backend::Resident>,
             _: &mut Route,
         ) -> Result<Option<crate::backend::Developed>> {

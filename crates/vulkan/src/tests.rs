@@ -10,7 +10,10 @@ use vkraw_core::{
     scheduling,
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
-use vkraw_core::{backend::CpuBackend, tiling::MemoryLimitedBackend};
+use vkraw_core::{
+    backend::{CpuBackend, Output},
+    tiling::MemoryLimitedBackend,
+};
 
 /// Every per-algorithm estimate, pinned before the descriptor refactor and
 /// moved since by the staged input plane (4 B/px of GPU bytes): halo, then
@@ -87,9 +90,9 @@ fn device_allocations_match_algorithm_descriptors() {
         } else {
             &LOG
         };
-        for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+        for output in [Output::Float, Output::Half] {
             gpu.release_workspace();
-            gpu.try_develop(algorithm, &input, curve, &color, sample_type)
+            gpu.try_develop(algorithm, &input, curve, &color, output)
                 .unwrap()
                 .unwrap();
             let held = gpu.lock_state("test");
@@ -99,7 +102,7 @@ fn device_allocations_match_algorithm_descriptors() {
             // bytes; the half readback is smaller than the float one.
             assert!(
                 allocated <= estimate + 128 && allocated * 5 >= estimate * 4,
-                "{} {sample_type:?}: allocated {allocated}, descriptor {estimate}",
+                "{} {output:?}: allocated {allocated}, descriptor {estimate}",
                 algorithm.name()
             );
         }
@@ -193,13 +196,9 @@ fn half_size_develop_matches_the_host() {
             ..Default::default()
         };
         let run = |backend: &dyn ComputeBackend| {
-            let developed = vkraw_core::develop::develop_for_output(
-                frame(),
-                &options,
-                backend,
-                ExrSampleType::Float,
-            )
-            .unwrap();
+            let developed =
+                vkraw_core::develop::develop_for_output(frame(), &options, backend, Output::Float)
+                    .unwrap();
             let vkraw_core::develop::DevelopedPixels::Rgb(rgb) = developed.pixels else {
                 panic!("float output is RGB")
             };
@@ -243,7 +242,7 @@ fn out_of_memory_replans_device_tiles_and_stays_on_the_gpu() {
     let input = plan_input();
     let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
     let expected = rgb(roomy
-        .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
+        .try_develop(&DWI, &input, &LOG, &color, Output::Float)
         .unwrap()
         .unwrap());
     let whole = device_working_bytes(input.size(), &DWI).unwrap();
@@ -254,7 +253,7 @@ fn out_of_memory_replans_device_tiles_and_stays_on_the_gpu() {
             .unwrap(),
     );
     let actual = rgb(tight
-        .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
+        .try_develop(&DWI, &input, &LOG, &color, Output::Float)
         .unwrap()
         .expect("device tiles"));
     assert_eq!(tight.name(), "gpu");
@@ -282,7 +281,7 @@ fn repeated_out_of_memory_leaves_one_frame_to_the_host() {
     let starved = auto(VulkanBackend::new().unwrap().with_memory_limit(1).unwrap());
     assert!(
         starved
-            .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
+            .try_develop(&DWI, &input, &LOG, &color, Output::Float)
             .unwrap()
             .is_none()
     );
@@ -326,7 +325,7 @@ fn device_errors_disable_the_gpu_for_the_run() {
     assert_eq!((status.disabled, status.fallbacks), (None, 0));
     assert!(
         broken
-            .try_develop(&GDWI, &input, &LOG, &color, ExrSampleType::Half)
+            .try_develop(&GDWI, &input, &LOG, &color, Output::Half)
             .unwrap()
             .is_none()
     );
@@ -385,12 +384,11 @@ fn cpu_fallback_reuses_the_linear_mosaic_and_matches_a_cpu_run() {
         ..Default::default()
     };
     let starved = auto(VulkanBackend::new().unwrap().with_memory_limit(1).unwrap());
-    for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+    for output in [Output::Float, Output::Half] {
         let actual =
-            vkraw_core::develop::develop_for_output(frame(), &options, &starved, sample_type)
-                .unwrap();
+            vkraw_core::develop::develop_for_output(frame(), &options, &starved, output).unwrap();
         let expected =
-            vkraw_core::develop::develop_for_output(frame(), &options, &CpuBackend, sample_type)
+            vkraw_core::develop::develop_for_output(frame(), &options, &CpuBackend, output)
                 .unwrap();
         let (
             vkraw_core::develop::DevelopedPixels::Rgb(a),
@@ -809,14 +807,14 @@ fn xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host() {
         assert!(!gpu.supports(&Mono));
         let dwi = vkraw_core::algorithms::configure(&DWI, &[]).unwrap();
         assert!(
-            gpu.try_develop(dwi.as_ref(), &mosaic, &LOG, &color, ExrSampleType::Half)
+            gpu.try_develop(dwi.as_ref(), &mosaic, &LOG, &color, Output::Half)
                 .unwrap()
                 .is_none()
         );
         let dmodx: &dyn DemosaicAlgorithm = &vkraw_core::algorithms::DMODX;
         assert!(gpu.supports(dmodx));
         assert!(
-            gpu.try_develop(dmodx, &mosaic, &LOG, &color, ExrSampleType::Half)
+            gpu.try_develop(dmodx, &mosaic, &LOG, &color, Output::Half)
                 .unwrap()
                 .is_some()
         );
@@ -826,7 +824,7 @@ fn xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host() {
         )
         .unwrap();
         assert!(
-            gpu.try_develop(dmodx, &bayer, &LOG, &color, ExrSampleType::Half)
+            gpu.try_develop(dmodx, &bayer, &LOG, &color, Output::Half)
                 .unwrap()
                 .is_none()
         );
@@ -842,7 +840,7 @@ fn xtrans_mosaics_run_on_the_xtrans_kernel_or_the_host() {
         CpuBackend.working_bytes(size, &Mono).unwrap()
     );
     assert!(
-        auto.try_develop(&Mono, &mosaic, &LOG, &color, ExrSampleType::Half)
+        auto.try_develop(&Mono, &mosaic, &LOG, &color, Output::Half)
             .unwrap()
             .is_none()
     );
@@ -1226,7 +1224,7 @@ fn half_tiles_match_the_whole_frame_device_readback() {
     .unwrap();
     for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MLRI, &RI] {
         let whole = gpu
-            .try_develop(algorithm, &input, &LOG, &color, ExrSampleType::Half)
+            .try_develop(algorithm, &input, &LOG, &color, Output::Half)
             .unwrap()
             .unwrap()
             .into_half();
@@ -1241,7 +1239,7 @@ fn half_tiles_match_the_whole_frame_device_readback() {
         };
         assert!(limited.writes_half_tiles(size, algorithm).unwrap());
         let tiled = limited
-            .try_develop(algorithm, &input, &LOG, &color, ExrSampleType::Half)
+            .try_develop(algorithm, &input, &LOG, &color, Output::Half)
             .unwrap()
             .unwrap()
             .into_half();
@@ -1290,7 +1288,7 @@ fn float_output_matches_the_host_colour_path_for_every_algorithm() {
             )
             .unwrap();
             let Developed::Rgb(device) = gpu
-                .try_develop(algorithm, &input, curve, &color, ExrSampleType::Float)
+                .try_develop(algorithm, &input, curve, &color, Output::Float)
                 .unwrap()
                 .unwrap()
             else {
@@ -1339,7 +1337,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
                 )
                 .unwrap();
                 let half = gpu
-                    .try_develop(algorithm, &input, curve, &color, ExrSampleType::Half)
+                    .try_develop(algorithm, &input, curve, &color, Output::Half)
                     .unwrap()
                     .unwrap()
                     .into_half();
@@ -1382,13 +1380,13 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
     )
     .unwrap();
     let error = gpu
-        .try_develop(&DWI, &bright, &LINEAR, &color, ExrSampleType::Half)
+        .try_develop(&DWI, &bright, &LINEAR, &color, Output::Half)
         .err()
         .expect("out of range");
     assert!(error.downcast_ref::<SampleRangeError>().is_some());
     let auto = AutoBackend::with_gpu(Some(gpu));
     let error = auto
-        .try_develop(&DWI, &bright, &LINEAR, &color, ExrSampleType::Half)
+        .try_develop(&DWI, &bright, &LINEAR, &color, Output::Half)
         .err()
         .expect("out of range");
     assert!(error.downcast_ref::<SampleRangeError>().is_some());
@@ -1561,7 +1559,7 @@ fn overlapping_frames_record_into_two_charged_workspaces() {
     let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
     let develop = || {
         rgb(gpu
-            .try_develop(&DWI, &input, &LOG, &color, ExrSampleType::Float)
+            .try_develop(&DWI, &input, &LOG, &color, Output::Float)
             .unwrap()
             .unwrap())
     };
@@ -1650,7 +1648,7 @@ fn a_fault_while_another_frame_is_read_back_falls_back_alone() {
             frame(offset),
             &options,
             backend,
-            ExrSampleType::Float,
+            Output::Float,
         )
         .unwrap()
         .pixels
@@ -2100,7 +2098,7 @@ fn trace_of(
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
 ) -> vkraw_core::trace::Trace {
-    vkraw_core::develop::develop_for_output(frame, options, backend, ExrSampleType::Half)
+    vkraw_core::develop::develop_for_output(frame, options, backend, Output::Half)
         .unwrap()
         .trace
 }
@@ -2191,8 +2189,7 @@ fn a_frame_records_the_gpu_axial_pass_and_highlight_solve() {
         ..Default::default()
     };
     let developed =
-        vkraw_core::develop::develop_for_output(frame, &options, &auto(gpu), ExrSampleType::Half)
-            .unwrap();
+        vkraw_core::develop::develop_for_output(frame, &options, &auto(gpu), Output::Half).unwrap();
     let trace = &developed.trace;
     assert_eq!(ran(trace, "axial CA").0, Ran::Gpu, "{trace:#?}");
     assert_eq!(ran(trace, "highlight solve").0, Ran::Gpu, "{trace:#?}");
@@ -2307,7 +2304,7 @@ fn an_untiled_route_out_of_memory_keeps_the_reason() {
             &input,
             &LOG,
             &color,
-            ExrSampleType::Float,
+            Output::Float,
             correction,
             &mut route,
         )

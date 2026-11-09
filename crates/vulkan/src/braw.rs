@@ -876,9 +876,8 @@ mod tests {
     #[test]
     fn deferred_develops_match_the_host_develop() {
         use vkraw_core::{
-            backend::Developed,
+            backend::{Developed, Output},
             color::processing::PixelColor,
-            encoding::ExrSampleType,
             image::{HalfRgbImage, Orientation},
         };
         let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
@@ -902,12 +901,12 @@ mod tests {
             let (planes, incomplete) = host(&sample, &params, crop);
             let expected = host_developed(&planes, crop, levels(&params), &color, orientation);
             drop(planes);
-            for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+            for output in [Output::Float, Output::Half] {
                 let mut route = Route::default();
                 let develop = crate::decoded::Develop {
                     orientation,
                     color: &color,
-                    sample_type,
+                    output,
                     correction: None,
                 };
                 let coefficients =
@@ -933,7 +932,7 @@ mod tests {
                 assert_eq!(developed.skipped_tiles, incomplete);
                 match developed.developed {
                     Developed::Rgb(rgb) => {
-                        assert_eq!(sample_type, ExrSampleType::Float);
+                        assert_eq!(output, Output::Float);
                         assert_eq!(rgb.size(), expected.size(), "{}", f.name);
                         for (a, b) in rgb.planes().iter().zip(expected.planes()) {
                             for (a, b) in a.data().iter().zip(b.data()) {
@@ -944,7 +943,7 @@ mod tests {
                         }
                     }
                     Developed::Half(half) => {
-                        assert_eq!(sample_type, ExrSampleType::Half);
+                        assert_eq!(output, Output::Half);
                         let expected = HalfRgbImage::from_rgb(&expected);
                         assert_eq!(half.size(), expected.size(), "{}", f.name);
                         for (a, b) in half.planes().iter().zip(expected.planes()) {
@@ -988,9 +987,7 @@ mod tests {
     /// the shortest bands, is declined for the host.
     #[test]
     fn a_deferred_develop_beyond_the_memory_limit_is_declined() {
-        use vkraw_core::{
-            color::processing::PixelColor, encoding::ExrSampleType, image::Orientation,
-        };
+        use vkraw_core::{backend::Output, color::processing::PixelColor, image::Orientation};
         let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
             return;
         };
@@ -1003,7 +1000,7 @@ mod tests {
         let develop = crate::decoded::Develop {
             orientation: Orientation::IDENTITY,
             color: &color,
-            sample_type: ExrSampleType::Half,
+            output: Output::Half,
             correction: None,
         };
         let mut route = Route::default();

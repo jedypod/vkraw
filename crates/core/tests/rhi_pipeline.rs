@@ -1,8 +1,8 @@
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Output},
     color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, CfaMode, DevelopOptions, DevelopedPixels},
-    encoding::{ExrSampleType, ExrSettings},
+    encoding::ExrSettings,
     highlight::{HighlightReconstruction, OFF, RHI},
     image::{
         BayerPattern, CfaImage, CfaPattern, Interpolation, Linear, Orientation, Plane, Rect,
@@ -33,7 +33,7 @@ impl ComputeBackend for ObservingBackend {
         image: &CfaImage<Linear>,
         _: &dyn DemosaicTransfer,
         color: &PixelColor,
-        _: ExrSampleType,
+        _: Output,
     ) -> anyhow::Result<Option<Developed>> {
         assert_eq!(image.samples(), &self.expected);
         if !self.device_transfer {

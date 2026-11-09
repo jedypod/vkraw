@@ -888,7 +888,7 @@ impl vkraw_core::backend::ComputeBackend for Deferring {
         job: &vkraw_core::backend::DecodeJob,
         orientation: Orientation,
         _color: &vkraw_core::color::processing::PixelColor,
-        _sample_type: vkraw_core::encoding::ExrSampleType,
+        _output: vkraw_core::backend::Output,
         _correction: Option<vkraw_core::lateral_ca::Correction>,
         route: &mut vkraw_core::trace::Route,
     ) -> anyhow::Result<Option<vkraw_core::backend::GpuDeveloped>> {
@@ -1077,7 +1077,7 @@ fn deferred_frames_develop_on_the_gpu_or_as_on_the_host() {
         deferred(&declining),
         &options,
         &declining,
-        vkraw_core::encoding::ExrSampleType::Float,
+        vkraw_core::backend::Output::Float,
     )
     .unwrap();
     assert_eq!(declining.jobs().len(), 1);
@@ -1099,7 +1099,7 @@ fn deferred_frames_develop_on_the_gpu_or_as_on_the_host() {
         deferred(&gpu),
         &options,
         &gpu,
-        vkraw_core::encoding::ExrSampleType::Float,
+        vkraw_core::backend::Output::Float,
     )
     .unwrap();
     assert_eq!(

@@ -36,9 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 use vkraw_core::{
-    backend::{ComputeBackend, DemosaicAlgorithm, Developed, DeviceKernel, Route},
+    backend::{ComputeBackend, DemosaicAlgorithm, Developed, DeviceKernel, Output, Route},
     color::processing::PixelColor,
-    encoding::ExrSampleType,
     image::{CfaImage, HalfRgbImage, Interpolation, Linear, Orientation, Plane, RgbImage, Size},
     lateral_ca::mosaic::MosaicCorrection,
     tiling::FRAME_BUFFER_BYTES_PER_PIXEL,
@@ -84,11 +83,11 @@ pub(crate) enum Epilogue<'a> {
     },
 }
 /// A frame's demosaiced samples, copied out of its readback buffer.
-pub(crate) enum Output {
+pub(crate) enum Readout {
     Rgb(RgbImage<Interpolation>),
     Half(HalfRgbImage),
 }
-impl Output {
+impl Readout {
     fn rgb(self) -> RgbImage<Interpolation> {
         match self {
             Self::Rgb(rgb) => rgb,
@@ -735,7 +734,7 @@ impl VulkanBackend {
         epilogue: Epilogue<'_>,
         extras: Extras<'_>,
         route: &mut Route,
-    ) -> Result<Output> {
+    ) -> Result<Readout> {
         let Extras {
             correction,
             mosaic,
@@ -1189,7 +1188,7 @@ impl VulkanBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: Option<vkraw_core::lateral_ca::Correction>,
         mosaic: Option<&MosaicCorrection>,
         resident: Option<&vkraw_core::backend::Resident>,
@@ -1204,7 +1203,7 @@ impl VulkanBackend {
         let limits = &self.limits;
         // Packed half planes are bound as one buffer; beyond the binding
         // limit, round on the host instead.
-        let half = sample_type == ExrSampleType::Half
+        let half = output == Output::Half
             && output::packed_bytes(input.size())
                 <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         let program = curve
@@ -1225,8 +1224,8 @@ impl VulkanBackend {
         };
         Ok(Some(
             match self.execute(algorithm, input, program, epilogue, extras, route)? {
-                Output::Half(half) => Developed::Half(half),
-                Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
+                Readout::Half(half) => Developed::Half(half),
+                Readout::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
             },
         ))
     }
@@ -1235,7 +1234,7 @@ impl Readback {
     /// Wait for the submitted download and copy it out of mapped memory.
     /// Needs no device lock: the buffer belongs to this frame's lease,
     /// which no other execution records into.
-    fn finish(self, backend: &VulkanBackend, frame: &mut profile::Frame) -> Result<Output> {
+    fn finish(self, backend: &VulkanBackend, frame: &mut profile::Frame) -> Result<Readout> {
         let Self {
             buffer: readback,
             download,
@@ -1280,7 +1279,7 @@ impl Readback {
             if flags & output::OUT_OF_RANGE != 0 {
                 return Err(SampleRangeError.into());
             }
-            return Ok(Output::Half(HalfRgbImage::new(output, half)?));
+            return Ok(Readout::Half(HalfRgbImage::new(output, half)?));
         }
         let output: Result<Vec<_>> = mapped
             .par_chunks_exact(bytes as usize)
@@ -1301,7 +1300,7 @@ impl Readback {
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("GPU plane count mismatch"))?,
         )?;
-        Ok(Output::Rgb(image))
+        Ok(Readout::Rgb(image))
     }
 }
 impl ComputeBackend for VulkanBackend {
@@ -1384,14 +1383,14 @@ impl ComputeBackend for VulkanBackend {
         job: &vkraw_core::backend::DecodeJob,
         orientation: Orientation,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: Option<vkraw_core::lateral_ca::Correction>,
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
         let develop = decoded::Develop {
             orientation,
             color,
-            sample_type,
+            output,
             correction,
         };
         let developed = self.gpu_develop_deferred(job, develop, route);
@@ -1449,14 +1448,14 @@ impl ComputeBackend for VulkanBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
     ) -> Result<Option<Developed>> {
         self.develop(
             algorithm,
             input,
             curve,
             color,
-            sample_type,
+            output,
             None,
             None,
             None,
@@ -1469,20 +1468,12 @@ impl ComputeBackend for VulkanBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         resident: Option<&vkraw_core::backend::Resident>,
         route: &mut Route,
     ) -> Result<Option<Developed>> {
         let developed = self.develop(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            None,
-            None,
-            resident,
-            route,
+            algorithm, input, curve, color, output, None, None, resident, route,
         );
         on_gpu(developed, route)
     }
@@ -1492,7 +1483,7 @@ impl ComputeBackend for VulkanBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: vkraw_core::lateral_ca::Correction,
         route: &mut Route,
     ) -> Result<Option<Developed>> {
@@ -1507,7 +1498,7 @@ impl ComputeBackend for VulkanBackend {
             input,
             curve,
             color,
-            sample_type,
+            output,
             Some(correction),
             None,
             None,
@@ -1522,7 +1513,7 @@ impl ComputeBackend for VulkanBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: &MosaicCorrection,
         route: &mut Route,
     ) -> Result<Option<Developed>> {
@@ -1538,7 +1529,7 @@ impl ComputeBackend for VulkanBackend {
             input,
             curve,
             color,
-            sample_type,
+            output,
             None,
             Some(correction),
             None,

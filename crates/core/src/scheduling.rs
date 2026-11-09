@@ -6,7 +6,7 @@ use preview_cache::Resume;
 pub use preview_cache::{Boundary, CacheUse, StageKeys};
 
 use crate::{
-    backend::{ComputeBackend, CpuBackend},
+    backend::{ComputeBackend, CpuBackend, Output},
     develop::{self, DevelopOptions},
     encoding::{self, ExrSettings},
     image::{Interpolation, PixelAspect, RgbImage, Size},
@@ -1242,7 +1242,7 @@ fn develop_frame(
                 frame,
                 options,
                 &limited,
-                resources.settings.sample_type,
+                resources.settings.sample_type.into(),
                 reconstructed,
                 None,
             )
@@ -1260,15 +1260,18 @@ fn develop_frame(
             options,
             &limited,
             budget,
-            resources.settings.sample_type,
+            resources.settings.sample_type.into(),
             cancel,
         ),
         (raw::Decoded::Rgb(frame), Prepared::Rgb(highlights)) => {
             develop::develop_rgb_prepared(frame, options, &limited, highlights)
         }
-        (raw::Decoded::Deferred(frame), Prepared::Deferred) => {
-            develop::develop_deferred(frame, options, &limited, resources.settings.sample_type)
-        }
+        (raw::Decoded::Deferred(frame), Prepared::Deferred) => develop::develop_deferred(
+            frame,
+            options,
+            &limited,
+            resources.settings.sample_type.into(),
+        ),
         _ => unreachable!("highlights prepared for the decoded layout"),
     });
     budget.retain_cache(backend.cached_workspace_bytes(), || {
@@ -1285,7 +1288,7 @@ fn develop_resumed(
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     budget: &Budget,
-    sample_type: encoding::ExrSampleType,
+    output: Output,
     cancel: &AtomicBool,
 ) -> Result<develop::DevelopedFrame> {
     let store = |boundary, frame: &RawFrame, resume| {
@@ -1313,7 +1316,7 @@ fn develop_resumed(
                 options,
                 backend,
                 budget,
-                sample_type,
+                output,
             );
         }
         Prepared::Demosaiced(reconstructed, rgb) => {
@@ -1325,7 +1328,7 @@ fn develop_resumed(
                 options,
                 backend,
                 budget,
-                sample_type,
+                output,
             );
         }
         Prepared::Rgb(_) | Prepared::Deferred => {
@@ -1352,7 +1355,7 @@ fn develop_resumed(
         options,
         backend,
         budget,
-        sample_type,
+        output,
     )
 }
 /// [`develop::develop_reconstructed`] on a preview, resuming from or keeping
@@ -1366,7 +1369,7 @@ fn develop_host(
     options: &DevelopOptions,
     backend: &dyn ComputeBackend,
     budget: &Budget,
-    sample_type: encoding::ExrSampleType,
+    output: Output,
 ) -> Result<develop::DevelopedFrame> {
     let (kept_frame, kept_stage) = (frame.clone(), reconstructed.clone());
     let store = |rgb: &RgbImage<Interpolation>, trace: &crate::trace::Trace| {
@@ -1381,14 +1384,7 @@ fn develop_host(
         Some(rgb) => develop::HostDemosaic::Resume(rgb),
         None => develop::HostDemosaic::Keep(&store),
     };
-    develop::develop_reconstructed(
-        frame,
-        options,
-        backend,
-        sample_type,
-        reconstructed,
-        Some(host),
-    )
+    develop::develop_reconstructed(frame, options, backend, output, reconstructed, Some(host))
 }
 /// A frame developed in memory to float32 scene-linear samples, through the
 /// same admission, decode and development stages as a batch, then converted

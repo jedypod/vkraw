@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Output},
     color::{camera::WhiteBalance, processing::PixelColor},
     develop::{self, DevelopOptions, DevelopedPixels},
     encoding::{self, ExrCompression, ExrSampleType, ExrSettings, Metadata},
@@ -32,9 +32,9 @@ impl ComputeBackend for HalfBackend {
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
     ) -> anyhow::Result<Option<Developed>> {
-        if sample_type != ExrSampleType::Half {
+        if output != Output::Half {
             return Ok(None);
         }
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -114,7 +114,7 @@ fn half_output_is_fused_only_for_half_samples() {
             frame(size),
             &options(highlight.clone()),
             &backend,
-            ExrSampleType::Half,
+            Output::Half,
         )
         .unwrap();
         let DevelopedPixels::RgbHalf(half) = fused.pixels else {
@@ -178,7 +178,7 @@ fn half_output_is_fused_only_for_half_samples() {
         frame(size),
         &options(Arc::new(RHI)),
         &backend,
-        ExrSampleType::Float,
+        Output::Float,
     )
     .unwrap();
     assert!(matches!(developed.pixels, DevelopedPixels::Rgb(_)));
@@ -190,7 +190,7 @@ fn half_output_is_fused_only_for_half_samples() {
         frame(size),
         &options(Arc::new(OFF)),
         &CpuBackend,
-        ExrSampleType::Half,
+        Output::Half,
     )
     .unwrap();
     assert!(matches!(developed.pixels, DevelopedPixels::Rgb(_)));

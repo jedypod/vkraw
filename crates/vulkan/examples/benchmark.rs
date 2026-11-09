@@ -18,10 +18,10 @@ use std::{
 };
 use vkraw_core::{
     algorithms,
-    backend::{ComputeBackend, CpuBackend, Route},
+    backend::{ComputeBackend, CpuBackend, Output, Route},
     color::processing::PixelColor,
     develop::DevelopOptions,
-    encoding::{ExrSampleType, ExrSettings},
+    encoding::ExrSettings,
     image::{BayerPattern, CfaImage, Linear, Plane, Size},
     raw, scheduling,
     transfer::{self, LOG},
@@ -91,7 +91,7 @@ fn develop_throughput(
     for name in names.split(',') {
         let algorithm = algorithms::lookup(name)?;
         let develop = || -> anyhow::Result<()> {
-            gpu.try_develop(algorithm, input, &LOG, &color, ExrSampleType::Half)?
+            gpu.try_develop(algorithm, input, &LOG, &color, Output::Half)?
                 .context("no device route")?;
             Ok(())
         };

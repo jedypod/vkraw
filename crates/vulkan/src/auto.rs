@@ -7,9 +7,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use vkraw_core::{
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Route},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Output, Route},
     color::processing::PixelColor,
-    encoding::ExrSampleType,
     image::{CfaImage, Interpolation, Linear, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, Plan},
     trace::Ran,
@@ -286,7 +285,7 @@ impl ComputeBackend for AutoBackend {
         job: &vkraw_core::backend::DecodeJob,
         orientation: vkraw_core::image::Orientation,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: Option<vkraw_core::lateral_ca::Correction>,
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
@@ -296,7 +295,7 @@ impl ComputeBackend for AutoBackend {
             let develop = crate::decoded::Develop {
                 orientation,
                 color,
-                sample_type,
+                output,
                 correction,
             };
             match gpu.gpu_develop_deferred(job, develop, route) {
@@ -494,14 +493,14 @@ impl ComputeBackend for AutoBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
     ) -> Result<Option<Developed>> {
         self.try_develop_resident(
             algorithm,
             input,
             curve,
             color,
-            sample_type,
+            output,
             None,
             &mut Route::default(),
         )
@@ -513,7 +512,7 @@ impl ComputeBackend for AutoBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         resident: Option<&vkraw_core::backend::Resident>,
         route: &mut Route,
     ) -> Result<Option<Developed>> {
@@ -530,15 +529,9 @@ impl ComputeBackend for AutoBackend {
             "develop",
             route,
             |gpu, step, part| match step {
-                Step::Device => gpu.try_develop_resident(
-                    algorithm,
-                    input,
-                    curve,
-                    color,
-                    sample_type,
-                    resident,
-                    part,
-                ),
+                Step::Device => {
+                    gpu.try_develop_resident(algorithm, input, curve, color, output, resident, part)
+                }
                 // Tiles upload the host's samples, which a sparse frame
                 // does not have in full.
                 Step::DeviceTiles(_)
@@ -567,7 +560,7 @@ impl ComputeBackend for AutoBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: vkraw_core::lateral_ca::Correction,
         route: &mut Route,
     ) -> Result<Option<Developed>> {
@@ -588,7 +581,7 @@ impl ComputeBackend for AutoBackend {
                     input,
                     curve,
                     color,
-                    sample_type,
+                    output,
                     correction.clone(),
                     part,
                 ),
@@ -616,7 +609,7 @@ impl ComputeBackend for AutoBackend {
         input: &CfaImage<Linear>,
         curve: &dyn vkraw_core::transfer::DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: &vkraw_core::lateral_ca::mosaic::MosaicCorrection,
         route: &mut Route,
     ) -> Result<Option<Developed>> {
@@ -633,13 +626,7 @@ impl ComputeBackend for AutoBackend {
             route,
             |gpu, step, part| match step {
                 Step::Device => gpu.try_develop_mosaic_lateral_ca(
-                    algorithm,
-                    input,
-                    curve,
-                    color,
-                    sample_type,
-                    correction,
-                    part,
+                    algorithm, input, curve, color, output, correction, part,
                 ),
                 // Never planned: the route has no tiles.
                 Step::DeviceTiles(_) => Ok(None),

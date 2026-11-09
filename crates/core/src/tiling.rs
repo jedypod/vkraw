@@ -1,8 +1,7 @@
 //! Sequential, phase-correct halo tiles shared by all compute backends.
 use crate::{
-    backend::{ComputeBackend, DemosaicAlgorithm, Developed, ResourceEstimate},
+    backend::{ComputeBackend, DemosaicAlgorithm, Developed, Output, ResourceEstimate},
     color::processing::PixelColor,
-    encoding::ExrSampleType,
     image::{CfaImage, HalfRgbImage, Interpolation, Linear, Plane, RgbImage, Size},
     trace,
     transfer::DemosaicTransfer,
@@ -539,9 +538,9 @@ impl<'a> MemoryLimitedBackend<'a> {
         let planned = self
             .inner
             .transfer_working_bytes(source, algorithm, curve)?;
-        let sample_type = match output {
-            TileOutput::F32 => ExrSampleType::Float,
-            TileOutput::Half => ExrSampleType::Half,
+        let develop_output = match output {
+            TileOutput::F32 => Output::Float,
+            TileOutput::Half => Output::Half,
         };
         let tiles = Tiles::default();
         let timing = route.timing;
@@ -552,7 +551,7 @@ impl<'a> MemoryLimitedBackend<'a> {
                 &tile,
                 curve,
                 color,
-                sample_type,
+                develop_output,
                 None,
                 &mut fused,
             )? {
@@ -694,12 +693,12 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         job: &crate::backend::DecodeJob,
         orientation: crate::image::Orientation,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: Option<crate::lateral_ca::Correction>,
         route: &mut trace::Route,
     ) -> Result<Option<crate::backend::GpuDeveloped>> {
         self.inner
-            .try_develop_deferred(job, orientation, color, sample_type, correction, route)
+            .try_develop_deferred(job, orientation, color, output, correction, route)
     }
     fn solve_laplacian(
         &self,
@@ -741,14 +740,14 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
     ) -> Result<Option<Developed>> {
         self.try_develop_resident(
             algorithm,
             input,
             curve,
             color,
-            sample_type,
+            output,
             None,
             &mut trace::Route::default(),
         )
@@ -762,11 +761,11 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         resident: Option<&crate::backend::Resident>,
         route: &mut trace::Route,
     ) -> Result<Option<Developed>> {
-        let half = sample_type == ExrSampleType::Half;
+        let half = output == Output::Half;
         // A device failure mid-frame changes the inner backend's costs; plan
         // once more for the host route within the same allowance.
         for retry in [false, true] {
@@ -781,13 +780,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
                         return Ok(None);
                     }
                     return self.inner.try_develop_resident(
-                        algorithm,
-                        input,
-                        curve,
-                        color,
-                        sample_type,
-                        resident,
-                        route,
+                        algorithm, input, curve, color, output, resident, route,
                     );
                 }
                 // Tiles upload the host's samples, which a sparse frame
@@ -813,7 +806,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: crate::lateral_ca::Correction,
         route: &mut trace::Route,
     ) -> Result<Option<Developed>> {
@@ -828,15 +821,8 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         if bytes > self.workspace_limit || self.inner.validate_frame(size, algorithm).is_err() {
             return Ok(None);
         }
-        self.inner.try_develop_lateral_ca(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            correction,
-            route,
-        )
+        self.inner
+            .try_develop_lateral_ca(algorithm, input, curve, color, output, correction, route)
     }
     fn lateral_ca_bytes(
         &self,
@@ -853,7 +839,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         input: &CfaImage<Linear>,
         curve: &dyn DemosaicTransfer,
         color: &PixelColor,
-        sample_type: ExrSampleType,
+        output: Output,
         correction: &crate::lateral_ca::mosaic::MosaicCorrection,
         route: &mut trace::Route,
     ) -> Result<Option<Developed>> {
@@ -864,13 +850,7 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
             return Ok(None);
         }
         self.inner.try_develop_mosaic_lateral_ca(
-            algorithm,
-            input,
-            curve,
-            color,
-            sample_type,
-            correction,
-            route,
+            algorithm, input, curve, color, output, correction, route,
         )
     }
     /// The inner backend's, when the whole frame with it fits the allowance:

@@ -48,7 +48,7 @@ fn develop_on(
     let mut route = Route::default();
     match source::decode_deferred(&source, request, backend, &mut route).unwrap() {
         Decoded::Deferred(frame) => {
-            develop::develop_deferred(frame, &options, backend, sample_type).unwrap()
+            develop::develop_deferred(frame, &options, backend, sample_type.into()).unwrap()
         }
         Decoded::Rgb(rgb) => develop::develop_rgb(rgb, &options, backend).unwrap(),
         Decoded::Cfa(_) => panic!("a Blackmagic RAW frame is RGB"),

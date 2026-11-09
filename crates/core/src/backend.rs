@@ -484,6 +484,23 @@ pub struct DecoderPlanes {
 /// it, report it in a [`Route`] the caller passes, starting from the CPU.
 pub use crate::trace::Route;
 
+/// The samples a GPU develop returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// f32 RGB on the host.
+    Float,
+    /// RGB rounded to EXR binary16 on the host.
+    Half,
+}
+impl From<crate::encoding::ExrSampleType> for Output {
+    fn from(sample_type: crate::encoding::ExrSampleType) -> Self {
+        match sample_type {
+            crate::encoding::ExrSampleType::Float => Self::Float,
+            crate::encoding::ExrSampleType::Half => Self::Half,
+        }
+    }
+}
+
 pub trait ComputeBackend: Send + Sync {
     /// Solve a prepared graph-Laplacian hierarchy (image-wide highlight
     /// infill). CPU is the default; devices execute the same flat layout.
@@ -590,7 +607,7 @@ pub trait ComputeBackend: Send + Sync {
         _job: &DecodeJob,
         _orientation: crate::image::Orientation,
         _color: &crate::color::processing::PixelColor,
-        _sample_type: crate::encoding::ExrSampleType,
+        _output: Output,
         _correction: Option<crate::lateral_ca::Correction>,
         _route: &mut Route,
     ) -> Result<Option<GpuDeveloped>> {
@@ -627,7 +644,7 @@ pub trait ComputeBackend: Send + Sync {
         _: &CfaImage<Linear>,
         _: &dyn crate::transfer::DemosaicTransfer,
         _: &crate::color::processing::PixelColor,
-        _: crate::encoding::ExrSampleType,
+        _: Output,
     ) -> Result<Option<Developed>> {
         Ok(None)
     }
@@ -641,11 +658,11 @@ pub trait ComputeBackend: Send + Sync {
         input: &CfaImage<Linear>,
         curve: &dyn crate::transfer::DemosaicTransfer,
         color: &crate::color::processing::PixelColor,
-        sample_type: crate::encoding::ExrSampleType,
+        output: Output,
         _resident: Option<&Resident>,
         _route: &mut Route,
     ) -> Result<Option<Developed>> {
-        self.try_develop(algorithm, input, curve, color, sample_type)
+        self.try_develop(algorithm, input, curve, color, output)
     }
     /// [`Self::try_develop`] with lateral CA correction between the
     /// post-filter's lowpass and its sharpen term (after the demosaic when
@@ -659,7 +676,7 @@ pub trait ComputeBackend: Send + Sync {
         _: &CfaImage<Linear>,
         _: &dyn crate::transfer::DemosaicTransfer,
         _: &crate::color::processing::PixelColor,
-        _: crate::encoding::ExrSampleType,
+        _: Output,
         _: crate::lateral_ca::Correction,
         _: &mut Route,
     ) -> Result<Option<Developed>> {
@@ -688,7 +705,7 @@ pub trait ComputeBackend: Send + Sync {
         _: &CfaImage<Linear>,
         _: &dyn crate::transfer::DemosaicTransfer,
         _: &crate::color::processing::PixelColor,
-        _: crate::encoding::ExrSampleType,
+        _: Output,
         _: &crate::lateral_ca::mosaic::MosaicCorrection,
         _: &mut Route,
     ) -> Result<Option<Developed>> {

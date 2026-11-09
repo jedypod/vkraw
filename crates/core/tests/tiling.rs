@@ -1,8 +1,7 @@
 use std::sync::Mutex;
 use vkraw_core::{
     algorithms::{DWI, GDWI, MLRI, RI},
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed},
-    encoding::ExrSampleType,
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Developed, Output},
     image::{BayerPattern, CfaImage, Interpolation, Plane, RgbImage, Size},
     tiling::{MemoryLimitedBackend, TileLayout},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
@@ -248,7 +247,7 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
         };
         assert!(limited.writes_half_tiles(size, algorithm).unwrap());
         let actual = limited
-            .try_develop(algorithm, &linear(), &LOG, &color, ExrSampleType::Half)
+            .try_develop(algorithm, &linear(), &LOG, &color, Output::Half)
             .unwrap()
             .expect("half tiles");
         let Developed::Half(actual) = actual else {
@@ -382,7 +381,7 @@ fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
         transfer: Some(&LOG),
     };
     let actual = limited
-        .try_develop(&MLRI, &linear(), &LOG, &color, ExrSampleType::Half)
+        .try_develop(&MLRI, &linear(), &LOG, &color, Output::Half)
         .unwrap()
         .unwrap();
     let Developed::Half(actual) = actual else {

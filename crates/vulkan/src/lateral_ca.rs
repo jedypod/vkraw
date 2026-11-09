@@ -872,10 +872,9 @@ mod tests {
             input: &CfaImage<Linear>,
             curve: &dyn DemosaicTransfer,
             color: &vkraw_core::color::processing::PixelColor,
-            sample_type: vkraw_core::encoding::ExrSampleType,
+            output: vkraw_core::backend::Output,
         ) -> Result<Option<vkraw_core::backend::Developed>> {
-            self.gpu
-                .try_develop(algorithm, input, curve, color, sample_type)
+            self.gpu.try_develop(algorithm, input, curve, color, output)
         }
         fn try_develop_lateral_ca(
             &self,
@@ -883,19 +882,12 @@ mod tests {
             input: &CfaImage<Linear>,
             curve: &dyn DemosaicTransfer,
             color: &vkraw_core::color::processing::PixelColor,
-            sample_type: vkraw_core::encoding::ExrSampleType,
+            output: vkraw_core::backend::Output,
             correction: Correction,
             route: &mut vkraw_core::trace::Route,
         ) -> Result<Option<vkraw_core::backend::Developed>> {
-            self.gpu.try_develop_lateral_ca(
-                algorithm,
-                input,
-                curve,
-                color,
-                sample_type,
-                correction,
-                route,
-            )
+            self.gpu
+                .try_develop_lateral_ca(algorithm, input, curve, color, output, correction, route)
         }
         fn lateral_ca_bytes(
             &self,
@@ -911,19 +903,13 @@ mod tests {
             input: &CfaImage<Linear>,
             curve: &dyn DemosaicTransfer,
             color: &vkraw_core::color::processing::PixelColor,
-            sample_type: vkraw_core::encoding::ExrSampleType,
+            output: vkraw_core::backend::Output,
             correction: &MosaicCorrection,
             route: &mut vkraw_core::trace::Route,
         ) -> Result<Option<vkraw_core::backend::Developed>> {
             self.mosaics.lock().unwrap().push(input.samples().to_vec());
             self.gpu.try_develop_mosaic_lateral_ca(
-                algorithm,
-                input,
-                curve,
-                color,
-                sample_type,
-                correction,
-                route,
+                algorithm, input, curve, color, output, correction, route,
             )
         }
         fn mosaic_lateral_ca_bytes(

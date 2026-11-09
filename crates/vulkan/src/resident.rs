@@ -234,10 +234,9 @@ mod tests {
     use crate::VulkanBackend;
     use vkraw_core::{
         axial_ca::Settings,
-        backend::{ComputeBackend, DemosaicAlgorithm, Developed, Resident},
+        backend::{ComputeBackend, DemosaicAlgorithm, Developed, Output, Resident},
         color::processing::PixelColor,
         develop::{CropMode, DevelopOptions, DevelopedPixels},
-        encoding::ExrSampleType,
         image::{BayerPattern, CfaImage, Linear, Plane, Rect, Size},
         raw::RawFrame,
         transfer::{DemosaicTransfer, LOG},
@@ -294,7 +293,7 @@ mod tests {
                 input,
                 &LOG,
                 &color(),
-                ExrSampleType::Float,
+                Output::Float,
                 resident,
                 &mut vkraw_core::trace::Route::timed(true),
             )
@@ -498,12 +497,12 @@ mod tests {
             input: &CfaImage<Linear>,
             curve: &dyn DemosaicTransfer,
             color: &PixelColor,
-            sample_type: ExrSampleType,
+            output: Output,
             _: Option<&Resident>,
             route: &mut vkraw_core::trace::Route,
         ) -> anyhow::Result<Option<Developed>> {
             self.0
-                .try_develop_resident(algorithm, input, curve, color, sample_type, None, route)
+                .try_develop_resident(algorithm, input, curve, color, output, None, route)
         }
     }
 

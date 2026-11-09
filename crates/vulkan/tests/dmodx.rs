@@ -2,9 +2,8 @@
 //! the X-Trans layout, through both transfers, whole and tiled.
 use vkraw_core::{
     algorithms::DMODX,
-    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
+    backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm, Output},
     color::processing::PixelColor,
-    encoding::ExrSampleType,
     image::{CfaImage, HalfRgbImage, Linear, Plane, RgbImage, Size, XTransPattern},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
 };
@@ -132,7 +131,7 @@ fn half_matches(
 ) {
     let color = PixelColor::new([1.2, 1., 1.1], [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
     let half = gpu
-        .try_develop(algorithm, input, curve, &color, ExrSampleType::Half)
+        .try_develop(algorithm, input, curve, &color, Output::Half)
         .unwrap()
         .unwrap()
         .into_half();

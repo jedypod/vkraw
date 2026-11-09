@@ -153,8 +153,9 @@ fn gpu_decoded_frames_develop_as_host_decoded_ones() {
             let (decoded, _) = mosaic(&path, 0, &gpu);
             assert!(decoded.gpu_resident.is_some());
             let (host, _) = mosaic(&path, 0, &CpuBackend);
-            let a = develop::develop_for_output(decoded, &options, &gpu, sample_type).unwrap();
-            let b = develop::develop_for_output(host, &options, &gpu, sample_type).unwrap();
+            let a =
+                develop::develop_for_output(decoded, &options, &gpu, sample_type.into()).unwrap();
+            let b = develop::develop_for_output(host, &options, &gpu, sample_type.into()).unwrap();
             let bits = |p: &DevelopedPixels| -> Vec<u32> {
                 match p {
                     DevelopedPixels::Rgb(rgb) => rgb
@@ -247,7 +248,8 @@ fn deferred_levels_develop_as_on_the_cpu() {
                 assert_eq!(deferred.demosaic, host.demosaic, "{what}");
                 assert_eq!(deferred.metadata.exif, host.metadata.exif, "{what}");
                 let developed =
-                    develop::develop_deferred(deferred, &options, &gpu, sample_type).unwrap();
+                    develop::develop_deferred(deferred, &options, &gpu, sample_type.into())
+                        .unwrap();
                 let mut cpu = develop::develop_rgb(host.clone(), &options, &CpuBackend).unwrap();
                 if sample_type == ExrSampleType::Half
                     && let DevelopedPixels::Rgb(rgb) = &cpu.pixels
@@ -454,11 +456,12 @@ fn sparse_develops_equal_the_full_develop() {
                 deferred_mosaic(&path, &gpu),
                 &options,
                 &gpu,
-                sample_type,
+                sample_type.into(),
             )
             .unwrap();
             let (host, _) = mosaic(&path, 0, &CpuBackend);
-            let full = develop::develop_for_output(host, &options, &gpu, sample_type).unwrap();
+            let full =
+                develop::develop_for_output(host, &options, &gpu, sample_type.into()).unwrap();
             let bits = |p: &DevelopedPixels| -> Vec<u32> {
                 match p {
                     DevelopedPixels::Rgb(rgb) => rgb

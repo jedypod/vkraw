@@ -3,8 +3,7 @@
 use std::sync::Arc;
 use vkraw_core::{
     algorithms::{DMOD, Dmod},
-    backend::{Algorithm, ComputeBackend, CpuBackend},
-    encoding::ExrSampleType,
+    backend::{Algorithm, ComputeBackend, CpuBackend, Output},
     image::{BayerPattern, CfaImage, Plane, Size},
     postfilter::{Filtered, PostFilter},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
@@ -99,7 +98,7 @@ fn dmod_device_parity_settings_post_filter_tiling_and_half_output() {
                             [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
                         );
                         let half = gpu
-                            .try_develop(algorithm, &input, curve, &color, ExrSampleType::Half)
+                            .try_develop(algorithm, &input, curve, &color, Output::Half)
                             .unwrap()
                             .unwrap()
                             .into_half();

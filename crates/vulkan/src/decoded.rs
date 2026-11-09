@@ -13,9 +13,8 @@
 use crate::{VulkanBackend, arena::Request, gpu, lateral_ca, output};
 use anyhow::Result;
 use vkraw_core::{
-    backend::{DecodeJob, GpuDeveloped},
+    backend::{DecodeJob, GpuDeveloped, Output},
     color::processing::PixelColor,
-    encoding::ExrSampleType,
     image::{Orientation, Size},
     lateral_ca::Correction,
     trace::Route,
@@ -84,7 +83,7 @@ pub(crate) fn largest_tail(size: Size, plane: u64, lateral: bool) -> Option<u64>
 pub(crate) struct Develop<'a> {
     pub orientation: Orientation,
     pub color: &'a PixelColor,
-    pub sample_type: ExrSampleType,
+    pub output: Output,
     pub correction: Option<Correction>,
 }
 impl Develop<'_> {
@@ -92,7 +91,7 @@ impl Develop<'_> {
     /// whose packed planes fit one binding; beyond it the host rounds, as
     /// for a demosaic.
     pub(crate) fn half(&self, size: Size, limits: &wgpu::Limits) -> bool {
-        self.sample_type == ExrSampleType::Half
+        self.output == Output::Half
             && output::packed_bytes(size)
                 <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size)
     }
@@ -142,7 +141,7 @@ impl VulkanBackend {
         ) -> Result<Recorded>,
         route: &mut Route,
     ) -> Result<GpuDeveloped> {
-        use crate::{Epilogue, Output, Tail};
+        use crate::{Epilogue, Readout, Tail};
         use std::time::Instant;
         use vkraw_core::{backend::Developed, image::RgbImage};
         let half = develop.half(size, &self.limits);
@@ -264,8 +263,8 @@ impl VulkanBackend {
         self.finish_profile(state, counts, frame);
         drop(guard);
         let developed = match output? {
-            Output::Half(half) => Developed::Half(half),
-            Output::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
+            Readout::Half(half) => Developed::Half(half),
+            Readout::Rgb(rgb) => Developed::Rgb(RgbImage::from_planes(rgb.into_planes())?),
         };
         Ok(GpuDeveloped {
             developed,
@@ -425,24 +424,24 @@ mod tests {
             gains: [1.; 3],
             matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
         };
-        let develop = |orientation, sample_type| Develop {
+        let develop = |orientation, output| Develop {
             orientation,
             color: &color,
-            sample_type,
+            output,
             correction: None,
         };
         let turned = Orientation(6);
         assert_eq!(
-            develop(turned, ExrSampleType::Float).tail_bytes(size, plane, &limits),
+            develop(turned, Output::Float).tail_bytes(size, plane, &limits),
             None
         );
         assert!(
-            develop(Orientation::IDENTITY, ExrSampleType::Float)
+            develop(Orientation::IDENTITY, Output::Float)
                 .tail_bytes(size, plane, &limits)
                 .is_some()
         );
         assert!(
-            develop(turned, ExrSampleType::Half)
+            develop(turned, Output::Half)
                 .tail_bytes(size, plane, &limits)
                 .is_some()
         );
