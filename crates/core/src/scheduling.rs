@@ -1188,6 +1188,7 @@ fn enter_develop<'a>(
             &frame.job,
             frame.size,
             options.lateral_ca_rgb_source().is_some(),
+            options.rgb_post_filter().is_some(),
         ),
         _ => 1,
     };

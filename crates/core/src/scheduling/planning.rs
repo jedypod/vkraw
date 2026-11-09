@@ -544,7 +544,8 @@ fn host_bytes(
         )
         .context("codec allowance overflows")?;
     if frame.layout == Layout::Rgb {
-        return rgb_host_bytes(size, file_bytes, codec, scratch);
+        let post = options.rgb_post_filter().is_some();
+        return rgb_host_bytes(size, file_bytes, codec, scratch, post);
     }
     let (highlight, clipping) = if options.cfa.is_some() {
         let clipping = if options.cfa_clip_normalize {
@@ -641,13 +642,16 @@ fn host_bytes(
 }
 /// A source stored as RGB: decoding holds the source file, the decoder's
 /// samples and three f32 planes; highlights hold the planes and their
-/// measured scratch; colour runs in place on the planes, and encoding holds
-/// them with its codec buffers. Nothing is demosaiced.
+/// measured scratch; the post-filter, with `post`, holds them, their
+/// filtered copies and one row-pass plane; colour runs in place on the
+/// planes, and encoding holds them with its codec buffers. Nothing is
+/// demosaiced.
 fn rgb_host_bytes(
     size: Size,
     file_bytes: usize,
     codec: usize,
     scratch: Option<usize>,
+    post: bool,
 ) -> Result<usize> {
     let pixels = |bytes: usize| size.pixels().checked_mul(bytes);
     let phases = || -> Option<usize> {
@@ -655,7 +659,12 @@ fn rgb_host_bytes(
             pixels(RGB_DECODER_BYTES_PER_PIXEL + 12)?.checked_add(file_bytes.checked_mul(2)?)?;
         let highlights = pixels(12)?.checked_add(scratch.unwrap_or(0))?;
         let encode = pixels(12)?.checked_add(codec)?;
-        decode.max(highlights).max(encode).checked_add(FIXED_BYTES)
+        let filter = if post { pixels(28)? } else { 0 };
+        decode
+            .max(highlights)
+            .max(filter)
+            .max(encode)
+            .checked_add(FIXED_BYTES)
     };
     phases().context("resource estimate overflows")
 }

@@ -287,16 +287,19 @@ impl ComputeBackend for AutoBackend {
         color: &PixelColor,
         output: Output,
         correction: Option<vkraw_core::lateral_ca::Correction>,
+        post: Option<vkraw_core::postfilter::RgbPostFilter>,
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
         if !self.disabled.load(Ordering::Relaxed)
             && let Some(gpu) = &self.gpu
+            && let Some(post) = crate::decoded::device_post(post)
         {
             let develop = crate::decoded::Develop {
                 orientation,
                 color,
                 output,
                 correction,
+                post,
             };
             match gpu.gpu_develop_deferred(job, develop, route) {
                 Ok(developed) => {
@@ -756,10 +759,11 @@ impl ComputeBackend for AutoBackend {
         job: &vkraw_core::backend::DecodeJob,
         size: Size,
         lateral: bool,
+        post: bool,
     ) -> usize {
         match &self.gpu {
             Some(gpu) if !self.disabled.load(Ordering::Relaxed) => {
-                gpu.deferred_lanes(job, size, lateral)
+                gpu.deferred_lanes(job, size, lateral, post)
             }
             _ => 1,
         }

@@ -625,7 +625,8 @@ pub trait ComputeBackend: Send + Sync {
         false
     }
     /// Decode `job` and develop the RGB that needs no host stage, all on
-    /// this backend's GPU: `correction` (a lateral CA warp with a known
+    /// this backend's GPU: `post` (the post-filter, before everything
+    /// else), `correction` (a lateral CA warp with a known
     /// solve, of the planes as stored), `color`, `orientation` and, for half
     /// output, the binary16 rounding, returning the developed frame as
     /// [`Self::try_develop`] does; or None when it takes no such frame,
@@ -639,6 +640,7 @@ pub trait ComputeBackend: Send + Sync {
         _color: &crate::color::processing::PixelColor,
         _output: Output,
         _correction: Option<crate::lateral_ca::Correction>,
+        _post: Option<crate::postfilter::RgbPostFilter>,
         _route: &mut Route,
     ) -> Result<Option<GpuDeveloped>> {
         Ok(None)
@@ -793,8 +795,8 @@ pub trait ComputeBackend: Send + Sync {
     }
     /// As [`Self::develop_lanes`], for a deferred develop
     /// ([`Self::try_develop_deferred`]) of `job` to planes of `size`, with a
-    /// lateral CA correction when `lateral`.
-    fn deferred_lanes(&self, _: &DecodeJob, _: Size, _: bool) -> usize {
+    /// lateral CA correction when `lateral` and the post-filter when `post`.
+    fn deferred_lanes(&self, _: &DecodeJob, _: Size, _lateral: bool, _post: bool) -> usize {
         1
     }
     /// Trim idle storage to the admitted processing allowance, on the processing

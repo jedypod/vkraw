@@ -235,6 +235,21 @@ impl DevelopOptions {
     pub fn lateral_ca_rgb_source(&self) -> Option<crate::lateral_ca::Settings> {
         self.lateral_ca.filter(|_| self.cfa.is_none())
     }
+    /// The lowpass/sharpen post-filter of a source that arrives as RGB, in
+    /// the configured interpolation transfer, when it is on. It follows the
+    /// highlight reconstruction and precedes the CA corrections, as a
+    /// mosaic's follows its demosaic. A CFA export writes the samples as
+    /// recorded.
+    pub fn rgb_post_filter(&self) -> Option<crate::postfilter::RgbPostFilter> {
+        let filter = self
+            .algorithm
+            .post_filter()
+            .filter(|_| self.cfa.is_none())?;
+        Some(crate::postfilter::RgbPostFilter {
+            filter,
+            transfer: self.demosaic_transfer,
+        })
+    }
     /// Why a `kind` frame develops with another demosaic algorithm than the
     /// configured one: X-Trans frames run [`algorithms::xtrans`], an X-Trans
     /// form of DMOD or half size. Previews report it; exports do not.
@@ -1540,6 +1555,11 @@ pub(crate) fn develop_rgb_prepared(
         )?,
     };
     let highlight_time = start.elapsed() + prepared.time;
+    if let Some(post) = options.rgb_post_filter() {
+        let start = Instant::now();
+        frame.rgb = post.apply(frame.rgb);
+        frame.trace.cpu("post-filter", start.elapsed());
+    }
     // Lateral before axial, as for X-Trans frames after their demosaic.
     let slot = lateral_ca_slot(&options.lateral_ca_source);
     let geometry = RgbGeometry::of(&frame);
@@ -1799,6 +1819,7 @@ pub fn develop_deferred(
         &pixel_color,
         output,
         correction,
+        options.rgb_post_filter(),
         &mut route,
     )?
     else {
@@ -2058,7 +2079,19 @@ fn rgb_metadata(
         ("hot-pixels", "bypass (demosaiced source)".into()),
         ("algorithm", "bypass".into()),
         ("demosaic", source.demosaic),
-        ("demosaic-transfer", "bypass".into()),
+        (
+            "post-filter",
+            options
+                .rgb_post_filter()
+                .map_or_else(|| "off".into(), |p| p.filter.describe()),
+        ),
+        (
+            "demosaic-transfer",
+            options
+                .rgb_post_filter()
+                .map_or("bypass", |p| p.transfer.name())
+                .into(),
+        ),
         (
             "raw-linearization",
             if options.cfa == Some(CfaMode::Raw) {

@@ -918,6 +918,7 @@ mod tests {
                     color: &color,
                     output,
                     correction: None,
+                    post: None,
                 };
                 let coefficients =
                     braw_rs::decoder::decode_coefficients_scaled(&sample, Scale::Full).unwrap();
@@ -982,6 +983,94 @@ mod tests {
         );
     }
 
+    /// The post-filter of a deferred develop runs on the device as on the
+    /// host: the decoded planes encoded to the transfer, filtered, decoded,
+    /// then coloured; in a turned orientation too, which the filter
+    /// commutes with.
+    #[test]
+    fn a_filtered_deferred_develop_matches_the_host_filter() {
+        use vkraw_core::{
+            backend::{Developed, Output},
+            color::processing::PixelColor,
+            image::Orientation,
+            postfilter::{PostFilter, RgbPostFilter},
+            transfer::{BuiltinTransfer, LINEAR, LOG},
+        };
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let color = PixelColor {
+            gains: [1.9, 1., 1.4],
+            matrix: [
+                [1.62, -0.48, -0.14],
+                [-0.21, 1.37, -0.16],
+                [0.04, -0.33, 1.29],
+            ],
+        };
+        let identity = PixelColor {
+            gains: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        };
+        let f = braw_rs::fixtures::find("pocket4k").unwrap();
+        let (sample, params, crop) = frame(&dir, f);
+        let levels = (params.black, 65535.);
+        let (planes, _) = host(&sample, &params, crop);
+        let filter = PostFilter::new(0.3).unwrap();
+        for (orientation, curve, builtin) in [
+            (
+                Orientation::IDENTITY,
+                &LOG as &'static dyn vkraw_core::transfer::DemosaicTransfer,
+                BuiltinTransfer::Log,
+            ),
+            (Orientation(6), &LINEAR, BuiltinTransfer::Linear),
+        ] {
+            let post = RgbPostFilter {
+                filter,
+                transfer: curve,
+            };
+            let unfiltered = host_developed(&planes, crop, levels, &identity, orientation);
+            let mut expected = post.apply(unfiltered);
+            color.apply(&mut expected).unwrap();
+            let develop = crate::decoded::Develop {
+                orientation,
+                color: &color,
+                output: Output::Float,
+                correction: None,
+                post: Some((filter, builtin)),
+            };
+            let coefficients =
+                braw_rs::decoder::decode_coefficients_scaled(&sample, Scale::Full).unwrap();
+            let developed = gpu
+                .develop_braw_deferred(
+                    &coefficients,
+                    &params,
+                    crop,
+                    Scale::Full,
+                    levels,
+                    develop,
+                    None,
+                    &mut Route::default(),
+                )
+                .unwrap()
+                .expect("the frame fits");
+            let Developed::Rgb(rgb) = developed.developed else {
+                unreachable!("host output requested");
+            };
+            assert_eq!(rgb.size(), expected.size());
+            let mut worst = 0f32;
+            for (a, b) in rgb.planes().iter().zip(expected.planes()) {
+                for (a, b) in a.data().iter().zip(b.data()) {
+                    worst = worst.max((a - b).abs() / b.abs().max(1.));
+                }
+            }
+            eprintln!(
+                "{} {orientation:?}: worst relative difference {worst:.2e}",
+                curve.name()
+            );
+            assert!(worst <= 1e-5, "{}: {worst:e}", curve.name());
+        }
+    }
+
     /// The value of binary16 `bits`.
     fn f16_value(bits: u16) -> f32 {
         let sign = if bits & 0x8000 != 0 { -1. } else { 1. };
@@ -1013,6 +1102,7 @@ mod tests {
             color: &color,
             output: Output::Half,
             correction: None,
+            post: None,
         };
         let mut route = Route::default();
         let coefficients =
@@ -1054,25 +1144,25 @@ mod tests {
             white: 65535.,
         };
         let size = Size::new(crop.width, crop.height).unwrap();
-        let budget = gpu.deferred_budget(&job, size, false).unwrap() as usize;
+        let budget = gpu.deferred_budget(&job, size, false, false).unwrap() as usize;
         let lanes = |limit| {
             let gpu = VulkanBackend::new()
                 .unwrap()
                 .with_memory_limit(limit)
                 .unwrap();
-            gpu.deferred_lanes(&job, size, false)
+            gpu.deferred_lanes(&job, size, false, false)
         };
         assert_eq!(lanes(2 * budget), 2);
         assert_eq!(lanes(2 * budget - 1), 1);
         // A lateral CA correction's workspace counts too.
-        let lateral = gpu.deferred_budget(&job, size, true).unwrap() as usize;
+        let lateral = gpu.deferred_budget(&job, size, true, false).unwrap() as usize;
         assert!(lateral > budget);
         assert_eq!(
             VulkanBackend::new()
                 .unwrap()
                 .with_memory_limit(2 * budget)
                 .unwrap()
-                .deferred_lanes(&job, size, true),
+                .deferred_lanes(&job, size, true, false),
             1
         );
     }

@@ -696,10 +696,11 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
         color: &PixelColor,
         output: Output,
         correction: Option<crate::lateral_ca::Correction>,
+        post: Option<crate::postfilter::RgbPostFilter>,
         route: &mut trace::Route,
     ) -> Result<Option<crate::backend::GpuDeveloped>> {
         self.inner
-            .try_develop_deferred(job, orientation, color, output, correction, route)
+            .try_develop_deferred(job, orientation, color, output, correction, post, route)
     }
     fn solve_laplacian(
         &self,

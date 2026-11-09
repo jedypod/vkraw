@@ -1499,13 +1499,18 @@ impl ComputeBackend for VulkanBackend {
         color: &PixelColor,
         output: Output,
         correction: Option<vkraw_core::lateral_ca::Correction>,
+        post: Option<vkraw_core::postfilter::RgbPostFilter>,
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        let Some(post) = decoded::device_post(post) else {
+            return Ok(None);
+        };
         let develop = decoded::Develop {
             orientation,
             color,
             output,
             correction,
+            post,
         };
         let developed = self.gpu_develop_deferred(job, develop, route);
         on_gpu(developed, route)
@@ -1743,10 +1748,11 @@ impl ComputeBackend for VulkanBackend {
         job: &vkraw_core::backend::DecodeJob,
         size: Size,
         lateral: bool,
+        post: bool,
     ) -> usize {
         let limit = self.memory_limit(self.retained_bytes(), false);
         let both = self
-            .deferred_budget(job, size, lateral)
+            .deferred_budget(job, size, lateral, post)
             .and_then(|bytes| usize::try_from(bytes.checked_mul(2)?).ok());
         if both.is_some_and(|both| both <= limit) {
             2

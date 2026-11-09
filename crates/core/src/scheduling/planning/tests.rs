@@ -728,7 +728,12 @@ fn rgb_sources_reserve_decoded_planes_without_demosaic_workspace() {
     let size = Size::new(1024, 768).unwrap();
     let file = 1024 * 1024;
     // RHI configured: an unclipped RGB source measures no graph scratch.
-    let options = DevelopOptions::default();
+    // The post-filter is off here; see the next test for it on.
+    let defaults = DevelopOptions::default();
+    let options = DevelopOptions {
+        algorithm: defaults.algorithm.unfiltered().unwrap().clone(),
+        ..defaults
+    };
     let settings = ExrSettings {
         parallel_blocks: Some(1),
         ..Default::default()
@@ -778,6 +783,42 @@ fn rgb_sources_reserve_decoded_planes_without_demosaic_workspace() {
         .unwrap();
     assert_eq!(target.total_bytes, expected);
     assert_eq!(target.shared_workspace_bytes, 0);
+}
+
+/// The post-filter of an RGB source holds the planes, their filtered
+/// copies and one row-pass plane, more than decoding a frame this size.
+#[test]
+fn the_rgb_post_filter_reserves_its_planes() {
+    let size = Size::new(1024, 768).unwrap();
+    let file = 1024 * 1024;
+    let options = DevelopOptions::default();
+    assert!(options.rgb_post_filter().is_some());
+    let settings = ExrSettings {
+        parallel_blocks: Some(1),
+        ..Default::default()
+    };
+    let schedule = ScheduleOptions {
+        memory_limit: 1024 * 1024 * 1024,
+        threads: 2,
+        ..Default::default()
+    };
+    let rgb = Probed {
+        size,
+        layout: Layout::Rgb,
+    };
+    let plan = FrameResourcePlan::prepare(
+        Some(rgb),
+        file,
+        &options,
+        &settings,
+        &schedule,
+        1,
+        &CpuBackend,
+    )
+    .unwrap();
+    let filter = size.pixels() * 28 + FIXED_BYTES;
+    assert!(filter > size.pixels() * 24 + 2 * file + FIXED_BYTES);
+    assert_eq!(plan.decode_requirement().total_bytes, filter);
 }
 
 #[test]

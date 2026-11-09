@@ -17,7 +17,9 @@ use vkraw_core::{
     color::processing::PixelColor,
     image::{Orientation, Size},
     lateral_ca::Correction,
+    postfilter::{PostFilter, RgbPostFilter},
     trace::Route,
+    transfer::BuiltinTransfer,
 };
 
 /// Bytes of the tail's parameter blocks beyond those
@@ -45,20 +47,39 @@ impl Pipelines {
     }
 }
 
+/// The post-filter of a deferred develop as the device runs it: the filter
+/// and the built-in curve of its transfer. None (outer) when the transfer
+/// has no device program, so the frame develops on the host.
+pub(crate) fn device_post(
+    post: Option<RgbPostFilter>,
+) -> Option<Option<(PostFilter, BuiltinTransfer)>> {
+    match post {
+        None => Some(None),
+        Some(post) => Some(Some((post.filter, post.transfer.builtin()?))),
+    }
+}
+
 /// Bytes the tail of a deferred develop of a frame of `size`, whose f32
-/// planes are `plane` bytes each, takes after the decode: the lateral CA
-/// correction's workspace with `lateral`, then for half output the packed
-/// planes and their readback, or the three f32 planes' readback, preceded
-/// when `turned` by the planes turned to the output orientation.
+/// planes are `plane` bytes each, takes after the decode: the post-filter's
+/// scratch plane with `post`, the lateral CA correction's workspace with
+/// `lateral`, then for half output the packed planes and their readback, or
+/// the three f32 planes' readback, preceded when `turned` by the planes
+/// turned to the output orientation.
 pub(crate) fn tail_bytes(
     size: Size,
     plane: u64,
     half: bool,
     turned: bool,
     lateral: bool,
+    post: bool,
 ) -> Option<u64> {
     let lateral = match lateral {
         true => u64::try_from(lateral_ca::device_bytes(size, false)?).ok()?,
+        false => 0,
+    };
+    // The scratch plane, its taps and the transfer's dimensions.
+    let post = match post {
+        true => plane.checked_add(PARAMETERS)?,
         false => 0,
     };
     let output = match half {
@@ -68,23 +89,28 @@ pub(crate) fn tail_bytes(
             .checked_add(output::oriented_bytes(size))?,
         false => plane.checked_mul(3)?,
     };
-    lateral.checked_add(output)?.checked_add(PARAMETERS)
+    lateral
+        .checked_add(post)?
+        .checked_add(output)?
+        .checked_add(PARAMETERS)
 }
 
 /// The larger [`tail_bytes`] of half and turned f32 output, for a budget
 /// planned before the sample type and orientation are known.
-pub(crate) fn largest_tail(size: Size, plane: u64, lateral: bool) -> Option<u64> {
-    let half = tail_bytes(size, plane, true, false, lateral)?;
-    Some(half.max(tail_bytes(size, plane, false, true, lateral)?))
+pub(crate) fn largest_tail(size: Size, plane: u64, lateral: bool, post: bool) -> Option<u64> {
+    let half = tail_bytes(size, plane, true, false, lateral, post)?;
+    Some(half.max(tail_bytes(size, plane, false, true, lateral, post)?))
 }
 
 /// What a deferred develop asks of the tail: the output's orientation,
-/// colour, sample type and lateral CA correction.
+/// colour, sample type, lateral CA correction and post-filter.
 pub(crate) struct Develop<'a> {
     pub orientation: Orientation,
     pub color: &'a PixelColor,
     pub output: Output,
     pub correction: Option<Correction>,
+    /// The post-filter and the curve it runs in, right after the decode.
+    pub post: Option<(PostFilter, BuiltinTransfer)>,
 }
 impl Develop<'_> {
     /// Whether the output is packed to half floats on the GPU: half output
@@ -106,7 +132,14 @@ impl Develop<'_> {
         if turned && !half && output::oriented_bytes(size) > binding {
             return None;
         }
-        tail_bytes(size, plane, half, turned, self.correction.is_some())
+        tail_bytes(
+            size,
+            plane,
+            half,
+            turned,
+            self.correction.is_some(),
+            self.post.is_some(),
+        )
     }
 }
 
@@ -190,6 +223,10 @@ impl VulkanBackend {
             } = record(state, &mut encoder, &buffers)?;
             self.profile_stage_finished(state, &mut encoder, stage);
             self.profile(state, |frame| frame.uploaded(recording, uploaded));
+            let planes = planes.map(|i| &buffers[i]);
+            if let Some((filter, curve)) = develop.post {
+                self.filter_linear(state, &mut encoder, planes, size, plane, filter, curve);
+            }
             let tail = Tail {
                 transfer: None,
                 post: None,
@@ -205,7 +242,6 @@ impl VulkanBackend {
                     keep: develop.output == Output::Gpu,
                 },
             };
-            let planes = planes.map(|i| &buffers[i]);
             let readback = self.read_rgb(state, encoder, planes, size, plane, tail)?;
             Ok((readback, skipped_tiles))
         })();
@@ -323,6 +359,7 @@ impl VulkanBackend {
         job: &DecodeJob,
         size: Size,
         lateral: bool,
+        post: bool,
     ) -> Option<u64> {
         match job {
             DecodeJob::Braw {
@@ -332,7 +369,7 @@ impl VulkanBackend {
                 crop,
                 ..
             } => {
-                let tail = largest_tail(size, braw_rs::gpu::rgb_plane_bytes(*crop), lateral)?;
+                let tail = largest_tail(size, braw_rs::gpu::rgb_plane_bytes(*crop), lateral, post)?;
                 self.braw_deferred_budget(coefficients, params, *crop, *scale, tail)
             }
             DecodeJob::ProResRawMosaic { .. } => None,
@@ -343,13 +380,46 @@ impl VulkanBackend {
                 ..
             } => {
                 let header = proresraw_rs::parse_header(packet).ok()?;
-                let tail = largest_tail(*size, size.pixels() as u64 * 4, lateral)?;
+                let tail = largest_tail(*size, size.pixels() as u64 * 4, lateral, post)?;
                 self.prores_level_plan(&header, packet.len(), *scale, *size, tail)
                     .map(|(_, budget)| budget)
             }
         }
     }
 
+    /// Record the post-filter of linear `planes` of `size`, `bytes` each, in
+    /// `curve`: encode, filter, decode, as the host's
+    /// [`RgbPostFilter::apply`].
+    #[allow(clippy::too_many_arguments)]
+    fn filter_linear(
+        &self,
+        state: &crate::State,
+        encoder: &mut wgpu::CommandEncoder,
+        planes: [&wgpu::Buffer; 3],
+        size: Size,
+        bytes: u64,
+        filter: PostFilter,
+        curve: BuiltinTransfer,
+    ) {
+        let transfer = (curve != BuiltinTransfer::Linear).then(|| crate::transfer::Frame {
+            curve,
+            parameters: self.workspace_upload(
+                state,
+                "post-filter transfer dimensions",
+                bytemuck::cast_slice(&[size.width as u32, size.height as u32, 0u32, 0u32]),
+                wgpu::BufferUsages::UNIFORM,
+            ),
+        });
+        for plane in planes {
+            self.forward_transfer(state, encoder, plane, size, transfer.as_ref());
+        }
+        self.dispatch_post_filter(state, encoder, planes, size, bytes, filter);
+        if let Some(transfer) = &transfer {
+            for plane in planes {
+                self.dispatch_transfer(state, encoder, plane, transfer, size, true);
+            }
+        }
+    }
     /// Record the normalization of `planes`, each of `pixels` samples, to
     /// `(v − black) / (white − black)` into `encoder`.
     pub(crate) fn dispatch_normalize(
@@ -426,6 +496,7 @@ mod tests {
             color: &color,
             output,
             correction: None,
+            post: None,
         };
         let turned = Orientation(6);
         assert_eq!(

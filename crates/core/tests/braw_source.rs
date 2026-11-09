@@ -890,6 +890,7 @@ impl vkraw_core::backend::ComputeBackend for Deferring {
         _color: &vkraw_core::color::processing::PixelColor,
         _output: vkraw_core::backend::Output,
         _correction: Option<vkraw_core::lateral_ca::Correction>,
+        _post: Option<vkraw_core::postfilter::RgbPostFilter>,
         route: &mut vkraw_core::trace::Route,
     ) -> anyhow::Result<Option<vkraw_core::backend::GpuDeveloped>> {
         let vkraw_core::backend::DecodeJob::Braw { crop, .. } = job else {

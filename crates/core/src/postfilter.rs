@@ -114,6 +114,29 @@ impl PostFilter {
         format!("lowpass; sharpen={}", crate::backend::widen(self.sharpen))
     }
 }
+/// The post-filter of a source that arrives as RGB (stored so, or
+/// demosaiced by its decoder), and the transfer it runs in: the configured
+/// interpolation transfer, as a mosaic's filter runs in its demosaic's.
+#[derive(Clone, Copy)]
+pub struct RgbPostFilter {
+    pub filter: PostFilter,
+    pub transfer: &'static dyn crate::transfer::DemosaicTransfer,
+}
+impl RgbPostFilter {
+    /// Filter linear `rgb`: encode it to the transfer, filter, decode.
+    pub fn apply(&self, rgb: RgbImage<crate::image::Linear>) -> RgbImage<crate::image::Linear> {
+        let encoded = crate::transfer::encode_rgb(rgb, self.transfer);
+        crate::transfer::decode_rgb(self.filter.apply_rgb(encoded), self.transfer)
+    }
+}
+impl std::fmt::Debug for RgbPostFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RgbPostFilter")
+            .field("filter", &self.filter)
+            .field("transfer", &self.transfer.name())
+            .finish()
+    }
+}
 /// The user-facing description of the strength setting.
 pub static SHARPEN: Setting = Setting {
     id: "sharpen",
@@ -129,7 +152,7 @@ pub static SHARPEN: Setting = Setting {
     unit: "",
     slider: Some((0., 0.5)),
 };
-pub const LOWPASS_HELP: &str = "Post-demosaic filter on every channel, two parts: a Bayer-grid lowpass that removes zipper and maze artifacts, plus the sharpen term. Applied in the demosaic transfer domain (linear for half size). Measured photosites change when it is on.";
+pub const LOWPASS_HELP: &str = "Post-demosaic filter on every channel, two parts: a Bayer-grid lowpass that removes zipper and maze artifacts, plus the sharpen term. Applied in the demosaic transfer domain (linear for half size). Measured photosites change when it is on. Sources that arrive as RGB (Blackmagic RAW, a decoder downscale level, Canon sRAW, linear DNG) get it after highlight reconstruction, in the configured transfer.";
 
 /// An algorithm followed by the post-filter. Everything is forwarded; the
 /// halo grows by the filter radius and both backends' working sets by one

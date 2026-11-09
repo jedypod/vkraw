@@ -26,11 +26,21 @@ fn frame() -> RgbFrame {
     }
 }
 
+/// The default options without the post-filter, for tests of the other
+/// stages' exact values.
+fn unfiltered() -> DevelopOptions {
+    let defaults = DevelopOptions::default();
+    DevelopOptions {
+        algorithm: defaults.algorithm.unfiltered().unwrap().clone(),
+        ..defaults
+    }
+}
+
 #[test]
 fn demosaiced_sources_bypass_demosaic_but_keep_highlights_color_and_orientation() {
     let options = DevelopOptions {
         white_balance: WhiteBalance::Gains([2., 1., 0.5]),
-        ..Default::default()
+        ..unfiltered()
     };
     let developed = develop::develop_rgb(frame(), &options, &CpuBackend).unwrap();
     // Every frame names the configured demosaic it skipped; RHI runs on the
@@ -96,7 +106,7 @@ fn gainmatch_neutralizes_the_measured_clip_of_rgb_sources() {
     let options = DevelopOptions {
         white_balance: WhiteBalance::Gains([2., 1., 0.5]),
         highlight: highlight::lookup("gainmatch").unwrap(),
-        ..Default::default()
+        ..unfiltered()
     };
     let source = clipped([0.8, 1.4, 0.8]);
     let shadow = source.rgb.get(2, 2);
@@ -126,7 +136,7 @@ fn rgb_sources_without_a_plateau_are_left_as_recorded() {
     let options = DevelopOptions {
         highlight: highlight::lookup("gainmatch").unwrap(),
         white_balance: WhiteBalance::Gains([1., 1., 1.]),
-        ..Default::default()
+        ..unfiltered()
     };
     let developed = develop::develop_rgb(frame(), &options, &CpuBackend).unwrap();
     assert_eq!(
@@ -237,4 +247,53 @@ fn lateral_ca_is_corrected_on_rgb_sources() {
     let developed =
         develop::develop_rgb(aberrated(size, 1.0015, 0.9985), &off, &CpuBackend).unwrap();
     assert_eq!(developed.metadata["lateral-ca"], "off");
+}
+
+/// The lowpass/sharpen post-filter, on by default, runs on an RGB source
+/// too: after highlight reconstruction, in the interpolation transfer, before
+/// colour. The metadata records it and the transfer.
+#[test]
+fn rgb_sources_take_the_post_filter_in_the_interpolation_transfer() {
+    let options = DevelopOptions {
+        highlight: highlight::lookup("gainmatch").unwrap(),
+        white_balance: WhiteBalance::Gains([2., 1., 0.5]),
+        ..Default::default()
+    };
+    let post = options.rgb_post_filter().expect("on by default");
+    assert_eq!(post.transfer.name(), "log");
+    let source = clipped([0.8, 1.4, 0.8]).rgb;
+    let filtered = post.apply(source.clone());
+    assert_ne!(filtered.get(20, 10), source.get(20, 10), "edges change");
+    let developed = develop::develop_rgb(clipped([0.8, 1.4, 0.8]), &options, &CpuBackend).unwrap();
+    // No plateau is reconstructed here: gainmatch scales the clipped block
+    // only, which a separate run checks; compare away from it.
+    let DevelopedPixels::Rgb(rgb) = developed.pixels else {
+        panic!("expected RGB");
+    };
+    for (x, y) in [(2, 2), (50, 40), (5, 44)] {
+        let [r, g, b] = filtered.get(x, y);
+        let expected = [r * 2., g, b * 0.5];
+        for (a, b) in rgb.get(x, y).into_iter().zip(expected) {
+            assert!((a - b).abs() <= 1e-6, "({x}, {y}): {a} against {b}");
+        }
+    }
+    assert_eq!(developed.metadata["post-filter"], post.filter.describe());
+    assert_eq!(developed.metadata["demosaic-transfer"], "log");
+    // Off, or for a CFA export, the RGB is left alone and so recorded.
+    for options in [
+        unfiltered(),
+        DevelopOptions {
+            cfa: Some(CfaMode::Normalized),
+            ..Default::default()
+        },
+    ] {
+        let options = DevelopOptions {
+            white_balance: WhiteBalance::Gains([1.; 3]),
+            ..options
+        };
+        assert!(options.rgb_post_filter().is_none());
+        let developed = develop::develop_rgb(frame(), &options, &CpuBackend).unwrap();
+        assert_eq!(developed.metadata["post-filter"], "off");
+        assert_eq!(developed.metadata["demosaic-transfer"], "bypass");
+    }
 }

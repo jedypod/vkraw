@@ -115,6 +115,18 @@ pub fn encode_bayer(
     }
     image.into_domain()
 }
+/// Encode linear `image` to `curve`, as [`encode_bayer`] does a mosaic.
+pub fn encode_rgb(
+    mut image: RgbImage<Linear>,
+    curve: &dyn DemosaicTransfer,
+) -> RgbImage<Interpolation> {
+    if curve.builtin() != Some(BuiltinTransfer::Linear) {
+        for plane in &mut image.planes {
+            curve.forward(plane.data_mut());
+        }
+    }
+    image.into_domain()
+}
 pub fn decode_rgb(
     mut image: RgbImage<Interpolation>,
     curve: &dyn DemosaicTransfer,
