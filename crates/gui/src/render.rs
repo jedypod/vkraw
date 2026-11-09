@@ -335,7 +335,14 @@ impl ImageRenderer {
     pub fn new(device: &wgpu::Device, target: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vkraw image"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("image.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [
+                    include_str!("image.wgsl"),
+                    vkraw_core::color::CURVE_LUT_WGSL,
+                ]
+                .concat()
+                .into(),
+            ),
         });
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vkraw display uniforms"),
