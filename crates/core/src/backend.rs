@@ -145,6 +145,8 @@ pub struct Padding {
 pub enum DeviceKernel {
     Dwi,
     Gdwi,
+    /// Malvar–He–Cutler: [`crate::algorithms::MHC`].
+    Mhc,
     /// Half-resolution Bayer: [`crate::algorithms::HALF`].
     Half,
     Mlri,

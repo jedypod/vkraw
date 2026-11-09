@@ -56,6 +56,7 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 | DMOD | 9 | 12 | 36 | Demodulation reach 3 + one-sided runs 5, chroma 1 |
 | DWI | 6 | 8 | 36 | Directional interpolation chain |
 | GDWI | 7 | 8 | 36 | Green, chroma and median chain |
+| MHC | 2 | 0 | 36 | Fixed 5×5 stencil |
 | MLRI | 27 | 224 | 140 | Guided filters, residuals and GBTF/chroma reconstruction |
 | RI | 28 | 224 | 132 | Guided filters, residuals and GBTF/chroma reconstruction |
 | HALF | — | 0 | 28 | Half-size output from whole 2×2 blocks, Bayer or X-Trans; Bayer runs on the GPU, X-Trans on the CPU; never tiled |

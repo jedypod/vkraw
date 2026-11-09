@@ -773,6 +773,7 @@ Each algorithm declares how far its influence reaches:
 | `dmod` | 9 px | Demodulation, one-sided runs and chroma |
 | `dwi` | 6 px | Short directional chain |
 | `gdwi` | 7 px | Green, chroma and median chain |
+| `mhc` | 2 px | Fixed 5×5 stencil |
 | `mlri` | 27 px | Guided filters stacked over several passes |
 | `ri` | 28 px | Guided filters stacked over several passes |
 | `half` | — | Half-size output; never tiled |
