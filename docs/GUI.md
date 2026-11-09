@@ -511,10 +511,18 @@ uploaded on demand and limited to 384 MiB of the rendering device. A first
 preview loads progressively over coarser levels; an image that replaces the
 shown one (the next frame, a new develop, a snapshot switch) uploads every
 visible tile before it is drawn, so it never flashes coarse blocks. Texture
-memory is separate from processing memory (About shows the resident amount); the rendering GPU
-may differ from the processing GPU. Using the GPU to draw the window is not
-evidence that demosaicing ran on Vulkan: see the backend shown per run and in
-the viewer.
+memory is separate from processing memory (About shows the resident amount).
+
+On a discrete Vulkan GPU the window draws with the processing device (About
+says whether it does). Frames developed while playing or dragging the time bar
+then stay on the GPU: the develop leaves them as half-float textures with their
+own coarser levels and the window draws those directly, with no readback, host
+pyramid or upload. Such a frame has no samples for the pixel inspector; the
+frame you stop on develops in full as usual. Elsewhere (macOS, an integrated or
+non-Vulkan adapter, or `VKRAW_SHARE_GPU=0`) the window has its own device and
+every frame is read back and uploaded as tiles. Using the GPU to draw the
+window is not evidence that demosaicing ran on Vulkan: see the backend shown
+per run and in the viewer.
 
 ## Presets and sessions
 

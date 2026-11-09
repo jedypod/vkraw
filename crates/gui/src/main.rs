@@ -90,12 +90,11 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// Set `VKRAW_SHARE_GPU` to draw the window with the processing device.
-/// Opt-in until developed frames stay on the GPU: until then sharing only
-/// adds the processing's submissions to the window's queue (measured: the
-/// window drew about half as often during playback).
+/// Whether the window draws with the processing device, so played and
+/// dragged frames stay on the GPU. On by default; `VKRAW_SHARE_GPU=0` gives
+/// the window a device of its own.
 fn share_gpu() -> bool {
-    cfg!(feature = "vulkan") && std::env::var_os("VKRAW_SHARE_GPU").is_some()
+    cfg!(feature = "vulkan") && std::env::var_os("VKRAW_SHARE_GPU").is_none_or(|v| v != "0")
 }
 /// On an adapter that can also process (a discrete Vulkan GPU), the window
 /// creates its device with what processing needs, so that both share it:
