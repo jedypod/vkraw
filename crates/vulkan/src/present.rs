@@ -11,6 +11,10 @@
 //! beyond binary16 are clamped to +-65504. Crop is left to the window.
 use crate::{State, VulkanBackend};
 use bytemuck::{Pod, Zeroable};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use vkraw_core::image::{Orientation, Size};
 
 /// A developed frame on the GPU: one Rgba16Float texture per level, level 0
@@ -18,8 +22,30 @@ use vkraw_core::image::{Orientation, Size};
 #[derive(Debug)]
 pub struct ResidentImage {
     pub levels: Vec<wgpu::Texture>,
+    /// The kept bytes of the backend that made it, which it leaves when
+    /// dropped.
+    charged: Option<Arc<AtomicUsize>>,
+}
+impl Drop for ResidentImage {
+    fn drop(&mut self) {
+        if let Some(charged) = &self.charged {
+            charged.fetch_sub(self.bytes(), Ordering::Relaxed);
+        }
+    }
 }
 impl ResidentImage {
+    /// A frame of `levels`, made elsewhere (in tests, by hand).
+    pub fn new(levels: Vec<wgpu::Texture>) -> Self {
+        Self {
+            levels,
+            charged: None,
+        }
+    }
+    /// Count this frame in `kept` until it is dropped.
+    pub(crate) fn charge(&mut self, kept: &Arc<AtomicUsize>) {
+        kept.fetch_add(self.bytes(), Ordering::Relaxed);
+        self.charged = Some(kept.clone());
+    }
     /// Level 0's size.
     pub fn size(&self) -> Size {
         let size = self.levels[0].size();
@@ -247,6 +273,6 @@ impl VulkanBackend {
             );
         }
         self.profile_stage_finished(state, encoder, stage);
-        Ok(ResidentImage { levels })
+        Ok(ResidentImage::new(levels))
     }
 }

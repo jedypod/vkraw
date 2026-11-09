@@ -308,6 +308,9 @@ pub struct VulkanBackend {
     residual: OnceLock<residual::ResidualPipelines>,
     output: OnceLock<output::Pipelines>,
     present: OnceLock<present::Pipelines>,
+    /// Device bytes of the frames this backend kept on the GPU and that are
+    /// still alive ([`ResidentImage`] releases its share when dropped).
+    resident: Arc<AtomicUsize>,
     lateral_ca: OnceLock<lateral_ca::Pipelines>,
     lateral_ca_mosaic: OnceLock<lateral_ca::MosaicPipelines>,
     patch: OnceLock<resident::Pipelines>,
@@ -401,6 +404,7 @@ impl VulkanBackend {
             residual: OnceLock::new(),
             output: OnceLock::new(),
             present: OnceLock::new(),
+            resident: Arc::default(),
             lateral_ca: OnceLock::new(),
             lateral_ca_mosaic: OnceLock::new(),
             patch: OnceLock::new(),
@@ -669,7 +673,7 @@ impl VulkanBackend {
         budget: u64,
     ) -> Result<arena::Lease<wgpu::Buffer>> {
         let before = state.borrow().retained();
-        let limit = self.memory.limit(self.memory_policy, before, false);
+        let limit = self.memory_limit(before, false);
         let lease = state.borrow_mut().arena.open(owner, budget, limit);
         if state.borrow().retained() != before {
             self.publish(state);
@@ -687,12 +691,22 @@ impl VulkanBackend {
     /// Take a fresh device memory sample, so the next plan sees the free
     /// memory measured now rather than a cached reading.
     fn refresh_memory(&self) {
-        let _ = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), true);
+        let _ = self.memory_limit(self.retained_bytes(), true);
     }
     fn retained_bytes(&self) -> usize {
         self.retained.load(Ordering::Relaxed)
+    }
+    /// The device bytes this backend may hold, with `retained` held now. A
+    /// fixed policy also covers the frames kept on the GPU; an automatic one
+    /// reads free memory, where they already show.
+    fn memory_limit(&self, retained: usize, refresh: bool) -> usize {
+        let limit = self.memory.limit(self.memory_policy, retained, refresh);
+        match self.memory_policy {
+            vkraw_core::memory::MemoryPolicy::Fixed(_) => {
+                limit.saturating_sub(self.resident.load(Ordering::Relaxed))
+            }
+            vkraw_core::memory::MemoryPolicy::Auto => limit,
+        }
     }
     fn validate_size(&self, size: Size) -> Result<u64> {
         let bytes = u64::try_from(size.pixels())?
@@ -1112,11 +1126,12 @@ impl VulkanBackend {
             unfused,
             keep: true,
         } = tail.epilogue
-            && self.fits_texture(tail.orientation.output_size(size))
+            && self.can_keep(tail.orientation.output_size(size))
         {
             self.dispatch_color(state, &mut encoder, planes, size, color, unfused)?;
-            let image =
+            let mut image =
                 self.dispatch_present(state, &mut encoder, planes, size, tail.orientation)?;
+            image.charge(&self.resident);
             self.queue.submit([encoder.finish()]);
             return Ok(Readback::Resident(image));
         }
@@ -1221,10 +1236,15 @@ impl VulkanBackend {
             mapping,
         }))
     }
-    /// Whether a frame of `size` (output orientation) fits one texture of
-    /// this device, so it can be kept on the GPU.
-    fn fits_texture(&self, size: Size) -> bool {
+    /// Whether a frame of `size` (output orientation) can be kept on the
+    /// GPU: it fits one texture of this device, and its levels fit the
+    /// device memory left beside this backend's workspace. Otherwise it is
+    /// read back, as without a shared device.
+    fn can_keep(&self, size: Size) -> bool {
+        let retained = self.retained_bytes();
         size.width.max(size.height) <= self.limits.max_texture_dimension_2d as usize
+            && present::resident_bytes(size)
+                <= self.memory_limit(retained, false).saturating_sub(retained)
     }
 }
 impl VulkanBackend {
@@ -1604,9 +1624,7 @@ impl ComputeBackend for VulkanBackend {
             return None;
         }
         let extra = lateral_ca::mosaic_device_bytes(size)?;
-        let limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        let limit = self.memory_limit(self.retained_bytes(), false);
         device_working_bytes(size, algorithm)
             .ok()?
             .checked_add(extra)
@@ -1629,9 +1647,7 @@ impl ComputeBackend for VulkanBackend {
     /// limit now; never waits for the GPU lock.
     fn gpu_status(&self) -> Option<vkraw_core::gpu_status::GpuStatus> {
         let mut memory = lock(&self.ledger).clone();
-        memory.limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        memory.limit = self.memory_limit(self.retained_bytes(), false);
         Some(vkraw_core::gpu_status::GpuStatus {
             name: self.adapter_name.clone(),
             driver: self.driver.clone(),
@@ -1671,9 +1687,7 @@ impl ComputeBackend for VulkanBackend {
     /// Two when two whole-frame workspaces fit the device limit, so one
     /// frame's download is copied out while the next records and computes.
     fn develop_lanes(&self, size: Size, algorithm: &dyn DemosaicAlgorithm) -> usize {
-        let limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        let limit = self.memory_limit(self.retained_bytes(), false);
         let overlaps = self.supports(algorithm)
             && self.validate_algorithm_size(size, algorithm).is_ok()
             && device_working_bytes(size, algorithm)
@@ -1689,9 +1703,7 @@ impl ComputeBackend for VulkanBackend {
         size: Size,
         lateral: bool,
     ) -> usize {
-        let limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        let limit = self.memory_limit(self.retained_bytes(), false);
         let both = self
             .deferred_budget(job, size, lateral)
             .and_then(|bytes| usize::try_from(bytes.checked_mul(2)?).ok());
@@ -1725,9 +1737,7 @@ impl ComputeBackend for VulkanBackend {
         );
         self.validate_algorithm_size(size, algorithm)?;
         {
-            let limit = self
-                .memory
-                .limit(self.memory_policy, self.retained_bytes(), false);
+            let limit = self.memory_limit(self.retained_bytes(), false);
             let bytes = device_working_bytes(size, algorithm)?;
             if bytes > limit {
                 return Err(memory::AdmissionError(bytes, limit).into());

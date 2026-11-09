@@ -2742,6 +2742,47 @@ fn a_develop_kept_on_the_gpu_matches_the_host_readback() {
     assert!((level1[0][1] - mean).abs() <= mean * 2e-3);
     assert_eq!(*w1, 121);
 }
+/// Kept frames count against a fixed device budget while they live, and a
+/// frame whose levels would not fit it is read back instead.
+#[test]
+fn kept_frames_are_charged_until_dropped() {
+    let Some(gpu) = test_gpu() else { return };
+    let size = Size::new(241, 133).unwrap();
+    let input = CfaImage::new(
+        Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 46. + 0.02),
+        BayerPattern::Grbg,
+    )
+    .unwrap();
+    let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+    let develop = || {
+        gpu.try_develop(&DWI, &input, &LOG, &color, Output::Gpu)
+            .unwrap()
+            .unwrap()
+    };
+    let limit = gpu.memory_limit(gpu.retained_bytes(), false);
+    let Developed::Gpu(kept) = develop() else {
+        panic!("kept on the GPU")
+    };
+    assert_eq!(gpu.resident.load(Ordering::Relaxed), kept.bytes);
+    assert_eq!(
+        gpu.memory_limit(gpu.retained_bytes(), false),
+        limit - kept.bytes
+    );
+    let Developed::Gpu(second) = develop() else {
+        panic!("kept on the GPU")
+    };
+    assert_eq!(gpu.resident.load(Ordering::Relaxed), 2 * kept.bytes);
+    drop((kept, second));
+    assert_eq!(gpu.resident.load(Ordering::Relaxed), 0);
+    assert!(gpu.can_keep(size));
+    // The largest texture the device takes, whose levels exceed the 1 GiB
+    // budget on any device that takes 16384 (11.4 bytes a pixel).
+    let side = gpu.limits.max_texture_dimension_2d as usize;
+    let large = Size::new(side, side).unwrap();
+    if resident_bytes(large) > limit {
+        assert!(!gpu.can_keep(large));
+    }
+}
 /// Packing turns the planes to the output orientation, marks nonfinite
 /// samples and every coarser sample over them, and clamps to binary16.
 #[test]

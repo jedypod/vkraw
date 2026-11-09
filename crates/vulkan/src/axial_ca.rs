@@ -772,9 +772,7 @@ impl super::VulkanBackend {
             return None;
         }
         let bytes = usize::try_from(footprint.bytes).ok()?;
-        let limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        let limit = self.memory_limit(self.retained_bytes(), false);
         (bytes <= limit).then_some(bytes)
     }
 

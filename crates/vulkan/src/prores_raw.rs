@@ -235,9 +235,7 @@ impl super::VulkanBackend {
                     limits.max_buffer_size
                 }
         }) && footprint.requests[1].bytes <= u64::from(u32::MAX / 8);
-        let limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        let limit = self.memory_limit(self.retained_bytes(), false);
         if !fits || usize::try_from(footprint.bytes).map_or(true, |bytes| bytes > limit) {
             return Ok(None);
         }
@@ -679,9 +677,7 @@ impl super::VulkanBackend {
             .iter()
             .map(|r| r.bytes)
             .fold(tail, u64::saturating_add);
-        let limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        let limit = self.memory_limit(self.retained_bytes(), false);
         (fits && usize::try_from(budget).is_ok_and(|bytes| bytes <= limit))
             .then_some((requests, budget))
     }

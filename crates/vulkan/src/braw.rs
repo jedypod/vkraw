@@ -205,9 +205,7 @@ impl super::VulkanBackend {
         scale: Scale,
     ) -> Option<(usize, Footprint<BUFFERS>, u64)> {
         let limits = &self.limits;
-        let limit = self
-            .memory
-            .limit(self.memory_policy, self.retained_bytes(), false);
+        let limit = self.memory_limit(self.retained_bytes(), false);
         let shape = FrameShape::new(header, scale);
         let mut rows =
             band_rows.unwrap_or_else(|| gpu::default_band_rows(&shape, params, crop, limits));

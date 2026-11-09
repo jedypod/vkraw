@@ -1657,7 +1657,7 @@ mod tests {
                 texture
             })
             .collect();
-        let image = vkraw_app::backend::ResidentImage { levels };
+        let image = vkraw_app::backend::ResidentImage::new(levels);
         vkraw_core::backend::GpuImage {
             size: image.size(),
             bytes: image.bytes(),
