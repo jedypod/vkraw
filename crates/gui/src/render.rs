@@ -1,5 +1,6 @@
 //! Float image rendering for the viewer: tiles of the linear pyramid in
-//! Rgba32Float textures, drawn with the presentation formula in a shader.
+//! Rgba16Float textures, drawn with the presentation formula in a shader.
+//! Pixel inspection reads the f32 pyramid, not the textures.
 //!
 //! egui's ordinary image path assumes sRGB colours, so the viewer does not
 //! use it. The target format is inspected: on a Unorm target the shader
@@ -138,8 +139,9 @@ pub fn layout(view: &ViewImage, placement: Placement, clip: [f32; 4]) -> Vec<Qua
     }
     quads
 }
-/// A tile's width and height with its apron, and its RGBA samples.
-type Texels = (u32, u32, Vec<f32>);
+/// A tile's width and height with its apron, and its RGBA half-float
+/// samples as bits.
+type Texels = (u32, u32, Vec<u16>);
 /// [`tile_texels`] for each of `keys`, in order, spread over the cores: a
 /// new frame replaces every visible tile at once.
 fn pack_tiles(view: &ViewImage, keys: &[TileKey]) -> Vec<Texels> {
@@ -163,11 +165,15 @@ fn pack_tiles(view: &ViewImage, keys: &[TileKey]) -> Vec<Texels> {
     })
 }
 /// Linear RGB for one tile with its apron, RGBA, alpha 0 for nonfinite.
+/// Half floats halve the upload of every played frame; beyond the half
+/// range (65504) samples are clamped.
 fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> Texels {
     let l = &view.levels[level];
     let (x0, y0) = (tx * TILE, ty * TILE);
     let w = ((tx + 1) * TILE).min(l.width) - x0 + 2;
     let h = ((ty + 1) * TILE).min(l.height) - y0 + 2;
+    const ONE: u16 = half::f16::ONE.to_bits();
+    let half = |v: f32| half::f16::from_f32(v.clamp(-65504., 65504.)).to_bits();
     let mut texels = Vec::with_capacity(w * h * 4);
     for j in 0..h {
         let y = (y0 + j).saturating_sub(1).min(l.height - 1);
@@ -175,9 +181,9 @@ fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> Texels {
             let x = (x0 + i).saturating_sub(1).min(l.width - 1);
             let v = l.get(x, y);
             if v.iter().all(|c| c.is_finite()) {
-                texels.extend_from_slice(&[v[0], v[1], v[2], 1.]);
+                texels.extend_from_slice(&[half(v[0]), half(v[1]), half(v[2]), ONE]);
             } else {
-                texels.extend_from_slice(&[0., 0., 0., 0.]);
+                texels.extend_from_slice(&[0; 4]);
             }
         }
     }
@@ -501,7 +507,7 @@ impl ImageRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
+                format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
@@ -517,7 +523,7 @@ impl ImageRenderer {
             Tile {
                 texture,
                 bind_group,
-                bytes: texels.len() * 4,
+                bytes: texels.len() * 2,
                 used: 0,
             }
         });
@@ -526,7 +532,7 @@ impl ImageRenderer {
             bytemuck::cast_slice(&texels),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 16),
+                bytes_per_row: Some(width * 8),
                 rows_per_image: Some(height),
             },
             size,
@@ -1488,18 +1494,27 @@ mod tests {
     }
     #[test]
     fn tiles_carry_an_apron_and_mark_nonfinite_samples() {
-        let v = view(
-            600,
-            3,
-            |x, y| if (x, y) == (2, 1) { f32::NAN } else { x as f32 },
-        );
+        let v = view(600, 3, |x, y| match (x, y) {
+            (2, 1) => f32::NAN,
+            (3, 1) => 1e6,
+            _ => x as f32,
+        });
         let (w, h, texels) = tile_texels(&v, 0, 1, 0);
+        let texels: Vec<f32> = texels
+            .into_iter()
+            .map(|t| half::f16::from_bits(t).to_f32())
+            .collect();
         assert_eq!((w, h), (600 - 512 + 2, 5));
         // Left apron repeats column 511; right apron clamps at the edge.
         assert_eq!(texels[4 + 4 * w as usize], 512.);
         assert_eq!(texels[4 * w as usize], 511.);
         let (w, _, texels) = tile_texels(&v, 0, 0, 0);
+        let texels: Vec<f32> = texels
+            .into_iter()
+            .map(|t| half::f16::from_bits(t).to_f32())
+            .collect();
         let marker = (2 * w as usize + 3) * 4;
         assert_eq!(texels[marker + 3], 0., "alpha marks NaN");
+        assert_eq!(texels[marker + 4], 65504., "beyond half range clamps");
     }
 }
