@@ -6,6 +6,7 @@
 //! few milliseconds. So each update notes when it began and ended and
 //! whether it asked for another frame at once; the next one then knows how
 //! long the window took to come back, and reports it when that was long.
+//! An update that is itself slow is reported too.
 //! Mark keys are followed until the frame that shows them has been handed
 //! over, since they need two updates.
 use eframe::egui;
@@ -32,7 +33,10 @@ impl FrameLog {
     pub fn from_env() -> Option<Self> {
         std::env::var_os("VKRAW_FRAME_LOG").map(|_| {
             let now = Instant::now();
-            eprintln!("frame log: frames due at once that came over {LATE:?} late, and mark keys");
+            eprintln!(
+                "frame log: updates over {LATE:?}, frames due at once that came later than that, \
+                 and mark keys"
+            );
             Self {
                 start: now,
                 began: now,
@@ -48,6 +52,12 @@ impl FrameLog {
         self.began = now;
         let at = now.duration_since(self.start).as_secs_f64();
         if let Some(last) = &self.last {
+            if last.update > LATE {
+                eprintln!(
+                    "{at:9.3} slow update: the last one took {:.0} ms",
+                    last.update.as_secs_f64() * 1e3
+                );
+            }
             let away = now.duration_since(last.began).saturating_sub(last.update);
             if last.due && away > LATE {
                 eprintln!(
