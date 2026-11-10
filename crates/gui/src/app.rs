@@ -1829,6 +1829,9 @@ impl eframe::App for VKrawApp {
             }
         }
         self.poll_coordinator();
+        if !self.coordinator.idle() {
+            crate::memory::processing();
+        }
         self.poll_imports();
         while let Some(reply) = self.dialogs.poll() {
             self.on_dialog(ctx, reply.request, reply.paths);

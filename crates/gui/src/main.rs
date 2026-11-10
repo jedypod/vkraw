@@ -4,6 +4,7 @@
 mod app;
 mod details_ui;
 mod dialogs;
+mod memory;
 mod numeric;
 mod probe;
 mod queue_ui;
@@ -32,6 +33,7 @@ Nothing is processed until you submit.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> eframe::Result<()> {
+    memory::retain_while_busy();
     #[cfg(target_os = "linux")]
     let mut wayland = false;
     let mut paths = Vec::new();

@@ -42,5 +42,11 @@ tempfile.workspace = true
 default = ["vulkan"]
 vulkan = ["vkraw-app/vulkan"]
 
-[lints]
-workspace = true
+# The workspace's lints, except that `unsafe` is denied rather than
+# forbidden: src/memory.rs allows it for mimalloc's C options, which the
+# mimalloc crate does not wrap.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
