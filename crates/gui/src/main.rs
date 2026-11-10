@@ -4,6 +4,7 @@
 mod app;
 mod details_ui;
 mod dialogs;
+mod frame_log;
 mod memory;
 mod numeric;
 mod probe;

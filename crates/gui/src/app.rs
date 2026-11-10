@@ -245,6 +245,8 @@ pub struct VKrawApp {
     quitting: bool,
     render_info: String,
     pub render_state: Option<egui_wgpu::RenderState>,
+    /// Reports late frames with `VKRAW_FRAME_LOG` set.
+    frame_log: Option<crate::frame_log::FrameLog>,
     pub last_directory: Option<PathBuf>,
     pub(crate) pending_view: Option<PathBuf>,
     /// The viewer frame the queue selection was last matched to.
@@ -348,6 +350,7 @@ impl VKrawApp {
             quitting: false,
             render_info,
             render_state: cc.wgpu_render_state.clone(),
+            frame_log: crate::frame_log::FrameLog::from_env(),
             last_directory: None,
             pending_view: None,
             synced_target: None,
@@ -1819,6 +1822,19 @@ pub fn duration(d: Duration) -> String {
 
 impl eframe::App for VKrawApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(log) = &mut self.frame_log {
+            let working = match (
+                self.coordinator.export_active().is_some(),
+                self.coordinator.preview_busy(),
+                self.coordinator.playback_running(),
+            ) {
+                (true, ..) => "exporting",
+                (_, true, _) => "developing a preview",
+                (_, _, 1..) => "developing playback frames",
+                _ => "no preview or export running",
+            };
+            log.begin(ctx, working);
+        }
         if self.render_state.is_none() {
             self.render_state = frame.wgpu_render_state().cloned();
         }
@@ -1927,6 +1943,9 @@ impl eframe::App for VKrawApp {
                 .is_some_and(|t| t.elapsed() < PLAN_PENDING)
         {
             ctx.request_repaint_after(BUSY_REPAINT);
+        }
+        if let Some(log) = &mut self.frame_log {
+            log.end(ctx);
         }
     }
     fn on_exit(&mut self) {
