@@ -11,6 +11,9 @@ use eframe::egui::{self, Key, Modifiers, Ui};
 
 /// Slider handle width relative to its height.
 const HANDLE_ASPECT: f32 = 0.35;
+/// How far a slider handle's colour moves from the rail's toward the strong
+/// text colour; hovered and dragged handles move further.
+const HANDLE_LIFT: f32 = 0.4;
 
 /// Pixels of horizontal drag per step.
 const DRAG_STEP: f32 = 6.;
@@ -208,18 +211,24 @@ fn step_at_cursor(ui: &Ui, text: &mut String, id: egui::Id, steps: i32) -> bool 
     true
 }
 
-/// Add a slider with a thin handle outlined in dark.
+/// Add a slider with a thin handle drawn light, so it stands out on the
+/// rail.
 pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>) -> egui::Response {
     ui.scope(|ui| {
-        let outline = egui::Stroke::new(1_f32, egui::Color32::from_black_alpha(180));
-        let widgets = &mut ui.visuals_mut().widgets;
+        let visuals = ui.visuals_mut();
+        let strong = visuals.strong_text_color();
+        let widgets = &mut visuals.widgets;
+        // egui fills the rail and an idle handle alike, so the stroke, drawn
+        // inside the handle and nearly as wide as half of it, carries the
+        // handle's own colour; it also hides any value text, which no slider
+        // here shows.
         for state in [
             &mut widgets.inactive,
             &mut widgets.hovered,
             &mut widgets.active,
         ] {
-            // Without a shown value the stroke only outlines the handle.
-            state.fg_stroke = outline;
+            let lift = HANDLE_LIFT + if state.expansion > 0. { 0.15 } else { 0. };
+            state.fg_stroke = egui::Stroke::new(2_f32, state.bg_fill.lerp_to_gamma(strong, lift));
         }
         ui.add(slider.handle_shape(egui::style::HandleShape::Rect {
             aspect_ratio: HANDLE_ASPECT,
