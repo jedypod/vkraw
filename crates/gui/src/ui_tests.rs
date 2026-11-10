@@ -1648,7 +1648,9 @@ fn gamut_lists_hidden_options_output_pane_and_panel_scrolling() {
 
     // Panel scrolling: a plain drag does nothing, Alt+drag scrolls.
     viewer(h.state()).floating = false;
-    h.set_size(egui::vec2(1500., 700.));
+    // Tall enough that the process pane, below its clip exposure card,
+    // still shows Algorithm and yet has more settings to scroll to.
+    h.set_size(egui::vec2(1500., 900.));
     h.step();
     h.step();
     let label = h.get_by_label("Algorithm").rect().center();
@@ -2305,6 +2307,8 @@ fn highlight_reconstruction_is_a_checkbox() {
     let Some(mut h) = harness(&d.path().join("out")) else {
         return;
     };
+    // Tall enough to show the checkbox in the process pane.
+    h.set_size(egui::vec2(1500., 1300.));
     h.state_mut().settings.highlight = "gainmatch".into();
     h.state_mut().settings_changed();
     h.step();
