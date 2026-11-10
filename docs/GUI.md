@@ -558,6 +558,13 @@ the project file. It is saved automatically and atomically to the platform
 data folder (`session.vkraw`; About shows the path), and *Save session as…*
 writes one anywhere. `vkraw-gui project.vkraw` opens a project, as does
 dropping it on the window, so the extension can be associated with vkraw-gui.
+The queue is stored as one entry for each still, each clip (with its queued
+frames as ranges, `clip-frames = "0-402"`) and each run of numbered files
+(its first file and `numbers = "1-240,245"`), with the frames that are not
+ready listed by status in the same ranges, so a session stays a few
+kilobytes however many frames it holds. Sessions written before this
+(version 1, one entry for every frame) still open and are saved in the new
+form; builds older than it refuse version 2 rather than misread it.
 The session is restored on start without processing anything. Missing sources are shown
 as Missing, and frames that were being processed restore as Interrupted.
 Paths are stored losslessly, including non-UTF-8 names; a session from

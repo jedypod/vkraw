@@ -25,7 +25,13 @@ use vkraw_core::source::FrameSource;
 /// The one format of every `.vkraw` file. A preset is a project that holds
 /// only settings (and a name); a session adds the queue and the rest.
 pub const FORMAT: &str = "vkraw";
-pub const VERSION: u32 = 1;
+/// The newest version this build reads, and the one it writes sessions as.
+/// Version 1 sessions held one `[[frames]]` entry for every frame; version
+/// 2 holds one `[[sources]]` entry for a clip or a run of numbered files.
+pub const VERSION: u32 = 2;
+/// Presets have not changed since version 1, so they are still written as
+/// it and older builds keep reading them.
+const PRESET_VERSION: u32 = 1;
 
 /// A platform path: UTF-8 when it is valid, otherwise its native units.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,7 +111,7 @@ struct PresetFile {
 pub fn preset_text(name: &str, settings: &Settings) -> Result<String> {
     Ok(toml::to_string_pretty(&PresetFile {
         format: FORMAT.into(),
-        version: VERSION,
+        version: PRESET_VERSION,
         name: name.into(),
         settings: settings.clone(),
     })?)
@@ -139,8 +145,8 @@ fn header(table: &toml::Table, format: &str) -> Result<()> {
     );
     let version = table.get("version").and_then(|v| v.as_integer());
     ensure!(
-        version == Some(VERSION as i64),
-        "{format} version {} is not supported; this build reads version {VERSION}",
+        version.is_some_and(|v| (1..=VERSION as i64).contains(&v)),
+        "{format} version {} is not supported; this build reads versions 1 to {VERSION}",
         version.map_or("missing".into(), |v| v.to_string())
     );
     Ok(())
@@ -292,6 +298,304 @@ struct StoredFrame {
     located: StoredPath,
     status: StoredStatus,
 }
+/// One queue entry of a version 2 session: a still, the frames of a clip,
+/// or a run of numbered files. Frames keep their queue order: entries are
+/// in that order, and an entry's frames ascend.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct StoredSource {
+    /// The still or the clip file; for a run of numbered files, its first.
+    path: StoredPath,
+    /// Where the queue places it, when that is not `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    located: Option<StoredPath>,
+    /// A clip's queued frame indices, as ranges: `"0-402"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clip_frames: Option<String>,
+    /// The numbers of a run of numbered files, as ranges: `"1-240,245"`.
+    /// Each file is `path` with the last number of its name replaced,
+    /// zero-padded to the same width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    numbers: Option<String>,
+    /// The frames that are not ready.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    status: Vec<StoredRun>,
+}
+/// The status of some of an entry's frames.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct StoredRun {
+    /// Clip frame indices or file numbers, as ranges; every frame of the
+    /// entry when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frames: Option<String>,
+    status: StoredStatus,
+}
+/// Ascending numbers as text: `1-240,245`.
+fn ranges_text(numbers: &[u64]) -> String {
+    let mut text = String::new();
+    let mut rest = numbers;
+    while let Some(&first) = rest.first() {
+        let run = rest
+            .iter()
+            .zip(first..)
+            .take_while(|(n, expected)| *n == expected)
+            .count();
+        if !text.is_empty() {
+            text.push(',');
+        }
+        text.push_str(&first.to_string());
+        if run > 1 {
+            text.push_str(&format!("-{}", first + run as u64 - 1));
+        }
+        rest = &rest[run..];
+    }
+    text
+}
+/// The most frames one entry may name: a mistyped range must not fill
+/// memory.
+const MAX_ENTRY_FRAMES: u64 = 10_000_000;
+/// The ranges of [`ranges_text`], which must ascend.
+fn parse_ranges(text: &str) -> Result<Vec<std::ops::RangeInclusive<u64>>> {
+    let mut ranges: Vec<std::ops::RangeInclusive<u64>> = Vec::new();
+    let mut frames = 0u64;
+    for part in text.split(',') {
+        let number = |t: &str| {
+            t.trim()
+                .parse::<u64>()
+                .with_context(|| format!("invalid frame range {text:?}"))
+        };
+        let (first, last) = match part.split_once('-') {
+            Some((first, last)) => (number(first)?, number(last)?),
+            None => (number(part)?, number(part)?),
+        };
+        ensure!(
+            first <= last && ranges.last().is_none_or(|r| *r.end() < first),
+            "frame range {text:?} does not ascend"
+        );
+        frames = frames.saturating_add(last - first).saturating_add(1);
+        ensure!(
+            frames <= MAX_ENTRY_FRAMES,
+            "frame range {text:?} names more than {MAX_ENTRY_FRAMES} frames"
+        );
+        ranges.push(first..=last);
+    }
+    Ok(ranges)
+}
+/// The name pattern of a run of numbered files, taken from its first file.
+struct Numbered {
+    first: PathBuf,
+    prefix: OsString,
+    width: usize,
+}
+impl Numbered {
+    /// The pattern `path` is the first file of, with its number: None for a
+    /// name without a number, or one the pattern would not write back
+    /// exactly.
+    fn of(path: &Path) -> Option<(Self, u64)> {
+        let (key, number, width) = crate::sequence::parse(path)?;
+        let pattern = Self {
+            first: path.to_owned(),
+            prefix: key.prefix,
+            width,
+        };
+        (pattern.file(number)? == path).then_some((pattern, number))
+    }
+    /// The file numbered `number`.
+    fn file(&self, number: u64) -> Option<PathBuf> {
+        let mut name = self.prefix.clone();
+        name.push(format!("{number:0width$}", width = self.width));
+        name.push(".");
+        name.push(self.first.extension()?);
+        Some(self.first.with_file_name(name))
+    }
+}
+/// The frames of the queue entry being gathered for a session.
+struct Gathered {
+    path: PathBuf,
+    located: PathBuf,
+    kind: GatheredKind,
+    /// Clip indices or file numbers, ascending; empty for a still.
+    positions: Vec<u64>,
+    statuses: Vec<StoredStatus>,
+}
+enum GatheredKind {
+    Still,
+    Clip,
+    Numbered(Numbered),
+}
+impl Gathered {
+    fn start(frame: &Frame, status: StoredStatus) -> Self {
+        let path = frame.source.path.clone();
+        let (kind, positions) = match frame.source.index {
+            Some(index) => (GatheredKind::Clip, vec![u64::from(index)]),
+            // Only a file placed under its own path joins a run: the run
+            // stores one path for each member.
+            None => match Numbered::of(&path).filter(|_| frame.located == path) {
+                Some((pattern, number)) => (GatheredKind::Numbered(pattern), vec![number]),
+                None => (GatheredKind::Still, Vec::new()),
+            },
+        };
+        Self {
+            path,
+            located: frame.located.clone(),
+            kind,
+            positions,
+            statuses: vec![status],
+        }
+    }
+    /// Add `frame` if it continues this entry.
+    fn take(&mut self, frame: &Frame, status: &StoredStatus) -> bool {
+        let last = self.positions.last().copied();
+        let position = match (&self.kind, frame.source.index) {
+            (GatheredKind::Clip, Some(index))
+                if frame.source.path == self.path && frame.located == self.located =>
+            {
+                u64::from(index)
+            }
+            (GatheredKind::Numbered(pattern), None) if frame.located == frame.source.path => {
+                match crate::sequence::parse(&frame.source.path) {
+                    Some((_, number, _))
+                        if pattern.file(number).as_deref() == Some(&*frame.source.path) =>
+                    {
+                        number
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        if last.is_some_and(|last| position <= last) {
+            return false;
+        }
+        self.positions.push(position);
+        self.statuses.push(status.clone());
+        true
+    }
+    fn finish(self) -> StoredSource {
+        let mut status = Vec::new();
+        let mut at = 0;
+        while at < self.statuses.len() {
+            let run = self.statuses[at..]
+                .iter()
+                .take_while(|s| **s == self.statuses[at])
+                .count();
+            if self.statuses[at] != StoredStatus::Ready {
+                status.push(StoredRun {
+                    frames: (run < self.statuses.len())
+                        .then(|| ranges_text(&self.positions[at..at + run])),
+                    status: self.statuses[at].clone(),
+                });
+            }
+            at += run;
+        }
+        let ranges = (!self.positions.is_empty()).then(|| ranges_text(&self.positions));
+        // A lone numbered file is a still.
+        let lone = self.positions.len() == 1;
+        let (clip_frames, numbers) = match self.kind {
+            GatheredKind::Clip => (ranges, None),
+            GatheredKind::Numbered(_) if !lone => (None, ranges),
+            GatheredKind::Numbered(_) | GatheredKind::Still => (None, None),
+        };
+        StoredSource {
+            located: (self.located != self.path).then(|| StoredPath::new(&self.located)),
+            path: StoredPath::new(&self.path),
+            clip_frames,
+            numbers,
+            status,
+        }
+    }
+}
+/// The queue's frames as one entry for each still, clip and run of numbered
+/// files.
+fn stored_sources(queue: &Queue) -> Vec<StoredSource> {
+    let mut sources = Vec::new();
+    let mut open: Option<Gathered> = None;
+    for frame in queue.frames() {
+        let status = stored_status(&frame.status);
+        if open.as_mut().is_some_and(|open| open.take(frame, &status)) {
+            continue;
+        }
+        sources.extend(open.take().map(Gathered::finish));
+        open = Some(Gathered::start(frame, status));
+    }
+    sources.extend(open.map(Gathered::finish));
+    sources
+}
+fn stored_status(status: &Status) -> StoredStatus {
+    match status {
+        Status::Ready => StoredStatus::Ready,
+        Status::Succeeded { .. } => StoredStatus::Succeeded,
+        Status::Skipped => StoredStatus::Skipped,
+        Status::Failed(message) => StoredStatus::Failed {
+            message: message.clone(),
+        },
+        Status::Cancelled => StoredStatus::Cancelled,
+        // Work in progress never resumes.
+        Status::Queued | Status::Stage(_) | Status::Interrupted => StoredStatus::Interrupted,
+    }
+}
+fn restored_status(status: &StoredStatus) -> Status {
+    match status {
+        StoredStatus::Ready => Status::Ready,
+        StoredStatus::Succeeded => Status::Succeeded {
+            elapsed: Duration::ZERO,
+            warnings: Vec::new(),
+        },
+        StoredStatus::Skipped => Status::Skipped,
+        StoredStatus::Failed { message } => Status::Failed(message.clone()),
+        StoredStatus::Cancelled => Status::Cancelled,
+        StoredStatus::Interrupted => Status::Interrupted,
+    }
+}
+impl StoredSource {
+    /// The entry's frames in order: source, placement and status.
+    fn frames(&self) -> Result<Vec<(FrameSource, PathBuf, Status)>> {
+        let path = self.path.path()?;
+        let located = match &self.located {
+            Some(located) => located.path()?,
+            None => path.clone(),
+        };
+        let mut runs = Vec::new();
+        for run in &self.status {
+            let ranges = run.frames.as_deref().map(parse_ranges).transpose()?;
+            runs.push((ranges, restored_status(&run.status)));
+        }
+        let status = |position: u64| {
+            runs.iter()
+                .find(|(ranges, _)| {
+                    ranges
+                        .as_ref()
+                        .is_none_or(|ranges| ranges.iter().any(|r| r.contains(&position)))
+                })
+                .map_or(Status::Ready, |(_, status)| status.clone())
+        };
+        let mut frames = Vec::new();
+        match (&self.clip_frames, &self.numbers) {
+            (Some(_), Some(_)) => bail!("a queue entry is a clip or numbered files, not both"),
+            (Some(indices), None) => {
+                for index in parse_ranges(indices)?.into_iter().flatten() {
+                    let index = u32::try_from(index).context("clip frame index")?;
+                    frames.push((
+                        FrameSource::clip_frame(&path, index),
+                        located.clone(),
+                        status(u64::from(index)),
+                    ));
+                }
+            }
+            (None, Some(numbers)) => {
+                let (pattern, _) = Numbered::of(&path)
+                    .with_context(|| format!("{} has no frame number", path.display()))?;
+                for number in parse_ranges(numbers)?.into_iter().flatten() {
+                    let file = pattern.file(number).context("numbered file name")?;
+                    frames.push((FrameSource::still(&file), file, status(number)));
+                }
+            }
+            (None, None) => frames.push((FrameSource::still(&path), located, status(0))),
+        }
+        Ok(frames)
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum StoredKey {
@@ -356,8 +660,11 @@ struct SessionFile {
     expanded: Vec<StoredKey>,
     #[serde(default)]
     roots: Vec<StoredRoot>,
-    #[serde(default)]
+    /// Version 1's queue, one entry for every frame: read, never written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     frames: Vec<StoredFrame>,
+    #[serde(default)]
+    sources: Vec<StoredSource>,
     /// Exposures chosen for individual clips, only for clips that changed.
     #[serde(default)]
     clip_exposure: Vec<StoredClipExposure>,
@@ -406,17 +713,6 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
     session_snapshot(session)?.text()
 }
 pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
-    let status = |s: &Status| match s {
-        Status::Ready => StoredStatus::Ready,
-        Status::Succeeded { .. } => StoredStatus::Succeeded,
-        Status::Skipped => StoredStatus::Skipped,
-        Status::Failed(message) => StoredStatus::Failed {
-            message: message.clone(),
-        },
-        Status::Cancelled => StoredStatus::Cancelled,
-        // Work in progress never resumes.
-        Status::Queued | Status::Stage(_) | Status::Interrupted => StoredStatus::Interrupted,
-    };
     let file = SessionFile {
         format: FORMAT.into(),
         version: VERSION,
@@ -452,17 +748,8 @@ pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
                 namespace: StoredPath::from_os(&r.namespace),
             })
             .collect(),
-        frames: session
-            .queue
-            .frames()
-            .map(|f| StoredFrame {
-                id: f.id,
-                path: StoredPath::new(&f.source.path),
-                index: f.source.index,
-                located: StoredPath::new(&f.located),
-                status: status(&f.status),
-            })
-            .collect(),
+        frames: Vec::new(),
+        sources: stored_sources(session.queue),
         clip_exposure: session
             .clip_exposures
             .iter()
@@ -518,6 +805,23 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
         }
     }
     let mut missing = 0;
+    // A clip's file is looked up once, not for each of its frames.
+    let mut found = std::collections::HashMap::new();
+    let mut restore = |queue: &mut Queue, id, source: FrameSource, located, status| {
+        let exists = *found
+            .entry(source.path.clone())
+            .or_insert_with(|| source.path.is_file());
+        missing += usize::from(!exists);
+        queue.restore(Frame {
+            id,
+            source,
+            located,
+            root: None,
+            status,
+            missing: !exists,
+        });
+    };
+    let mut next = 0;
     for frame in &file.frames {
         let (Some(p), Some(located)) = (
             path(&frame.path, &mut info),
@@ -525,29 +829,25 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
         ) else {
             continue;
         };
-        let exists = p.is_file();
-        missing += usize::from(!exists);
-        queue.restore(Frame {
-            id: frame.id,
-            source: FrameSource {
-                path: p,
-                index: frame.index,
-            },
-            located,
-            root: None,
-            status: match &frame.status {
-                StoredStatus::Ready => Status::Ready,
-                StoredStatus::Succeeded => Status::Succeeded {
-                    elapsed: Duration::ZERO,
-                    warnings: Vec::new(),
-                },
-                StoredStatus::Skipped => Status::Skipped,
-                StoredStatus::Failed { message } => Status::Failed(message.clone()),
-                StoredStatus::Cancelled => Status::Cancelled,
-                StoredStatus::Interrupted => Status::Interrupted,
-            },
-            missing: !exists,
-        });
+        let source = FrameSource {
+            path: p,
+            index: frame.index,
+        };
+        next = next.max(frame.id + 1);
+        let status = restored_status(&frame.status);
+        restore(&mut queue, frame.id, source, located, status);
+    }
+    // Version 2 stores no ids: frames are numbered in their stored order.
+    for stored in &file.sources {
+        match stored.frames() {
+            Ok(frames) => {
+                for (source, located, status) in frames {
+                    restore(&mut queue, next, source, located, status);
+                    next += 1;
+                }
+            }
+            Err(e) => info.push(format!("a queue entry was not restored: {e:#}")),
+        }
     }
     if missing > 0 {
         info.push(format!("{missing} queued source file(s) are missing"));
@@ -903,7 +1203,7 @@ mod tests {
         assert_eq!(full.notes.len(), 1, "{:?}", full.notes);
     }
     #[test]
-    fn sessions_restore_queue_ids_missing_sources_and_interrupt_active_work() {
+    fn sessions_restore_the_queue_in_order_missing_sources_and_interrupt_active_work() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap().join("shoot");
         std::fs::create_dir_all(root.join("a")).unwrap();
@@ -998,7 +1298,14 @@ mod tests {
             Path::new("shoot/A001.exr"),
             "renamed per frame only when planned"
         );
-        assert_eq!(text.matches("index = ").count(), 2, "stills store no index");
+        assert_eq!(
+            (
+                text.matches("[[sources]]").count(),
+                text.matches("clip-frames = \"0-1\"").count()
+            ),
+            (3, 1),
+            "the clip is one entry: {text}"
+        );
         assert_eq!(s.queue.frame(ids[0]).unwrap().status, Status::Interrupted);
         assert!(s.queue.frame(ids[1]).unwrap().missing);
         assert_eq!(
@@ -1009,6 +1316,154 @@ mod tests {
         assert_eq!(s.display, display);
         assert_eq!(s.output_directory.as_deref(), Some(d.path()));
         assert!(s.viewer_open && s.viewer.unwrap().width == 800.);
+    }
+    /// The queue's frames as `(source, placement, status)`, in order.
+    fn frames_of(queue: &Queue) -> Vec<(FrameSource, PathBuf, Status)> {
+        queue
+            .frames()
+            .map(|f| (f.source.clone(), f.located.clone(), f.status.clone()))
+            .collect()
+    }
+    fn session_of(queue: &Queue) -> String {
+        session_text(&SessionRef {
+            settings: &Settings::default(),
+            queue,
+            expanded: &[],
+            output_directory: None,
+            display: Display::default(),
+            viewer: None,
+            viewer_open: false,
+            clip_exposures: &ClipExposures::default(),
+            clip_ranges: &ClipRanges::default(),
+        })
+        .unwrap()
+    }
+    /// A session holds one entry for a clip and one for a run of numbered
+    /// files, however many frames they have, and restores every frame with
+    /// its place in the queue and its status.
+    #[test]
+    fn a_clip_or_a_run_of_numbered_files_is_one_session_entry() {
+        use crate::queue::{Added, Candidate};
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let mut queue = Queue::new();
+        let add = |queue: &mut Queue, source: FrameSource, located: PathBuf| {
+            if source.index.is_none_or(|i| i == 0) {
+                std::fs::write(&source.path, []).unwrap();
+            }
+            let Added::New(id) = queue.add(Candidate { source, located }) else {
+                panic!("duplicate")
+            };
+            id
+        };
+        let clip = root.join("A001.braw");
+        let clip_ids: Vec<_> = (0..400)
+            .map(|i| add(&mut queue, FrameSource::clip_frame(&clip, i), clip.clone()))
+            .collect();
+        // Numbered files with a gap, an upper-case extension and a number
+        // that outgrows its padding.
+        let numbered: Vec<_> = [8, 9, 10, 12, 13]
+            .into_iter()
+            .map(|n| root.join(format!("take_{n:02}.DNG")))
+            .collect();
+        let numbered_ids: Vec<_> = numbered
+            .iter()
+            .map(|p| add(&mut queue, FrameSource::still(p), p.clone()))
+            .collect();
+        // Not a member of that run: other padding, then no number at all,
+        // then a numbered file the queue places elsewhere.
+        let other = root.join("take_014.DNG");
+        add(&mut queue, FrameSource::still(&other), other);
+        let plain = root.join("still.dng");
+        add(&mut queue, FrameSource::still(&plain), plain);
+        let linked = root.join("take_15.DNG");
+        add(
+            &mut queue,
+            FrameSource::still(&linked),
+            root.join("link_15.DNG"),
+        );
+        for id in &clip_ids[10..20] {
+            queue.frame_mut(*id).unwrap().status = Status::Failed("bad".into());
+        }
+        queue.frame_mut(clip_ids[399]).unwrap().status = Status::Cancelled;
+        for id in &numbered_ids {
+            queue.frame_mut(*id).unwrap().status = Status::Skipped;
+        }
+        let text = session_of(&queue);
+        assert_eq!(text.matches("[[sources]]").count(), 5, "{text}");
+        assert!(!text.contains("[[frames]]"), "{text}");
+        assert!(text.contains("clip-frames = \"0-399\""), "{text}");
+        assert!(text.contains("numbers = \"8-10,12-13\""), "{text}");
+        assert!(text.contains("frames = \"10-19\""), "{text}");
+        assert!(text.contains("frames = \"399\""), "{text}");
+        assert_eq!(text.matches("located").count(), 1, "{text}");
+        assert!(text.len() < 4000, "{} bytes", text.len());
+        let loaded = parse_session(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.info.is_empty(), "{:?}", loaded.info);
+        let restored = frames_of(&loaded.value.queue);
+        assert_eq!(restored.len(), 408);
+        assert_eq!(restored, frames_of(&queue));
+    }
+    /// Version 1 sessions, with an entry and an id for every frame, still
+    /// load, and are written back as version 2.
+    #[test]
+    fn version_1_sessions_load_and_are_saved_as_version_2() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let clip = root.join("A001.braw");
+        std::fs::write(&clip, []).unwrap();
+        let path = clip.to_str().unwrap();
+        let mut text =
+            String::from("format = \"vkraw\"\nversion = 1\nplatform = \"unix\"\nroots = []\n");
+        for (id, index) in [(40, 0), (41, 1), (43, 2)] {
+            let status = if index == 1 {
+                "\"skipped\""
+            } else {
+                "\"ready\""
+            };
+            text.push_str(&format!(
+                "[[frames]]\nid = {id}\nindex = {index}\nstatus = {status}\n\
+                 [frames.path]\nutf8 = {path:?}\n[frames.located]\nutf8 = {path:?}\n"
+            ));
+        }
+        text.push_str("[settings]\n");
+        let loaded = parse_session(&text, &Registries::BUILTIN).unwrap();
+        let queue = loaded.value.queue;
+        assert_eq!(
+            queue.frames().map(|f| f.id).collect::<Vec<_>>(),
+            [40, 41, 43]
+        );
+        assert_eq!(queue.frame(41).unwrap().status, Status::Skipped);
+        let saved = session_of(&queue);
+        assert!(saved.contains("version = 2") && saved.contains("clip-frames = \"0-2\""));
+        assert!(!saved.contains("[[frames]]"), "{saved}");
+        assert_eq!(
+            frames_of(
+                &parse_session(&saved, &Registries::BUILTIN)
+                    .unwrap()
+                    .value
+                    .queue
+            ),
+            frames_of(&queue)
+        );
+        // A later version is refused, not read as an empty queue.
+        let later = saved.replace("version = 2", "version = 3");
+        assert!(parse_session(&later, &Registries::BUILTIN).is_err());
+    }
+    #[test]
+    fn frame_ranges_round_trip_and_reject_what_does_not_ascend() {
+        for (numbers, text) in [
+            (vec![5], "5"),
+            (vec![0, 1, 2], "0-2"),
+            (vec![1, 2, 4, 7, 8, 9], "1-2,4,7-9"),
+        ] {
+            assert_eq!(ranges_text(&numbers), text);
+            let parsed: Vec<u64> = parse_ranges(text).unwrap().into_iter().flatten().collect();
+            assert_eq!(parsed, numbers);
+        }
+        for bad in ["", "a", "3-1", "1-2,2-3", "5,1", "0-99999999999"] {
+            assert!(parse_ranges(bad).is_err(), "{bad:?}");
+        }
     }
     #[test]
     fn platform_paths_are_stored_without_loss() {
