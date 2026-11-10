@@ -2369,7 +2369,17 @@ fn number_fields_round_for_display_and_omit_units() {
         (process.left() - output.left()).abs() < 1.,
         "{process:?} {output:?}"
     );
-    h.get_by_label("⏵ Advanced…").click();
+    // Every settings group has its own Advanced button; open the one that
+    // ends the highlight group, the first below the RHI threshold.
+    let threshold = h
+        .get_by_role_and_label(Role::TextInput, "RHI threshold")
+        .rect()
+        .top();
+    h.query_all_by_label("⏵ Advanced…")
+        .filter(|n| n.rect().top() > threshold)
+        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .expect("an Advanced button below the RHI threshold")
+        .click();
     h.step();
     h.step();
     let y = |h: &Harness<'static, VKrawApp>, label: &str| {
