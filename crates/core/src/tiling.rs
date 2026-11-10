@@ -681,6 +681,39 @@ impl ComputeBackend for MemoryLimitedBackend<'_> {
     ) -> Result<Option<crate::image::Plane>> {
         self.inner.try_gather_tiles(resident, tiles, route)
     }
+    fn develops_sparse_rgb(&self) -> bool {
+        self.inner.develops_sparse_rgb()
+    }
+    /// Whole frames in the device's own leases, as the deferred develop.
+    fn try_park_rgb(
+        &self,
+        job: &crate::backend::DecodeJob,
+        orientation: crate::image::Orientation,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::ParkedRgb>> {
+        self.inner.try_park_rgb(job, orientation, route)
+    }
+    fn try_gather_rgb_tiles(
+        &self,
+        resident: &crate::backend::Resident,
+        tiles: &crate::backend::RgbHotTiles,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::image::RgbImage<crate::image::Linear>>> {
+        self.inner.try_gather_rgb_tiles(resident, tiles, route)
+    }
+    fn try_develop_parked_rgb(
+        &self,
+        resident: &crate::backend::Resident,
+        image: &crate::image::RgbImage<crate::image::Linear>,
+        color: &PixelColor,
+        output: Output,
+        correction: Option<crate::lateral_ca::Correction>,
+        post: Option<crate::postfilter::RgbPostFilter>,
+        route: &mut trace::Route,
+    ) -> Result<Option<crate::backend::GpuDeveloped>> {
+        self.inner
+            .try_develop_parked_rgb(resident, image, color, output, correction, post, route)
+    }
     /// A whole frame in the device's own lease.
     fn try_decode_mosaic(
         &self,

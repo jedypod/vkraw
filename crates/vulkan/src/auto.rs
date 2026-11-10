@@ -408,6 +408,95 @@ impl ComputeBackend for AutoBackend {
         Ok(None)
     }
     /// While the GPU is enabled.
+    fn develops_sparse_rgb(&self) -> bool {
+        self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)
+    }
+    /// As [`Self::try_develop_deferred`]'s decode.
+    fn try_park_rgb(
+        &self,
+        job: &vkraw_core::backend::DecodeJob,
+        orientation: vkraw_core::image::Orientation,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::ParkedRgb>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.gpu_park_rgb(job, orientation, route) {
+                Ok(parked) => {
+                    if parked.is_some() {
+                        self.succeeded();
+                        route.ran_on_gpu();
+                    }
+                    return Ok(parked);
+                }
+                Err(error) => route.note = Some(self.fall_back("deferred decode", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
+    fn try_gather_rgb_tiles(
+        &self,
+        resident: &vkraw_core::backend::Resident,
+        tiles: &vkraw_core::backend::RgbHotTiles,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::image::RgbImage<vkraw_core::image::Linear>>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+        {
+            match gpu.gpu_gather_rgb_tiles(resident, tiles, route) {
+                Ok(image) => {
+                    if image.is_some() {
+                        route.ran_on_gpu();
+                    }
+                    return Ok(image);
+                }
+                Err(error) => route.note = Some(self.fall_back("highlight tiles", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
+    /// As [`Self::try_develop_deferred`].
+    fn try_develop_parked_rgb(
+        &self,
+        resident: &vkraw_core::backend::Resident,
+        image: &vkraw_core::image::RgbImage<vkraw_core::image::Linear>,
+        color: &PixelColor,
+        output: Output,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
+        post: Option<vkraw_core::postfilter::RgbPostFilter>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        if !self.disabled.load(Ordering::Relaxed)
+            && let Some(gpu) = &self.gpu
+            && let Some(post) = crate::decoded::device_post(post)
+        {
+            let develop = crate::decoded::Develop {
+                orientation: vkraw_core::image::Orientation::IDENTITY,
+                color,
+                output,
+                correction,
+                post,
+            };
+            match gpu.gpu_develop_parked_rgb(resident, image, develop, route) {
+                Ok(developed) => {
+                    if developed.is_some() {
+                        self.succeeded();
+                        route.ran_on_gpu();
+                    }
+                    return Ok(developed);
+                }
+                Err(error) => route.note = Some(self.fall_back("parked RGB develop", &error)),
+            }
+        } else {
+            route.note = self.refused();
+        }
+        Ok(None)
+    }
+    /// While the GPU is enabled.
     fn develops_sparse(&self) -> bool {
         self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)
     }
@@ -772,10 +861,11 @@ impl ComputeBackend for AutoBackend {
         size: Size,
         lateral: bool,
         post: bool,
+        parked: bool,
     ) -> usize {
         match &self.gpu {
             Some(gpu) if !self.disabled.load(Ordering::Relaxed) => {
-                gpu.deferred_lanes(job, size, lateral, post)
+                gpu.deferred_lanes(job, size, lateral, post, parked)
             }
             _ => 1,
         }

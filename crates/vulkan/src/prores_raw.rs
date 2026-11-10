@@ -688,15 +688,15 @@ impl super::VulkanBackend {
     /// then the develop's tail, in one submission. None when the frame does
     /// not fit the device's limits or the GPU memory limit.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn develop_prores_raw_level(
+    pub(crate) fn decode_prores_raw_level(
         &self,
         packet: &[u8],
         scale: proresraw_rs::Scale,
         table: &[f32],
         (size, stride): (Size, usize),
-        develop: crate::decoded::Develop<'_>,
+        develop: crate::decoded::Finish<'_>,
         route: &mut Route,
-    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+    ) -> Result<Option<crate::decoded::Finished>> {
         use wgpu::BufferUsages as U;
         ensure!(table.len() == 65536, "a table of every 16-bit code");
         let header =

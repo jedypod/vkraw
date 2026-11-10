@@ -1596,6 +1596,50 @@ impl ComputeBackend for VulkanBackend {
         let developed = self.gpu_develop_deferred(job, develop, route);
         on_gpu(developed, route)
     }
+    fn develops_sparse_rgb(&self) -> bool {
+        true
+    }
+    fn try_park_rgb(
+        &self,
+        job: &vkraw_core::backend::DecodeJob,
+        orientation: Orientation,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::ParkedRgb>> {
+        let parked = self.gpu_park_rgb(job, orientation, route);
+        on_gpu(parked, route)
+    }
+    fn try_gather_rgb_tiles(
+        &self,
+        resident: &vkraw_core::backend::Resident,
+        tiles: &vkraw_core::backend::RgbHotTiles,
+        route: &mut Route,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        let gathered = self.gpu_gather_rgb_tiles(resident, tiles, route);
+        on_gpu(gathered, route)
+    }
+    fn try_develop_parked_rgb(
+        &self,
+        resident: &vkraw_core::backend::Resident,
+        image: &RgbImage<Linear>,
+        color: &PixelColor,
+        output: Output,
+        correction: Option<vkraw_core::lateral_ca::Correction>,
+        post: Option<vkraw_core::postfilter::RgbPostFilter>,
+        route: &mut Route,
+    ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        let Some(post) = decoded::device_post(post) else {
+            return Ok(None);
+        };
+        let develop = decoded::Develop {
+            orientation: Orientation::IDENTITY,
+            color,
+            output,
+            correction,
+            post,
+        };
+        let developed = self.gpu_develop_parked_rgb(resident, image, develop, route);
+        on_gpu(developed, route)
+    }
     fn solve_laplacian(
         &self,
         system: &vkraw_core::laplacian::Hierarchy,
@@ -1830,10 +1874,17 @@ impl ComputeBackend for VulkanBackend {
         size: Size,
         lateral: bool,
         post: bool,
+        parked: bool,
     ) -> usize {
         let limit = self.memory_limit(self.retained_bytes(), false);
+        // A parked frame's block stays while the other lane works.
+        let block = match parked {
+            true => output::oriented_bytes(size),
+            false => 0,
+        };
         let both = self
             .deferred_budget(job, size, lateral, post)
+            .and_then(|bytes| bytes.checked_add(block))
             .and_then(|bytes| usize::try_from(bytes.checked_mul(2)?).ok());
         if both.is_some_and(|both| both <= limit) {
             2

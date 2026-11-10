@@ -1633,12 +1633,15 @@ pub(crate) fn develop_rgb_prepared(
 
 /// Whether a develop with `options` on `backend` asks clips for deferred
 /// frames ([`crate::raw::DeferredFrame`]): the backend takes them, and no
-/// stage on the host reads the RGB. That is no CFA export, no highlight
-/// method that reads clip levels, no axial CA, and lateral CA off or with a
-/// solve already known, so nothing is measured on the frame.
+/// stage on the host reads the whole RGB. That is no CFA export, no
+/// highlight method that reads clip levels unless it repairs gathered tiles
+/// and the backend parks RGB for it ([`develop_parked_rgb`]), no axial CA,
+/// and lateral CA off or with a solve already known, so nothing is measured
+/// on the frame.
 pub fn defers(options: &DevelopOptions, backend: &dyn ComputeBackend) -> bool {
     options.cfa.is_none()
-        && !options.highlight.uses_clipping()
+        && (!options.highlight.uses_clipping()
+            || (options.highlight.sparse_rgb_fraction().is_some() && backend.develops_sparse_rgb()))
         && options.axial_ca.is_none()
         && (options.lateral_ca_rgb_source().is_none()
             || options.lateral_ca_source.known().is_some())
@@ -1826,17 +1829,42 @@ pub fn develop_deferred(
     let decoder_warnings = warnings.len();
     let color = rgb_color(options, &frame.metadata, &mut warnings)?;
     let pixel_color = crate::color::processing::PixelColor::new(color.gains, color.matrix);
-    let Some(developed) = backend.try_develop_deferred(
-        &frame.job,
-        frame.applied_orientation,
-        &pixel_color,
-        output.clone().cropped(crop),
-        correction,
-        options.rgb_post_filter(),
-        &mut route,
-    )?
-    else {
-        return develop_on_host(frame, options, backend, output, route);
+    let (developed, highlight, steps, highlight_time) = if options.highlight.uses_clipping() {
+        let parked = develop_parked_rgb(
+            &frame,
+            options,
+            backend,
+            (&pixel_color, color.gains),
+            output.clone().cropped(crop),
+            correction,
+            &mut route,
+        )?;
+        let Some(parked) = parked else {
+            return develop_on_host(frame, options, backend, output, route);
+        };
+        let ParkedDeveloped {
+            developed,
+            highlight,
+            steps,
+            highlight_time,
+        } = parked;
+        (developed, highlight, steps, Some(highlight_time))
+    } else {
+        let Some(developed) = backend.try_develop_deferred(
+            &frame.job,
+            frame.applied_orientation,
+            &pixel_color,
+            output.clone().cropped(crop),
+            correction,
+            options.rgb_post_filter(),
+            &mut route,
+        )?
+        else {
+            return develop_on_host(frame, options, backend, output, route);
+        };
+        let highlight = (options.highlight.name().into(), Vec::new());
+        let steps = vec![("decode and develop", route, start.elapsed())];
+        (developed, highlight, steps, None)
     };
     let DeferredFrame {
         source,
@@ -1856,13 +1884,19 @@ pub fn develop_deferred(
         );
     }
     let time = start.elapsed();
-    let video = matches!(developed.developed, Developed::Video(_)).then(|| Route {
-        ran: route.ran,
-        note: Some("in the develop".into()),
-        ..Route::default()
-    });
-    trace.push("decode and develop", route, time);
-    if let Some(route) = video {
+    // Steps are never empty: the develop is last.
+    let ran = steps.last().map(|(_, route, _)| route.ran);
+    for (name, route, time) in steps {
+        trace.push(name, route, time);
+    }
+    if matches!(developed.developed, Developed::Video(_)) {
+        let mut route = Route {
+            note: Some("in the develop".into()),
+            ..Route::default()
+        };
+        if let Some(ran) = ran {
+            route.ran = ran;
+        }
         trace.push(VIDEO_STEP, route, Duration::ZERO);
     }
     let source = RgbSource {
@@ -1871,7 +1905,6 @@ pub fn develop_deferred(
         white_level,
         demosaic: demosaic + " (GPU)",
     };
-    let highlight = (options.highlight.name().into(), Vec::new());
     let pixel_aspect = metadata.pixel_aspect;
     let metadata = rgb_metadata(
         metadata,
@@ -1897,11 +1930,118 @@ pub fn develop_deferred(
         output_gamut: color.output_gamut,
         demosaic_time: Duration::ZERO,
         color_time: time,
-        highlight_time: None,
+        highlight_time,
         warnings,
         trace,
     })
 }
+/// What [`develop_parked_rgb`] developed: the frame, its highlight stage's
+/// name and metadata, the steps for the trace and the repair's time.
+struct ParkedDeveloped {
+    developed: crate::backend::GpuDeveloped,
+    highlight: (String, Vec<(String, String)>),
+    steps: Vec<(&'static str, Route, Duration)>,
+    highlight_time: Duration,
+}
+
+/// Develop a deferred RGB frame with a highlight method that reads clip
+/// levels on `backend`'s GPU, its RGB never all on the host: the decode
+/// parked in the output orientation, the tiles the method reads gathered
+/// ([`SPARSE_TILE`], [`SPARSE_GROW`]; zeros elsewhere), repaired on the host
+/// as on the whole frame (the method reads nothing else), then the parked
+/// copy patched with the repair and developed as
+/// [`ComputeBackend::try_develop_deferred`] develops. The clips are the
+/// decoder's; a frame without them, a method that needs the whole frame
+/// and any decline return None with `route` noting why, and the caller
+/// decodes the frame on the host, with that result exactly.
+fn develop_parked_rgb(
+    frame: &DeferredFrame,
+    options: &DevelopOptions,
+    backend: &dyn ComputeBackend,
+    (color, gains): (&crate::color::processing::PixelColor, [f32; 3]),
+    output: Output,
+    correction: Option<crate::lateral_ca::Correction>,
+    route: &mut Route,
+) -> Result<Option<ParkedDeveloped>> {
+    let method = &options.highlight;
+    let decline = |route: &mut Route, why: &str| {
+        route.note.get_or_insert_with(|| why.into());
+        Ok(None)
+    };
+    let Some(fraction) = method.sparse_rgb_fraction() else {
+        return decline(route, "the highlight method reads the whole frame");
+    };
+    let Some(clips) = frame.clipping else {
+        return decline(route, "the decoder gives no clip levels");
+    };
+    if !backend.develops_sparse_rgb() {
+        return decline(route, "the GPU does not park RGB");
+    }
+    let start = Instant::now();
+    let Some(parked) = backend.try_park_rgb(&frame.job, frame.applied_orientation, route)? else {
+        return decline(route, "the GPU did not park the RGB");
+    };
+    // At or below the method's own thresholds, so every tile it marks is
+    // gathered.
+    let tiles = crate::backend::RgbHotTiles {
+        size: frame.oriented_size(),
+        tile: SPARSE_TILE,
+        thresholds: clips.map(|c| c * fraction.min(0.99) * 0.999),
+        grow: SPARSE_GROW,
+    };
+    let Some(mut rgb) = backend.try_gather_rgb_tiles(&parked.resident, &tiles, route)? else {
+        return decline(route, "the parked RGB's tiles could not be read");
+    };
+    let decode_time = start.elapsed();
+    let start = Instant::now();
+    let clipping = clips.map(Some);
+    let solves = highlight::Solver::timed(backend, options.gpu_timing);
+    let mut sites = Vec::new();
+    let Some(entries) = method.apply_rgb_recorded(
+        &mut rgb,
+        frame.active_area,
+        clipping,
+        gains,
+        &solves,
+        &mut sites,
+    )?
+    else {
+        return decline(route, "the highlight method has no RGB stage");
+    };
+    let mut resident = parked.resident;
+    resident.record(sites);
+    let highlight_time = start.elapsed();
+    let start = Instant::now();
+    let mut develop = Route::timed(options.gpu_timing);
+    let Some(mut developed) = backend.try_develop_parked_rgb(
+        &resident,
+        &rgb,
+        color,
+        output,
+        correction,
+        options.rgb_post_filter(),
+        &mut develop,
+    )?
+    else {
+        return decline(route, "the parked RGB could not be developed");
+    };
+    developed.skipped_tiles = parked.skipped_tiles;
+    let highlight = (
+        method.name().into(),
+        rgb_highlight_entries(method.as_ref(), entries, clipping, true),
+    );
+    Ok(Some(ParkedDeveloped {
+        developed,
+        highlight,
+        steps: vec![
+            ("decode (sparse)", std::mem::take(route), decode_time),
+            ("highlights", solves.route(), highlight_time),
+            ("develop", develop, start.elapsed()),
+        ],
+        highlight_time,
+    }))
+}
+
 /// [`develop_deferred`]'s host route: decode `frame` as its clip does,
 /// continuing `route`, then develop it as an undeferred frame develops.
 fn develop_on_host(
@@ -2161,37 +2301,45 @@ fn rgb_highlights(
             .trace
             .push("highlights", solves.route(), start.elapsed());
     }
-    let Some(mut entries) = applied else {
+    let Some(entries) = applied else {
         warnings.push(format!(
             "source is stored demosaiced; highlight reconstruction ({}) is disabled",
             method.name()
         ));
         return Ok(("bypass".into(), Vec::new()));
     };
+    Ok((
+        method.name().into(),
+        rgb_highlight_entries(
+            method.as_ref(),
+            entries,
+            clipping,
+            prepared.decoder_clipping,
+        ),
+    ))
+}
+
+/// The metadata of an RGB source's highlight stage: what the method
+/// measured (`entries`), its settings, the stage and the clips, from the
+/// decoder or estimated.
+fn rgb_highlight_entries(
+    method: &dyn highlight::HighlightReconstruction,
+    mut entries: Vec<(String, String)>,
+    clipping: [Option<f32>; 3],
+    decoder_clipping: bool,
+) -> Vec<(String, String)> {
+    let (estimator, source) = match decoder_clipping {
+        true => ("decoder", "decoder"),
+        false => ("rgb-plateau-v1", "estimated"),
+    };
     entries.extend(method.metadata());
     entries.extend([
         ("highlight-stage".into(), "linear-rgb".into()),
         ("highlight-clipping".into(), format!("{clipping:?}")),
-        (
-            "highlight-clipping-estimator".into(),
-            if prepared.decoder_clipping {
-                "decoder"
-            } else {
-                "rgb-plateau-v1"
-            }
-            .into(),
-        ),
-        (
-            "highlight-clipping-source".into(),
-            if prepared.decoder_clipping {
-                "decoder"
-            } else {
-                "estimated"
-            }
-            .into(),
-        ),
+        ("highlight-clipping-estimator".into(), estimator.into()),
+        ("highlight-clipping-source".into(), source.into()),
     ]);
-    Ok((method.name().into(), entries))
+    entries
 }
 
 /// A slot a post-demosaic correction fills with the solve it measures, or

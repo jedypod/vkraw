@@ -31,6 +31,16 @@ pub(crate) fn tag(frame: u64, bytes: u64, sparse: bool) -> arena::Tag {
     }
 }
 
+/// The tag of a deferred frame's parked RGB, `bytes` long, named `frame`
+/// ([`vkraw_core::backend::ParkedRgb`]).
+pub(crate) fn rgb_tag(frame: u64, bytes: u64) -> arena::Tag {
+    arena::Tag {
+        frame,
+        stage: arena::Stage::SparseRgb,
+        bytes,
+    }
+}
+
 pub(crate) struct Pipelines {
     layout: wgpu::BindGroupLayout,
     scatter: wgpu::ComputePipeline,
@@ -156,7 +166,7 @@ impl super::VulkanBackend {
 
     /// Write `values` at `sites`, `count` of each, into `mosaic`: one staged
     /// upload of both, and one dispatch.
-    fn patch(
+    pub(crate) fn patch(
         &self,
         state: &State,
         mosaic: &wgpu::Buffer,

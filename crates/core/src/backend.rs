@@ -379,8 +379,8 @@ pub fn grown_tiles(mask: &[u32], (tiles_x, tiles_y): (usize, usize), grow: usize
     out
 }
 
-/// The tiles of RGB planes of `size` (output orientation) that a highlight
-/// method reads: the `tile`-square
+/// The tiles of RGB planes of `size` parked by [`ComputeBackend::try_park_rgb`]
+/// (output orientation) that a highlight method reads: the `tile`-square
 /// tiles holding a sample of any plane above that plane's threshold, grown
 /// by `grow` tiles each way. A tile is read in all three planes.
 #[derive(Clone, Copy, Debug)]
@@ -436,6 +436,16 @@ impl RgbHotTiles {
         let [r, g, b] = planes;
         RgbImage::from_planes([r?, g?, b?])
     }
+}
+
+/// RGB planes decoded and parked by [`ComputeBackend::try_park_rgb`], none
+/// of them read back.
+pub struct ParkedRgb {
+    /// The copy, [`Resident::sparse`]: its host frame holds only the tiles
+    /// [`ComputeBackend::try_gather_rgb_tiles`] brings back; sites are
+    /// `channel * pixels + index`.
+    pub resident: Resident,
+    pub skipped_tiles: usize,
 }
 
 /// A mosaic decoded by [`ComputeBackend::try_decode_mosaic`].
@@ -736,6 +746,58 @@ pub trait ComputeBackend: Send + Sync {
     fn develops_sparse(&self) -> bool {
         false
     }
+    /// Whether this backend parks deferred RGB, gathers its tiles and
+    /// develops it patched ([`Self::try_park_rgb`],
+    /// [`Self::try_gather_rgb_tiles`], [`Self::try_develop_parked_rgb`]), so
+    /// a develop whose only host stage on the RGB is a highlight method with
+    /// a [`crate::highlight::HighlightReconstruction::sparse_rgb_fraction`]
+    /// asks clips for deferred RGB.
+    fn develops_sparse_rgb(&self) -> bool {
+        false
+    }
+    /// [`Self::try_develop_deferred`]'s decode alone: the RGB decoded,
+    /// normalized and turned to `orientation`, parked for
+    /// [`Self::try_develop_parked_rgb`] and none of it read back; or None
+    /// when it takes no such frame. A GPU error is an error.
+    fn try_park_rgb(
+        &self,
+        _job: &DecodeJob,
+        _orientation: crate::image::Orientation,
+        _route: &mut Route,
+    ) -> Result<Option<ParkedRgb>> {
+        Ok(None)
+    }
+    /// The host frame of parked RGB ([`Self::try_park_rgb`]): planes of
+    /// `tiles.size` holding the parked samples in the tiles `tiles` names
+    /// and 0 elsewhere, as [`RgbHotTiles::gather`]; or None when the copy is
+    /// gone or the backend takes no such request.
+    fn try_gather_rgb_tiles(
+        &self,
+        _resident: &Resident,
+        _tiles: &RgbHotTiles,
+        _route: &mut Route,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        Ok(None)
+    }
+    /// Develop parked RGB ([`Self::try_park_rgb`]) as
+    /// [`Self::try_develop_deferred`] develops its decode, after writing
+    /// `image`'s samples at the sites `resident` recorded into the copy.
+    /// The planes are parked in the output orientation, so `correction`
+    /// applies only to frames parked as stored. None when the copy is gone
+    /// or the backend takes no such frame; the copy is used up either way.
+    #[allow(clippy::too_many_arguments)]
+    fn try_develop_parked_rgb(
+        &self,
+        _resident: &Resident,
+        _image: &RgbImage<Linear>,
+        _color: &crate::color::processing::PixelColor,
+        _output: Output,
+        _correction: Option<crate::lateral_ca::Correction>,
+        _post: Option<crate::postfilter::RgbPostFilter>,
+        _route: &mut Route,
+    ) -> Result<Option<GpuDeveloped>> {
+        Ok(None)
+    }
     /// Decode `job` and develop the RGB that needs no host stage, all on
     /// this backend's GPU: `post` (the post-filter, before everything
     /// else), `correction` (a lateral CA warp with a known
@@ -907,8 +969,17 @@ pub trait ComputeBackend: Send + Sync {
     }
     /// As [`Self::develop_lanes`], for a deferred develop
     /// ([`Self::try_develop_deferred`]) of `job` to planes of `size`, with a
-    /// lateral CA correction when `lateral` and the post-filter when `post`.
-    fn deferred_lanes(&self, _: &DecodeJob, _: Size, _lateral: bool, _post: bool) -> usize {
+    /// lateral CA correction when `lateral` and the post-filter when `post`;
+    /// parked between its decode and its develop while the host repairs
+    /// its highlights when `parked` ([`Self::try_park_rgb`]).
+    fn deferred_lanes(
+        &self,
+        _: &DecodeJob,
+        _: Size,
+        _lateral: bool,
+        _post: bool,
+        _parked: bool,
+    ) -> usize {
         1
     }
     /// Trim idle storage to the admitted processing allowance, on the processing

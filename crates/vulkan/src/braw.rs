@@ -377,6 +377,34 @@ impl super::VulkanBackend {
         band_rows: Option<usize>,
         route: &mut Route,
     ) -> Result<Option<vkraw_core::backend::GpuDeveloped>> {
+        let finish = crate::decoded::Finish::Develop(develop);
+        let finished = self.decode_braw_deferred(
+            coefficients,
+            params,
+            crop,
+            scale,
+            levels,
+            finish,
+            band_rows,
+            route,
+        )?;
+        Ok(finished.and_then(crate::decoded::Finished::developed))
+    }
+
+    /// The decode of [`Self::develop_braw_deferred`], finished by `develop`:
+    /// developed, or parked ([`crate::decoded::Finish`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_braw_deferred(
+        &self,
+        coefficients: &Coefficients,
+        params: &CameraParams,
+        crop: Rect,
+        scale: Scale,
+        levels: (f32, f32),
+        develop: crate::decoded::Finish<'_>,
+        band_rows: Option<usize>,
+        route: &mut Route,
+    ) -> Result<Option<crate::decoded::Finished>> {
         use vkraw_core::image::Size;
         let header = &coefficients.header;
         let size = Size::new(crop.width, crop.height)?;
@@ -1075,6 +1103,131 @@ mod tests {
         }
     }
 
+    /// RHI on parked RGB: the decode parked turned, its gathered tiles the
+    /// host decode's (normalized and turned) within the division's
+    /// rounding, zeros elsewhere; RHI on those tiles and the parked copy
+    /// patched with it develops as RHI on the whole host frame does, in
+    /// several orientations. The lease declarations hold (a test build
+    /// asserts them).
+    #[test]
+    fn a_parked_develop_with_rhi_matches_the_whole_frame_repair() {
+        use vkraw_core::{
+            backend::{ComputeBackend, Developed, Output, RgbHotTiles},
+            color::processing::PixelColor,
+            highlight::{HighlightReconstruction, Solver, rhi::RHI},
+            image::Orientation,
+        };
+        let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {
+            return;
+        };
+        let color = PixelColor {
+            gains: [1.9, 1., 1.4],
+            matrix: [
+                [1.62, -0.48, -0.14],
+                [-0.21, 1.37, -0.16],
+                [0.04, -0.33, 1.29],
+            ],
+        };
+        let identity = PixelColor {
+            gains: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        };
+        let mut worst = 0f32;
+        for (name, orientation) in [
+            ("pocket4k", Orientation::IDENTITY),
+            ("pocket4k", Orientation(6)),
+            ("cc6k_c116", Orientation(3)),
+        ] {
+            let f = braw_rs::fixtures::find(name).unwrap();
+            let (sample, params, crop) = frame(&dir, f);
+            let levels = (params.black, 65535.);
+            let (planes, _) = host(&sample, &params, crop);
+            let whole = host_developed(&planes, crop, levels, &identity, orientation);
+            drop(planes);
+            // A clip low enough that the fixture's frame has highlights.
+            let clip = 0.3;
+            let fraction = RHI.sparse_rgb_fraction().unwrap();
+            let tiles = RgbHotTiles {
+                size: whole.size(),
+                tile: 32,
+                thresholds: [clip * fraction * 0.999; 3],
+                grow: 2,
+            };
+            let coefficients =
+                braw_rs::decoder::decode_coefficients_scaled(&sample, Scale::Full).unwrap();
+            let mut route = Route::default();
+            let parked = gpu
+                .decode_braw_deferred(
+                    &coefficients,
+                    &params,
+                    crop,
+                    Scale::Full,
+                    levels,
+                    crate::decoded::Finish::Park(orientation),
+                    None,
+                    &mut route,
+                )
+                .unwrap()
+                .and_then(crate::decoded::Finished::parked)
+                .expect("the frame parks");
+            let mut gathered = gpu
+                .try_gather_rgb_tiles(&parked.resident, &tiles, &mut route)
+                .unwrap()
+                .expect("the parked RGB is there");
+            let expected = tiles.gather(&whole).unwrap();
+            for (a, b) in gathered.planes().iter().zip(expected.planes()) {
+                for (a, b) in a.data().iter().zip(b.data()) {
+                    assert!(
+                        (a - b).abs() <= b.abs().max(1.) * 1e-6,
+                        "{name}: {a} vs {b}"
+                    );
+                }
+            }
+            let solver = Solver::new(&gpu);
+            let clipping = [Some(clip); 3];
+            let mut sites = Vec::new();
+            RHI.apply_rgb_recorded(
+                &mut gathered,
+                vkraw_core::image::Rect::full(whole.size()),
+                clipping,
+                color.gains,
+                &solver,
+                &mut sites,
+            )
+            .unwrap();
+            assert!(sites.len() > 100, "{name}: {} sites repaired", sites.len());
+            let mut resident = parked.resident;
+            resident.record(sites);
+            let developed = gpu
+                .try_develop_parked_rgb(
+                    &resident,
+                    &gathered,
+                    &color,
+                    Output::Float,
+                    None,
+                    None,
+                    &mut route,
+                )
+                .unwrap()
+                .expect("the parked RGB develops");
+            let mut repaired = whole;
+            let area = vkraw_core::image::Rect::full(repaired.size());
+            RHI.apply_rgb(&mut repaired, area, clipping, color.gains, &solver)
+                .unwrap();
+            color.apply(&mut repaired).unwrap();
+            let Developed::Rgb(rgb) = developed.developed else {
+                unreachable!("host output requested");
+            };
+            for (a, b) in rgb.planes().iter().zip(repaired.planes()) {
+                for (a, b) in a.data().iter().zip(b.data()) {
+                    worst = worst.max((a - b).abs() / b.abs().max(1.));
+                }
+            }
+        }
+        eprintln!("worst relative difference {worst:.2e}");
+        assert!(worst <= 1e-5, "{worst:e}");
+    }
+
     /// A deferred develop asked for a movie's Y'CbCr codes returns what the
     /// same develop's half readback converts to on the host, cropped and
     /// turned, 4:2:2 and 4:4:4.
@@ -1278,7 +1431,7 @@ mod tests {
                 .unwrap()
                 .with_memory_limit(limit)
                 .unwrap();
-            gpu.deferred_lanes(&job, size, false, false)
+            gpu.deferred_lanes(&job, size, false, false, false)
         };
         assert_eq!(lanes(2 * budget), 2);
         assert_eq!(lanes(2 * budget - 1), 1);
@@ -1290,7 +1443,7 @@ mod tests {
                 .unwrap()
                 .with_memory_limit(2 * budget)
                 .unwrap()
-                .deferred_lanes(&job, size, true, false),
+                .deferred_lanes(&job, size, true, false, false),
             1
         );
     }

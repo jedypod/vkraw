@@ -541,3 +541,331 @@ fn sparse_develops_equal_the_full_develop() {
         }
     }
 }
+
+/// Frames whose decoder levels clip in places, in every orientation: what a
+/// develop with RHI repairs, within binary16's range after it.
+fn bright_level_clips(dir: &Path) -> Vec<(std::path::PathBuf, u8)> {
+    [1u8, 3, 6, 8]
+        .into_iter()
+        .map(|exif| {
+            let path = dir.join(format!("bright-level{exif}.mov"));
+            let spec = Spec {
+                width: 512,
+                height: 320,
+                white_level: 30000,
+                ..spec()
+            };
+            write_clip(&path, &spec, 1, (25, 1));
+            set_display_matrix(&path, display_matrix(exif));
+            (path, exif)
+        })
+        .collect()
+}
+
+/// A level of `path` deferred for a develop with `options`, on `gpu`.
+fn deferred_level(
+    path: &Path,
+    options: &DevelopOptions,
+    gpu: &VulkanBackend,
+) -> vkraw_core::raw::DeferredFrame {
+    assert!(develop::defers(options, gpu));
+    let mut route = Route::default();
+    match source::decode_deferred(
+        &FrameSource::clip_frame(path, 0),
+        DecodeRequest::for_options(options),
+        gpu,
+        &mut route,
+    )
+    .unwrap()
+    {
+        Decoded::Deferred(frame) => frame,
+        _ => panic!("a level with RHI defers"),
+    }
+}
+
+/// A decoder level developed with RHI (the default) from parked RGB and
+/// only its highlight tiles equals the level decoded on the host and
+/// developed on the same GPU: bit for bit without the post-filter (the
+/// level decode and the repair are the host's, the colour unfused), within
+/// the transfer's rounding with it; in every orientation, f32 and half,
+/// with the host route's highlight metadata and the parked route's steps.
+#[test]
+fn parked_levels_with_rhi_develop_as_the_host_decode() {
+    use vkraw_core::raw::Level;
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let filtered = DevelopOptions::default();
+    let unfiltered = DevelopOptions {
+        algorithm: filtered.algorithm.unfiltered().unwrap().clone(),
+        ..filtered.clone()
+    };
+    for (path, exif) in bright_level_clips(dir.path()) {
+        for level in [Level::ALL[0], Level::ALL[1]] {
+            for (options, filter) in [(&unfiltered, false), (&filtered, true)] {
+                let options = DevelopOptions {
+                    samples: Samples::Downscaled(level),
+                    ..options.clone()
+                };
+                for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
+                    let what = format!(
+                        "level {} turned {exif} {sample_type:?} filtered {filter}",
+                        level.number()
+                    );
+                    let parked = develop::develop_deferred(
+                        deferred_level(&path, &options, &gpu),
+                        &options,
+                        &gpu,
+                        sample_type.into(),
+                    )
+                    .unwrap();
+                    let source = FrameSource::clip_frame(&path, 0);
+                    let Decoded::Rgb(host) =
+                        source::decode(&source, DecodeRequest::for_options(&options)).unwrap()
+                    else {
+                        panic!("a level is RGB");
+                    };
+                    let mut full = develop::develop_rgb(host, &options, &gpu).unwrap();
+                    if sample_type == ExrSampleType::Half
+                        && let DevelopedPixels::Rgb(rgb) = &full.pixels
+                    {
+                        full.pixels = DevelopedPixels::RgbHalf(
+                            vkraw_core::image::HalfRgbImage::from_rgb(rgb),
+                        );
+                    }
+                    let steps: Vec<_> = parked
+                        .trace
+                        .steps
+                        .iter()
+                        .map(|s| (s.name, s.ran, s.note.clone()))
+                        .collect();
+                    for step in ["decode (sparse)", "highlights", "develop"] {
+                        assert!(parked.trace.step(step).is_some(), "{what}: {steps:?}");
+                    }
+                    assert_eq!(parked.trace.step("develop").unwrap().ran, Ran::Gpu);
+                    let bits = |p: &DevelopedPixels| -> Vec<u32> {
+                        match p {
+                            DevelopedPixels::Rgb(rgb) => rgb
+                                .planes()
+                                .iter()
+                                .flat_map(|p| p.data().iter().map(|v| v.to_bits()))
+                                .collect(),
+                            DevelopedPixels::RgbHalf(half) => half
+                                .planes()
+                                .iter()
+                                .flat_map(|p| p.iter().map(|&v| u32::from(v)))
+                                .collect(),
+                            _ => panic!("RGB output"),
+                        }
+                    };
+                    let (a, b) = (bits(&parked.pixels), bits(&full.pixels));
+                    assert_eq!(a.len(), b.len(), "{what}");
+                    let off = a
+                        .iter()
+                        .zip(&b)
+                        .filter(|&(&a, &b)| match (filter, sample_type) {
+                            (false, _) => a != b,
+                            (true, ExrSampleType::Float) => {
+                                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                                (a - b).abs() > b.abs().max(1.) * 1e-5
+                            }
+                            (true, ExrSampleType::Half) => a.abs_diff(b) > 1,
+                        })
+                        .count();
+                    assert_eq!(off, 0, "{what}: {off} of {} differ", a.len());
+                    // RHI repaired the frame: without it, samples differ.
+                    let off_options = DevelopOptions {
+                        highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
+                        ..options.clone()
+                    };
+                    let unrepaired = develop::develop_deferred(
+                        deferred_level(&path, &off_options, &gpu),
+                        &off_options,
+                        &gpu,
+                        sample_type.into(),
+                    )
+                    .unwrap();
+                    let repaired = bits(&unrepaired.pixels)
+                        .iter()
+                        .zip(&a)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    assert!(repaired > 100, "{what}: RHI changed {repaired} samples");
+                    assert_eq!(parked.crop, full.crop, "{what}");
+                    assert_eq!(parked.warnings, full.warnings, "{what}");
+                    for (key, value) in &full.metadata {
+                        if key == "demosaic" || key == "backend" {
+                            continue;
+                        }
+                        assert_eq!(parked.metadata.get(key), Some(value), "{what} {key}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The tiles gathered from parked RGB are the host decode's, zeros
+/// elsewhere ([`vkraw_core::backend::RgbHotTiles::gather`]), in every
+/// orientation; and once the parked copy is evicted, the gather and the
+/// develop decline.
+#[test]
+fn parked_rgb_gives_the_hosts_tiles_until_it_is_evicted() {
+    use vkraw_core::{backend::RgbHotTiles, color::processing::PixelColor, raw::Level};
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let options = DevelopOptions {
+        samples: Samples::Downscaled(Level::ALL[0]),
+        ..Default::default()
+    };
+    let color = PixelColor::new([1.; 3], vkraw_core::color::matrix::IDENTITY);
+    for (path, exif) in bright_level_clips(dir.path()) {
+        let frame = deferred_level(&path, &options, &gpu);
+        let Decoded::Rgb(host) = source::decode(
+            &FrameSource::clip_frame(&path, 0),
+            DecodeRequest::for_options(&options),
+        )
+        .unwrap() else {
+            panic!("a level is RGB");
+        };
+        let tiles = RgbHotTiles {
+            size: frame.oriented_size(),
+            tile: 32,
+            thresholds: [0.9; 3],
+            grow: 2,
+        };
+        let expected = tiles.gather(&host.rgb).unwrap();
+        let hot = expected
+            .planes()
+            .iter()
+            .flat_map(|p| p.data())
+            .filter(|&&v| v != 0.)
+            .count();
+        assert!(
+            hot > 0 && hot < 3 * frame.oriented_size().pixels(),
+            "{exif}: {hot}"
+        );
+        let mut route = Route::default();
+        let parked = gpu
+            .try_park_rgb(&frame.job, frame.applied_orientation, &mut route)
+            .unwrap()
+            .expect("the level parks");
+        let gathered = gpu
+            .try_gather_rgb_tiles(&parked.resident, &tiles, &mut route)
+            .unwrap()
+            .expect("the parked RGB is there");
+        for (a, b) in gathered.planes().iter().zip(expected.planes()) {
+            let differ = a
+                .data()
+                .iter()
+                .zip(b.data())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(differ, 0, "turned {exif}");
+        }
+        gpu.release_workspace();
+        assert!(
+            gpu.try_gather_rgb_tiles(&parked.resident, &tiles, &mut route)
+                .unwrap()
+                .is_none(),
+            "turned {exif}: gathered after eviction"
+        );
+        assert!(
+            gpu.try_develop_parked_rgb(
+                &parked.resident,
+                &gathered,
+                &color,
+                vkraw_core::backend::Output::Float,
+                None,
+                None,
+                &mut route,
+            )
+            .unwrap()
+            .is_none(),
+            "turned {exif}: developed after eviction"
+        );
+    }
+}
+
+/// A movie exported from decoder levels with RHI through the scheduler,
+/// which wraps the backend for its develops: every frame takes the parked
+/// route (decoded, repaired from its tiles and developed on the GPU) and
+/// is converted to Y'CbCr in the develop.
+#[test]
+fn a_scheduled_export_of_levels_with_rhi_parks_every_frame() {
+    use std::sync::Arc;
+    use vkraw_core::{
+        color::curve::{Curve, CurveTable},
+        prores::{
+            ColorTags, FrameRate,
+            encode::{Profile, Settings, Transform},
+            movie::{self, Movie},
+        },
+        raw::Level,
+        scheduling::{Job, ScheduleOptions},
+    };
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bright.mov");
+    let spec = Spec {
+        width: 512,
+        height: 320,
+        white_level: 30000,
+        ..spec()
+    };
+    write_clip(&path, &spec, 3, (25, 1));
+    let jobs: Vec<_> = (0..3)
+        .map(|i| Job {
+            input: FrameSource::clip_frame(&path, i),
+            output: dir.path().join("unused.exr"),
+        })
+        .collect();
+    let options = DevelopOptions {
+        samples: Samples::Downscaled(Level::ALL[0]),
+        ..Default::default()
+    };
+    let report = movie::run(
+        &Movie {
+            jobs: &jobs,
+            slots: &[0, 1, 2],
+            frames: 3,
+            output: &dir.path().join("levels.mov"),
+            overwrite: true,
+        },
+        &options,
+        &Settings {
+            profile: Profile::Hq,
+            rate: FrameRate::new(25, 1).unwrap(),
+            tags: ColorTags {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+            },
+            pixel_aspect: vkraw_core::image::PixelAspect::Auto,
+        },
+        &Arc::new(Transform {
+            curve: CurveTable::new(Curve::LogC3),
+            cube: None,
+        }),
+        &ScheduleOptions {
+            threads: 4,
+            max_inflight: 2,
+            ..Default::default()
+        },
+        &gpu,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.batch.frames.len(), 3);
+    for frame in &report.batch.frames {
+        let trace = &frame.result.as_ref().unwrap().trace;
+        let steps: Vec<_> = trace
+            .steps
+            .iter()
+            .map(|s| (s.name, s.ran, s.note.clone()))
+            .collect();
+        let parked = trace.step("decode (sparse)");
+        assert!(parked.is_some_and(|s| s.ran == Ran::Gpu), "{steps:?}");
+        assert!(trace.step(develop::VIDEO_STEP).is_some(), "{steps:?}");
+    }
+}

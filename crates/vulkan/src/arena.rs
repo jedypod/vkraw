@@ -77,6 +77,15 @@ pub(crate) enum Stage {
     /// costs the frame a full decode, so reuse never takes it; eviction
     /// still may.
     SparseMosaic,
+    /// A deferred frame's decoded RGB, turned to the output orientation,
+    /// whose host frame holds only some tiles: kept as a sparse mosaic.
+    SparseRgb,
+}
+impl Stage {
+    /// Whether losing the block costs its frame a full decode.
+    fn sparse(self) -> bool {
+        matches!(self, Self::SparseMosaic | Self::SparseRgb)
+    }
 }
 /// The name of a parked block's contents: whose frame, after which stage,
 /// and how many bytes of it.
@@ -299,7 +308,7 @@ impl<A: Allocate> Arena<A> {
                 let block = &self.free[i];
                 block.usage == usage
                     && (bytes..=bytes.saturating_mul(2)).contains(&block.bytes)
-                    && block.tag.is_none_or(|tag| tag.stage != Stage::SparseMosaic)
+                    && block.tag.is_none_or(|tag| !tag.stage.sparse())
             })
             .min_by_key(|&i| (self.free[i].tag.is_some(), self.free[i].bytes));
         let block = match fit {

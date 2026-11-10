@@ -1,17 +1,32 @@
-//! The tiles of a parked mosaic a highlight method reads
-//! ([`vkraw_core::backend::ComputeBackend::try_gather_tiles`]): one
-//! submission marks the tiles holding a sample above its phase's threshold
-//! and reads back the bit mask; the host grows it; a second submission
-//! copies only the grown tiles out. The parked mosaic is claimed for each
-//! and parked again, so the frame's demosaic still claims it.
-use crate::{VulkanBackend, gpu};
+//! The tiles of a parked mosaic, or of a deferred frame's parked RGB, a
+//! highlight method reads
+//! ([`vkraw_core::backend::ComputeBackend::try_gather_tiles`],
+//! [`vkraw_core::backend::ComputeBackend::try_gather_rgb_tiles`]): one
+//! submission marks the tiles holding a sample above its threshold and
+//! reads back the bit mask; the host grows it; a second submission copies
+//! only the grown tiles out. The parked block is claimed for each and
+//! parked again, so the frame's develop still claims it.
+use crate::{VulkanBackend, arena, gpu};
 use anyhow::{Context, Result};
 use std::time::Duration;
 use vkraw_core::{
-    backend::{HotTiles, Resident},
-    image::Plane,
+    backend::{HotTiles, Resident, RgbHotTiles},
+    image::{Linear, Plane, RgbImage, Size},
     trace::Route,
 };
+
+/// A parked block the tile passes read: its tag, its bytes, the frame's
+/// size and tiles, its planes (1 for a mosaic, 3 for RGB) from `offset`
+/// words on, and the thresholds (a mosaic's by 2×2 phase, RGB's by plane).
+struct Source {
+    tag: arena::Tag,
+    bytes: u64,
+    size: Size,
+    tile: usize,
+    planes: u32,
+    offset: u32,
+    thresholds: [f32; 4],
+}
 
 const OWNER: &str = "highlight tiles";
 const WORKGROUP: u32 = 256;
@@ -40,25 +55,6 @@ impl Pipelines {
     }
 }
 
-/// The tiles of a `tiles_x` × `tiles_y` grid whose bit `mask` sets, grown by
-/// `grow` tiles each way, in index order.
-fn grown(mask: &[u32], (tiles_x, tiles_y): (usize, usize), grow: usize) -> Vec<u32> {
-    let set = |t: usize| mask[t / 32] >> (t % 32) & 1 != 0;
-    let mut out = Vec::new();
-    for ty in 0..tiles_y {
-        for tx in 0..tiles_x {
-            let near = (ty.saturating_sub(grow)..=(ty + grow).min(tiles_y - 1)).any(|y| {
-                (tx.saturating_sub(grow)..=(tx + grow).min(tiles_x - 1))
-                    .any(|x| set(y * tiles_x + x))
-            });
-            if near {
-                out.push((ty * tiles_x + tx) as u32);
-            }
-        }
-    }
-    out
-}
-
 impl VulkanBackend {
     /// [`vkraw_core::backend::ComputeBackend::try_gather_tiles`]: None when
     /// the parked mosaic is gone (claimed elsewhere or evicted) or a buffer
@@ -74,16 +70,25 @@ impl VulkanBackend {
         let grid = (width.div_ceil(tile), height.div_ceil(tile));
         let count = grid.0 * grid.1;
         let mask_bytes = (count.div_ceil(32) * 4) as u64;
-        let Some(mask) = self.tiles_pass(resident, tiles, None, mask_bytes, route)? else {
+        let plane = size.pixels() as u64 * 4;
+        let source = Source {
+            tag: crate::resident::tag(resident.frame(), plane, true),
+            bytes: plane,
+            size,
+            tile,
+            planes: 1,
+            offset: 0,
+            thresholds: tiles.thresholds,
+        };
+        let Some(mask) = self.tiles_pass(&source, None, mask_bytes, route)? else {
             return Ok(None);
         };
         let mask: Vec<u32> = bytemuck::cast_slice(&mask).to_vec();
-        let list = grown(&mask, grid, tiles.grow);
+        let list = vkraw_core::backend::grown_tiles(&mask, grid, tiles.grow);
         let mut samples = vec![0f32; size.pixels()];
         if !list.is_empty() {
             let bytes = (list.len() * tile * tile * 4) as u64;
-            let Some(gathered) = self.tiles_pass(resident, tiles, Some(&list), bytes, route)?
-            else {
+            let Some(gathered) = self.tiles_pass(&source, Some(&list), bytes, route)? else {
                 return Ok(None);
             };
             let gathered: &[f32] = bytemuck::cast_slice(&gathered);
@@ -105,27 +110,83 @@ impl VulkanBackend {
         Plane::new(size, samples).map(Some)
     }
 
+    /// [`vkraw_core::backend::ComputeBackend::try_gather_rgb_tiles`]: the
+    /// three planes of each listed tile, the rest zero; None when the
+    /// parked RGB is gone or a buffer exceeds the device's limits.
+    pub(crate) fn gpu_gather_rgb_tiles(
+        &self,
+        resident: &Resident,
+        tiles: &RgbHotTiles,
+        route: &mut Route,
+    ) -> Result<Option<RgbImage<Linear>>> {
+        let size = tiles.size;
+        let (width, height, tile) = (size.width, size.height, tiles.tile);
+        let grid = tiles.grid();
+        let mask_bytes = ((grid.0 * grid.1).div_ceil(32) * 4) as u64;
+        let block = crate::output::oriented_bytes(size);
+        let [r, g, b] = tiles.thresholds;
+        let source = Source {
+            tag: crate::resident::rgb_tag(resident.frame(), block),
+            bytes: block,
+            size,
+            tile,
+            planes: 3,
+            // Past the turn's flags word.
+            offset: 1,
+            thresholds: [r, g, b, f32::INFINITY],
+        };
+        let Some(mask) = self.tiles_pass(&source, None, mask_bytes, route)? else {
+            return Ok(None);
+        };
+        let mask: Vec<u32> = bytemuck::cast_slice(&mask).to_vec();
+        let list = vkraw_core::backend::grown_tiles(&mask, grid, tiles.grow);
+        let mut planes = [0; 3].map(|_| vec![0f32; size.pixels()]);
+        if !list.is_empty() {
+            let area = tile * tile;
+            let bytes = (3 * list.len() * area * 4) as u64;
+            let Some(gathered) = self.tiles_pass(&source, Some(&list), bytes, route)? else {
+                return Ok(None);
+            };
+            let gathered: &[f32] = bytemuck::cast_slice(&gathered);
+            for (c, samples) in planes.iter_mut().enumerate() {
+                let gathered = &gathered[c * list.len() * area..(c + 1) * list.len() * area];
+                for (k, &t) in list.iter().enumerate() {
+                    let (tx, ty) = (t as usize % grid.0, t as usize / grid.0);
+                    let source = &gathered[k * area..(k + 1) * area];
+                    let x0 = tx * tile;
+                    let n = tile.min(width - x0);
+                    for ly in 0..tile.min(height - ty * tile) {
+                        let y = ty * tile + ly;
+                        samples[y * width + x0..y * width + x0 + n]
+                            .copy_from_slice(&source[ly * tile..ly * tile + n]);
+                    }
+                }
+            }
+        }
+        let [r, g, b] = planes.map(|samples| Plane::new(size, samples));
+        RgbImage::from_planes([r?, g?, b?]).map(Some)
+    }
+
     /// One pass over the parked mosaic: with no `list`, the tile mask; with
     /// one, the listed tiles. Returns the `bytes` read back, or None when
     /// the parked mosaic cannot be claimed or a buffer exceeds a limit.
     fn tiles_pass(
         &self,
-        resident: &Resident,
-        tiles: &HotTiles,
+        source: &Source,
         list: Option<&[u32]>,
         bytes: u64,
         route: &mut Route,
     ) -> Result<Option<Vec<u8>>> {
         use wgpu::BufferUsages as U;
-        let size = tiles.size;
-        let plane = size.pixels() as u64 * 4;
+        let size = source.size;
+        let plane = source.bytes;
         let limits = &self.limits;
         let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         let list_bytes = list.map_or(4, |l| (l.len() * 4) as u64);
         if [plane, bytes, list_bytes].iter().any(|&b| b > binding) {
             return Ok(None);
         }
-        let tag = crate::resident::tag(resident.frame(), plane, true);
+        let tag = source.tag;
         let guard = self.lock_state(OWNER);
         let state: &crate::State = &guard;
         let mut frame = crate::profile::Frame::new(self, route.timing, 0);
@@ -154,10 +215,11 @@ impl VulkanBackend {
         );
         let listed = buffer("highlight tiles list", list_bytes, U::STORAGE | U::COPY_DST);
         let readback = buffer("highlight tiles readback", bytes, U::COPY_DST | U::MAP_READ);
-        let items = match list {
-            None => size.pixels(),
-            Some(l) => l.len() * tiles.tile * tiles.tile,
-        };
+        let items = source.planes as usize
+            * match list {
+                None => size.pixels(),
+                Some(l) => l.len() * source.tile * source.tile,
+            };
         let items = u32::try_from(items)?;
         let groups = items.div_ceil(WORKGROUP).max(1);
         let gx = groups.min(limits.max_compute_workgroups_per_dimension);
@@ -165,18 +227,18 @@ impl VulkanBackend {
         let mut words: [u32; 12] = [
             u32::try_from(size.width)?,
             u32::try_from(size.height)?,
-            u32::try_from(tiles.tile)?,
-            u32::try_from(size.width.div_ceil(tiles.tile))?,
+            u32::try_from(source.tile)?,
+            u32::try_from(size.width.div_ceil(source.tile))?,
             u32::try_from(list.map_or(0, <[u32]>::len))?,
             gx * WORKGROUP,
-            0,
-            0,
+            source.planes,
+            source.offset,
             0,
             0,
             0,
             0,
         ];
-        for (w, t) in words[8..].iter_mut().zip(tiles.thresholds) {
+        for (w, t) in words[8..].iter_mut().zip(source.thresholds) {
             *w = t.to_bits();
         }
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -246,23 +308,5 @@ impl VulkanBackend {
         route.gpu = Some(frame.detail());
         route.ran_on_gpu();
         Ok(Some(data))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::grown;
-
-    #[test]
-    fn grown_tiles_cover_the_neighbourhood_and_stay_in_the_grid() {
-        // A 5x4 grid with tiles 6 (1,1) and 19 (4,3) set.
-        let mask = [1u32 << 6 | 1 << 19];
-        assert_eq!(grown(&mask, (5, 4), 0), [6, 19]);
-        let one = grown(&mask, (5, 4), 1);
-        for t in [0, 1, 2, 5, 6, 7, 10, 11, 12, 13, 14, 18, 19] {
-            assert!(one.contains(&t), "{t} in {one:?}");
-        }
-        assert!(!one.contains(&4) && !one.contains(&15));
-        assert_eq!(grown(&[0], (5, 4), 2), Vec::<u32>::new());
     }
 }

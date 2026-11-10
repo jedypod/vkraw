@@ -13,7 +13,7 @@
 use crate::{VulkanBackend, arena::Request, gpu, lateral_ca, output};
 use anyhow::Result;
 use vkraw_core::{
-    backend::{DecodeJob, GpuDeveloped, Output},
+    backend::{DecodeJob, GpuDeveloped, Output, ParkedRgb, Resident},
     color::processing::PixelColor,
     image::{Orientation, Size},
     lateral_ca::Correction,
@@ -179,6 +179,56 @@ impl Develop<'_> {
     }
 }
 
+/// How a deferred decode finishes: developed by the tail, or parked for a
+/// later develop ([`vkraw_core::backend::ComputeBackend::try_park_rgb`]),
+/// turned to the orientation.
+// Built once per frame and moved down the call, never stored.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Finish<'a> {
+    Develop(Develop<'a>),
+    Park(Orientation),
+}
+impl Finish<'_> {
+    /// The bytes the finish takes after the decode, for planes of `size`,
+    /// `plane` bytes each: the tail's ([`Develop::tail_bytes`]) or the
+    /// parked block's ([`park_bytes`]).
+    pub(crate) fn tail_bytes(&self, size: Size, plane: u64, limits: &wgpu::Limits) -> Option<u64> {
+        match self {
+            Self::Develop(develop) => develop.tail_bytes(size, plane, limits),
+            Self::Park(_) => park_bytes(size, limits),
+        }
+    }
+}
+/// What a deferred decode's finish gave.
+pub(crate) enum Finished {
+    Developed(GpuDeveloped),
+    Parked(ParkedRgb),
+}
+impl Finished {
+    pub(crate) fn developed(self) -> Option<GpuDeveloped> {
+        match self {
+            Self::Developed(developed) => Some(developed),
+            Self::Parked(_) => None,
+        }
+    }
+    pub(crate) fn parked(self) -> Option<ParkedRgb> {
+        match self {
+            Self::Parked(parked) => Some(parked),
+            Self::Developed(_) => None,
+        }
+    }
+}
+
+/// The parked block of RGB planes of `size` and its parameters: the
+/// planes turned to the output orientation after one word
+/// ([`output::oriented_bytes`]). None beyond one binding, which the tile
+/// passes read whole.
+pub(crate) fn park_bytes(size: Size, limits: &wgpu::Limits) -> Option<u64> {
+    let block = output::oriented_bytes(size);
+    let binding = u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+    (block <= binding).then_some(block + PARAMETERS)
+}
+
 /// What a decoder's adapter recorded before the tail: which of its buffers
 /// hold the red, green and blue planes, normalized as the host normalizes
 /// them, the bytes it uploaded and the tiles its decode skipped.
@@ -189,14 +239,62 @@ pub(crate) struct Recorded {
 }
 
 impl VulkanBackend {
-    /// One deferred develop under `owner`'s lease of `budget` bytes: the
+    /// One deferred decode under `owner`'s lease of `budget` bytes: the
     /// buffers of `requests` taken through the lease, `record` recording
-    /// the decoder's work into them, then the tail on the planes it names
-    /// (each of `size`, `plane` bytes), in one submission; only the output
-    /// is read back, waited for and copied without the GPU lock. f32
-    /// output is turned to the orientation on the GPU too.
+    /// the decoder's work into them, then `finish` on the planes it names
+    /// (each of `size`, `plane` bytes), in one submission. A develop's tail
+    /// reads back only the output, waited for and copied without the GPU
+    /// lock; f32 output is turned to the orientation on the GPU too. A park
+    /// turns the planes into one block left parked in the arena, nothing
+    /// read back.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_deferred(
+        &self,
+        owner: &'static str,
+        requests: &[Request],
+        budget: u64,
+        (size, plane): (Size, u64),
+        finish: Finish<'_>,
+        record: impl FnOnce(
+            &crate::State,
+            &mut wgpu::CommandEncoder,
+            &[wgpu::Buffer],
+        ) -> Result<Recorded>,
+        route: &mut Route,
+    ) -> Result<Finished> {
+        let develop = match finish {
+            Finish::Develop(develop) => develop,
+            Finish::Park(orientation) => {
+                return self.park_deferred(
+                    owner,
+                    requests,
+                    budget,
+                    (size, plane),
+                    orientation,
+                    record,
+                    route,
+                );
+            }
+        };
+        self.develop_planes(
+            owner,
+            requests,
+            budget,
+            (size, plane),
+            develop,
+            |state, encoder, buffers| {
+                let recorded = record(state, encoder, buffers)?;
+                Ok((recorded.planes.map(|i| buffers[i].clone()), recorded))
+            },
+            route,
+        )
+        .map(Finished::Developed)
+    }
+
+    /// [`Self::run_deferred`]'s develop: `record` records into the
+    /// buffers of `requests` and names the planes the tail develops.
+    #[allow(clippy::too_many_arguments)]
+    fn develop_planes(
         &self,
         owner: &'static str,
         requests: &[Request],
@@ -207,7 +305,7 @@ impl VulkanBackend {
             &crate::State,
             &mut wgpu::CommandEncoder,
             &[wgpu::Buffer],
-        ) -> Result<Recorded>,
+        ) -> Result<([wgpu::Buffer; 3], Recorded)>,
         route: &mut Route,
     ) -> Result<GpuDeveloped> {
         use crate::{Epilogue, Tail};
@@ -253,14 +351,17 @@ impl VulkanBackend {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(owner) });
             self.begin_profiled_encoder(state, &mut encoder);
             let stage = self.profile_stage_started(state, &mut encoder, || owner.into());
-            let Recorded {
+            let (
                 planes,
-                uploaded,
-                skipped_tiles,
-            } = record(state, &mut encoder, &buffers)?;
+                Recorded {
+                    uploaded,
+                    skipped_tiles,
+                    ..
+                },
+            ) = record(state, &mut encoder, &buffers)?;
             self.profile_stage_finished(state, &mut encoder, stage);
             self.profile(state, |frame| frame.uploaded(recording, uploaded));
-            let planes = planes.map(|i| &buffers[i]);
+            let planes = planes.each_ref();
             if let Some((filter, curve)) = develop.post {
                 self.filter_linear(state, &mut encoder, planes, size, plane, filter, curve);
             }
@@ -350,6 +451,255 @@ impl VulkanBackend {
         })
     }
 
+    /// [`Self::run_deferred`]'s park: the decode, then its planes turned to
+    /// `orientation` into one block ([`output::oriented_bytes`]) that the
+    /// lease leaves parked under a new frame's tag, in one submission with
+    /// nothing read back. A block the arena does not park is
+    /// [`vkraw_core::backend::SparseDeclined`].
+    #[allow(clippy::too_many_arguments)]
+    fn park_deferred(
+        &self,
+        owner: &'static str,
+        requests: &[Request],
+        budget: u64,
+        (size, _plane): (Size, u64),
+        orientation: Orientation,
+        record: impl FnOnce(
+            &crate::State,
+            &mut wgpu::CommandEncoder,
+            &[wgpu::Buffer],
+        ) -> Result<Recorded>,
+        route: &mut Route,
+    ) -> Result<Finished> {
+        let guard = self.lock_state(owner);
+        let state: &crate::State = &guard;
+        // Nothing is read back to time the GPU with: lock, uploads and
+        // allocations only.
+        let mut frame = crate::profile::Frame::new(self, false, 0);
+        frame.lock_wait(guard.wait());
+        let lease = self.open_lease(state, owner, budget)?;
+        frame.profile.processed_pixels = size.pixels();
+        {
+            let mut held = state.borrow_mut();
+            held.frame = Some(lease);
+            held.profile = Some(frame);
+        }
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let recorded = (|| -> Result<(wgpu::Buffer, usize)> {
+            let recording = std::time::Instant::now();
+            let buffers: Vec<wgpu::Buffer> = requests
+                .iter()
+                .map(|r| self.workspace_buffer(state, r.label, r.bytes, r.usage))
+                .collect();
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(owner) });
+            let Recorded {
+                planes,
+                uploaded,
+                skipped_tiles,
+            } = record(state, &mut encoder, &buffers)?;
+            self.profile(state, |frame| frame.uploaded(recording, uploaded));
+            let planes = planes.map(|i| &buffers[i]);
+            let block = self.dispatch_orient(state, &mut encoder, planes, size, orientation)?;
+            self.queue.submit([encoder.finish()]);
+            Ok((block, skipped_tiles))
+        })();
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let allocation = pollster::block_on(self.device.pop_error_scope());
+        let recorded = match allocation.or(validation) {
+            Some(error) => Err(anyhow::Error::new(error).context(owner)),
+            None => recorded,
+        };
+        let lease = state.borrow_mut().frame.take();
+        // Invariant: put in place above, before the recording.
+        let frame = state
+            .borrow_mut()
+            .profile
+            .take()
+            .expect("the frame's record is in place");
+        let ((block, skipped_tiles), lease) = match (recorded, lease) {
+            (Ok(recorded), Some(lease)) => (recorded, lease),
+            (recorded, lease) => {
+                let error = recorded
+                    .err()
+                    .unwrap_or_else(|| anyhow::anyhow!("GPU frame lease missing"));
+                if let Some(lease) = lease {
+                    if crate::classify(&error) == crate::Failure::Frame {
+                        self.restore_lease(state, lease, None);
+                    } else {
+                        drop(lease);
+                    }
+                }
+                self.publish(state);
+                return Err(error);
+            }
+        };
+        let name = crate::resident::next_frame();
+        let tag = crate::resident::rgb_tag(name, output::oriented_bytes(size));
+        let counts = lease.counts();
+        let parked = self.restore_lease(state, lease, Some((&block, tag)));
+        self.publish(state);
+        route.gpu = Some(frame.detail());
+        self.finish_profile(state, counts, frame);
+        drop(guard);
+        anyhow::ensure!(parked, vkraw_core::backend::SparseDeclined);
+        Ok(Finished::Parked(ParkedRgb {
+            resident: Resident::sparse(name),
+            skipped_tiles,
+        }))
+    }
+
+    /// [`vkraw_core::backend::ComputeBackend::try_park_rgb`] for each
+    /// decoder this backend decodes to RGB.
+    pub(crate) fn gpu_park_rgb(
+        &self,
+        job: &DecodeJob,
+        orientation: Orientation,
+        route: &mut Route,
+    ) -> Result<Option<ParkedRgb>> {
+        let finish = Finish::Park(orientation);
+        let finished = match job {
+            DecodeJob::Braw {
+                coefficients,
+                scale,
+                params,
+                crop,
+                black,
+                white,
+                ..
+            } => self.decode_braw_deferred(
+                coefficients,
+                params,
+                *crop,
+                *scale,
+                (*black, *white),
+                finish,
+                None,
+                route,
+            ),
+            DecodeJob::ProResRawMosaic { .. } => Ok(None),
+            DecodeJob::ProResRawLevel {
+                packet,
+                scale,
+                table,
+                size,
+                stride,
+            } => {
+                self.decode_prores_raw_level(packet, *scale, table, (*size, *stride), finish, route)
+            }
+        };
+        match finished {
+            Err(error) if error.is::<vkraw_core::backend::SparseDeclined>() => Ok(None),
+            finished => Ok(finished?.and_then(Finished::parked)),
+        }
+    }
+
+    /// [`vkraw_core::backend::ComputeBackend::try_develop_parked_rgb`]:
+    /// the parked block of `resident` claimed and its planes copied out (a
+    /// submission of their own), `image`'s samples at the recorded sites
+    /// scattered into them, then the tail as a deferred develop's, with
+    /// `develop.orientation` the stored one (the planes are turned). The
+    /// block is not parked again: it returns to the arena free. None when
+    /// the copy is stale or gone, or the frame does not fit.
+    pub(crate) fn gpu_develop_parked_rgb(
+        &self,
+        resident: &Resident,
+        image: &vkraw_core::image::RgbImage<vkraw_core::image::Linear>,
+        develop: Develop<'_>,
+        route: &mut Route,
+    ) -> Result<Option<GpuDeveloped>> {
+        use wgpu::BufferUsages as U;
+        const PARKED: &str = "parked RGB develop";
+        anyhow::ensure!(
+            develop.orientation == Orientation::IDENTITY,
+            "parked RGB is turned already"
+        );
+        let size = image.size();
+        let pixels = size.pixels();
+        let plane = pixels as u64 * 4;
+        let block = output::oriented_bytes(size);
+        let (Some(patch), Some(tail)) = (
+            resident.patch(),
+            develop.tail_bytes(size, plane, &self.limits),
+        ) else {
+            return Ok(None);
+        };
+        // Each plane's sites and the bits of the host's samples there.
+        let mut sites: [Vec<u32>; 3] = Default::default();
+        let mut values: [Vec<u32>; 3] = Default::default();
+        for &site in patch {
+            let (c, p) = (site as usize / pixels, site as usize % pixels);
+            let Some(samples) = image.planes().get(c) else {
+                return Ok(None);
+            };
+            sites[c].push(p as u32);
+            values[c].push(samples.data()[p].to_bits());
+        }
+        let patched = patch.len() as u64 * 16;
+        let requests = ["parked red", "parked green", "parked blue"].map(|label| Request {
+            label,
+            bytes: plane,
+            usage: U::STORAGE | U::COPY_SRC | U::COPY_DST,
+        });
+        let Some(budget) = [block, plane * 3, tail, patched, PARAMETERS]
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+        else {
+            return Ok(None);
+        };
+        let tag = crate::resident::rgb_tag(resident.frame(), block);
+        let developed = self.develop_planes(
+            PARKED,
+            &requests,
+            budget,
+            (size, plane),
+            develop,
+            |state, _, buffers| {
+                let claimed = {
+                    let mut held = state.borrow_mut();
+                    let crate::DeviceState { arena, frame, .. } = &mut *held;
+                    // Invariant: the develop opened the frame's lease.
+                    let lease = frame.as_mut().expect("no frame lease is open");
+                    arena.claim(lease, tag, U::STORAGE | U::COPY_SRC)
+                };
+                let Some(parked) = claimed else {
+                    return Err(vkraw_core::backend::SparseDeclined.into());
+                };
+                self.profile(state, |frame| frame.profile.claim_bytes += block as usize);
+                // Before the develop's own submission, as the patches are.
+                let mut copy =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("parked RGB copy"),
+                        });
+                for (c, buffer) in buffers.iter().enumerate() {
+                    copy.copy_buffer_to_buffer(&parked, 4 + c as u64 * plane, buffer, 0, plane);
+                }
+                self.queue.submit([copy.finish()]);
+                for c in 0..3 {
+                    let count = u32::try_from(sites[c].len())?;
+                    self.patch(state, &buffers[c], &sites[c], &values[c], count)?;
+                }
+                let planes = [0, 1, 2].map(|c| buffers[c].clone());
+                Ok((
+                    planes,
+                    Recorded {
+                        planes: [0, 1, 2],
+                        uploaded: patched as usize / 2,
+                        skipped_tiles: 0,
+                    },
+                ))
+            },
+            route,
+        );
+        match developed {
+            Err(error) if error.is::<vkraw_core::backend::SparseDeclined>() => Ok(None),
+            developed => developed.map(Some),
+        }
+    }
+
     /// [`vkraw_core::backend::ComputeBackend::try_develop_deferred`] for
     /// each decoder this backend decodes.
     pub(crate) fn gpu_develop_deferred(
@@ -385,14 +735,16 @@ impl VulkanBackend {
                 table,
                 size,
                 stride,
-            } => self.develop_prores_raw_level(
-                packet,
-                *scale,
-                table,
-                (*size, *stride),
-                develop,
-                route,
-            ),
+            } => self
+                .decode_prores_raw_level(
+                    packet,
+                    *scale,
+                    table,
+                    (*size, *stride),
+                    Finish::Develop(develop),
+                    route,
+                )
+                .map(|finished| finished.and_then(Finished::developed)),
         }
     }
 
