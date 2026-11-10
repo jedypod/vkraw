@@ -3088,3 +3088,16 @@ fn playback_loops_between_the_in_and_out_points_and_only_they_export() {
     }
     assert_eq!(files(&out), 2);
 }
+
+/// A changed session waits for the autosave interval since the last save;
+/// the user's own save never waits, and an unchanged session is left alone.
+#[test]
+fn the_session_is_saved_at_an_interval_or_when_asked() {
+    use crate::app::{SaveNow, save_now};
+    let secs = Duration::from_secs;
+    assert_eq!(save_now(false, false, secs(3600)), SaveNow::No);
+    assert_eq!(save_now(true, false, secs(1)), SaveNow::Wait(secs(29)));
+    assert_eq!(save_now(true, false, secs(30)), SaveNow::Yes);
+    assert_eq!(save_now(true, true, secs(1)), SaveNow::Yes);
+    assert_eq!(save_now(false, true, secs(1)), SaveNow::Yes);
+}

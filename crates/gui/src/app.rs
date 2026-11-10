@@ -63,7 +63,28 @@ const BROWSE_SETTLE: Duration = Duration::from_millis(350);
 const BUSY_REPAINT: Duration = Duration::from_millis(250);
 /// How long after a change a plan counts as pending.
 const PLAN_PENDING: Duration = Duration::from_millis(400);
-const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
+/// A changed session is saved this long after the last save; Ctrl+S and
+/// leaving the application save at once.
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// What the session's save does in this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SaveNow {
+    /// Nothing to save.
+    No,
+    /// A change waits for the interval: look again after this long.
+    Wait(Duration),
+    Yes,
+}
+/// Whether to save a session that `changed` since its last save, which was
+/// `since` ago; `asked` is the user's own request, which never waits.
+pub(crate) fn save_now(changed: bool, asked: bool, since: Duration) -> SaveNow {
+    match (asked, changed) {
+        (true, _) => SaveNow::Yes,
+        (false, false) => SaveNow::No,
+        (false, true) if since >= AUTOSAVE_INTERVAL => SaveNow::Yes,
+        (false, true) => SaveNow::Wait(AUTOSAVE_INTERVAL - since),
+    }
+}
 /// How often quitting checks that in-flight work has finished.
 const QUIT_POLL: Duration = Duration::from_millis(100);
 /// The log keeps at most this many entries, dropping the oldest in blocks.
@@ -240,6 +261,8 @@ pub struct VKrawApp {
     /// autosave.
     saved: Option<SessionVersion>,
     last_save: Instant,
+    /// The user asked for the session to be saved now (Ctrl+S).
+    save_asked: bool,
     saving: Option<std::thread::JoinHandle<()>>,
     confirm_close: bool,
     quitting: bool,
@@ -345,6 +368,7 @@ impl VKrawApp {
             settings_revision: 0,
             saved: None,
             last_save: Instant::now(),
+            save_asked: false,
             saving: None,
             confirm_close: false,
             quitting: false,
@@ -1569,20 +1593,34 @@ impl VKrawApp {
             clip_ranges: self.clip_ranges.clone(),
         }
     }
-    fn autosave(&mut self) {
-        if self.last_save.elapsed() < AUTOSAVE_INTERVAL {
-            return;
-        }
-        if self.saving.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
-        }
-        let version = self.session_version();
-        if self.saved.as_ref() == Some(&version) {
-            return;
-        }
+    /// Save the session when it changed and the interval has passed, or
+    /// when the user asked, as text written on a thread of its own.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        let asked = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
+        self.save_asked |= asked;
         let Some(path) = self.session_path.clone() else {
+            self.save_asked = false;
             return;
         };
+        let version = self.session_version();
+        let changed = self.saved.as_ref() != Some(&version);
+        match save_now(changed, self.save_asked, self.last_save.elapsed()) {
+            SaveNow::No => return,
+            SaveNow::Wait(left) => {
+                // Nothing else may repaint the window by then.
+                ctx.request_repaint_after(left);
+                return;
+            }
+            SaveNow::Yes => {}
+        }
+        if self.saving.as_ref().is_some_and(|t| !t.is_finished()) {
+            ctx.request_repaint_after(BUSY_REPAINT);
+            return;
+        }
+        if self.save_asked {
+            self.info(Level::Info, "Session saved");
+        }
+        self.save_asked = false;
         // A failure is reported once per change, not on every attempt.
         self.saved = Some(version);
         self.last_save = Instant::now();
@@ -1593,8 +1631,8 @@ impl VKrawApp {
                 return;
             }
         };
-        // Writing a long queue as text takes about a second: not here, in
-        // the middle of a frame.
+        // The text is written out on the thread too: not here, in the
+        // middle of a frame.
         self.saving = Some(std::thread::spawn(move || {
             let saved = snapshot
                 .text()
@@ -1943,7 +1981,7 @@ impl eframe::App for VKrawApp {
             }
         }
         self.close_requests(ctx);
-        self.autosave();
+        self.autosave(ctx);
         if self.scanning()
             || self.coordinator.export_active().is_some()
             || self
@@ -2080,6 +2118,21 @@ impl VKrawApp {
                 ui.close();
             }
             ui.separator();
+            let save = egui::Button::new("Save session")
+                .shortcut_text(ctx.format_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::S,
+                )));
+            if ui
+                .add_enabled(self.session_path.is_some(), save)
+                .on_hover_text(
+                    "Save the session now. It is also saved 30 seconds after a change and when the application closes.",
+                )
+                .clicked()
+            {
+                self.save_asked = true;
+                ui.close();
+            }
             if ui.button("Save session as…").clicked() {
                 self.dialogs.open(
                     ctx,

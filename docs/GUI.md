@@ -554,9 +554,10 @@ holds only settings, with no files; display preferences are not part of it.
 file, so a session can be loaded as a preset too. The session (queue,
 folders, statuses, tree expansion, settings, output folder, viewer
 preferences and geometry, the exposures chosen for individual clips and their in and out points) is
-the project file. It is saved automatically and atomically to the platform
-data folder (`session.vkraw`; About shows the path), and *Save session as…*
-writes one anywhere. `vkraw-gui project.vkraw` opens a project, as does
+the project file. It is saved atomically to the platform data folder
+(`session.vkraw`; About shows the path): 30 seconds after a change, at once
+with **Ctrl+S** (Cmd+S on macOS) or *Save session* in the menu, and when the
+application closes. *Save session as…* writes one anywhere. `vkraw-gui project.vkraw` opens a project, as does
 dropping it on the window, so the extension can be associated with vkraw-gui.
 The queue is stored as one entry for each still, each clip (with its queued
 frames as ranges, `clip-frames = "0-402"`) and each run of numbered files
