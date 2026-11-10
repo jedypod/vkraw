@@ -125,8 +125,33 @@ pub struct RgbPostFilter {
 impl RgbPostFilter {
     /// Filter linear `rgb`: encode it to the transfer, filter, decode.
     pub fn apply(&self, rgb: RgbImage<crate::image::Linear>) -> RgbImage<crate::image::Linear> {
+        self.apply_between(rgb, &|| Ok(()))
+            .expect("nothing stops the filter")
+    }
+    /// [`Self::apply`], calling `between` before the encode, each channel's
+    /// filter and the decode, and stopping with its error: on a large frame
+    /// the whole takes long enough to keep a cancelled develop's successor
+    /// waiting.
+    pub fn apply_between(
+        &self,
+        rgb: RgbImage<crate::image::Linear>,
+        between: &dyn Fn() -> Result<()>,
+    ) -> Result<RgbImage<crate::image::Linear>> {
+        between()?;
         let encoded = crate::transfer::encode_rgb(rgb, self.transfer);
-        crate::transfer::decode_rgb(self.filter.apply_rgb(encoded), self.transfer)
+        let taps = self.filter.taps();
+        let mut planes = Vec::with_capacity(3);
+        for plane in encoded.planes() {
+            between()?;
+            planes.push(PostFilter::apply_taps(&taps, plane));
+        }
+        drop(encoded);
+        between()?;
+        let [red, green, blue]: [Plane; 3] = planes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("an RGB image has three planes"))?;
+        let filtered = RgbImage::from_planes([red, green, blue])?;
+        Ok(crate::transfer::decode_rgb(filtered, self.transfer))
     }
 }
 impl std::fmt::Debug for RgbPostFilter {

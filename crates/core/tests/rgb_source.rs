@@ -321,3 +321,34 @@ fn a_cancelled_develop_of_an_rgb_source_stops_at_a_checkpoint() {
         .expect("a cancelled develop fails");
     assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
 }
+
+/// The post-filter of an RGB source asks before its encode, each channel
+/// and its decode whether to go on, and stops with the answer's error;
+/// left to finish, it filters as `apply` does.
+#[test]
+fn the_rgb_post_filter_stops_between_its_steps() {
+    use std::cell::Cell;
+    let post = DevelopOptions::default()
+        .rgb_post_filter()
+        .expect("on by default");
+    let source = frame().rgb;
+    let asked = Cell::new(0);
+    let whole = post
+        .apply_between(source.clone(), &|| {
+            asked.set(asked.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(asked.get(), 5);
+    assert_eq!(whole.get(3, 2), post.apply(source.clone()).get(3, 2));
+    for stop_at in 1..=5 {
+        asked.set(0);
+        let stopped = post.apply_between(source.clone(), &|| {
+            asked.set(asked.get() + 1);
+            anyhow::ensure!(asked.get() < stop_at, "stopped");
+            Ok(())
+        });
+        assert!(stopped.is_err());
+        assert_eq!(asked.get(), stop_at, "nothing ran after the stop");
+    }
+}

@@ -1574,7 +1574,7 @@ pub(crate) fn develop_rgb_prepared(
     backend.checkpoint()?;
     if let Some(post) = options.rgb_post_filter() {
         let start = Instant::now();
-        frame.rgb = post.apply(frame.rgb);
+        frame.rgb = post.apply_between(frame.rgb, &|| backend.checkpoint())?;
         frame.trace.cpu("post-filter", start.elapsed());
         backend.checkpoint()?;
     }
