@@ -602,9 +602,13 @@ the sequence's folder. Existing movies are kept unless `-O` is given.
   load it; the viewer then shows the LUT instead of the tonescale.
 
 Frames develop in parallel as for EXR and are appended to the movie as they
-finish; nothing but the movie's sample table is held in memory. Numbering gaps
-and frames that fail are written black so the movie keeps the sequence's
-timing; failures are still reported and make the run fail.
+finish; nothing but the movie's sample table is held in memory. On the GPU
+backend the conversion to the movie's Y'CbCr (curve, LUT, matrix, chroma
+pairing) runs as part of each frame's develop and only the codes are read back,
+a third less than half RGB for 4:2:2; a frame the GPU does not take is
+converted on the CPU, and either way a code is within one of the other route's.
+Numbering gaps and frames that fail are written black so the movie keeps the
+sequence's timing; failures are still reported and make the run fail.
 
 ## Bayer export and EXR settings
 

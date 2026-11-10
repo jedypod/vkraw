@@ -434,7 +434,8 @@ Design choices on the GPU side:
   table of the curve and the normalization (`levels.wgsl`), so its samples
   are the host's bit for bit. `read_rgb`'s tail follows: the lateral CA warp with
   the known solve, the colour epilogue unfused, the orientation and binary16
-  rounding. One submission; only the output is read back. The host
+  rounding (or, for a movie frame, the video epilogue: see *Writing a ProRes
+  movie*). One submission; only the output is read back. The host
   normalizes Blackmagic RAW with an f32 division that GPUs do not round
   correctly, so that output equals the host develop within a few f32 ulps
   (half output within one binary16 step); ProRes RAW levels equal it bit
@@ -903,6 +904,21 @@ flowchart TB
   the end lists them in frame order wherever they landed. Only offsets and
   sizes stay in memory. Gaps and failed frames get black packets before the
   table is written, and the movie is published atomically like an EXR.
+- **Y'CbCr on the device.** A movie asks each develop for
+  `Output::Video`, carrying the movie's `prores::encode::VideoTarget` (curve
+  table, cube, matrix rows, limits, bits, 4:2:2 or 4:4:4) and the frame's
+  output crop. The Vulkan backend ends both of its output routes, the fused
+  demosaic and the deferred develop, in the video epilogue
+  (`crates/vulkan/src/video.rs`): one kernel colours each sample as the half
+  pack does, rounds it to binary16 as `exr`'s f16 does, then applies the curve
+  and LUT (WGSL shared with the viewer through `color::CURVE_LUT_WGSL`), the
+  matrix and the pair average with every product and sum rounded as on the
+  host. Only the cropped codes are read back (`Developed::Video`), and the
+  encoder codes them as they are. Everything else (the CPU backend, tiled
+  develops, codes beyond a binding) returns RGB, which `encode::convert`
+  converts on the encoder lane. The two routes agree to within one code, so
+  one movie may mix them. A trace step (`develop::VIDEO_STEP`) records the
+  frames the backend converted.
 - **Memory.** Planning reserves the YCbCr planes and packet per pixel
   (`codec_bytes_per_pixel`) on top of the developed frame.
 
