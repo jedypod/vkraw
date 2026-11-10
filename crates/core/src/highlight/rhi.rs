@@ -336,7 +336,32 @@ impl HighlightReconstruction for Rhi {
         gains: [f32; 3],
         solver: &super::Solver<'_>,
     ) -> Result<Option<Vec<(String, String)>>> {
-        restore_rgb(image, area, clipping, gains, solver, self.settings)?;
+        restore_rgb(image, area, clipping, gains, solver, self.settings, None)?;
+        Ok(Some(Vec::new()))
+    }
+    /// Its tiles are [`TILE`] square and grow by one, and its reads reach at
+    /// most [`DOME_REACH`] pixels beyond them: two tiles cover both.
+    fn sparse_rgb_fraction(&self) -> Option<f32> {
+        Some(self.settings.threshold.min(HEADROOM))
+    }
+    fn apply_rgb_recorded(
+        &self,
+        image: &mut RgbImage<Linear>,
+        area: image::Rect,
+        clipping: [Option<f32>; 3],
+        gains: [f32; 3],
+        solver: &super::Solver<'_>,
+        sites: &mut Vec<usize>,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        restore_rgb(
+            image,
+            area,
+            clipping,
+            gains,
+            solver,
+            self.settings,
+            Some(sites),
+        )?;
         Ok(Some(Vec::new()))
     }
     fn measures_scratch(&self) -> bool {
@@ -1198,7 +1223,8 @@ fn rgb_clipped(image: &RgbImage<Linear>, area: image::Rect, thresholds: [f32; 3]
 /// Repair a source stored as RGB in place: the CFA model on the pixel grid
 /// ([`View::rgb_field`]), every pixel a site of every colour. `clipping` is
 /// each channel's measured clip; a channel without one is not repaired, and
-/// neutralizing needs all three (the clip colour).
+/// neutralizing needs all three (the clip colour). Each sample written is
+/// added to `sites`, when given, as `color * pixels + index`.
 fn restore_rgb(
     image: &mut RgbImage<Linear>,
     area: image::Rect,
@@ -1206,7 +1232,9 @@ fn restore_rgb(
     gains: [f32; 3],
     solver: &super::Solver<'_>,
     settings: Settings,
+    mut sites: Option<&mut Vec<usize>>,
 ) -> Result<()> {
+    let pixels = image.size().pixels();
     settings.validate()?;
     ensure!(
         clipping.iter().flatten().all(|v| v.is_finite() && *v > 0.),
@@ -1278,6 +1306,9 @@ fn restore_rgb(
                 settings.prevent_descent,
             )?;
             let plane = image.planes[f.color].data_mut();
+            if let Some(sites) = sites.as_deref_mut() {
+                sites.extend(repaired.iter().map(|&(p, ..)| f.color * pixels + p));
+            }
             for &(p, v, blend) in &repaired {
                 plane[p] = v;
                 if tint.is_some() {
@@ -1302,6 +1333,7 @@ fn restore_rgb(
             settled.par_iter().all(|(_, _, v)| v.is_finite()),
             "nonfinite rhi neutralized sample"
         );
+        // Each settled sample was repaired, so is recorded already.
         for (c, p, v) in settled {
             image.planes[c].data_mut()[p] = v;
         }
@@ -2156,6 +2188,123 @@ mod tests {
             assert!((g - t).abs() <= 1e-4 * t, "{i}: {g} vs {t}");
         }
         assert!(after[1].data().iter().any(|&g| g > 1.05));
+    }
+
+    /// Clipped blobs of different sizes and colours over a textured ground,
+    /// clipped at 1 in every channel.
+    fn rgb_blobs(size: Size) -> RgbImage<Linear> {
+        let blobs = [
+            (40., 30., 6., [1.4, 1.2, 0.9]),
+            (150., 60., 11., [1.1, 1.6, 1.3]),
+            (230., 170., 4., [2., 1.5, 1.2]),
+            (95., 150., 16., [1.3, 1.3, 1.3]),
+            (286., 20., 5., [0.9, 1.4, 1.1]),
+        ];
+        let planes = [0, 1, 2].map(|c| {
+            Plane::from_fn(size, |x, y| {
+                let (fx, fy) = (x as f32, y as f32);
+                let ground = 0.2
+                    + 0.1 * (fx * 0.21 + c as f32).sin() * (fy * 0.17).cos()
+                    + ((x * 7919 + y * 104_729 + c * 31) % 89) as f32 * 2e-4;
+                let lift: f32 = blobs
+                    .iter()
+                    .map(|&(bx, by, r, peak)| {
+                        let d2 = (fx - bx).powi(2) + (fy - by).powi(2);
+                        peak[c] * (-d2 / (2. * r * r)).exp()
+                    })
+                    .sum();
+                (ground + lift).min(1.)
+            })
+        });
+        RgbImage::from_planes(planes).unwrap()
+    }
+
+    /// RGB RHI reads only the 32-pixel tiles holding samples above its
+    /// thresholds, grown by two: on a frame holding only those tiles
+    /// (zeros elsewhere), as a parked frame's gather brings back, it writes
+    /// what it writes on the whole frame, and records every sample it
+    /// writes. By default, neutralizing with descent prevented, and with the
+    /// dome extrapolation (the widest reach); the active area at the origin
+    /// or inset off the tile grid.
+    #[test]
+    fn rgb_repair_of_the_gathered_tiles_equals_the_whole_frame_repair() {
+        let size = Size::new(301, 223).unwrap();
+        let image = rgb_blobs(size);
+        let inset = image::Rect {
+            x: 13,
+            y: 9,
+            width: 280,
+            height: 205,
+        };
+        let neutral = Rhi {
+            settings: Settings {
+                neutralize: 0.6,
+                prevent_descent: true,
+                ..Settings::DEFAULT
+            },
+        };
+        let dome = Rhi {
+            settings: Settings {
+                dome_peak: 1.,
+                ..Settings::DEFAULT
+            },
+        };
+        for (method, area) in [
+            (&RHI, image::Rect::full(size)),
+            (&RHI, inset),
+            (&neutral, image::Rect::full(size)),
+            (&dome, inset),
+        ] {
+            let clipping = [Some(1.); 3];
+            let gains = [1.9, 1., 1.4];
+            let solver = crate::highlight::Solver::new(&CpuBackend);
+            let fraction = method.sparse_rgb_fraction().unwrap();
+            let tiles = crate::backend::RgbHotTiles {
+                size,
+                tile: 32,
+                thresholds: [fraction * 0.999; 3],
+                grow: 2,
+            };
+            let mut whole = image.clone();
+            method
+                .apply_rgb(&mut whole, area, clipping, gains, &solver)
+                .unwrap();
+            let mut sparse = tiles.gather(&image).unwrap();
+            let gathered = sparse.clone();
+            let mut sites = Vec::new();
+            method
+                .apply_rgb_recorded(&mut sparse, area, clipping, gains, &solver, &mut sites)
+                .unwrap();
+            let pixels = size.pixels();
+            let value = |image: &RgbImage<Linear>, site: usize| {
+                image.planes()[site / pixels].data()[site % pixels]
+            };
+            let mut changed = 0;
+            for site in 0..3 * pixels {
+                let (before, after) = (value(&image, site), value(&whole, site));
+                if before.to_bits() != after.to_bits() {
+                    changed += 1;
+                    // Inside the gathered tiles, so the sparse frame had it.
+                    assert_eq!(value(&gathered, site).to_bits(), before.to_bits());
+                }
+            }
+            assert!(changed > 100, "{changed} samples repaired");
+            let recorded: std::collections::BTreeSet<usize> = sites.iter().copied().collect();
+            for site in 0..3 * pixels {
+                let (whole, sparse) = (value(&whole, site), value(&sparse, site));
+                if recorded.contains(&site) {
+                    assert_eq!(sparse.to_bits(), whole.to_bits(), "site {site}");
+                } else {
+                    // Unwritten: the whole frame's sample is the original.
+                    assert_eq!(
+                        whole.to_bits(),
+                        value(&image, site).to_bits(),
+                        "site {site}"
+                    );
+                    assert_eq!(sparse.to_bits(), value(&gathered, site).to_bits());
+                }
+            }
+        }
     }
 
     #[test]

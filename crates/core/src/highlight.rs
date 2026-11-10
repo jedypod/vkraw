@@ -189,6 +189,28 @@ pub trait HighlightReconstruction: Send + Sync {
     ) -> Result<Option<Vec<(String, String)>>> {
         Ok(None)
     }
+    /// The fraction of a channel's clip level from which [`Self::apply_rgb`]
+    /// treats a sample as clipped, when the stage reads only the 32-pixel
+    /// tiles holding such samples, grown by two tiles each way, and so can
+    /// run on a frame holding only those tiles
+    /// ([`Self::apply_rgb_recorded`]); None otherwise.
+    fn sparse_rgb_fraction(&self) -> Option<f32> {
+        None
+    }
+    /// [`Self::apply_rgb`], adding to `sites` every sample it writes, as
+    /// `channel * pixels + index`, for a method with a
+    /// [`Self::sparse_rgb_fraction`].
+    fn apply_rgb_recorded(
+        &self,
+        _image: &mut RgbImage<Linear>,
+        _area: Rect,
+        _clipping: [Option<f32>; 3],
+        _gains: [f32; 3],
+        _solver: &Solver<'_>,
+        _sites: &mut Vec<usize>,
+    ) -> Result<Option<Vec<(String, String)>>> {
+        anyhow::bail!("highlight method {} records no RGB sites", self.name())
+    }
     /// True when admission should measure [`Self::scratch_bytes`] from the
     /// decoded CFA instead of reserving `scratch_bytes_per_pixel` up front.
     fn measures_scratch(&self) -> bool {

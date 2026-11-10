@@ -359,6 +359,85 @@ pub struct HotTiles {
     pub grow: usize,
 }
 
+/// The tiles of a `tiles_x` × `tiles_y` grid whose bit `mask` sets (bit `t`
+/// of word `t / 32` for tile `t`, row by row), grown by `grow` tiles each
+/// way, in index order: [`HotTiles`] and [`RgbHotTiles`] after the marking.
+pub fn grown_tiles(mask: &[u32], (tiles_x, tiles_y): (usize, usize), grow: usize) -> Vec<u32> {
+    let set = |t: usize| mask[t / 32] >> (t % 32) & 1 != 0;
+    let mut out = Vec::new();
+    for ty in 0..tiles_y {
+        for tx in 0..tiles_x {
+            let near = (ty.saturating_sub(grow)..=(ty + grow).min(tiles_y - 1)).any(|y| {
+                (tx.saturating_sub(grow)..=(tx + grow).min(tiles_x - 1))
+                    .any(|x| set(y * tiles_x + x))
+            });
+            if near {
+                out.push((ty * tiles_x + tx) as u32);
+            }
+        }
+    }
+    out
+}
+
+/// The tiles of RGB planes of `size` (output orientation) that a highlight
+/// method reads: the `tile`-square
+/// tiles holding a sample of any plane above that plane's threshold, grown
+/// by `grow` tiles each way. A tile is read in all three planes.
+#[derive(Clone, Copy, Debug)]
+pub struct RgbHotTiles {
+    pub size: Size,
+    pub tile: usize,
+    pub thresholds: [f32; 3],
+    pub grow: usize,
+}
+impl RgbHotTiles {
+    /// The tile grid, columns by rows.
+    pub fn grid(&self) -> (usize, usize) {
+        (
+            self.size.width.div_ceil(self.tile),
+            self.size.height.div_ceil(self.tile),
+        )
+    }
+    /// The bit mask of the tiles holding a sample above its plane's
+    /// threshold, before growing ([`grown_tiles`]).
+    pub fn mask(&self, image: &RgbImage<Linear>) -> Vec<u32> {
+        let (tiles_x, tiles_y) = self.grid();
+        let mut mask = vec![0u32; (tiles_x * tiles_y).div_ceil(32)];
+        let width = self.size.width;
+        for (plane, threshold) in image.planes().iter().zip(self.thresholds) {
+            for (p, &v) in plane.data().iter().enumerate() {
+                if v > threshold {
+                    let t = (p / width / self.tile) * tiles_x + p % width / self.tile;
+                    mask[t / 32] |= 1 << (t % 32);
+                }
+            }
+        }
+        mask
+    }
+    /// `image` with every sample outside the grown tiles zero: what a
+    /// backend's gather returns, as the host computes it.
+    pub fn gather(&self, image: &RgbImage<Linear>) -> Result<RgbImage<Linear>> {
+        anyhow::ensure!(image.size() == self.size, "hot tiles of another size");
+        let grid = self.grid();
+        let list = grown_tiles(&self.mask(image), grid, self.grow);
+        let (width, height, tile) = (self.size.width, self.size.height, self.tile);
+        let planes = image.planes().each_ref().map(|plane| {
+            let mut samples = vec![0f32; self.size.pixels()];
+            for &t in &list {
+                let (x0, y0) = (t as usize % grid.0 * tile, t as usize / grid.0 * tile);
+                let n = tile.min(width - x0);
+                for y in y0..(y0 + tile).min(height) {
+                    let row = y * width + x0..y * width + x0 + n;
+                    samples[row.clone()].copy_from_slice(&plane.data()[row]);
+                }
+            }
+            Plane::new(self.size, samples)
+        });
+        let [r, g, b] = planes;
+        RgbImage::from_planes([r?, g?, b?])
+    }
+}
+
 /// A mosaic decoded by [`ComputeBackend::try_decode_mosaic`].
 pub struct DecodedMosaic {
     /// The normalized mosaic in its orientation, as the host decode
@@ -906,5 +985,23 @@ impl ComputeBackend for CpuBackend {
         let out = algorithm.run_cpu(input)?;
         out.ensure_finite()?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod grown_tiles_tests {
+    use super::grown_tiles as grown;
+
+    #[test]
+    fn grown_tiles_cover_the_neighbourhood_and_stay_in_the_grid() {
+        // A 5x4 grid with tiles 6 (1,1) and 19 (4,3) set.
+        let mask = [1u32 << 6 | 1 << 19];
+        assert_eq!(grown(&mask, (5, 4), 0), [6, 19]);
+        let one = grown(&mask, (5, 4), 1);
+        for t in [0, 1, 2, 5, 6, 7, 10, 11, 12, 13, 14, 18, 19] {
+            assert!(one.contains(&t), "{t} in {one:?}");
+        }
+        assert!(!one.contains(&4) && !one.contains(&15));
+        assert_eq!(grown(&[0], (5, 4), 2), Vec::<u32>::new());
     }
 }
