@@ -214,6 +214,15 @@ fn step_at_cursor(ui: &Ui, text: &mut String, id: egui::Id, steps: i32) -> bool 
 /// Add a slider with a thin handle drawn light, so it stands out on the
 /// rail.
 pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>) -> egui::Response {
+    styled_slider(ui, slider, true)
+}
+/// [`slider`] without its handle, for a caller that draws its own over
+/// [`handle_span`]. The handle's place still shows the rail's colour, so a
+/// replacement must cover a [`slider`]'s handle.
+pub fn slider_without_handle(ui: &mut Ui, slider: egui::Slider<'_>) -> egui::Response {
+    styled_slider(ui, slider, false)
+}
+fn styled_slider(ui: &mut Ui, slider: egui::Slider<'_>, handle: bool) -> egui::Response {
     ui.scope(|ui| {
         let visuals = ui.visuals_mut();
         let strong = visuals.strong_text_color();
@@ -227,14 +236,28 @@ pub fn slider(ui: &mut Ui, slider: egui::Slider<'_>) -> egui::Response {
             &mut widgets.hovered,
             &mut widgets.active,
         ] {
-            let lift = HANDLE_LIFT + if state.expansion > 0. { 0.15 } else { 0. };
-            state.fg_stroke = egui::Stroke::new(2_f32, state.bg_fill.lerp_to_gamma(strong, lift));
+            state.fg_stroke = if handle {
+                let lift = HANDLE_LIFT + if state.expansion > 0. { 0.15 } else { 0. };
+                egui::Stroke::new(2_f32, state.bg_fill.lerp_to_gamma(strong, lift))
+            } else {
+                egui::Stroke::NONE
+            };
+        }
+        if !handle {
+            widgets.hovered.bg_fill = egui::Color32::TRANSPARENT;
+            widgets.active.bg_fill = egui::Color32::TRANSPARENT;
         }
         ui.add(slider.handle_shape(egui::style::HandleShape::Rect {
             aspect_ratio: HANDLE_ASPECT,
         }))
     })
     .inner
+}
+/// The x range a slider in `rect` places its handle's centre over, from
+/// the minimum to the maximum value, as egui lays it out.
+pub fn handle_span(rect: egui::Rect) -> egui::Rangef {
+    // egui's handle radius is the slider's height / 2.5.
+    rect.x_range().shrink(rect.height() / 2.5 * HANDLE_ASPECT)
 }
 
 #[cfg(test)]

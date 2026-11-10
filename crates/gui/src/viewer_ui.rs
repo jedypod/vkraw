@@ -144,6 +144,19 @@ pub struct ViewerShared {
     pub meter: Option<Meter>,
     /// Playback reached a missing frame of a still sequence: show black.
     pub blank: bool,
+    /// The viewed clip's in and out points as member indices of
+    /// `sequence`, set by the main window; None is the clip's own end.
+    pub in_out: [Option<usize>; 2],
+    /// I, O, Alt+I, Alt+O or a Ctrl+click on the time bar, for the main
+    /// window.
+    pub mark: Option<Mark>,
+}
+/// A change to the viewed clip's in or out point: the frame number marked,
+/// or None to clear the point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    In(Option<u64>),
+    Out(Option<u64>),
 }
 /// A playback command from the keys or the time bar, for the main window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,11 +262,26 @@ impl ViewerShared {
             playing: None,
             meter: None,
             blank: false,
+            in_out: [None; 2],
+            mark: None,
         };
         // Docked, the viewer is always shown.
         shared.state.open = true;
         shared.sync_display_text();
         shared
+    }
+    /// The member of `sequence` the time bar shows, with its index: the
+    /// frame asked for, else the frame viewed.
+    fn current_member(&self) -> Option<(usize, &vkraw_app::sequence::Member<FrameId>)> {
+        let current = self
+            .requested_frame
+            .or_else(|| self.state.target().map(|t| t.frame));
+        self.sequence
+            .as_ref()?
+            .members
+            .iter()
+            .enumerate()
+            .find(|(_, m)| Some(m.id) == current)
     }
     fn showing_snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref().filter(|snapshot| snapshot.showing)
@@ -596,15 +624,13 @@ fn consume_presses(i: &mut egui::InputState, modifiers: egui::Modifiers, key: eg
     count
 }
 fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
-    let Some(sequence) = &s.sequence else {
+    let Some(sequence) = s.sequence.clone() else {
         return;
     };
-    let current = s
-        .requested_frame
-        .or_else(|| s.state.target().map(|t| t.frame));
-    let Some(mut index) = sequence.members.iter().position(|m| Some(m.id) == current) else {
+    let Some((mut index, _)) = s.current_member() else {
         return;
     };
+    let members = &sequence.members;
     ui.horizontal(|ui| {
         for (label, hover, command) in [
             (
@@ -627,17 +653,26 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
                 s.transport = Some(command);
             }
         }
-        let member = &sequence.members[index];
+        let member = &members[index];
         ui.label(format!(
             "Frame {:0width$} · {} / {}",
             member.number,
             index + 1,
-            sequence.members.len(),
+            members.len(),
             width = member.padding
         ));
-        let first = &sequence.members[0];
-        let last = &sequence.members[sequence.members.len() - 1];
+        let first = &members[0];
+        let last = &members[members.len() - 1];
         ui.label(format!("Range {}–{}", first.number, last.number));
+        if s.in_out != [None; 2] {
+            let [start, end] = s.in_out;
+            let (start, end) = (start.unwrap_or(0), end.unwrap_or(members.len() - 1));
+            ui.colored_label(
+                IN_OUT,
+                format!("In {} · Out {}", members[start].number, members[end].number),
+            )
+            .on_hover_text("Playback loops between the in and out points and only these frames export. Alt+I and Alt+O clear them.");
+        }
         // On the time bar's row, so starting and stopping playback does not
         // add a status line and move the image.
         if let Some(meter) = s.meter {
@@ -656,16 +691,39 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
     let track_width = (ui.available_width() - label_width - ui.spacing().item_spacing.x).max(40.);
     ui.spacing_mut().slider_width = track_width;
     let original_index = index;
-    let slider = egui::Slider::new(&mut index, 0..=sequence.members.len() - 1)
+    let slider = egui::Slider::new(&mut index, 0..=members.len() - 1)
         .show_value(false)
         .step_by(1.)
         .text("Sequence frame")
-        .custom_formatter(|v, _| sequence.members[v.round() as usize].number.to_string());
+        .custom_formatter(|v, _| members[v.round() as usize].number.to_string());
     // The slider visits only existing frames, including across gaps.
-    let response = crate::numeric::slider(ui, slider
-).on_hover_text(
-        "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. J, K and L play backwards, pause and play.",
+    let response = crate::numeric::slider_without_handle(ui, slider).on_hover_text(
+        "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. J, K and L play backwards, pause and play.\n\
+I and O mark the in and out points at the frame shown; Ctrl+click left of the playhead marks the in point there, right of it the out point. Alt+I and Alt+O clear them.",
     );
+    // The response also covers the label; the track is the slider's width.
+    let track =
+        egui::Rect::from_min_size(response.rect.min, vec2(track_width, response.rect.height()));
+    let span = crate::numeric::handle_span(track);
+    let x_of = |i: usize| egui::lerp(span, i as f32 / (members.len() - 1).max(1) as f32);
+    // A Ctrl+click marks the frame under the pointer instead of moving there.
+    let marking = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+    if marking {
+        index = original_index;
+        if response.drag_started()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let at = ((pointer.x - span.min) / span.span().max(1.) * (members.len() - 1) as f32)
+                .round()
+                .clamp(0., (members.len() - 1) as f32) as usize;
+            let number = Some(members[at].number);
+            s.mark = match at.cmp(&original_index) {
+                std::cmp::Ordering::Less => Some(Mark::In(number)),
+                std::cmp::Ordering::Greater => Some(Mark::Out(number)),
+                std::cmp::Ordering::Equal => None,
+            };
+        }
+    }
     let jump = if response.has_focus() {
         ui.input(|i| {
             if i.modifiers.matches_exact(egui::Modifiers::SHIFT) {
@@ -679,13 +737,56 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
         0
     };
     if jump != 0 {
-        index = (original_index as i64 + i64::from(jump))
-            .clamp(0, sequence.members.len() as i64 - 1) as usize;
+        index =
+            (original_index as i64 + i64::from(jump)).clamp(0, members.len() as i64 - 1) as usize;
     }
-    s.time_bar_drag = response.dragged();
-    if response.changed() || jump != 0 {
-        s.requested_frame = Some(sequence.members[index].id);
+    s.time_bar_drag = response.dragged() && !marking;
+    if (response.changed() || jump != 0) && index != original_index {
+        s.requested_frame = Some(members[index].id);
     }
+    paint_time_bar(ui, track, x_of, index, s.in_out, members.len());
+}
+/// The colour of the in and out points.
+const IN_OUT: Color32 = Color32::from_rgb(96, 170, 255);
+/// The in and out range over the slider's rail, and the playhead: a bar
+/// taller than the track, in near white outlined dark, so it stands out
+/// against any rail.
+fn paint_time_bar(
+    ui: &Ui,
+    rect: egui::Rect,
+    x_of: impl Fn(usize) -> f32,
+    index: usize,
+    [start, end]: [Option<usize>; 2],
+    len: usize,
+) {
+    let painter = ui.painter();
+    let y = rect.center().y;
+    if start.is_some() || end.is_some() {
+        let (x0, x1) = (x_of(start.unwrap_or(0)), x_of(end.unwrap_or(len - 1)));
+        let band = egui::Rect::from_x_y_ranges(x0..=x1, y - 3.0..=y + 3.);
+        painter.rect_filled(band, 1., IN_OUT.gamma_multiply(0.55));
+        for (point, x, inward) in [(start, x0, 1.), (end, x1, -1.)] {
+            if point.is_some() {
+                let top = rect.top() - 1.;
+                let bottom = rect.bottom() + 1.;
+                let stroke = egui::Stroke::new(2_f32, IN_OUT);
+                painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+                // A bracket's foot points into the range.
+                for y in [top, bottom] {
+                    painter.line_segment([pos2(x, y), pos2(x + 4. * inward, y)], stroke);
+                }
+            }
+        }
+    }
+    let x = x_of(index);
+    let bar = egui::Rect::from_center_size(pos2(x, y), vec2(4., rect.height() + 8.));
+    painter.rect(
+        bar,
+        1.,
+        Color32::from_gray(240),
+        egui::Stroke::new(1_f32, Color32::from_black_alpha(200)),
+        egui::StrokeKind::Outside,
+    );
 }
 fn controls(ui: &mut Ui, s: &mut ViewerShared) {
     ui.add_space(3.);
@@ -1071,6 +1172,14 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
             s.clip_step += i32::from(i.key_pressed(egui::Key::ArrowRight))
                 - i32::from(i.key_pressed(egui::Key::ArrowLeft));
         }
+        if s.sequence.is_some() && i.modifiers.matches_exact(egui::Modifiers::ALT) {
+            if i.key_pressed(egui::Key::I) {
+                s.mark = Some(Mark::In(None));
+            }
+            if i.key_pressed(egui::Key::O) {
+                s.mark = Some(Mark::Out(None));
+            }
+        }
         if i.modifiers.matches_exact(egui::Modifiers::ALT) {
             for (key, zoom) in ZOOM_KEYS {
                 if i.key_pressed(key) {
@@ -1099,6 +1208,14 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
             ] {
                 if i.key_pressed(key) {
                     s.transport = Some(command);
+                }
+            }
+            if let Some(number) = s.current_member().map(|(_, m)| m.number) {
+                if i.key_pressed(egui::Key::I) {
+                    s.mark = Some(Mark::In(Some(number)));
+                }
+                if i.key_pressed(egui::Key::O) {
+                    s.mark = Some(Mark::Out(Some(number)));
                 }
             }
         }

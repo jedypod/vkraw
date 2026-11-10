@@ -2793,3 +2793,188 @@ fn dragging_the_time_bar_develops_in_the_playback_lane_then_in_full() {
     });
     assert!(!h.state().is_dragging());
 }
+
+/// A viewed six-frame DNG sequence, take_1 to take_6, with the pointer over
+/// the image so the docked viewer takes keys.
+fn viewed_take(
+    d: &Path,
+) -> Option<(
+    Harness<'static, VKrawApp>,
+    std::sync::Arc<vkraw_app::sequence::Sequence<vkraw_app::queue::FrameId>>,
+)> {
+    let root = d.join("sequence");
+    std::fs::create_dir(&root).unwrap();
+    for i in 1..=6 {
+        std::fs::write(
+            root.join(format!("take_{i}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    let mut h = harness(&d.join("out"))?;
+    h.state_mut().set_detect_sequences(true);
+    h.state_mut().settings.fps = 60.;
+    h.state_mut().settings_changed();
+    add(&mut h, vec![root]);
+    until(&mut h, "sequence import", |a| {
+        !a.scanning() && a.queue.len() == 6
+    });
+    let group = h.state().queue.sequences()[0].clone();
+    h.get_by_label(&group.label()).click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "first sequence preview", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.frame == group.members[0].id)
+    });
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (l + r) / 2.,
+            (t + b) / 2.,
+        )));
+    h.step();
+    Some((h, group))
+}
+
+#[test]
+fn i_o_and_ctrl_clicks_on_the_time_bar_mark_the_clips_in_and_out_points() {
+    use vkraw_app::clip_range::InOut;
+    let d = tempfile::tempdir().unwrap();
+    let Some((mut h, group)) = viewed_take(d.path()) else {
+        return;
+    };
+    let key = vkraw_app::clip_exposure::ClipKey::of(&h.state().queue, group.members[0].id).unwrap();
+    let range = |h: &Harness<'static, VKrawApp>| h.state().clip_ranges.get(&key);
+    let step_to = |h: &mut Harness<'static, VKrawApp>, index: usize| {
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F);
+        until(h, "the next frame", |a| {
+            viewer(a).state.target().map(|t| t.frame) == Some(group.members[index].id)
+        });
+    };
+    step_to(&mut h, 1);
+    h.key_press(egui::Key::I);
+    h.step();
+    step_to(&mut h, 2);
+    step_to(&mut h, 3);
+    h.key_press(egui::Key::O);
+    h.step();
+    h.step();
+    assert_eq!(
+        range(&h),
+        InOut {
+            start: Some(2),
+            end: Some(4)
+        }
+    );
+    assert_eq!(viewer(h.state()).in_out, [Some(1), Some(3)]);
+    assert!(h.get_by_label_contains("In 2 · Out 4").rect().width() > 0.);
+
+    // Ctrl+click left of the playhead marks the in point there, right of it
+    // the out point; the playhead stays.
+    let bar = h.get_by_label("Sequence frame").rect();
+    let click = |h: &mut Harness<'static, VKrawApp>, x: f32| {
+        let at = egui::pos2(x, bar.center().y);
+        let ctrl = egui::Modifiers::COMMAND;
+        h.input_mut().modifiers = ctrl;
+        for pressed in [true, false] {
+            h.input_mut().events.extend([
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: ctrl,
+                },
+            ]);
+            h.step();
+        }
+        h.input_mut().modifiers = egui::Modifiers::NONE;
+        h.step();
+        h.step();
+    };
+    click(&mut h, bar.left() + 1.);
+    assert_eq!(
+        range(&h),
+        InOut {
+            start: Some(1),
+            end: Some(4)
+        }
+    );
+    click(&mut h, bar.right() - 1.);
+    assert_eq!(
+        range(&h),
+        InOut {
+            start: Some(1),
+            end: Some(6)
+        }
+    );
+    assert_eq!(
+        viewer(h.state()).state.target().map(|t| t.frame),
+        Some(group.members[3].id)
+    );
+
+    // Alt+I and Alt+O clear them, with the pointer back over the image.
+    let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(egui::pos2(
+            (l + r) / 2.,
+            (t + b) / 2.,
+        )));
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::I);
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::O);
+    h.step();
+    h.step();
+    assert_eq!(range(&h), InOut::default());
+    assert_eq!(viewer(h.state()).in_out, [None; 2]);
+}
+
+#[test]
+fn playback_loops_between_the_in_and_out_points_and_only_they_export() {
+    let d = tempfile::tempdir().unwrap();
+    let Some((mut h, group)) = viewed_take(d.path()) else {
+        return;
+    };
+    let key = vkraw_app::clip_exposure::ClipKey::of(&h.state().queue, group.members[0].id).unwrap();
+    h.state_mut().clip_ranges.set_in(&key, Some(3));
+    h.state_mut().clip_ranges.set_out(&key, Some(4));
+    // From the first frame, outside the points, playback starts at the in
+    // point and wraps from the out point back to it.
+    h.get_by_label("▶").click_accesskit();
+    let mut shown = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while shown.len() < 5 {
+        assert!(Instant::now() < deadline, "timed out playing: {shown:?}");
+        h.step();
+        let frame = viewer(h.state()).state.image().map(|i| i.frame);
+        if h.state().is_playing()
+            && frame != shown.last().copied().flatten()
+            && frame != Some(group.members[0].id)
+        {
+            shown.push(frame);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (a, b) = (Some(group.members[2].id), Some(group.members[3].id));
+    assert_eq!(shown, [a, b, a, b, a]);
+    h.get_by_label("⏸").click_accesskit();
+    h.step();
+
+    h.state_mut().process_queue();
+    until(&mut h, "export", |a| {
+        a.run.as_ref().is_some_and(|r| r.finished.is_some())
+    });
+    let run = h.state().run.as_ref().unwrap();
+    assert_eq!((run.submitted, run.succeeded, run.failed), (2, 2, 0));
+    let out = d.path().join("out").join("take");
+    for stem in ["take.00003", "take.00004"] {
+        assert!(out.join(format!("{stem}.exr")).is_file(), "{stem}");
+    }
+    assert_eq!(files(&out), 2);
+}

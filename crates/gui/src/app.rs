@@ -566,7 +566,9 @@ impl VKrawApp {
         }
         None
     }
+    /// Export `frames`, except those outside their clip's in and out points.
     pub fn submit(&mut self, kind: RunKind, frames: Vec<FrameId>) {
+        let before_trim = frames.len();
         // The log reports the run, or why it was not submitted.
         self.show_log = true;
         let Some(directory) = self.output_directory.clone() else {
@@ -579,6 +581,22 @@ impl VKrawApp {
         let Some(effective) = self.valid_effective().cloned() else {
             return;
         };
+        let outside = self.clip_ranges.outside(&self.queue);
+        let mut frames = frames;
+        frames.retain(|f| !outside.contains(f));
+        let trimmed = before_trim - frames.len();
+        if trimmed > 0 {
+            self.info(
+                Level::Info,
+                format!(
+                    "{trimmed} frame(s) outside their clip's in and out points are not exported"
+                ),
+            );
+        }
+        if frames.is_empty() {
+            self.info(Level::Warning, "Not submitted: no frames to export");
+            return;
+        }
         let missing: Vec<_> = frames
             .iter()
             .filter(|f| self.queue.frame(**f).is_some_and(|f| f.missing))
@@ -1866,6 +1884,10 @@ impl eframe::App for VKrawApp {
             if let Some(command) = viewer.transport.take() {
                 self.transport(command, &mut viewer);
             }
+            if let Some(mark) = viewer.mark.take() {
+                self.mark(mark, &mut viewer);
+            }
+            viewer.in_out = self.viewed_in_out(&viewer);
             // Choosing another frame in the queue stops playback.
             if self.is_playing() && self.queue_view.active != self.synced_target {
                 self.stop_playback(&mut viewer);

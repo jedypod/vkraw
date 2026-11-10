@@ -10,10 +10,12 @@
 //! pointer reached later than the one shown replaces it. When the drag
 //! ends, the frame it ended on develops in full.
 use super::{Level, VKrawApp};
-use crate::viewer_ui::{Meter, Transport, ViewerShared};
+use crate::viewer_ui::{Mark, Meter, Transport, ViewerShared};
 use eframe::egui;
 use std::{collections::HashMap, sync::Arc, time::Instant};
 use vkraw_app::{
+    clip_exposure::ClipKey,
+    clip_range::InOut,
     coordinator::{PlaybackEvent, PlaybackRequest, PreviewImage},
     playback::{Direction, Playback, Shown, Slot},
     queue::FrameId,
@@ -34,6 +36,8 @@ pub(crate) struct Playing {
     revision: u64,
     /// The frames last asked of the lane.
     requested: Vec<FrameId>,
+    /// The clip's in and out points the timeline was built with.
+    range: InOut,
 }
 
 /// A drag through a clip, developing in the playback lane.
@@ -185,13 +189,17 @@ impl VKrawApp {
         ) else {
             return;
         };
-        let slots = self.slots(&sequence);
-        let Some(playhead) = slots
+        let range = self.range_of(&sequence);
+        let slots = self.slots(&sequence, range);
+        // From outside the in and out points, playback starts at the one
+        // it moves away from: the slot before it wraps there.
+        let playhead = slots
             .iter()
             .position(|s| matches!(s, Slot::Frame(id, _) if *id == current))
-        else {
-            return;
-        };
+            .unwrap_or(match direction {
+                Direction::Forward => slots.len().saturating_sub(1),
+                Direction::Reverse => 0,
+            });
         let rate = self.playback_rate(&sequence);
         match Playback::new(slots, playhead, rate, AHEAD) {
             Ok(mut playback) => {
@@ -202,6 +210,7 @@ impl VKrawApp {
                     processing_key: None,
                     revision: 0,
                     requested: Vec::new(),
+                    range,
                 });
             }
             Err(e) => self.info(Level::Warning, format!("Cannot play: {e:#}")),
@@ -312,12 +321,13 @@ impl VKrawApp {
             PlaybackEvent::Failed { .. } => {}
         }
     }
-    /// The sequence's frames in order; a still sequence's missing numbers
-    /// are gaps, shown black as a movie export fills them.
-    fn slots(&self, sequence: &Sequence<FrameId>) -> Vec<Slot> {
+    /// The sequence's frames in order, within its in and out points; a
+    /// still sequence's missing numbers are gaps, shown black as a movie
+    /// export fills them.
+    fn slots(&self, sequence: &Sequence<FrameId>, range: InOut) -> Vec<Slot> {
         let mut slots = Vec::new();
         let mut previous: Option<u64> = None;
-        for member in &sequence.members {
+        for member in sequence.members.iter().filter(|m| range.contains(m.number)) {
             if !sequence.key.clip
                 && let Some(previous) = previous
             {
@@ -330,6 +340,54 @@ impl VKrawApp {
             }
         }
         slots
+    }
+    /// The in and out points of `sequence`.
+    fn range_of(&self, sequence: &Sequence<FrameId>) -> InOut {
+        sequence
+            .members
+            .first()
+            .and_then(|m| ClipKey::of(&self.queue, m.id))
+            .map(|key| self.clip_ranges.get(&key))
+            .unwrap_or_default()
+    }
+    /// The viewed clip's in and out points as member indices, for the time
+    /// bar.
+    pub(crate) fn viewed_in_out(&self, viewer: &ViewerShared) -> [Option<usize>; 2] {
+        let Some(sequence) = &viewer.sequence else {
+            return [None; 2];
+        };
+        let range = self.range_of(sequence);
+        let members = &sequence.members;
+        [
+            range
+                .start
+                .and_then(|n| members.iter().position(|m| m.number >= n)),
+            range
+                .end
+                .and_then(|n| members.iter().rposition(|m| m.number <= n)),
+        ]
+    }
+    /// Set or clear the viewed clip's in or out point. Playback carries on
+    /// within the new points.
+    pub(crate) fn mark(&mut self, mark: Mark, viewer: &mut ViewerShared) {
+        let Some(key) = viewer
+            .sequence
+            .as_ref()
+            .and_then(|s| ClipKey::of(&self.queue, s.members.first()?.id))
+        else {
+            return;
+        };
+        match mark {
+            Mark::In(number) => self.clip_ranges.set_in(&key, number),
+            Mark::Out(number) => self.clip_ranges.set_out(&key, number),
+        }
+        if let Some(direction) = viewer.playing
+            && let Some(playing) = &self.playing
+            && let Some(sequence) = viewer.sequence.clone()
+            && playing.range != self.range_of(&sequence)
+        {
+            self.start_playback(viewer, direction);
+        }
     }
     /// The project rate, or the clip's own when it records one and the
     /// project says to use it.
