@@ -9,7 +9,9 @@
 //! `VKRAW_BENCH_RING` frames wanted ahead (default 8).
 //! `window_latency_during_develops` shares one device between the previews
 //! and a stand-in for the window, and reports how long the stand-in's frames
-//! take to pass the device while frames develop.
+//! take to pass the device while frames develop. `superseded_edit_wait` edits
+//! a frame's settings while its preview develops, and reports how long the
+//! new preview waits for the superseded one.
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -494,4 +496,99 @@ fn window_latency_during_develops() {
     });
     println!("{} full previews, {:.0} ms each", walls.len(), mean(&walls));
     report("developing", latencies);
+}
+
+/// A settings edit made while a frame's preview develops supersedes that
+/// preview. For edits made at several moments of the develop, how long the
+/// new preview waits before its own work starts, and until it is shown.
+#[test]
+#[ignore]
+fn superseded_edit_wait() {
+    let Ok(path) = std::env::var("VKRAW_BENCH") else {
+        return;
+    };
+    let source = sources(&PathBuf::from(path), 1).remove(0);
+    let mut queue = Queue::new();
+    let Added::New(id) = queue.add(Candidate {
+        located: source.path.clone(),
+        source: source.clone(),
+    }) else {
+        panic!("duplicate")
+    };
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let coordinator = Coordinator::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let mut revision = 0;
+    let mut sharpen = 0.1;
+    // Each request sharpens a little differently, so none is served from
+    // the cache of finished previews.
+    let mut request = |coordinator: &Coordinator| {
+        revision += 1;
+        sharpen += 0.001;
+        let effective = Settings {
+            sharpen,
+            ..Default::default()
+        }
+        .resolve(&Registries::BUILTIN)
+        .unwrap();
+        coordinator.request_preview(PreviewRequest {
+            frame: id,
+            source: source.clone(),
+            revision,
+            effective,
+            neighbours: Vec::new(),
+            presolve: None,
+            gpu_timing: false,
+        });
+        revision
+    };
+    // When `revision`'s own work starts (its first stage) and when it is
+    // shown, from `since`.
+    let follow = |revision: u64, since: Instant| {
+        let mut started = None;
+        loop {
+            match coordinator.try_event() {
+                Some(Event::Preview(PreviewEvent::Stage { revision: r, .. })) if r == revision => {
+                    started.get_or_insert(since.elapsed());
+                }
+                Some(Event::Preview(PreviewEvent::Ready(image))) if image.revision == revision => {
+                    if std::env::var_os("VKRAW_BENCH_TRACE").is_some() {
+                        println!("{:?} start {:?}", image.timings.trace, image.start);
+                    }
+                    return (started.unwrap_or_default(), since.elapsed());
+                }
+                Some(Event::Preview(PreviewEvent::Failed { message, .. })) => panic!("{message}"),
+                Some(_) => {}
+                None => {
+                    let _ = rx.recv_timeout(Duration::from_millis(1));
+                }
+            }
+        }
+    };
+    // The first preview decodes and warms the device; the second is an
+    // edit of a cached frame, as the ones measured below.
+    let first = request(&coordinator);
+    follow(first, Instant::now());
+    let second = request(&coordinator);
+    let (_, alone) = follow(second, Instant::now());
+    println!(
+        "an edit's preview alone: {:.0} ms",
+        alone.as_secs_f64() * 1000.
+    );
+    for tenth in 1..10 {
+        let after = alone * tenth / 10;
+        request(&coordinator);
+        std::thread::sleep(after);
+        let since = Instant::now();
+        let edit = request(&coordinator);
+        let (started, shown) = follow(edit, since);
+        println!(
+            "edit {:>4.0} ms into a develop: waits {:>4.0} ms, shown after {:>4.0} ms",
+            after.as_secs_f64() * 1000.,
+            started.as_secs_f64() * 1000.,
+            shown.as_secs_f64() * 1000.
+        );
+    }
 }
