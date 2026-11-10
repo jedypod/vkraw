@@ -147,16 +147,23 @@ pub struct ViewerShared {
     /// The viewed clip's in and out points as member indices of
     /// `sequence`, set by the main window; None is the clip's own end.
     pub in_out: [Option<usize>; 2],
-    /// I, O, Alt+I, Alt+O or a Ctrl+click on the time bar, for the main
-    /// window.
+    /// I, O, Alt+I, Alt+O, `\`, a Ctrl+click or drag on the time bar or
+    /// its context menu, for the main window.
     pub mark: Option<Mark>,
 }
 /// A change to the viewed clip's in or out point: the frame number marked,
-/// or None to clear the point.
+/// or None to clear the point; or clearing both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     In(Option<u64>),
     Out(Option<u64>),
+    Clear,
+}
+/// The in or out point a time bar drag moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Point {
+    In,
+    Out,
 }
 /// A playback command from the keys or the time bar, for the main window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -671,7 +678,7 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
                 IN_OUT,
                 format!("In {} · Out {}", members[start].number, members[end].number),
             )
-            .on_hover_text("Playback loops between the in and out points and only these frames export. Alt+I and Alt+O clear them.");
+            .on_hover_text("Playback loops between the in and out points and only these frames export. Drag a marker on the time bar to move it; \\ clears both, Alt+I and Alt+O one.");
         }
         // On the time bar's row, so starting and stopping playback does not
         // add a status line and move the image.
@@ -699,31 +706,145 @@ fn sequence_slider(ui: &mut Ui, s: &mut ViewerShared) {
     // The slider visits only existing frames, including across gaps.
     let response = crate::numeric::slider_without_handle(ui, slider).on_hover_text(
         "Choose an existing sequence frame for inspection. Gaps are skipped; Shift+Left/Right jumps ten frames. J, K and L play backwards, pause and play.\n\
-I and O mark the in and out points at the frame shown; Ctrl+click left of the playhead marks the in point there, right of it the out point. Alt+I and Alt+O clear them.",
+Home and End go to the in and out points, or the first and last frame.\n\
+I and O mark the in and out points at the frame shown; Ctrl+click left of the playhead marks the in point there, right of it the out point. Drag a marker to move it. \\ clears both, Alt+I and Alt+O one; right-click for these too.",
     );
     // The response also covers the label; the track is the slider's width.
     let track =
         egui::Rect::from_min_size(response.rect.min, vec2(track_width, response.rect.height()));
     let span = crate::numeric::handle_span(track);
     let x_of = |i: usize| egui::lerp(span, i as f32 / (members.len() - 1).max(1) as f32);
-    // A Ctrl+click marks the frame under the pointer instead of moving there.
-    let marking = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
-    if marking {
-        index = original_index;
-        if response.drag_started()
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
-            let at = ((pointer.x - span.min) / span.span().max(1.) * (members.len() - 1) as f32)
-                .round()
-                .clamp(0., (members.len() - 1) as f32) as usize;
-            let number = Some(members[at].number);
-            s.mark = match at.cmp(&original_index) {
-                std::cmp::Ordering::Less => Some(Mark::In(number)),
-                std::cmp::Ordering::Greater => Some(Mark::Out(number)),
-                std::cmp::Ordering::Equal => None,
-            };
+    let last_index = members.len() - 1;
+    let frame_at = |x: f32| {
+        ((x - span.min) / span.span().max(1.) * last_index as f32)
+            .round()
+            .clamp(0., last_index as f32) as usize
+    };
+    let mut in_out = s.in_out;
+    let marked = in_out != [None; 2];
+    let (first, last) = (in_out[0].unwrap_or(0), in_out[1].unwrap_or(last_index));
+    // The marker within reach of `x`; of two at one frame, the in point
+    // left of it and the out point right of it.
+    let point_at = |x: f32| {
+        const REACH: f32 = 6.;
+        let (d_in, d_out) = (x - x_of(first), x - x_of(last));
+        if !marked || d_in.abs().min(d_out.abs()) > REACH {
+            None
+        } else if first == last {
+            Some(if d_in < 0. { Point::In } else { Point::Out })
+        } else if d_in.abs() <= d_out.abs() {
+            Some(Point::In)
+        } else {
+            Some(Point::Out)
         }
+    };
+    // A marker grabbed when the button went down moves until it is released.
+    let marking = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+    let drag_id = response.id.with("in_out_drag");
+    // It still holds the playhead on the frame the button comes up.
+    let mut grabbed = ui.data(|d| d.get_temp::<Point>(drag_id));
+    let down = response.is_pointer_button_down_on();
+    if down && grabbed.is_none() && !marking && ui.input(|i| i.pointer.primary_pressed()) {
+        grabbed = ui
+            .input(|i| i.pointer.press_origin())
+            .and_then(|p| point_at(p.x));
     }
+    ui.data_mut(|d| match grabbed.filter(|_| down) {
+        Some(point) => d.insert_temp(drag_id, point),
+        None => d.remove::<Point>(drag_id),
+    });
+    // A right button press opens the menu instead of moving the playhead.
+    let secondary = ui.input(|i| {
+        i.pointer.button_down(egui::PointerButton::Secondary)
+            || i.pointer.button_released(egui::PointerButton::Secondary)
+    });
+    if marking || grabbed.is_some() || secondary {
+        index = original_index;
+    }
+    let mut readout = None;
+    if let Some(point) = grabbed
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        // A marker stops at the other one rather than crossing it.
+        let at = frame_at(pointer.x);
+        let (at, slot, mark): (_, _, fn(Option<u64>) -> Mark) = match point {
+            Point::In => (at.min(last), 0, Mark::In),
+            Point::Out => (at.max(first), 1, Mark::Out),
+        };
+        if in_out[slot] != Some(at) {
+            s.mark = Some(mark(Some(members[at].number)));
+            in_out[slot] = Some(at);
+        }
+        let name = if point == Point::In { "In" } else { "Out" };
+        readout = Some((
+            x_of(at),
+            format!(
+                "{name} {:0width$}",
+                members[at].number,
+                width = members[at].padding
+            ),
+        ));
+    }
+    if grabbed.is_some()
+        || response.hovered()
+            && ui
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|p| point_at(p.x).is_some())
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    // A Ctrl+click marks the frame under the pointer instead of moving there.
+    if marking
+        && response.drag_started()
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let at = frame_at(pointer.x);
+        let number = Some(members[at].number);
+        s.mark = match at.cmp(&original_index) {
+            std::cmp::Ordering::Less => Some(Mark::In(number)),
+            std::cmp::Ordering::Greater => Some(Mark::Out(number)),
+            std::cmp::Ordering::Equal => None,
+        };
+    }
+    let current = members[original_index].number;
+    // The slider senses drags, not clicks, so its own context menu never
+    // opens; sensing clicks too would delay the Ctrl+click's drag start.
+    let right_click = response.contains_pointer()
+        && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary));
+    egui::Popup::menu(&response)
+        .open_memory(right_click.then_some(egui::SetOpenCommand::Bool(true)))
+        .at_pointer_fixed()
+        .show(|ui| {
+            let items = [
+                (
+                    format!("Mark in at {current} (I)"),
+                    true,
+                    Mark::In(Some(current)),
+                ),
+                (
+                    format!("Mark out at {current} (O)"),
+                    true,
+                    Mark::Out(Some(current)),
+                ),
+                (
+                    "Clear in point (Alt+I)".into(),
+                    s.in_out[0].is_some(),
+                    Mark::In(None),
+                ),
+                (
+                    "Clear out point (Alt+O)".into(),
+                    s.in_out[1].is_some(),
+                    Mark::Out(None),
+                ),
+                ("Clear in and out points (\\)".into(), marked, Mark::Clear),
+            ];
+            for (label, enabled, mark) in items {
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    s.mark = Some(mark);
+                    ui.close();
+                }
+            }
+        });
     let jump = if response.has_focus() {
         ui.input(|i| {
             if i.modifiers.matches_exact(egui::Modifiers::SHIFT) {
@@ -740,11 +861,36 @@ I and O mark the in and out points at the frame shown; Ctrl+click left of the pl
         index =
             (original_index as i64 + i64::from(jump)).clamp(0, members.len() as i64 - 1) as usize;
     }
-    s.time_bar_drag = response.dragged() && !marking;
+    s.time_bar_drag = response.dragged() && !marking && grabbed.is_none() && !secondary;
     if (response.changed() || jump != 0) && index != original_index {
         s.requested_frame = Some(members[index].id);
     }
-    paint_time_bar(ui, track, x_of, index, s.in_out, members.len());
+    paint_time_bar(ui, track, x_of, index, in_out, members.len());
+    if let Some((x, text)) = readout {
+        paint_readout(ui, track, x, text, drag_id);
+    }
+}
+/// The frame a dragged marker is on, in a tag above the time bar.
+fn paint_readout(ui: &Ui, track: egui::Rect, x: f32, text: String, id: egui::Id) {
+    let painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Tooltip, id));
+    let galley = painter.layout_no_wrap(
+        text,
+        egui::TextStyle::Small.resolve(ui.style()),
+        Color32::from_gray(240),
+    );
+    let size = galley.size() + vec2(8., 4.);
+    let left = (x - size.x / 2.).clamp(track.left(), (track.right() - size.x).max(track.left()));
+    let tag = egui::Rect::from_min_size(pos2(left, track.top() - 8. - size.y), size);
+    painter.rect(
+        tag,
+        3.,
+        Color32::from_black_alpha(220),
+        egui::Stroke::new(1_f32, IN_OUT),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(tag.min + vec2(4., 2.), galley, Color32::from_gray(240));
 }
 /// The colour of the in and out points.
 const IN_OUT: Color32 = Color32::from_rgb(96, 170, 255);
@@ -765,16 +911,16 @@ fn paint_time_bar(
         let (x0, x1) = (x_of(start.unwrap_or(0)), x_of(end.unwrap_or(len - 1)));
         let band = egui::Rect::from_x_y_ranges(x0..=x1, y - 3.0..=y + 3.);
         painter.rect_filled(band, 1., IN_OUT.gamma_multiply(0.55));
-        for (point, x, inward) in [(start, x0, 1.), (end, x1, -1.)] {
-            if point.is_some() {
-                let top = rect.top() - 1.;
-                let bottom = rect.bottom() + 1.;
-                let stroke = egui::Stroke::new(2_f32, IN_OUT);
-                painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
-                // A bracket's foot points into the range.
-                for y in [top, bottom] {
-                    painter.line_segment([pos2(x, y), pos2(x + 4. * inward, y)], stroke);
-                }
+        // Both ends get a marker, the clip's own end too, so either can be
+        // seen and dragged.
+        for (x, inward) in [(x0, 1.), (x1, -1.)] {
+            let top = rect.top() - 1.;
+            let bottom = rect.bottom() + 1.;
+            let stroke = egui::Stroke::new(2_f32, IN_OUT);
+            painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+            // A bracket's foot points into the range.
+            for y in [top, bottom] {
+                painter.line_segment([pos2(x, y), pos2(x + 4. * inward, y)], stroke);
             }
         }
     }
@@ -1180,6 +1326,10 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
                 s.mark = Some(Mark::Out(None));
             }
         }
+        // Not under `modifiers.any()`: some layouts need Shift or AltGr for \.
+        if s.sequence.is_some() && !i.modifiers.command && i.key_pressed(egui::Key::Backslash) {
+            s.mark = Some(Mark::Clear);
+        }
         if i.modifiers.matches_exact(egui::Modifiers::ALT) {
             for (key, zoom) in ZOOM_KEYS {
                 if i.key_pressed(key) {
@@ -1208,6 +1358,19 @@ fn keys(ui: &Ui, s: &mut ViewerShared) {
             ] {
                 if i.key_pressed(key) {
                     s.transport = Some(command);
+                }
+            }
+            // Home and End go to the in and out points, else the clip's ends.
+            if let Some(sequence) = &s.sequence {
+                let [start, end] = s.in_out;
+                let last = sequence.members.len() - 1;
+                for (key, index) in [
+                    (egui::Key::Home, start.unwrap_or(0)),
+                    (egui::Key::End, end.unwrap_or(last)),
+                ] {
+                    if i.key_pressed(key) {
+                        s.requested_frame = sequence.members.get(index).map(|m| m.id);
+                    }
                 }
             }
             if let Some(number) = s.current_member().map(|(_, m)| m.number) {

@@ -2936,6 +2936,116 @@ fn i_o_and_ctrl_clicks_on_the_time_bar_mark_the_clips_in_and_out_points() {
 }
 
 #[test]
+fn in_out_markers_drag_home_and_end_go_to_them_and_backslash_or_the_menu_clears() {
+    use vkraw_app::clip_range::InOut;
+    let d = tempfile::tempdir().unwrap();
+    let Some((mut h, group)) = viewed_take(d.path()) else {
+        return;
+    };
+    let key = vkraw_app::clip_exposure::ClipKey::of(&h.state().queue, group.members[0].id).unwrap();
+    let range = |h: &Harness<'static, VKrawApp>| h.state().clip_ranges.get(&key);
+    let target = |h: &Harness<'static, VKrawApp>| viewer(h.state()).state.target().map(|t| t.frame);
+    let over_image = |h: &mut Harness<'static, VKrawApp>| {
+        let ([l, t, r, b], _) = viewer(h.state()).last_layout.unwrap();
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(
+                (l + r) / 2.,
+                (t + b) / 2.,
+            )));
+        h.step();
+    };
+    h.state_mut().clip_ranges.set_out(&key, Some(5));
+    h.step();
+    assert_eq!(viewer(h.state()).in_out, [None, Some(4)]);
+
+    // With only an out point, the clip's first frame carries the in
+    // marker; dragging it moves the in point, which stops at the out
+    // point, and leaves the playhead where it was.
+    let bar = h.get_by_label("Sequence frame").rect();
+    let first_x = crate::numeric::handle_span(bar).min;
+    let y = bar.center().y;
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let start = egui::pos2(first_x, y);
+    h.input_mut()
+        .events
+        .extend([egui::Event::PointerMoved(start), button(start, true)]);
+    h.step();
+    for x in [first_x + 20., bar.center().x, bar.right() - 1.] {
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(x, y)));
+        h.step();
+    }
+    let end = egui::pos2(bar.right() - 1., y);
+    h.input_mut().events.push(button(end, false));
+    h.step();
+    h.step();
+    assert_eq!(
+        range(&h),
+        InOut {
+            start: Some(5),
+            end: Some(5)
+        }
+    );
+    assert_eq!(target(&h), Some(group.members[0].id));
+
+    // Home and End go to the in and out points, else the clip's ends.
+    h.state_mut().clip_ranges.set_in(&key, Some(2));
+    over_image(&mut h);
+    for (key, index) in [(egui::Key::End, 4), (egui::Key::Home, 1)] {
+        h.key_press(key);
+        until(&mut h, "Home or End", |a| {
+            viewer(a).state.target().map(|t| t.frame) == Some(group.members[index].id)
+        });
+    }
+
+    // \ clears both points; Home then goes to the first frame.
+    h.key_press(egui::Key::Backslash);
+    h.step();
+    h.step();
+    assert_eq!(range(&h), InOut::default());
+    h.key_press(egui::Key::Home);
+    until(&mut h, "Home to the first frame", |a| {
+        viewer(a).state.target().map(|t| t.frame) == Some(group.members[0].id)
+    });
+
+    // The time bar's context menu marks at the frame shown and clears.
+    let right_click = |h: &mut Harness<'static, VKrawApp>| {
+        let at = egui::pos2(bar.center().x, y);
+        for pressed in [true, false] {
+            h.input_mut().events.extend([
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            h.step();
+        }
+        h.step();
+    };
+    right_click(&mut h);
+    h.get_by_label("Mark out at 1 (O)").click();
+    h.step();
+    h.step();
+    assert_eq!(range(&h).end, Some(1));
+    assert_eq!(target(&h), Some(group.members[0].id));
+    right_click(&mut h);
+    h.get_by_label("Clear in and out points (\\)").click();
+    h.step();
+    h.step();
+    assert_eq!(range(&h), InOut::default());
+}
+
+#[test]
 fn playback_loops_between_the_in_and_out_points_and_only_they_export() {
     let d = tempfile::tempdir().unwrap();
     let Some((mut h, group)) = viewed_take(d.path()) else {

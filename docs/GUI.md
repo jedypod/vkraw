@@ -140,8 +140,13 @@ points at the frame shown; **Alt+I** and **Alt+O** clear them. A Ctrl+click on
 the time bar marks the frame under the pointer without moving the playhead:
 left of the playhead it sets the in point, right of it the out point. An in
 point after the out point (or an out point before the in point) clears the
-other. The time bar shows the range as a blue band with brackets, and its row
-reads `In n · Out m`. Playback (J, K, L) loops between the points, starting at
+other. **\\** clears both, and right-clicking the time bar offers the same
+marks and clears. The time bar shows the range as a blue band with a bracket at
+each end (at the clip's own first or last frame when only one point is set),
+and its row reads `In n · Out m`. Drag a bracket to move its point; a tag above
+it shows the frame, and a point stops at the other rather than crossing it.
+**Home** and **End** go to the in and out points, or to the clip's first and
+last frame when they are not set. Playback (J, K, L) loops between the points, starting at
 the in point (backwards: the out point) when the frame shown lies outside
 them, and exports of the clip leave out the frames outside them; the log says
 how many. The points are the source frame numbers, stored per clip (a clip

@@ -380,6 +380,7 @@ impl VKrawApp {
         match mark {
             Mark::In(number) => self.clip_ranges.set_in(&key, number),
             Mark::Out(number) => self.clip_ranges.set_out(&key, number),
+            Mark::Clear => self.clip_ranges.clear(&key),
         }
         if let Some(direction) = viewer.playing
             && let Some(playing) = &self.playing
