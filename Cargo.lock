@@ -4238,6 +4238,7 @@ dependencies = [
  "exr",
  "glob",
  "mlvio",
+ "pollster",
  "proresraw_rs",
  "rayon",
  "serde",
@@ -4245,6 +4246,7 @@ dependencies = [
  "toml",
  "vkraw-core",
  "vkraw-vulkan",
+ "wgpu",
 ]
 
 [[package]]

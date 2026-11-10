@@ -25,6 +25,9 @@ vulkan = ["dep:vkraw-vulkan"]
 exr.workspace = true
 mlvio.workspace = true
 proresraw_rs = { workspace = true, features = ["testgen"] }
+# The window's side of a shared device, for tests/playback_timing.rs.
+wgpu = { version = "=27.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
+pollster = "=0.4.0"
 
 [lints]
 workspace = true

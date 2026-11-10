@@ -7,6 +7,9 @@
 //! `playback_throughput` plays the frames in order through the playback lane
 //! at each worker count in `VKRAW_BENCH_WORKERS` (default `1,2,3,4,6,8`) with
 //! `VKRAW_BENCH_RING` frames wanted ahead (default 8).
+//! `window_latency_during_develops` shares one device between the previews
+//! and a stand-in for the window, and reports how long the stand-in's frames
+//! take to pass the device while frames develop.
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -331,4 +334,164 @@ fn playback_throughput() {
             mean(&decode)
         );
     }
+}
+
+/// How long the device takes to finish a small submission: what a window
+/// frame drawn now waits for before it can be presented. The GPU runs one
+/// queue in order, so the frame waits for the compute work submitted before
+/// it. The wait polls in short slices, as the backend's own waits do.
+fn frame_latency(gpu: &vkraw_app::backend::SharedGpu, buffers: &[wgpu::Buffer; 2]) -> Duration {
+    let start = Instant::now();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&buffers[0], 0, &buffers[1], 0, 4);
+    let submission = gpu.queue.submit([encoder.finish()]);
+    while gpu
+        .device
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(submission.clone()),
+            timeout: Some(Duration::from_millis(1)),
+        })
+        .is_err()
+    {}
+    start.elapsed()
+}
+fn percentile(sorted: &[Duration], p: f64) -> f64 {
+    let at = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[at].as_secs_f64() * 1000.
+}
+fn report(name: &str, mut latencies: Vec<Duration>) {
+    latencies.sort();
+    let over = |ms| {
+        latencies
+            .iter()
+            .filter(|l| **l > Duration::from_millis(ms))
+            .count()
+    };
+    println!(
+        "{name:>12}: {} frames  median {:.1} ms  p90 {:.1}  p99 {:.1}  worst {:.1}  over 33 ms: {}  over 100 ms: {}",
+        latencies.len(),
+        percentile(&latencies, 0.5),
+        percentile(&latencies, 0.9),
+        percentile(&latencies, 0.99),
+        percentile(&latencies, 1.),
+        over(33),
+        over(100),
+    );
+}
+
+/// The window draws with the device that develops. While full previews of
+/// `VKRAW_BENCH`'s frames develop one after another, a second thread submits
+/// a tiny frame every few milliseconds, as a repainting window would, and
+/// times each through the device.
+#[test]
+#[ignore]
+fn window_latency_during_develops() {
+    use vkraw_app::backend::{self, SharedGpu};
+    let Ok(path) = std::env::var("VKRAW_BENCH") else {
+        return;
+    };
+    let limit = std::env::var("VKRAW_BENCH_FRAMES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let sources = sources(&PathBuf::from(path), limit);
+    let gpu = pollster::block_on(async {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            })
+            .await
+            .expect("a Vulkan adapter");
+        let descriptor = SharedGpu::window_descriptor(&adapter).expect("a shareable adapter");
+        let (device, queue) = adapter.request_device(&descriptor).await.expect("device");
+        SharedGpu::from_window(adapter, device, queue)
+    });
+    backend::share_gpu(gpu.clone());
+    assert!(backend::gpu_shared());
+    let buffers = [wgpu::BufferUsages::COPY_SRC, wgpu::BufferUsages::COPY_DST].map(|usage| {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("window stand-in"),
+            size: 4,
+            usage,
+            mapped_at_creation: false,
+        })
+    });
+    let idle: Vec<_> = (0..200)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(4));
+            frame_latency(&gpu, &buffers)
+        })
+        .collect();
+    report("idle", idle);
+
+    let mut queue = Queue::new();
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let coordinator = Coordinator::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    let effective = Settings {
+        backend: BackendChoice::Gpu,
+        ..Default::default()
+    }
+    .resolve(&Registries::BUILTIN)
+    .unwrap();
+    let developing = std::sync::atomic::AtomicBool::new(true);
+    let (latencies, walls) = std::thread::scope(|scope| {
+        let window = scope.spawn(|| {
+            let mut latencies = Vec::new();
+            while developing.load(std::sync::atomic::Ordering::Relaxed) {
+                latencies.push(frame_latency(&gpu, &buffers));
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            latencies
+        });
+        let mut walls = Vec::new();
+        for (i, source) in sources.iter().enumerate() {
+            let Added::New(id) = queue.add(Candidate {
+                located: source.path.clone(),
+                source: source.clone(),
+            }) else {
+                panic!("duplicate")
+            };
+            let start = Instant::now();
+            coordinator.request_preview(PreviewRequest {
+                frame: id,
+                source: source.clone(),
+                revision: i as u64 + 1,
+                effective: effective.clone(),
+                neighbours: Vec::new(),
+                presolve: None,
+                gpu_timing: false,
+            });
+            let image = loop {
+                match coordinator.try_event() {
+                    Some(Event::Preview(PreviewEvent::Ready(image))) => break image,
+                    Some(Event::Preview(PreviewEvent::Failed { message, .. })) => {
+                        panic!("{message}")
+                    }
+                    Some(_) => {}
+                    None => {
+                        let _ = rx.recv_timeout(Duration::from_millis(20));
+                    }
+                }
+            };
+            walls.push(start.elapsed());
+            if i == sources.len() - 1 {
+                println!(
+                    "last frame {}x{} on {}:\n{:?}",
+                    image.view.width, image.view.height, image.backend, image.timings.trace
+                );
+            }
+        }
+        developing.store(false, std::sync::atomic::Ordering::Relaxed);
+        (window.join().unwrap(), walls)
+    });
+    println!("{} full previews, {:.0} ms each", walls.len(), mean(&walls));
+    report("developing", latencies);
 }
