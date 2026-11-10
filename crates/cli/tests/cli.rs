@@ -875,6 +875,10 @@ fn half_size_demosaic_writes_half_resolution_linear_output() {
             crop,
             "--sample-type",
             "float",
+            // Bayer half size also runs on the GPU; name the backend the
+            // metadata below reports, whatever this machine has.
+            "--backend",
+            "cpu",
         ]);
         let image = exr::prelude::read_first_flat_layer_from_file(&output).unwrap();
         // Oriented 7x9 frame; crops round outward to whole 2x2 blocks.
