@@ -4,6 +4,7 @@
 //! here depends on a windowing toolkit.
 pub mod backend;
 pub mod clip_exposure;
+pub mod clip_range;
 pub mod clip_solves;
 pub mod coordinator;
 pub mod discovery;

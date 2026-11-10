@@ -7,6 +7,7 @@
 //! pixels and never resume work: active frames restore as interrupted.
 use crate::{
     clip_exposure::{ClipExposures, ClipKey},
+    clip_range::ClipRanges,
     display::Display,
     queue::{Frame, FrameId, NodeKey, Queue, Root, Status},
     registry::Registries,
@@ -321,6 +322,18 @@ struct StoredClipExposure {
     path: StoredPath,
     ev: f64,
 }
+/// In and out points the user chose for a clip, keyed like
+/// [`StoredClipExposure`]: frame numbers, both included; a missing point is
+/// the clip's own first or last frame.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct StoredClipRange {
+    path: StoredPath,
+    #[serde(default, rename = "in", skip_serializing_if = "Option::is_none")]
+    start: Option<u64>,
+    #[serde(default, rename = "out", skip_serializing_if = "Option::is_none")]
+    end: Option<u64>,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct SessionFile {
@@ -348,6 +361,9 @@ struct SessionFile {
     /// Exposures chosen for individual clips, only for clips that changed.
     #[serde(default)]
     clip_exposure: Vec<StoredClipExposure>,
+    /// In and out points, only for clips that have them.
+    #[serde(default)]
+    clip_range: Vec<StoredClipRange>,
     settings: toml::Value,
 }
 fn sequences_default() -> bool {
@@ -364,6 +380,7 @@ pub struct Session {
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
     pub clip_exposures: ClipExposures,
+    pub clip_ranges: ClipRanges,
 }
 pub struct SessionRef<'a> {
     pub settings: &'a Settings,
@@ -374,6 +391,7 @@ pub struct SessionRef<'a> {
     pub viewer: Option<Geometry>,
     pub viewer_open: bool,
     pub clip_exposures: &'a ClipExposures,
+    pub clip_ranges: &'a ClipRanges,
 }
 pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
     let status = |s: &Status| match s {
@@ -439,6 +457,15 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
             .map(|(key, ev)| StoredClipExposure {
                 path: StoredPath::new(&key.pattern()),
                 ev,
+            })
+            .collect(),
+        clip_range: session
+            .clip_ranges
+            .iter()
+            .map(|(key, range)| StoredClipRange {
+                path: StoredPath::new(&key.pattern()),
+                start: range.start,
+                end: range.end,
             })
             .collect(),
         settings: toml::Value::try_from(session.settings)?,
@@ -539,6 +566,14 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             clip_exposures.set(ClipKey::parse(&p), stored.ev);
         }
     }
+    let mut clip_ranges = ClipRanges::default();
+    for stored in &file.clip_range {
+        if let Some(p) = path(&stored.path, &mut info) {
+            let key = ClipKey::parse(&p);
+            clip_ranges.set_in(&key, stored.start);
+            clip_ranges.set_out(&key, stored.end);
+        }
+    }
     Ok(Loaded {
         value: Session {
             settings,
@@ -549,6 +584,7 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             viewer: file.viewer,
             viewer_open: file.viewer_open,
             clip_exposures,
+            clip_ranges,
         },
         notes,
         info,
@@ -678,6 +714,7 @@ mod tests {
             viewer: None,
             viewer_open: false,
             clip_exposures: &ClipExposures::default(),
+            clip_ranges: &ClipRanges::default(),
         })
         .unwrap();
         let restored = parse_session(&session, &Registries::BUILTIN).unwrap();
@@ -728,6 +765,7 @@ mod tests {
             viewer: None,
             viewer_open: false,
             clip_exposures: &exposures,
+            clip_ranges: &ClipRanges::default(),
         })
         .unwrap();
         assert!(text.contains("[[clip-exposure]]"), "{text}");
@@ -747,6 +785,34 @@ mod tests {
                 .clip_exposures
                 .is_empty()
         );
+    }
+    #[test]
+    fn clip_ranges_round_trip_in_sessions() {
+        let mut ranges = ClipRanges::default();
+        let clip = ClipKey::File("/clips/a.braw".into());
+        ranges.set_in(&clip, Some(12));
+        ranges.set_out(&clip, Some(240));
+        let sequence = ClipKey::parse("/clips/shot_%06d.dng".as_ref());
+        ranges.set_out(&sequence, Some(1050));
+        let text = session_text(&SessionRef {
+            settings: &Settings::default(),
+            queue: &Queue::new(),
+            expanded: &[],
+            output_directory: None,
+            display: Display::default(),
+            viewer: None,
+            viewer_open: false,
+            clip_exposures: &ClipExposures::default(),
+            clip_ranges: &ranges,
+        })
+        .unwrap();
+        assert_eq!(text.matches("[[clip-range]]").count(), 2, "{text}");
+        assert!(
+            text.contains("in = 12") && text.contains("out = 1050"),
+            "{text}"
+        );
+        let restored = parse_session(&text, &Registries::BUILTIN).unwrap();
+        assert_eq!(restored.value.clip_ranges, ranges);
     }
     #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
@@ -894,6 +960,7 @@ mod tests {
             }),
             viewer_open: true,
             clip_exposures: &ClipExposures::default(),
+            clip_ranges: &ClipRanges::default(),
         })
         .unwrap();
         let loaded = parse_session(&text, &Registries::BUILTIN).unwrap();

@@ -16,6 +16,7 @@ use std::{
 };
 use vkraw_app::{
     clip_exposure::{ClipExposureView, ClipExposures, ClipKey},
+    clip_range::ClipRanges,
     clip_solves::ClipSolves,
     coordinator::{
         Coordinator, Event, ExportEvent, FrameOutcome, FrameTimings, PlanOutcome, PlanRequest,
@@ -130,6 +131,7 @@ struct SessionVersion {
     display: vkraw_app::display::Display,
     geometry: Option<vkraw_app::persist::Geometry>,
     viewer_open: bool,
+    clip_ranges: ClipRanges,
 }
 /// What the clip exposure control shows and acts on.
 pub struct ClipExposureRow {
@@ -208,6 +210,8 @@ pub struct VKrawApp {
     pub queue: Queue,
     /// Exposures chosen for individual clips, kept in the session.
     pub clip_exposures: ClipExposures,
+    /// In and out points chosen for clips, saved with the session.
+    pub clip_ranges: ClipRanges,
     pub queue_view: QueueView,
     pub settings_view: SettingsView,
     records: HashMap<FrameId, FrameRecord>,
@@ -310,6 +314,7 @@ impl VKrawApp {
             scrub_effective: None,
             queue: Queue::new(),
             clip_exposures: ClipExposures::default(),
+            clip_ranges: ClipRanges::default(),
             queue_view: QueueView::default(),
             settings_view: SettingsView::new(&registries),
             records: HashMap::new(),
@@ -1482,6 +1487,7 @@ impl VKrawApp {
                 self.queue_view.expanded = s.expanded.into_iter().collect();
                 self.output_directory = s.output_directory;
                 self.clip_exposures = s.clip_exposures;
+                self.clip_ranges = s.clip_ranges;
                 {
                     let mut viewer = self.viewer.lock().unwrap();
                     viewer.state.display = s.display;
@@ -1521,6 +1527,7 @@ impl VKrawApp {
             viewer: viewer.geometry,
             viewer_open: viewer.state.open,
             clip_exposures: &self.clip_exposures,
+            clip_ranges: &self.clip_ranges,
         })
     }
     /// Changes whenever the saved session would.
@@ -1534,6 +1541,7 @@ impl VKrawApp {
             display: viewer.state.display,
             geometry: viewer.geometry,
             viewer_open: viewer.state.open,
+            clip_ranges: self.clip_ranges.clone(),
         }
     }
     fn autosave(&mut self) {
