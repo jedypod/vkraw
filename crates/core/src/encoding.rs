@@ -272,7 +272,15 @@ pub fn write_pending(
         channels,
     ));
     image_attributes(&mut output.attributes, gamut, settings);
-    write_image(path, &output, size, settings)
+    // Float samples are the planes' own bytes; half ones convert per sample.
+    let rows = (settings.sample_type == ExrSampleType::Float).then(|| {
+        let [r, g, b] = image
+            .planes()
+            .each_ref()
+            .map(|p| bytemuck::cast_slice(p.data()));
+        PlaneRows::new(image.size().width, crop, 4, [r, g, b])
+    });
+    write_image(path, &output, size, settings, rows.as_ref())
 }
 /// [`write`] for samples already rounded to binary16; requires half output.
 pub fn write_half(
@@ -327,7 +335,9 @@ pub fn write_half_pending(
         channels,
     ));
     image_attributes(&mut output.attributes, gamut, settings);
-    write_image(path, &output, size, settings)
+    let [r, g, b] = image.planes().each_ref().map(|p| bytemuck::cast_slice(p));
+    let rows = PlaneRows::new(image.size().width, crop, 2, [r, g, b]);
+    write_image(path, &output, size, settings, Some(&rows))
 }
 /// The header's standard chromaticities and pixel aspect ratio.
 fn image_attributes(
@@ -419,11 +429,53 @@ pub fn write_bayer_pending(
         channels,
     ));
     image_attributes(&mut output.attributes, gamut, settings);
-    write_image(path, &output, size, settings)
+    write_image(path, &output, size, settings, None)
 }
 /// Samples per parallel task of the range checks: long enough runs for the
 /// compiler to vectorize, unlike one closure call per sample.
 const CHECK_CHUNK: usize = 1 << 16;
+/// R, G and B planes whose native bytes are already the EXR samples: a
+/// block is copied row by row, in the header's channel order, instead of
+/// gathered a pixel at a time through [`SpecificChannels`]'s closure.
+struct PlaneRows<'a> {
+    /// Samples per plane row.
+    width: usize,
+    crop: Rect,
+    sample_bytes: usize,
+    planes: [&'a [u8]; 3],
+}
+impl<'a> PlaneRows<'a> {
+    fn new(width: usize, crop: Rect, sample_bytes: usize, planes: [&'a [u8]; 3]) -> Self {
+        Self {
+            width,
+            crop,
+            sample_bytes,
+            planes,
+        }
+    }
+    /// [`UncompressedBlock::data`] of a scan line block: for each line, each
+    /// channel's samples in turn.
+    fn block(&self, header: &exr::meta::header::Header, index: block::BlockIndex) -> Vec<u8> {
+        let (x0, y0) = (index.pixel_position.x(), index.pixel_position.y());
+        let (w, h) = (index.pixel_size.width(), index.pixel_size.height());
+        let order = header.channels.list.iter().map(|c| {
+            ["R", "G", "B"]
+                .iter()
+                .position(|name| c.name == **name)
+                .expect("the writer names only R, G and B")
+        });
+        let order: Vec<usize> = order.collect();
+        let n = self.sample_bytes;
+        let mut data = Vec::with_capacity(w * h * order.len() * n);
+        for y in 0..h {
+            let start = (self.crop.y + y0 + y) * self.width + self.crop.x + x0;
+            for &c in &order {
+                data.extend_from_slice(&self.planes[c][start * n..(start + w) * n]);
+            }
+        }
+        data
+    }
+}
 fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttributes> {
     let mut attributes = LayerAttributes {
         software_name: Some(Text::from(concat!("vkraw ", env!("CARGO_PKG_VERSION")))),
@@ -452,6 +504,7 @@ fn write_image<'a, C: WritableChannels<'a>>(
     output: &'a Image<Layer<C>>,
     size: Size,
     settings: &ExrSettings,
+    rows: Option<&PlaneRows>,
 ) -> Result<PendingFile> {
     ensure!(
         settings.parallel_blocks != Some(0),
@@ -485,7 +538,10 @@ fn write_image<'a, C: WritableChannels<'a>>(
                 batch
                     .into_par_iter()
                     .map(|(order, index)| {
-                        let data = layers.extract_uncompressed_block(&meta.headers, index);
+                        let data = match rows {
+                            Some(rows) => rows.block(&meta.headers[index.layer], index),
+                            None => layers.extract_uncompressed_block(&meta.headers, index),
+                        };
                         UncompressedBlock { index, data }
                             .compress_to_chunk(&meta.headers)
                             .map(|chunk| (order, chunk))
@@ -643,6 +699,80 @@ mod tests {
         assert!(path.exists());
         assert!(pending().finish().is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before + 1);
+    }
+    #[test]
+    fn plane_rows_give_the_blocks_the_channel_closure_gives() {
+        let size = Size::new(53, 70).unwrap();
+        let crop = Rect {
+            x: 3,
+            y: 5,
+            width: 41,
+            height: 61,
+        };
+        let float = RgbImage::<Linear>::from_planes(std::array::from_fn(|c| {
+            Plane::from_fn(size, |x, y| (x * 7 + y * 131 + c * 17) as f32 / 97. - 3.)
+        }))
+        .unwrap();
+        let half = HalfRgbImage::from_rgb(&float);
+        // Each compression's block height (1, 16 and 32 lines; the last block
+        // of the crop is partial) for half and float samples.
+        for compression in ExrCompression::ALL {
+            let settings = ExrSettings {
+                compression,
+                ..Default::default()
+            };
+            let check =
+                |sample, pixel: &(dyn Fn(usize, usize) -> [f32; 3] + Sync), rows: PlaneRows| {
+                    let channels = SpecificChannels::new(
+                        (
+                            ChannelDescription::named("R", sample),
+                            ChannelDescription::named("G", sample),
+                            ChannelDescription::named("B", sample),
+                        ),
+                        |p: Vec2<usize>| {
+                            let [r, g, b] = pixel(crop.x + p.x(), crop.y + p.y());
+                            (r, g, b)
+                        },
+                    );
+                    let output = Image::from_layer(Layer::new(
+                        (crop.width, crop.height),
+                        LayerAttributes::default(),
+                        encoding(&settings),
+                        channels,
+                    ));
+                    let headers = output.write().infer_meta_data();
+                    let layers = output.layer_data.create_writer(&headers);
+                    let mut blocks = 0;
+                    for (_, index) in block::enumerate_ordered_header_block_indices(&headers) {
+                        assert_eq!(
+                            rows.block(&headers[index.layer], index),
+                            layers.extract_uncompressed_block(&headers, index),
+                            "{} {sample:?} {index:?}",
+                            compression.name()
+                        );
+                        blocks += 1;
+                    }
+                    assert_eq!(blocks, crop.height.div_ceil(compression.rows_per_block()));
+                };
+            let [r, g, b] = half.planes().each_ref().map(|p| bytemuck::cast_slice(p));
+            check(
+                SampleType::F16,
+                &|x, y| {
+                    half.get(x, y)
+                        .map(|v| exr::prelude::f16::from_bits(v).to_f32())
+                },
+                PlaneRows::new(size.width, crop, 2, [r, g, b]),
+            );
+            let [r, g, b] = float
+                .planes()
+                .each_ref()
+                .map(|p| bytemuck::cast_slice(p.data()));
+            check(
+                SampleType::F32,
+                &|x, y| float.get(x, y),
+                PlaneRows::new(size.width, crop, 4, [r, g, b]),
+            );
+        }
     }
     #[test]
     fn dwa_decodes() {

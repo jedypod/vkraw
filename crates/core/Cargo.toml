@@ -20,6 +20,7 @@ oxideav-prores.workspace = true
 mlvio.workspace = true
 proresraw_rs.workspace = true
 braw_rs.workspace = true
+bytemuck = "=1.25.2"
 
 [dev-dependencies]
 proresraw_rs = { workspace = true, features = ["testgen"] }
