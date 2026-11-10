@@ -135,6 +135,18 @@ stays selected while scrubbing, so exporting the selection still exports the
 whole sequence. Disabling detection hides the slider and restores individual
 queue rows while preserving the inspected frame and selected member frames.
 
+**In and out points.** **I** and **O** mark the viewed clip's in and out
+points at the frame shown; **Alt+I** and **Alt+O** clear them. A Ctrl+click on
+the time bar marks the frame under the pointer without moving the playhead:
+left of the playhead it sets the in point, right of it the out point. An in
+point after the out point (or an out point before the in point) clears the
+other. The time bar shows the range as a blue band with brackets, and its row
+reads `In n · Out m`. Playback (J, K, L) loops between the points, starting at
+the in point (backwards: the out point) when the frame shown lies outside
+them, and exports of the clip leave out the frames outside them; the log says
+how many. The points are the source frame numbers, stored per clip (a clip
+file, or a file sequence as one entry) with the session, like clip exposures.
+
 
 ### Settings
 
@@ -536,7 +548,7 @@ holds only settings, with no files; display preferences are not part of it.
 *Save/Load processing preset* writes and reads the settings of any `.vkraw`
 file, so a session can be loaded as a preset too. The session (queue,
 folders, statuses, tree expansion, settings, output folder, viewer
-preferences and geometry, and the exposures chosen for individual clips) is
+preferences and geometry, the exposures chosen for individual clips and their in and out points) is
 the project file. It is saved automatically and atomically to the platform
 data folder (`session.vkraw`; About shows the path), and *Save session as…*
 writes one anywhere. `vkraw-gui project.vkraw` opens a project, as does
