@@ -247,10 +247,10 @@ pub fn write_pending(
     // Half cannot represent values above 65504. Reject instead of silently
     // replacing scene-linear headroom by infinities.
     ensure!(
-        image
-            .planes()
-            .iter()
-            .all(|p| p.data().par_iter().all(|v| settings.sample_type.valid(*v))),
+        image.planes().iter().all(|p| p
+            .data()
+            .par_chunks(CHECK_CHUNK)
+            .all(|c| c.iter().all(|&v| settings.sample_type.valid(v)))),
         "RGB sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
     let size = Size::new(crop.width, crop.height)?;
@@ -301,10 +301,9 @@ pub fn write_half_pending(
     );
     // Producers reject out-of-range samples; never write an infinity or NaN.
     ensure!(
-        image
-            .planes()
-            .iter()
-            .all(|p| p.par_iter().all(|&v| v & 0x7c00 != 0x7c00)),
+        image.planes().iter().all(|p| p
+            .par_chunks(CHECK_CHUNK)
+            .all(|c| c.iter().all(|&v| v & 0x7c00 != 0x7c00))),
         "RGB sample is nonfinite or exceeds selected EXR sample range; use --sample-type float for values above 65504"
     );
     let size = Size::new(crop.width, crop.height)?;
@@ -422,6 +421,9 @@ pub fn write_bayer_pending(
     image_attributes(&mut output.attributes, gamut, settings);
     write_image(path, &output, size, settings)
 }
+/// Samples per parallel task of the range checks: long enough runs for the
+/// compiler to vectorize, unlike one closure call per sample.
+const CHECK_CHUNK: usize = 1 << 16;
 fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttributes> {
     let mut attributes = LayerAttributes {
         software_name: Some(Text::from(concat!("vkraw ", env!("CARGO_PKG_VERSION")))),
