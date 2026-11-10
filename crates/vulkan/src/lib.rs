@@ -618,8 +618,8 @@ impl VulkanBackend {
     ///
     /// When this thread already holds the lock, instead of hanging. A wait
     /// longer than the stall limit (a deadlock across threads, or a holder
-    /// stuck) names the holder: debug builds panic, release builds print it
-    /// once and keep waiting.
+    /// stuck) names the holder: debug and test builds panic, release builds
+    /// print it once and keep waiting.
     fn lock_state(&self, holder: &'static str) -> Held<'_> {
         let id = &self.state as *const parking_lot::Mutex<State> as usize;
         HELD.with_borrow(|held| {
@@ -651,7 +651,9 @@ impl VulkanBackend {
         }
     }
     /// Report `waiter`'s wait for the GPU lock, asked for at `asked`, as a
-    /// stall: a panic in debug builds, a line on stderr in release builds.
+    /// stall: a panic in debug and test builds (a release test run must not
+    /// hang on the deadlock its stall test sets up), a line on stderr in
+    /// release builds.
     fn stalled(&self, waiter: &'static str, asked: Instant) {
         let holder = match *lock(&self.holding) {
             Some((holder, since)) => format!("{holder}, held for {:.1?}", since.elapsed()),
@@ -662,7 +664,7 @@ impl VulkanBackend {
              the holder runs rayon work on a pool that runs develops",
             asked.elapsed()
         );
-        if cfg!(debug_assertions) {
+        if cfg!(any(debug_assertions, test)) {
             panic!("{message}");
         }
         eprintln!("vkraw: {message}");
