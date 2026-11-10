@@ -899,6 +899,7 @@ pub(crate) fn develop_reconstructed(
     if let Some(mode) = options.cfa {
         return develop_cfa(frame, options, mode, crop, highlights);
     }
+    backend.checkpoint()?;
     // A movie frame converted on the device is cropped there.
     let output = output.cropped(downsampled(crop, options.algorithm.descriptor().downsample));
     // Metadata keeps reporting rectangles in sensor coordinates.
@@ -1002,6 +1003,7 @@ pub(crate) fn develop_reconstructed(
         let encoded_rgb = filtered(rgb)?;
         let demosaic_time = start.elapsed();
         host_steps(&mut trace, None, demosaic_time);
+        backend.checkpoint()?;
         let start = Instant::now();
         let rgb = pixel_color.apply_encoded(encoded_rgb, options.transfer())?;
         let color_time = start.elapsed();
@@ -1132,6 +1134,7 @@ pub(crate) fn develop_reconstructed(
             Some(route.after(fused)),
             demosaic_time.saturating_sub(warp_time),
         );
+        backend.checkpoint()?;
         // On the host, colour starts from the transfer-encoded RGB: the
         // inverse transfer joins the colour traversal.
         let start = Instant::now();
@@ -1568,10 +1571,12 @@ pub(crate) fn develop_rgb_prepared(
         )?,
     };
     let highlight_time = start.elapsed() + prepared.time;
+    backend.checkpoint()?;
     if let Some(post) = options.rgb_post_filter() {
         let start = Instant::now();
         frame.rgb = post.apply(frame.rgb);
         frame.trace.cpu("post-filter", start.elapsed());
+        backend.checkpoint()?;
     }
     // Lateral before axial, as for X-Trans frames after their demosaic.
     let slot = lateral_ca_slot(&options.lateral_ca_source);
@@ -1582,6 +1587,7 @@ pub(crate) fn develop_rgb_prepared(
             crate::lateral_ca::correct(frame.rgb.into_domain(), &transfer::LINEAR, &correction)?
                 .into_domain();
         frame.trace.cpu("lateral CA", start.elapsed());
+        backend.checkpoint()?;
     }
     let start = Instant::now();
     if let (Some(settings), None) = (options.axial_ca, options.cfa) {
@@ -1594,6 +1600,7 @@ pub(crate) fn develop_rgb_prepared(
         )?
         .into_domain();
         frame.trace.cpu("axial CA", start.elapsed());
+        backend.checkpoint()?;
     }
     let colour = Instant::now();
     crate::color::processing::PixelColor::new(gains, matrix).apply(&mut frame.rgb)?;

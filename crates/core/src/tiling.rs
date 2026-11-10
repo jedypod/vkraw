@@ -298,6 +298,9 @@ pub struct MemoryLimitedBackend<'a> {
     /// tiles for the inner backend's transfer route, which may be cheaper
     /// than its generic route; a fallback always fits the same allowance.
     pub transfer: Option<&'a dyn DemosaicTransfer>,
+    /// Set when the develop is cancelled: [`ComputeBackend::checkpoint`]
+    /// then fails, between the develop's stages and between tiles.
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
 impl<'a> MemoryLimitedBackend<'a> {
     pub fn new(inner: &'a dyn ComputeBackend, workspace_limit: usize) -> Self {
@@ -306,6 +309,7 @@ impl<'a> MemoryLimitedBackend<'a> {
             workspace_limit,
             half_tiles: None,
             transfer: None,
+            cancel: None,
         }
     }
 }
@@ -545,6 +549,7 @@ impl<'a> MemoryLimitedBackend<'a> {
         let tiles = Tiles::default();
         let timing = route.timing;
         let render = |tile: CfaImage<Linear>| -> Result<Developed> {
+            self.checkpoint()?;
             let mut fused = trace::Route::timed(timing);
             if let Some(developed) = self.inner.try_develop_resident(
                 algorithm,
@@ -632,6 +637,13 @@ impl Tiles {
     }
 }
 impl ComputeBackend for MemoryLimitedBackend<'_> {
+    fn checkpoint(&self) -> Result<()> {
+        let cancelled = self
+            .cancel
+            .is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Relaxed));
+        ensure!(!cancelled, crate::scheduling::Cancelled);
+        Ok(())
+    }
     /// The axial CA pass is a standalone call on the whole mosaic, outside the
     /// demosaic's tiles and allowance.
     fn try_axial_ca_mosaic(
@@ -1312,6 +1324,7 @@ mod geometry_tests {
             workspace_limit,
             half_tiles: None,
             transfer,
+            cancel: None,
         };
         let source = |plan: Plan| match plan {
             Plan::Tiles(layout, ..) => layout.maximum_source_size().unwrap().pixels(),

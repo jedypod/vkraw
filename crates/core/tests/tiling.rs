@@ -244,6 +244,7 @@ fn half_tiles_match_whole_frame_colour_and_rounding_for_every_algorithm() {
             workspace_limit: 0,
             half_tiles: Some(size.pixels() * 10 + tile),
             transfer: Some(&LOG),
+            cancel: None,
         };
         assert!(limited.writes_half_tiles(size, algorithm).unwrap());
         let actual = limited
@@ -379,6 +380,7 @@ fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
         workspace_limit: 0,
         half_tiles: Some(size.pixels() * 10 + workspace),
         transfer: Some(&LOG),
+        cancel: None,
     };
     let actual = limited
         .try_develop(&MLRI, &linear(), &LOG, &color, Output::Half)

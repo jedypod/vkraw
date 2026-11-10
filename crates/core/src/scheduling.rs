@@ -1234,6 +1234,7 @@ fn develop_frame(
         workspace_limit,
         half_tiles,
         transfer: options.cfa.is_none().then_some(transfer),
+        cancel: Some(cancel),
     };
     let developed = shared.pool().install(|| match (frame, highlights) {
         // Every export and any frame that keeps nothing.
@@ -1664,6 +1665,8 @@ fn develop_at<T>(
             trace: std::mem::take(&mut frame.trace),
         };
         warnings.extend_from_slice(&frame.warnings);
+        // Converting a frame nobody waits for would delay its successor.
+        ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
         let (value, bytes) = keep(frame)?;
         let retention = lease.into_retention(bytes)?;
         Ok(Preview {

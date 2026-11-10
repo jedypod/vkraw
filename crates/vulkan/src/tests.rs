@@ -1267,6 +1267,7 @@ fn half_tiles_match_the_whole_frame_device_readback() {
             workspace_limit: 0,
             half_tiles: Some(size.pixels() * 10 + tile),
             transfer: Some(&LOG),
+            cancel: None,
         };
         assert!(limited.writes_half_tiles(size, algorithm).unwrap());
         let tiled = limited

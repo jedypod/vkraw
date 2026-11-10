@@ -424,6 +424,7 @@ fn limited_backend<'b>(
             .then(|| allowance(Output::HalfTiles))
             .transpose()?,
         transfer: options.cfa.is_none().then(|| options.transfer()),
+        cancel: None,
     })
 }
 

@@ -297,3 +297,27 @@ fn rgb_sources_take_the_post_filter_in_the_interpolation_transfer() {
         assert_eq!(developed.metadata["demosaic-transfer"], "bypass");
     }
 }
+
+/// A scheduled develop's backend fails its checkpoints once the develop is
+/// cancelled, so a superseded develop of an RGB source stops between its
+/// stages instead of filtering and colouring a frame nobody waits for.
+#[test]
+fn a_cancelled_develop_of_an_rgb_source_stops_at_a_checkpoint() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vkraw_core::{scheduling::Cancelled, tiling::MemoryLimitedBackend};
+    let cancel = AtomicBool::new(false);
+    let backend = MemoryLimitedBackend {
+        cancel: Some(&cancel),
+        ..MemoryLimitedBackend::new(&CpuBackend, usize::MAX)
+    };
+    let options = DevelopOptions {
+        white_balance: WhiteBalance::Gains([2., 1., 0.5]),
+        ..Default::default()
+    };
+    develop::develop_rgb(frame(), &options, &backend).expect("not cancelled");
+    cancel.store(true, Ordering::Relaxed);
+    let error = develop::develop_rgb(frame(), &options, &backend)
+        .err()
+        .expect("a cancelled develop fails");
+    assert!(error.downcast_ref::<Cancelled>().is_some(), "{error:#}");
+}

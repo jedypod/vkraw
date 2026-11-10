@@ -654,6 +654,14 @@ impl From<crate::encoding::ExrSampleType> for Output {
 }
 
 pub trait ComputeBackend: Send + Sync {
+    /// Fails once the develop this backend runs has been cancelled, with
+    /// [`crate::scheduling::Cancelled`]. A develop calls it between its
+    /// stages, so a superseded one stops after the stage it is in instead
+    /// of running to the end. Backends themselves never cancel; a scheduled
+    /// develop's [`crate::tiling::MemoryLimitedBackend`] does.
+    fn checkpoint(&self) -> Result<()> {
+        Ok(())
+    }
     /// Solve a prepared graph-Laplacian hierarchy (image-wide highlight
     /// infill). CPU is the default; devices execute the same flat layout.
     fn solve_laplacian(
