@@ -546,10 +546,7 @@ impl super::VulkanBackend {
             plane,
         } = submitted;
         let waiting = Instant::now();
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(60)),
-        })?;
+        self.wait(submission)?;
         mapped
             .recv_timeout(Duration::from_secs(1))
             .context("Blackmagic RAW readback timeout")??;

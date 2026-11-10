@@ -706,10 +706,7 @@ impl super::VulkanBackend {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(60)),
-        })?;
+        self.wait(submission)?;
         rx.recv_timeout(Duration::from_secs(1))
             .context("axial CA download timeout")??;
         let copying = std::time::Instant::now();

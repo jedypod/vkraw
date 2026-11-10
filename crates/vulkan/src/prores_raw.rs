@@ -585,10 +585,7 @@ impl super::VulkanBackend {
         frame: &mut crate::profile::Frame,
     ) -> Result<Readback> {
         let waiting = Instant::now();
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(60)),
-        })?;
+        self.wait(submission)?;
         mapped
             .recv_timeout(Duration::from_secs(1))
             .context("ProRes RAW readback timeout")??;

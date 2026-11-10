@@ -92,10 +92,7 @@ impl super::VulkanBackend {
             Ok(mapped) => mapped,
             Err(_) => {
                 if let Some(copy) = staging.copy.take() {
-                    self.device.poll(wgpu::PollType::Wait {
-                        submission_index: Some(copy),
-                        timeout: Some(Duration::from_secs(60)),
-                    })?;
+                    self.wait(copy)?;
                 }
                 rx.recv_timeout(Duration::from_secs(1))
                     .context("GPU staging map timeout")?

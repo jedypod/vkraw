@@ -311,10 +311,7 @@ impl super::VulkanBackend {
             .map_async(wgpu::MapMode::Read, move |result| {
                 let _ = tx.send(result);
             });
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(60)),
-        })?;
+        self.wait(submission)?;
         rx.recv_timeout(Duration::from_secs(1))??;
         let mapped = download.slice(..used).get_mapped_range();
         let planes: [Vec<f32>; 3] = self.host(|| {

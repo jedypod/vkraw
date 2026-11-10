@@ -688,6 +688,15 @@ impl VulkanBackend {
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })
     }
+    /// Block until the device has finished `submission`, then run the map
+    /// callbacks that became ready.
+    pub(crate) fn wait(&self, submission: wgpu::SubmissionIndex) -> Result<()> {
+        self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(WAIT_LIMIT),
+        })?;
+        Ok(())
+    }
     /// Each holder's waits for and holds of the GPU lock since the backend
     /// was created, in order of first acquisition.
     pub fn lock_stats(&self) -> Vec<LockStat> {
@@ -1431,10 +1440,7 @@ impl Readback {
             bytes,
             mapping,
         } = download;
-        backend.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(60)),
-        })?;
+        backend.wait(submission)?;
         rx.recv_timeout(Duration::from_secs(1))??;
         frame.profile.mapping_wait_ms = mapping.elapsed().as_secs_f64() * 1000.;
         if let Some(ticks) = frame.timestamps.as_mut().and_then(|t| t.read(backend)) {
@@ -2103,6 +2109,8 @@ impl Drop for Held<'_> {
 /// stall. The longest legitimate holds (a cold pipeline build, a full-size
 /// 12K develop in a debug build) take seconds.
 const STALL: Duration = Duration::from_secs(30);
+/// How long a submission may take before its wait fails.
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// Lock `mutex`, recovering from a panicked holder: every value guarded in
 /// this crate stays valid if its update is cut short.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
