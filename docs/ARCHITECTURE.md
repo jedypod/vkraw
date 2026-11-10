@@ -440,7 +440,10 @@ Design choices on the GPU side:
   correctly, so that output equals the host develop within a few f32 ulps
   (half output within one binary16 step); ProRes RAW levels equal it bit
   for bit but for a skipped tile's pixels (the GPU looks code 0 up, the
-  host leaves 0). A turned frame with lateral CA, a
+  host leaves 0). The post-filter, on by default, runs in the log transfer,
+  whose device log2 and exp2 round a few ulps off the host's, so with it
+  f32 output agrees within 1e-5 of the larger of the value and 1 and half
+  output within one binary16 step. A turned frame with lateral CA, a
   backend that declines (memory or device limits) or an auto backend's
   failure decodes the frame on the host from its source and develops it
   with `develop_rgb`, with exactly that result. Previews keep decoding to

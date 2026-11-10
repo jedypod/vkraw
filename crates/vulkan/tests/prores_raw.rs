@@ -198,17 +198,28 @@ fn gpu_decoded_frames_develop_as_host_decoded_ones() {
 /// decoded and developed on the GPU in one go, equals the CPU's decode and
 /// develop of the same level: its geometry and metadata, and its output
 /// bit for bit (the table holds the host's values and the colour runs
-/// unfused), in every orientation, f32 and half.
+/// unfused), in every orientation, f32 and half. With the default
+/// post-filter, which runs in the log transfer, the device's log2 and exp2
+/// round a few ulps off the host's: f32 output within 1e-5 of the larger of
+/// the value and 1, half within one binary16 step.
 #[test]
 fn deferred_levels_develop_as_on_the_cpu() {
     use vkraw_core::raw::Level;
     let Some(gpu) = gpu() else { return };
     let dir = tempfile::tempdir().unwrap();
-    let options = DevelopOptions {
+    let defaults = DevelopOptions {
         highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
         ..Default::default()
     };
-    for exif in [1u8, 3, 6, 8] {
+    let unfiltered = DevelopOptions {
+        algorithm: defaults.algorithm.unfiltered().unwrap().clone(),
+        ..defaults.clone()
+    };
+    for (exif, filtered) in [1u8, 3, 6, 8]
+        .into_iter()
+        .flat_map(|e| [(e, false), (e, true)])
+    {
+        let options = if filtered { &defaults } else { &unfiltered };
         let path = dir.path().join(format!("A{exif}.mov"));
         let spec = Spec {
             width: 256,
@@ -234,7 +245,10 @@ fn deferred_levels_develop_as_on_the_cpu() {
                 panic!("a level is RGB");
             };
             for sample_type in [ExrSampleType::Float, ExrSampleType::Half] {
-                let what = format!("level {} turned {exif} {sample_type:?}", level.number());
+                let what = format!(
+                    "level {} turned {exif} {sample_type:?} filtered {filtered}",
+                    level.number()
+                );
                 let mut route = Route::default();
                 let Decoded::Deferred(deferred) =
                     source::decode_deferred(&source, request, &gpu, &mut route).unwrap()
@@ -272,7 +286,24 @@ fn deferred_levels_develop_as_on_the_cpu() {
                         _ => panic!("RGB output"),
                     }
                 };
-                assert_eq!(bits(&developed.pixels), bits(&cpu.pixels), "{what}");
+                let (a, b) = (bits(&developed.pixels), bits(&cpu.pixels));
+                assert_eq!(a.len(), b.len(), "{what}");
+                if filtered {
+                    let off = a
+                        .iter()
+                        .zip(&b)
+                        .filter(|&(&a, &b)| match sample_type {
+                            ExrSampleType::Float => {
+                                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                                (a - b).abs() > b.abs().max(1.) * 1e-5
+                            }
+                            ExrSampleType::Half => a.abs_diff(b) > 1,
+                        })
+                        .count();
+                    assert_eq!(off, 0, "{what}");
+                } else {
+                    assert_eq!(a, b, "{what}");
+                }
                 assert_eq!(developed.crop, cpu.crop, "{what}");
                 let step = developed.trace.step("decode and develop").unwrap();
                 assert_eq!(step.ran, Ran::Gpu, "{what}");
