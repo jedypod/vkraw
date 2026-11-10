@@ -412,9 +412,10 @@ Design choices on the GPU side:
   downscale levels take this readback route only when deferred (below);
   otherwise they decode on the host.
 - **Deferred clip frames, decoded and developed on the GPU in one go.** When
-  no host stage reads a frame's RGB (no CFA export, a highlight method that
-  reads no clip levels, no axial CA, lateral CA off or with a known solve:
-  `develop::defers`) and the backend takes such frames
+  no host stage reads a frame's whole RGB (no CFA export, a highlight method
+  that reads no clip levels or repairs gathered tiles (below), no axial CA,
+  lateral CA off or with a known solve: `develop::defers`) and the backend
+  takes such frames
   (`develops_deferred`), a batch asks the clip for a deferred frame
   (`source::decode_deferred`, `Clip::deferred`): `Decoded::Deferred
   (DeferredFrame)` carries a `backend::DecodeJob` (the decoder's input,
@@ -448,6 +449,31 @@ Design choices on the GPU side:
   failure decodes the frame on the host from its source and develops it
   with `develop_rgb`, with exactly that result. Previews keep decoding to
   pixels; the planner reserves a deferred frame's host route.
+- **Highlights repaired from gathered tiles; the frame stays on the GPU.**
+  RHI reads only the 32-pixel tiles holding samples above its thresholds,
+  grown by one tile, and at most three pixels beyond them (its dome reach),
+  so it runs on a host frame holding just the tiles grown by two, zeros
+  elsewhere, and writes what it writes on the whole frame
+  (`HighlightReconstruction::sparse_rgb_fraction`, tested against the whole
+  frame repair). Full-size ProRes RAW mosaics (`develop::develop_sparse`,
+  `defers_sparse`) and deferred RGB (`develop::develop_parked_rgb`) use it the
+  same way: decode on the device and park the result (RGB turned to the
+  output orientation, one block under an `arena::Stage::SparseRgb` tag), mark
+  the tiles above the thresholds and read back the mask, grow it on the host
+  (`backend::grown_tiles`), read back only those tiles (`sparse.rs`,
+  `tiles.wgsl`, the three planes of a tile at once for RGB:
+  `RgbHotTiles::gather` is the host reference), repair them on the host
+  recording each sample written (`apply_rgb_recorded`, as `Resident::record`
+  sites), then claim the parked copy, scatter the repaired samples into it
+  (`patch.wgsl`) and develop it: for RGB the deferred tail with the stored
+  orientation (the planes are turned; the post-filter commutes with turns).
+  Deferred RGB needs the decoder's clip levels (ProRes RAW levels, Blackmagic
+  RAW luma-guided and ratio frames); a frame without them, an evicted copy or
+  any decline decodes on the host instead, with that route's result. The
+  highlight metadata is the host route's, and the trace shows
+  `decode (sparse)`, `highlights` and `develop`. The output equals the host
+  route's on the same backend as the deferred develop does: bit for bit for
+  ProRes RAW levels without the post-filter.
 - **Hot-pixel repair stays on the CPU in auto mode.** The next stage (clipping
   analysis) needs the repaired mosaic on the CPU anyway, so a GPU round trip
   would cost more than it saves. With `--backend gpu` it runs on the device.

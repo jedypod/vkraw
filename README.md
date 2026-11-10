@@ -410,8 +410,12 @@ When nothing on the CPU reads the RGB (`--highlight off`, no axial CA, lateral
 CA off or with a known solve, no CFA export), an export decodes and develops
 the frame on the GPU in one go and reads back only the output, within a few
 f32 ulps of the CPU develop. So does a frame at a decoder downscale level, of
-Blackmagic RAW (within the same few ulps) and of ProRes RAW (bit for bit);
-with a CPU stage on the RGB (such as RHI, the default), levels decode on the
+Blackmagic RAW (within the same few ulps) and of ProRes RAW (bit for bit).
+With RHI (the default) such frames stay on the GPU too when the decoder knows
+their clip levels (ProRes RAW levels, Blackmagic RAW luma-guided and ratio
+frames): only the tiles around clipped samples are read back, repaired on the
+CPU and written back into the GPU's copy, which then develops as above. Other
+CPU stages on the RGB, and frames without decoder clip levels, decode on the
 CPU. A CFA export of a Blackmagic RAW frame writes its
 RGB, with a warning, as for any source stored demosaiced.
 
