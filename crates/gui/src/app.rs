@@ -1537,9 +1537,13 @@ impl VKrawApp {
         }
     }
     fn session_text(&self) -> anyhow::Result<String> {
+        self.session_snapshot()?.text()
+    }
+    /// The session as it is now, to write as text where there is time.
+    fn session_snapshot(&self) -> anyhow::Result<persist::SessionSnapshot> {
         let viewer = self.viewer.lock().unwrap();
         let expanded: Vec<NodeKey> = self.queue_view.expanded.iter().cloned().collect();
-        persist::session_text(&persist::SessionRef {
+        persist::session_snapshot(&persist::SessionRef {
             settings: &self.settings,
             queue: &self.queue,
             expanded: &expanded,
@@ -1582,15 +1586,20 @@ impl VKrawApp {
         // A failure is reported once per change, not on every attempt.
         self.saved = Some(version);
         self.last_save = Instant::now();
-        let text = match self.session_text() {
-            Ok(text) => text,
+        let snapshot = match self.session_snapshot() {
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 eprintln!("session autosave failed: {e:#}");
                 return;
             }
         };
+        // Writing a long queue as text takes about a second: not here, in
+        // the middle of a frame.
         self.saving = Some(std::thread::spawn(move || {
-            if let Err(e) = persist::write_atomic(&path, &text) {
+            let saved = snapshot
+                .text()
+                .and_then(|text| persist::write_atomic(&path, &text));
+            if let Err(e) = saved {
                 eprintln!("session autosave failed: {e:#}");
             }
         }));
@@ -1950,6 +1959,11 @@ impl eframe::App for VKrawApp {
     }
     fn on_exit(&mut self) {
         self.coordinator.shutdown();
+        // An autosave still writing would replace the final save below with
+        // its older snapshot.
+        if let Some(saving) = self.saving.take() {
+            let _ = saving.join();
+        }
         if let Some(path) = &self.session_path
             && let Err(e) = self
                 .session_text()

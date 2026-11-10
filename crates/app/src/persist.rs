@@ -393,7 +393,19 @@ pub struct SessionRef<'a> {
     pub clip_exposures: &'a ClipExposures,
     pub clip_ranges: &'a ClipRanges,
 }
+/// A session's contents, copied out of the app so that writing them as text,
+/// which takes a second for a queue of tens of thousands of frames, can
+/// happen on another thread ([`SessionSnapshot::text`]).
+pub struct SessionSnapshot(SessionFile);
+impl SessionSnapshot {
+    pub fn text(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(&self.0)?)
+    }
+}
 pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
+    session_snapshot(session)?.text()
+}
+pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
     let status = |s: &Status| match s {
         Status::Ready => StoredStatus::Ready,
         Status::Succeeded { .. } => StoredStatus::Succeeded,
@@ -470,7 +482,7 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
             .collect(),
         settings: toml::Value::try_from(session.settings)?,
     };
-    Ok(toml::to_string_pretty(&file)?)
+    Ok(SessionSnapshot(file))
 }
 pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Session>> {
     let table: toml::Table = text.parse().context("session is not valid TOML")?;
