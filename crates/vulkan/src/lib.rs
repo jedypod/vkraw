@@ -690,12 +690,28 @@ impl VulkanBackend {
     }
     /// Block until the device has finished `submission`, then run the map
     /// callbacks that became ready.
+    ///
+    /// The wait is taken in slices of [`WAIT_SLICE`]. wgpu holds its device
+    /// locks for as long as a poll blocks, and every `Queue::submit` on the
+    /// device needs them, so one long wait would hold up each submission of
+    /// the other threads until this one's work is done: with a shared
+    /// device, the window's every repaint. Between slices the locks are
+    /// free, and a waiting submission goes first.
     pub(crate) fn wait(&self, submission: wgpu::SubmissionIndex) -> Result<()> {
-        self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(WAIT_LIMIT),
-        })?;
-        Ok(())
+        let started = Instant::now();
+        loop {
+            match self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission.clone()),
+                timeout: Some(WAIT_SLICE),
+            }) {
+                Ok(_) => return Ok(()),
+                Err(wgpu::PollError::Timeout) => ensure!(
+                    started.elapsed() < WAIT_LIMIT,
+                    "the GPU did not finish a submission within {WAIT_LIMIT:?}"
+                ),
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     /// Each holder's waits for and holds of the GPU lock since the backend
     /// was created, in order of first acquisition.
@@ -2111,6 +2127,9 @@ impl Drop for Held<'_> {
 const STALL: Duration = Duration::from_secs(30);
 /// How long a submission may take before its wait fails.
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
+/// The longest one poll of [`VulkanBackend::wait`] holds wgpu's device
+/// locks: what a wait may add to another thread's submission.
+const WAIT_SLICE: Duration = Duration::from_millis(1);
 /// Lock `mutex`, recovering from a panicked holder: every value guarded in
 /// this crate stays valid if its update is cut short.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

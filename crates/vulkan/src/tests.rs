@@ -2902,3 +2902,85 @@ fn a_kept_frame_is_turned_marked_and_clamped() {
     assert_eq!(level1[0], [0.; 4], "a block over a NaN is marked");
     assert_eq!(levels.len(), 3);
 }
+
+/// A submission of `passes` slow compute passes, for tests that need the
+/// device busy for a while.
+fn submit_slow_work(gpu: &VulkanBackend, passes: u32) -> wgpu::SubmissionIndex {
+    const SOURCE: &str = "
+        @group(0) @binding(0) var<storage, read_write> data: array<f32>;
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            var x = data[id.x];
+            for (var i = 0u; i < 4096u; i++) {
+                x = fract(x * 1.0001 + 0.37);
+            }
+            data[id.x] = x;
+        }";
+    const CELLS: u32 = 1 << 20;
+    let layout = crate::gpu::layout(&gpu.device, "slow", &[crate::gpu::Binding::Write]);
+    let [pipeline] = crate::gpu::pipelines(&gpu.device, &layout, "slow", SOURCE, ["main"]);
+    let data = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("slow"),
+        size: u64::from(CELLS) * 4,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+    let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("slow"),
+        layout: &layout,
+        entries: &crate::gpu::entries(&[&data]),
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    for _ in 0..passes {
+        crate::gpu::dispatch(
+            &mut encoder,
+            "slow",
+            &pipeline,
+            &group,
+            &[],
+            [CELLS / 64, 1],
+        );
+    }
+    gpu.queue.submit([encoder.finish()])
+}
+
+/// The window draws with the device that develops. wgpu holds a device lock
+/// for as long as a thread blocks in a wait, and every submission needs
+/// that lock, so a develop's wait must not keep the window's submissions
+/// (its every repaint) from going through.
+#[test]
+fn a_wait_for_the_device_lets_other_threads_submit() {
+    let Some(gpu) = test_gpu() else { return };
+    let gpu = &gpu;
+    // Enough passes to keep the device busy for a while on any adapter.
+    let mut passes = 1;
+    let busy = loop {
+        let started = Instant::now();
+        gpu.wait(submit_slow_work(gpu, passes)).unwrap();
+        let busy = started.elapsed();
+        if busy >= Duration::from_millis(400) {
+            break busy;
+        }
+        passes *= 2;
+    };
+    let waiting = AtomicBool::new(true);
+    let longest = std::thread::scope(|scope| {
+        let submission = submit_slow_work(gpu, passes);
+        scope.spawn(|| {
+            gpu.wait(submission).unwrap();
+            waiting.store(false, Ordering::SeqCst);
+        });
+        let mut longest = Duration::ZERO;
+        while waiting.load(Ordering::SeqCst) {
+            let started = Instant::now();
+            gpu.queue.submit([]);
+            longest = longest.max(started.elapsed());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        longest
+    });
+    assert!(
+        longest < busy / 4,
+        "a submission took {longest:.1?} while another thread waited {busy:.1?} for the device"
+    );
+}
