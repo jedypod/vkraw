@@ -8,7 +8,7 @@ resolver = "3"
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.95"
 publish = false
 license = "MIT OR Apache-2.0"
 
@@ -30,7 +30,7 @@ mimalloc = { version = "=0.1.52", default-features = false }
 peak_alloc = "=0.3.0"
 oxideav-core = "=0.1.41"
 mlvio = { git = "https://github.com/jedypod/mlvio", rev = "fa40de1a1325336b189f937ec0978adff3ee559c" }
-oxideav-prores = { git = "https://github.com/jedypod/oxideav-prores", rev = "5430567d377d2fe3625f89ae2162d5524c024632" }
+oxideav-prores = { git = "https://github.com/jedypod/oxideav-prores", rev = "f7280e06d1147c22ba6c281a07a849c087cbed2e" }
 proresraw_rs = { git = "https://github.com/jedypod/proresraw_rs", rev = "1af01546c5099368934d5c313853bc9441a7b48c" }
 # Private repository: fetched over SSH by the git CLI (.cargo/config.toml), so
 # a builder needs a key with read access to jedypod/braw_rs.

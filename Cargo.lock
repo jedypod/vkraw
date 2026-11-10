@@ -3130,8 +3130,8 @@ dependencies = [
 
 [[package]]
 name = "oxideav-prores"
-version = "0.1.1"
-source = "git+https://github.com/jedypod/oxideav-prores?rev=5430567d377d2fe3625f89ae2162d5524c024632#5430567d377d2fe3625f89ae2162d5524c024632"
+version = "0.1.2"
+source = "git+https://github.com/jedypod/oxideav-prores?rev=f7280e06d1147c22ba6c281a07a849c087cbed2e#f7280e06d1147c22ba6c281a07a849c087cbed2e"
 dependencies = [
  "oxideav-core",
 ]

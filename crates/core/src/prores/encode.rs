@@ -407,13 +407,14 @@ fn compress(planes: VideoPlanes, settings: &Settings, threads: usize) -> Result<
     params.frame_rate = Some(rate);
     let tags = settings.tags;
     let config = EncoderConfig::signature_for_profile(profile.codec())
-        .with_meta(FrameMeta {
-            aspect_ratio_information: 1,
-            frame_rate_code: frame_rate_code_from_rational(rate),
-            color_primaries: tags.primaries,
-            transfer_characteristic: tags.transfer,
-            matrix_coefficients: tags.matrix,
-        })
+        .with_meta(
+            FrameMeta::unknown()
+                .with_aspect_ratio_information(1)
+                .with_frame_rate_code(frame_rate_code_from_rational(rate))
+                .with_color_primaries(tags.primaries)
+                .with_transfer_characteristic(tags.transfer)
+                .with_matrix_coefficients(tags.matrix),
+        )
         .with_threads(threads.max(1));
     let mut encoder = make_encoder_with_config(&params, config).context("ProRes encoder")?;
     let frame = VideoFrame {
