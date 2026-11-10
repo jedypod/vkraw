@@ -51,6 +51,10 @@ impl ClipRanges {
         }
         self.put(key, range);
     }
+    /// Clear both of `key`'s points.
+    pub fn clear(&mut self, key: &ClipKey) {
+        self.0.remove(key);
+    }
     fn put(&mut self, key: &ClipKey, range: InOut) {
         if range.is_full() {
             self.0.remove(key);
@@ -122,6 +126,10 @@ mod tests {
         );
         ranges.set_out(&key, None);
         assert_eq!(ranges.iter().count(), 0, "a cleared range is not held");
+        ranges.set_in(&key, Some(2));
+        ranges.set_out(&key, Some(3));
+        ranges.clear(&key);
+        assert_eq!(ranges.get(&key), InOut::default());
     }
 
     #[test]
