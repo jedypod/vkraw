@@ -931,7 +931,7 @@ fn orientation(
     raw: &rawler::RawImage,
     metadata: &mut CameraMetadata,
 ) -> Result<Orientation> {
-    let mut orientation = raw.orientation.to_u16();
+    let mut orientation = raw.orientation.map_or(0, |o| o.to_u16());
     match decoder.raw_metadata(source, &RawDecodeParams::default()) {
         Ok(m) => {
             if orientation == 0 || orientation == 1 {

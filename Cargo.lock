@@ -1071,7 +1071,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1839,7 +1839,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.61.2",
+ "windows-core 0.58.0",
 ]
 
 [[package]]
@@ -3423,7 +3423,7 @@ checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
 [[package]]
 name = "rawler"
 version = "0.8.0"
-source = "git+https://github.com/jedypod/dnglab?rev=167cedeb7c524dfa997143d54605b1c69bc4241e#167cedeb7c524dfa997143d54605b1c69bc4241e"
+source = "git+https://github.com/dnglab/dnglab?rev=a85f7a1622c9b57c7a15f202b47f45a04a8850dc#a85f7a1622c9b57c7a15f202b47f45a04a8850dc"
 dependencies = [
  "backtrace",
  "bitstream-io",
@@ -3443,6 +3443,7 @@ dependencies = [
  "log",
  "md5",
  "memmap2",
+ "moxcms",
  "multiversion 0.8.1",
  "num",
  "num_enum",
