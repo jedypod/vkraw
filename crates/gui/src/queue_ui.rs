@@ -7,6 +7,7 @@ use crate::{
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Ui, pos2, vec2};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     rc::Rc,
 };
 use vkraw_app::{
@@ -17,6 +18,10 @@ use vkraw_core::scheduling::Stage;
 
 const ROW: f32 = 22.;
 const INDENT: f32 = 16.;
+const COPY_PATHS_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
+    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
+    Key::C,
+);
 
 #[derive(Default)]
 pub struct QueueView {
@@ -175,6 +180,111 @@ impl QueueView {
     /// How many frames [`Self::selected_frames`] lists, without ordering them.
     pub fn selected_count(&self, queue: &Queue) -> usize {
         self.selected_set(queue).len()
+    }
+    /// Filepaths of the selected rows in tree order, without duplicates.
+    pub fn selected_paths(&self, queue: &Queue) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |path: PathBuf| {
+            if seen.insert(path.clone()) {
+                out.push(path);
+            }
+        };
+        fn walk(
+            nodes: &[Node],
+            selected: &HashSet<NodeKey>,
+            queue: &Queue,
+            push: &mut impl FnMut(PathBuf),
+        ) {
+            for node in nodes {
+                if selected.contains(&node.key) {
+                    match &node.key {
+                        NodeKey::Root(id) => {
+                            if let Some(root) = queue.root(*id) {
+                                push(root.path.clone());
+                            }
+                        }
+                        NodeKey::Folder(id, rel) => {
+                            if let Some(root) = queue.root(*id) {
+                                push(root.path.join(rel));
+                            }
+                        }
+                        NodeKey::Loose => {
+                            for &frame_id in &node.frames {
+                                if let Some(frame) = queue.frame(frame_id) {
+                                    push(frame.located.clone());
+                                }
+                            }
+                        }
+                        NodeKey::Sequence(_) => {
+                            if let Some(frame) = node.frames.first().and_then(|&id| queue.frame(id))
+                            {
+                                push(frame.located.clone());
+                            }
+                        }
+                        NodeKey::Frame(id) => {
+                            if let Some(frame) = queue.frame(*id) {
+                                push(frame.located.clone());
+                            }
+                        }
+                    }
+                }
+                walk(&node.children, selected, queue, push);
+            }
+        }
+        walk(&self.tree, &self.selected, queue, &mut push);
+        out
+    }
+    /// Expand selected folders: first level only, or all nested folders when `recursive`.
+    fn expand_selected(&mut self, recursive: bool) {
+        let mut to_expand = Vec::new();
+        fn walk(
+            nodes: &[Node],
+            selected: &HashSet<NodeKey>,
+            recursive: bool,
+            out: &mut Vec<NodeKey>,
+        ) {
+            for node in nodes {
+                if selected.contains(&node.key) && node.is_folder() {
+                    if recursive {
+                        Node::folders(std::slice::from_ref(node), out);
+                    } else {
+                        out.push(node.key.clone());
+                    }
+                }
+                walk(&node.children, selected, recursive, out);
+            }
+        }
+        walk(&self.tree, &self.selected, recursive, &mut to_expand);
+        self.expanded.extend(to_expand);
+    }
+    /// Collapse selected folders: first level only, or all nested folders when `recursive`.
+    /// Returns whether any folder was collapsed.
+    fn collapse_selected(&mut self, recursive: bool) -> bool {
+        let mut to_collapse = Vec::new();
+        fn walk(
+            nodes: &[Node],
+            selected: &HashSet<NodeKey>,
+            recursive: bool,
+            out: &mut Vec<NodeKey>,
+        ) {
+            for node in nodes {
+                if selected.contains(&node.key) && node.is_folder() {
+                    if recursive {
+                        Node::folders(std::slice::from_ref(node), out);
+                    } else {
+                        out.push(node.key.clone());
+                    }
+                }
+                walk(&node.children, selected, recursive, out);
+            }
+        }
+        walk(&self.tree, &self.selected, recursive, &mut to_collapse);
+        let mut changed = false;
+        for key in to_collapse {
+            changed |= self.expanded.remove(&key);
+        }
+        changed
     }
     fn selected_set(&self, queue: &Queue) -> HashSet<FrameId> {
         let mut set = HashSet::new();
@@ -372,6 +482,7 @@ impl QueueView {
                     app.open_viewer(frame, &ctx);
                 }
                 RowAction::Details(frame) => app.details = Some(frame),
+                RowAction::CopyPaths => copy_selected_paths(app, ui.ctx()),
                 RowAction::Remove => remove(app),
                 RowAction::Render => app.render_selection(),
             }
@@ -382,6 +493,7 @@ enum RowAction {
     Toggle(NodeKey),
     Open(FrameId),
     Details(FrameId),
+    CopyPaths,
     Remove,
     Render,
 }
@@ -433,6 +545,24 @@ fn empty(app: &mut VKrawApp, ui: &mut Ui) {
             }
         });
     });
+}
+fn copy_selected_paths(app: &mut VKrawApp, ctx: &egui::Context) {
+    let paths = app.queue_view.selected_paths(&app.queue);
+    if paths.is_empty() {
+        return;
+    }
+    let text = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    ctx.copy_text(text);
+    let message = if paths.len() == 1 {
+        format!("Copied filepath: {}", paths[0].display())
+    } else {
+        format!("Copied {} filepaths", paths.len())
+    };
+    app.info(Level::Info, message);
 }
 fn remove(app: &mut VKrawApp) {
     let frames = app.queue_view.selected_frames(&app.queue);
@@ -530,6 +660,7 @@ fn toolbar(app: &mut VKrawApp, ui: &mut Ui) {
     });
 }
 fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &Node)]) {
+    let copy_paths = ui.input_mut(|i| i.consume_shortcut(&COPY_PATHS_SHORTCUT));
     let input = ui.input(|i| {
         (
             i.key_pressed(Key::ArrowUp),
@@ -564,23 +695,25 @@ fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &No
         view.select(keys[next].clone(), keys, m);
         view.scroll_to = Some(next);
     }
-    if let Some(p) = position {
-        let key = keys[p].clone();
-        let folder = rows[p].1.is_folder();
-        if right && folder {
-            view.expanded.insert(key.clone());
-        }
-        if left {
-            if folder && view.expanded.remove(&key) {
-            } else {
-                // Move to the parent folder row.
-                let depth = rows[p].0;
-                if let Some(parent) = (0..p).rev().find(|&i| rows[i].0 < depth) {
-                    view.select(keys[parent].clone(), keys, egui::Modifiers::NONE);
-                    view.scroll_to = Some(parent);
-                }
+    if right {
+        view.expand_selected(modifiers.shift);
+    }
+    if left {
+        let collapsed = view.collapse_selected(modifiers.shift);
+        if !collapsed
+            && !modifiers.shift
+            && let Some(p) = position
+        {
+            // Move to the parent folder row.
+            let depth = rows[p].0;
+            if let Some(parent) = (0..p).rev().find(|&i| rows[i].0 < depth) {
+                view.select(keys[parent].clone(), keys, egui::Modifiers::NONE);
+                view.scroll_to = Some(parent);
             }
         }
+    }
+    if let Some(p) = position {
+        let key = keys[p].clone();
         if enter {
             match key {
                 NodeKey::Frame(f) => {
@@ -600,6 +733,9 @@ fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &No
                 }
             }
         }
+    }
+    if copy_paths {
+        copy_selected_paths(app, ui.ctx());
     }
     if delete {
         remove(app);
@@ -703,7 +839,7 @@ fn row(
             );
         }
         tooltip = format!(
-            "{} frames below this folder. Double-click or Left/Right to expand; selecting a folder selects its frames for Remove from queue.",
+            "{} frames below this folder. Double-click or Left/Right to expand; Shift+Left/Right collapses/expands nested folders; selecting a folder selects its frames for Remove from queue.",
             node.frames.len()
         );
         if narrow && let Some(summary) = summary.filter(|s| !s.is_empty()) {
@@ -889,6 +1025,19 @@ fn row(
                 .clicked()
         {
             action = Some(RowAction::Render);
+            ui.close();
+        }
+        let copy_label = if app.queue_view.selected.len() > 1 {
+            "Copy filepaths"
+        } else {
+            "Copy filepath"
+        };
+        let copy_shortcut = ui.ctx().format_shortcut(&COPY_PATHS_SHORTCUT);
+        if ui
+            .add(egui::Button::new(copy_label).shortcut_text(copy_shortcut))
+            .clicked()
+        {
+            action = Some(RowAction::CopyPaths);
             ui.close();
         }
         if ui

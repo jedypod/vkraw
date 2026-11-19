@@ -79,8 +79,10 @@ the viewer are added to the queue without changing the viewer's frame.
   queued frame**, including rows hidden by filters or collapsed folders, in
   natural path order.
 - Selection: click, Shift-click for a range, Ctrl/Cmd-click to toggle.
-  Keyboard: Up/Down move, Left/Right collapse/expand, Enter opens the viewer
-  or toggles a folder, Delete removes, Ctrl/Cmd+Z undoes. Double-click opens
+  Keyboard: Up/Down move, Left/Right collapse/expand the first level,
+  Shift+Left/Right collapse/expand nested folders recursively, Ctrl/Cmd+Shift+C
+  copies the selected item filepaths, Enter opens the viewer or toggles a
+  folder, Delete removes, Ctrl/Cmd+Z undoes. Double-click opens
   a frame in the viewer or toggles a folder.
 
 ### Image sequences

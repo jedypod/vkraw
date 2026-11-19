@@ -3115,3 +3115,176 @@ fn the_session_is_saved_at_an_interval_or_when_asked() {
     assert_eq!(save_now(true, true, secs(1)), SaveNow::Yes);
     assert_eq!(save_now(false, true, secs(1)), SaveNow::Yes);
 }
+
+#[test]
+fn queue_copy_filepath_from_context_menu_and_shortcut() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    let sub = root.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.dng"), dng::fixture_with_size(32, 24)).unwrap();
+    std::fs::write(root.join("c.dng"), dng::fixture_with_size(32, 24)).unwrap();
+    let root = std::fs::canonicalize(&root).unwrap();
+    let sub = std::fs::canonicalize(&sub).unwrap();
+    let c = std::fs::canonicalize(root.join("c.dng")).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root.clone()]);
+    until(&mut h, "import", |a| a.queue.len() == 2);
+    let root_key = vkraw_app::queue::NodeKey::Root(h.state().queue.roots()[0].id);
+    let sub_key = vkraw_app::queue::NodeKey::Folder(
+        h.state().queue.roots()[0].id,
+        std::path::PathBuf::from("sub"),
+    );
+    h.state_mut().queue_view.expanded.insert(root_key);
+    h.state_mut().queue_view.expanded.insert(sub_key.clone());
+    h.step();
+
+    let copied = |h: &Harness<'static, VKrawApp>| {
+        h.output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+    };
+
+    // Right-click a single frame row and choose "Copy filepath".
+    h.get_by_label("c.dng").click_secondary();
+    h.step();
+    h.step();
+    h.get_by_label_contains("Copy filepath").click();
+    h.step();
+    assert_eq!(copied(&h), Some(c.display().to_string()));
+
+    // Select both the subfolder and c.dng, then press Ctrl+Shift+C.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "c.dng")
+        .click();
+    h.step();
+    h.state_mut().queue_view.selected.insert(sub_key);
+    h.step();
+    // Send just the key-down event so h.output() is the frame that handles it
+    // (key_press_modifiers steps again for key-up and clears platform_output).
+    h.event(egui::Event::Key {
+        key: egui::Key::C,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    });
+    h.step();
+    let expected_multi = format!("{}\n{}", sub.display(), c.display());
+    assert_eq!(copied(&h), Some(expected_multi.clone()));
+
+    // Right-click with multiple items selected shows "Copy filepaths".
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "c.dng")
+        .click_secondary();
+    h.step();
+    h.step();
+    h.get_by_label_contains("Copy filepaths").click();
+    h.step();
+    assert_eq!(copied(&h), Some(expected_multi));
+}
+
+#[test]
+fn queue_arrow_keys_expand_and_collapse_first_level_and_recursively() {
+    let d = tempfile::tempdir().unwrap();
+    let root1 = d.path().join("shoot1");
+    let deep1 = root1.join("mid1").join("deep1");
+    let root2 = d.path().join("shoot2");
+    let deep2 = root2.join("mid2").join("deep2");
+    std::fs::create_dir_all(&deep1).unwrap();
+    std::fs::create_dir_all(&deep2).unwrap();
+    std::fs::write(deep1.join("a.dng"), dng::fixture_with_size(32, 24)).unwrap();
+    std::fs::write(deep2.join("b.dng"), dng::fixture_with_size(32, 24)).unwrap();
+    let root1 = std::fs::canonicalize(&root1).unwrap();
+    let root2 = std::fs::canonicalize(&root2).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![root1.clone(), root2.clone()]);
+    until(&mut h, "import", |a| a.queue.len() == 2);
+    let id1 = h
+        .state()
+        .queue
+        .roots()
+        .iter()
+        .find(|r| r.path == root1)
+        .unwrap()
+        .id;
+    let id2 = h
+        .state()
+        .queue
+        .roots()
+        .iter()
+        .find(|r| r.path == root2)
+        .unwrap()
+        .id;
+    let r1 = vkraw_app::queue::NodeKey::Root(id1);
+    let m1 = vkraw_app::queue::NodeKey::Folder(id1, std::path::PathBuf::from("mid1"));
+    let d1 = vkraw_app::queue::NodeKey::Folder(id1, std::path::PathBuf::from("mid1/deep1"));
+    let r2 = vkraw_app::queue::NodeKey::Root(id2);
+    let m2 = vkraw_app::queue::NodeKey::Folder(id2, std::path::PathBuf::from("mid2"));
+    let d2 = vkraw_app::queue::NodeKey::Folder(id2, std::path::PathBuf::from("mid2/deep2"));
+
+    h.state_mut().queue_view.expanded.clear();
+    h.state_mut().queue_view.selected.clear();
+    h.state_mut().queue_view.selected.insert(r1.clone());
+    h.step();
+
+    // Right expands only the first level.
+    h.key_press(egui::Key::ArrowRight);
+    h.step();
+    assert!(h.state().queue_view.expanded.contains(&r1));
+    assert!(!h.state().queue_view.expanded.contains(&m1));
+    assert!(!h.state().queue_view.expanded.contains(&d1));
+
+    // Left collapses the first level.
+    h.key_press(egui::Key::ArrowLeft);
+    h.step();
+    assert!(!h.state().queue_view.expanded.contains(&r1));
+
+    // Shift+Right expands all nested folders recursively.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+    h.step();
+    for key in [&r1, &m1, &d1] {
+        assert!(h.state().queue_view.expanded.contains(key), "{key:?}");
+    }
+    assert!(!h.state().queue_view.expanded.contains(&r2));
+
+    // Left collapses only the first level; nested folders keep their state.
+    h.key_press(egui::Key::ArrowLeft);
+    h.step();
+    assert!(!h.state().queue_view.expanded.contains(&r1));
+    assert!(h.state().queue_view.expanded.contains(&m1));
+
+    // Shift+Left collapses recursively; a subsequent Right opens only the first level.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+    h.step();
+    for key in [&r1, &m1, &d1] {
+        assert!(!h.state().queue_view.expanded.contains(key), "{key:?}");
+    }
+    h.key_press(egui::Key::ArrowRight);
+    h.step();
+    assert!(h.state().queue_view.expanded.contains(&r1));
+    assert!(!h.state().queue_view.expanded.contains(&m1));
+    assert!(!h.state().queue_view.expanded.contains(&d1));
+
+    // Multi-select: Shift+Right and Shift+Left act on every selected item.
+    h.state_mut().queue_view.expanded.clear();
+    h.state_mut().queue_view.selected.insert(r2.clone());
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+    h.step();
+    for key in [&r1, &m1, &d1, &r2, &m2, &d2] {
+        assert!(h.state().queue_view.expanded.contains(key), "{key:?}");
+    }
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+    h.step();
+    for key in [&r1, &m1, &d1, &r2, &m2, &d2] {
+        assert!(!h.state().queue_view.expanded.contains(key), "{key:?}");
+    }
+}
