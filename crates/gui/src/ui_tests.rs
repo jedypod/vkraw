@@ -3187,6 +3187,50 @@ fn queue_copy_filepath_from_context_menu_and_shortcut() {
     h.get_by_label_contains("Copy filepaths").click();
     h.step();
     assert_eq!(copied(&h), Some(expected_multi));
+
+    // An image sequence copies with '#' hashes for its frame number.
+    let seq_dir = d.path().join("seq");
+    std::fs::create_dir_all(&seq_dir).unwrap();
+    for n in 1..=3 {
+        std::fs::write(
+            seq_dir.join(format!("shot_{n:04}.DNG")),
+            dng::fixture_with_size(32, 24),
+        )
+        .unwrap();
+    }
+    let seq_dir = std::fs::canonicalize(&seq_dir).unwrap();
+    h.state_mut().queue.set_detect_sequences(true);
+    add(&mut h, vec![seq_dir.clone()]);
+    until(&mut h, "sequence import", |a| a.queue.len() == 5);
+    let seq_key = h.state().queue.sequences()[0].key.clone();
+    let seq_node = vkraw_app::queue::NodeKey::Sequence(seq_key);
+    h.state_mut().queue_view.selected.clear();
+    h.state_mut().queue_view.selected.insert(seq_node);
+    h.step();
+    assert_eq!(
+        h.state().queue_view.selected_paths(&h.state().queue),
+        vec![seq_dir.join("shot_####.DNG")]
+    );
+
+    // Removing a clip drops its per-clip exposure and in/out range.
+    let c_key = vkraw_app::clip_exposure::ClipKey::File(c.clone());
+    let seq_clip_key = vkraw_app::clip_exposure::ClipKey::of(
+        &h.state().queue,
+        h.state().queue.sequences()[0].members[0].id,
+    )
+    .unwrap();
+    h.state_mut().clip_exposures.set(c_key.clone(), 1.5);
+    h.state_mut().clip_exposures.set(seq_clip_key.clone(), -1.0);
+    h.state_mut().clip_ranges.set_in(&seq_clip_key, Some(2));
+    h.step();
+    h.key_press(egui::Key::Delete);
+    h.step();
+    assert_eq!(h.state().clip_exposures.get(&seq_clip_key), None);
+    assert_eq!(h.state().clip_exposures.get(&c_key), Some(1.5));
+    assert_eq!(
+        h.state().clip_ranges.get(&seq_clip_key),
+        vkraw_app::clip_range::InOut::default()
+    );
 }
 
 #[test]
@@ -3285,6 +3329,25 @@ fn queue_arrow_keys_expand_and_collapse_first_level_and_recursively() {
     h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
     h.step();
     for key in [&r1, &m1, &d1, &r2, &m2, &d2] {
+        assert!(!h.state().queue_view.expanded.contains(key), "{key:?}");
+    }
+
+    // Select all in an expanded tree, Shift+Left to collapse all, then Right:
+    // only the first level opens, not the nested subfolders.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+    h.step();
+    for key in [&r1, &m1, &d1, &r2, &m2, &d2] {
+        assert!(!h.state().queue_view.expanded.contains(key), "{key:?}");
+    }
+    h.key_press(egui::Key::ArrowRight);
+    h.step();
+    assert!(h.state().queue_view.expanded.contains(&r1));
+    assert!(h.state().queue_view.expanded.contains(&r2));
+    for key in [&m1, &d1, &m2, &d2] {
         assert!(!h.state().queue_view.expanded.contains(key), "{key:?}");
     }
 }

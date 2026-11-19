@@ -55,6 +55,17 @@ impl ClipRanges {
     pub fn clear(&mut self, key: &ClipKey) {
         self.0.remove(key);
     }
+    /// Drop entries whose clips are no longer in `queue`. Returns whether any
+    /// entry was removed.
+    pub fn retain_in_queue(&mut self, queue: &Queue) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let present = ClipKey::present_in(queue);
+        let before = self.0.len();
+        self.0.retain(|key, _| present.contains(key));
+        self.0.len() != before
+    }
     fn put(&mut self, key: &ClipKey, range: InOut) {
         if range.is_full() {
             self.0.remove(key);
@@ -154,5 +165,9 @@ mod tests {
         let outside = ranges.outside(&queue);
         assert_eq!(outside, HashSet::from([a[0], a[4], a[5]]));
         assert!(b.iter().all(|f| !outside.contains(f)));
+        queue.remove(&a);
+        assert!(ranges.retain_in_queue(&queue));
+        assert_eq!(ranges.iter().count(), 0);
+        assert!(!ranges.retain_in_queue(&queue));
     }
 }

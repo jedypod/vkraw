@@ -9,7 +9,12 @@ use crate::{
     sequence::{self, Sequence},
     settings::{ClipExposureMode, Settings},
 };
-use std::{cmp::Ordering, collections::BTreeMap, path::Path, path::PathBuf, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use vkraw_core::color::exposure::ClipExposure;
 
 /// What an exposure belongs to: one file, or every frame of a file sequence.
@@ -29,6 +34,13 @@ impl ClipKey {
             Some(sequence) if !sequence.key.clip => Some(Self::of_sequence(sequence)),
             _ => Some(Self::File(queue.frame(frame)?.source.path.clone())),
         }
+    }
+    /// Every clip key currently represented by at least one frame in `queue`.
+    pub fn present_in(queue: &Queue) -> BTreeSet<Self> {
+        queue
+            .frames()
+            .filter_map(|frame| Self::of(queue, frame.id))
+            .collect()
     }
     fn of_sequence<T>(sequence: &Sequence<T>) -> Self {
         Self::Sequence(sequence.key.clone(), sequence.members[0].padding)
@@ -122,6 +134,17 @@ impl ClipExposures {
     /// Return `key` to the default.
     pub fn reset(&mut self, key: &ClipKey) {
         self.0.remove(key);
+    }
+    /// Drop entries whose clips are no longer in `queue`. Returns whether any
+    /// entry was removed.
+    pub fn retain_in_queue(&mut self, queue: &Queue) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let present = ClipKey::present_in(queue);
+        let before = self.0.len();
+        self.0.retain(|key, _| present.contains(key));
+        self.0.len() != before
     }
     pub fn iter(&self) -> impl Iterator<Item = (&ClipKey, f64)> {
         self.0.iter().map(|(key, stops)| (key, *stops))
@@ -344,5 +367,17 @@ mod tests {
                 ("/s/f_0003.dng", 1.)
             ]
         );
+        // Removing a clip or sequence drops its exposure entry when pruned.
+        queue.remove(&clip);
+        assert!(exposures.retain_in_queue(&queue));
+        assert_eq!(exposures.get(&file("/s/a.braw")), None);
+        assert_eq!(
+            exposures.get(&ClipKey::of(&queue, shots[0]).unwrap()),
+            Some(1.)
+        );
+        assert!(!exposures.retain_in_queue(&queue));
+        queue.remove(&shots);
+        assert!(exposures.retain_in_queue(&queue));
+        assert!(exposures.is_empty());
     }
 }

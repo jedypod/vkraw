@@ -216,10 +216,28 @@ impl QueueView {
                                 }
                             }
                         }
-                        NodeKey::Sequence(_) => {
-                            if let Some(frame) = node.frames.first().and_then(|&id| queue.frame(id))
+                        NodeKey::Sequence(seq_key) => {
+                            if seq_key.clip {
+                                if let Some(frame) =
+                                    node.frames.first().and_then(|&id| queue.frame(id))
+                                {
+                                    push(frame.located.clone());
+                                }
+                            } else if let Some(sequence) =
+                                queue.sequences().iter().find(|s| s.key == *seq_key)
+                                && let Some(first) = sequence.members.first()
                             {
-                                push(frame.located.clone());
+                                let mut name = seq_key.prefix.clone();
+                                name.push("#".repeat(first.padding.max(1)));
+                                let ext = queue
+                                    .frame(first.id)
+                                    .and_then(|f| f.located.extension())
+                                    .unwrap_or(seq_key.extension.as_os_str());
+                                if !ext.is_empty() {
+                                    name.push(".");
+                                    name.push(ext);
+                                }
+                                push(seq_key.directory.join(name));
                             }
                         }
                         NodeKey::Frame(id) => {
@@ -235,54 +253,51 @@ impl QueueView {
         walk(&self.tree, &self.selected, queue, &mut push);
         out
     }
-    /// Expand selected folders: first level only, or all nested folders when `recursive`.
-    fn expand_selected(&mut self, recursive: bool) {
+    /// Expand visible selected folders: first level only, or all nested folders
+    /// when `recursive`.
+    fn expand_selected(&mut self, rows: &[(usize, &Node)], recursive: bool) {
         let mut to_expand = Vec::new();
-        fn walk(
-            nodes: &[Node],
-            selected: &HashSet<NodeKey>,
-            recursive: bool,
-            out: &mut Vec<NodeKey>,
-        ) {
-            for node in nodes {
-                if selected.contains(&node.key) && node.is_folder() {
-                    if recursive {
-                        Node::folders(std::slice::from_ref(node), out);
-                    } else {
-                        out.push(node.key.clone());
-                    }
+        for (_, node) in rows {
+            if self.selected.contains(&node.key) && node.is_folder() {
+                if recursive {
+                    Node::folders(std::slice::from_ref(*node), &mut to_expand);
+                } else {
+                    to_expand.push(node.key.clone());
                 }
-                walk(&node.children, selected, recursive, out);
             }
         }
-        walk(&self.tree, &self.selected, recursive, &mut to_expand);
         self.expanded.extend(to_expand);
     }
-    /// Collapse selected folders: first level only, or all nested folders when `recursive`.
+    /// Collapse visible selected folders: first level only, or all nested
+    /// folders when `recursive`. Descendants hidden by a collapsed folder are
+    /// dropped from `selected` so a subsequent `Right` expands only the first
+    /// level (the collapsed parent still selects its frames for export/removal).
     /// Returns whether any folder was collapsed.
-    fn collapse_selected(&mut self, recursive: bool) -> bool {
-        let mut to_collapse = Vec::new();
-        fn walk(
-            nodes: &[Node],
-            selected: &HashSet<NodeKey>,
-            recursive: bool,
-            out: &mut Vec<NodeKey>,
-        ) {
+    fn collapse_selected(&mut self, rows: &[(usize, &Node)], recursive: bool) -> bool {
+        fn collect_descendants(nodes: &[Node], out: &mut Vec<NodeKey>) {
             for node in nodes {
-                if selected.contains(&node.key) && node.is_folder() {
-                    if recursive {
-                        Node::folders(std::slice::from_ref(node), out);
-                    } else {
-                        out.push(node.key.clone());
-                    }
-                }
-                walk(&node.children, selected, recursive, out);
+                out.push(node.key.clone());
+                collect_descendants(&node.children, out);
             }
         }
-        walk(&self.tree, &self.selected, recursive, &mut to_collapse);
+        let mut to_collapse = Vec::new();
+        let mut to_deselect = Vec::new();
+        for (_, node) in rows {
+            if self.selected.contains(&node.key) && node.is_folder() {
+                if recursive {
+                    Node::folders(std::slice::from_ref(*node), &mut to_collapse);
+                } else {
+                    to_collapse.push(node.key.clone());
+                }
+                collect_descendants(&node.children, &mut to_deselect);
+            }
+        }
         let mut changed = false;
         for key in to_collapse {
             changed |= self.expanded.remove(&key);
+        }
+        for key in to_deselect {
+            self.selected.remove(&key);
         }
         changed
     }
@@ -570,6 +585,10 @@ fn remove(app: &mut VKrawApp) {
         return;
     }
     let outcome = app.queue.remove(&frames);
+    if app.clip_exposures.retain_in_queue(&app.queue) {
+        app.settings_changed();
+    }
+    app.clip_ranges.retain_in_queue(&app.queue);
     let mut text = format!(
         "Removed {} frames from the queue (source files are unchanged)",
         outcome.removed
@@ -696,10 +715,10 @@ fn keys_input(app: &mut VKrawApp, ui: &Ui, keys: &[NodeKey], rows: &[(usize, &No
         view.scroll_to = Some(next);
     }
     if right {
-        view.expand_selected(modifiers.shift);
+        view.expand_selected(rows, modifiers.shift);
     }
     if left {
-        let collapsed = view.collapse_selected(modifiers.shift);
+        let collapsed = view.collapse_selected(rows, modifiers.shift);
         if !collapsed
             && !modifiers.shift
             && let Some(p) = position

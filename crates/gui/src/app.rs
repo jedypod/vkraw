@@ -1532,7 +1532,9 @@ impl VKrawApp {
                 self.queue_view.expanded = s.expanded.into_iter().collect();
                 self.output_directory = s.output_directory;
                 self.clip_exposures = s.clip_exposures;
+                self.clip_exposures.retain_in_queue(&self.queue);
                 self.clip_ranges = s.clip_ranges;
+                self.clip_ranges.retain_in_queue(&self.queue);
                 {
                     let mut viewer = self.viewer.lock().unwrap();
                     viewer.state.display = s.display;
