@@ -20,8 +20,8 @@ toml = "=0.8.23"
 clap = { version = "=4.6.7", features = ["derive"] }
 glob = "=0.3.4"
 exr = { git = "https://github.com/jedypod/exrs", branch = "htj2k-decode-into", default-features = false, features = ["htj2k-simd"] }
-# dnglab main (a85f7a16)
-rawler = { git = "https://github.com/dnglab/dnglab", rev = "a85f7a1622c9b57c7a15f202b47f45a04a8850dc" }
+# dnglab main (923e6afc)
+rawler = { git = "https://github.com/dnglab/dnglab", rev = "923e6afca17ef686d988a0c1dd5a09727573d57e" }
 tempfile = "3.23"
 ctrlc = "3.5"
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
