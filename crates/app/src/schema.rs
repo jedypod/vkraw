@@ -1095,7 +1095,7 @@ static FIELDS: &[Field] = &[
         id: "compression",
         label: "Compression",
         group: Group::Exr,
-        help: "DWAA is lossy; the others are lossless.",
+        help: "DWAA, DWAB and LJ2K are lossy; the others are lossless.",
         kind: |r| {
             Kind::Choice(
                 r.compressions
@@ -1119,7 +1119,7 @@ static FIELDS: &[Field] = &[
     },
     Field {
         id: "dwa-level",
-        label: "DWAA level",
+        label: "DWA level",
         group: Group::Exr,
         help: "Higher values give smaller files with more loss.",
         kind: |_| Kind::Float {
@@ -1136,7 +1136,30 @@ static FIELDS: &[Field] = &[
         inactive: |s| {
             exr_only(s).or_else(|| {
                 (!ExrCompression::parse(&s.compression).is_ok_and(|c| c.uses_level()))
-                    .then_some("Applies to DWAA compression")
+                    .then_some("Applies to DWAA and DWAB compression")
+            })
+        },
+    },
+    Field {
+        id: "lj2k-quality",
+        label: "LJ2K quality",
+        group: Group::Exr,
+        help: "Higher values give better quality with larger files (1–150).",
+        kind: |_| Kind::Float {
+            min: 1.,
+            max: 150.,
+            log: false,
+            slider: Some((1., 150.)),
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(vkraw_core::backend::widen(s.lj2k_quality)),
+        set: |s, v| v.float().map(|v| s.lj2k_quality = v as f32),
+        inactive: |s| {
+            exr_only(s).or_else(|| {
+                (!ExrCompression::parse(&s.compression).is_ok_and(|c| c.uses_lj2k_quality()))
+                    .then_some("Applies to LJ2K compression")
             })
         },
     },
@@ -1751,7 +1774,12 @@ mod tests {
         );
         assert_eq!(choices("highlight"), ["rhi", "gainmatch", "off"]);
         assert_eq!(choices("demosaic-transfer"), ["log", "linear"]);
-        assert_eq!(choices("compression"), ["dwaa", "piz", "zips", "zip"]);
+        assert_eq!(
+            choices("compression"),
+            [
+                "dwaa", "dwab", "piz", "zips", "zip", "htj2k32", "htj2k256", "lj2k"
+            ]
+        );
         assert_eq!(choices("gamut-builtin").len(), Gamut::BUILTIN_NAMES.len());
         for id in [
             "lowpass",

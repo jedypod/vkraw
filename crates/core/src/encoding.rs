@@ -23,62 +23,96 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExrCompression {
     Dwaa,
+    Dwab,
     Piz,
     Zips,
     Zip,
+    Htj2k32,
+    Htj2k256,
+    Lj2k,
 }
 impl ExrCompression {
-    pub const ALL: [Self; 4] = [Self::Dwaa, Self::Piz, Self::Zips, Self::Zip];
+    pub const ALL: [Self; 8] = [
+        Self::Dwaa,
+        Self::Dwab,
+        Self::Piz,
+        Self::Zips,
+        Self::Zip,
+        Self::Htj2k32,
+        Self::Htj2k256,
+        Self::Lj2k,
+    ];
     pub fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "dwaa" => Self::Dwaa,
+            "dwab" => Self::Dwab,
             "piz" => Self::Piz,
             "zips" => Self::Zips,
             "zip" => Self::Zip,
+            "htj2k32" => Self::Htj2k32,
+            "htj2k256" => Self::Htj2k256,
+            "lj2k" => Self::Lj2k,
             _ => anyhow::bail!("unknown EXR compression: {s}"),
         })
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Dwaa => "DWAA (lossy)",
+            Self::Dwab => "DWAB (lossy)",
             Self::Piz => "PIZ",
             Self::Zips => "ZIPS",
             Self::Zip => "ZIP",
+            Self::Htj2k32 => "HTJ2K32",
+            Self::Htj2k256 => "HTJ2K256",
+            Self::Lj2k => "LJ2K (lossy)",
         }
     }
     pub fn lossy(self) -> bool {
-        matches!(self, Self::Dwaa)
+        matches!(self, Self::Dwaa | Self::Dwab | Self::Lj2k)
     }
-    /// Whether the DWAA quality level applies.
+    /// Whether the DWA quality level applies.
     pub fn uses_level(self) -> bool {
-        matches!(self, Self::Dwaa)
+        matches!(self, Self::Dwaa | Self::Dwab)
+    }
+    /// Whether the LJ2K quality level applies.
+    pub fn uses_lj2k_quality(self) -> bool {
+        matches!(self, Self::Lj2k)
     }
     pub fn name(self) -> &'static str {
         match self {
             Self::Dwaa => "dwaa",
+            Self::Dwab => "dwab",
             Self::Piz => "piz",
             Self::Zips => "zips",
             Self::Zip => "zip",
+            Self::Htj2k32 => "htj2k32",
+            Self::Htj2k256 => "htj2k256",
+            Self::Lj2k => "lj2k",
         }
     }
     /// Scanlines per EXR block. Encoder parallelism and the codec allowance
-    /// are counted in 32-scanline slots; smaller blocks share a slot.
+    /// are counted in at-least-32-scanline slots; smaller blocks share a slot.
     fn rows_per_block(self) -> usize {
         match self {
-            Self::Dwaa | Self::Piz => 32,
+            Self::Dwaa | Self::Piz | Self::Htj2k32 => 32,
+            Self::Dwab | Self::Htj2k256 | Self::Lj2k => 256,
             Self::Zip => 16,
             Self::Zips => 1,
         }
     }
-    fn compression(self, level: f32) -> Compression {
+    fn compression(self, dwa_level: f32, lj2k_quality: f32) -> Compression {
         match self {
-            Self::Dwaa => Compression::DWAA(Some(level)),
+            Self::Dwaa => Compression::DWAA(Some(dwa_level)),
+            Self::Dwab => Compression::DWAB(Some(dwa_level)),
             Self::Piz => Compression::PIZ,
             Self::Zips => Compression::ZIP1,
             Self::Zip => Compression::ZIP16,
+            Self::Htj2k32 => Compression::HTJ2K32,
+            Self::Htj2k256 => Compression::HTJ2K256,
+            Self::Lj2k => Compression::LJ2K(Some(lj2k_quality)),
         }
     }
-    /// Conservative allowance per concurrent 32-scanline slot, plus shared
+    /// Conservative allowance per concurrent slot, plus shared
     /// lookup tables. It covers a compressing batch and the previous batch
     /// being written, which overlap.
     pub fn allowance(self, size: Size, parallel_blocks: usize) -> Result<usize> {
@@ -86,9 +120,10 @@ impl ExrCompression {
             parallel_blocks > 0,
             "parallel EXR block limit must be positive"
         );
+        let slot_rows = self.rows_per_block().max(32);
         size.width
             .max(size.height)
-            .checked_mul(32 * 6 * 32)
+            .checked_mul(slot_rows * 6 * 32)
             .and_then(|n| n.checked_mul(parallel_blocks))
             .and_then(|n| n.checked_add(2 * 1024 * 1024))
             .context("codec allowance overflows")
@@ -122,6 +157,7 @@ pub struct ExrSettings {
     pub sample_type: ExrSampleType,
     pub compression: ExrCompression,
     pub dwa_level: f32,
+    pub lj2k_quality: f32,
     pub overwrite: bool,
     /// Maximum concurrent blocks; None lets the scheduler choose from workers and budget.
     pub parallel_blocks: Option<usize>,
@@ -135,6 +171,9 @@ pub struct ExrSettings {
     pub pixel_aspect: PixelAspect,
 }
 impl ExrSettings {
+    /// Valid range of [`Self::lj2k_quality`], matching OpenEXR.
+    pub const LJ2K_QUALITY_RANGE: std::ops::RangeInclusive<f32> =
+        Compression::MIN_LJ2K_QUALITY..=Compression::MAX_LJ2K_QUALITY;
     /// Concurrent encoder slots, each with a 32-scanline codec allowance.
     pub(crate) fn block_limit(&self, size: Size, threads: usize) -> Result<usize> {
         ensure!(
@@ -161,6 +200,7 @@ impl Default for ExrSettings {
             sample_type: ExrSampleType::Half,
             compression: ExrCompression::Dwaa,
             dwa_level: 45.,
+            lj2k_quality: Compression::DEFAULT_LJ2K_QUALITY,
             overwrite: false,
             parallel_blocks: None,
             codec_bytes_per_pixel: 0,
@@ -242,7 +282,15 @@ pub fn write_pending(
     );
     ensure!(
         settings.dwa_level.is_finite() && settings.dwa_level >= 0.,
-        "DWAA level must be finite and nonnegative"
+        "DWA level must be finite and nonnegative"
+    );
+    ensure!(
+        settings.lj2k_quality.is_finite()
+            && (Compression::MIN_LJ2K_QUALITY..=Compression::MAX_LJ2K_QUALITY)
+                .contains(&settings.lj2k_quality),
+        "LJ2K quality must be finite and within {}–{}",
+        Compression::MIN_LJ2K_QUALITY,
+        Compression::MAX_LJ2K_QUALITY
     );
     // Half cannot represent values above 65504. Reject instead of silently
     // replacing scene-linear headroom by infinities.
@@ -494,7 +542,9 @@ fn attributes(metadata: &Metadata, settings: &ExrSettings) -> Result<LayerAttrib
 }
 fn encoding(settings: &ExrSettings) -> Encoding {
     Encoding {
-        compression: settings.compression.compression(settings.dwa_level),
+        compression: settings
+            .compression
+            .compression(settings.dwa_level, settings.lj2k_quality),
         blocks: Blocks::ScanLines,
         line_order: LineOrder::Increasing,
     }
@@ -512,7 +562,15 @@ fn write_image<'a, C: WritableChannels<'a>>(
     );
     ensure!(
         settings.dwa_level.is_finite() && settings.dwa_level >= 0.,
-        "DWAA level must be finite and nonnegative"
+        "DWA level must be finite and nonnegative"
+    );
+    ensure!(
+        settings.lj2k_quality.is_finite()
+            && (Compression::MIN_LJ2K_QUALITY..=Compression::MAX_LJ2K_QUALITY)
+                .contains(&settings.lj2k_quality),
+        "LJ2K quality must be finite and within {}–{}",
+        Compression::MIN_LJ2K_QUALITY,
+        Compression::MAX_LJ2K_QUALITY
     );
     let aspect = output.attributes.pixel_aspect;
     ensure!(
@@ -531,7 +589,7 @@ fn write_image<'a, C: WritableChannels<'a>>(
         // Batches are sized in 32-scanline slots, so one-line ZIPS blocks keep
         // every worker busy instead of synchronizing after each few lines.
         let blocks = settings.block_limit(size, rayon::current_num_threads())?
-            * (32 / settings.compression.rows_per_block());
+            * (32 / settings.compression.rows_per_block()).max(1);
         block::write(&mut buffered, headers, true, |meta, writer| {
             let mut indices = block::enumerate_ordered_header_block_indices(&meta.headers);
             let compress = |batch: Vec<(usize, block::BlockIndex)>| -> exr::error::Result<Vec<_>> {
@@ -591,6 +649,8 @@ mod tests {
             ExrCompression::Piz,
             ExrCompression::Zips,
             ExrCompression::Zip,
+            ExrCompression::Htj2k32,
+            ExrCompression::Htj2k256,
         ] {
             let path = dir.path().join(format!("{}.exr", compression.name()));
             let settings = ExrSettings {
@@ -636,7 +696,7 @@ mod tests {
             );
             assert_eq!(before, std::fs::read(&path).unwrap());
         }
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 5);
     }
     #[test]
     fn batching_and_pipelining_do_not_change_bytes_and_pending_files_publish_once() {

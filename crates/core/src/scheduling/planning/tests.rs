@@ -615,12 +615,7 @@ fn explicit_blocks_keep_their_cap_and_small_images_bound_work() {
     assert_eq!(resources.settings.parallel_blocks, Some(8));
     assert!(bytes > schedule.memory_limit); // Explicit mode never silently falls back.
     settings.parallel_blocks = None;
-    for compression in [
-        encoding::ExrCompression::Dwaa,
-        encoding::ExrCompression::Piz,
-        encoding::ExrCompression::Zip,
-        encoding::ExrCompression::Zips,
-    ] {
+    for compression in encoding::ExrCompression::ALL {
         settings.compression = compression;
         assert_eq!(
             settings.block_limit(Size::new(1, 1).unwrap(), 32).unwrap(),

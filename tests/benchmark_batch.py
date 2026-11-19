@@ -35,7 +35,11 @@ def main():
     parser.add_argument("--backend", choices=["cpu", "gpu"], default="gpu")
     parser.add_argument("--timeout", type=float, default=300, help="Seconds allowed per batch")
     parser.add_argument("--memory-limit", default="16GiB")
-    parser.add_argument("--compression", choices=["piz", "dwaa", "zip", "zips"], default="piz")
+    parser.add_argument(
+        "--compression",
+        choices=["piz", "dwaa", "dwab", "zip", "zips", "htj2k32", "htj2k256", "lj2k"],
+        default="piz",
+    )
     parser.add_argument("--sample-type", choices=["float", "half"], default="float")
     parser.add_argument("--max-absolute-error", type=float, default=0.)
     parser.add_argument("--max-scaled-error", type=float, default=0., help="Maximum |delta| / max(1, |reference|)")

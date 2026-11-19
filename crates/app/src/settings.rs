@@ -539,6 +539,7 @@ pub struct Settings {
     pub sample_type: SampleType,
     pub compression: String,
     pub dwa_level: f32,
+    pub lj2k_quality: f32,
     pub format: Format,
     pub prores: ProResSettings,
     /// Output name template for image-sequence frames; see
@@ -612,6 +613,7 @@ impl Default for Settings {
             // The command line's default; the low-level core default is DWAA.
             compression: ExrCompression::Zips.name().into(),
             dwa_level: ExrSettings::default().dwa_level,
+            lj2k_quality: ExrSettings::default().lj2k_quality,
             format: Format::Exr,
             prores: ProResSettings::default(),
             sequence_name: crate::sequence_name::DEFAULT.into(),
@@ -1220,10 +1222,21 @@ impl Settings {
                 if !(self.dwa_level.is_finite() && self.dwa_level >= 0.) {
                     issue(
                         "dwa-level",
-                        "DWAA level must be finite and nonnegative".into(),
+                        "DWA level must be finite and nonnegative".into(),
                     );
                 }
                 export.push(("dwa-level".into(), self.dwa_level.to_string()));
+            }
+            if compression.uses_lj2k_quality() {
+                if !(self.lj2k_quality.is_finite()
+                    && ExrSettings::LJ2K_QUALITY_RANGE.contains(&self.lj2k_quality))
+                {
+                    issue(
+                        "lj2k-quality",
+                        "LJ2K quality must be finite and within 1–150".into(),
+                    );
+                }
+                export.push(("lj2k-quality".into(), self.lj2k_quality.to_string()));
             }
             export.push(("sample-type".into(), sample_type.name().into()));
         }
@@ -1325,6 +1338,7 @@ impl Settings {
                 sample_type,
                 compression,
                 dwa_level: self.dwa_level,
+                lj2k_quality: self.lj2k_quality,
                 overwrite: self.existing == Existing::Replace,
                 parallel_blocks: self.encoder_blocks,
                 codec_bytes_per_pixel: 0,

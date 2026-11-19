@@ -1443,6 +1443,11 @@ fn encode_frame(
     ] {
         frame.metadata.insert(key.into(), value);
     }
+    if settings.compression.uses_lj2k_quality() {
+        frame
+            .metadata
+            .insert("lj2k-quality".into(), settings.lj2k_quality.to_string());
+    }
     match &frame.pixels {
         develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
             &job.output,

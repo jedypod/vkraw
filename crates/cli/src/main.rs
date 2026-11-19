@@ -195,6 +195,8 @@ struct Cli {
     compression: String,
     #[arg(long, default_value_t = 45., help_heading = "EXR", help = help("dwa-level"))]
     dwa_level: f32,
+    #[arg(long, default_value_t = 110., help_heading = "EXR", help = help("lj2k-quality"))]
+    lj2k_quality: f32,
     #[arg(long, default_value = "half", value_parser = choices("sample-type"),
         help_heading = "EXR", help = help("sample-type"))]
     sample_type: String,
@@ -490,6 +492,7 @@ fn settings(c: &Cli) -> Result<Settings> {
         ("sample-type", choice(&c.sample_type)),
         ("compression", choice(&c.compression)),
         ("dwa-level", Value::Float(widen(c.dwa_level))),
+        ("lj2k-quality", Value::Float(widen(c.lj2k_quality))),
         ("existing", Value::Bool(c.overwrite)),
         ("format", choice(&c.format)),
         ("backend", choice(&c.backend)),

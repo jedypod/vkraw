@@ -28,12 +28,7 @@ fn reference_openexr_interoperability() {
     }
     let expected = dir.path().join("expected.bin");
     std::fs::write(&expected, bytes).unwrap();
-    for compression in [
-        ExrCompression::Dwaa,
-        ExrCompression::Piz,
-        ExrCompression::Zips,
-        ExrCompression::Zip,
-    ] {
+    for compression in ExrCompression::ALL {
         let path = dir.path().join(format!("{}.exr", compression.name()));
         let mut metadata = Metadata::new();
         metadata.insert("output-transfer".into(), "linear".into());
@@ -164,12 +159,7 @@ fn bounded_parallel_encoding_preserves_serial_bytes_for_all_codecs_and_shapes() 
         .num_threads(3)
         .build()
         .unwrap();
-    for compression in [
-        ExrCompression::Dwaa,
-        ExrCompression::Piz,
-        ExrCompression::Zip,
-        ExrCompression::Zips,
-    ] {
+    for compression in ExrCompression::ALL {
         for (shape, (image, crop)) in shapes.iter().enumerate() {
             let crop = *crop;
             let serial = dir.path().join("serial.exr");
@@ -238,6 +228,23 @@ fn invalid_block_limits_and_samples_do_not_create_files() {
         )
         .is_err()
     );
+    for quality in [0., 151., f32::NAN] {
+        assert!(
+            encoding::write(
+                &dir.path().join("invalid.exr"),
+                &image,
+                Rect::full(size),
+                &ExrSettings {
+                    compression: ExrCompression::Lj2k,
+                    lj2k_quality: quality,
+                    ..Default::default()
+                },
+                &Metadata::new(),
+                None
+            )
+            .is_err()
+        );
+    }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     assert!(ExrCompression::Dwaa.allowance(size, 0).is_err());
     assert!(ExrCompression::Dwaa.allowance(size, usize::MAX).is_err());
