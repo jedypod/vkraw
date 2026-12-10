@@ -669,7 +669,10 @@ sequence's timing; failures are still reported and make the run fail.
 The codes are rounded from the curve and LUT output, clipped to 0–1. Files
 carry no colour profile, so viewers read them as sRGB; choose a LUT for that
 display. Frames develop and encode in parallel; the conversion runs on the CPU
-from half-float frames, and each file is coded on one thread.
+from half-float frames. A baseline file is coded in horizontal strips on
+several threads and joined with standard restart markers (DRI/RSTn), which
+every JPEG decoder reads; its pixels are those one encoder would write.
+Progressive and optimized-Huffman files are coded on one thread.
 
 - `--jpeg-quality` 1–100 (default 95).
 - `--jpeg-subsampling` `444` (default; full colour resolution), `422` or

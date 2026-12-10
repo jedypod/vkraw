@@ -965,11 +965,22 @@ flowchart TB
   temporary file as an EXR. Names, skipping and overwriting follow EXR output;
   the format only supplies the `.jpg` extension.
 - **CPU only.** There is no device conversion yet: the codes are computed on
-  the host from the half-float frame, and each file is coded on one thread.
+  the host from the half-float frame.
+- **Strips in parallel.** A baseline file is cut into horizontal strips of
+  whole MCU rows (8 or 16 pixels), as many as the encoder lane's share of the
+  pool, each coded by its own jpeg-encoder with a restart interval equal to
+  its MCU count. jpeg-encoder writes a restart marker only before an MCU, so
+  each strip ends exactly where one goes: `splice` keeps the first strip's
+  headers (height patched), then every strip's scan data with RSTn between.
+  The result is byte for byte the file one encoder writes with that interval,
+  which a test checks. About 10x on 24 MP with 32 threads (514 → 52 ms).
+  Progressive scans and optimized Huffman tables span the image, so those
+  stay on one thread. The interval is 16-bit, which caps a strip's height on
+  very wide frames.
 - **Pixel aspect** goes in the JFIF density as a unitless ratio, the same
   fraction a movie's `pasp` uses. Files carry no colour profile or metadata.
-- **Memory.** Planning reserves the 8-bit codes and the coded file per pixel
-  on top of the developed frame.
+- **Memory.** Planning reserves the 8-bit codes, the coded strips and the
+  spliced file per pixel on top of the developed frame.
 
 ## Crop and size
 
