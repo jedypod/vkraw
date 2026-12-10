@@ -1416,9 +1416,13 @@ fn encode_frame(
         PixelAspect::Custom(_) => "custom",
     };
     // The writer knows no source: hand it this frame's ratio.
-    let aspect = settings
+    let mut aspect = settings
         .pixel_aspect
         .resolve(frame.pixel_aspect, frame.applied_orientation);
+    if let Some(plan) = crate::framing::plan(&settings.framing, frame.crop, aspect)? {
+        frame_for_output(frame, &plan, &settings.framing)?;
+        aspect = plan.pixel_aspect;
+    }
     let settings = &ExrSettings {
         pixel_aspect: PixelAspect::Custom(aspect),
         ..settings.clone()
@@ -1486,6 +1490,29 @@ fn encode_frame(
             frame.output_gamut.as_ref(),
         ),
     }
+}
+/// Crop `frame` to `plan` or, when it changes size, replace its pixels by
+/// the resampled RGB, and record the framing in its metadata.
+fn frame_for_output(
+    frame: &mut develop::DevelopedFrame,
+    plan: &crate::framing::Plan,
+    framing: &crate::framing::Framing,
+) -> Result<()> {
+    crate::framing::ensure_host(&frame.pixels)?;
+    if plan.is_crop_only() {
+        frame.crop = plan.crop;
+    } else {
+        let planes = plan.resample(&frame.pixels, framing.filter, None)?;
+        let planes = planes.map(|p| crate::image::Plane::new(plan.size, p));
+        let [r, g, b] = planes;
+        frame.pixels =
+            develop::DevelopedPixels::Rgb(crate::image::RgbImage::from_planes([r?, g?, b?])?);
+        frame.crop = crate::image::Rect::full(plan.size);
+    }
+    for (key, value) in crate::framing::metadata(framing) {
+        frame.metadata.insert(key.into(), value);
+    }
+    Ok(())
 }
 /// Develop `input` for inspection. `settings` contribute encoder choices to
 /// planning only; samples stay float32. `keep` converts the developed frame

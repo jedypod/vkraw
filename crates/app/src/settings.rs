@@ -1283,6 +1283,7 @@ impl Settings {
                         rate,
                         tags,
                         pixel_aspect: self.pixel_aspect(),
+                        framing: vkraw_core::framing::Framing::default(),
                     },
                     use_clip_rate: self.use_clip_fps,
                     display,
@@ -1313,6 +1314,7 @@ impl Settings {
                         progressive: j.progressive,
                         optimize_huffman: j.optimize_huffman,
                         pixel_aspect: self.pixel_aspect(),
+                        framing: vkraw_core::framing::Framing::default(),
                     },
                     display,
                 });
@@ -1456,6 +1458,7 @@ impl Settings {
                 parallel_blocks: self.encoder_blocks,
                 codec_bytes_per_pixel: 0,
                 pixel_aspect: self.pixel_aspect(),
+                framing: vkraw_core::framing::Framing::default(),
             },
             movie: movie_options,
             jpeg: jpeg_options,

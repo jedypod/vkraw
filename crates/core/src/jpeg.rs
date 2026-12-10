@@ -4,9 +4,10 @@
 //! transform and writes no colour profile, so the LUT decides how a viewer,
 //! which assumes sRGB, shows the file; without one it holds log codes.
 use crate::backend::ComputeBackend;
-use crate::color::output::{Planes, SPAN, Transform};
+use crate::color::output::{SPAN, Source, Transform};
 use crate::develop::{DevelopOptions, DevelopedFrame, DevelopedPixels};
 use crate::encoding::{self, ExrSampleType, ExrSettings, PendingFile};
+use crate::framing::Framing;
 use crate::image::{PixelAspect, Rect};
 use crate::scheduling::{self, BatchReport, Event, Job, ScheduleOptions, SharedResources};
 use anyhow::{Context, Result, bail, ensure};
@@ -78,6 +79,8 @@ pub struct Settings {
     /// The ratio the JFIF header declares; a batch resolves Auto for each
     /// frame from its source ([`PixelAspect::resolve`]).
     pub pixel_aspect: PixelAspect,
+    /// Crop and size, resampled on the colorspace's log codes.
+    pub framing: Framing,
 }
 impl Settings {
     pub const QUALITY_RANGE: std::ops::RangeInclusive<u8> = 1..=100;
@@ -91,6 +94,7 @@ impl Default for Settings {
             progressive: false,
             optimize_huffman: false,
             pixel_aspect: PixelAspect::Auto,
+            framing: Framing::default(),
         }
     }
 }
@@ -102,7 +106,11 @@ const CODEC_BYTES_PER_PIXEL: usize = 6;
 /// `crop` of `pixels` as interleaved 8-bit RGB codes through `transform`,
 /// rows converted in parallel on the current pool.
 pub fn rgb8(pixels: &DevelopedPixels, crop: Rect, transform: &Transform) -> Result<Vec<u8>> {
-    let (stride, planes) = Planes::of(pixels, crop)?;
+    codes8(&Source::Developed { pixels, crop }, transform)
+}
+/// [`rgb8`] of a framed [`Source`].
+pub fn codes8(source: &Source<'_>, transform: &Transform) -> Result<Vec<u8>> {
+    let (stride, planes, crop) = source.planes()?;
     let (w, h) = (crop.width, crop.height);
     ensure!(w > 0 && h > 0, "a JPEG frame cannot be empty");
     let mut out = vec![0u8; w * h * 3];
@@ -113,9 +121,9 @@ pub fn rgb8(pixels: &DevelopedPixels, crop: Rect, transform: &Transform) -> Resu
             let mut rgb = [[0f32; 3]; SPAN];
             for (i, out) in out.chunks_mut(SPAN * 3).enumerate() {
                 let rgb = &mut rgb[..out.len() / 3];
-                planes.read(start + i * SPAN, rgb);
+                planes.codes(start + i * SPAN, rgb, transform);
                 for (p, o) in rgb.iter().zip(out.as_chunks_mut::<3>().0) {
-                    *o = transform.apply(*p).map(code);
+                    *o = p.map(code);
                 }
             }
         });
@@ -177,8 +185,17 @@ pub fn write_pending(
     let aspect = settings
         .pixel_aspect
         .resolve(frame.pixel_aspect, frame.applied_orientation);
-    let rgb = rgb8(&frame.pixels, frame.crop, transform)?;
-    let data = encode(&rgb, frame.crop.width, frame.crop.height, aspect, settings)?;
+    let (source, aspect) = Source::framed(
+        &frame.pixels,
+        frame.crop,
+        &settings.framing,
+        aspect,
+        transform,
+    )?;
+    let (width, height) = source.size();
+    let rgb = codes8(&source, transform)?;
+    drop(source);
+    let data = encode(&rgb, width, height, aspect, settings)?;
     drop(rgb);
     let mut temporary = encoding::temporary_beside(path)?;
     temporary
@@ -207,6 +224,7 @@ pub fn run(
         sample_type: ExrSampleType::Half,
         overwrite,
         codec_bytes_per_pixel: CODEC_BYTES_PER_PIXEL,
+        framing: settings.framing,
         ..ExrSettings::default()
     };
     scheduling::run_with_encoder(
@@ -301,6 +319,7 @@ mod tests {
                         progressive,
                         optimize_huffman,
                         pixel_aspect: PixelAspect::Auto,
+                        framing: crate::framing::Framing::default(),
                     };
                     let data = encode(&rgb, 64, 48, 2., &settings).unwrap();
                     let (decoded, w, h) = decode(&data);

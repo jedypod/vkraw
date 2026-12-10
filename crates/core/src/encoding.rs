@@ -169,6 +169,9 @@ pub struct ExrSettings {
     /// source, so it records a custom ratio and Auto as 1; a batch resolves
     /// Auto for each frame from its source ([`PixelAspect::resolve`]).
     pub pixel_aspect: PixelAspect,
+    /// Crop and size, resampled on the scene-linear RGB. Memory planning
+    /// reads it for every format.
+    pub framing: crate::framing::Framing,
 }
 impl ExrSettings {
     /// Valid range of [`Self::lj2k_quality`], matching OpenEXR.
@@ -205,6 +208,7 @@ impl Default for ExrSettings {
             parallel_blocks: None,
             codec_bytes_per_pixel: 0,
             pixel_aspect: PixelAspect::Auto,
+            framing: crate::framing::Framing::default(),
         }
     }
 }

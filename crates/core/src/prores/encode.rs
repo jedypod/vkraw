@@ -3,7 +3,7 @@
 //! 4:4:4). Ported from Jed Smith's proresenc `convert.rs` and its encoder setup.
 use super::{ColorTags, FrameRate};
 use crate::color::output::Transform;
-use crate::color::output::{Planes, SPAN};
+use crate::color::output::{SPAN, Source};
 use crate::develop::DevelopedPixels;
 use crate::image::Rect;
 use anyhow::{Context, Result, bail, ensure};
@@ -101,6 +101,9 @@ pub struct Settings {
     /// The movie's pixel aspect ratio, resolved against the first frame's
     /// recorded ratio and orientation and written as its `pasp`.
     pub pixel_aspect: crate::image::PixelAspect,
+    /// Crop and size, resampled on the colorspace's log codes. Any framing
+    /// converts frames to Y'CbCr on the host.
+    pub framing: crate::framing::Framing,
 }
 
 /// `code = r·m[0] + g·m[1] + b·m[2] + m[3]` for one output component.
@@ -269,7 +272,11 @@ fn encode_row(
 /// YCbCr planes for `crop` of `pixels`, rows converted in parallel on the current pool:
 /// the host route, and the reference for a device's conversion.
 pub fn convert(pixels: &DevelopedPixels, crop: Rect, target: &VideoTarget) -> Result<VideoPlanes> {
-    let (stride, planes) = Planes::of(pixels, crop)?;
+    convert_source(&Source::Developed { pixels, crop }, target)
+}
+/// [`convert`] of a framed [`Source`].
+pub fn convert_source(source: &Source<'_>, target: &VideoTarget) -> Result<VideoPlanes> {
+    let (stride, planes, crop) = source.planes()?;
     let (w, h) = (crop.width, crop.height);
     let (is444, m, limits) = (target.is444, &target.rows, target.limits);
     let transform = target.transform();
@@ -291,10 +298,7 @@ pub fn convert(pixels: &DevelopedPixels, crop: Rect, target: &VideoTarget) -> Re
                 .zip(cr_row.as_chunks_mut::<2>().0.chunks_mut(chroma_span));
             for (i, (y, (cb, cr))) in spans.zip(chroma).enumerate() {
                 let rgb = &mut rgb[..y.len()];
-                planes.read(start + i * SPAN, rgb);
-                for p in rgb.iter_mut() {
-                    *p = transform.apply(*p);
-                }
+                planes.codes(start + i * SPAN, rgb, transform);
                 encode_row(rgb, is444, m, limits, y, cb, cr);
             }
         });
@@ -306,7 +310,11 @@ pub fn convert(pixels: &DevelopedPixels, crop: Rect, target: &VideoTarget) -> Re
 }
 
 /// Encode one picture of `width`×`height`, its slices coded on up to `threads` threads.
-fn compress(planes: VideoPlanes, settings: &Settings, threads: usize) -> Result<Vec<u8>> {
+pub(crate) fn compress(
+    planes: VideoPlanes,
+    settings: &Settings,
+    threads: usize,
+) -> Result<Vec<u8>> {
     let profile = settings.profile;
     let VideoPlanes {
         width,
@@ -431,6 +439,7 @@ mod tests {
     fn settings(profile: Profile) -> Settings {
         Settings {
             pixel_aspect: crate::image::PixelAspect::Auto,
+            framing: crate::framing::Framing::default(),
             profile,
             rate: FrameRate::new(24, 1).unwrap(),
             tags: ColorTags {

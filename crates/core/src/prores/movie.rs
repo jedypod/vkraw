@@ -9,7 +9,7 @@ use super::{
     mov::{MovWriter, VideoFormat},
 };
 use crate::backend::ComputeBackend;
-use crate::color::output::Transform;
+use crate::color::output::{Source, Transform};
 use crate::develop::DevelopOptions;
 use crate::encoding::{ExrSampleType, ExrSettings};
 use crate::scheduling::{
@@ -73,30 +73,58 @@ pub fn run(
         sample_type: ExrSampleType::Half,
         overwrite: movie.overwrite,
         codec_bytes_per_pixel: settings.profile.codec_bytes_per_pixel(),
+        framing: settings.framing,
         ..ExrSettings::default()
     };
     // The backend converts each frame to Y'CbCr where it can, reading back
     // only the codes; frames it returns as RGB are converted on the host.
+    // Framing crops and resamples host RGB, so it asks for that instead.
     let target = Arc::new(VideoTarget::new(transform.clone(), settings));
+    let framed = !settings.framing.is_identity();
     let mut writer: Option<MovWriter> = None;
     let batch = scheduling::run_with_encoder(
         movie.jobs,
         options,
         &exr,
-        Some(&target),
+        (!framed).then_some(&target),
         schedule,
         backend,
         shared,
         on_event,
         |_, frame, _, lanes| {
             let threads = rayon::current_num_threads() / lanes;
+            let pixel_aspect = settings
+                .pixel_aspect
+                .resolve(frame.pixel_aspect, frame.applied_orientation);
+            if !framed {
+                return Ok(Packet {
+                    data: encode::encode(
+                        &mut frame.pixels,
+                        frame.crop,
+                        &target,
+                        settings,
+                        threads,
+                    )?,
+                    width: frame.crop.width,
+                    height: frame.crop.height,
+                    pixel_aspect,
+                });
+            }
+            let (source, pixel_aspect) = Source::framed(
+                &frame.pixels,
+                frame.crop,
+                &settings.framing,
+                pixel_aspect,
+                transform,
+            )?;
+            let (width, height) = source.size();
+            let planes = encode::convert_source(&source, &target)?;
+            drop(source);
             Ok(Packet {
-                data: encode::encode(&mut frame.pixels, frame.crop, &target, settings, threads)?,
-                width: frame.crop.width,
-                height: frame.crop.height,
-                pixel_aspect: settings
-                    .pixel_aspect
-                    .resolve(frame.pixel_aspect, frame.applied_orientation),
+                data: encode::compress(planes, settings, threads)?,
+                width,
+                height,
+                pixel_aspect,
             })
         },
         |index, packet: Packet| {

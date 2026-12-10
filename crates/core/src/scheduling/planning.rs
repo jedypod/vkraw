@@ -541,14 +541,21 @@ fn host_bytes(
     let threads = settings
         .parallel_blocks
         .unwrap_or_else(rayon::current_num_threads);
+    // A framed output may be larger than the frame, and its resample holds
+    // the new pixels beside the developed ones.
+    let framed = settings.framing.bound(size)?;
+    let coded = Size::new(size.width.max(framed.width), size.height.max(framed.height))?;
+    let resample = settings.framing.scratch_bytes(size)?;
     let codec = settings
         .compression
-        .allowance(size, settings.block_limit(size, threads)?)?
+        .allowance(coded, settings.block_limit(coded, threads)?)?
         .checked_add(
-            size.pixels()
+            coded
+                .pixels()
                 .checked_mul(settings.codec_bytes_per_pixel)
                 .context("codec allowance overflows")?,
         )
+        .and_then(|c| c.checked_add(resample))
         .context("codec allowance overflows")?;
     if frame.layout == Layout::Rgb {
         let post = options.rgb_post_filter().is_some();

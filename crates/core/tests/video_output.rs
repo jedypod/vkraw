@@ -117,6 +117,7 @@ fn settings(profile: Profile) -> Settings {
             matrix: 1,
         },
         pixel_aspect: vkraw_core::image::PixelAspect::Auto,
+        framing: vkraw_core::framing::Framing::default(),
     }
 }
 fn target(settings: &Settings) -> Arc<VideoTarget> {
