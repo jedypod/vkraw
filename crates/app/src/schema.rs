@@ -35,12 +35,13 @@ pub enum Group {
     Geometry,
     Cfa,
     Exr,
+    Display,
     ProRes,
     Output,
     Performance,
 }
 impl Group {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Sensor,
         Self::Demosaic,
         Self::Highlights,
@@ -50,6 +51,7 @@ impl Group {
         Self::Geometry,
         Self::Cfa,
         Self::Exr,
+        Self::Display,
         Self::ProRes,
         Self::Output,
         Self::Performance,
@@ -65,6 +67,7 @@ impl Group {
             Self::Geometry => "Geometry",
             Self::Cfa => "CFA export",
             Self::Exr => "EXR",
+            Self::Display => "Colorspace and LUT",
             Self::ProRes => "ProRes",
             Self::Output => "Output",
             Self::Performance => "Performance",
@@ -370,13 +373,16 @@ fn clip_exposure_choice(mode: ClipExposureMode) -> Choice {
     choice(mode.id(), label, help)
 }
 fn gamut_off(s: &Settings) -> Inactive {
-    if s.movie() {
-        return Some("ProRes movies use their colorspace's gamut");
+    if s.display_referred() {
+        return Some("Display-referred output uses its colorspace's gamut");
     }
     (!s.gamut_applies()).then_some("Gamut conversion applies to developed output and CFA level 4")
 }
 fn exr_only(s: &Settings) -> Inactive {
-    s.movie().then_some("Applies to EXR output")
+    s.display_referred().then_some("Applies to EXR output")
+}
+fn display_only(s: &Settings) -> Inactive {
+    (!s.display_referred()).then_some("Applies to display-referred output")
 }
 fn prores_only(s: &Settings) -> Inactive {
     (!s.movie()).then_some("Applies to ProRes output")
@@ -1217,8 +1223,8 @@ static FIELDS: &[Field] = &[
     Field {
         id: "colorspace",
         label: "Colorspace",
-        group: Group::ProRes,
-        help: "The movie's camera log encoding: its gamut replaces the output gamut, and its log curve encodes scene-linear values. A LUT's input.",
+        group: Group::Display,
+        help: "The camera log encoding of display-referred output: its gamut replaces the output gamut, and its log curve encodes scene-linear values. A LUT's input.",
         kind: |_| {
             Kind::Choice(
                 COLORSPACES
@@ -1230,27 +1236,27 @@ static FIELDS: &[Field] = &[
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Choice(s.prores.colorspace.clone()),
-        set: |s, v| v.choice().map(|c| s.prores.colorspace = c),
-        inactive: prores_only,
+        get: |s| Value::Choice(s.display.colorspace.clone()),
+        set: |s, v| v.choice().map(|c| s.display.colorspace = c),
+        inactive: display_only,
     },
     Field {
         id: "lut",
         label: "LUT",
-        group: Group::ProRes,
-        help: "A 3D .cube LUT from the colorspace's log codes to display code values. It makes the movie display-referred, and the viewer previews through it. Drop a .cube file on the window to load it.",
+        group: Group::Display,
+        help: "A 3D .cube LUT from the colorspace's log codes to display code values; without one the output holds log codes. The viewer previews through it. Drop a .cube file on the window to load it.",
         kind: |_| Kind::Path(&["cube"]),
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Path(s.prores.lut.clone()),
-        set: |s, v| v.path().map(|p| s.prores.lut = p),
-        inactive: prores_only,
+        get: |s| Value::Path(s.display.lut.clone()),
+        set: |s, v| v.path().map(|p| s.display.lut = p),
+        inactive: display_only,
     },
     Field {
         id: "lut-output",
         label: "LUT output",
-        group: Group::ProRes,
+        group: Group::Display,
         help: "The display the LUT encodes for. Sets only the movie's colour tags; without a LUT movies are tagged unspecified.",
         kind: |_| {
             Kind::Choice(
@@ -1263,12 +1269,12 @@ static FIELDS: &[Field] = &[
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Choice(s.prores.lut_output.id().into()),
+        get: |s| Value::Choice(s.display.lut_output.id().into()),
         set: |s, v| {
-            find(&LutOutput::ALL, LutOutput::id, &v.choice()?).map(|o| s.prores.lut_output = o)
+            find(&LutOutput::ALL, LutOutput::id, &v.choice()?).map(|o| s.display.lut_output = o)
         },
         inactive: |s| {
-            prores_only(s).or_else(|| s.prores.lut.is_none().then_some("Applies with a LUT"))
+            prores_only(s).or_else(|| s.display.lut.is_none().then_some("Applies with a LUT"))
         },
     },
     Field {

@@ -2428,7 +2428,7 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
     });
     let app = h.state();
     assert_eq!(app.settings.format, vkraw_app::settings::Format::ProRes);
-    assert_eq!(app.settings.prores.lut.as_deref(), Some(lut.as_path()));
+    assert_eq!(app.settings.display.lut.as_deref(), Some(lut.as_path()));
     // The LUT applies in place of the gamma, which is kept for when it is off.
     assert!(viewer(app).applied_lut().is_some());
     assert_eq!(viewer(app).state.display.gamma, 2.4);
@@ -2447,7 +2447,7 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
         }));
     h.step();
     h.step();
-    assert!(h.state().settings.prores.lut.is_none());
+    assert!(h.state().settings.display.lut.is_none());
 }
 
 #[test]

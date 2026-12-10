@@ -294,6 +294,14 @@ impl Format {
             Self::ProRes => "prores",
         }
     }
+    /// Whether the format holds display-referred code values, made by the
+    /// [`DisplaySettings`] colorspace and LUT, rather than scene-linear RGB.
+    pub fn display_referred(self) -> bool {
+        match self {
+            Self::Exr => false,
+            Self::ProRes => true,
+        }
+    }
 }
 /// The display a LUT's output is encoded for: only the movie's colour tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -354,24 +362,53 @@ impl LutOutput {
         }
     }
 }
+/// How every display-referred format turns developed scene-linear RGB into
+/// code values: a camera log encoding, then an optional LUT. vkraw adds no
+/// display transform of its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct DisplaySettings {
+    /// A [`Colorspace`] id: the output's gamut and log curve.
+    pub colorspace: String,
+    /// A 3D `.cube` LUT applied to the log codes, making the output display-referred.
+    pub lut: Option<PathBuf>,
+    /// The display the LUT encodes for: a movie's colour tags.
+    pub lut_output: LutOutput,
+}
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            colorspace: "egamut2-tlog".into(),
+            lut: None,
+            lut_output: LutOutput::default(),
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ProResSettings {
     pub profile: String,
-    /// A [`Colorspace`] id: the movie's gamut and log curve.
-    pub colorspace: String,
-    /// A 3D `.cube` LUT applied to the log codes, making the movie display-referred.
-    pub lut: Option<PathBuf>,
-    pub lut_output: LutOutput,
 }
 impl Default for ProResSettings {
     fn default() -> Self {
         Self {
             profile: Profile::default().name().into(),
-            colorspace: "egamut2-tlog".into(),
-            lut: None,
-            lut_output: LutOutput::default(),
         }
+    }
+}
+/// A resolved display-referred conversion.
+#[derive(Clone, Debug)]
+pub struct DisplayOptions {
+    pub colorspace: &'static Colorspace,
+    pub lut: Option<PathBuf>,
+}
+impl DisplayOptions {
+    /// The per-pixel transform; reads the LUT file.
+    pub fn transform(&self) -> anyhow::Result<Transform> {
+        Ok(Transform {
+            curve: CurveTable::new(self.colorspace.curve),
+            cube: self.lut.as_deref().map(Cube::read).transpose()?,
+        })
     }
 }
 /// A resolved movie export.
@@ -381,8 +418,7 @@ pub struct MovieOptions {
     pub settings: vkraw_core::prores::encode::Settings,
     /// Whether a clip's movie keeps the rate the clip records.
     pub use_clip_rate: bool,
-    pub colorspace: &'static Colorspace,
-    pub lut: Option<PathBuf>,
+    pub display: DisplayOptions,
 }
 impl MovieOptions {
     /// The rate of a movie whose clip records `recorded`, if any.
@@ -391,13 +427,6 @@ impl MovieOptions {
             Some(rate) if self.use_clip_rate => rate,
             _ => self.settings.rate,
         }
-    }
-    /// The per-pixel transform; reads the LUT file.
-    pub fn transform(&self) -> anyhow::Result<Transform> {
-        Ok(Transform {
-            curve: CurveTable::new(self.colorspace.curve),
-            cube: self.lut.as_deref().map(Cube::read).transpose()?,
-        })
     }
 }
 /// Whether `path` names a `.cube` file, ignoring case.
@@ -539,6 +568,8 @@ pub struct Settings {
     pub dwa_level: f32,
     pub lj2k_quality: f32,
     pub format: Format,
+    /// The colorspace and LUT of display-referred formats.
+    pub display: DisplaySettings,
     pub prores: ProResSettings,
     /// Output name template for image-sequence frames; see
     /// [`crate::sequence_name`].
@@ -613,6 +644,7 @@ impl Default for Settings {
             dwa_level: ExrSettings::default().dwa_level,
             lj2k_quality: ExrSettings::default().lj2k_quality,
             format: Format::Exr,
+            display: DisplaySettings::default(),
             prores: ProResSettings::default(),
             sequence_name: crate::sequence_name::DEFAULT.into(),
             fps: 24.,
@@ -671,6 +703,11 @@ pub struct Effective {
     pub export: Vec<(String, String)>,
 }
 impl Effective {
+    /// The colorspace and LUT of display-referred output; None for
+    /// scene-linear output.
+    pub fn display(&self) -> Option<&DisplayOptions> {
+        self.movie.as_ref().map(|m| &m.display)
+    }
     /// Changes when previewed pixels can change.
     pub fn processing_key(&self) -> u64 {
         key(&self.processing)
@@ -768,6 +805,11 @@ impl Settings {
     /// ProRes movies are made from developed output; CFA export writes EXR.
     pub fn movie(&self) -> bool {
         self.format == Format::ProRes && self.developed()
+    }
+    /// Whether the output is display-referred, through the colorspace and
+    /// LUT of [`Self::display`]: developed output in such a format.
+    pub fn display_referred(&self) -> bool {
+        self.format.display_referred() && self.developed()
     }
     /// The pixel aspect ratio setting, as the viewer and the EXR apply it.
     pub fn pixel_aspect(&self) -> PixelAspect {
@@ -1044,17 +1086,18 @@ impl Settings {
             ClipExposure::Off
         };
         let movie = self.movie();
-        let colorspace = if movie {
-            let space = Colorspace::by_id(&self.prores.colorspace);
+        let display_referred = self.display_referred();
+        let colorspace = if display_referred {
+            let space = Colorspace::by_id(&self.display.colorspace);
             if let Err(e) = &space {
                 issue("colorspace", format!("{e:#}"));
             }
-            record("colorspace", self.prores.colorspace.clone());
+            record("colorspace", self.display.colorspace.clone());
             space.ok()
         } else {
             None
         };
-        let gamut = if movie {
+        let gamut = if display_referred {
             colorspace.map(|c| c.gamut())
         } else if self.gamut_applies() {
             let g = &self.gamut;
@@ -1172,26 +1215,16 @@ impl Settings {
             if let Err(e) = &profile {
                 issue("prores-profile", format!("{e:#}"));
             }
-            if let Some(lut) = &p.lut {
-                if !is_cube(lut) {
-                    issue("lut", format!("not a .cube LUT: {}", lut.display()));
-                } else if !lut.is_file() {
-                    issue("lut", format!("LUT file not found: {}", lut.display()));
-                }
-            }
-            let tags = match p.lut {
-                Some(_) => p.lut_output.tags(),
+            let d = &self.display;
+            let tags = match d.lut {
+                Some(_) => d.lut_output.tags(),
                 None => ColorTags::UNSPECIFIED,
             };
             export.push(("prores-profile".into(), p.profile.clone()));
             export.push(("fps".into(), self.fps.to_string()));
             export.push(("use-clip-fps".into(), self.use_clip_fps.to_string()));
-            export.push(("colorspace".into(), p.colorspace.clone()));
-            if let Some(lut) = &p.lut {
-                export.push(("lut".into(), lut.display().to_string()));
-                export.push(("lut-output".into(), p.lut_output.id().into()));
-            }
-            if let (Ok(profile), Ok(rate), Some(colorspace)) = (profile, rate, colorspace) {
+            let display = self.display_options(colorspace, &mut issue, &mut export);
+            if let (Ok(profile), Ok(rate), Some(display)) = (profile, rate, display) {
                 movie_options = Some(MovieOptions {
                     settings: vkraw_core::prores::encode::Settings {
                         profile,
@@ -1199,9 +1232,8 @@ impl Settings {
                         tags,
                         pixel_aspect: self.pixel_aspect(),
                     },
-                    colorspace,
-                    lut: p.lut.clone(),
                     use_clip_rate: self.use_clip_fps,
+                    display,
                 });
             }
         } else {
@@ -1351,6 +1383,38 @@ impl Settings {
             backend,
             processing,
             export,
+        })
+    }
+}
+impl Settings {
+    /// The resolved colorspace and LUT of display-referred output, with
+    /// their export settings recorded and problems reported; None when the
+    /// colorspace is unknown.
+    fn display_options(
+        &self,
+        colorspace: Option<&'static Colorspace>,
+        issue: &mut impl FnMut(&str, String),
+        export: &mut Vec<(String, String)>,
+    ) -> Option<DisplayOptions> {
+        let d = &self.display;
+        if let Some(lut) = &d.lut {
+            if !is_cube(lut) {
+                issue("lut", format!("not a .cube LUT: {}", lut.display()));
+            } else if !lut.is_file() {
+                issue("lut", format!("LUT file not found: {}", lut.display()));
+            }
+        }
+        export.push(("colorspace".into(), d.colorspace.clone()));
+        if let Some(lut) = &d.lut {
+            export.push(("lut".into(), lut.display().to_string()));
+            // Only a movie's colour tags record what the LUT outputs.
+            if self.movie() {
+                export.push(("lut-output".into(), d.lut_output.id().into()));
+            }
+        }
+        Some(DisplayOptions {
+            colorspace: colorspace?,
+            lut: d.lut.clone(),
         })
     }
 }
@@ -1735,13 +1799,13 @@ mod tests {
         s.compression = "unknown".into();
         let e = resolved(&s);
         let movie = e.movie.clone().unwrap();
-        assert_eq!(movie.colorspace.id, "egamut2-tlog");
+        assert_eq!(movie.display.colorspace.id, "egamut2-tlog");
         assert_eq!(e.develop.gamut.as_ref().unwrap().name, "egamut2");
         assert_eq!(movie.settings.tags, ColorTags::UNSPECIFIED);
         assert_eq!(movie.settings.rate, FrameRate::new(24, 1).unwrap());
         let (processing, export) = (e.processing_key(), e.export_key());
-        s.prores.lut = Some(lut.clone());
-        s.prores.lut_output = LutOutput::Rec2100Hlg;
+        s.display.lut = Some(lut.clone());
+        s.display.lut_output = LutOutput::Rec2100Hlg;
         let e = resolved(&s);
         assert_eq!(e.processing_key(), processing);
         assert_ne!(e.export_key(), export);
@@ -1749,13 +1813,13 @@ mod tests {
             e.movie.as_ref().unwrap().settings.tags,
             LutOutput::Rec2100Hlg.tags()
         );
-        assert!(e.movie.unwrap().transform().unwrap().cube.is_some());
-        s.prores.colorspace = "awg4-logc4".into();
+        assert!(e.movie.unwrap().display.transform().unwrap().cube.is_some());
+        s.display.colorspace = "awg4-logc4".into();
         let e = resolved(&s);
         assert_ne!(e.processing_key(), processing);
         assert_eq!(e.develop.gamut.unwrap().name, "awg4");
         // Invalid movie settings are reported against their own fields.
-        s.prores.lut = Some(dir.path().join("missing.cube"));
+        s.display.lut = Some(dir.path().join("missing.cube"));
         s.fps = 0.;
         s.prores.profile = "huge".into();
         let fields: Vec<_> = s

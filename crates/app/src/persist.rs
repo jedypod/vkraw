@@ -205,6 +205,20 @@ fn settings_from(mut raw: toml::Value, registries: &Registries) -> Result<(Setti
             );
         }
     }
+    // Before JPEG output, the colorspace and LUT were ProRes settings; every
+    // display-referred format now shares them.
+    if let toml::Value::Table(table) = &mut raw
+        && !table.contains_key("display")
+        && let Some(toml::Value::Table(prores)) = table.get_mut("prores")
+    {
+        let display: toml::Table = ["colorspace", "lut", "lut-output"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), prores.remove(key)?)))
+            .collect();
+        if !display.is_empty() {
+            table.insert("display".into(), display.into());
+        }
+    }
     let settings: Settings = raw.clone().try_into().context("invalid settings values")?;
     if let (toml::Value::Table(found), toml::Value::Table(known)) =
         (&raw, toml::Value::try_from(&settings)?)
@@ -985,9 +999,9 @@ mod tests {
         };
         s.prores.profile = "4444xq".into();
         s.fps = 24000. / 1001.;
-        s.prores.colorspace = "awg3-logc3".into();
-        s.prores.lut = Some("/looks/show.cube".into());
-        s.prores.lut_output = crate::settings::LutOutput::Rec2100Pq;
+        s.display.colorspace = "awg3-logc3".into();
+        s.display.lut = Some("/looks/show.cube".into());
+        s.display.lut_output = crate::settings::LutOutput::Rec2100Pq;
         let text = preset_text("movie", &s).unwrap();
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
@@ -1002,6 +1016,24 @@ mod tests {
             loaded.value.1.prores,
             crate::settings::ProResSettings::default()
         );
+    }
+    #[test]
+    fn colorspace_and_lut_saved_as_prores_settings_load_as_display_settings() {
+        let old = format!(
+            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nformat = \"prores\"\n\
+             [settings.prores]\nprofile = \"4444\"\ncolorspace = \"awg3-logc3\"\n\
+             lut = \"/looks/show.cube\"\nlut-output = \"rec2100-pq\"\n"
+        );
+        let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        let s = loaded.value.1;
+        assert_eq!(s.prores.profile, "4444");
+        assert_eq!(s.display.colorspace, "awg3-logc3");
+        assert_eq!(
+            s.display.lut.as_deref(),
+            Some(Path::new("/looks/show.cube"))
+        );
+        assert_eq!(s.display.lut_output, crate::settings::LutOutput::Rec2100Pq);
     }
     #[test]
     fn pixel_aspect_round_trips_in_presets_and_sessions_and_defaults_to_auto() {

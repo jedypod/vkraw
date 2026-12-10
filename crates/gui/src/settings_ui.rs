@@ -213,10 +213,12 @@ impl SettingsView {
                 }
                 plan(app, ui);
                 // The file format, then the chosen format's own settings:
-                // EXR's output gamut, or ProRes's colorspace in its place.
+                // EXR's output gamut, or a display-referred format's
+                // colorspace and LUT in its place, then its own settings.
                 let mut format = members(Group::Exr);
-                if app.settings.movie() {
+                if app.settings.display_referred() {
                     format.retain(|d| d.id == "format");
+                    format.extend(members(Group::Display));
                     format.extend(members(Group::ProRes));
                 } else {
                     format.extend(members(Group::Gamut));
@@ -236,10 +238,11 @@ impl SettingsView {
     }
 }
 /// Groups shown with the output settings rather than the process settings.
-const OUTPUT_GROUPS: [Group; 5] = [
+const OUTPUT_GROUPS: [Group; 6] = [
     Group::Output,
     Group::Exr,
     Group::Gamut,
+    Group::Display,
     Group::ProRes,
     Group::Performance,
 ];

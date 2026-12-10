@@ -851,7 +851,7 @@ fn convert_movies(
         );
     }
     plan.create_directories()?;
-    let transform = std::sync::Arc::new(options.transform()?);
+    let transform = std::sync::Arc::new(options.display.transform()?);
     let schedule = effective.schedule(Default::default());
     let cancellation = schedule.cancellation.clone();
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
@@ -896,8 +896,9 @@ fn convert_movies(
             settings.profile.label(),
             settings.rate.numerator(),
             settings.rate.denominator(),
-            options.colorspace.label,
+            options.display.colorspace.label,
             options
+                .display
                 .lut
                 .as_ref()
                 .map_or(String::new(), |l| format!(" through {}", l.display()))

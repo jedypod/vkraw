@@ -1644,13 +1644,13 @@ impl VKrawApp {
             }
         }));
     }
-    /// Show the movie LUT in the viewer while ProRes output has one, loading it when
-    /// its file or colorspace changes. A newly loaded LUT switches the viewer's
-    /// LUT preview on.
+    /// Show the output LUT in the viewer while display-referred output has one,
+    /// loading it when its file or colorspace changes. A newly loaded LUT
+    /// switches the viewer's LUT preview on.
     fn sync_viewer_lut(&mut self, viewer: &mut ViewerShared) {
-        let p = &self.settings.prores;
-        let wanted = match (&p.lut, self.settings.movie()) {
-            (Some(path), true) => vkraw_core::color::colorspace::Colorspace::by_id(&p.colorspace)
+        let d = &self.settings.display;
+        let wanted = match (&d.lut, self.settings.display_referred()) {
+            (Some(path), true) => vkraw_core::color::colorspace::Colorspace::by_id(&d.colorspace)
                 .ok()
                 .map(|c| (c, path.clone())),
             _ => None,
@@ -1726,11 +1726,11 @@ impl VKrawApp {
         if self.settings.cfa().is_some() {
             self.info(
                 Level::Error,
-                "LUTs apply to ProRes movies of developed frames; turn off CFA export first",
+                "LUTs apply to display-referred output of developed frames; turn off CFA export first",
             );
             return;
         }
-        if !self.settings.movie() {
+        if !self.settings.display_referred() {
             crate::settings_ui::set(
                 self,
                 "format",
@@ -1738,13 +1738,13 @@ impl VKrawApp {
             );
             self.info(
                 Level::Info,
-                "Export format switched to ProRes: LUTs apply to ProRes movies",
+                "Export format switched to ProRes: LUTs apply to display-referred output",
             );
         }
         self.info(Level::Info, format!("LUT {}", lut.display()));
         self.set_lut(Some(lut));
     }
-    /// Load or clear the movie LUT.
+    /// Load or clear the output LUT.
     pub(crate) fn set_lut(&mut self, lut: Option<PathBuf>) {
         crate::settings_ui::set(self, "lut", vkraw_app::schema::Value::Path(lut));
     }

@@ -1481,7 +1481,7 @@ fn run_movies(
     let resources = if writes.is_empty() {
         None
     } else {
-        let transform = match options.transform() {
+        let transform = match options.display.transform() {
             Ok(transform) => std::sync::Arc::new(transform),
             Err(e) => return reject(format!("{e:#}")),
         };
