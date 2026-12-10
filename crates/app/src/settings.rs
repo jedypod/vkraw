@@ -294,6 +294,13 @@ impl Format {
             Self::ProRes => "prores",
         }
     }
+    /// The extension of its files, without the dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Exr => "exr",
+            Self::ProRes => "mov",
+        }
+    }
     /// Whether the format holds display-referred code values, made by the
     /// [`DisplaySettings`] colorspace and LUT, rather than scene-linear RGB.
     pub fn display_referred(self) -> bool {
@@ -1342,6 +1349,7 @@ impl Settings {
             naming: Naming {
                 template: template.expect("issues are reported above"),
                 start: self.start_frame,
+                extension: format.extension(),
             },
             develop: DevelopOptions {
                 hot_pixels,

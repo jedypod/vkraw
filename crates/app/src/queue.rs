@@ -937,7 +937,7 @@ mod tests {
             let mut inputs: Vec<_> = ids.iter().map(|&f| q.input(f).unwrap()).collect();
             let naming = Naming {
                 template: Template::parse(template).unwrap(),
-                start: None,
+                ..Naming::default()
             };
             apply_detected(&mut inputs, &naming, q.detect_sequences()).unwrap();
             let i = ids.iter().position(|&f| f == id).unwrap();

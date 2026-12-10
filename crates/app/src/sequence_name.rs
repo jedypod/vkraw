@@ -1,11 +1,15 @@
 //! Output names of image-sequence frames from a template such as
-//! `{name}/{name}.%05d.exr`. The rendered template takes the sequence's place
+//! `{name}/{name}.%05d`. The rendered template takes the sequence's place
 //! in the mirrored source tree, as its movie does: a clip's place is the clip
 //! file, so the default writes a folder beside it; a file sequence's place is
 //! its folder, so the default writes into a folder of the same name and
-//! `{name}.%05d.exr` writes beside the folder. `{dir}` is the folder holding
+//! `{name}.%05d` writes beside the folder. `{dir}` is the folder holding
 //! the frames or clip; inputs named directly have none, and the empty
 //! folders that leaves are dropped.
+//!
+//! The output format supplies the file extension, for sequence frames and
+//! every other output alike. Templates written when names ended in `.exr`
+//! still parse: a trailing image extension is ignored.
 use crate::{discovery::DiscoveredInput, sequence};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -14,7 +18,9 @@ use std::{
 };
 use vkraw_core::{raw::Samples, source};
 
-pub const DEFAULT: &str = "{name}/{name}.%05d.exr";
+pub const DEFAULT: &str = "{name}/{name}.%05d";
+/// Extensions a template may end in, which the format's replaces.
+const IGNORED_EXTENSIONS: [&str; 3] = [".exr", ".jpg", ".jpeg"];
 /// The output number of a clip's first frame unless a start frame is set.
 pub const CLIP_START: u64 = 1001;
 
@@ -28,7 +34,8 @@ enum Part {
     /// The frame number, zero-padded to this many digits.
     Frame(usize),
 }
-/// A validated template: relative, `/`-separated, one frame number, `.exr`.
+/// A validated template: relative, `/`-separated, one frame number, no
+/// file extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template {
     parts: Vec<Part>,
@@ -40,12 +47,15 @@ pub struct Naming {
     /// The first output number; None keeps file sequences' own numbers and
     /// starts clips at [`CLIP_START`].
     pub start: Option<u64>,
+    /// The output format's file extension, without the dot.
+    pub extension: &'static str,
 }
 impl Default for Naming {
     fn default() -> Self {
         Self {
             template: Template::parse(DEFAULT).expect("default template"),
             start: None,
+            extension: "exr",
         }
     }
 }
@@ -109,15 +119,15 @@ impl Template {
                 c => text_part.push(c),
             }
         }
+        let lower = text_part.to_ascii_lowercase();
+        if let Some(extension) = IGNORED_EXTENSIONS.iter().find(|e| lower.ends_with(*e)) {
+            text_part.truncate(text_part.len() - extension.len());
+        }
         flush(&mut text_part, &mut parts);
         let frames = parts.iter().filter(|p| matches!(p, Part::Frame(_))).count();
         ensure!(
             frames == 1,
             "a sequence name needs exactly one frame number (%05d or #####), found {frames}"
-        );
-        ensure!(
-            matches!(parts.last(), Some(Part::Text(t)) if t.to_ascii_lowercase().ends_with(".exr")),
-            "a sequence name must end in .exr"
         );
         let template = Self { parts };
         // Check the folder structure with stand-in values.
@@ -147,7 +157,8 @@ impl Template {
             .iter()
             .any(|p| matches!(p, Part::Width | Part::Height))
     }
-    /// The relative output path. Size tokens render as `0` without a size.
+    /// The relative output path, without an extension. Size tokens render as
+    /// `0` without a size.
     pub fn render(&self, values: &Values) -> PathBuf {
         let (width, height) = values.size.unwrap_or_default();
         let mut out = OsString::new();
@@ -225,9 +236,14 @@ pub fn apply_detected(inputs: &mut [DiscoveredInput], naming: &Naming, files: bo
     );
     apply(inputs, naming, &groups(&sequences, Some))
 }
-/// Rename the outputs of the members of `groups`. Other inputs keep their
-/// mirrored names.
+/// Give every output the format's extension, and rename the outputs of the
+/// members of `groups`. Other inputs keep their mirrored names.
 pub fn apply(inputs: &mut [DiscoveredInput], naming: &Naming, groups: &[Group]) -> Result<()> {
+    // Mirrored names always have an extension (`.exr` from discovery), so
+    // this never replaces part of a name.
+    for input in inputs.iter_mut() {
+        input.relative_output.set_extension(naming.extension);
+    }
     for group in groups {
         let name = sequence_name(group.key);
         for &(id, number) in &group.members {
@@ -269,6 +285,10 @@ pub fn apply(inputs: &mut [DiscoveredInput], naming: &Naming, groups: &[Group]) 
                 .components()
                 .filter(|c| matches!(c, std::path::Component::Normal(_)))
                 .collect();
+            // Appended: the name may end in a frame number after a dot.
+            let mut rendered = rendered.into_os_string();
+            rendered.push(".");
+            rendered.push(naming.extension);
             input.relative_output = base.join(rendered);
         }
     }
@@ -294,14 +314,18 @@ mod tests {
     }
     #[test]
     fn templates_render_tokens_and_padded_numbers() {
-        assert_eq!(render(DEFAULT, 1001), "A001/A001.01001.exr");
-        assert_eq!(render("{name}.####.exr", 7), "A001.0007.exr");
-        assert_eq!(render("{name}_%d.EXR", 7), "A001_7.EXR");
-        assert_eq!(render("{name}.#.exr", 12345), "A001.12345.exr");
+        assert_eq!(render(DEFAULT, 1001), "A001/A001.01001");
+        assert_eq!(render("{name}.####", 7), "A001.0007");
+        assert_eq!(render("{name}.#", 12345), "A001.12345");
         assert_eq!(
-            render("{dir}/{width}x{height}/{name}.%05d.exr", 1),
-            "shoot/1920x1080/A001.00001.exr"
+            render("{dir}/{width}x{height}/{name}.%05d", 1),
+            "shoot/1920x1080/A001.00001"
         );
+        // The format supplies the extension: one in the template is ignored.
+        assert_eq!(render("{name}.####.exr", 7), "A001.0007");
+        assert_eq!(render("{name}_%d.EXR", 7), "A001_7");
+        assert_eq!(render("{name}.%d.jpeg", 7), "A001.7");
+        assert_eq!(render("{name}.%d.v2", 7), "A001.7.v2");
         assert!(Template::parse(DEFAULT).unwrap().has_folder());
         assert!(!Template::parse("{name}.%05d.exr").unwrap().has_folder());
         assert!(
@@ -315,7 +339,6 @@ mod tests {
         for (template, message) in [
             ("{name}.exr", "exactly one frame number"),
             ("{name}.%05d.%05d.exr", "exactly one frame number"),
-            ("{name}.%05d", "end in .exr"),
             ("{clip}.%05d.exr", "unknown token"),
             ("{name.%05d.exr", "unknown token"),
             ("name}.%05d.exr", "unmatched"),
@@ -383,19 +406,20 @@ mod tests {
         );
         // Beside the clip and in place of the sequence folder, from 1.
         let naming = Naming {
-            template: Template::parse("{name}.####.exr").unwrap(),
+            template: Template::parse("{name}.####").unwrap(),
             start: Some(1),
+            extension: "jpg",
         };
         let mut flat = inputs.clone();
         apply_detected(&mut flat, &naming, true).unwrap();
         assert_eq!(
             outputs(&flat),
             [
-                "shoot/A001.0001.exr",
-                "shoot/A001.0002.exr",
-                "shoot/B.0001.exr",
-                "shoot/B.0002.exr",
-                "shoot/still.exr"
+                "shoot/A001.0001.jpg",
+                "shoot/A001.0002.jpg",
+                "shoot/B.0001.jpg",
+                "shoot/B.0002.jpg",
+                "shoot/still.jpg"
             ]
         );
         // Without file sequence detection only clips are renamed.
@@ -446,6 +470,7 @@ mod selection_tests {
         let naming = Naming {
             template: Template::parse("{name}.%04d.exr").unwrap(),
             start: Some(1),
+            extension: "exr",
         };
         // The file sequence's folder shoot/ is replaced.
         let sequences = [sequence];

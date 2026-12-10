@@ -56,8 +56,9 @@ pub(crate) fn located(path: &Path) -> io::Result<PathBuf> {
 }
 /// The output path relative to the destination: `inside` (the input's path
 /// below its source root, or its filename) under the root's `namespace`,
-/// with `.exr`. Sequence frames are renamed from this by
-/// [`crate::sequence_name::apply`]; a clip's frames all share it until then.
+/// with `.exr` until [`crate::sequence_name::apply`] gives it the format's
+/// extension and renames sequence frames; a clip's frames all share it
+/// until then.
 pub(crate) fn relative_output(namespace: Option<&OsStr>, inside: &Path) -> PathBuf {
     let mut relative = namespace
         .map_or_else(PathBuf::new, PathBuf::from)

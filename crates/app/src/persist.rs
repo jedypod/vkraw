@@ -178,7 +178,7 @@ fn settings_from(mut raw: toml::Value, registries: &Registries) -> Result<(Setti
         && flatten.as_bool() == Some(true)
         && !table.contains_key("sequence-name")
     {
-        let name = "{name}.%05d.exr";
+        let name = "{name}.%05d";
         table.insert("sequence-name".into(), name.into());
         notes.push(format!(
             "flatten-sequence is replaced by sequence-name = \"{name}\""
@@ -204,6 +204,15 @@ fn settings_from(mut raw: toml::Value, registries: &Registries) -> Result<(Setti
                     .into(),
             );
         }
+    }
+    // Before JPEG output, sequence names ended in .exr; the format now
+    // supplies the extension. Templates still parse with it, but it would
+    // misname a JPEG export in the settings.
+    if let toml::Value::Table(table) = &mut raw
+        && let Some(toml::Value::String(name)) = table.get_mut("sequence-name")
+        && name.to_ascii_lowercase().ends_with(".exr")
+    {
+        name.truncate(name.len() - ".exr".len());
     }
     // Before JPEG output, the colorspace and LUT were ProRes settings; every
     // display-referred format now shares them.
@@ -1201,11 +1210,26 @@ mod tests {
             .unwrap()
         };
         let flat = preset(true);
-        assert_eq!(flat.value.1.sequence_name, "{name}.%05d.exr");
+        assert_eq!(flat.value.1.sequence_name, "{name}.%05d");
         assert_eq!(flat.notes.len(), 1, "{:?}", flat.notes);
         let kept = preset(false);
         assert_eq!(kept.value.1.sequence_name, crate::sequence_name::DEFAULT);
         assert!(kept.notes.is_empty(), "{:?}", kept.notes);
+    }
+    #[test]
+    fn sequence_names_saved_with_exr_lose_it() {
+        for (saved, loaded) in [
+            ("{name}/{name}.%05d.exr", crate::sequence_name::DEFAULT),
+            ("{name}_####.EXR", "{name}_####"),
+            ("{name}.%05d", "{name}.%05d"),
+        ] {
+            let preset = format!(
+                "format = \"{FORMAT}\"\nversion = 1\n[settings]\nsequence-name = \"{saved}\"\n"
+            );
+            let preset = parse_preset(&preset, &Registries::BUILTIN).unwrap();
+            assert_eq!(preset.value.1.sequence_name, loaded);
+            assert!(preset.notes.is_empty(), "{:?}", preset.notes);
+        }
     }
     #[test]
     fn decoder_demosaic_presets_become_a_decoder_downscale() {

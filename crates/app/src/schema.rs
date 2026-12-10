@@ -381,6 +381,10 @@ fn gamut_off(s: &Settings) -> Inactive {
 fn exr_only(s: &Settings) -> Inactive {
     s.display_referred().then_some("Applies to EXR output")
 }
+fn image_files_only(s: &Settings) -> Inactive {
+    s.movie()
+        .then_some("Applies to image files; movies are named after their sequence")
+}
 fn display_only(s: &Settings) -> Inactive {
     (!s.display_referred()).then_some("Applies to display-referred output")
 }
@@ -1302,14 +1306,14 @@ static FIELDS: &[Field] = &[
         id: "sequence-name",
         label: "Sequence name",
         group: Group::Output,
-        help: "Output name of each image-sequence frame, replacing its source folder and file name: {name} is the clip or sequence name, {dir} the source folder, {width} and {height} the recorded resolution, and %05d or ##### the zero-padded frame number. Use '/' for folders; {name}.%05d.exr writes beside the source folder.",
+        help: "Output name of each image-sequence frame, replacing its source folder and file name: {name} is the clip or sequence name, {dir} the source folder, {width} and {height} the recorded resolution, and %05d or ##### the zero-padded frame number. The file format adds its extension. Use '/' for folders; {name}.%05d writes beside the source folder.",
         kind: |_| Kind::Text,
         unit: "",
         advanced: false,
         hidden: false,
         get: |s| Value::Text(s.sequence_name.clone()),
         set: |s, v| v.text().map(|t| s.sequence_name = t),
-        inactive: exr_only,
+        inactive: image_files_only,
     },
     Field {
         id: "start-frame",
@@ -1327,7 +1331,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Integer(s.start_frame),
         set: |s, v| v.integer().map(|n| s.start_frame = n),
-        inactive: exr_only,
+        inactive: image_files_only,
     },
     Field {
         id: "pixel-aspect",
