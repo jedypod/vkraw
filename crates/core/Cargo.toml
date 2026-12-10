@@ -20,12 +20,16 @@ oxideav-prores.workspace = true
 mlvio.workspace = true
 proresraw_rs.workspace = true
 braw_rs.workspace = true
+jpeg-encoder.workspace = true
 bytemuck = "=1.25.2"
 
 [dev-dependencies]
 proresraw_rs = { workspace = true, features = ["testgen"] }
 peak_alloc.workspace = true
 mimalloc.workspace = true
+# A reference decoder for the JPEG writer's tests: zune-jpeg 0.5 misreads
+# baseline files with optimized Huffman tables.
+jpeg-decoder = { version = "=0.3.2", default-features = false }
 
 [lints]
 workspace = true

@@ -69,6 +69,11 @@ disable publishing.
   [github.com/jedypod/braw_rs](https://github.com/jedypod/braw_rs), pinned by
   revision `e69d26f53a4506179b21fb3580a056c12bf3f0cf`). The notice is in
   [licenses/braw_rs-MIT.txt](licenses/braw_rs-MIT.txt).
+- JPEG files are coded by jpeg-encoder 0.7.1 (Volker Ströbel, licensed
+  `(MIT OR Apache-2.0) AND IJG`). This software is based in part on the work
+  of the Independent JPEG Group: jpeg-encoder's forward DCT is ported from
+  mozjpeg, which derives from the IJG JPEG library. The IJG terms are in
+  [licenses/jpeg-encoder-IJG.txt](licenses/jpeg-encoder-IJG.txt).
 - exr 1.74.2 is BSD-3-Clause. Every other dependency uses a permissive license
   (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0 or CC0-1.0, often as a choice).
   See the locked upstream packages for their license notices and full

@@ -210,11 +210,12 @@ impl Default for ExrSettings {
 }
 pub type Metadata = BTreeMap<String, String>;
 
-/// A completely written EXR in an adjacent temporary file. [`Self::finish`]
-/// makes it durable and publishes it atomically; dropping it removes the
-/// temporary file. Batch encoders finish on another thread, so a frame's
-/// storage sync overlaps the next frame's compression.
-#[must_use = "an unfinished EXR is discarded when dropped"]
+/// A completely written output file (an EXR or JPEG) in an adjacent
+/// temporary file. [`Self::finish`] makes it durable and publishes it
+/// atomically; dropping it removes the temporary file. Batch encoders finish
+/// on another thread, so a frame's storage sync overlaps the next frame's
+/// compression.
+#[must_use = "an unfinished file is discarded when dropped"]
 pub struct PendingFile {
     temporary: tempfile::NamedTempFile,
     path: PathBuf,

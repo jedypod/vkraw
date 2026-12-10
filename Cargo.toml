@@ -28,6 +28,7 @@ sysinfo = { version = "=0.37.2", default-features = false, features = ["system"]
 nvml-wrapper = "=0.12.0"
 mimalloc = { version = "=0.1.52", default-features = false }
 peak_alloc = "=0.3.0"
+jpeg-encoder = { version = "=0.7.1", features = ["simd"] }
 oxideav-core = "=0.1.41"
 mlvio = { git = "https://github.com/jedypod/mlvio", rev = "fa40de1a1325336b189f937ec0978adff3ee559c" }
 oxideav-prores = { git = "https://github.com/jedypod/oxideav-prores", rev = "f7280e06d1147c22ba6c281a07a849c087cbed2e" }

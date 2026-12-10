@@ -10,6 +10,7 @@ pub mod gpu_status;
 pub mod highlight;
 pub mod hot_pixels;
 pub mod image;
+pub mod jpeg;
 pub mod laplacian;
 pub mod lateral_ca;
 pub mod memory;
