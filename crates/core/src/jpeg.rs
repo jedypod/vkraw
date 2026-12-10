@@ -54,6 +54,14 @@ impl Subsampling {
                 format!("unknown JPEG chroma subsampling: {name}; use 444, 422 or 420")
             })
     }
+    /// The pixels one MCU covers, across and down.
+    fn mcu(self) -> (usize, usize) {
+        match self {
+            Self::S444 => (8, 8),
+            Self::S422 => (16, 8),
+            Self::S420 => (16, 16),
+        }
+    }
     fn factor(self) -> SamplingFactor {
         match self {
             Self::S444 => SamplingFactor::R_4_4_4,
@@ -99,9 +107,10 @@ impl Default for Settings {
     }
 }
 
-/// Host bytes per output pixel a frame's encode holds: its 8-bit RGB codes
-/// and the coded file, which at quality 100 and 4:4:4 can approach them.
-const CODEC_BYTES_PER_PIXEL: usize = 6;
+/// Host bytes per output pixel a frame's encode holds: its 8-bit RGB codes,
+/// the coded strips and the file spliced from them, each of which can
+/// approach the codes' size at quality 100 and 4:4:4.
+const CODEC_BYTES_PER_PIXEL: usize = 9;
 
 /// `crop` of `pixels` as interleaved 8-bit RGB codes through `transform`,
 /// rows converted in parallel on the current pool.
@@ -135,19 +144,28 @@ fn code(v: f32) -> u8 {
 }
 
 /// Code `rgb`, `width`×`height` interleaved 8-bit RGB, as a JPEG file whose
-/// pixels are `pixel_aspect` times as wide as they are high.
+/// pixels are `pixel_aspect` times as wide as they are high, on up to
+/// `threads` threads of the current pool.
+///
+/// A baseline file is coded in horizontal strips in parallel and spliced
+/// into one scan: each strip is a whole number of MCU rows coded with a
+/// restart interval of its own MCU count, so it ends where a restart marker
+/// goes, and the splice is byte for byte the file one encoder would write
+/// with that interval. Progressive scans and optimized Huffman tables span
+/// the whole image, so those files are coded on one thread.
 pub fn encode(
     rgb: &[u8],
     width: usize,
     height: usize,
     pixel_aspect: f64,
     settings: &Settings,
+    threads: usize,
 ) -> Result<Vec<u8>> {
     ensure!(
         Settings::QUALITY_RANGE.contains(&settings.quality),
         "JPEG quality must be within 1–100"
     );
-    let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
+    let (Ok(_), Ok(_)) = (u16::try_from(width), u16::try_from(height)) else {
         bail!("a JPEG is at most 65535 pixels wide and high, the frame is {width}x{height}");
     };
     ensure!(
@@ -159,18 +177,137 @@ pub fn encode(
     let (Ok(x), Ok(y)) = (u16::try_from(vertical), u16::try_from(horizontal)) else {
         bail!("pixel aspect ratio {pixel_aspect} does not fit a JPEG header");
     };
+    let density = PixelDensity {
+        density: (x, y),
+        unit: PixelDensityUnit::PixelAspectRatio,
+    };
+    let strips = Strips::new(width, height, settings, threads);
+    let Some(strips) = strips else {
+        return encode_one(rgb, width, height, density, settings, None);
+    };
+    let row = width * 3;
+    let parts = (0..strips.count)
+        .into_par_iter()
+        .map(|i| {
+            let (top, rows) = strips.rows(i);
+            let pixels = &rgb[top * row..(top + rows) * row];
+            encode_one(
+                pixels,
+                width,
+                rows,
+                density,
+                settings,
+                Some(strips.interval),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    splice(&parts, height)
+}
+
+/// One encoder's file of `rgb`, with a restart `interval` in MCUs if given.
+fn encode_one(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    density: PixelDensity,
+    settings: &Settings,
+    interval: Option<u16>,
+) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(rgb.len() / 4);
     let mut encoder = Encoder::new(&mut data, settings.quality);
     encoder.set_sampling_factor(settings.subsampling.factor());
     encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
     encoder.set_progressive(settings.progressive);
     encoder.set_optimized_huffman_tables(settings.optimize_huffman);
-    encoder.set_density(PixelDensity {
-        density: (x, y),
-        unit: PixelDensityUnit::PixelAspectRatio,
-    });
-    encoder.encode(rgb, w, h, ColorType::Rgb)?;
+    encoder.set_density(density);
+    if let Some(interval) = interval {
+        encoder.set_restart_interval(interval);
+    }
+    encoder.encode(rgb, width as u16, height as u16, ColorType::Rgb)?;
     Ok(data)
+}
+
+/// How a baseline frame splits into strips of whole MCU rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Strips {
+    count: usize,
+    /// Pixel rows per strip; the last may have fewer.
+    rows: usize,
+    height: usize,
+    /// MCUs per strip: the restart interval.
+    interval: u16,
+}
+impl Strips {
+    /// Strips for up to `threads` threads, or None to code on one.
+    fn new(width: usize, height: usize, settings: &Settings, threads: usize) -> Option<Self> {
+        if settings.progressive || settings.optimize_huffman || threads < 2 {
+            return None;
+        }
+        let (mcu_width, mcu_height) = settings.subsampling.mcu();
+        let across = width.div_ceil(mcu_width);
+        let mcu_rows = height.div_ceil(mcu_height);
+        // A restart interval is 16 bits.
+        let most = usize::from(u16::MAX) / across;
+        let per = mcu_rows.div_ceil(threads).clamp(1, most.max(1));
+        let count = mcu_rows.div_ceil(per);
+        let interval = u16::try_from(across * per).ok()?;
+        (count > 1).then_some(Self {
+            count,
+            rows: per * mcu_height,
+            height,
+            interval,
+        })
+    }
+    /// Strip `i`'s first pixel row and its row count.
+    fn rows(&self, i: usize) -> (usize, usize) {
+        let top = i * self.rows;
+        (top, self.rows.min(self.height - top))
+    }
+}
+
+/// One file from strip files that share their tables and restart interval:
+/// the first strip's headers, its frame height patched to `height`, then
+/// every strip's entropy-coded data, restart markers between them.
+fn splice(parts: &[Vec<u8>], height: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+    for (i, part) in parts.iter().enumerate() {
+        let (frame, scan) = headers(part)?;
+        ensure!(
+            part.ends_with(&[0xFF, 0xD9]),
+            "a JPEG strip does not end its scan"
+        );
+        if i == 0 {
+            out.extend_from_slice(&part[..scan]);
+            // The frame header's height follows its length and precision.
+            out[frame + 5..frame + 7].copy_from_slice(&(height as u16).to_be_bytes());
+        } else {
+            out.extend_from_slice(&[0xFF, 0xD0 + ((i - 1) % 8) as u8]);
+        }
+        out.extend_from_slice(&part[scan..part.len() - 2]);
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    Ok(out)
+}
+
+/// The offsets of a file's baseline frame header (SOF0) and of its scan
+/// data, which follows the scan header (SOS).
+fn headers(data: &[u8]) -> Result<(usize, usize)> {
+    ensure!(data.starts_with(&[0xFF, 0xD8]), "a JPEG strip has no SOI");
+    let (mut at, mut frame) = (2, None);
+    while let [0xFF, marker, high, low, ..] = data[at.min(data.len())..] {
+        let end = at + 2 + usize::from(u16::from_be_bytes([high, low]));
+        match marker {
+            0xC0 => frame = Some(at),
+            0xDA => {
+                let frame = frame.context("a JPEG strip has no baseline frame header")?;
+                ensure!(end <= data.len(), "a JPEG strip's scan header is cut short");
+                return Ok((frame, end));
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    bail!("a JPEG strip has no scan")
 }
 
 /// Write `frame` to an unpublished file beside `path`, published by
@@ -181,6 +318,7 @@ pub fn write_pending(
     settings: &Settings,
     transform: &Transform,
     overwrite: bool,
+    threads: usize,
 ) -> Result<PendingFile> {
     let aspect = settings
         .pixel_aspect
@@ -195,7 +333,7 @@ pub fn write_pending(
     let (width, height) = source.size();
     let rgb = codes8(&source, transform)?;
     drop(source);
-    let data = encode(&rgb, width, height, aspect, settings)?;
+    let data = encode(&rgb, width, height, aspect, settings, threads)?;
     drop(rgb);
     let mut temporary = encoding::temporary_beside(path)?;
     temporary
@@ -236,7 +374,11 @@ pub fn run(
         backend,
         shared,
         on_event,
-        |job, frame, _, _| write_pending(&job.output, frame, settings, transform, overwrite),
+        |job, frame, _, lanes| {
+            // Each encoder lane codes its strips on its share of the pool.
+            let threads = (rayon::current_num_threads() / lanes).max(1);
+            write_pending(&job.output, frame, settings, transform, overwrite, threads)
+        },
         |_, pending: PendingFile| pending.finish(),
     )
 }
@@ -292,7 +434,7 @@ mod tests {
             quality: 100,
             ..Settings::default()
         };
-        let (decoded, w, h) = decode(&encode(&rgb, 33, 15, 1., &settings).unwrap());
+        let (decoded, w, h) = decode(&encode(&rgb, 33, 15, 1., &settings, 1).unwrap());
         assert_eq!((w, h), (33, 15));
         assert!(worst(&decoded, &rgb) <= 3);
     }
@@ -321,7 +463,7 @@ mod tests {
                         pixel_aspect: PixelAspect::Auto,
                         framing: crate::framing::Framing::default(),
                     };
-                    let data = encode(&rgb, 64, 48, 2., &settings).unwrap();
+                    let data = encode(&rgb, 64, 48, 2., &settings, 1).unwrap();
                     let (decoded, w, h) = decode(&data);
                     assert_eq!((w, h), (64, 48));
                     assert!(worst(&decoded, &rgb) <= bound, "{settings:?}");
@@ -337,11 +479,74 @@ mod tests {
         }
     }
     #[test]
+    fn strips_splice_into_the_file_one_encoder_writes() {
+        // Noise, so every MCU codes differently; odd sizes, so the last
+        // strip is short and the right edge is padded.
+        let (w, h) = (101, 77);
+        let mut state = 1u32;
+        let rgb: Vec<u8> = (0..w * h * 3)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let density = PixelDensity {
+            density: (1, 2),
+            unit: PixelDensityUnit::PixelAspectRatio,
+        };
+        for subsampling in Subsampling::ALL {
+            let settings = Settings {
+                quality: 90,
+                subsampling,
+                pixel_aspect: PixelAspect::Custom(2.),
+                ..Settings::default()
+            };
+            let serial = encode(&rgb, w, h, 2., &settings, 1).unwrap();
+            let (pixels, ..) = decode(&serial);
+            for threads in [2, 3, 7, 64] {
+                let strips = Strips::new(w, h, &settings, threads).unwrap();
+                let spliced = encode(&rgb, w, h, 2., &settings, threads).unwrap();
+                // Byte for byte one encoder with the strips' restart interval.
+                let one = encode_one(&rgb, w, h, density, &settings, Some(strips.interval));
+                assert!(spliced == one.unwrap(), "{subsampling:?} {threads}");
+                // Restarts change no pixel.
+                assert_eq!(decode(&spliced), (pixels.clone(), w, h));
+            }
+        }
+        // Scans that span the image stay on one thread.
+        for settings in [
+            Settings {
+                progressive: true,
+                ..Settings::default()
+            },
+            Settings {
+                optimize_huffman: true,
+                ..Settings::default()
+            },
+        ] {
+            assert_eq!(Strips::new(w, h, &settings, 8), None);
+        }
+        // One MCU row cannot be split.
+        assert_eq!(Strips::new(w, 8, &Settings::default(), 8), None);
+    }
+
+    #[test]
+    fn a_restart_interval_fits_sixteen_bits() {
+        // 8192 MCUs across: at most 7 MCU rows per strip.
+        let strips = Strips::new(65535, 4000, &Settings::default(), 2).unwrap();
+        assert_eq!(strips.interval, 8192 * 7);
+        assert_eq!(strips.rows, 56);
+        assert_eq!(strips.count, 500usize.div_ceil(7));
+        let last = strips.rows(strips.count - 1);
+        assert_eq!(last.0 + last.1, 4000);
+    }
+
+    #[test]
     fn bad_input_is_an_error() {
         let rgb = vec![0; 3 * 4];
         let settings = Settings::default();
-        assert!(encode(&rgb, 2, 2, 1., &settings).is_ok());
-        assert!(encode(&rgb, 3, 2, 1., &settings).is_err());
+        assert!(encode(&rgb, 2, 2, 1., &settings, 1).is_ok());
+        assert!(encode(&rgb, 3, 2, 1., &settings, 1).is_err());
         assert!(
             encode(
                 &rgb,
@@ -351,11 +556,12 @@ mod tests {
                 &Settings {
                     quality: 0,
                     ..settings
-                }
+                },
+                1
             )
             .is_err()
         );
-        assert!(encode(&[], 70000, 0, 1., &settings).is_err());
+        assert!(encode(&[], 70000, 0, 1., &settings, 1).is_err());
         let pixels = image(8, 8, |_, _| [0.; 3]);
         let outside = Rect {
             x: 4,
