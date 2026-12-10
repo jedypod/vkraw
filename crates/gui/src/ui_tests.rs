@@ -2618,6 +2618,61 @@ fn the_viewer_stretches_by_the_pixel_aspect_ratio_and_reports_it() {
     assert!(h.query_all_by_label_contains("PAR").count() == 0);
 }
 
+/// The output crop and size apply without developing again: the info bar
+/// gives the output size after the developed one.
+#[test]
+fn the_viewer_reports_the_output_size_after_crop_and_resize() {
+    use vkraw_app::settings::{CropAspectMode, ResizeMode};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    std::fs::create_dir_all(&root).unwrap();
+    // A 2x anamorphic frame.
+    let file = root.join("squeezed.dng");
+    std::fs::write(
+        &file,
+        dng::fixture_with_default_scale(200, 150, 1, [(2, 1), (1, 1)]),
+    )
+    .unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    for _ in 0..3 {
+        h.step();
+    }
+    let revision = viewer(h.state()).state.image().unwrap().revision;
+    let (w, ht) = {
+        let v = viewer(h.state());
+        let view = &v.state.image().unwrap().view;
+        (view.width, view.height)
+    };
+    // 2:1 displayed is as many stored columns as rows at a 2x squeeze; the
+    // long edge then sets both.
+    let framing = &mut h.state_mut().settings.framing;
+    framing.crop_aspect = CropAspectMode::Custom;
+    framing.crop_aspect_ratio = 2.;
+    framing.resize = ResizeMode::LongEdge;
+    framing.resize_long_edge = 100;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label(&format!(
+        "{w}×{ht} · PAR 2.00 · output 100×100 · r{revision}"
+    ));
+    // Square pixels stretch the crop to its displayed 2:1.
+    h.state_mut().settings.framing.square_pixels = true;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label(&format!(
+        "{w}×{ht} · PAR 2.00 · output 100×50 · r{revision}"
+    ));
+}
+
 #[test]
 fn the_clip_exposure_row_follows_the_viewed_clip_and_its_drag_and_reset() {
     use vkraw_app::clip_exposure::ClipKey;

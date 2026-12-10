@@ -13,6 +13,7 @@ use vkraw_app::{
     sequence::Sequence,
     viewer::{Presentation, ViewTarget, ViewerState},
 };
+use vkraw_core::framing::Framing as OutputFraming;
 use vkraw_core::{
     image::PixelAspect,
     scheduling::{Boundary, Stage},
@@ -127,6 +128,9 @@ pub struct ViewerShared {
     pub lut: Option<Arc<crate::render::ViewerLut>>,
     /// The pixel aspect ratio setting the image is shown with.
     pub pixel_aspect: PixelAspect,
+    /// The output's crop and size: a crop aspect is outlined over the
+    /// image, and the output size follows the image size in the status.
+    pub output_framing: OutputFraming,
     /// The viewer is its own native window (keys apply whenever it has focus).
     native: bool,
     /// Screen point a modifier zoom keeps fixed while it lasts.
@@ -209,6 +213,7 @@ struct Shown {
     lut: Option<u64>,
     view: (Framing, f32, [f32; 2]),
     pixel_aspect: PixelAspect,
+    output_framing: OutputFraming,
     clip_exposure: Option<ClipExposureStatus>,
     blank: bool,
     adjusting: Option<Adjusting>,
@@ -260,6 +265,7 @@ impl ViewerShared {
             time_bar_drag: false,
             lut: None,
             pixel_aspect: PixelAspect::Auto,
+            output_framing: OutputFraming::default(),
             native: false,
             zoom_anchor: None,
             resize_window: false,
@@ -438,6 +444,7 @@ pub fn changed(s: &mut ViewerShared) -> bool {
         lut: s.lut.as_ref().map(|l| l.id),
         view: (s.framing, s.zoom, s.center),
         pixel_aspect: s.pixel_aspect,
+        output_framing: s.output_framing,
         clip_exposure: s.clip_exposure.clone(),
         adjusting: s.adjusting,
         blank: s.blank,
@@ -871,6 +878,53 @@ I and O mark the in and out points at the frame shown; Ctrl+click left of the pl
     }
 }
 /// The frame a dragged marker is on, in a tag above the time bar.
+/// `framing` of the whole developed image, or None when it frames nothing.
+fn output_plan(
+    framing: OutputFraming,
+    view: &vkraw_app::view::ViewImage,
+    aspect: f64,
+) -> Option<vkraw_core::framing::Plan> {
+    let size = vkraw_core::image::Size::new(view.width, view.height).ok()?;
+    vkraw_core::framing::plan(&framing, vkraw_core::image::Rect::full(size), aspect)
+        .ok()
+        .flatten()
+}
+/// Darken the image outside the output `crop` and outline it.
+fn paint_crop(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    placement: Placement,
+    crop: vkraw_core::image::Rect,
+    ppp: f32,
+) {
+    let point = |x: usize, y: usize| {
+        let [px, py] = placement.screen_point([x as f32, y as f32]);
+        pos2(px / ppp, py / ppp)
+    };
+    let inner = egui::Rect::from_min_max(
+        point(crop.x, crop.y),
+        point(crop.x + crop.width, crop.y + crop.height),
+    );
+    let shade = Color32::from_black_alpha(150);
+    let painter = painter.with_clip_rect(rect);
+    let outside = rect.expand(1.);
+    for band in [
+        egui::Rect::from_x_y_ranges(outside.x_range(), outside.top()..=inner.top()),
+        egui::Rect::from_x_y_ranges(outside.x_range(), inner.bottom()..=outside.bottom()),
+        egui::Rect::from_x_y_ranges(outside.left()..=inner.left(), inner.y_range()),
+        egui::Rect::from_x_y_ranges(inner.right()..=outside.right(), inner.y_range()),
+    ] {
+        if band.is_positive() {
+            painter.rect_filled(band, 0., shade);
+        }
+    }
+    painter.rect_stroke(
+        inner,
+        0.,
+        egui::Stroke::new(1_f32, Color32::from_white_alpha(160)),
+        egui::StrokeKind::Middle,
+    );
+}
 fn paint_readout(ui: &Ui, track: egui::Rect, x: f32, text: String, id: egui::Id) {
     let painter = ui
         .ctx()
@@ -1481,10 +1535,15 @@ fn status(ui: &mut Ui, s: &mut ViewerShared) {
             } else {
                 String::new()
             };
+            let output = output_plan(s.output_framing, &image.view, aspect)
+                .map_or(String::new(), |p| {
+                    format!(" · output {}×{}", p.size.width, p.size.height)
+                });
             ui.label(format!(
-                "{}×{}{shown} · r{}",
+                "{}×{}{shown}{output} · r{}",
                 image.view.width, image.view.height, image.revision,
-            ));
+            ))
+            .on_hover_text("Developed size, then the output size after crop and resize");
             ui.label("|");
             let timing = egui::Label::new(
                 RichText::new(timing_summary(&image.timings, image.start)).strong(),
@@ -1816,6 +1875,11 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             correction,
         },
     ));
+    if let Some(plan) = output_plan(s.output_framing, view, f64::from(aspect))
+        && s.output_framing.crop_aspect.is_some()
+    {
+        paint_crop(&painter, rect, placement, plan.crop, ppp);
+    }
     if let Some(render) = &s.render_state
         && render
             .renderer

@@ -92,6 +92,11 @@ impl Placement {
         let [x, y] = self.scale();
         [(p[0] - self.origin[0]) / x, (p[1] - self.origin[1]) / y]
     }
+    /// The framebuffer point of image coordinate `p`, in stored pixels.
+    pub fn screen_point(&self, p: [f32; 2]) -> [f32; 2] {
+        let [x, y] = self.scale();
+        [self.origin[0] + p[0] * x, self.origin[1] + p[1] * y]
+    }
     /// The pyramid level drawn: full resolution once either axis reaches
     /// 100%, otherwise the finest level that is downsampled by at most 2
     /// along the more magnified axis.

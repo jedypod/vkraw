@@ -1227,6 +1227,10 @@ impl VKrawApp {
             PixelAspect::Custom(r) if !PixelAspect::RANGE.contains(&r) => viewer.pixel_aspect,
             aspect => aspect,
         };
+        // Invalid settings keep the last framing too.
+        if let Some(e) = &effective {
+            viewer.output_framing = e.exr.framing;
+        }
         viewer.correction = effective.as_ref().and_then(|e| viewer.state.correction(e));
         viewer.clip_exposure = self
             .clip_exposure_row_of(viewer)
