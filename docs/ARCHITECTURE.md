@@ -951,6 +951,26 @@ flowchart TB
 - **Memory.** Planning reserves the YCbCr planes and packet per pixel
   (`codec_bytes_per_pixel`) on top of the developed frame.
 
+## Writing a JPEG
+
+- **Display-referred, like a movie.** ProRes and JPEG share
+  `color::output::Transform` (the colorspace's curve table, then the optional
+  `.cube` LUT); vkraw adds no display transform. The app keeps the colorspace
+  and LUT in its own `display` settings, used by whichever display-referred
+  format is chosen.
+- **Per frame, like an EXR.** `jpeg::run` is a scheduler batch through the same
+  encoder hook as a movie: each frame develops to half-float host RGB, is
+  converted to 8-bit codes on the encoder lane (rows in parallel on the shared
+  pool) and coded by jpeg-encoder, then published through the same pending
+  temporary file as an EXR. Names, skipping and overwriting follow EXR output;
+  the format only supplies the `.jpg` extension.
+- **CPU only.** There is no device conversion yet: the codes are computed on
+  the host from the half-float frame, and each file is coded on one thread.
+- **Pixel aspect** goes in the JFIF density as a unitless ratio, the same
+  fraction a movie's `pasp` uses. Files carry no colour profile or metadata.
+- **Memory.** Planning reserves the 8-bit codes and the coded file per pixel
+  on top of the developed frame.
+
 ---
 
 ## The GUI viewer

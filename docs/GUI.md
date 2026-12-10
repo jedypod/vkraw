@@ -39,7 +39,8 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 - **Output** (right column, below the settings, with a draggable divider): the output folder, *Replace existing files*,
   the *Frame rate* of playback and movies (a clip's own recorded rate is used while *Use clip frame rate* is on, which is the default),
   the sequence name and start frame, a summary of the outputs to write, then
-  the file format with its output gamut (EXR) or colorspace (ProRes), and
+  the file format with its output gamut (EXR) or, for display-referred
+  output, its colorspace and LUT followed by the ProRes or JPEG settings, and
   performance. *Retry failed*, *Cancel batch* and **Render queue** are
   pinned at the bottom.
 - With the viewer floated, the main window shows the queue at the left and
@@ -123,7 +124,8 @@ identity and output filename. **Render queue** includes
 every queued frame with grouping either on or off.
 
 **Sequence name** (Output) names every sequence frame from a template, default
-`{name}/{name}.%05d.exr`, with a sample name under the field; **Start frame**
+`{name}/{name}.%05d` (the file format adds its extension), with a sample name
+under the field; **Start frame**
 renumbers sequences (Auto starts clips at 1001 and keeps file sequences'
 numbers). See [the README](../README.md#inputs-and-output) for the tokens and
 placement. When the template writes no folder, or in ProRes mode, file
@@ -239,8 +241,9 @@ anamorphic whose files do not say so. Pixels are never resampled: EXRs keep
 the squeezed pixels and record the ratio in their `pixelAspectRatio` header,
 and the viewer shows them stretched. The ratio describes the sensor as the
 camera held it, so a frame turned a quarter by its orientation takes the
-reciprocal. ProRes movies cannot carry it; the setting still applies to the
-viewer, whose info bar then warns (see [Viewer](#viewer)). The setting is
+reciprocal. ProRes movies record it as their `pasp` atom and JPEGs as their
+JFIF density, which few viewers apply; the setting also applies to the
+viewer (see [Viewer](#viewer)). The setting is
 saved with presets and sessions and is `--pixel-aspect` on the command line.
 
 ### Clip exposure
@@ -290,7 +293,8 @@ frames (or a folder or sequence) and hold **Shift**: the button becomes
 frame inside a selected folder, including rows hidden by filters.
 Every export goes to the output folder. The prospective outputs are computed in
 the background without creating anything and keep the command line's tree:
-each imported folder's name, then its relative path, with `.exr`, and sequence
+each imported folder's name, then its relative path, with the format's
+extension (`.exr` or `.jpg`), and sequence
 frames named by the sequence name. Distinct
 frames that would map to the same output (including case-equivalent names and
 two imported folders with the same name) are a blocking error; one frame is
@@ -348,7 +352,7 @@ are two screen pixels wide and one tall); fit, fill and the window fit use the
 stretched width. Changing the ratio applies at once, without developing again.
 The pixel inspector still reports stored pixel coordinates. The status line
 shows the ratio after the resolution when it is not 1 (`4096×2160 · PAR
-2.00`), for EXR and ProRes output alike.
+2.00`), for every output format alike.
 
 ### Snapshot comparison
 
@@ -391,13 +395,14 @@ T = 0.6724 / (-0.64 - X) + 1    otherwise
 D = min(1, max(0, T))^(1/G)
 ```
 
-With ProRes output and a `.cube` LUT loaded (an export setting the viewer
-mirrors), the tonescale is replaced: each channel of `X` is encoded by the
-movie colorspace's log curve (the same 65537-entry table the export uses) and
+With display-referred output (ProRes or JPEG) and a `.cube` LUT loaded (an
+export setting the viewer mirrors), the tonescale is replaced: each channel of
+`X` is encoded by the output colorspace's log curve (the same 65537-entry
+table the export uses) and
 the triple is looked up in the LUT with the export's tetrahedral
 interpolation, `T = LUT(curve(X))`, then clamped and shown as it is: the LUT
 encodes for display, so the gamma control is disabled while it applies. The
-shaper is the ProRes output colorspace. The **LUT** checkbox at the right of
+shaper is the output colorspace. The **LUT** checkbox at the right of
 the viewer controls switches the preview on and off (the export always applies
 the LUT); loading a LUT switches it on, and with it off the tonescale and gamma
 apply as usual.

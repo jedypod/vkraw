@@ -24,6 +24,7 @@ vkraw A001.braw -o renders         # a Blackmagic RAW clip, likewise
 vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
 vkraw frame.DNG -o comparison.exr --crop none --highlight off \
   --compression piz --sample-type float
+vkraw A001.MLV -o review --format jpeg --colorspace acescct --lut look.cube
 ```
 
 ## Desktop GUI
@@ -188,7 +189,7 @@ are not followed. Still extensions come from rawler; camera/sensor support
 still depends on the decoder. Directory inputs and quoted globs retain their
 source folder name and relative tree in the destination. Shell-expanded files
 use their basenames. Output names of single frames replace the source extension
-with `.exr`.
+with the format's: `.exr`, or `.jpg` for JPEG output.
 
 **Clips.** Magic Lantern MLV clips (`.MLV`, uncompressed or LJ92, 10/12/14-bit)
 are read with [mlvio](https://github.com/jedypod/mlvio). A clip is one input
@@ -269,7 +270,8 @@ rows and provides a viewer frame slider; see
 [image sequences](docs/GUI.md#image-sequences).
 
 Sequence frames are named by `--sequence-name` (default
-`{name}/{name}.%05d.exr`). The rendered name takes the sequence's place in the
+`{name}/{name}.%05d`), to which the format adds its extension (`.exr` or
+`.jpg`). The rendered name takes the sequence's place in the
 mirrored source tree: a clip's place is the clip file, a file sequence's place
 is its folder. Tokens: `{name}` (the clip's stem, or the files' prefix without
 trailing separators), `{dir}` (the folder holding the frames or clip),
@@ -278,14 +280,16 @@ trailing separators), `{dir}` (the folder holding the frames or clip),
 `--start-frame N` renumbers each sequence from N; by default clips start at
 1001 and file sequences keep their own numbers.
 
-| Source | `{name}/{name}.%05d.exr` (default) | `{name}.%05d.exr` |
+| Source | `{name}/{name}.%05d` (default) | `{name}.%05d` |
 | --- | --- | --- |
 | `shoot/A001.MLV`, frame 0 | `shoot/A001/A001.01001.exr` | `shoot/A001.01001.exr` |
 | `shoot/A001/A001_0001.dng` | `shoot/A001/A001.00001.exr` | `shoot/A001.00001.exr` |
 
-`{width}x{height}/{name}.%05d.exr` sorts outputs into resolution folders.
-Presets and sessions saved with the former flatten-sequence option load as
-`{name}.%05d.exr`.
+`{width}x{height}/{name}.%05d` sorts outputs into resolution folders. A name
+that still ends in `.exr`, `.jpg` or `.jpeg`, as names did before JPEG output,
+works unchanged: that extension is ignored, and presets and sessions drop a
+saved `.exr` when loaded. Presets and sessions saved with the former
+flatten-sequence option load as `{name}.%05d`.
 
 ### Pixel aspect ratio
 
@@ -313,14 +317,15 @@ source's own `source-pixel-aspect` when it records one. ProRes movies carry
 the ratio as the sample description's `pasp` atom (horizontal:vertical
 spacing, the nearest fraction with a denominator of at most 1000: 2 → 2:1,
 1.33 → 133:100), which QuickTime, Resolve and ffmpeg read as the sample
-aspect ratio.
+aspect ratio. JPEG files carry the same fraction as their JFIF density with
+no unit (X density 1, Y density 2 for a 2x squeeze), which few viewers apply.
 
 `-o`/`--output` accepts a file or directory; omitted output uses the current
 directory. Existing directories, trailing separators and new extensionless
 paths select directory output. Several inputs require a directory. Source files
 are protected, and file/directory collisions are rejected before creating folders.
 
-Existing EXRs are **skipped by default**. `-O`/`--overwrite` replaces them. When
+Existing outputs are **skipped by default**. `-O`/`--overwrite` replaces them. When
 several individual inputs map to the same output with overwrite enabled, the
 last naturally sorted input wins and that destination is written once. Otherwise
 colliding new outputs are an error. Distinct source folders with the same root
@@ -574,15 +579,13 @@ unavailable attributes are omitted. RGB output with known primaries also carries
 standard EXR chromaticities. Every EXR carries the standard `pixelAspectRatio` attribute
 (see [pixel aspect ratio](#pixel-aspect-ratio)).
 
-## ProRes movies of image sequences
+## Display-referred output: ProRes movies and JPEG files
 
-`--format prores` (or **Format → ProRes QuickTime** in the GUI) writes one
-QuickTime movie per clip and per detected image sequence instead of one EXR per
-frame. Frames outside every sequence are skipped with a note. A movie is named
-after the clip, or the sequence prefix without trailing separators
-(`A002_998_000001.dng`… → `A002_998.mov`, or the folder name for frames named by
-number alone), and takes the sequence's place: beside the clip, or in place of
-the sequence's folder. Existing movies are kept unless `-O` is given.
+EXR output is scene-linear. `--format prores` and `--format jpeg` (**Format**
+in the GUI) are display-referred instead: each developed frame is encoded by a
+camera log curve and then, optionally, a LUT. vkraw adds no display transform
+of its own, so the LUT decides what the output looks like; without one the
+files hold log code values.
 
 - `--colorspace` chooses the camera log encoding: its gamut replaces the output
   gamut and its curve encodes scene-linear values. `acescct`, `acescc`,
@@ -591,19 +594,32 @@ the sequence's folder. Existing movies are kept unless `-O` is given.
   `rwg-log3g10`, `cgamut-clog2`, `cgamut-clog3`, `vgamut-vlog`, `fgamut-flog`,
   `fgamut-flog2`, `rec2020-nlog`, `dgamut-dlog`, `bmdwg5-film5`. Curves and
   primaries follow mucolor and the vendor documents it cites.
+- `--lut look.cube` applies a 3D `.cube` LUT (DOMAIN_MIN/MAX supported, 1D LUTs
+  rejected) to the log codes with tetrahedral interpolation, making the output
+  display-referred. In the GUI, drop a `.cube` file on the window to load it
+  (switching EXR output to ProRes); the viewer then shows the LUT instead of
+  the tonescale.
+
+### ProRes movies of image sequences
+
+`--format prores` (or **Format → ProRes QuickTime** in the GUI) writes one
+QuickTime movie per clip and per detected image sequence instead of one file per
+frame. Frames outside every sequence are skipped with a note. A movie is named
+after the clip, or the sequence prefix without trailing separators
+(`A002_998_000001.dng`… → `A002_998.mov`, or the folder name for frames named by
+number alone), and takes the sequence's place: beside the clip, or in place of
+the sequence's folder. Existing movies are kept unless `-O` is given.
+
 - `--prores-profile` `proxy`, `lt`, `standard`, `hq` (default; 10-bit 4:2:2)
   or `4444`, `4444xq` (12-bit 4:4:4). Video-range YCbCr, BT.709 matrix.
 - `--fps` 24 by default, for still sequences and for clips that record no rate;
   `23.976`, `29.97` and other NTSC rates, or ratios such as `24000/1001`, are
   stored exactly. A clip's movie keeps the clip's recorded rate unless
   `--ignore-clip-fps` writes every movie at `--fps`.
-- `--lut look.cube` applies a 3D `.cube` LUT (DOMAIN_MIN/MAX supported, 1D LUTs
-  rejected) to the log codes with tetrahedral interpolation, making the movie
-  display-referred. `--lut-output` tags it `rec709` (default), `srgb`,
+- `--lut-output` tags a movie made through a LUT `rec709` (default), `srgb`,
   `display-p3`, `rec2100-pq`, `rec2100-hlg` (both coded with the BT.2020
   matrix) or `unspecified`. Without a LUT, movies are tagged unspecified
-  primaries and transfer. In the GUI, drop a `.cube` file on the window to
-  load it; the viewer then shows the LUT instead of the tonescale.
+  primaries and transfer.
 
 Frames develop in parallel as for EXR and are appended to the movie as they
 finish; nothing but the movie's sample table is held in memory. On the GPU
@@ -613,6 +629,24 @@ a third less than half RGB for 4:2:2; a frame the GPU does not take is
 converted on the CPU, and either way a code is within one of the other route's.
 Numbering gaps and frames that fail are written black so the movie keeps the
 sequence's timing; failures are still reported and make the run fail.
+
+### JPEG files
+
+`--format jpeg` writes one 8-bit JPEG per frame, named like EXR output but with
+`.jpg`: single frames by their source, sequence frames by `--sequence-name`.
+The codes are rounded from the curve and LUT output, clipped to 0–1. Files
+carry no colour profile, so viewers read them as sRGB; choose a LUT for that
+display. Frames develop and encode in parallel; the conversion runs on the CPU
+from half-float frames, and each file is coded on one thread.
+
+- `--jpeg-quality` 1–100 (default 95).
+- `--jpeg-subsampling` `444` (default; full colour resolution), `422` or
+  `420`; subsampled chroma is averaged.
+- `--jpeg-progressive` codes progressive scans instead of one baseline scan.
+- `--jpeg-optimize-huffman` fits the Huffman tables to each frame for smaller
+  files. It is off by default: zune-jpeg 0.5 (image-rs's JPEG decoder)
+  misreads some baseline files coded this way, which libjpeg and FFmpeg
+  decode correctly.
 
 ## Bayer export and EXR settings
 
