@@ -14,7 +14,7 @@
 use eframe::egui;
 use std::collections::HashMap;
 use vkraw_app::{coordinator::ImageId, display::Display, live_color::Correction, view::ViewImage};
-use vkraw_core::prores::encode::Transform;
+use vkraw_core::color::output::Transform;
 use wgpu::util::DeviceExt;
 
 /// Level pixels per tile edge, excluding the one-texel apron.

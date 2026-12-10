@@ -1660,7 +1660,7 @@ impl VKrawApp {
             self.viewer_lut = wanted.map(|(colorspace, path)| {
                 let loaded = vkraw_core::color::cube::Cube::read(&path).map(|cube| {
                     Arc::new(crate::render::ViewerLut::new(
-                        vkraw_core::prores::encode::Transform {
+                        vkraw_core::color::output::Transform {
                             curve: vkraw_core::color::curve::CurveTable::new(colorspace.curve),
                             cube: Some(cube),
                         },

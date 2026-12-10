@@ -273,6 +273,7 @@ mod tests {
     use super::*;
     use crate::{State, VulkanBackend};
     use std::sync::Arc;
+    use vkraw_core::color::output::Transform;
     use vkraw_core::{
         color::{
             cube::Cube,
@@ -282,7 +283,7 @@ mod tests {
         image::{HalfRgbImage, Linear, Plane, RgbImage},
         prores::{
             ColorTags, FrameRate,
-            encode::{Profile, Settings, Transform, convert},
+            encode::{Profile, Settings, convert},
         },
     };
 

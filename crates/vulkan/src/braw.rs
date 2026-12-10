@@ -1230,6 +1230,7 @@ mod tests {
     /// turned, 4:2:2 and 4:4:4.
     #[test]
     fn a_deferred_video_develop_matches_its_half_readback_converted() {
+        use vkraw_core::color::output::Transform;
         use vkraw_core::{
             backend::{Developed, Output, VideoOutput},
             color::{
@@ -1240,7 +1241,7 @@ mod tests {
             image::{Orientation, Rect},
             prores::{
                 ColorTags, FrameRate,
-                encode::{Profile, Settings, Transform, VideoTarget, convert},
+                encode::{Profile, Settings, VideoTarget, convert},
             },
         };
         let (Some(gpu), Some(dir)) = (gpu(), fixtures()) else {

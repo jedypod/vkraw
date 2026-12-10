@@ -20,6 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
+use vkraw_core::color::output::Transform;
 use vkraw_core::{
     color::{
         camera::{WhiteBalance, normalize_gains},
@@ -34,10 +35,7 @@ use vkraw_core::{
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
     image::{BayerPattern, PixelAspect},
     memory::MemoryPolicy,
-    prores::{
-        ColorTags, FrameRate,
-        encode::{Profile, Transform},
-    },
+    prores::{ColorTags, FrameRate, encode::Profile},
     raw::{Level, Samples},
     scheduling::ScheduleOptions,
     source::FrameSource,

@@ -4,6 +4,7 @@
 #[allow(dead_code)]
 mod dng;
 use std::process::Command;
+use vkraw_core::color::output::Transform;
 use vkraw_core::{
     backend::CpuBackend,
     color::curve::{Curve, CurveTable},
@@ -11,7 +12,7 @@ use vkraw_core::{
     image::PixelAspect,
     prores::{
         ColorTags, FrameRate,
-        encode::{Profile, Settings, Transform},
+        encode::{Profile, Settings},
         movie::{self, Movie},
     },
     scheduling::{Job, ScheduleOptions},

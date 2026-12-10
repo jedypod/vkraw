@@ -6,6 +6,7 @@ pub mod curve;
 pub mod exposure;
 pub mod gamut;
 pub mod matrix;
+pub mod output;
 pub mod processing;
 pub mod temperature;
 

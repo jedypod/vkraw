@@ -5,10 +5,11 @@
 //! source (gaps in the numbering) and frames that fail are black, so the movie keeps
 //! the sequence's timing; failures are still reported in the batch.
 use super::{
-    encode::{self, Settings, Transform, VideoTarget},
+    encode::{self, Settings, VideoTarget},
     mov::{MovWriter, VideoFormat},
 };
 use crate::backend::ComputeBackend;
+use crate::color::output::Transform;
 use crate::develop::DevelopOptions;
 use crate::encoding::{ExrSampleType, ExrSettings};
 use crate::scheduling::{

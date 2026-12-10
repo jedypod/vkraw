@@ -2,7 +2,8 @@
 //! 3D LUT on the log codes, then BT.709 video-range YCbCr (10-bit 4:2:2 or 12-bit
 //! 4:4:4). Ported from Jed Smith's proresenc `convert.rs` and its encoder setup.
 use super::{ColorTags, FrameRate};
-use crate::color::{cube::Cube, curve::CurveTable};
+use crate::color::output::Transform;
+use crate::color::output::{Planes, SPAN};
 use crate::develop::DevelopedPixels;
 use crate::image::Rect;
 use anyhow::{Context, Result, bail, ensure};
@@ -100,22 +101,6 @@ pub struct Settings {
     /// The movie's pixel aspect ratio, resolved against the first frame's
     /// recorded ratio and orientation and written as its `pasp`.
     pub pixel_aspect: crate::image::PixelAspect,
-}
-
-/// Scene-linear RGB, already in the colorspace's gamut, to RGB code values.
-pub struct Transform {
-    pub curve: CurveTable,
-    pub cube: Option<Cube>,
-}
-impl Transform {
-    #[inline(always)]
-    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let codes = rgb.map(|v| self.curve.apply(v));
-        match &self.cube {
-            Some(cube) => cube.apply(codes),
-            None => codes,
-        }
-    }
 }
 
 /// `code = r·m[0] + g·m[1] + b·m[2] + m[3]` for one output component.
@@ -281,53 +266,10 @@ fn encode_row(
     }
 }
 
-/// Pixels converted per step: a span's RGB codes stay in L1 cache.
-const SPAN: usize = 256;
-
-/// The developed planes as RGB per pixel, f32 or half bits.
-enum Planes<'a> {
-    Float([&'a [f32]; 3]),
-    Half([&'a [u16]; 3]),
-}
-impl Planes<'_> {
-    fn read(&self, start: usize, out: &mut [[f32; 3]]) {
-        match self {
-            Self::Float(p) => {
-                for (i, px) in out.iter_mut().enumerate() {
-                    *px = p.map(|p| p[start + i]);
-                }
-            }
-            Self::Half(p) => {
-                for (i, px) in out.iter_mut().enumerate() {
-                    *px = p.map(|p| exr::prelude::f16::from_bits(p[start + i]).to_f32());
-                }
-            }
-        }
-    }
-}
-
 /// YCbCr planes for `crop` of `pixels`, rows converted in parallel on the current pool:
 /// the host route, and the reference for a device's conversion.
 pub fn convert(pixels: &DevelopedPixels, crop: Rect, target: &VideoTarget) -> Result<VideoPlanes> {
-    let (stride, planes) = match pixels {
-        DevelopedPixels::Rgb(image) => {
-            crop.validate(image.size())?;
-            (
-                image.size().width,
-                Planes::Float(image.planes().each_ref().map(|p| p.data())),
-            )
-        }
-        DevelopedPixels::RgbHalf(image) => {
-            crop.validate(image.size())?;
-            (
-                image.size().width,
-                Planes::Half(image.planes().each_ref().map(|p| p.as_slice())),
-            )
-        }
-        DevelopedPixels::Cfa { .. } => bail!("ProRes movies need demosaiced RGB, not CFA samples"),
-        DevelopedPixels::Gpu(_) => bail!("a movie frame was kept on the GPU"),
-        DevelopedPixels::Video(_) => bail!("a movie frame is already Y'CbCr"),
-    };
+    let (stride, planes) = Planes::of(pixels, crop)?;
     let (w, h) = (crop.width, crop.height);
     let (is444, m, limits) = (target.is444, &target.rows, target.limits);
     let transform = target.transform();
@@ -478,7 +420,10 @@ pub fn black(width: usize, height: usize, settings: &Settings, threads: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::curve::Curve;
+    use crate::color::{
+        cube::Cube,
+        curve::{Curve, CurveTable},
+    };
     use crate::image::{Plane, RgbImage, Size};
     use oxideav_prores::decoder::{BitDepth, decode_packet_with_depth};
     use oxideav_prores::frame::ChromaFormat;

@@ -11,7 +11,7 @@
 //! clamped to [0, 1] and shown as it is. The LUT can be switched off to see the
 //! tonescale and gamma again.
 //! Display controls never change processing or exports.
-use vkraw_core::prores::encode::Transform;
+use vkraw_core::color::output::Transform;
 
 const TONESCALE_T0: f32 = 0.18;
 const TONESCALE_A: f32 = (TONESCALE_T0 - 1.) * (TONESCALE_T0 - 1.);

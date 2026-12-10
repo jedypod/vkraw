@@ -793,11 +793,12 @@ fn parked_rgb_gives_the_hosts_tiles_until_it_is_evicted() {
 #[test]
 fn a_scheduled_export_of_levels_with_rhi_parks_every_frame() {
     use std::sync::Arc;
+    use vkraw_core::color::output::Transform;
     use vkraw_core::{
         color::curve::{Curve, CurveTable},
         prores::{
             ColorTags, FrameRate,
-            encode::{Profile, Settings, Transform},
+            encode::{Profile, Settings},
             movie::{self, Movie},
         },
         raw::Level,
