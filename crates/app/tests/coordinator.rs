@@ -692,6 +692,48 @@ fn prores_exports_one_movie_per_sequence_and_skips_other_frames() {
     assert!(!lone.exists());
 }
 
+#[test]
+fn jpeg_exports_one_file_per_frame_named_like_exr_frames() {
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(
+        d.path(),
+        &[
+            "clip_0001.dng",
+            "clip_0002.dng",
+            "clip_0004.dng",
+            "still.dng",
+        ],
+    );
+    let output_names = |format: Format| {
+        let out = d.path().join(format.id());
+        let mut s = settings();
+        s.format = format;
+        let h = Harness::new();
+        h.coordinator
+            .submit(spec(1, &queue, &ids, out.clone(), &s))
+            .ok()
+            .unwrap();
+        let (_, summary) = h.finish(1);
+        assert_eq!(
+            (summary.succeeded, summary.skipped, summary.failed),
+            (4, 0, 0)
+        );
+        files(&out)
+            .into_iter()
+            .map(|f| f.strip_prefix(&out).unwrap().to_path_buf())
+            .collect::<Vec<_>>()
+    };
+    let exr = output_names(Format::Exr);
+    let jpeg = output_names(Format::Jpeg);
+    assert_eq!(exr.len(), 4);
+    let renamed: Vec<_> = exr.iter().map(|p| p.with_extension("jpg")).collect();
+    assert_eq!(jpeg, renamed);
+    for name in &jpeg {
+        let bytes = std::fs::read(d.path().join("jpeg").join(name)).unwrap();
+        assert_eq!(bytes[..3], [0xFF, 0xD8, 0xFF], "{name:?}");
+    }
+}
+
 /// A timed request develops again a frame whose finished preview is
 /// cached, the image left behind, so its steps are timed; the pixels are
 /// the same.

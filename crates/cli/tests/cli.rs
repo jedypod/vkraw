@@ -1018,6 +1018,51 @@ fn movie_options_are_rejected_where_they_do_not_apply() {
             "--ignore-clip-fps requires --format prores",
         ),
         (
+            vec!["--jpeg-quality", "90"],
+            "--jpeg-quality requires --format jpeg",
+        ),
+        (
+            vec!["--jpeg-subsampling", "420"],
+            "--jpeg-subsampling requires --format jpeg",
+        ),
+        (
+            vec!["--jpeg-progressive"],
+            "--jpeg-progressive requires --format jpeg",
+        ),
+        (
+            vec!["--jpeg-optimize-huffman"],
+            "--jpeg-optimize-huffman requires --format jpeg",
+        ),
+        (
+            vec!["--format", "prores", "--jpeg-quality", "90"],
+            "--jpeg-quality requires --format jpeg",
+        ),
+        (
+            vec!["--colorspace", "awg4-logc4"],
+            "--colorspace requires --format prores or jpeg",
+        ),
+        (
+            vec!["--lut", "look.cube"],
+            "--lut requires --format prores or jpeg",
+        ),
+        (
+            vec!["--format", "jpeg", "-g", "awg4"],
+            "--gamut does not apply to display-referred output",
+        ),
+        (
+            vec!["--format", "jpeg", "--fps", "25"],
+            "--fps requires --format prores",
+        ),
+        (
+            vec!["--format", "jpeg", "--lut-output", "srgb"],
+            "--lut-output requires --format prores and --lut",
+        ),
+        (
+            vec!["--format", "jpeg", "--jpeg-quality", "0"],
+            "0 is not in 1..=100",
+        ),
+        (vec!["--format", "jpeg", "--jpeg-subsampling", "411"], "411"),
+        (
             vec!["--format", "prores", "--lut-output", "srgb"],
             "--lut-output requires --format prores and --lut",
         ),
@@ -1076,6 +1121,35 @@ fn a_clip_converts_every_frame_to_numbered_exrs() {
             stderr(&result)
         );
     }
+}
+#[test]
+fn a_clip_converts_every_frame_to_numbered_jpegs() {
+    let d = tempfile::tempdir().unwrap();
+    let shoot = d.path().join("shoot");
+    fs::create_dir(&shoot).unwrap();
+    mlv::write_clip(&shoot.join("A001.MLV"), 2);
+    let out = d.path().join("renders");
+    let result = run_ok(&[
+        arg(&shoot),
+        "-o",
+        arg(&out),
+        "--format",
+        "jpeg",
+        "--jpeg-quality",
+        "80",
+        "--jpeg-subsampling",
+        "420",
+        "--jpeg-progressive",
+        "--jpeg-optimize-huffman",
+        "--backend",
+        "cpu",
+    ]);
+    for n in 1001..=1002 {
+        let frame = out.join(format!("shoot/A001/A001.{n:05}.jpg"));
+        assert!(frame.is_file(), "{}", stderr(&result));
+        assert_eq!(fs::read(&frame).unwrap()[..3], [0xFF, 0xD8, 0xFF]);
+    }
+    assert!(!out.join("shoot/A001/A001.01001.exr").exists());
 }
 #[test]
 fn sequence_names_and_clip_movies_follow_their_settings() {

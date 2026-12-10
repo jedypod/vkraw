@@ -2451,6 +2451,29 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
 }
 
 #[test]
+fn a_dropped_cube_keeps_jpeg_output_as_it_is() {
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let lut = d.path().join("Look.cube");
+    let mut text = "LUT_3D_SIZE 2\n".to_string();
+    for i in 0..8 {
+        text += &format!("{} {} {}\n", i & 1, i >> 1 & 1, i >> 2 & 1);
+    }
+    std::fs::write(&lut, text).unwrap();
+    h.state_mut().settings.format = vkraw_app::settings::Format::Jpeg;
+    h.input_mut().dropped_files.push(egui::DroppedFile {
+        path: Some(lut.clone()),
+        ..Default::default()
+    });
+    until(&mut h, "LUT loaded", |app| viewer(app).lut.is_some());
+    let app = h.state();
+    assert_eq!(app.settings.format, vkraw_app::settings::Format::Jpeg);
+    assert_eq!(app.settings.display.lut.as_deref(), Some(lut.as_path()));
+}
+
+#[test]
 fn full_half_and_different_stills_keep_the_inspected_area() {
     let d = tempfile::tempdir().unwrap();
     let root = shoot(d.path(), 1);

@@ -1924,6 +1924,98 @@ mod tests {
         assert!(e.export.contains(&("format".into(), "exr".into())));
     }
     #[test]
+    fn jpeg_is_display_referred_and_validated_against_its_own_fields() {
+        let mut s = Settings {
+            format: Format::Jpeg,
+            ..Default::default()
+        };
+        let e = resolved(&s);
+        assert!(e.jpeg.is_some() && e.movie.is_none());
+        assert_eq!(e.display().unwrap().colorspace.id, "egamut2-tlog");
+        assert_eq!(e.develop.gamut.as_ref().unwrap().name, "egamut2");
+        assert_eq!(e.naming.extension, "jpg");
+        let (processing, export) = (e.processing_key(), e.export_key());
+        s.jpeg.quality = 50;
+        s.jpeg.subsampling = "420".into();
+        s.jpeg.progressive = true;
+        s.jpeg.optimize_huffman = true;
+        let e = resolved(&s);
+        assert_eq!(e.processing_key(), processing);
+        assert_ne!(e.export_key(), export);
+        s.display.colorspace = "awg4-logc4".into();
+        let e = resolved(&s);
+        assert_ne!(e.processing_key(), processing);
+        assert_eq!(e.develop.gamut.unwrap().name, "awg4");
+        let field_of = |s: &Settings| {
+            s.resolve(&Registries::BUILTIN)
+                .err()
+                .unwrap()
+                .into_iter()
+                .map(|i| i.field)
+                .collect::<Vec<_>>()
+        };
+        for quality in [0, 101] {
+            s.jpeg.quality = quality;
+            assert_eq!(field_of(&s), ["jpeg-quality"], "{quality}");
+        }
+        s.jpeg.quality = 90;
+        s.jpeg.subsampling = "411".into();
+        assert_eq!(field_of(&s), ["jpeg-subsampling"]);
+        // CFA export writes EXR and ignores the JPEG settings.
+        s.mode = Mode::Cfa;
+        let e = resolved(&s);
+        assert!(e.jpeg.is_none());
+        assert_eq!(e.naming.extension, "exr");
+    }
+    #[test]
+    fn format_decides_which_output_fields_apply() {
+        let with = |format| Settings {
+            format,
+            ..Default::default()
+        };
+        let jpeg_fields = [
+            "jpeg-quality",
+            "jpeg-subsampling",
+            "jpeg-progressive",
+            "jpeg-optimize-huffman",
+        ];
+        let exr_fields = ["sample-type", "compression"];
+        let jpeg = with(Format::Jpeg);
+        for id in jpeg_fields.iter().chain(&["colorspace", "lut"]) {
+            assert_eq!(jpeg.inactive(id), None, "{id}");
+        }
+        for id in exr_fields.iter().chain(&["lut-output"]) {
+            assert!(jpeg.inactive(id).is_some(), "{id}");
+        }
+        // JPEG files are named like EXR frames, unlike movies.
+        for id in ["sequence-name", "start-frame"] {
+            assert_eq!(jpeg.inactive(id), None, "{id}");
+        }
+        for id in jpeg_fields {
+            assert_eq!(jpeg.inactive(id), None, "{id}");
+            assert_eq!(
+                with(Format::Exr).inactive(id),
+                Some("Applies to JPEG output")
+            );
+            assert_eq!(
+                with(Format::ProRes).inactive(id),
+                Some("Applies to JPEG output")
+            );
+        }
+        let mut prores = with(Format::ProRes);
+        prores.display.lut = Some("look.cube".into());
+        assert_eq!(prores.inactive("colorspace"), None);
+        assert_eq!(prores.inactive("lut-output"), None);
+        assert!(prores.inactive("sequence-name").is_some());
+        assert!(prores.inactive("start-frame").is_some());
+        let exr = with(Format::Exr);
+        assert!(exr.inactive("colorspace").is_some());
+        assert!(exr.inactive("lut").is_some());
+        for id in exr_fields {
+            assert_eq!(exr.inactive(id), None, "{id}");
+        }
+    }
+    #[test]
     fn inactive_values_are_retained_but_never_validated_or_applied() {
         let mut s = Settings {
             mode: Mode::Cfa,
