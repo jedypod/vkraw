@@ -703,6 +703,9 @@ pub struct Settings {
     /// height of a stored pixel, in the sensor's orientation.
     pub pixel_aspect_ratio: f64,
     pub existing: Existing,
+    /// Give each output file the capture time its source records, as its
+    /// modification time. Sources that record none keep the write time.
+    pub capture_time: bool,
     pub backend: BackendChoice,
     /// Most frames in flight.
     pub parallel: usize,
@@ -769,6 +772,7 @@ impl Default for Settings {
             pixel_aspect: PixelAspectMode::Auto,
             pixel_aspect_ratio: 1.,
             existing: Existing::Skip,
+            capture_time: true,
             backend: BackendChoice::Auto,
             parallel: schedule.max_inflight,
             threads: None,
@@ -1366,7 +1370,7 @@ impl Settings {
                         tags,
                         pixel_aspect: self.pixel_aspect(),
                         framing,
-                        capture_time: false,
+                        capture_time: self.capture_time,
                     },
                     use_clip_rate: self.use_clip_fps,
                     display,
@@ -1398,7 +1402,7 @@ impl Settings {
                         optimize_huffman: j.optimize_huffman,
                         pixel_aspect: self.pixel_aspect(),
                         framing,
-                        capture_time: false,
+                        capture_time: self.capture_time,
                     },
                     display,
                 });
@@ -1543,7 +1547,7 @@ impl Settings {
                 codec_bytes_per_pixel: 0,
                 pixel_aspect: self.pixel_aspect(),
                 framing,
-                capture_time: false,
+                capture_time: self.capture_time,
             },
             movie: movie_options,
             jpeg: jpeg_options,
@@ -1764,6 +1768,27 @@ mod tests {
         let (a, b) = (resolved(&s), resolved(&Settings::default()));
         assert_eq!(a.processing_key(), b.processing_key());
         assert_eq!(a.export_key(), b.export_key());
+    }
+    #[test]
+    fn the_capture_time_setting_reaches_every_format_and_defaults_on() {
+        let mut s = Settings::default();
+        assert!(s.capture_time);
+        let on = resolved(&s);
+        assert!(on.exr.capture_time);
+        s.format = Format::Jpeg;
+        assert!(resolved(&s).jpeg.unwrap().settings.capture_time);
+        s.format = Format::ProRes;
+        assert!(resolved(&s).movie.unwrap().settings.capture_time);
+        s.capture_time = false;
+        assert!(!resolved(&s).movie.unwrap().settings.capture_time);
+        assert!(!resolved(&s).exr.capture_time);
+        // A file's time is not part of what was developed or exported.
+        let off = Settings {
+            capture_time: false,
+            ..Settings::default()
+        };
+        assert_eq!(resolved(&off).processing_key(), on.processing_key());
+        assert_eq!(resolved(&off).export_key(), on.export_key());
     }
     #[test]
     fn framing_reaches_every_format_and_never_redevelops() {

@@ -57,6 +57,12 @@ struct Cli {
     output: Option<PathBuf>,
     #[arg(short = 'O', long, help_heading = "Output", help = help("existing"))]
     overwrite: bool,
+    #[arg(
+        long,
+        help_heading = "Output",
+        help = format!("{} This switch turns it off, leaving the time each file was written.", help("capture-time"))
+    )]
+    ignore_capture_time: bool,
     #[arg(short = 'c', long, default_value = "active", value_parser = choices("crop"),
         help_heading = "Output", help = help("crop"))]
     crop: String,
@@ -581,6 +587,9 @@ fn settings(c: &Cli) -> Result<Settings> {
     }
     if c.square_pixels {
         values.push(("square-pixels", Value::Bool(true)));
+    }
+    if c.ignore_capture_time {
+        values.push(("capture-time", Value::Bool(false)));
     }
     match c.resize {
         None | Some(Resize::Native) => {}
@@ -1648,6 +1657,7 @@ mod tests {
                 "tint" => "wb-tint",
                 "exposure" => "clip-exposure",
                 "ignore_clip_fps" => "use-clip-fps",
+                "ignore_capture_time" => "capture-time",
                 "cfa" => "cfa-level",
                 "rhi_iterations" => "highlight.rhi.iterations",
                 "rhi_tolerance" => "highlight.rhi.tolerance",
