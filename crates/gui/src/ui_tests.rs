@@ -624,10 +624,16 @@ fn snapshots_toggle_float_pixels_with_current_display_controls_and_clear() {
         .find(|f| f.id != original.frame)
         .unwrap()
         .id;
+    // The live settings' image, not the cheap preview shown first while
+    // navigation settles (BROWSE_SETTLE after the previous frame).
+    let live_key = viewer(h.state()).state.image().unwrap().processing_key;
     let app = h.state_mut();
     app.queue_view.select_frame(&app.queue, next);
     until(&mut h, "next live image", |a| {
-        viewer(a).state.image().is_some_and(|i| i.frame == next)
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.frame == next && i.processing_key == live_key)
     });
     h.step();
     h.step();
