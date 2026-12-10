@@ -104,6 +104,9 @@ pub struct Settings {
     /// Crop and size, resampled on the colorspace's log codes. Any framing
     /// converts frames to Y'CbCr on the host.
     pub framing: crate::framing::Framing,
+    /// Give the movie the capture time its first frame's source records,
+    /// when it does.
+    pub capture_time: bool,
 }
 
 /// `code = r·m[0] + g·m[1] + b·m[2] + m[3]` for one output component.
@@ -440,6 +443,7 @@ mod tests {
         Settings {
             pixel_aspect: crate::image::PixelAspect::Auto,
             framing: crate::framing::Framing::default(),
+            capture_time: false,
             profile,
             rate: FrameRate::new(24, 1).unwrap(),
             tags: ColorTags {

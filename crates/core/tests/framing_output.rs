@@ -181,6 +181,7 @@ fn a_framed_movie_is_converted_on_the_host_at_its_new_size() {
             resize: Resize::Scale(2.),
             ..Framing::default()
         },
+        capture_time: false,
     };
     let report = movie::run(
         &Movie {

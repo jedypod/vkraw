@@ -4279,6 +4279,7 @@ dependencies = [
  "anyhow",
  "braw_rs",
  "bytemuck",
+ "chrono",
  "exr",
  "jpeg-decoder",
  "jpeg-encoder",

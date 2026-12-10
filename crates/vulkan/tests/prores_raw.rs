@@ -850,6 +850,7 @@ fn a_scheduled_export_of_levels_with_rhi_parks_every_frame() {
             },
             pixel_aspect: vkraw_core::image::PixelAspect::Auto,
             framing: vkraw_core::framing::Framing::default(),
+            capture_time: false,
         },
         &Arc::new(Transform {
             curve: CurveTable::new(Curve::LogC3),

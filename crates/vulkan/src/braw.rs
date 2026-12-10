@@ -1305,6 +1305,7 @@ mod tests {
                 },
                 pixel_aspect: vkraw_core::image::PixelAspect::Auto,
                 framing: vkraw_core::framing::Framing::default(),
+                capture_time: false,
             };
             let target = std::sync::Arc::new(VideoTarget::new(
                 std::sync::Arc::new(Transform {

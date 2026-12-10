@@ -93,6 +93,7 @@ fn a_gpu_movie_codes_the_frames_a_host_movie_codes() {
             },
             pixel_aspect: PixelAspect::Auto,
             framing: vkraw_core::framing::Framing::default(),
+            capture_time: false,
         };
         let export = |backend: &dyn ComputeBackend, name: &str| {
             let output = dir.path().join(name);

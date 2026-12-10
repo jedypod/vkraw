@@ -159,8 +159,18 @@ pub fn run(
             writer.write(slot, &packet)?;
         }
     }
+    let modified = settings
+        .capture_time
+        .then(|| {
+            movie
+                .jobs
+                .first()
+                .and_then(|job| crate::source::captured_at(&job.input))
+        })
+        .flatten();
     writer
         .finish()?
+        .modified(modified)
         .finish()
         .with_context(|| format!("publish {}", movie.output.display()))?;
     Ok(MovieReport { batch, black })

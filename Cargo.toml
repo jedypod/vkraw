@@ -24,6 +24,8 @@ exr = { git = "https://github.com/jedypod/exrs", branch = "htj2k-decode-into", d
 # dnglab main (923e6afc)
 rawler = { git = "https://github.com/dnglab/dnglab", rev = "923e6afca17ef686d988a0c1dd5a09727573d57e" }
 tempfile = "3.23"
+# Local time zone, to read a recorded capture time as the wall-clock time it is.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 ctrlc = "3.5"
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
 nvml-wrapper = "=0.12.0"

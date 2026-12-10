@@ -118,6 +118,7 @@ fn settings(profile: Profile) -> Settings {
         },
         pixel_aspect: vkraw_core::image::PixelAspect::Auto,
         framing: vkraw_core::framing::Framing::default(),
+        capture_time: false,
     }
 }
 fn target(settings: &Settings) -> Arc<VideoTarget> {

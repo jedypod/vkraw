@@ -1452,7 +1452,11 @@ fn encode_frame(
             .metadata
             .insert("lj2k-quality".into(), settings.lj2k_quality.to_string());
     }
-    match &frame.pixels {
+    let modified = settings
+        .capture_time
+        .then(|| crate::source::captured_at(&job.input))
+        .flatten();
+    let pending = match &frame.pixels {
         develop::DevelopedPixels::Rgb(rgb) => encoding::write_pending(
             &job.output,
             rgb,
@@ -1489,7 +1493,8 @@ fn encode_frame(
             &frame.metadata,
             frame.output_gamut.as_ref(),
         ),
-    }
+    };
+    pending.map(|pending| pending.modified(modified))
 }
 /// Crop `frame` to `plan` or, when it changes size, replace its pixels by
 /// the resampled RGB, and record the framing in its metadata.

@@ -29,6 +29,7 @@ fn settings() -> Settings {
         },
         pixel_aspect: PixelAspect::Custom(1.5),
         framing: vkraw_core::framing::Framing::default(),
+        capture_time: false,
     }
 }
 fn transform() -> std::sync::Arc<Transform> {

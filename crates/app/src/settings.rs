@@ -1366,6 +1366,7 @@ impl Settings {
                         tags,
                         pixel_aspect: self.pixel_aspect(),
                         framing,
+                        capture_time: false,
                     },
                     use_clip_rate: self.use_clip_fps,
                     display,
@@ -1397,6 +1398,7 @@ impl Settings {
                         optimize_huffman: j.optimize_huffman,
                         pixel_aspect: self.pixel_aspect(),
                         framing,
+                        capture_time: false,
                     },
                     display,
                 });
@@ -1541,6 +1543,7 @@ impl Settings {
                 codec_bytes_per_pixel: 0,
                 pixel_aspect: self.pixel_aspect(),
                 framing,
+                capture_time: false,
             },
             movie: movie_options,
             jpeg: jpeg_options,

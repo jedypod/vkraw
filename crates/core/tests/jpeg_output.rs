@@ -41,6 +41,7 @@ fn each_frame_becomes_a_jpeg_and_failures_are_reported() {
         optimize_huffman: false,
         pixel_aspect: PixelAspect::Custom(1.5),
         framing: vkraw_core::framing::Framing::default(),
+        capture_time: false,
     };
     let transform = Arc::new(Transform {
         curve: CurveTable::new(Curve::LogC3),

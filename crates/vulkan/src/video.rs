@@ -416,6 +416,7 @@ mod tests {
             },
             pixel_aspect: vkraw_core::image::PixelAspect::Auto,
             framing: vkraw_core::framing::Framing::default(),
+            capture_time: false,
         }
     }
     /// A smooth nonlinear 17-point cube over a domain beyond 0..1.

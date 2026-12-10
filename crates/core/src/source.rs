@@ -352,6 +352,17 @@ pub fn shot_info(source: &FrameSource) -> Result<ShotInfo> {
         Some(i) => clip_frame(source, i)?.shot_info(i),
     }
 }
+/// When `source` was captured, if it records a full date and time. Sources
+/// record the wall-clock time without a zone, which is read as local time.
+/// A source that cannot be read, or records only a date, has no capture time.
+pub fn captured_at(source: &FrameSource) -> Option<SystemTime> {
+    local_time(&shot_info(source).ok()?.captured?)
+}
+/// `recorded`, as `YYYY:MM:DD HH:MM:SS` wall-clock time, in the local zone.
+fn local_time(recorded: &str) -> Option<SystemTime> {
+    let time = chrono::NaiveDateTime::parse_from_str(recorded, "%Y:%m:%d %H:%M:%S").ok()?;
+    Some(time.and_local_timezone(chrono::Local).earliest()?.into())
+}
 /// What a file looked like when its frames were cached.
 pub type Identity = (u64, Option<SystemTime>);
 /// The length and modification time of `source`'s file, which identify its
@@ -410,6 +421,17 @@ fn read_exact_at(file: &std::fs::File, offset: u64, mut buf: &mut [u8]) -> std::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_recorded_time_is_local_wall_clock() {
+        let utc = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_714_564_800);
+        let local = super::local_time("2024:05:01 12:00:00").unwrap();
+        // The same wall-clock reading is at most a day from its UTC instant.
+        let apart = local.duration_since(utc).unwrap_or_else(|e| e.duration());
+        assert!(apart <= std::time::Duration::from_secs(14 * 3600));
+        assert_eq!(super::local_time("2024:05:01"), None);
+        assert_eq!(super::local_time("2024:13:40 12:00:00"), None);
+        assert_eq!(super::local_time(""), None);
+    }
     use super::*;
     use anyhow::bail;
 

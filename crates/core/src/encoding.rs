@@ -19,6 +19,7 @@ use std::{
     collections::BTreeMap,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExrCompression {
@@ -172,6 +173,9 @@ pub struct ExrSettings {
     /// Crop and size, resampled on the scene-linear RGB. Memory planning
     /// reads it for every format.
     pub framing: crate::framing::Framing,
+    /// Give each published file the capture time its source records, when
+    /// it records one ([`crate::source::captured_at`]).
+    pub capture_time: bool,
 }
 impl ExrSettings {
     /// Valid range of [`Self::lj2k_quality`], matching OpenEXR.
@@ -209,6 +213,7 @@ impl Default for ExrSettings {
             codec_bytes_per_pixel: 0,
             pixel_aspect: PixelAspect::Auto,
             framing: crate::framing::Framing::default(),
+            capture_time: false,
         }
     }
 }
@@ -224,6 +229,7 @@ pub struct PendingFile {
     temporary: tempfile::NamedTempFile,
     path: PathBuf,
     overwrite: bool,
+    modified: Option<SystemTime>,
 }
 impl PendingFile {
     pub(crate) fn new(temporary: tempfile::NamedTempFile, path: &Path, overwrite: bool) -> Self {
@@ -231,9 +237,20 @@ impl PendingFile {
             temporary,
             path: path.to_path_buf(),
             overwrite,
+            modified: None,
         }
     }
+    /// Publish the file with this modification time instead of the time it
+    /// was written. The time is set before publication, so the file never
+    /// appears under its name with another one. `None` keeps the write time.
+    pub fn modified(mut self, modified: Option<SystemTime>) -> Self {
+        self.modified = modified;
+        self
+    }
     pub fn finish(self) -> Result<()> {
+        if let Some(modified) = self.modified {
+            self.temporary.as_file().set_modified(modified)?;
+        }
         self.temporary.as_file().sync_all()?;
         if self.overwrite {
             self.temporary.persist(&self.path)?;
@@ -632,11 +649,7 @@ fn write_image<'a, C: WritableChannels<'a>>(
         .with_context(|| format!("encode {}", path.display()))?;
         buffered.flush()?;
     }
-    Ok(PendingFile {
-        temporary,
-        path: path.to_owned(),
-        overwrite: settings.overwrite,
-    })
+    Ok(PendingFile::new(temporary, path, settings.overwrite))
 }
 #[cfg(test)]
 mod tests {
@@ -837,6 +850,36 @@ mod tests {
                 &|x, y| float.get(x, y),
                 PlaneRows::new(size.width, crop, 4, [r, g, b]),
             );
+        }
+    }
+    #[test]
+    fn a_pending_file_publishes_with_its_modification_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let size = Size::new(8, 8).unwrap();
+        let image =
+            RgbImage::from_planes(std::array::from_fn(|_| Plane::from_fn(size, |_, _| 0.5)))
+                .unwrap();
+        let settings = ExrSettings::default();
+        let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        for (name, modified) in [("dated.exr", Some(when)), ("plain.exr", None)] {
+            let path = dir.path().join(name);
+            write_pending(
+                &path,
+                &image,
+                Rect::full(size),
+                &settings,
+                &Metadata::new(),
+                None,
+            )
+            .unwrap()
+            .modified(modified)
+            .finish()
+            .unwrap();
+            let published = std::fs::metadata(&path).unwrap().modified().unwrap();
+            match modified {
+                Some(when) => assert_eq!(published, when),
+                None => assert!(published > when),
+            }
         }
     }
     #[test]

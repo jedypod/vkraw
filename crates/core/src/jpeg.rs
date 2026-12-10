@@ -89,6 +89,8 @@ pub struct Settings {
     pub pixel_aspect: PixelAspect,
     /// Crop and size, resampled on the colorspace's log codes.
     pub framing: Framing,
+    /// Give each file the capture time its source records, when it does.
+    pub capture_time: bool,
 }
 impl Settings {
     pub const QUALITY_RANGE: std::ops::RangeInclusive<u8> = 1..=100;
@@ -103,6 +105,7 @@ impl Default for Settings {
             optimize_huffman: false,
             pixel_aspect: PixelAspect::Auto,
             framing: Framing::default(),
+            capture_time: false,
         }
     }
 }
@@ -377,7 +380,12 @@ pub fn run(
         |job, frame, _, lanes| {
             // Each encoder lane codes its strips on its share of the pool.
             let threads = (rayon::current_num_threads() / lanes).max(1);
+            let modified = settings
+                .capture_time
+                .then(|| crate::source::captured_at(&job.input))
+                .flatten();
             write_pending(&job.output, frame, settings, transform, overwrite, threads)
+                .map(|pending| pending.modified(modified))
         },
         |_, pending: PendingFile| pending.finish(),
     )
@@ -462,6 +470,7 @@ mod tests {
                         optimize_huffman,
                         pixel_aspect: PixelAspect::Auto,
                         framing: crate::framing::Framing::default(),
+                        capture_time: false,
                     };
                     let data = encode(&rgb, 64, 48, 2., &settings, 1).unwrap();
                     let (decoded, w, h) = decode(&data);
