@@ -369,6 +369,12 @@ last naturally sorted input wins and that destination is written once. Otherwise
 colliding new outputs are an error. Distinct source folders with the same root
 name require separate runs or distinct names.
 
+Each output file's modification time is set to the capture time its source
+records (an EXR, JPEG or DNG's EXIF, a clip's recorded date and time), read as
+local time; a movie takes the time its first frame was captured. A source that
+records no full date and time keeps the time the file was written.
+`--ignore-capture-time` turns this off.
+
 Each completion prints source and destination on one line, then `|`-separated
 processing times (`decode: … | demosaic: … | highlights: … | encode: … | total: …`)
 on the next; the total includes colour, which has no column of its own. Failed frames print warnings and other frames

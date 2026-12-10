@@ -36,7 +36,7 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 - **Settings** (right of the viewer, above the output settings): grouped processing and performance settings and a
   search field (Ctrl/Cmd+F over the panel). Scroll with the wheel or
   Alt+left-drag, which stops at either end; a plain drag never scrolls.
-- **Output** (right column, below the settings, with a draggable divider): the output folder, *Replace existing files*,
+- **Output** (right column, below the settings, with a draggable divider): the output folder, *Replace existing files*, *Set modified time to capture time* (on by default),
   the *Frame rate* of playback and movies (a clip's own recorded rate is used while *Use clip frame rate* is on, which is the default),
   the sequence name and start frame, a summary of the outputs to write, then
   the file format with its output gamut (EXR) or, for display-referred
