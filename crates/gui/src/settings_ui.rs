@@ -219,7 +219,11 @@ impl SettingsView {
                 if app.settings.display_referred() {
                     format.retain(|d| d.id == "format");
                     format.extend(members(Group::Display));
-                    format.extend(members(Group::ProRes));
+                    format.extend(members(if app.settings.jpeg() {
+                        Group::Jpeg
+                    } else {
+                        Group::ProRes
+                    }));
                 } else {
                     format.extend(members(Group::Gamut));
                 }
@@ -238,12 +242,13 @@ impl SettingsView {
     }
 }
 /// Groups shown with the output settings rather than the process settings.
-const OUTPUT_GROUPS: [Group; 6] = [
+const OUTPUT_GROUPS: [Group; 7] = [
     Group::Output,
     Group::Exr,
     Group::Gamut,
     Group::Display,
     Group::ProRes,
+    Group::Jpeg,
     Group::Performance,
 ];
 /// A collapsible group of settings, with its advanced settings behind a

@@ -37,11 +37,12 @@ pub enum Group {
     Exr,
     Display,
     ProRes,
+    Jpeg,
     Output,
     Performance,
 }
 impl Group {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Sensor,
         Self::Demosaic,
         Self::Highlights,
@@ -53,6 +54,7 @@ impl Group {
         Self::Exr,
         Self::Display,
         Self::ProRes,
+        Self::Jpeg,
         Self::Output,
         Self::Performance,
     ];
@@ -69,6 +71,7 @@ impl Group {
             Self::Exr => "EXR",
             Self::Display => "Colorspace and LUT",
             Self::ProRes => "ProRes",
+            Self::Jpeg => "JPEG",
             Self::Output => "Output",
             Self::Performance => "Performance",
         }
@@ -384,6 +387,9 @@ fn exr_only(s: &Settings) -> Inactive {
 fn image_files_only(s: &Settings) -> Inactive {
     s.movie()
         .then_some("Applies to image files; movies are named after their sequence")
+}
+fn jpeg_only(s: &Settings) -> Inactive {
+    (!s.jpeg()).then_some("Applies to JPEG output")
 }
 fn display_only(s: &Settings) -> Inactive {
     (!s.display_referred()).then_some("Applies to display-referred output")
@@ -1066,7 +1072,7 @@ static FIELDS: &[Field] = &[
         id: "format",
         label: "File format",
         group: Group::Exr,
-        help: "EXR writes one scene-linear file per frame. ProRes writes one QuickTime movie per image sequence and skips frames outside a sequence.",
+        help: "EXR writes one scene-linear file per frame. ProRes and JPEG are display-referred, through the colorspace and LUT: ProRes writes one QuickTime movie per image sequence and skips frames outside a sequence; JPEG writes one 8-bit file per frame.",
         kind: |_| {
             Kind::Choice(vec![
                 choice(Format::Exr.id(), "EXR", "One scene-linear EXR per frame."),
@@ -1074,6 +1080,11 @@ static FIELDS: &[Field] = &[
                     Format::ProRes.id(),
                     "ProRes QuickTime",
                     "One movie per image sequence.",
+                ),
+                choice(
+                    Format::Jpeg.id(),
+                    "JPEG",
+                    "One display-referred 8-bit JPEG per frame.",
                 ),
             ])
         },
@@ -1282,10 +1293,77 @@ static FIELDS: &[Field] = &[
         },
     },
     Field {
+        id: "jpeg-quality",
+        label: "Quality",
+        group: Group::Jpeg,
+        help: "Quantization quality: higher keeps more detail in larger files.",
+        kind: |_| Kind::Integer {
+            min: 1,
+            max: 100,
+            auto: None,
+            slider: Some((50., 100.)),
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Integer(Some(s.jpeg.quality.into())),
+        set: |s, v| {
+            v.integer()?
+                .map(|n| s.jpeg.quality = u8::try_from(n).unwrap_or(u8::MAX))
+        },
+        inactive: jpeg_only,
+    },
+    Field {
+        id: "jpeg-subsampling",
+        label: "Chroma subsampling",
+        group: Group::Jpeg,
+        help: "Colour resolution: 4:4:4 keeps all of it; 4:2:2 halves it horizontally and 4:2:0 in both directions, for smaller files.",
+        kind: |_| {
+            Kind::Choice(
+                vkraw_core::jpeg::Subsampling::ALL
+                    .iter()
+                    .map(|s| choice(s.name(), s.label(), ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.jpeg.subsampling.clone()),
+        set: |s, v| v.choice().map(|c| s.jpeg.subsampling = c),
+        inactive: jpeg_only,
+    },
+    Field {
+        id: "jpeg-progressive",
+        label: "Progressive",
+        group: Group::Jpeg,
+        help: "Code each file in progressive scans, which load coarse to fine, instead of one baseline scan.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Bool(s.jpeg.progressive),
+        set: |s, v| v.bool().map(|b| s.jpeg.progressive = b),
+        inactive: jpeg_only,
+    },
+    Field {
+        id: "jpeg-optimize-huffman",
+        label: "Optimize Huffman tables",
+        group: Group::Jpeg,
+        help: "Fit the entropy coding to each frame: smaller files, slower encoding. Some decoders (zune-jpeg 0.5, used by image-rs) misread baseline files coded this way.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Bool(s.jpeg.optimize_huffman),
+        set: |s, v| v.bool().map(|b| s.jpeg.optimize_huffman = b),
+        inactive: jpeg_only,
+    },
+    Field {
         id: "existing",
         label: "Replace existing files",
         group: Group::Output,
-        help: "Write a new EXR atomically over an existing output. Off keeps existing files and skips their inputs.",
+        help: "Write a new file atomically over an existing output. Off keeps existing files and skips their inputs.",
         kind: |_| Kind::Bool,
         unit: "",
         advanced: false,

@@ -1023,7 +1023,7 @@ fn movie_options_are_rejected_where_they_do_not_apply() {
         ),
         (
             vec!["--format", "prores", "-g", "awg4"],
-            "--gamut does not apply to ProRes",
+            "--gamut does not apply to display-referred output",
         ),
         (
             vec!["--format", "prores", "--no-sequences"],

@@ -285,13 +285,16 @@ pub enum Format {
     /// One ProRes QuickTime movie per image sequence.
     #[serde(rename = "prores")]
     ProRes,
+    /// One display-referred 8-bit JPEG per frame.
+    Jpeg,
 }
 impl Format {
-    pub const ALL: [Self; 2] = [Self::Exr, Self::ProRes];
+    pub const ALL: [Self; 3] = [Self::Exr, Self::ProRes, Self::Jpeg];
     pub fn id(self) -> &'static str {
         match self {
             Self::Exr => "exr",
             Self::ProRes => "prores",
+            Self::Jpeg => "jpeg",
         }
     }
     /// The extension of its files, without the dot.
@@ -299,6 +302,7 @@ impl Format {
         match self {
             Self::Exr => "exr",
             Self::ProRes => "mov",
+            Self::Jpeg => "jpg",
         }
     }
     /// Whether the format holds display-referred code values, made by the
@@ -306,7 +310,7 @@ impl Format {
     pub fn display_referred(self) -> bool {
         match self {
             Self::Exr => false,
-            Self::ProRes => true,
+            Self::ProRes | Self::Jpeg => true,
         }
     }
 }
@@ -403,6 +407,27 @@ impl Default for ProResSettings {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct JpegSettings {
+    /// 1–100.
+    pub quality: u8,
+    /// A [`vkraw_core::jpeg::Subsampling`] name.
+    pub subsampling: String,
+    pub progressive: bool,
+    pub optimize_huffman: bool,
+}
+impl Default for JpegSettings {
+    fn default() -> Self {
+        let core = vkraw_core::jpeg::Settings::default();
+        Self {
+            quality: core.quality,
+            subsampling: core.subsampling.name().into(),
+            progressive: core.progressive,
+            optimize_huffman: core.optimize_huffman,
+        }
+    }
+}
 /// A resolved display-referred conversion.
 #[derive(Clone, Debug)]
 pub struct DisplayOptions {
@@ -417,6 +442,12 @@ impl DisplayOptions {
             cube: self.lut.as_deref().map(Cube::read).transpose()?,
         })
     }
+}
+/// A resolved JPEG export: one file per frame.
+#[derive(Clone, Debug)]
+pub struct JpegOptions {
+    pub settings: vkraw_core::jpeg::Settings,
+    pub display: DisplayOptions,
 }
 /// A resolved movie export.
 #[derive(Clone, Debug)]
@@ -578,6 +609,7 @@ pub struct Settings {
     /// The colorspace and LUT of display-referred formats.
     pub display: DisplaySettings,
     pub prores: ProResSettings,
+    pub jpeg: JpegSettings,
     /// Output name template for image-sequence frames; see
     /// [`crate::sequence_name`].
     pub sequence_name: String,
@@ -653,6 +685,7 @@ impl Default for Settings {
             format: Format::Exr,
             display: DisplaySettings::default(),
             prores: ProResSettings::default(),
+            jpeg: JpegSettings::default(),
             sequence_name: crate::sequence_name::DEFAULT.into(),
             fps: 24.,
             use_clip_fps: true,
@@ -698,6 +731,8 @@ pub struct Effective {
     pub exr: ExrSettings,
     /// Set for ProRes output: each sequence becomes one movie.
     pub movie: Option<MovieOptions>,
+    /// Set for JPEG output.
+    pub jpeg: Option<JpegOptions>,
     /// How EXR sequence frames are named.
     pub naming: Naming,
     pub memory_policy: MemoryPolicy,
@@ -713,7 +748,7 @@ impl Effective {
     /// The colorspace and LUT of display-referred output; None for
     /// scene-linear output.
     pub fn display(&self) -> Option<&DisplayOptions> {
-        self.movie.as_ref().map(|m| &m.display)
+        (self.movie.as_ref().map(|m| &m.display)).or(self.jpeg.as_ref().map(|j| &j.display))
     }
     /// Changes when previewed pixels can change.
     pub fn processing_key(&self) -> u64 {
@@ -812,6 +847,10 @@ impl Settings {
     /// ProRes movies are made from developed output; CFA export writes EXR.
     pub fn movie(&self) -> bool {
         self.format == Format::ProRes && self.developed()
+    }
+    /// JPEG files are made from developed output.
+    pub fn jpeg(&self) -> bool {
+        self.format == Format::Jpeg && self.developed()
     }
     /// Whether the output is display-referred, through the colorspace and
     /// LUT of [`Self::display`]: developed output in such a format.
@@ -1207,11 +1246,17 @@ impl Settings {
             record("backend", backend.choice.id().into());
         }
 
-        let format = if movie { Format::ProRes } else { Format::Exr };
+        // CFA export writes EXR whatever the format.
+        let format = if self.developed() {
+            self.format
+        } else {
+            Format::Exr
+        };
         let mut export = vec![("format".to_string(), format.id().to_string())];
         let mut compression = ExrCompression::Zips;
         let sample_type = self.sample_type.core();
         let mut movie_options = None;
+        let mut jpeg_options = None;
         let rate = FrameRate::from_fps(self.fps);
         if let Err(e) = &rate {
             issue("fps", format!("{e:#}"));
@@ -1240,6 +1285,35 @@ impl Settings {
                         pixel_aspect: self.pixel_aspect(),
                     },
                     use_clip_rate: self.use_clip_fps,
+                    display,
+                });
+            }
+        } else if format == Format::Jpeg {
+            let j = &self.jpeg;
+            if !vkraw_core::jpeg::Settings::QUALITY_RANGE.contains(&j.quality) {
+                issue("jpeg-quality", "JPEG quality must be within 1–100".into());
+            }
+            let subsampling = vkraw_core::jpeg::Subsampling::parse(&j.subsampling);
+            if let Err(e) = &subsampling {
+                issue("jpeg-subsampling", format!("{e:#}"));
+            }
+            export.push(("jpeg-quality".into(), j.quality.to_string()));
+            export.push(("jpeg-subsampling".into(), j.subsampling.clone()));
+            export.push(("jpeg-progressive".into(), j.progressive.to_string()));
+            export.push((
+                "jpeg-optimize-huffman".into(),
+                j.optimize_huffman.to_string(),
+            ));
+            let display = self.display_options(colorspace, &mut issue, &mut export);
+            if let (Ok(subsampling), Some(display)) = (subsampling, display) {
+                jpeg_options = Some(JpegOptions {
+                    settings: vkraw_core::jpeg::Settings {
+                        quality: j.quality,
+                        subsampling,
+                        progressive: j.progressive,
+                        optimize_huffman: j.optimize_huffman,
+                        pixel_aspect: self.pixel_aspect(),
+                    },
                     display,
                 });
             }
@@ -1277,7 +1351,8 @@ impl Settings {
             }
             export.push(("sample-type".into(), sample_type.name().into()));
         }
-        // Both formats record it: EXR as `pixelAspectRatio`, ProRes as `pasp`.
+        // Every format records it: EXR as `pixelAspectRatio`, ProRes as `pasp`,
+        // JPEG as its JFIF density.
         export.push(("pixel-aspect".into(), self.pixel_aspect.id().into()));
         if self.pixel_aspect == PixelAspectMode::Custom {
             export.push((
@@ -1383,6 +1458,7 @@ impl Settings {
                 pixel_aspect: self.pixel_aspect(),
             },
             movie: movie_options,
+            jpeg: jpeg_options,
             memory_policy,
             max_inflight: self.parallel,
             threads: self

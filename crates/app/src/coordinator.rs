@@ -1327,6 +1327,14 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
             Action::Skip => skipped.push((*id, entry.output.clone())),
         }
     }
+    // A JPEG export reads its LUT once, before anything runs.
+    let jpeg = match &spec.effective.jpeg {
+        Some(jpeg) if !writes.is_empty() => match jpeg.display.transform() {
+            Ok(transform) => Some((&jpeg.settings, Arc::new(transform))),
+            Err(e) => return reject(format!("{e:#}")),
+        },
+        _ => None,
+    };
     let (shared, backend) = if writes.is_empty() {
         (None, None)
     } else {
@@ -1376,47 +1384,59 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
                 .iter()
                 .filter_map(|s| sources.get(&s.members.first()?.id).copied()),
         );
-        let result = scheduling::run_with_events(
-            &jobs,
-            &develop,
-            &spec.effective.exr,
-            &schedule,
-            backend.compute.as_ref(),
-            Some(&shared),
-            |event| match event {
-                CoreEvent::Stage { index, stage } => {
-                    inner.emit(Event::Export(ExportEvent::Stage {
-                        run,
-                        frame: writes[index].0,
-                        stage,
-                    }))
-                }
-                CoreEvent::Frame(report) => {
-                    let outcome = match &report.result {
-                        Ok(t) => FrameOutcome::Succeeded(t.into()),
-                        Err(e) if cancel.load(Ordering::Relaxed) && is_cancelled(e) => {
-                            FrameOutcome::Cancelled
-                        }
-                        Err(e) => FrameOutcome::Failed(format!(
-                            "{}: {e:#} (backend {})",
-                            report.job.input,
-                            backend.describe()
-                        )),
-                    };
-                    match &outcome {
-                        FrameOutcome::Succeeded(_) => summary.succeeded += 1,
-                        FrameOutcome::Failed(_) => summary.failed += 1,
-                        FrameOutcome::Cancelled => summary.cancelled += 1,
+        let on_event = |event: CoreEvent<'_>| match event {
+            CoreEvent::Stage { index, stage } => inner.emit(Event::Export(ExportEvent::Stage {
+                run,
+                frame: writes[index].0,
+                stage,
+            })),
+            CoreEvent::Frame(report) => {
+                let outcome = match &report.result {
+                    Ok(t) => FrameOutcome::Succeeded(t.into()),
+                    Err(e) if cancel.load(Ordering::Relaxed) && is_cancelled(e) => {
+                        FrameOutcome::Cancelled
                     }
-                    inner.emit(Event::Export(ExportEvent::Frame {
-                        run,
-                        frame: writes[report.index].0,
-                        output: report.job.output.clone(),
-                        outcome,
-                    }));
+                    Err(e) => FrameOutcome::Failed(format!(
+                        "{}: {e:#} (backend {})",
+                        report.job.input,
+                        backend.describe()
+                    )),
+                };
+                match &outcome {
+                    FrameOutcome::Succeeded(_) => summary.succeeded += 1,
+                    FrameOutcome::Failed(_) => summary.failed += 1,
+                    FrameOutcome::Cancelled => summary.cancelled += 1,
                 }
-            },
-        );
+                inner.emit(Event::Export(ExportEvent::Frame {
+                    run,
+                    frame: writes[report.index].0,
+                    output: report.job.output.clone(),
+                    outcome,
+                }));
+            }
+        };
+        let result = match &jpeg {
+            Some((settings, transform)) => vkraw_core::jpeg::run(
+                &jobs,
+                &develop,
+                settings,
+                transform,
+                spec.effective.exr.overwrite,
+                &schedule,
+                backend.compute.as_ref(),
+                Some(&shared),
+                on_event,
+            ),
+            None => scheduling::run_with_events(
+                &jobs,
+                &develop,
+                &spec.effective.exr,
+                &schedule,
+                backend.compute.as_ref(),
+                Some(&shared),
+                on_event,
+            ),
+        };
         match result {
             Ok(report) => {
                 summary.peak_reserved_bytes = report.peak_reserved_bytes;

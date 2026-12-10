@@ -216,13 +216,23 @@ struct Cli {
     )]
     ignore_clip_fps: bool,
     #[arg(long, value_parser = choices("colorspace"),
-        help_heading = "ProRes", help = help_with_default("colorspace"))]
+        help_heading = "Display-referred (ProRes, JPEG)", help = help_with_default("colorspace"))]
     colorspace: Option<String>,
-    #[arg(long, value_name = "FILE", help_heading = "ProRes", help = help("lut"))]
+    #[arg(long, value_name = "FILE", help_heading = "Display-referred (ProRes, JPEG)", help = help("lut"))]
     lut: Option<PathBuf>,
     #[arg(long, value_parser = choices("lut-output"),
         help_heading = "ProRes", help = help_with_default("lut-output"))]
     lut_output: Option<String>,
+    #[arg(long, value_name = "1-100", value_parser = clap::value_parser!(u8).range(1..=100),
+        help_heading = "JPEG", help = help_with_default("jpeg-quality"))]
+    jpeg_quality: Option<u8>,
+    #[arg(long, value_parser = choices("jpeg-subsampling"),
+        help_heading = "JPEG", help = help_with_default("jpeg-subsampling"))]
+    jpeg_subsampling: Option<String>,
+    #[arg(long, help_heading = "JPEG", help = help("jpeg-progressive"))]
+    jpeg_progressive: bool,
+    #[arg(long, help_heading = "JPEG", help = help("jpeg-optimize-huffman"))]
+    jpeg_optimize_huffman: bool,
     #[arg(long, default_value = "auto", value_parser = choices("backend"),
         help_heading = "Performance", help = help("backend"))]
     backend: String,
@@ -572,6 +582,22 @@ fn settings(c: &Cli) -> Result<Settings> {
         ("colorspace", c.colorspace.as_deref().map(choice)),
         ("lut", c.lut.clone().map(|p| Value::Path(Some(p)))),
         ("lut-output", c.lut_output.as_deref().map(choice)),
+        (
+            "jpeg-quality",
+            c.jpeg_quality.map(|q| Value::Integer(Some(q.into()))),
+        ),
+        (
+            "jpeg-subsampling",
+            c.jpeg_subsampling.as_deref().map(choice),
+        ),
+        (
+            "jpeg-progressive",
+            c.jpeg_progressive.then_some(Value::Bool(true)),
+        ),
+        (
+            "jpeg-optimize-huffman",
+            c.jpeg_optimize_huffman.then_some(Value::Bool(true)),
+        ),
     ];
     let movie_given: Vec<_> = movie
         .iter()
@@ -615,8 +641,8 @@ fn settings(c: &Cli) -> Result<Settings> {
         settings.set_algorithm_value(&spec.name, id, value);
     }
     ensure!(
-        c.gamut == "native" || !settings.movie(),
-        "--gamut does not apply to ProRes movies; choose --colorspace"
+        c.gamut == "native" || !settings.display_referred(),
+        "--gamut does not apply to display-referred output; choose --colorspace"
     );
     reject_inactive(
         &settings,
@@ -656,15 +682,20 @@ fn settings(c: &Cli) -> Result<Settings> {
             "fps" | "use-clip-fps" => settings.movie(),
             _ => settings.inactive(id).is_none(),
         };
+        let requires = match id {
+            "colorspace" | "lut" => "--format prores or jpeg",
+            "lut-output" => "--format prores and --lut",
+            id if id.starts_with("jpeg-") => "--format jpeg",
+            _ => "--format prores",
+        };
         ensure!(
             applies,
-            "--{} requires --format prores{}",
+            "--{} requires {requires}",
             if id == "use-clip-fps" {
                 "ignore-clip-fps"
             } else {
                 id
             },
-            if id == "lut-output" { " and --lut" } else { "" }
         );
     }
     Ok(settings)
@@ -756,6 +787,14 @@ fn convert(c: Cli) -> Result<()> {
             .map(|s| s.members.iter().map(|m| paths[m.id].source.clone())),
     );
     let settings = effective.exr.clone();
+    // A JPEG export reads its LUT once, before anything runs.
+    let jpeg = match &effective.jpeg {
+        Some(jpeg) => Some((
+            &jpeg.settings,
+            std::sync::Arc::new(jpeg.display.transform()?),
+        )),
+        None => None,
+    };
     let schedule = effective.schedule(Default::default());
     let cancellation = schedule.cancellation.clone();
     ctrlc::set_handler(move || cancellation.store(true, Ordering::Relaxed))?;
@@ -788,14 +827,32 @@ fn convert(c: Cli) -> Result<()> {
             .map_or_else(|| "auto".into(), |n| n.to_string())
     );
     let mut reported = std::collections::HashSet::new();
-    let report = scheduling::run_with_progress(
-        &jobs,
-        &options,
-        &settings,
-        &schedule,
-        backend.as_ref(),
-        |frame| print_frame(frame, &mut reported, c.trace),
-    )?;
+    let mut on_frame = |frame: &scheduling::FrameReport| print_frame(frame, &mut reported, c.trace);
+    let report = match &jpeg {
+        Some((jpeg, transform)) => vkraw_core::jpeg::run(
+            &jobs,
+            &options,
+            jpeg,
+            transform,
+            settings.overwrite,
+            &schedule,
+            backend.as_ref(),
+            None,
+            |event| {
+                if let scheduling::Event::Frame(frame) = event {
+                    on_frame(frame)
+                }
+            },
+        ),
+        None => scheduling::run_with_progress(
+            &jobs,
+            &options,
+            &settings,
+            &schedule,
+            backend.as_ref(),
+            on_frame,
+        ),
+    }?;
     let failures = report
         .frames
         .iter()
