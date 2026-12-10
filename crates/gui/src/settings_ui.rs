@@ -228,6 +228,16 @@ impl SettingsView {
                     format.extend(members(Group::Gamut));
                 }
                 section(app, ui, Group::Exr, "Format", format, "", &descriptors);
+                let framing = members(Group::Framing);
+                section(
+                    app,
+                    ui,
+                    Group::Framing,
+                    Group::Framing.label(),
+                    framing,
+                    "",
+                    &descriptors,
+                );
                 let performance = members(Group::Performance);
                 section(
                     app,
@@ -242,8 +252,9 @@ impl SettingsView {
     }
 }
 /// Groups shown with the output settings rather than the process settings.
-const OUTPUT_GROUPS: [Group; 7] = [
+const OUTPUT_GROUPS: [Group; 8] = [
     Group::Output,
+    Group::Framing,
     Group::Exr,
     Group::Gamut,
     Group::Display,

@@ -18,6 +18,7 @@ use vkraw_core::{
     backend::widen,
     color::{camera::WhiteBalance, exposure::ClipExposure, gamut::Gamut},
     develop::CfaMode,
+    framing::Resize,
     image::{BayerPattern, PixelAspect},
     scheduling,
 };
@@ -69,6 +70,16 @@ struct Cli {
     #[arg(long, value_name = "auto|RATIO", value_parser = pixel_aspect, help_heading = "Output",
         help = pixel_aspect_help())]
     pixel_aspect: Option<PixelAspect>,
+    #[arg(long, value_name = "RATIO", help_heading = "Crop and size", help = help("crop-aspect"))]
+    crop_aspect: Option<f64>,
+    #[arg(long, help_heading = "Crop and size", help = help("square-pixels"))]
+    square_pixels: bool,
+    #[arg(long, value_name = "SCALE|PIXELS", value_parser = resize, help_heading = "Crop and size",
+        help = resize_help())]
+    resize: Option<Resize>,
+    #[arg(long, value_parser = choices("resize-filter"),
+        help_heading = "Crop and size", help = help_with_default("resize-filter"))]
+    resize_filter: Option<String>,
     #[arg(short = 'a', long, default_value = "dmod", value_name = "SPEC", value_parser = algorithm_spec,
         help_heading = "Demosaic", help = algorithm_help())]
     algorithm: String,
@@ -436,6 +447,20 @@ fn pixel_aspect(text: &str) -> std::result::Result<PixelAspect, String> {
         .map(PixelAspect::Custom)
         .map_err(|_| format!("expected auto or a ratio such as 2 or 1.33, not '{text}'"))
 }
+/// A scale factor up to 4, or a long edge in pixels above it.
+fn resize(text: &str) -> std::result::Result<Resize, String> {
+    let value: f64 = text.parse().map_err(|_| {
+        format!("expected a scale such as 0.5 or a long edge such as 1920, not '{text}'")
+    })?;
+    Resize::parse(value).map_err(|e| format!("{e:#}"))
+}
+fn resize_help() -> String {
+    format!(
+        "{} A number up to {} is a scale factor (0.5 halves both dimensions); a larger one is the long edge in pixels (1920).",
+        help("resize"),
+        Resize::MAX_SCALE
+    )
+}
 fn pixel_aspect_help() -> String {
     format!(
         "{} A number such as 2 or 1.33 sets a custom ratio. [default: auto]",
@@ -548,6 +573,29 @@ fn settings(c: &Cli) -> Result<Settings> {
             ("pixel-aspect", choice("custom")),
             ("pixel-aspect-ratio", Value::Float(ratio)),
         ]);
+    }
+    if let Some(ratio) = c.crop_aspect {
+        values.extend([
+            ("crop-aspect", choice("custom")),
+            ("crop-aspect-ratio", Value::Float(ratio)),
+        ]);
+    }
+    if c.square_pixels {
+        values.push(("square-pixels", Value::Bool(true)));
+    }
+    match c.resize {
+        None | Some(Resize::Native) => {}
+        Some(Resize::Scale(s)) => values.extend([
+            ("resize", choice("scale")),
+            ("resize-scale", Value::Float(s)),
+        ]),
+        Some(Resize::LongEdge(l)) => values.extend([
+            ("resize", choice("long-edge")),
+            ("resize-long-edge", Value::Integer(Some(l as u64))),
+        ]),
+    }
+    if let Some(filter) = &c.resize_filter {
+        values.push(("resize-filter", choice(filter)));
     }
     match c.exposure {
         None => {}
@@ -672,6 +720,26 @@ fn settings(c: &Cli) -> Result<Settings> {
                 rhi_given,
                 "highlight.rhi.iterations",
                 "rhi settings require --highlight rhi",
+            ),
+            (
+                c.crop_aspect.is_some(),
+                "crop-aspect",
+                "--crop-aspect does not apply to CFA export",
+            ),
+            (
+                c.square_pixels,
+                "square-pixels",
+                "--square-pixels does not apply to CFA export",
+            ),
+            (
+                c.resize.is_some(),
+                "resize",
+                "--resize does not apply to CFA export",
+            ),
+            (
+                c.resize_filter.is_some(),
+                "resize-filter",
+                "--resize-filter requires --resize or --square-pixels",
             ),
         ],
     )?;
@@ -1367,6 +1435,35 @@ mod tests {
             ]),
             Ok(PixelAspect::Custom(2.))
         );
+    }
+    #[test]
+    fn resize_is_a_scale_up_to_four_and_a_long_edge_above() {
+        let framing = |args: &[&str]| resolve(args).map(|e| e.exr.framing);
+        let resize =
+            |value: &str| framing(&["vkraw", "a.dng", "--resize", value]).map(|f| f.resize);
+        assert_eq!(resize("0.5"), Ok(Resize::Scale(0.5)));
+        assert_eq!(resize("4"), Ok(Resize::Scale(4.)));
+        assert_eq!(resize("1920"), Ok(Resize::LongEdge(1920)));
+        for bad in ["0", "4.5", "wide"] {
+            assert!(resize(bad).is_err(), "{bad}");
+        }
+        let f = framing(&[
+            "vkraw",
+            "a.dng",
+            "--crop-aspect",
+            "2.39",
+            "--square-pixels",
+            "--resize-filter",
+            "blackman-harris",
+        ])
+        .unwrap();
+        assert_eq!(f.crop_aspect, Some(2.39));
+        assert!(f.square_pixels);
+        assert_eq!(f.filter, vkraw_core::framing::Filter::BlackmanHarris);
+        let error = framing(&["vkraw", "a.dng", "--resize-filter", "lanczos2"]).unwrap_err();
+        assert!(error.contains("requires --resize"), "{error}");
+        let error = framing(&["vkraw", "a.dng", "--cfa", "2", "--crop-aspect", "2"]).unwrap_err();
+        assert!(error.contains("does not apply to CFA export"), "{error}");
     }
     #[test]
     fn sequence_detection_defaults_on_and_can_be_disabled() {

@@ -8,9 +8,9 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, ClipExposureMode, Crop, DecoderDownscale, Existing, Format, GamutMode,
-        GpuMemory, Inactive, KELVIN, LateralCaMode, LutOutput, Mode, PixelAspectMode, SampleType,
-        Settings, WhiteBalanceMode, parse_cfa_layout,
+        BackendChoice, ClipExposureMode, Crop, CropAspectMode, DecoderDownscale, Existing, Format,
+        GamutMode, GpuMemory, Inactive, KELVIN, LateralCaMode, LutOutput, Mode, PixelAspectMode,
+        ResizeMode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use std::path::PathBuf;
@@ -19,6 +19,7 @@ use vkraw_core::{
     color::{colorspace::COLORSPACES, exposure::ClipExposure, gamut::Gamut},
     develop::CfaMode,
     encoding::ExrCompression,
+    framing::{Filter, Framing, Resize},
     image::{BayerPattern, PixelAspect},
     prores::encode::Profile,
     raw::Layout,
@@ -38,11 +39,12 @@ pub enum Group {
     Display,
     ProRes,
     Jpeg,
+    Framing,
     Output,
     Performance,
 }
 impl Group {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Sensor,
         Self::Demosaic,
         Self::Highlights,
@@ -55,6 +57,7 @@ impl Group {
         Self::Display,
         Self::ProRes,
         Self::Jpeg,
+        Self::Framing,
         Self::Output,
         Self::Performance,
     ];
@@ -72,6 +75,7 @@ impl Group {
             Self::Display => "Colorspace and LUT",
             Self::ProRes => "ProRes",
             Self::Jpeg => "JPEG",
+            Self::Framing => "Crop and size",
             Self::Output => "Output",
             Self::Performance => "Performance",
         }
@@ -393,6 +397,13 @@ fn jpeg_only(s: &Settings) -> Inactive {
 }
 fn display_only(s: &Settings) -> Inactive {
     (!s.display_referred()).then_some("Applies to display-referred output")
+}
+fn framed(s: &Settings) -> Inactive {
+    (s.mode != Mode::Developed).then_some("CFA export writes the mosaic as it is")
+}
+fn resampled(s: &Settings) -> Inactive {
+    framed(s)
+        .or_else(|| (!s.framing.resamples()).then_some("Applies when resizing or squaring pixels"))
 }
 fn prores_only(s: &Settings) -> Inactive {
     (!s.movie()).then_some("Applies to ProRes output")
@@ -1459,6 +1470,173 @@ static FIELDS: &[Field] = &[
         inactive: |s| {
             (s.pixel_aspect != PixelAspectMode::Custom).then_some("Applies to a custom ratio")
         },
+    },
+    Field {
+        id: "crop-aspect",
+        label: "Crop to aspect",
+        group: Group::Framing,
+        help: "Crop every frame to a centred rectangle of this displayed width over height (2.39 for scope), within the sensor crop and after orientation. Anamorphic pixels count at their displayed width.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(CropAspectMode::Off.id(), "Off", "Keep the developed crop."),
+                choice(
+                    CropAspectMode::Custom.id(),
+                    "Custom",
+                    "Crop to the ratio below.",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.framing.crop_aspect.id().into()),
+        set: |s, v| {
+            find(&CropAspectMode::ALL, CropAspectMode::id, &v.choice()?)
+                .map(|m| s.framing.crop_aspect = m)
+        },
+        inactive: framed,
+    },
+    Field {
+        id: "crop-aspect-ratio",
+        label: "Aspect ratio",
+        group: Group::Framing,
+        help: "Displayed width over height: 1.78 for 16:9, 2.39 for scope.",
+        kind: |_| Kind::Float {
+            min: *Framing::CROP_ASPECT_RANGE.start(),
+            max: *Framing::CROP_ASPECT_RANGE.end(),
+            log: false,
+            slider: Some((1., 3.)),
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.framing.crop_aspect_ratio),
+        set: |s, v| v.float().map(|v| s.framing.crop_aspect_ratio = v),
+        inactive: |s| {
+            framed(s).or_else(|| {
+                (s.framing.crop_aspect != CropAspectMode::Custom)
+                    .then_some("Applies when cropping to an aspect ratio")
+            })
+        },
+    },
+    Field {
+        id: "square-pixels",
+        label: "Square pixels",
+        group: Group::Framing,
+        help: "Stretch anamorphic frames to their displayed shape, widening (or heightening) them by the pixel aspect ratio, and record square pixels: for players that ignore the declared ratio.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.framing.square_pixels),
+        set: |s, v| v.bool().map(|b| s.framing.square_pixels = b),
+        inactive: framed,
+    },
+    Field {
+        id: "resize",
+        label: "Size",
+        group: Group::Framing,
+        help: "Resample to a new size of the same shape. EXRs resample their scene-linear RGB; ProRes and JPEG their colorspace's log codes, before the LUT.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(
+                    ResizeMode::Native.id(),
+                    "Native",
+                    "The cropped frame's own size.",
+                ),
+                choice(
+                    ResizeMode::Scale.id(),
+                    "Scale",
+                    "Both dimensions times a factor.",
+                ),
+                choice(
+                    ResizeMode::LongEdge.id(),
+                    "Long edge",
+                    "The longer dimension in pixels.",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.framing.resize.id().into()),
+        set: |s, v| {
+            find(&ResizeMode::ALL, ResizeMode::id, &v.choice()?).map(|m| s.framing.resize = m)
+        },
+        inactive: framed,
+    },
+    Field {
+        id: "resize-scale",
+        label: "Scale",
+        group: Group::Framing,
+        help: "The factor both dimensions are multiplied by, up to 4.",
+        kind: |_| Kind::Float {
+            min: 0.01,
+            max: Resize::MAX_SCALE,
+            log: true,
+            slider: Some((0.1, 2.)),
+        },
+        unit: "×",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(s.framing.resize_scale),
+        set: |s, v| v.float().map(|v| s.framing.resize_scale = v),
+        inactive: |s| {
+            framed(s).or_else(|| {
+                (s.framing.resize != ResizeMode::Scale).then_some("Applies to a scaled size")
+            })
+        },
+    },
+    Field {
+        id: "resize-long-edge",
+        label: "Long edge",
+        group: Group::Framing,
+        help: "The longer dimension, in pixels.",
+        kind: |_| Kind::Integer {
+            min: 1,
+            max: Resize::MAX_LONG_EDGE as u64,
+            auto: None,
+            slider: None,
+        },
+        unit: "px",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Integer(Some(s.framing.resize_long_edge)),
+        set: |s, v| v.integer()?.map(|n| s.framing.resize_long_edge = n),
+        inactive: |s| {
+            framed(s).or_else(|| {
+                (s.framing.resize != ResizeMode::LongEdge).then_some("Applies to a long-edge size")
+            })
+        },
+    },
+    Field {
+        id: "resize-filter",
+        label: "Filter",
+        group: Group::Framing,
+        help: "The resampling filter.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(
+                    Filter::Lanczos2.name(),
+                    Filter::Lanczos2.label(),
+                    "Sharp; can ring slightly at hard edges, and undershoot below zero in an EXR.",
+                ),
+                choice(
+                    Filter::BlackmanHarris.name(),
+                    Filter::BlackmanHarris.label(),
+                    "Softer and never negative, so it cannot ring (OpenImageIO's width, 3 pixels).",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.framing.resize_filter.clone()),
+        set: |s, v| {
+            let c = v.choice()?;
+            Filter::parse(&c).ok().map(|_| s.framing.resize_filter = c)
+        },
+        inactive: resampled,
     },
     Field {
         id: "backend",

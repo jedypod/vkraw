@@ -33,6 +33,7 @@ use vkraw_core::{
     },
     develop::{CfaMode, CropMode, DevelopOptions},
     encoding::{ExrCompression, ExrSampleType, ExrSettings},
+    framing::{Filter, Framing, Resize},
     image::{BayerPattern, PixelAspect},
     memory::MemoryPolicy,
     prores::{ColorTags, FrameRate, encode::Profile},
@@ -395,6 +396,78 @@ impl Default for DisplaySettings {
         }
     }
 }
+/// Whether output is cropped to a display aspect ratio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum CropAspectMode {
+    #[default]
+    Off,
+    /// [`FramingSettings::crop_aspect_ratio`], centred.
+    Custom,
+}
+impl CropAspectMode {
+    pub const ALL: [Self; 2] = [Self::Off, Self::Custom];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Custom => "custom",
+        }
+    }
+}
+/// How the output size is chosen ([`Resize`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResizeMode {
+    #[default]
+    Native,
+    /// [`FramingSettings::resize_scale`].
+    Scale,
+    /// [`FramingSettings::resize_long_edge`].
+    LongEdge,
+}
+impl ResizeMode {
+    pub const ALL: [Self; 3] = [Self::Native, Self::Scale, Self::LongEdge];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Scale => "scale",
+            Self::LongEdge => "long-edge",
+        }
+    }
+}
+/// Output crop and size, for every format ([`Framing`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct FramingSettings {
+    pub crop_aspect: CropAspectMode,
+    /// Displayed width over height.
+    pub crop_aspect_ratio: f64,
+    pub square_pixels: bool,
+    pub resize: ResizeMode,
+    pub resize_scale: f64,
+    pub resize_long_edge: u64,
+    /// A [`Filter`] name.
+    pub resize_filter: String,
+}
+impl Default for FramingSettings {
+    fn default() -> Self {
+        Self {
+            crop_aspect: CropAspectMode::Off,
+            crop_aspect_ratio: 2.39,
+            square_pixels: false,
+            resize: ResizeMode::Native,
+            resize_scale: 0.5,
+            resize_long_edge: 1920,
+            resize_filter: Filter::default().name().into(),
+        }
+    }
+}
+impl FramingSettings {
+    /// Whether frames are resampled, so the filter applies.
+    pub fn resamples(&self) -> bool {
+        self.square_pixels || self.resize != ResizeMode::Native
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct ProResSettings {
@@ -610,6 +683,8 @@ pub struct Settings {
     pub display: DisplaySettings,
     pub prores: ProResSettings,
     pub jpeg: JpegSettings,
+    /// Output crop and size, for every developed format.
+    pub framing: FramingSettings,
     /// Output name template for image-sequence frames; see
     /// [`crate::sequence_name`].
     pub sequence_name: String,
@@ -686,6 +761,7 @@ impl Default for Settings {
             display: DisplaySettings::default(),
             prores: ProResSettings::default(),
             jpeg: JpegSettings::default(),
+            framing: FramingSettings::default(),
             sequence_name: crate::sequence_name::DEFAULT.into(),
             fps: 24.,
             use_clip_fps: true,
@@ -1261,6 +1337,12 @@ impl Settings {
         if let Err(e) = &rate {
             issue("fps", format!("{e:#}"));
         }
+        // A CFA export writes the mosaic as it is.
+        let framing = if self.developed() {
+            self.framing(&mut issue, &mut export)
+        } else {
+            Framing::default()
+        };
         if movie {
             let p = &self.prores;
             let profile = Profile::parse(&p.profile);
@@ -1283,7 +1365,7 @@ impl Settings {
                         rate,
                         tags,
                         pixel_aspect: self.pixel_aspect(),
-                        framing: vkraw_core::framing::Framing::default(),
+                        framing,
                     },
                     use_clip_rate: self.use_clip_fps,
                     display,
@@ -1314,7 +1396,7 @@ impl Settings {
                         progressive: j.progressive,
                         optimize_huffman: j.optimize_huffman,
                         pixel_aspect: self.pixel_aspect(),
-                        framing: vkraw_core::framing::Framing::default(),
+                        framing,
                     },
                     display,
                 });
@@ -1458,7 +1540,7 @@ impl Settings {
                 parallel_blocks: self.encoder_blocks,
                 codec_bytes_per_pixel: 0,
                 pixel_aspect: self.pixel_aspect(),
-                framing: vkraw_core::framing::Framing::default(),
+                framing,
             },
             movie: movie_options,
             jpeg: jpeg_options,
@@ -1477,6 +1559,57 @@ impl Settings {
     /// The resolved colorspace and LUT of display-referred output, with
     /// their export settings recorded and problems reported; None when the
     /// colorspace is unknown.
+    /// The output framing, validated, its choices recorded for export.
+    fn framing(
+        &self,
+        issue: &mut impl FnMut(&'static str, String),
+        export: &mut Vec<(String, String)>,
+    ) -> Framing {
+        let f = &self.framing;
+        let mut framing = Framing::default();
+        if f.crop_aspect == CropAspectMode::Custom {
+            if Framing::CROP_ASPECT_RANGE.contains(&f.crop_aspect_ratio) {
+                framing.crop_aspect = Some(f.crop_aspect_ratio);
+            } else {
+                issue(
+                    "crop-aspect-ratio",
+                    format!(
+                        "crop aspect ratio must be {}–{}",
+                        Framing::CROP_ASPECT_RANGE.start(),
+                        Framing::CROP_ASPECT_RANGE.end()
+                    ),
+                );
+            }
+            export.push(("crop-aspect".into(), f.crop_aspect_ratio.to_string()));
+        }
+        framing.square_pixels = f.square_pixels;
+        if f.square_pixels {
+            export.push(("square-pixels".into(), "true".into()));
+        }
+        let (resize, field) = match f.resize {
+            ResizeMode::Native => (Resize::Native, "resize"),
+            ResizeMode::Scale => (Resize::Scale(f.resize_scale), "resize-scale"),
+            ResizeMode::LongEdge => (
+                Resize::LongEdge(usize::try_from(f.resize_long_edge).unwrap_or(usize::MAX)),
+                "resize-long-edge",
+            ),
+        };
+        match resize.validate() {
+            Ok(()) => framing.resize = resize,
+            Err(e) => issue(field, format!("{e:#}")),
+        }
+        if let Some(number) = resize.number() {
+            export.push(("resize".into(), number.to_string()));
+        }
+        if f.resamples() {
+            match Filter::parse(&f.resize_filter) {
+                Ok(filter) => framing.filter = filter,
+                Err(e) => issue("resize-filter", format!("{e:#}")),
+            }
+            export.push(("resize-filter".into(), f.resize_filter.clone()));
+        }
+        framing
+    }
     fn display_options(
         &self,
         colorspace: Option<&'static Colorspace>,
@@ -1628,6 +1761,66 @@ mod tests {
         let (a, b) = (resolved(&s), resolved(&Settings::default()));
         assert_eq!(a.processing_key(), b.processing_key());
         assert_eq!(a.export_key(), b.export_key());
+    }
+    #[test]
+    fn framing_reaches_every_format_and_never_redevelops() {
+        use vkraw_core::framing::{Filter, Framing, Resize};
+        let plain = resolved(&Settings::default());
+        assert_eq!(plain.exr.framing, Framing::default());
+        let mut s = Settings::default();
+        s.framing.crop_aspect = CropAspectMode::Custom;
+        s.framing.crop_aspect_ratio = 2.39;
+        s.framing.resize = ResizeMode::LongEdge;
+        s.framing.resize_long_edge = 1920;
+        s.framing.resize_filter = "blackman-harris".into();
+        let expected = Framing {
+            crop_aspect: Some(2.39),
+            square_pixels: false,
+            resize: Resize::LongEdge(1920),
+            filter: Filter::BlackmanHarris,
+        };
+        let framed = resolved(&s);
+        assert_eq!(framed.exr.framing, expected);
+        assert_eq!(framed.processing_key(), plain.processing_key());
+        assert_ne!(framed.export_key(), plain.export_key());
+        s.format = Format::Jpeg;
+        assert_eq!(resolved(&s).jpeg.unwrap().settings.framing, expected);
+        s.format = Format::ProRes;
+        assert_eq!(resolved(&s).movie.unwrap().settings.framing, expected);
+        // The values of modes not chosen are kept but unused.
+        s.framing.resize = ResizeMode::Scale;
+        s.framing.resize_scale = 0.5;
+        assert_eq!(resolved(&s).exr.framing.resize, Resize::Scale(0.5));
+        // A CFA export writes the mosaic as it is.
+        s.mode = Mode::Cfa;
+        assert_eq!(resolved(&s).exr.framing, Framing::default());
+        assert!(s.inactive("resize").is_some());
+        s.mode = Mode::Developed;
+        // The filter applies only when resampling.
+        s.framing.resize = ResizeMode::Native;
+        assert!(s.inactive("resize-filter").is_some());
+        s.framing.square_pixels = true;
+        assert_eq!(s.inactive("resize-filter"), None);
+        type Spoil = fn(&mut Settings);
+        let cases: [(&str, Spoil); 3] = [
+            ("crop-aspect-ratio", |s: &mut Settings| {
+                s.framing.crop_aspect_ratio = 0.
+            }),
+            ("resize-scale", |s: &mut Settings| {
+                s.framing.resize = ResizeMode::Scale;
+                s.framing.resize_scale = 5.;
+            }),
+            ("resize-long-edge", |s: &mut Settings| {
+                s.framing.resize = ResizeMode::LongEdge;
+                s.framing.resize_long_edge = 0;
+            }),
+        ];
+        for (field, bad) in cases {
+            let mut s = s.clone();
+            bad(&mut s);
+            let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
+            assert_eq!(issues[0].field, field);
+        }
     }
     #[test]
     fn pixel_aspect_is_an_output_setting_that_never_redevelops() {
