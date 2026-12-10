@@ -293,7 +293,8 @@ flatten-sequence option load as `{name}.%05d`.
 
 ### Pixel aspect ratio
 
-Pixels are never resampled. A source shot through an anamorphic lens keeps its
+Pixels are not resampled unless you ask for it ([Crop and size](#crop-and-size)).
+A source shot through an anamorphic lens keeps its
 squeezed pixels, and every EXR declares their pixel aspect ratio (displayed
 width over height of a stored pixel) in the standard OpenEXR `pixelAspectRatio`
 header attribute, so compositing and grading applications show it correctly.
@@ -319,6 +320,37 @@ spacing, the nearest fraction with a denominator of at most 1000: 2 → 2:1,
 1.33 → 133:100), which QuickTime, Resolve and ffmpeg read as the sample
 aspect ratio. JPEG files carry the same fraction as their JFIF density with
 no unit (X density 1, Y density 2 for a 2x squeeze), which few viewers apply.
+
+### Crop and size
+
+Every developed format (EXR, ProRes, JPEG) can be cropped and resized on its
+way out. Both are output settings: changing them never develops a frame again.
+
+- `--crop-aspect RATIO` crops each frame to a centred rectangle of that
+  displayed width over height (`2.39` for scope, from 0.1 to 10), inside the
+  `--crop` area and after orientation. Anamorphic pixels count at their
+  displayed width, so a 2x squeezed frame cropped to 2.39 looks 2.39 wide.
+  A crop alone copies pixels: nothing is resampled.
+- `--resize N` resamples to a new size of the same shape. A number up to 4 is
+  a scale factor (`0.5` halves both dimensions, `2` doubles them); a larger
+  one is the long edge in whole pixels (`1920`). Sizes round to whole pixels.
+- `--square-pixels` stretches anamorphic frames to their displayed shape,
+  widening them by the pixel aspect ratio (or heightening them when it is
+  below 1), and records square pixels: for players that ignore the declared
+  ratio. A long edge is measured after the stretch.
+- `--resize-filter lanczos2|blackman-harris` picks the filter (Lanczos2 by
+  default). Lanczos2 is sharp, with slight ringing at hard edges.
+  Blackman-Harris is OpenImageIO's (3 pixels wide), softer, and never
+  negative, so it cannot ring. When shrinking, the filter widens by the
+  scale so it averages every source pixel; edge pixels repeat beyond the frame.
+
+The filter runs in the output's own encoding: an EXR resamples its
+scene-linear RGB, so Lanczos2's negative lobes may leave small negative values
+beside bright highlights, which are kept, not clipped. ProRes and JPEG
+resample the colorspace's log codes before the LUT, where highlights barely
+ring. Resized frames are converted on the host, so a framed ProRes export does
+not use the GPU's Y'CbCr route. EXRs record `crop-aspect`, `square-pixels`,
+`resize` and `resize-filter` metadata. CFA export ignores these settings.
 
 `-o`/`--output` accepts a file or directory; omitted output uses the current
 directory. Existing directories, trailing separators and new extensionless

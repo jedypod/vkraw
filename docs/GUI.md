@@ -237,14 +237,26 @@ pixel is shown: *Auto* (the default) takes the ratio the source records (a
 Blackmagic RAW clip's anamorphic squeeze, DNG DefaultScale, an MLV clip's
 sensor readout) and 1 when it records none; *Custom* gives the *Custom ratio*
 (slider 0.5–3, typed 0.1–10, default 1; Ctrl+click resets it) for footage shot
-anamorphic whose files do not say so. Pixels are never resampled: EXRs keep
-the squeezed pixels and record the ratio in their `pixelAspectRatio` header,
+anamorphic whose files do not say so. Pixels are not resampled unless *Crop
+and size* asks for it: EXRs keep the squeezed pixels and record the ratio in their `pixelAspectRatio` header,
 and the viewer shows them stretched. The ratio describes the sensor as the
 camera held it, so a frame turned a quarter by its orientation takes the
 reciprocal. ProRes movies record it as their `pasp` atom and JPEGs as their
 JFIF density, which few viewers apply; the setting also applies to the
 viewer (see [Viewer](#viewer)). The setting is
 saved with presets and sessions and is `--pixel-aspect` on the command line.
+
+*Crop and size*, after the format in the output settings, frames every
+developed format the same way (see the README's *Crop and size*). *Crop to
+aspect* (*Off* or *Custom*) crops to a centred rectangle of the *Aspect ratio*
+(displayed width over height, default 2.39). *Square pixels* stretches
+anamorphic frames to their displayed shape. *Size* is *Native*, *Scale* (a
+factor up to 4) or *Long edge* (pixels), and *Filter* is Lanczos2 or
+Blackman-Harris, which applies when resizing or squaring pixels. None of them
+develops again: the viewer outlines a crop aspect over the image, darkening
+what it cuts, and the info bar adds the output size (`· output 1920×803`).
+On the command line they are `--crop-aspect`, `--resize`, `--square-pixels`
+and `--resize-filter`.
 
 ### Clip exposure
 

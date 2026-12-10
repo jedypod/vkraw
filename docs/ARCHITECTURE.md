@@ -971,6 +971,27 @@ flowchart TB
 - **Memory.** Planning reserves the 8-bit codes and the coded file per pixel
   on top of the developed frame.
 
+## Crop and size
+
+- **After the develop, per format.** `framing::Framing` (crop aspect, square
+  pixels, resize, filter) lives in each format's settings beside its pixel
+  aspect ratio. The encoder resolves the frame's ratio, plans the crop and
+  size (`Framing::plan`), then frames the frame: an EXR (`scheduling`'s
+  `encode_frame`) replaces its pixels by the resampled scene-linear RGB; ProRes
+  and JPEG read a `color::output::Source`, the developed crop or the log
+  codes resampled after the curve and before the LUT (`Transform::finish`).
+- **A crop alone is free**: it only narrows the frame's crop rectangle.
+- **Separable resampler** on the host, on the encoder lane: each output pixel
+  centre maps to `(i + 0.5) / scale - 0.5`, the filter widens by `1 / scale`
+  when shrinking, weights are normalised and edges repeat, as in
+  OpenImageIO's `resize` (Blackman-Harris matches it to float precision).
+  Rows run in parallel, across then down.
+- **No GPU route.** A framed movie asks the develop for host half RGB instead
+  of device Y'CbCr. A GPU resampler is possible later.
+- **Memory.** Planning reserves the larger of the frame and its framed bound
+  for the codec, plus the resampled f32 planes and the pass between the two
+  axes. The bound assumes a square-pixel stretch of at most 2x.
+
 ---
 
 ## The GUI viewer
