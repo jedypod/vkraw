@@ -59,6 +59,17 @@ impl<'a> Planes<'a> {
             DevelopedPixels::Video(_) => bail!("an output frame is already Y'CbCr"),
         }
     }
+    /// Channel `channel` of the pixels from `start` on, as many as `out` holds.
+    pub(crate) fn read_channel(&self, channel: usize, start: usize, out: &mut [f32]) {
+        match self {
+            Self::Float(p) => out.copy_from_slice(&p[channel][start..][..out.len()]),
+            Self::Half(p) => {
+                for (o, &v) in out.iter_mut().zip(&p[channel][start..]) {
+                    *o = exr::prelude::f16::from_bits(v).to_f32();
+                }
+            }
+        }
+    }
     /// The pixels from `start` on, as many as `out` holds.
     pub(crate) fn read(&self, start: usize, out: &mut [[f32; 3]]) {
         match self {
