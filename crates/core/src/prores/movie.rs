@@ -151,51 +151,6 @@ fn format(
         height: u16::try_from(height).context("frame too tall for a movie")?,
         rate: settings.rate,
         color: settings.tags,
-        pixel_aspect: spacing(pixel_aspect)?,
+        pixel_aspect: crate::image::aspect_spacing(pixel_aspect)?,
     })
-}
-
-/// A pixel aspect ratio as `pasp` spacing: the nearest fraction with a
-/// denominator of at most 1000 (2 → 2:1, 1.333… → 4:3, 1.33 → 133:100).
-fn spacing(ratio: f64) -> Result<(u32, u32)> {
-    ensure!(
-        (1e-3..1e6).contains(&ratio),
-        "invalid pixel aspect ratio {ratio}"
-    );
-    // Continued fraction convergents, kept while the denominator fits.
-    let (mut h0, mut k0, mut h1, mut k1) = (0u64, 1u64, 1u64, 0u64);
-    let mut x = ratio;
-    loop {
-        let a = x.floor();
-        let (h2, k2) = (a as u64 * h1 + h0, a as u64 * k1 + k0);
-        if k2 > 1000 || h2 > u32::MAX as u64 {
-            break;
-        }
-        (h0, k0, h1, k1) = (h1, k1, h2, k2);
-        let fraction = x - a;
-        if fraction < 1e-9 || (h1 as f64 / k1 as f64 - ratio).abs() < 1e-9 * ratio {
-            break;
-        }
-        x = 1. / fraction;
-    }
-    Ok((u32::try_from(h1)?, u32::try_from(k1.max(1))?))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::spacing;
-
-    #[test]
-    fn spacing_is_the_nearest_small_fraction() {
-        assert_eq!(spacing(1.).unwrap(), (1, 1));
-        assert_eq!(spacing(2.).unwrap(), (2, 1));
-        assert_eq!(spacing(4. / 3.).unwrap(), (4, 3));
-        assert_eq!(spacing(1.33).unwrap(), (133, 100));
-        assert_eq!(spacing(0.5).unwrap(), (1, 2));
-        let (h, v) = spacing(std::f64::consts::PI).unwrap();
-        assert!(v <= 1000 && (f64::from(h) / f64::from(v) - std::f64::consts::PI).abs() < 1e-6);
-        for bad in [0., -1., f64::NAN, f64::INFINITY, 1e-4] {
-            assert!(spacing(bad).is_err(), "{bad}");
-        }
-    }
 }
