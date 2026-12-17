@@ -4,6 +4,7 @@ members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan", "crates/g
 # `cargo build -p vkraw-gui`. Workspace-wide checks use `--workspace`.
 default-members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan"]
 resolver = "3"
+exclude = ["third_party/wgpu-hal"]
 
 [workspace.package]
 version = "0.1.0"
@@ -101,3 +102,8 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# wgpu-hal 27.0.4 with Metal's fast math off, which wgpu has no option for:
+# see third_party/README.md.
+[patch.crates-io]
+wgpu-hal = { path = "third_party/wgpu-hal" }
