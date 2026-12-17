@@ -177,7 +177,8 @@ impl super::Device {
                         binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
                     },
                     zero_initialize_workgroup_memory: stage.zero_initialize_workgroup_memory,
-                    force_loop_bounding: stage.module.bounds_checks.force_loop_bounding,
+                    // vkraw: its shaders all terminate; see third_party/README.md.
+                    force_loop_bounding: false,
                 };
 
                 let pipeline_options = naga::back::msl::PipelineOptions {
