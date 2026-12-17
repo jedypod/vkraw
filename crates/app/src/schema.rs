@@ -476,7 +476,7 @@ fn backend_choice(backend: BackendChoice) -> Choice {
     let (label, help) = match backend {
         BackendChoice::Auto => ("Auto", "GPU when available, otherwise CPU."),
         BackendChoice::Cpu => ("CPU", ""),
-        BackendChoice::Gpu => ("GPU (Vulkan)", "Fails if no Vulkan device initializes."),
+        BackendChoice::Gpu => ("GPU", "Fails if no GPU device initializes."),
     };
     choice(backend.id(), label, help)
 }
@@ -1642,7 +1642,7 @@ static FIELDS: &[Field] = &[
         id: "backend",
         label: "Backend",
         group: Group::Performance,
-        help: "Auto uses a Vulkan GPU when available, otherwise the CPU. CFA export always uses the CPU.",
+        help: "Auto uses the GPU when available, otherwise the CPU. CFA export always uses the CPU.",
         kind: |_| Kind::Choice(BackendChoice::ALL.map(backend_choice).to_vec()),
         unit: "",
         advanced: false,

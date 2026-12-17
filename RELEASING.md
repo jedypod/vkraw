@@ -15,9 +15,8 @@ uses GitHub's built-in token, with release write access only in the publish job.
 | macOS Intel | `vkraw-vVERSION-x86_64-apple-darwin.tar.xz` | macOS 15 Intel, deployment target 13.0 |
 | macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.xz` | macOS 15 ARM64, deployment target 13.0 |
 
-The default build includes CPU and Vulkan support. No Vulkan library is needed
-for CPU use; GPU mode needs a system driver, with MoltenVK/loader installation on
-macOS as described in the README. The macOS executables are not Developer ID
+The default build includes CPU and GPU support. CPU use needs no driver. GPU mode
+needs a Vulkan driver on Linux and Windows, and uses Metal on macOS. The macOS executables are not Developer ID
 signed or notarized. After checking the archive checksum, macOS may require
 allowing the downloaded executable in Privacy & Security or clearing its
 quarantine attribute with `xattr -d com.apple.quarantine /path/to/vkraw`.

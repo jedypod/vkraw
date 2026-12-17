@@ -316,8 +316,8 @@ Design choices on the CPU side:
 
 ## The GPU path
 
-The GPU backend uses **Vulkan** through the `wgpu` library, so the same code
-runs on Linux, Windows, and macOS (via MoltenVK). The algorithms are written as
+The GPU backend uses **Vulkan** on Linux and Windows and **Metal** on macOS, both
+through the `wgpu` library, so the same code runs on all three. The algorithms are written as
 WGSL compute shaders that mirror the CPU code.
 
 The main idea is to cross the CPU–GPU boundary as rarely as possible. Copying a

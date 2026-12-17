@@ -20,6 +20,8 @@ proresraw_rs = { workspace = true, features = ["gpu"] }
 # Blackmagic RAW's GPU transforms and reconstruction; the host decoder comes
 # through core.
 braw_rs = { workspace = true, features = ["gpu"] }
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=27.0.1", default-features = false, features = ["metal"] }
 [lints]
 workspace = true
 [dev-dependencies]

@@ -57,10 +57,15 @@ Intermediate build files stay in `target/`.
 
 ### macOS
 
-macOS has no native Vulkan, so `--backend gpu` runs through
+GPU processing runs on Metal, which is part of macOS: there is nothing to
+install. Check it with `vkraw --backend gpu frame.DNG -o /tmp/`, which should
+print `Metal adapter: Apple ...`.
+
+The rest of this section is only for comparing against Vulkan. Set
+`VKRAW_GPU_API=vulkan` to process through
 [MoltenVK](https://github.com/KhronosGroup/MoltenVK), which translates Vulkan to
 Metal. vkraw loads Vulkan at runtime by the name `libvulkan.dylib`. Without
-it, GPU mode fails with `no Vulkan adapter: ... vulkan drivers/libraries could
+it, GPU mode then fails with `no Vulkan adapter: ... vulkan drivers/libraries could
 not be loaded`. Install MoltenVK one of these ways.
 
 #### MacPorts
@@ -153,8 +158,8 @@ To avoid `sudo`, link it into a private directory and set
 
 #### Notes
 
-- Check the setup with `vkraw --backend gpu frame.DNG -o /tmp/`. It should
-  print `Vulkan adapter: Apple ...`.
+- Check the setup with `VKRAW_GPU_API=vulkan vkraw --backend gpu frame.DNG -o /tmp/`.
+  It should print `Vulkan adapter: Apple ...`.
 - macOS strips `DYLD_*` variables when it launches system binaries such as
   `/bin/sh` and `/usr/bin/env`. If GPU mode works in your terminal but fails from
   a script, export the variable inside the script, or use the `/usr/local/lib`
@@ -165,9 +170,10 @@ To avoid `sudo`, link it into a private directory and set
 #### MoltenVK logging
 
 MoltenVK logs hundreds of lines of extension and GPU details at info level.
-On macOS vkraw restarts itself once with `MVK_CONFIG_LOG_LEVEL=1` when a GPU
-or auto backend is requested, so only driver errors appear, as on Linux. A value
-you set yourself is respected: `MVK_CONFIG_LOG_LEVEL=0` silences MoltenVK
+With `VKRAW_GPU_API=vulkan`, vkraw restarts itself once with
+`MVK_CONFIG_LOG_LEVEL=1`, so only driver errors appear, as on Linux, and with
+`MVK_CONFIG_FAST_MATH_ENABLED=0`, because fast math makes RI, MLRI and axial CA
+correction inaccurate. Values you set yourself are respected: `MVK_CONFIG_LOG_LEVEL=0` silences MoltenVK
 completely and `MVK_CONFIG_LOG_LEVEL=3` restores the full report for bug reports.
 
 ### Prebuilt releases
@@ -177,8 +183,8 @@ x64, Intel macOS and Apple silicon macOS binaries when a version tag is pushed.
 Linux and macOS archives are `.tar.xz` (`tar -xf` extracts them); Windows
 archives are `.zip`. Archives include the CPU and Vulkan backends,
 documentation, license notices and build details. A separate source bundle includes the locked dependencies
-for offline builds, and `SHA256SUMS` covers every archive. GPU use still requires
-the driver setup described above; macOS packages do not bundle MoltenVK.
+for offline builds, and `SHA256SUMS` covers every archive. GPU use on Linux and
+Windows requires a Vulkan driver; macOS uses Metal and needs none.
 See [RELEASING.md](RELEASING.md) for supported systems and how to publish a release.
 
 ## Inputs and output

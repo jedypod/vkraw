@@ -1,4 +1,6 @@
-//! Vulkan DMOD (Bayer and X-Trans), MHC, DWI/GDWI, RI and MLRI, the post-filter, lateral CA correction and Blackmagic RAW decode. Transfer definitions live in core; Vulkan executes them in-place.
+//! GPU processing through wgpu, on Vulkan or, on macOS, Metal ([`api`]):
+//! DMOD (Bayer and X-Trans), MHC, DWI/GDWI, RI and MLRI, the post-filter, lateral CA correction and Blackmagic RAW decode. Transfer definitions live in core; the GPU executes them in-place.
+mod api;
 mod arena;
 mod auto;
 mod axial_ca;
@@ -24,6 +26,7 @@ mod staging;
 mod transfer;
 mod video;
 use anyhow::{Context, Result, ensure};
+pub use api::{api, api_name};
 pub use auto::AutoBackend;
 pub use output::SampleRangeError;
 pub use present::{ResidentImage, resident_bytes};
@@ -215,7 +218,7 @@ impl SharedGpu {
     /// ([`wgpu::MemoryBudgetThresholds`]).
     pub fn window_descriptor(adapter: &wgpu::Adapter) -> Option<wgpu::DeviceDescriptor<'static>> {
         let info = adapter.get_info();
-        let shareable = info.backend == wgpu::Backend::Vulkan
+        let shareable = api().is_ok_and(|api| api == info.backend)
             && !matches!(
                 info.device_type,
                 wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
@@ -242,12 +245,18 @@ impl SharedGpu {
         }
         ensure!(
             limits.max_storage_buffers_per_shader_stage >= 8,
-            "Vulkan adapter needs eight storage bindings"
+            "GPU adapter needs eight storage bindings"
         );
         // Timestamps for calls that ask for GPU timing. Enabling the
         // features allocates nothing; only a timed call creates queries.
-        let required_features = adapter.features()
-            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        // Not on Metal: with timestamps in wgpu 27, submissions there can hang
+        // and results can come back zero.
+        let timestamps = if adapter.get_info().backend == wgpu::Backend::Metal {
+            wgpu::Features::empty()
+        } else {
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        };
+        let required_features = adapter.features() & timestamps;
         Ok(wgpu::DeviceDescriptor {
             label: Some("vkraw"),
             required_limits: limits,
@@ -257,8 +266,9 @@ impl SharedGpu {
         })
     }
     async fn request(binding_limit: Option<u32>) -> Result<Self> {
+        let backends = wgpu::Backends::from(api()?);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends,
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
                 for_resource_creation: None,
                 for_device_loss: None,
@@ -272,7 +282,7 @@ impl SharedGpu {
                 compatible_surface: None,
             })
             .await
-            .context("no Vulkan adapter")?;
+            .with_context(|| format!("no {} adapter", api_name()))?;
         let info = adapter.get_info();
         // wgpu 27 rejects a creation if ANY eligible heap exceeds its budget.
         // On discrete cards that includes the small device-local BAR heap, even
@@ -283,7 +293,7 @@ impl SharedGpu {
             wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
         ) {
             let guarded = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
+                backends,
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
                     for_resource_creation: Some(90),
                     for_device_loss: None,
@@ -297,7 +307,7 @@ impl SharedGpu {
                     compatible_surface: None,
                 })
                 .await
-                .context("no guarded Vulkan adapter")?;
+                .context("no guarded GPU adapter")?;
         }
         let (device, queue) = adapter
             .request_device(&Self::descriptor(&adapter, binding_limit)?)
@@ -412,7 +422,7 @@ impl VulkanBackend {
         let basic = OnceLock::new();
         let _ = basic.set(shader::BasicPipelines::new(&device, &layout));
         if let Some(e) = device.pop_error_scope().await {
-            anyhow::bail!("Vulkan shader initialization failed: {e}");
+            anyhow::bail!("{} shader initialization failed: {e}", api_name());
         }
         Ok(Self {
             limits: device.limits(),

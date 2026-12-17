@@ -399,7 +399,7 @@ fn window_latency_during_develops() {
     let sources = sources(&PathBuf::from(path), limit);
     let gpu = pollster::block_on(async {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends: vkraw_vulkan::api().unwrap().into(),
             ..Default::default()
         });
         let adapter = instance

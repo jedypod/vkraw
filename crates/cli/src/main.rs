@@ -1,4 +1,3 @@
-mod moltenvk;
 use anyhow::{Context, Result, ensure};
 use clap::{
     CommandFactory, Parser,
@@ -871,7 +870,7 @@ fn convert(c: Cli) -> Result<()> {
         eprintln!("{reason}; using CPU");
     }
     if let Some(adapter) = &backend.adapter {
-        eprintln!("Vulkan adapter: {adapter}");
+        eprintln!("{} adapter: {adapter}", vkraw_app::backend::gpu_api());
     }
     let backend = backend.compute;
     vkraw_app::clip_solves::presolve_sequences(
@@ -985,7 +984,7 @@ fn convert_movies(
         eprintln!("{reason}; using CPU");
     }
     if let Some(adapter) = &backend.adapter {
-        eprintln!("Vulkan adapter: {adapter}");
+        eprintln!("{} adapter: {adapter}", vkraw_app::backend::gpu_api());
     }
     let backend = backend.compute;
     let develop = effective.export_develop(
@@ -1342,7 +1341,7 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     if cli.backend != "cpu" && cli.cfa.is_none() {
-        moltenvk::quiet();
+        vkraw_app::moltenvk::configure();
     }
     let result = if cli.lateral_ca_solve {
         solve(&cli)

@@ -604,9 +604,8 @@ still work there. Native dialogs use the XDG desktop portal.
 
 ### macOS and Windows
 
-CPU processing always works. On macOS, GPU processing needs MoltenVK as for
-the command line; without it Auto uses the CPU and reports why. The window
-itself is drawn with Metal on macOS and with Vulkan or DirectX 12 on Windows.
+CPU processing always works. On macOS, GPU processing uses Metal, as on
+the command line. The window itself is drawn with Metal on macOS and with Vulkan or DirectX 12 on Windows.
 
 ### macOS
 

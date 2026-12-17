@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod display;
 pub mod import;
 pub mod live_color;
+pub mod moltenvk;
 pub mod movie;
 pub mod naming;
 pub mod output;

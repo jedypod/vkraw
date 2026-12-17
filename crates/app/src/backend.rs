@@ -1,5 +1,5 @@
 //! Compute backend construction with vkraw's availability rules: Auto uses a
-//! Vulkan device when one initializes and otherwise the CPU; GPU requires
+//! GPU device (Vulkan, or Metal on macOS) when one initializes and otherwise the CPU; GPU requires
 //! one. The actual backend is reported separately from the request.
 use crate::settings::{BackendChoice, BackendRequest};
 use anyhow::Result;
@@ -8,9 +8,9 @@ use vkraw_core::backend::{ComputeBackend, CpuBackend};
 pub struct Backend {
     pub compute: Box<dyn ComputeBackend>,
     pub request: BackendRequest,
-    /// Vulkan adapter name, when a device was initialized.
+    /// GPU adapter name, when a device was initialized.
     pub adapter: Option<String>,
-    /// Why Auto runs on the CPU, when a Vulkan device failed to initialize.
+    /// Why Auto runs on the CPU, when a GPU device failed to initialize.
     pub fallback: Option<String>,
 }
 impl Backend {
@@ -18,18 +18,25 @@ impl Backend {
     pub fn describe(&self) -> String {
         match (self.request.choice, &self.adapter) {
             (BackendChoice::Cpu, _) => "CPU".into(),
-            (_, Some(adapter)) => format!("GPU (Vulkan: {adapter}; CPU fallback per frame)"),
+            (_, Some(adapter)) => format!("GPU ({}: {adapter}; CPU fallback per frame)", gpu_api()),
             (BackendChoice::Auto, None) => format!(
                 "CPU (Auto: {})",
                 self.fallback.as_deref().unwrap_or(if vulkan_compiled() {
-                    "no Vulkan device available"
+                    "no GPU device available"
                 } else {
-                    "built without Vulkan support"
+                    "built without GPU support"
                 })
             ),
             (BackendChoice::Gpu, None) => "GPU unavailable".into(),
         }
     }
+}
+/// The API GPU processing uses: "Vulkan" or "Metal".
+pub fn gpu_api() -> &'static str {
+    #[cfg(feature = "vulkan")]
+    return vkraw_vulkan::api_name();
+    #[cfg(not(feature = "vulkan"))]
+    "GPU"
 }
 pub fn vulkan_compiled() -> bool {
     cfg!(feature = "vulkan")
@@ -93,7 +100,7 @@ pub fn build(request: BackendRequest) -> Result<Backend> {
             compute: Box::new(auto),
             request,
             adapter,
-            fallback: reason.map(|e| format!("Vulkan unavailable ({e:#})")),
+            fallback: reason.map(|e| format!("{} unavailable ({e:#})", gpu_api())),
         })
     }
     #[cfg(not(feature = "vulkan"))]
@@ -101,11 +108,11 @@ pub fn build(request: BackendRequest) -> Result<Backend> {
         use anyhow::ensure;
         ensure!(
             request.gpu_memory.is_none(),
-            "this binary was built without Vulkan support"
+            "this binary was built without GPU support"
         );
         ensure!(
             request.choice != BackendChoice::Gpu,
-            "this binary was built without Vulkan support"
+            "this binary was built without GPU support"
         );
         Ok(Backend {
             compute: Box::new(CpuBackend),

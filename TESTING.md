@@ -47,7 +47,8 @@ cargo build --release -p vkraw --no-default-features --locked
 
 ## Required GPU and independent OpenEXR checks
 
-Linux/Windows need a Vulkan driver. macOS requires a Vulkan loader and MoltenVK.
+Linux/Windows need a Vulkan driver. macOS uses Metal; `VKRAW_GPU_API=vulkan` runs
+the checks through MoltenVK instead. GPU stage timing is unavailable on Metal.
 `VKRAW_REQUIRE_VULKAN=1` makes unavailable adapters fail. GPU devices need
 float32 shader arithmetic only. Tests cover every algorithm, Bayer phase,
 small/odd dimensions, true borders, signed/HDR samples, flat and nearly singular

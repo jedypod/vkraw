@@ -200,7 +200,7 @@ fn bayer_defaults_to_half_and_accepts_an_explicit_float_override() {
         let result = run_ok(&args);
         let log = stderr(&result);
         assert!(log.contains("4 in flight") && log.contains("demosaic: 0.000ms"));
-        assert!(!log.contains("Vulkan adapter"));
+        assert!(!log.contains("adapter:"));
         let decoded = exr::prelude::read_first_flat_layer_from_file(output).unwrap();
         assert_eq!(decoded.layer_data.channel_data.list.len(), 3);
         assert!(match &decoded.layer_data.channel_data.list[0].sample_data {
@@ -767,6 +767,12 @@ np.testing.assert_allclose(np.asarray(h['chromaticities']).reshape(-1),
     }
 }
 
+/// The API GPU processing uses by default.
+const API: &str = if cfg!(target_os = "macos") {
+    "Metal"
+} else {
+    "Vulkan"
+};
 #[test]
 fn gpu_runs_do_not_print_moltenvk_device_reports() {
     let d = tempfile::tempdir().unwrap();
@@ -787,12 +793,12 @@ fn gpu_runs_do_not_print_moltenvk_device_reports() {
         if std::env::var_os("VKRAW_REQUIRE_VULKAN").is_some() {
             assert!(result.status.success(), "{log}");
             assert!(d.path().join("out.exr").is_file());
-            assert!(log.contains("Vulkan adapter:"), "{log}");
+            assert!(log.contains(&format!("{API} adapter:")), "{log}");
         } else if !result.status.success() {
-            assert!(log.contains("no Vulkan adapter"), "{log}");
+            assert!(log.contains(&format!("no {API} adapter")), "{log}");
         }
     } else {
-        assert!(log.contains("built without Vulkan support"), "{log}");
+        assert!(log.contains("built without GPU support"), "{log}");
     }
     assert!(
         !log.contains("[mvk-info]") && !log.contains("VK_KHR_"),
@@ -917,7 +923,7 @@ fn explicit_gpu_reports_device_failures_while_auto_falls_back() {
         (result.status.success(), output.is_file(), log)
     };
     let (ok, written, log) = develop("gpu");
-    if log.contains("no Vulkan adapter") {
+    if log.contains(&format!("no {API} adapter")) {
         assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{log}");
         return;
     }

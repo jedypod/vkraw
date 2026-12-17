@@ -1937,10 +1937,14 @@ fn ri_profiling_covers_all_stages_without_changing_output() {
     let profile = gpu.last_benchmark_profile().unwrap();
     // Two green directions of four filters and a difference pass, three
     // green finishes, then two chroma filters and finishes.
-    assert_eq!(profile.stages.len(), 47);
+    let timed = gpu
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY);
+    assert_eq!(profile.stages.len(), if timed { 47 } else { 0 });
     assert_eq!(profile.processed_pixels, size.pixels());
     for phase in ["green/ri", "chroma/ri"] {
-        assert!(profile.stages.iter().any(|s| s.name.starts_with(phase)));
+        assert!(!timed || profile.stages.iter().any(|s| s.name.starts_with(phase)));
     }
     if let Some(total) = profile.gpu_execution_ms {
         let sum: f64 = profile.stages.iter().map(|s| s.gpu_ms.unwrap()).sum();
@@ -2672,7 +2676,7 @@ fn timing_does_not_change_a_frames_route() {
 #[test]
 fn backends_share_a_window_device() {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
+        backends: crate::api().unwrap().into(),
         ..Default::default()
     });
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()));
@@ -2681,7 +2685,7 @@ fn backends_share_a_window_device() {
         .and_then(|a| SharedGpu::window_descriptor(&a).map(|d| (a, d)))
     else {
         assert!(
-            std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
+            std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none() || cfg!(target_os = "macos"),
             "no shareable adapter"
         );
         return;

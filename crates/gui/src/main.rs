@@ -34,6 +34,7 @@ Nothing is processed until you submit.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> eframe::Result<()> {
+    vkraw_app::moltenvk::configure();
     memory::retain_while_busy();
     #[cfg(target_os = "linux")]
     let mut wayland = false;

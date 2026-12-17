@@ -45,11 +45,11 @@ impl AutoBackend {
     pub fn new() -> Self {
         let (auto, reason) = Self::detect();
         if let Some(e) = reason {
-            eprintln!("Vulkan unavailable ({e:#}); using CPU");
+            eprintln!("{} unavailable ({e:#}); using CPU", crate::api_name());
         }
         auto
     }
-    /// [`Self::new`] without printing: also returns why Vulkan is unavailable.
+    /// [`Self::new`] without printing: also returns why the GPU is unavailable.
     pub fn detect() -> (Self, Option<anyhow::Error>) {
         match VulkanBackend::new() {
             Ok(gpu) => (Self::with_gpu(Some(gpu)), None),

@@ -29,7 +29,7 @@ impl Gpu {
     fn new() -> anyhow::Result<(Self, String)> {
         pollster::block_on(async {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
+                backends: vkraw_vulkan::api()?.into(),
                 ..Default::default()
             });
             let adapter = instance
@@ -39,7 +39,7 @@ impl Gpu {
                     compatible_surface: None,
                 })
                 .await
-                .context("no Vulkan adapter")?;
+                .context("no GPU adapter")?;
             let info = adapter.get_info();
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor {

@@ -2426,11 +2426,12 @@ impl VKrawApp {
                     ui.label(format!("vkraw-gui {}", env!("CARGO_PKG_VERSION")));
                     ui.label(format!("Display renderer: {}", self.render_info));
                     ui.label(format!(
-                        "Processing: Vulkan support {} in this build; the actual backend is reported per run and in the viewer",
+                        "Processing: {} support {} in this build; the actual backend is reported per run and in the viewer",
+                        vkraw_app::backend::gpu_api(),
                         if vkraw_app::backend::vulkan_compiled() { "compiled" } else { "not compiled" }
                     ));
                     ui.label(
-                        "The GUI renderer's GPU is independent of processing: using it is not evidence that demosaicing ran on Vulkan.",
+                        "The GUI renderer's GPU is independent of processing: using it is not evidence that demosaicing ran on the GPU.",
                     );
                     if let Some(path) = &self.session_path {
                         ui.label(format!("Session file: {}", path.display()));
