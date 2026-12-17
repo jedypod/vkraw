@@ -78,6 +78,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("vkraw")
             .with_app_id("vkraw")
+            .with_icon(icon())
             .with_inner_size([1440., 960.])
             .with_min_inner_size([760., 480.])
             .with_drag_and_drop(true),
@@ -93,6 +94,17 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::VKrawApp::new(cc, paths, startup)))),
     )
+}
+
+const ICON: &[u8] = include_bytes!("../assets/vkraw.png");
+/// The window's icon. On macOS it is empty, which leaves the Dock the icon of
+/// the application bundle `./build` makes.
+fn icon() -> egui::IconData {
+    if cfg!(target_os = "macos") {
+        return egui::IconData::default();
+    }
+    // Invariant: the test below decodes it.
+    eframe::icon_data::from_png_bytes(ICON).expect("the embedded icon is a valid PNG")
 }
 
 /// Whether the window draws with the processing device, so played and
@@ -153,6 +165,11 @@ fn x11_for_drops(wayland: bool) -> Option<eframe::EventLoopBuilderHook> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_embedded_icon_decodes() {
+        let icon = eframe::icon_data::from_png_bytes(super::ICON).unwrap();
+        assert_eq!((icon.width, icon.height), (256, 256));
+    }
     /// Every non-ASCII character in the interface must exist in egui's
     /// bundled fonts, so no control shows a missing-glyph box.
     #[test]

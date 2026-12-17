@@ -10,6 +10,7 @@
 # size-optimised except the per-pixel crates), the same profile the release
 # workflow uses; it compiles much more slowly.
 # --compress also writes NAME.tar.xz next to each binary.
+# On macOS the GUI is also packaged as vkraw.app, signed ad hoc for this Mac.
 #
 # Intermediate build files stay in the cargo target folder (target, or
 # CARGO_TARGET_DIR); only the finished binaries are copied to OUTPUT_DIR.
@@ -64,5 +65,19 @@ for name in $binaries; do
         tar -C "$output" -cf - "$file" | xz -9 > "$output/.$file.tar.xz.tmp"
         mv -f "$output/.$file.tar.xz.tmp" "$output/$file.tar.xz"
         echo "$output/$file.tar.xz  $(wc -c < "$output/$file.tar.xz" | tr -d " ") bytes"
+    fi
+    if [ "$name" = vkraw-gui ] && [ "$(uname)" = Darwin ]; then
+        assets="$root/crates/gui/assets"
+        version=$(cargo pkgid -p vkraw-gui)
+        app="$output/.vkraw.app.tmp"
+        rm -rf "$app"
+        mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+        cp "$binary" "$app/Contents/MacOS/"
+        cp "$assets/vkraw.icns" "$app/Contents/Resources/"
+        sed "s/@VERSION@/${version##*[#@]}/" "$assets/Info.plist" > "$app/Contents/Info.plist"
+        codesign --force --sign - "$app"
+        rm -rf "$output/vkraw.app"
+        mv "$app" "$output/vkraw.app"
+        echo "$output/vkraw.app"
     fi
 done

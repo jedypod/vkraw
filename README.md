@@ -55,6 +55,19 @@ ships. Pass `--cli` or `--gui` to build only one, `--no-vulkan` for a CPU-only
 build, or `--compress` to also write a `.tar.xz` archive of each binary.
 Intermediate build files stay in `target/`.
 
+On macOS `./build` also packages the GUI as `vkraw.app`, which you can move to
+Applications. Plain `cargo build` cannot make the package. The app is signed only
+for local use: on another Mac, clear its quarantine attribute first with
+`xattr -dr com.apple.quarantine vkraw.app`.
+
+On Windows the icon is part of `vkraw-gui.exe`. On Linux, install it and the menu
+entry once; Wayland also takes the window's icon from them:
+
+```sh
+install -Dm644 crates/gui/assets/vkraw.png ~/.local/share/icons/hicolor/256x256/apps/vkraw.png
+install -Dm644 crates/gui/assets/vkraw.desktop ~/.local/share/applications/vkraw.desktop
+```
+
 ### macOS
 
 GPU processing runs on Metal, which is part of macOS: there is nothing to
