@@ -15,12 +15,13 @@
 //! A lease can also be parked: restored with one of its blocks tagged, so a
 //! later operation can claim that block with its contents instead of
 //! uploading them again. A tagged block is free like any other: reuse or
-//! eviction takes it, and the claim then finds nothing.
+//! eviction takes it, and the claim then finds nothing. A trim of idle storage
+//! leaves the blocks of frames still in flight ([`Arena::need`]).
 use crate::memory::AdmissionError;
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -74,8 +75,8 @@ pub(crate) enum Stage {
     /// pass.
     Mosaic,
     /// A decoded mosaic whose host frame holds only some tiles: losing it
-    /// costs the frame a full decode, so reuse never takes it; eviction
-    /// still may.
+    /// costs the frame a full decode, so reuse never takes it, nor a trim
+    /// while the frame lives; eviction still may.
     SparseMosaic,
     /// A deferred frame's decoded RGB, turned to the output orientation,
     /// whose host frame holds only some tiles: kept as a sparse mosaic.
@@ -240,6 +241,8 @@ pub(crate) struct Arena<A: Allocate> {
     /// on return instead of kept.
     generation: u64,
     marks: HashMap<&'static str, Mark>,
+    /// The parked frames [`Self::trim_to`] keeps while their reference lives.
+    needed: HashMap<u64, Weak<()>>,
 }
 impl<A: Allocate> Arena<A> {
     pub fn new(allocator: A) -> Self {
@@ -249,6 +252,7 @@ impl<A: Allocate> Arena<A> {
             leased: Arc::default(),
             generation: 0,
             marks: HashMap::new(),
+            needed: HashMap::new(),
         }
     }
     pub fn free_bytes(&self) -> usize {
@@ -438,6 +442,25 @@ impl<A: Allocate> Arena<A> {
             })
             .count();
         self.free.drain(..evicted);
+    }
+    /// Keep the blocks parked for `frame` through a trim while `needed` lives.
+    pub fn need(&mut self, frame: u64, needed: Weak<()>) {
+        self.needed.insert(frame, needed);
+    }
+    /// [`Self::evict_to`] for idle storage only: blocks a live frame needs
+    /// ([`Self::need`]) stay, even above `limit`.
+    pub fn trim_to(&mut self, limit: usize) {
+        self.needed.retain(|_, needed| needed.strong_count() > 0);
+        let mut retained = self.retained();
+        let needed = &self.needed;
+        self.free.retain(|block| {
+            let keep =
+                retained <= limit || block.tag.is_some_and(|tag| needed.contains_key(&tag.frame));
+            if !keep {
+                retained -= block.bytes as usize;
+            }
+            keep
+        });
     }
     pub fn report(&self) -> Report {
         let mut marks: Vec<_> = self
@@ -786,6 +809,35 @@ mod tests {
         arena.evict_to(0);
         let mut lease = arena.open("d", 0, 1000).unwrap();
         assert!(arena.claim(&mut lease, tag, STORAGE).is_none());
+    }
+
+    #[test]
+    fn a_trim_takes_idle_blocks_and_parked_ones_only_once_unneeded() {
+        let (mut arena, _) = arena();
+        let mut lease = arena.open("a", 0, 1000).unwrap();
+        let parked = arena.buffer(&mut lease, "x", 100, STORAGE);
+        arena.buffer(&mut lease, "y", 50, STORAGE);
+        let tag = Tag {
+            frame: 1,
+            stage: Stage::SparseRgb,
+            bytes: 100,
+        };
+        let frame = Arc::new(());
+        arena.need(1, Arc::downgrade(&frame));
+        assert!(arena.park(lease, &parked, tag).1);
+        arena.trim_to(0);
+        assert_eq!(free_ids(&arena), [parked.0.id]);
+        // A develop that claims the block and parks it again keeps it needed.
+        let mut lease = arena.open("b", 0, 1000).unwrap();
+        assert!(arena.claim(&mut lease, tag, STORAGE).is_some());
+        arena.park(lease, &parked, tag);
+        arena.trim_to(0);
+        assert_eq!(free_ids(&arena), [parked.0.id]);
+        drop(frame);
+        arena.trim_to(100);
+        assert_eq!(free_ids(&arena), [parked.0.id]);
+        arena.trim_to(0);
+        assert!(arena.free.is_empty() && arena.needed.is_empty());
     }
 
     #[test]

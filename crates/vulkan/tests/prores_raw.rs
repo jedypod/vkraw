@@ -793,6 +793,44 @@ fn parked_rgb_gives_the_hosts_tiles_until_it_is_evicted() {
     }
 }
 
+/// Trimming idle storage, as the scheduler does before each develop, keeps a
+/// parked frame that another develop still needs, and frees it once nothing
+/// does.
+#[test]
+fn a_trim_keeps_a_parked_frame_until_it_is_dropped() {
+    use vkraw_core::raw::Level;
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let options = DevelopOptions {
+        samples: Samples::Downscaled(Level::ALL[0]),
+        ..Default::default()
+    };
+    let (path, _) = bright_level_clips(dir.path()).remove(0);
+    let frame = deferred_level(&path, &options, &gpu);
+    let size = frame.oriented_size();
+    let tiles = vkraw_core::backend::RgbHotTiles {
+        size,
+        tile: 32,
+        thresholds: [0.9; 3],
+        grow: 2,
+    };
+    let mut route = Route::default();
+    let parked = gpu
+        .try_park_rgb(&frame.job, frame.applied_orientation, &mut route)
+        .unwrap()
+        .expect("the level parks");
+    gpu.trim_workspace(0, size);
+    assert!(
+        gpu.try_gather_rgb_tiles(&parked.resident, &tiles, &mut route)
+            .unwrap()
+            .is_some(),
+        "the trim took a parked frame"
+    );
+    drop(parked);
+    gpu.trim_workspace(0, size);
+    assert_eq!(gpu.cached_workspace_bytes(), 0);
+}
+
 /// A movie exported from decoder levels with RHI through the scheduler,
 /// which wraps the backend for its develops: every frame takes the parked
 /// route (decoded, repaired from its tiles and developed on the GPU) and

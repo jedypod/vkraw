@@ -1940,12 +1940,14 @@ impl ComputeBackend for VulkanBackend {
     }
     /// Evict free blocks, the longest released first, until the retained
     /// bytes fit `limit` beside a frame of `size`'s host buffers: the most
-    /// recent workspace, and a mosaic parked for the next develop, stay.
+    /// recent workspace, and a mosaic parked for the next develop, stay. A
+    /// sparse frame's parked copy stays at any limit while the frame lives:
+    /// another lane's frame may be between its decode and its develop.
     fn trim_workspace(&self, limit: usize, size: Size) {
         let keep = limit.saturating_sub(size.pixels() * FRAME_BUFFER_BYTES_PER_PIXEL);
         if self.retained_bytes() > keep {
             let guard = self.lock_state("trim");
-            guard.borrow_mut().arena.evict_to(keep);
+            guard.borrow_mut().arena.trim_to(keep);
             self.publish(&guard);
             // Completed submissions can leave resource destruction deferred.
             let _ = self.device.poll(wgpu::PollType::Poll);

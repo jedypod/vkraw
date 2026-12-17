@@ -538,6 +538,10 @@ impl VulkanBackend {
         };
         let name = crate::resident::next_frame();
         let tag = crate::resident::rgb_tag(name, output::oriented_bytes(size));
+        let resident = Resident::sparse(name);
+        if let Some(needed) = resident.needed() {
+            state.borrow_mut().arena.need(name, needed);
+        }
         let counts = lease.counts();
         let parked = self.restore_lease(state, lease, Some((&block, tag)));
         self.publish(state);
@@ -546,7 +550,7 @@ impl VulkanBackend {
         drop(guard);
         anyhow::ensure!(parked, vkraw_core::backend::SparseDeclined);
         Ok(Finished::Parked(ParkedRgb {
-            resident: Resident::sparse(name),
+            resident,
             skipped_tiles,
         }))
     }

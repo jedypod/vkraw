@@ -520,7 +520,9 @@ pub struct Resident {
     frame: u64,
     revision: u32,
     patch: Vec<u32>,
-    sparse: bool,
+    /// Set for a sparse copy, and shared by its clones: the backend keeps
+    /// the copy through a trim while any of them lives.
+    sparse: Option<Arc<()>>,
 }
 impl Resident {
     /// The copy a backend kept under `frame`, which names it among all the
@@ -530,7 +532,7 @@ impl Resident {
             frame,
             revision: 0,
             patch: Vec::new(),
-            sparse: false,
+            sparse: None,
         }
     }
     /// A copy whose host frame holds only some of the mosaic (the tiles a
@@ -539,12 +541,17 @@ impl Resident {
     /// [`SparseDeclined`].
     pub fn sparse(frame: u64) -> Self {
         Self {
-            sparse: true,
+            sparse: Some(Arc::default()),
             ..Self::new(frame)
         }
     }
     pub fn is_sparse(&self) -> bool {
-        self.sparse
+        self.sparse.is_some()
+    }
+    /// For a sparse copy, a reference that is dead once no host frame needs
+    /// the copy.
+    pub fn needed(&self) -> Option<std::sync::Weak<()>> {
+        self.sparse.as_ref().map(Arc::downgrade)
     }
     pub fn frame(&self) -> u64 {
         self.frame
@@ -991,7 +998,8 @@ pub trait ComputeBackend: Send + Sync {
         1
     }
     /// Trim idle storage to the admitted processing allowance, on the processing
-    /// thread before execution (never from decoder admission).
+    /// thread before execution (never from decoder admission). A sparse frame's
+    /// copy ([`Resident::sparse`]) is not idle while the frame lives.
     fn trim_workspace(&self, _: usize, _: Size) {}
     /// Release idle retained storage before allocation retries or CPU fallback.
     fn release_workspace(&self) {}

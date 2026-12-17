@@ -152,7 +152,7 @@ impl super::VulkanBackend {
             decoded.map(|(readback, parked, skipped_tiles)| match readback {
                 Readback::Mosaic(plane) => DecodedMosaic {
                     plane,
-                    resident: parked.map(Resident::new),
+                    resident: parked,
                     skipped_tiles,
                 },
                 Readback::Samples(_) => unreachable!("the mosaic was asked for"),
@@ -186,7 +186,7 @@ impl super::VulkanBackend {
                 unreachable!("only samples were asked for");
             };
             Some(ParkedMosaic {
-                resident: Resident::sparse(parked?),
+                resident: parked?,
                 samples,
                 skipped_tiles,
             })
@@ -194,8 +194,7 @@ impl super::VulkanBackend {
     }
 
     /// The decode, its readback (the mosaic, or with `parking` only the clip
-    /// samples it asks for), the name of the parked mosaic and the skipped
-    /// tiles.
+    /// samples it asks for), the parked mosaic's token and the skipped tiles.
     fn decode_prores_raw(
         &self,
         packet: &[u8],
@@ -204,7 +203,7 @@ impl super::VulkanBackend {
         (size, orientation): (Size, Orientation),
         parking: Option<Sampling<'_>>,
         route: &mut Route,
-    ) -> Result<Option<(Readback, Option<u64>, usize)>> {
+    ) -> Result<Option<(Readback, Option<Resident>, usize)>> {
         ensure!(table.len() == 65536, "a table of every 16-bit code");
         ensure!(
             (usize::from(header.width), usize::from(header.height)) == (size.width, size.height),
@@ -308,8 +307,15 @@ impl super::VulkanBackend {
         frame.lock_wait(guard.wait());
         let state: &crate::State = &guard;
         let name = crate::resident::next_frame();
+        let resident = match parking {
+            Some(_) => Resident::sparse(name),
+            None => Resident::new(name),
+        };
         let parked = if crate::keeps_buffers(&readback) {
-            let tag = crate::resident::tag(name, pixels * 4, parking.is_some());
+            let tag = crate::resident::tag(name, pixels * 4, resident.is_sparse());
+            if let Some(needed) = resident.needed() {
+                state.borrow_mut().arena.need(name, needed);
+            }
             let park = readback.is_ok().then_some((&buffers[MOSAIC], tag));
             self.restore_lease(state, lease, park)
         } else {
@@ -320,7 +326,7 @@ impl super::VulkanBackend {
         drop(buffers);
         let readback = readback?;
         route.gpu = Some(frame.detail());
-        Ok(Some((readback, parked.then_some(name), skipped)))
+        Ok(Some((readback, parked.then_some(resident), skipped)))
     }
 
     /// The crate's pipelines and the lookup's, compiled on first use.
