@@ -652,7 +652,7 @@ dependencies = [
 [[package]]
 name = "braw_rs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/jedypod/braw_rs.git?rev=762206ee3cfba062e2b99d54a79ae6ecd48a9ab2#762206ee3cfba062e2b99d54a79ae6ecd48a9ab2"
+source = "git+https://github.com/jedypod/braw_rs?rev=762206ee3cfba062e2b99d54a79ae6ecd48a9ab2#762206ee3cfba062e2b99d54a79ae6ecd48a9ab2"
 dependencies = [
  "bytemuck",
  "rayon",

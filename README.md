@@ -235,9 +235,7 @@ would have the clip's own name, so a movie that would replace one of its inputs
 is refused.
 
 Blackmagic RAW clips (`.braw`) are read with
-[braw_rs](https://github.com/jedypod/braw_rs), a private repository: building
-vkraw needs an SSH key with read access to it (`.cargo/config.toml` fetches git
-dependencies with the git command line). braw_rs rebuilds linear camera RGB
+[braw_rs](https://github.com/jedypod/braw_rs). braw_rs rebuilds linear camera RGB
 from the coded luma and colour-difference planes and gives no mosaic, so every
 frame arrives demosaiced, at full size unless `--decoder-downscale` asks for a
 level (see the table below): the clip's crop, the recorded picture inside the coded area (3840×2160
