@@ -201,7 +201,7 @@ const DEMOSAIC: &str = "demosaic";
 /// blocks), beyond the planes its descriptor counts.
 const PARAMETER_BYTES: usize = 256;
 
-/// A Vulkan device with the limits and features vkraw's kernels need. The
+/// A GPU device with the limits and features vkraw's kernels need. The
 /// window can create its device with [`SharedGpu::window_descriptor`] and
 /// hand it to the backends, so developed frames can be drawn where they are.
 #[derive(Clone, Debug)]
@@ -210,19 +210,29 @@ pub struct SharedGpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
 }
+fn is_shareable(
+    active_api: wgpu::Backend,
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+) -> bool {
+    backend == active_api
+        && match device_type {
+            wgpu::DeviceType::Cpu => false,
+            wgpu::DeviceType::IntegratedGpu => backend == wgpu::Backend::Metal,
+            _ => true,
+        }
+}
 impl SharedGpu {
     /// The device to request on `adapter` so both the window and vkraw can
-    /// use it: None unless it is a discrete or virtual Vulkan adapter that
-    /// runs vkraw's kernels. Integrated and software adapters keep separate
-    /// devices, since vkraw's own guards their memory budget
-    /// ([`wgpu::MemoryBudgetThresholds`]).
+    /// use it: None unless `adapter` runs vkraw's kernels on the active
+    /// backend, excluding `Cpu` adapters and non-Metal integrated adapters.
+    /// Integrated Vulkan adapters and `Cpu` adapters keep separate devices so
+    /// vkraw's own can enable wgpu's memory budget guard
+    /// ([`wgpu::MemoryBudgetThresholds`]), which wgpu implements only for
+    /// Vulkan and DX12.
     pub fn window_descriptor(adapter: &wgpu::Adapter) -> Option<wgpu::DeviceDescriptor<'static>> {
         let info = adapter.get_info();
-        let shareable = api().is_ok_and(|api| api == info.backend)
-            && !matches!(
-                info.device_type,
-                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
-            );
+        let shareable = api().is_ok_and(|api| is_shareable(api, info.backend, info.device_type));
         shareable
             .then(|| Self::descriptor(adapter, None).ok())
             .flatten()
@@ -286,12 +296,16 @@ impl SharedGpu {
         let info = adapter.get_info();
         // wgpu 27 rejects a creation if ANY eligible heap exceeds its budget.
         // On discrete cards that includes the small device-local BAR heap, even
-        // when the allocation belongs to the large VRAM heap. Use its guard on
-        // integrated/software adapters; discrete admission uses safe telemetry.
-        if matches!(
-            info.device_type,
-            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
-        ) {
+        // when the allocation belongs to the large VRAM heap. wgpu implements
+        // this guard only for Vulkan and DX12, so use it on non-Metal
+        // integrated/software adapters; discrete and Metal unified-memory
+        // admission use telemetry.
+        if info.backend != wgpu::Backend::Metal
+            && matches!(
+                info.device_type,
+                wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+            )
+        {
             let guarded = wgpu::Instance::new(&wgpu::InstanceDescriptor {
                 backends,
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds {

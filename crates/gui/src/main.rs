@@ -101,9 +101,9 @@ fn main() -> eframe::Result<()> {
 fn share_gpu() -> bool {
     cfg!(feature = "vulkan") && std::env::var_os("VKRAW_SHARE_GPU").is_none_or(|v| v != "0")
 }
-/// On an adapter that can also process (a discrete Vulkan GPU), the window
-/// creates its device with what processing needs, so that both share it:
-/// developed frames can then be drawn without leaving the GPU.
+/// On an adapter that can also process (a discrete Vulkan GPU or Metal on
+/// macOS), the window creates its device with what processing needs, so that
+/// both share it: developed frames can then be drawn without leaving the GPU.
 fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
     let mut setup = egui_wgpu::WgpuSetupCreateNew::default();
     #[cfg(feature = "vulkan")]

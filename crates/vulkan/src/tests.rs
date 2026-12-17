@@ -2671,6 +2671,60 @@ fn timing_does_not_change_a_frames_route() {
     };
     assert_eq!(ran(&timed), Ran::Gpu);
 }
+#[test]
+fn window_sharing_allows_integrated_metal_and_refuses_integrated_vulkan_and_cpu() {
+    use wgpu::{Backend, DeviceType};
+    assert!(is_shareable(
+        Backend::Metal,
+        Backend::Metal,
+        DeviceType::IntegratedGpu
+    ));
+    assert!(is_shareable(
+        Backend::Metal,
+        Backend::Metal,
+        DeviceType::DiscreteGpu
+    ));
+    assert!(is_shareable(
+        Backend::Metal,
+        Backend::Metal,
+        DeviceType::VirtualGpu
+    ));
+    assert!(!is_shareable(
+        Backend::Metal,
+        Backend::Metal,
+        DeviceType::Cpu
+    ));
+    assert!(is_shareable(
+        Backend::Vulkan,
+        Backend::Vulkan,
+        DeviceType::DiscreteGpu
+    ));
+    assert!(is_shareable(
+        Backend::Vulkan,
+        Backend::Vulkan,
+        DeviceType::VirtualGpu
+    ));
+    assert!(!is_shareable(
+        Backend::Vulkan,
+        Backend::Vulkan,
+        DeviceType::IntegratedGpu
+    ));
+    assert!(!is_shareable(
+        Backend::Vulkan,
+        Backend::Vulkan,
+        DeviceType::Cpu
+    ));
+    assert!(!is_shareable(
+        Backend::Vulkan,
+        Backend::Metal,
+        DeviceType::IntegratedGpu
+    ));
+    assert!(!is_shareable(
+        Backend::Metal,
+        Backend::Vulkan,
+        DeviceType::DiscreteGpu
+    ));
+}
 /// Backends built on one device the window created (two settings, two
 /// backends) both develop on it, as a backend on its own device does.
 #[test]
@@ -2685,7 +2739,7 @@ fn backends_share_a_window_device() {
         .and_then(|a| SharedGpu::window_descriptor(&a).map(|d| (a, d)))
     else {
         assert!(
-            std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none() || cfg!(target_os = "macos"),
+            std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(),
             "no shareable adapter"
         );
         return;
