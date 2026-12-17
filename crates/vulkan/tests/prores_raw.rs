@@ -30,7 +30,11 @@ fn gpu() -> Option<VulkanBackend> {
     }
 }
 
-fn mosaic(path: &Path, index: u32, backend: &dyn ComputeBackend) -> (RawFrame, Route) {
+fn try_mosaic(
+    path: &Path,
+    index: u32,
+    backend: &dyn ComputeBackend,
+) -> anyhow::Result<(RawFrame, Route)> {
     let request = DecodeRequest {
         normalize: Normalize::Yes,
         orient: OrientOptions::default(),
@@ -42,12 +46,15 @@ fn mosaic(path: &Path, index: u32, backend: &dyn ComputeBackend) -> (RawFrame, R
         request,
         backend,
         &mut route,
-    )
-    .unwrap();
+    )?;
     match decoded {
-        Decoded::Cfa(frame) => (frame, route),
+        Decoded::Cfa(frame) => Ok((frame, route)),
         _ => panic!("a full-size ProRes RAW frame is its mosaic"),
     }
+}
+
+fn mosaic(path: &Path, index: u32, backend: &dyn ComputeBackend) -> (RawFrame, Route) {
+    try_mosaic(path, index, backend).unwrap()
 }
 
 fn assert_same(gpu: &RawFrame, host: &RawFrame, what: &str) {
@@ -869,5 +876,150 @@ fn a_scheduled_export_of_levels_with_rhi_parks_every_frame() {
         let parked = trace.step("decode (sparse)");
         assert!(parked.is_some_and(|s| s.ran == Ran::Gpu), "{steps:?}");
         assert!(trace.step(develop::VIDEO_STEP).is_some(), "{steps:?}");
+    }
+}
+
+/// Metal shaders compile without wgpu's loop counter, so `proresraw_rs`'s
+/// bitstream loop (`decode_streams`) must terminate and match the host bit
+/// for bit on any corrupt entropy payload, including sparse-bit streams that
+/// produce over-long 64-bit codewords (which shift the bit window by zero).
+#[test]
+fn corrupt_streams_terminate_and_match_the_host_decode() {
+    use proresraw_rs::synth::Rng;
+    let Some(gpu) = gpu() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let base_path = dir.path().join("base.mov");
+    let packets = write_clip(&base_path, &spec(), 1, (25, 1));
+    let packet = &packets[0];
+    let base_file = std::fs::read(&base_path).unwrap();
+    let packet_at = base_file
+        .windows(packet.len())
+        .position(|w| w == packet.as_slice())
+        .expect("packet bytes in clip");
+    let parsed = proresraw_rs::parse_frame(packet).unwrap();
+    let mut stream_ranges = Vec::new();
+    let mut tile_at = packet_at + proresraw_rs::header_len(packet).unwrap() + 2 * parsed.grid.len();
+    for (i, tile) in parsed.tiles.iter().enumerate() {
+        let parsed_tile = proresraw_rs::tile::Tile::parse(tile, i).unwrap();
+        let mut pos = tile_at + usize::from(tile[0] >> 3);
+        for s in parsed_tile.streams {
+            stream_ranges.push(pos..pos + s.len());
+            pos += s.len();
+        }
+        tile_at += tile.len();
+    }
+    assert!(!stream_ranges.is_empty());
+
+    enum Payload {
+        Fill(u8),
+        Every4(u8),
+        Prefix(&'static [u8]),
+        BitStride(usize),
+        Random { seed: u64, bias: u8 },
+    }
+    let kinds: &[(&str, &[(&str, Payload)])] = &[
+        ("all-0x00", &[("zeros", Payload::Fill(0x00))]),
+        ("all-0xff", &[("ones", Payload::Fill(0xff))]),
+        (
+            "isolated-bits",
+            &[
+                ("every4-0x01", Payload::Every4(0x01)),
+                ("every4-0x02", Payload::Every4(0x02)),
+                ("every4-0x04", Payload::Every4(0x04)),
+                // FIRST_DC reads 13 bits (1 + 12 zeros), leaving 30 leading
+                // zeros before bit 43 (0x10): LN_INITIAL and AC_INITIAL both
+                // decode 64-bit codewords that drop zero bits from the window.
+                ("ln-initial-64", Payload::Prefix(&[0x80, 0, 0, 0, 0, 0x10])),
+                // Same 13-bit FIRST_DC, leaving 29 leading zeros (bit 42):
+                // DC_RESET decodes a 64-bit codeword in multi-block tiles.
+                ("dc-reset-64", Payload::Prefix(&[0x80, 0, 0, 0, 0, 0x20])),
+                // Reaches RN_CB[25] (0x032) then 30 leading zeros: zeros run
+                // wraps n backward (revisiting = true in decode_streams).
+                (
+                    "rn-wrap",
+                    Payload::Prefix(&[0x80, 0x07, 0x94, 0x0c, 0xd0, 0, 0, 0, 0x20, 0, 0, 0, 0x10]),
+                ),
+                ("bit-stride-31", Payload::BitStride(31)),
+                ("bit-stride-30", Payload::BitStride(30)),
+            ],
+        ),
+        (
+            "pseudo-random",
+            &[
+                ("seed-1", Payload::Random { seed: 1, bias: 1 }),
+                ("seed-2", Payload::Random { seed: 2, bias: 1 }),
+                ("seed-3", Payload::Random { seed: 3, bias: 1 }),
+                ("sparse-4", Payload::Random { seed: 4, bias: 3 }),
+                ("sparse-5", Payload::Random { seed: 5, bias: 3 }),
+                ("sparse-6", Payload::Random { seed: 6, bias: 4 }),
+            ],
+        ),
+    ];
+
+    for (kind, cases) in kinds {
+        let mut decoded_in_kind = 0usize;
+        for (name, payload) in *cases {
+            let mut file = base_file.clone();
+            let mut rng = match *payload {
+                Payload::Random { seed, .. } => Some(Rng::new(seed)),
+                _ => None,
+            };
+            for range in &stream_ranges {
+                let s = &mut file[range.clone()];
+                match *payload {
+                    Payload::Fill(byte) => s.fill(byte),
+                    Payload::Every4(byte) => {
+                        s.fill(0);
+                        for b in s.iter_mut().skip(3).step_by(4) {
+                            *b = byte;
+                        }
+                    }
+                    Payload::Prefix(prefix) => {
+                        s.fill(0);
+                        let n = s.len().min(prefix.len());
+                        s[..n].copy_from_slice(&prefix[..n]);
+                    }
+                    Payload::BitStride(stride) => {
+                        s.fill(0);
+                        let mut bit = 0;
+                        while bit < s.len() * 8 {
+                            s[bit / 8] |= 0x80 >> (bit % 8);
+                            bit += stride;
+                        }
+                    }
+                    Payload::Random { bias, .. } => {
+                        let rng = rng.as_mut().unwrap();
+                        for b in s.iter_mut() {
+                            *b = (0..bias).fold(u32::MAX, |acc, _| acc & rng.next_u32()) as u8;
+                        }
+                    }
+                }
+            }
+            let path = dir.path().join(format!("{kind}_{name}.mov"));
+            std::fs::write(&path, &file).unwrap();
+            let what = format!("{kind}/{name}");
+            match (
+                try_mosaic(&path, 0, &CpuBackend),
+                try_mosaic(&path, 0, &gpu),
+            ) {
+                (Ok((host, _)), Ok((decoded, route))) => {
+                    assert!(
+                        host.metadata.warnings.is_empty(),
+                        "{what}: unexpected warnings {:?}",
+                        host.metadata.warnings
+                    );
+                    assert_eq!(route.ran, Ran::Gpu, "{what}");
+                    assert_same(&decoded, &host, &what);
+                    decoded_in_kind += 1;
+                }
+                (Err(_), Err(_)) => {}
+                (Ok(_), Err(e)) => panic!("{what}: host decoded it, GPU failed: {e:#}"),
+                (Err(e), Ok(_)) => panic!("{what}: host rejected it ({e:#}), GPU decoded it"),
+            }
+        }
+        assert!(
+            decoded_in_kind > 0,
+            "{kind}: no damaged case decoded on host"
+        );
     }
 }
