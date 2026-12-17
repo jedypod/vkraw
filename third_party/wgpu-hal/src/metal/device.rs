@@ -206,6 +206,8 @@ impl super::Device {
                 );
 
                 let options = metal::CompileOptions::new();
+                // vkraw: keep float arithmetic as written; see third_party/README.md.
+                options.set_fast_math_enabled(false);
                 options.set_language_version(self.shared.private_caps.msl_version);
 
                 if self.shared.private_caps.supports_preserve_invariance {
@@ -1065,6 +1067,8 @@ impl crate::Device for super::Device {
                 num_workgroups,
             } => {
                 let options = metal::CompileOptions::new();
+                // vkraw: keep float arithmetic as written; see third_party/README.md.
+                options.set_fast_math_enabled(false);
                 // Obtain the locked device from shared
                 let device = self.shared.device.lock();
                 let library = device
