@@ -89,9 +89,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Build CPU and Vulkan support
-        run: cargo build -p vkraw --profile optimized --locked --target "$RELEASE_TARGET"
-      - name: Package and smoke-test the release executable
+      - name: Build the command-line tool and the GUI
+        run: ./build --optimized target/built
+      - name: Package and smoke-test the release executables
         run: python .github/scripts/release.py package --tag "$RELEASE_TAG" --target "$RELEASE_TARGET" --output dist
       - uses: actions/upload-artifact@v7
         with:

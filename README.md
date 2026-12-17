@@ -55,10 +55,10 @@ ships. Pass `--cli` or `--gui` to build only one, `--no-vulkan` for a CPU-only
 build, or `--compress` to also write a `.tar.xz` archive of each binary.
 Intermediate build files stay in `target/`.
 
-On macOS `./build` also packages the GUI as `vkraw.app`, which you can move to
-Applications. Plain `cargo build` cannot make the package. The app is signed only
-for local use: on another Mac, clear its quarantine attribute first with
-`xattr -dr com.apple.quarantine vkraw.app`.
+On macOS `./build` also packages both as `vkraw.app`, which you can move to
+Applications. Plain `cargo build` cannot make the package.
+[docs/MACOS.md](docs/MACOS.md) describes running the command-line tool inside it
+and opening it on another Mac.
 
 On Windows the icon is part of `vkraw-gui.exe`. On Linux, install it and the menu
 entry once; Wayland also takes the window's icon from them:
@@ -192,9 +192,11 @@ completely and `MVK_CONFIG_LOG_LEVEL=3` restores the full report for bug reports
 ### Prebuilt releases
 
 The [release workflow](.github/workflows/release.yml) builds Linux x64, Windows
-x64, Intel macOS and Apple silicon macOS binaries when a version tag is pushed.
+x64, Intel macOS and Apple silicon macOS packages when a version tag is pushed.
+Each has the command-line tool and the GUI; on macOS both are in `vkraw.app`, and
+[docs/MACOS.md](docs/MACOS.md) says how to open it.
 Linux and macOS archives are `.tar.xz` (`tar -xf` extracts them); Windows
-archives are `.zip`. Archives include the CPU and Vulkan backends,
+archives are `.zip`. Archives include the CPU and GPU backends,
 documentation, license notices and build details. A separate source bundle includes the locked dependencies
 for offline builds, and `SHA256SUMS` covers every archive. GPU use on Linux and
 Windows requires a Vulkan driver; macOS uses Metal and needs none.

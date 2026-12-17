@@ -16,14 +16,20 @@ uses GitHub's built-in token, with release write access only in the publish job.
 | macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.xz` | macOS 15 ARM64, deployment target 13.0 |
 
 The default build includes CPU and GPU support. CPU use needs no driver. GPU mode
-needs a Vulkan driver on Linux and Windows, and uses Metal on macOS. The macOS executables are not Developer ID
-signed or notarized. After checking the archive checksum, macOS may require
-allowing the downloaded executable in Privacy & Security or clearing its
-quarantine attribute with `xattr -d com.apple.quarantine /path/to/vkraw`.
+needs a Vulkan driver on Linux and Windows, and uses Metal on macOS.
 
-Every binary archive contains a versioned directory with the executable, README,
-documentation, existing attribution/license files, Cargo.lock and BUILD.json
-(version, commit, target and compiler). Extract it and put the executable on PATH.
+Every binary archive contains a versioned directory with the command-line tool and
+the GUI, README, documentation, existing attribution/license files, Cargo.lock and
+BUILD.json (version, commit, target and compiler).
+
+- Linux: `vkraw`, `vkraw-gui`, and `vkraw.desktop` and `vkraw.png` for the menu
+  entry.
+- Windows: `vkraw.exe` and `vkraw-gui.exe`.
+- macOS: `vkraw.app` with both executables inside, and `README-macOS.txt`
+  ([docs/MACOS.md](docs/MACOS.md)), which says how to clear the quarantine flag and
+  run the command-line tool. The application is signed ad hoc, not with a Developer
+  ID, and is not notarized.
+
 SHA256SUMS covers all four binary archives and the source archive.
 
 The `vkraw-vVERSION-source.tar.gz` asset contains the tagged tracked source,
@@ -54,9 +60,8 @@ cargo build -p vkraw --profile optimized --locked --offline
    Substitute the intended version. A tag such as `v0.2.0-rc.1` requires Cargo
    version `0.2.0-rc.1` and produces a GitHub prerelease. Invalid/mismatched tags
    or commits outside main history fail before the four builds start.
-3. Watch Actions → Release. The workflow builds each native executable with
-   `cargo build --profile optimized --locked`, checks its version/help output,
-   packages it, bundles locked source dependencies and generates checksums. It
+3. Watch Actions → Release. The workflow builds each platform on its own runner
+   with `./build --optimized`, checks that both executables start, packages them, bundles locked source dependencies and generates checksums. It
    creates a draft, uploads every asset, then publishes the release with
    generated release notes. If any platform fails, no release is published.
    Temporary Actions artifacts expire after one day; the release assets remain

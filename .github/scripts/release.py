@@ -19,6 +19,15 @@ TARGETS = {
     "x86_64-apple-darwin": "tar.xz",
     "aarch64-apple-darwin": "tar.xz",
 }
+# What `./build` makes for each platform, the command-line tool first, and the
+# tracked files shipped beside it (source path: name in the archive).
+UNIX = (["vkraw", "vkraw-gui"], {
+    "crates/gui/assets/vkraw.desktop": "vkraw.desktop",
+    "crates/gui/assets/vkraw.png": "vkraw.png",
+})
+WINDOWS = (["vkraw.exe", "vkraw-gui.exe"], {})
+MACOS = (["vkraw.app/Contents/MacOS/vkraw", "vkraw.app/Contents/MacOS/vkraw-gui"],
+         {"docs/MACOS.md": "README-macOS.txt"})
 NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIERS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
 TAG = re.compile(
@@ -66,19 +75,34 @@ def archive_name(tag, target):
     return f"vkraw-{tag}-{target}.{TARGETS[target]}"
 
 
-def smoke(binary, version):
-    actual = subprocess.check_output([str(binary), "--version"], text=True).strip()
+def contents(target):
+    if "apple-darwin" in target:
+        return MACOS
+    return WINDOWS if "windows" in target else UNIX
+
+
+def smoke(cli, gui, version):
+    actual = subprocess.check_output([str(cli), "--version"], text=True).strip()
     if actual != f"vkraw {version}":
         raise ValueError(f"binary version is {actual!r}, expected vkraw {version}")
-    subprocess.run([str(binary), "--help"], check=True, stdout=subprocess.DEVNULL)
+    # Both print their help and leave before they need a GPU or a display.
+    for binary in (cli, gui):
+        subprocess.run([str(binary), "--help"], check=True, stdout=subprocess.DEVNULL)
 
 
-def package(tag, target, output, binary=None, root=ROOT):
+def check_host(target):
+    """`./build` compiles for the host, so the archive's name must match it."""
+    rustc = subprocess.check_output(["rustc", "-vV"], text=True)
+    if f"host: {target}\n" not in rustc:
+        raise ValueError(f"this machine does not build {target}")
+
+
+def package(tag, target, output, built=None, root=ROOT):
+    """Archive what `./build --optimized BUILT` made (default: target/built)."""
     version, _ = version_from_tag(tag, root)
     extension = TARGETS[target]
-    exe = "vkraw.exe" if extension == "zip" else "vkraw"
-    if binary is None:
-        binary = root / "target" / target / "optimized" / exe
+    executables, extras = contents(target)
+    built = built or root / "target" / "built"
     output.mkdir(parents=True, exist_ok=True)
     stem = f"vkraw-{tag}-{target}"
     with tempfile.TemporaryDirectory() as scratch:
@@ -88,9 +112,14 @@ def package(tag, target, output, binary=None, root=ROOT):
             shutil.copy2(root / filename, payload / filename)
         for directory in ("docs", "licenses"):
             shutil.copytree(root / directory, payload / directory)
-        shutil.copy2(binary, payload / exe)
-        if extension != "zip":
-            (payload / exe).chmod(0o755)
+        for source_path, name in extras.items():
+            shutil.copy2(root / source_path, payload / name)
+        # A bundle is copied whole: its signature covers every file.
+        for name in dict.fromkeys(Path(exe).parts[0] for exe in executables):
+            if (built / name).is_dir():
+                shutil.copytree(built / name, payload / name)
+            else:
+                shutil.copy2(built / name, payload / name)
         info = {
             "version": version,
             "tag": tag,
@@ -102,7 +131,7 @@ def package(tag, target, output, binary=None, root=ROOT):
             if "apple-darwin" in target else None,
         }
         (payload / "BUILD.json").write_text(json.dumps(info, indent=2) + "\n")
-        smoke(payload / exe, version)
+        smoke(*(payload / exe for exe in executables), version)
         if extension == "zip":
             shutil.make_archive(str(output / stem), "zip", scratch, stem)
         else:
@@ -175,6 +204,7 @@ def main():
         elif args.command == "package":
             if args.target is None:
                 parser.error("package requires --target")
+            check_host(args.target)
             print(package(args.tag, args.target, args.output.resolve()))
         elif args.command == "source":
             print(source(args.tag, args.output.resolve()))
