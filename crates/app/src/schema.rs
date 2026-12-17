@@ -1712,7 +1712,7 @@ static FIELDS: &[Field] = &[
         id: "gpu-memory-limit",
         label: "GPU memory",
         group: Group::Performance,
-        help: "Default uses the backend's device policy; Auto keeps 10% of video memory free; or a size.",
+        help: "Default uses the backend's device policy; Auto follows the memory that is free; or a size.",
         kind: |_| Kind::GpuSize,
         unit: "",
         advanced: true,

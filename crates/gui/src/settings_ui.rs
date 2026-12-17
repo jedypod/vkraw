@@ -705,7 +705,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     ui.radio_value(&mut choice, 0, "Default")
                         .on_hover_text("The backend's own device policy");
                     ui.radio_value(&mut choice, 1, "Auto")
-                        .on_hover_text("Keep 10% of video memory free");
+                        .on_hover_text("Follow the memory that is free, with headroom");
                     ui.radio_value(&mut choice, 2, "Size");
                     if choice != before {
                         set(

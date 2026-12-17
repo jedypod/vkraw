@@ -619,7 +619,7 @@ pub enum GpuMemory {
     /// The backend's own device policy.
     #[default]
     Default,
-    /// Keep 10% of video memory free.
+    /// Size automatically from device telemetry (VRAM on NVIDIA, RAM on Metal unified memory).
     Auto,
     Fixed(u64),
 }

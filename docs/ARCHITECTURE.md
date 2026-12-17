@@ -752,7 +752,7 @@ The budgets you control:
 | Option | Default | Meaning |
 |---|---|---|
 | `--memory-limit` | `auto`: 80% of available RAM, respecting container (cgroup) limits | Host memory for all frames in flight |
-| `--gpu-memory-limit` | `auto`: 90% of VRAM (NVIDIA telemetry), or 4 GiB if unknown | GPU buffers and readback |
+| `--gpu-memory-limit` | `auto`: 90% of VRAM (NVIDIA), 80% of available RAM capped at 65% of total (Metal unified memory), or 4 GiB if unknown | GPU buffers and readback |
 | `--parallel` | 4 | Maximum frames in flight |
 | `--threads` | all cores | Size of the shared CPU pool |
 

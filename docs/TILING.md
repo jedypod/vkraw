@@ -16,8 +16,9 @@ Both budgets default to `auto`. Host sizing leaves 20% of available memory as
 headroom and observes Linux cgroup v1/v2 limits, including ancestor limits.
 Admissions recheck pressure before committing another frame. NVIDIA VRAM sizing
 uses optional, safely loaded NVML telemetry for the matching adapter and leaves
-10% of total VRAM as headroom. When telemetry is unavailable the conservative
-4 GiB fallback applies. Explicit numeric limits remain hard caps; estimates cannot
+10% of total VRAM as headroom. On Metal the GPU shares system memory, so its limit
+is 80% of the available memory, at most 65% of the total. When telemetry is
+unavailable the conservative 4 GiB fallback applies. Explicit numeric limits remain hard caps; estimates cannot
 account for every allocation made by drivers or other programs.
 
 The GPU cap covers device buffers, readback and fixed allocations. CPU-only builds

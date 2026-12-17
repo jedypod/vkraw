@@ -752,7 +752,7 @@ overlap the next frame's compression.
 Memory caps accept integer bytes or `K`, `M`, `G`, `T` binary suffixes, as in
 `512M`, `2G` or `16G`. `KiB/MiB/GiB/TiB` are equivalent; `KB/MB/GB/TB` are decimal.
 `--memory-limit auto` leaves 20% host-memory headroom and observes Linux cgroups.
-`--gpu-memory-limit auto` reserves 10% of total VRAM when telemetry is available.
+`--gpu-memory-limit auto` reserves 10% of total VRAM on NVIDIA, uses 80% of available RAM capped at 65% of total RAM on Metal unified memory, and falls back to 4 GiB otherwise.
 GPU caps cover buffers/readback, excluding host storage and driver overhead.
 Host reservations cover each frame's largest pipeline phase and the shared
 demosaic workspace rather than strict RSS: the process and driver baseline and

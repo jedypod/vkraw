@@ -38,21 +38,31 @@ pub fn format_bytes(bytes: usize) -> String {
 pub fn headroom(bytes: usize, percent: usize) -> usize {
     bytes.saturating_sub(bytes / 100 * percent + bytes % 100 * percent / 100)
 }
-pub fn host_available() -> Option<usize> {
+/// Available and total host RAM in bytes, with `available` bounded by
+/// container limits when present.
+pub fn host_memory() -> Option<(usize, usize)> {
     static SYSTEM: OnceLock<Mutex<System>> = OnceLock::new();
     let mut system = SYSTEM
         .get_or_init(|| Mutex::new(System::new()))
         .lock()
         .ok()?;
     system.refresh_memory();
-    let mut cgroup = system.cgroup_limits().map(|c| c.free_memory);
+    let cgroup = system.cgroup_limits().map(|c| c.free_memory);
     // sysinfo handles the mount root; also inspect the current process's nested
     // group and its ancestors, including delegated and namespaced mounts.
     #[cfg(target_os = "linux")]
-    if let Some(nested) = linux_cgroup_available() {
-        cgroup = Some(cgroup.map_or(nested, |n| n.min(nested)));
-    }
-    available_with_cgroup(available_memory(&system), cgroup)
+    let cgroup = match (cgroup, linux_cgroup_available()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let available = available_with_cgroup(available_memory(&system), cgroup)?;
+    let total = usize::try_from(system.total_memory())
+        .ok()
+        .filter(|&n| n > 0)?;
+    Some((available, total))
+}
+pub fn host_available() -> Option<usize> {
+    host_memory().map(|(available, _)| available)
 }
 /// sysinfo's macOS `available_memory` subtracts compressor-occupied pages from
 /// free + inactive + purgeable, though those pages were never in that sum; on a
@@ -228,5 +238,12 @@ mod tests {
         assert_eq!(available_with_cgroup(0, None), None);
         assert_eq!(headroom(101, 20), 81);
         assert_eq!(headroom(usize::MAX, 20), usize::MAX - usize::MAX / 5);
+    }
+    #[test]
+    fn host_memory_reports_available_within_total() {
+        if let Some((available, total)) = host_memory() {
+            assert!(total > 0);
+            assert!(available <= total);
+        }
     }
 }
