@@ -28,9 +28,10 @@ const PURGE_DELAY: c_int = 15;
 /// mimalloc's default purge delay in milliseconds: tells that
 /// [`PURGE_DELAY`] still names that option.
 const DEFAULT_DELAY: c_long = 1000;
-/// A delay no session reaches, in milliseconds. A negative delay would also
-/// turn off the purge the memory thread forces.
-const NEVER: c_long = 30 * 24 * 60 * 60 * 1000;
+/// A delay no session reaches, in milliseconds (within 32-bit `c_long` on
+/// Windows, which caps at ~24.8 days). A negative delay would also turn off
+/// the purge the memory thread forces.
+const NEVER: c_long = 7 * 24 * 60 * 60 * 1000;
 /// How long processing must have been idle before freed memory is returned.
 const IDLE: Duration = Duration::from_secs(10);
 
