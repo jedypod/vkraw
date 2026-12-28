@@ -1064,6 +1064,7 @@ impl VKrawApp {
         let floating = viewer.floating;
         let sequence = self.queue.sequence_for(frame).cloned();
         viewer.set_target(target, sequence);
+        viewer.in_out = self.viewed_in_out(&viewer);
         drop(viewer);
         if floating {
             ctx.send_viewport_cmd_to(viewer_ui::id(), egui::ViewportCommand::Focus);
@@ -1958,7 +1959,6 @@ impl eframe::App for VKrawApp {
             if let Some(mark) = viewer.mark.take() {
                 self.mark(mark, &mut viewer);
             }
-            viewer.in_out = self.viewed_in_out(&viewer);
             // Choosing another frame in the queue stops playback.
             if self.is_playing() && self.queue_view.active != self.synced_target {
                 self.stop_playback(&mut viewer);
@@ -1969,6 +1969,7 @@ impl eframe::App for VKrawApp {
                 self.follow_selection(&mut viewer);
                 self.update_preview(ctx, &mut viewer);
             }
+            viewer.in_out = self.viewed_in_out(&viewer);
         }
         self.update_plan();
         if floating {

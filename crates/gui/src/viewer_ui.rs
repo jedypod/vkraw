@@ -363,6 +363,9 @@ impl ViewerShared {
         {
             snapshot.cached = None;
         }
+        if self.sequence.as_ref().map(|s| &s.key) != sequence.as_ref().map(|s| &s.key) {
+            self.in_out = [None; 2];
+        }
         self.state.set_target(target);
         self.sequence = sequence;
     }

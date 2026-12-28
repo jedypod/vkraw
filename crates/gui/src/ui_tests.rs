@@ -3144,6 +3144,93 @@ fn in_out_markers_drag_home_and_end_go_to_them_and_backslash_or_the_menu_clears(
 }
 
 #[test]
+fn switching_from_a_marked_clip_to_a_shorter_clip_updates_in_out() {
+    let d = tempfile::tempdir().unwrap();
+    let long_dir = d.path().join("long");
+    let short_dir = d.path().join("short");
+    std::fs::create_dir(&long_dir).unwrap();
+    std::fs::create_dir(&short_dir).unwrap();
+    for i in 1..=6 {
+        std::fs::write(
+            long_dir.join(format!("long_{i}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    for i in 1..=2 {
+        std::fs::write(
+            short_dir.join(format!("short_{i}.DNG")),
+            dng::fixture_with_size(40, 30),
+        )
+        .unwrap();
+    }
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().set_detect_sequences(true);
+    add(&mut h, vec![long_dir, short_dir]);
+    until(&mut h, "both sequences imported", |a| {
+        !a.scanning() && a.queue.len() == 8 && a.queue.sequences().len() == 2
+    });
+    let long = h
+        .state()
+        .queue
+        .sequences()
+        .iter()
+        .find(|s| s.members.len() == 6)
+        .unwrap()
+        .clone();
+    let short = h
+        .state()
+        .queue
+        .sequences()
+        .iter()
+        .find(|s| s.members.len() == 2)
+        .unwrap()
+        .clone();
+    let long_key =
+        vkraw_app::clip_exposure::ClipKey::of(&h.state().queue, long.members[0].id).unwrap();
+    h.state_mut().clip_ranges.set_in(&long_key, Some(2));
+    h.state_mut().clip_ranges.set_out(&long_key, Some(6));
+
+    // Open the longer clip and verify its in/out range reaches index 5.
+    h.get_by_label(&long.label()).click_accesskit();
+    h.step();
+    h.key_press(egui::Key::Enter);
+    until(&mut h, "long clip preview", |a| {
+        viewer(a)
+            .state
+            .image()
+            .is_some_and(|i| i.frame == long.members[0].id)
+    });
+    assert_eq!(viewer(h.state()).in_out, [Some(1), Some(5)]);
+
+    // Selecting the shorter clip (2 frames) via the queue must not index it
+    // with the longer clip's out point (5).
+    h.get_by_label(&short.label()).click_accesskit();
+    h.step();
+    h.step();
+    assert_eq!(viewer(h.state()).in_out, [None; 2]);
+    assert_eq!(
+        viewer(h.state()).state.target().map(|t| t.frame),
+        Some(short.members[0].id)
+    );
+
+    // Switching back restores the longer clip's range immediately, and
+    // opening the shorter clip directly via open_viewer must also refresh it.
+    h.get_by_label(&long.label()).click_accesskit();
+    h.step();
+    assert_eq!(viewer(h.state()).in_out, [Some(1), Some(5)]);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.queue_view.select_frame(&app.queue, short.members[0].id);
+    app.open_viewer(short.members[0].id, &ctx);
+    assert_eq!(viewer(h.state()).in_out, [None; 2]);
+    h.step();
+    assert_eq!(viewer(h.state()).in_out, [None; 2]);
+}
+
+#[test]
 fn playback_loops_between_the_in_and_out_points_and_only_they_export() {
     let d = tempfile::tempdir().unwrap();
     let Some((mut h, group)) = viewed_take(d.path()) else {
