@@ -3,10 +3,11 @@
 //!
 //! Up/Down step the digit at the text cursor (the digit after the cursor):
 //! with `0.01` and the cursor before `1`, Up gives `0.02`. At the end of a
-//! number with a decimal point a new decimal place is stepped instead, so
-//! Down on `0.1` gives `0.09`. The mouse wheel over a focused field steps the
-//! same digit. Alt+drag steps the digit under the pointer where the drag
-//! started, right or up to increase. Ctrl+click asks the caller to reset.
+//! decimal field a new decimal place is stepped instead, so Up on `1` gives
+//! `1.1` and Down on `0.1` gives `0.09`; integer fields step the units digit.
+//! The mouse wheel over a focused field steps the same digit. Alt+drag steps
+//! the digit under the pointer where the drag started, right or up to
+//! increase. Ctrl+click asks the caller to reset.
 use eframe::egui::{self, Key, Modifiers, Ui};
 
 /// Slider handle width relative to its height.
@@ -21,8 +22,15 @@ const DRAG_STEP: f32 = 6.;
 const WHEEL_STEP: f32 = 40.;
 
 /// Step the digit at char index `cursor` of `text` by `steps` units of its
-/// place value. Returns the new text and the cursor before the same digit.
-pub fn step_digit(text: &str, cursor: usize, steps: i32) -> Option<(String, usize)> {
+/// place value. When `allow_decimal` is true, placing the cursor after the
+/// last digit of a number steps the next decimal place (`1|` -> `1.1`,
+/// `0.1|` -> `0.09`). Returns the new text and the cursor before the same digit.
+pub fn step_digit(
+    text: &str,
+    cursor: usize,
+    steps: i32,
+    allow_decimal: bool,
+) -> Option<(String, usize)> {
     let chars: Vec<char> = text.chars().collect();
     let digit = if chars.get(cursor).is_some_and(char::is_ascii_digit) {
         cursor
@@ -48,16 +56,21 @@ pub fn step_digit(text: &str, cursor: usize, steps: i32) -> Option<(String, usiz
     let signed_start = if sign.is_some() { start - 1 } else { start };
     let body: String = chars[start..end].iter().collect();
     let dot = body.find('.').unwrap_or(body.len());
-    // The cursor sits after the number's last digit and the number has a
-    // decimal point: step a new decimal place.
-    let extend = cursor == end && body.contains('.');
-    let offset = if extend { end - start } else { digit - start };
-    let place = if offset < dot {
-        (dot - offset - 1) as i32
+    let frac_digits = body.len().saturating_sub(dot + 1);
+    // In a decimal field, sitting after the number's last digit steps the
+    // next decimal place (tenths for a whole number, hundredths after tenths…).
+    let extend = allow_decimal && cursor == end;
+    let place = if extend {
+        -((frac_digits + 1) as i32)
     } else {
-        -((offset - dot) as i32)
+        let offset = digit - start;
+        if offset < dot {
+            (dot - offset - 1) as i32
+        } else {
+            -((offset - dot) as i32)
+        }
     };
-    let decimals = body.len().saturating_sub(dot + 1) + usize::from(extend);
+    let decimals = frac_digits + usize::from(extend);
     let magnitude: f64 = body.parse().ok()?;
     let value = if negative { -magnitude } else { magnitude };
     let stepped = value + steps as f64 * 10f64.powi(place);
@@ -70,13 +83,17 @@ pub fn step_digit(text: &str, cursor: usize, steps: i32) -> Option<(String, usiz
         formatted.insert(0, '+');
     }
     // Keep the cursor before the digit of the same place value.
-    let from_dot = (start + dot) as i64 - (start + offset) as i64;
     let new_dot = formatted.find('.').unwrap_or_else(|| {
         formatted
             .trim_end_matches(|c: char| !c.is_ascii_digit())
             .len()
     });
-    let new_cursor = (signed_start as i64 + new_dot as i64 - from_dot)
+    let cursor_offset = if place >= 0 {
+        new_dot as i64 - 1 - place as i64
+    } else {
+        new_dot as i64 - place as i64
+    };
+    let new_cursor = (signed_start as i64 + cursor_offset)
         .clamp(signed_start as i64, (signed_start + formatted.len()) as i64)
         as usize;
     let prefix: String = chars[..signed_start].iter().collect();
@@ -91,8 +108,21 @@ pub struct Numeric {
     /// Ctrl+click: the caller restores its default.
     pub reset: bool,
 }
-/// A single-line numeric entry editing `text`, identified by `id`.
+/// A single-line numeric entry editing a decimal `text`, identified by `id`.
 pub fn edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric {
+    edit_with(ui, text, id, width, true)
+}
+/// A single-line numeric entry editing a whole-number `text`, identified by `id`.
+pub fn edit_integer(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric {
+    edit_with(ui, text, id, width, false)
+}
+fn edit_with(
+    ui: &mut Ui,
+    text: &mut String,
+    id: egui::Id,
+    width: f32,
+    allow_decimal: bool,
+) -> Numeric {
     let mut changed = false;
     let focused = ui.memory(|m| m.has_focus(id));
     if focused {
@@ -114,7 +144,7 @@ pub fn edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric
             )
         });
         if up || down {
-            changed |= step_at_cursor(ui, text, id, if up { 1 } else { -1 });
+            changed |= step_at_cursor(ui, text, id, if up { 1 } else { -1 }, allow_decimal);
         }
     }
     let output = egui::TextEdit::singleline(text)
@@ -152,7 +182,7 @@ pub fn edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric
             let steps = (travel / DRAG_STEP).trunc() as i32 - applied;
             let mut state = (cursor, origin, applied);
             if steps != 0
-                && let Some((stepped, moved)) = step_digit(text, cursor, steps)
+                && let Some((stepped, moved)) = step_digit(text, cursor, steps, allow_decimal)
             {
                 *text = stepped;
                 state = (moved, origin, applied + steps);
@@ -175,7 +205,7 @@ pub fn edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric
         });
         let travel = ui.data(|d| d.get_temp::<f32>(wheel_id).unwrap_or(0.)) + delta;
         let steps = (travel / WHEEL_STEP).trunc() as i32;
-        if steps != 0 && step_at_cursor(ui, text, id, steps) {
+        if steps != 0 && step_at_cursor(ui, text, id, steps, allow_decimal) {
             changed = true;
             ui.ctx().request_repaint();
         }
@@ -192,13 +222,19 @@ pub fn edit(ui: &mut Ui, text: &mut String, id: egui::Id, width: f32) -> Numeric
 }
 
 /// Step the digit at the field's text cursor, keeping the cursor on it.
-fn step_at_cursor(ui: &Ui, text: &mut String, id: egui::Id, steps: i32) -> bool {
+fn step_at_cursor(
+    ui: &Ui,
+    text: &mut String,
+    id: egui::Id,
+    steps: i32,
+    allow_decimal: bool,
+) -> bool {
     let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
     let cursor = state
         .cursor
         .char_range()
         .map_or(text.chars().count(), |r| r.primary.index);
-    let Some((stepped, cursor)) = step_digit(text, cursor, steps) else {
+    let Some((stepped, cursor)) = step_digit(text, cursor, steps, allow_decimal) else {
         return false;
     };
     *text = stepped;
@@ -266,25 +302,34 @@ mod tests {
     #[test]
     fn digits_step_by_their_place_value() {
         // Cursor before "1" in 0.01.
-        assert_eq!(step_digit("0.01", 3, 1), Some(("0.02".into(), 3)));
-        assert_eq!(step_digit("0.01", 3, -2), Some(("-0.01".into(), 4)));
-        // At the end of a decimal number a new decimal place steps.
-        assert_eq!(step_digit("0.1", 3, -1), Some(("0.09".into(), 3)));
-        assert_eq!(step_digit("0.09", 3, -1), Some(("0.08".into(), 3)));
-        assert_eq!(step_digit("0.01", 4, 1), Some(("0.011".into(), 4)));
-        // At the end of a whole number the units digit steps.
-        assert_eq!(step_digit("5600", 4, 1), Some(("5601".into(), 3)));
-        assert_eq!(step_digit("5600", 1, 1), Some(("5700".into(), 1)));
-        assert_eq!(step_digit("9.5", 0, 1), Some(("10.5".into(), 1)));
-        assert_eq!(step_digit("10.5", 1, -1), Some(("9.5".into(), 0)));
-        assert_eq!(step_digit("+0.00", 4, -1), Some(("-0.01".into(), 4)));
-        assert_eq!(step_digit("+0.00", 5, -1), Some(("-0.001".into(), 5)));
-        assert_eq!(step_digit("+0.00", 1, 1), Some(("+1.00".into(), 1)));
-        assert_eq!(step_digit("-1.25", 4, 1), Some(("-1.24".into(), 4)));
-        assert_eq!(step_digit("0.01", 3, -1), Some(("0.00".into(), 3)));
+        assert_eq!(step_digit("0.01", 3, 1, true), Some(("0.02".into(), 3)));
+        assert_eq!(step_digit("0.01", 3, -2, true), Some(("-0.01".into(), 4)));
+        // At the end of a decimal field a new decimal place steps, including
+        // when the text currently has no decimal point.
+        assert_eq!(step_digit("1", 1, 1, true), Some(("1.1".into(), 2)));
+        assert_eq!(step_digit("1.1", 2, 1, true), Some(("1.2".into(), 2)));
+        assert_eq!(step_digit("1", 1, -1, true), Some(("0.9".into(), 2)));
+        assert_eq!(step_digit("1", 0, 1, true), Some(("2".into(), 0)));
+        assert_eq!(step_digit("-1", 2, 1, true), Some(("-0.9".into(), 3)));
+        assert_eq!(step_digit("0.1", 3, -1, true), Some(("0.09".into(), 3)));
+        assert_eq!(step_digit("0.09", 3, -1, true), Some(("0.08".into(), 3)));
+        assert_eq!(step_digit("0.01", 4, 1, true), Some(("0.011".into(), 4)));
+        // Integer fields step the units digit at the end instead of adding decimals.
+        assert_eq!(step_digit("1", 1, 1, false), Some(("2".into(), 0)));
+        assert_eq!(step_digit("5600", 4, 1, false), Some(("5601".into(), 3)));
+        assert_eq!(step_digit("5600", 4, 1, true), Some(("5600.1".into(), 5)));
+        assert_eq!(step_digit("5600", 1, 1, true), Some(("5700".into(), 1)));
+        assert_eq!(step_digit("9.5", 0, 1, true), Some(("10.5".into(), 1)));
+        assert_eq!(step_digit("10.5", 1, -1, true), Some(("9.5".into(), 0)));
+        assert_eq!(step_digit("+0.00", 4, -1, true), Some(("-0.01".into(), 4)));
+        assert_eq!(step_digit("+0.00", 5, -1, true), Some(("-0.001".into(), 5)));
+        assert_eq!(step_digit("+0.00", 1, 1, true), Some(("+1.00".into(), 1)));
+        assert_eq!(step_digit("-1.25", 4, 1, true), Some(("-1.24".into(), 4)));
+        assert_eq!(step_digit("0.01", 3, -1, true), Some(("0.00".into(), 3)));
         // Units and exponents are kept; the mantissa steps.
-        assert_eq!(step_digit("4G", 0, 1), Some(("5G".into(), 0)));
-        assert_eq!(step_digit("1e-4", 0, 1), Some(("2e-4".into(), 0)));
-        assert_eq!(step_digit("auto", 2, 1), None);
+        assert_eq!(step_digit("4G", 0, 1, false), Some(("5G".into(), 0)));
+        assert_eq!(step_digit("4G", 1, 1, false), Some(("5G".into(), 0)));
+        assert_eq!(step_digit("1e-4", 0, 1, true), Some(("2e-4".into(), 0)));
+        assert_eq!(step_digit("auto", 2, 1, true), None);
     }
 }

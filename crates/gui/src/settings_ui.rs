@@ -667,7 +667,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     },
                     Value::Float(current),
                 ) => {
-                    number(app, ui, &d.id, current, &d.help, label, |v| {
+                    number(app, ui, &d.id, current, &d.help, label, true, |v| {
                         Ok(Value::Float(v))
                     });
                     if let Some((lo, hi)) = slider {
@@ -714,7 +714,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     }
                     if let Some(n) = current {
                         let (min, max) = (*min, *max);
-                        number(app, ui, &d.id, n as f64, &d.help, label, move |v| {
+                        number(app, ui, &d.id, n as f64, &d.help, label, false, move |v| {
                             if v.fract() != 0. || v < min as f64 || v > max as f64 {
                                 Err(format!("enter a whole number from {min} to {max}"))
                             } else {
@@ -795,7 +795,7 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                             let id = format!("{}#{i}", d.id);
                             let mut all = values.clone();
                             let current = values[i];
-                            number(app, ui, &id, current, &d.help, label, move |v| {
+                            number(app, ui, &id, current, &d.help, label, true, move |v| {
                                 all[i] = v;
                                 Ok(Value::Floats(all.clone()))
                             });
@@ -951,6 +951,7 @@ fn lateral_ca_control(
 }
 /// An exact numeric entry. Incomplete or invalid text is kept with an
 /// inline error; the last valid value stays in force.
+#[allow(clippy::too_many_arguments)]
 fn number(
     app: &mut VKrawApp,
     ui: &mut Ui,
@@ -958,6 +959,7 @@ fn number(
     current: f64,
     help: &str,
     label: egui::Id,
+    allow_decimal: bool,
     mut convert: impl FnMut(f64) -> Result<Value, String>,
 ) {
     let edit_id = egui::Id::new(("vkraw-setting", id));
@@ -971,7 +973,11 @@ fn number(
         }
     });
     let field = id.split('#').next().unwrap_or(id).to_owned();
-    let edit = numeric::edit(ui, &mut text, edit_id, NUMBER_WIDTH);
+    let edit = if allow_decimal {
+        numeric::edit(ui, &mut text, edit_id, NUMBER_WIDTH)
+    } else {
+        numeric::edit_integer(ui, &mut text, edit_id, NUMBER_WIDTH)
+    };
     let response = edit.response.labelled_by(label).on_hover_text(help);
     if edit.reset {
         reset_field(app, &field);
@@ -1070,7 +1076,7 @@ fn size(
         .get(id)
         .cloned()
         .unwrap_or_else(|| vkraw_core::memory::format_bytes(bytes as usize));
-    let edit = numeric::edit(ui, &mut text, egui::Id::new(("vkraw-setting", id)), 80.);
+    let edit = numeric::edit_integer(ui, &mut text, egui::Id::new(("vkraw-setting", id)), 80.);
     let response = edit.response.labelled_by(label).on_hover_text(help);
     if edit.reset {
         reset_field(app, id);

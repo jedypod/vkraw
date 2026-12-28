@@ -1364,15 +1364,21 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     // A person presses keys at least a frame after focusing.
     h.step();
     h.step();
-    // "0" (the default) with the cursor at the end: Up steps the units digit.
+    // "0" (the default) with the cursor at the end: Up steps the tenths digit.
     h.key_press(egui::Key::ArrowUp);
     h.step();
     h.key_press(egui::Key::ArrowUp);
     h.step();
-    assert_eq!(dome(&h), 2.);
+    assert!((dome(&h) - 0.2).abs() < 1e-9, "{}", dome(&h));
     h.key_press(egui::Key::ArrowDown);
     h.step();
-    assert_eq!(dome(&h), 1.);
+    assert!((dome(&h) - 0.1).abs() < 1e-9, "{}", dome(&h));
+    // Moving the cursor before the units digit steps by 1 instead.
+    h.key_press(egui::Key::Home);
+    h.step();
+    h.key_press(egui::Key::ArrowUp);
+    h.step();
+    assert!((dome(&h) - 1.1).abs() < 1e-9, "{}", dome(&h));
     h.key_press(egui::Key::Escape);
     h.step();
     // Alt+drag right by 13 px: two steps of the digit under the pointer.
@@ -1403,7 +1409,7 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
     });
     h.input_mut().modifiers = egui::Modifiers::NONE;
     h.step();
-    assert_eq!(dome(&h), 3.);
+    assert!((dome(&h) - 3.1).abs() < 1e-9, "{}", dome(&h));
     // Ctrl+click restores the default.
     field(&h).click_modifiers(egui::Modifiers::CTRL);
     h.step();
@@ -1425,11 +1431,11 @@ fn numeric_fields_step_drag_and_reset_and_search_shortcut() {
         h.step();
     };
     wheel(&mut h, egui::MouseWheelUnit::Line, 2.);
-    assert_eq!(dome(&h), 2.);
+    assert!((dome(&h) - 0.2).abs() < 1e-9, "{}", dome(&h));
     wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
-    assert_eq!(dome(&h), 2.);
+    assert!((dome(&h) - 0.2).abs() < 1e-9, "{}", dome(&h));
     wheel(&mut h, egui::MouseWheelUnit::Point, -25.);
-    assert_eq!(dome(&h), 1.);
+    assert!((dome(&h) - 0.1).abs() < 1e-9, "{}", dome(&h));
     for _ in 0..10 {
         h.step();
     }
