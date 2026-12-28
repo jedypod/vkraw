@@ -97,11 +97,6 @@ impl Placement {
         let [x, y] = self.scale();
         [(p[0] - self.origin[0]) / x, (p[1] - self.origin[1]) / y]
     }
-    /// The framebuffer point of image coordinate `p`, in stored pixels.
-    pub fn screen_point(&self, p: [f32; 2]) -> [f32; 2] {
-        let [x, y] = self.scale();
-        [self.origin[0] + p[0] * x, self.origin[1] + p[1] * y]
-    }
     /// The pyramid level drawn: full resolution once either axis reaches
     /// 100%, otherwise the finest level that is downsampled by at most 2
     /// along the more magnified axis.
@@ -114,27 +109,223 @@ impl Placement {
         }
     }
 }
+/// Output framing applied to the viewer preview: hard crop, and optional
+/// separable resample (for Scale / Long edge / Square pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FramedView {
+    pub plan: vkraw_core::framing::Plan,
+    pub filter: vkraw_core::framing::Filter,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FramedKey {
+    image_id: ImageId,
+    crop_x: usize,
+    crop_y: usize,
+    crop_w: usize,
+    crop_h: usize,
+    out_w: usize,
+    out_h: usize,
+    filter: vkraw_core::framing::Filter,
+}
+impl FramedKey {
+    fn of(image_id: ImageId, framed: FramedView) -> Self {
+        let c = framed.plan.crop;
+        let s = framed.plan.size;
+        Self {
+            image_id,
+            crop_x: c.x,
+            crop_y: c.y,
+            crop_w: c.width,
+            crop_h: c.height,
+            out_w: s.width,
+            out_h: s.height,
+            filter: framed.filter,
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ResampleParams {
+    src_x0: u32,
+    src_y0: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    filter: u32,
+    _pad: u32,
+}
+struct Resampler {
+    layout: wgpu::BindGroupLayout,
+    x: wgpu::ComputePipeline,
+    y: wgpu::ComputePipeline,
+    downsample: wgpu::ComputePipeline,
+}
+impl Resampler {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vkraw viewer resample"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("resample.wgsl").into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vkraw viewer resample"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vkraw viewer resample"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let make = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        Self {
+            layout,
+            x: make("resample_x"),
+            y: make("resample_y"),
+            downsample: make("downsample"),
+        }
+    }
+    fn dispatch(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::ComputePipeline,
+        params: ResampleParams,
+        src: &wgpu::TextureView,
+        dst: &wgpu::TextureView,
+    ) {
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vkraw viewer resample params"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vkraw viewer resample"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(dst),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("vkraw viewer resample"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(params.dst_w.div_ceil(16), params.dst_h.div_ceil(16), 1);
+    }
+}
+/// Level sizes of a box pyramid of `width × height`, halving rounded up to `1 × 1`.
+pub fn pyramid_sizes(width: usize, height: usize) -> Vec<(usize, usize)> {
+    let mut sizes = vec![(width.max(1), height.max(1))];
+    while let Some(&(w, h)) = sizes.last().filter(|(w, h)| (*w).max(*h) > 1) {
+        sizes.push((w.div_ceil(2), h.div_ceil(2)));
+    }
+    sizes
+}
 /// Tiles of `view` visible inside `clip` (framebuffer pixels).
 pub fn layout(view: &ViewImage, placement: Placement, clip: [f32; 4]) -> Vec<Quad> {
+    layout_cropped(
+        view,
+        placement,
+        clip,
+        vkraw_core::image::Rect {
+            x: 0,
+            y: 0,
+            width: view.width,
+            height: view.height,
+        },
+    )
+}
+/// Tiles of `crop` within `view` visible inside `clip` (framebuffer pixels).
+/// `placement.origin` is the framebuffer pixel of `(crop.x, crop.y)`.
+pub fn layout_cropped(
+    view: &ViewImage,
+    placement: Placement,
+    clip: [f32; 4],
+    crop: vkraw_core::image::Rect,
+) -> Vec<Quad> {
     let level = placement.level(view.levels.len());
     let l = &view.levels[level];
-    let [step_x, step] = placement.scale().map(|s| s * (1u32 << level) as f32);
+    let factor = (1u32 << level) as f32;
+    let [sx, sy] = placement.scale();
+    let [step_x, step] = [sx * factor, sy * factor];
+    let [ox, oy] = [
+        placement.origin[0] - crop.x as f32 * sx,
+        placement.origin[1] - crop.y as f32 * sy,
+    ];
+    let cx0 = crop.x as f32 / factor;
+    let cy0 = crop.y as f32 / factor;
+    let cx1 = (crop.x + crop.width) as f32 / factor;
+    let cy1 = (crop.y + crop.height) as f32 / factor;
     let to_level = |screen: f32, origin: f32, step: f32| (screen - origin) / step;
-    let [ox, oy] = placement.origin;
-    let x0 = to_level(clip[0], ox, step_x).floor().max(0.) as usize;
-    let y0 = to_level(clip[1], oy, step).floor().max(0.) as usize;
-    let x1 = (to_level(clip[2], ox, step_x).ceil().max(0.) as usize).min(l.width);
-    let y1 = (to_level(clip[3], oy, step).ceil().max(0.) as usize).min(l.height);
+    let x0 = to_level(clip[0], ox, step_x).max(cx0).floor().max(0.) as usize;
+    let y0 = to_level(clip[1], oy, step).max(cy0).floor().max(0.) as usize;
+    let x1 = (to_level(clip[2], ox, step_x).min(cx1).ceil().max(0.) as usize).min(l.width);
+    let y1 = (to_level(clip[3], oy, step).min(cy1).ceil().max(0.) as usize).min(l.height);
     let mut quads = Vec::new();
     if x0 >= x1 || y0 >= y1 {
         return quads;
     }
     for ty in y0 / TILE..y1.div_ceil(TILE) {
         for tx in x0 / TILE..x1.div_ceil(TILE) {
-            let sx0 = (tx * TILE) as f32;
-            let sy0 = (ty * TILE) as f32;
-            let sx1 = ((tx + 1) * TILE).min(l.width) as f32;
-            let sy1 = ((ty + 1) * TILE).min(l.height) as f32;
+            let sx0 = ((tx * TILE) as f32).max(cx0);
+            let sy0 = ((ty * TILE) as f32).max(cy0);
+            let sx1 = (((tx + 1) * TILE).min(l.width) as f32).min(cx1);
+            let sy1 = (((ty + 1) * TILE).min(l.height) as f32).min(cy1);
+            if sx0 >= sx1 || sy0 >= sy1 {
+                continue;
+            }
             quads.push(Quad {
                 level,
                 tx,
@@ -150,6 +341,34 @@ pub fn layout(view: &ViewImage, placement: Placement, clip: [f32; 4]) -> Vec<Qua
         }
     }
     quads
+}
+/// Visible quad of a resampled `width × height` pyramid inside `clip`.
+pub fn layout_size(width: usize, height: usize, placement: Placement, clip: [f32; 4]) -> Vec<Quad> {
+    let sizes = pyramid_sizes(width, height);
+    let level = placement.level(sizes.len());
+    let (lw, lh) = sizes[level];
+    let [step_x, step] = placement.scale().map(|s| s * (1u32 << level) as f32);
+    let [ox, oy] = placement.origin;
+    let to_level = |screen: f32, origin: f32, step: f32| (screen - origin) / step;
+    let sx0 = to_level(clip[0], ox, step_x).floor().clamp(0., lw as f32);
+    let sy0 = to_level(clip[1], oy, step).floor().clamp(0., lh as f32);
+    let sx1 = to_level(clip[2], ox, step_x).ceil().clamp(0., lw as f32);
+    let sy1 = to_level(clip[3], oy, step).ceil().clamp(0., lh as f32);
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return Vec::new();
+    }
+    vec![Quad {
+        level,
+        tx: 0,
+        ty: 0,
+        screen: [
+            ox + sx0 * step_x,
+            oy + sy0 * step,
+            ox + sx1 * step_x,
+            oy + sy1 * step,
+        ],
+        source: [sx0, sy0, sx1, sy1],
+    }]
 }
 /// A tile's width and height with its apron, and its RGBA half-float
 /// samples as bits.
@@ -204,12 +423,13 @@ fn tile_texels(view: &ViewImage, level: usize, tx: usize, ty: usize) -> Texels {
 
 /// A tile of an image: its level and column and row there.
 type TileKey = (ImageId, usize, usize, usize);
-/// What a draw samples: an uploaded tile, or a level of an image kept on
-/// the GPU.
+/// What a draw samples: an uploaded tile, a level of an image kept on the GPU,
+/// or a level of a resampled framed preview pyramid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     Tile(TileKey),
     Level(ImageId, usize),
+    Framed(FramedKey, usize),
 }
 /// The curve table buffer and the LUT texture.
 type LutResources = (wgpu::Buffer, wgpu::Texture);
@@ -310,10 +530,14 @@ pub struct Frame<'a> {
     pub lut: Option<&'a ViewerLut>,
     /// Applied to `view`'s samples while a colour edit develops.
     pub correction: Option<Correction>,
+    /// Optional output crop + resample preview; when `!plan.is_crop_only()`,
+    /// `quads` must have been laid out with [`layout_size`] for `plan.size`.
+    pub framing: Option<FramedView>,
 }
 /// Pipeline, uniforms and the tile cache; lives in egui's callback resources.
 pub struct ImageRenderer {
     pipeline: wgpu::RenderPipeline,
+    resampler: Resampler,
     tile_layout: wgpu::BindGroupLayout,
     uniforms: wgpu::Buffer,
     /// The display settings and LUT `uniforms` holds.
@@ -335,6 +559,8 @@ pub struct ImageRenderer {
     created: usize,
     /// Bind groups over each level of the images kept on the GPU.
     resident: HashMap<ImageId, Vec<wgpu::BindGroup>>,
+    /// Resampled output-framing pyramids cached by (image, crop, size, filter).
+    framed: HashMap<FramedKey, Vec<wgpu::BindGroup>>,
     draws: Vec<(Source, u32)>,
     frame: u64,
     budget: usize,
@@ -462,9 +688,11 @@ impl ImageRenderer {
                 resource: uniforms.as_entire_binding(),
             }],
         });
+        let resampler = Resampler::new(device);
         let lut_group = lut_group(device, lut_placeholder(device), &lut_layout);
         Self {
             pipeline,
+            resampler,
             tile_layout,
             uniforms,
             uniforms_for: None,
@@ -480,6 +708,7 @@ impl ImageRenderer {
             #[cfg(test)]
             created: 0,
             resident: HashMap::new(),
+            framed: HashMap::new(),
             draws: Vec::new(),
             frame: 0,
             budget: GPU_BUDGET,
@@ -508,6 +737,7 @@ impl ImageRenderer {
     fn clear(&mut self) {
         self.tiles.clear();
         self.resident.clear();
+        self.framed.clear();
         self.draws.clear();
         self.image = None;
         self.pending = false;
@@ -582,6 +812,7 @@ impl ImageRenderer {
             display,
             lut,
             correction,
+            framing,
         } = frame;
         self.frame += 1;
         // Replacing a shown image: a clip's next frame, a new develop or a
@@ -603,6 +834,8 @@ impl ImageRenderer {
         }
         self.resident
             .retain(|id, _| *id == image_id || Some(*id) == comparison_image);
+        self.framed
+            .retain(|k, _| k.image_id == image_id || Some(k.image_id) == comparison_image);
         // Progressive loading is useful for panning and a first preview, but
         // revealing a replacement tile by tile flashes coarse blocks over the
         // image, so a replacement uploads every visible tile at once.
@@ -651,6 +884,12 @@ impl ImageRenderer {
                 }),
             );
             self.uniforms_for = Some((display, lut_id, correction));
+        }
+        if let Some(framed) = framing
+            && !framed.plan.is_crop_only()
+        {
+            self.prepare_framed(device, queue, screen, view, image_id, quads, framed);
+            return;
         }
         if view.gpu.is_some() {
             self.prepare_resident(device, queue, screen, view, image_id, quads);
@@ -723,6 +962,244 @@ impl ImageRenderer {
         }
         self.write_vertices(device, queue, &vertices);
         self.evict(top);
+    }
+    /// Resample `framed.plan.crop` of `view` to `framed.plan.size` on the GPU
+    /// (building a box pyramid) and record draws from that cached pyramid.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_framed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen: [u32; 2],
+        view: &ViewImage,
+        image_id: ImageId,
+        quads: &[Quad],
+        framed: FramedView,
+    ) {
+        self.pending = false;
+        self.draws.clear();
+        let key = FramedKey::of(image_id, framed);
+        if !self.framed.contains_key(&key) {
+            // Keep only the current framing for this image so dragging sliders
+            // does not accumulate textures.
+            self.framed.retain(|k, _| k.image_id != image_id);
+            let Some(groups) = self.build_framed(device, queue, view, framed) else {
+                return;
+            };
+            self.framed.insert(key, groups);
+        }
+        let ndc = |x: f32, y: f32| {
+            [
+                x / screen[0] as f32 * 2. - 1.,
+                1. - y / screen[1] as f32 * 2.,
+            ]
+        };
+        let mut vertices = Vec::with_capacity(quads.len() * 6);
+        for quad in quads {
+            let nearest = u32::from(self.nearest_level0(quad));
+            let [sx0, sy0, sx1, sy1] = quad.source;
+            let [x0, y0, x1, y1] = quad.screen;
+            let corners = [
+                (ndc(x0, y0), [sx0, sy0]),
+                (ndc(x1, y0), [sx1, sy0]),
+                (ndc(x0, y1), [sx0, sy1]),
+                (ndc(x1, y1), [sx1, sy1]),
+            ];
+            for i in [0, 1, 2, 2, 1, 3] {
+                vertices.push(Vertex {
+                    ndc: corners[i].0,
+                    texel: corners[i].1,
+                    nearest,
+                });
+            }
+            self.draws.push((Source::Framed(key, quad.level), 6));
+        }
+        self.write_vertices(device, queue, &vertices);
+    }
+    fn build_framed(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &ViewImage,
+        framed: FramedView,
+    ) -> Option<Vec<wgpu::BindGroup>> {
+        let crop = framed.plan.crop;
+        let out = framed.plan.size;
+        let max_dim = device.limits().max_texture_dimension_2d as usize;
+        if out.width == 0
+            || out.height == 0
+            || out.width > max_dim
+            || out.height > max_dim
+            || crop.width == 0
+            || crop.height == 0
+        {
+            return None;
+        }
+        // Source level-0 texture view and origin of `crop` inside it.
+        let (_uploaded_src, src_view, src_x0, src_y0) = if view.gpu.is_some() {
+            #[cfg(feature = "vulkan")]
+            {
+                let resident = view
+                    .gpu
+                    .as_ref()?
+                    .image
+                    .downcast_ref::<vkraw_app::backend::ResidentImage>()?;
+                let [ox, oy] = view.gpu_origin();
+                (
+                    None,
+                    resident.levels[0].create_view(&Default::default()),
+                    (ox + crop.x) as u32,
+                    (oy + crop.y) as u32,
+                )
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                return None;
+            }
+        } else {
+            if crop.width > max_dim || crop.height > max_dim {
+                return None;
+            }
+            let level0 = &view.levels[0];
+            const ONE: u16 = half::f16::ONE.to_bits();
+            let half = |v: f32| half::f16::from_f32(v.clamp(-65504., 65504.)).to_bits();
+            let mut texels = Vec::with_capacity(crop.width * crop.height * 4);
+            for y in crop.y..crop.y + crop.height {
+                for x in crop.x..crop.x + crop.width {
+                    let v = level0.get(x, y);
+                    if v.iter().all(|c| c.is_finite()) {
+                        texels.extend_from_slice(&[half(v[0]), half(v[1]), half(v[2]), ONE]);
+                    } else {
+                        texels.extend_from_slice(&[0; 4]);
+                    }
+                }
+            }
+            let texture = device.create_texture_with_data(
+                queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("vkraw viewer resample source"),
+                    size: wgpu::Extent3d {
+                        width: crop.width as u32,
+                        height: crop.height as u32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                bytemuck::cast_slice(&texels),
+            );
+            let tex_view = texture.create_view(&Default::default());
+            (Some(texture), tex_view, 0, 0)
+        };
+        let make_storage = |label: &str, width: usize, height: usize| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: width as u32,
+                    height: height as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let filter_id = match framed.filter {
+            vkraw_core::framing::Filter::Lanczos2 => 0,
+            vkraw_core::framing::Filter::BlackmanHarris => 1,
+        };
+        let wide = make_storage("vkraw viewer resample wide", out.width, crop.height);
+        let wide_view = wide.create_view(&Default::default());
+        let sizes = pyramid_sizes(out.width, out.height);
+        let textures: Vec<_> = sizes
+            .iter()
+            .map(|&(w, h)| make_storage("vkraw viewer framed level", w, h))
+            .collect();
+        let views: Vec<_> = textures
+            .iter()
+            .map(|t| t.create_view(&Default::default()))
+            .collect();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vkraw viewer resample"),
+        });
+        self.resampler.dispatch(
+            device,
+            &mut encoder,
+            &self.resampler.x,
+            ResampleParams {
+                src_x0,
+                src_y0,
+                src_w: crop.width as u32,
+                src_h: crop.height as u32,
+                dst_w: out.width as u32,
+                dst_h: crop.height as u32,
+                filter: filter_id,
+                _pad: 0,
+            },
+            &src_view,
+            &wide_view,
+        );
+        self.resampler.dispatch(
+            device,
+            &mut encoder,
+            &self.resampler.y,
+            ResampleParams {
+                src_x0: 0,
+                src_y0: 0,
+                src_w: out.width as u32,
+                src_h: crop.height as u32,
+                dst_w: out.width as u32,
+                dst_h: out.height as u32,
+                filter: filter_id,
+                _pad: 0,
+            },
+            &wide_view,
+            &views[0],
+        );
+        for level in 1..views.len() {
+            let (sw, sh) = sizes[level - 1];
+            let (dw, dh) = sizes[level];
+            self.resampler.dispatch(
+                device,
+                &mut encoder,
+                &self.resampler.downsample,
+                ResampleParams {
+                    src_x0: 0,
+                    src_y0: 0,
+                    src_w: sw as u32,
+                    src_h: sh as u32,
+                    dst_w: dw as u32,
+                    dst_h: dh as u32,
+                    filter: 0,
+                    _pad: 0,
+                },
+                &views[level - 1],
+                &views[level],
+            );
+        }
+        queue.submit([encoder.finish()]);
+        let groups = views
+            .iter()
+            .map(|v| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("vkraw viewer framed level"),
+                    layout: &self.tile_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(v),
+                    }],
+                })
+            })
+            .collect();
+        Some(groups)
     }
     /// Record the draws of `view`, kept on the GPU, from its own levels:
     /// every visible quad at once, with nothing to upload.
@@ -857,7 +1334,10 @@ impl ImageRenderer {
         // Level 0 is drawn only from 100% up, where nearest is the default.
         let screen_width = quad.screen[2] - quad.screen[0];
         let source_width = quad.source[2] - quad.source[0];
-        quad.level == 0 && screen_width >= source_width * 0.999
+        let screen_height = quad.screen[3] - quad.screen[1];
+        let source_height = quad.source[3] - quad.source[1];
+        quad.level == 0
+            && (screen_width >= source_width * 0.999 || screen_height >= source_height * 0.999)
     }
     pub fn paint(&self, pass: &mut wgpu::RenderPass<'_>, screen: [u32; 2]) {
         let Some(vertices) = &self.vertices else {
@@ -876,6 +1356,7 @@ impl ImageRenderer {
             let group = match source {
                 Source::Tile(key) => self.tiles.get(key).map(|tile| &tile.bind_group),
                 Source::Level(id, level) => self.resident.get(id).and_then(|g| g.get(*level)),
+                Source::Framed(key, level) => self.framed.get(key).and_then(|g| g.get(*level)),
             };
             if let Some(group) = group {
                 pass.set_bind_group(1, group, &[]);
@@ -894,6 +1375,7 @@ pub struct ImageCallback {
     pub display: Display,
     pub lut: Option<std::sync::Arc<ViewerLut>>,
     pub correction: Option<Correction>,
+    pub framing: Option<FramedView>,
 }
 impl egui_wgpu::CallbackTrait for ImageCallback {
     fn prepare(
@@ -917,6 +1399,7 @@ impl egui_wgpu::CallbackTrait for ImageCallback {
                     display: self.display,
                     lut: self.lut.as_deref(),
                     correction: self.correction,
+                    framing: self.framing,
                 },
             );
         }
@@ -1085,6 +1568,7 @@ mod tests {
                 display,
                 lut,
                 correction: None,
+                framing: None,
             },
         );
         read_prepared(device, queue, format, &renderer, size)
@@ -1125,6 +1609,7 @@ mod tests {
                     display,
                     lut: None,
                     correction,
+                    framing: None,
                 },
             );
             read_prepared(&device, &queue, format, &renderer, size)[0]
@@ -1270,6 +1755,7 @@ mod tests {
                     display,
                     lut: None,
                     correction: None,
+                    framing: None,
                 },
             );
         };
@@ -1336,6 +1822,7 @@ mod tests {
                 display,
                 lut: None,
                 correction: None,
+                framing: None,
             },
         );
         assert!(renderer.pending);
@@ -1384,6 +1871,7 @@ mod tests {
                     },
                     lut: None,
                     correction: None,
+                    framing: None,
                 },
             );
             (
@@ -1779,5 +2267,348 @@ mod tests {
         let marker = (2 * w as usize + 3) * 4;
         assert_eq!(texels[marker + 3], 0., "alpha marks NaN");
         assert_eq!(texels[marker + 4], 65504., "beyond half range clamps");
+    }
+    fn rgb_view(
+        width: usize,
+        height: usize,
+        crop: Rect,
+        sample: impl Fn(usize, usize) -> [f32; 3] + Sync,
+    ) -> (DevelopedPixels, ViewImage) {
+        let size = Size::new(width, height).unwrap();
+        let r = Plane::from_fn(size, |x, y| sample(x, y)[0]);
+        let g = Plane::from_fn(size, |x, y| sample(x, y)[1]);
+        let b = Plane::from_fn(size, |x, y| sample(x, y)[2]);
+        let rgb = RgbImage::from_planes([r, g, b]).unwrap();
+        let v = ViewImage::from_developed(DevelopedFrame {
+            pixels: DevelopedPixels::Rgb(rgb.clone()),
+            crop,
+            applied_orientation: Orientation(1),
+            pixel_aspect: None,
+            metadata: Metadata::new(),
+            output_gamut: None,
+            demosaic_time: Default::default(),
+            color_time: Default::default(),
+            highlight_time: None,
+            warnings: Vec::new(),
+            trace: Default::default(),
+        })
+        .unwrap();
+        (DevelopedPixels::Rgb(rgb), v)
+    }
+    #[test]
+    fn hard_crop_renders_only_the_cropped_region_on_black() {
+        let Some((device, queue, _)) = device() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let sample = |x: usize, y: usize| {
+            [
+                0.2 + 0.7 * (x as f32 / 63.),
+                0.2 + 0.7 * (y as f32 / 47.),
+                0.35 + 0.5 * (((x + y) % 13) as f32 / 12.),
+            ]
+        };
+        let size = Size::new(64, 48).unwrap();
+        let (_, v) = rgb_view(64, 48, Rect::full(size), sample);
+        let crop = Rect {
+            x: 12,
+            y: 8,
+            width: 32,
+            height: 24,
+        };
+        let plan = vkraw_core::framing::Plan {
+            crop,
+            size: Size::new(32, 24).unwrap(),
+            pixel_aspect: 1.,
+        };
+        let framing = FramedView {
+            plan,
+            filter: vkraw_core::framing::Filter::Lanczos2,
+        };
+        let placement = Placement {
+            origin: [16., 12.],
+            zoom: 1.,
+            aspect: 1.,
+        };
+        let display = Display {
+            gamma: 1.,
+            tonescale: false,
+            ..Default::default()
+        };
+        let quads = layout_cropped(&v, placement, [0., 0., 64., 48.], crop);
+        let mut renderer = ImageRenderer::new(&device, format);
+        renderer.prepare(
+            &device,
+            &queue,
+            Frame {
+                screen: [64, 48],
+                view: &v,
+                image_id: (1, 0),
+                comparison_image: None,
+                quads: &quads,
+                display,
+                lut: None,
+                correction: None,
+                framing: Some(framing),
+            },
+        );
+        let pixels = read_prepared(&device, &queue, format, &renderer, [64, 48]);
+        for y in 0..48usize {
+            for x in 0..64usize {
+                let got = pixels[y * 64 + x];
+                if (16..48).contains(&x) && (12..36).contains(&y) {
+                    let sx = crop.x + (x - 16);
+                    let sy = crop.y + (y - 12);
+                    let exp = sample(sx, sy);
+                    for c in 0..3 {
+                        let target = (exp[c].clamp(0., 1.) * 255.).round() as i32;
+                        assert!(
+                            (i32::from(got[c]) - target).abs() <= 1,
+                            "inside ({x},{y}) c={c}: got {got:?}, expected {target}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        got,
+                        [0, 0, 0, 255],
+                        "outside crop at ({x},{y}) must be hard black with no outline"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn framed_resample_matches_cpu_plan_and_magnifies_as_output_pixels() {
+        let Some((device, queue, _)) = device() else {
+            return;
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let sample = |x: usize, y: usize| {
+            let fx = x as f32;
+            let fy = y as f32;
+            [
+                0.5 + 0.35 * (fx * 0.41).sin() * (fy * 0.29).cos(),
+                0.45 + 0.4 * ((fx * 0.23 + fy * 0.37).sin()),
+                0.2 + 0.6 * ((x * 5 + y * 9) % 19) as f32 / 18.,
+            ]
+        };
+        let full = Size::new(64, 48).unwrap();
+        let (pixels_rgb, v) = rgb_view(64, 48, Rect::full(full), sample);
+        let display = Display {
+            gamma: 1.,
+            tonescale: false,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                "downscale",
+                Rect {
+                    x: 8,
+                    y: 6,
+                    width: 48,
+                    height: 36,
+                },
+                Size::new(24, 18).unwrap(),
+            ),
+            (
+                "upscale",
+                Rect {
+                    x: 10,
+                    y: 8,
+                    width: 20,
+                    height: 16,
+                },
+                Size::new(40, 32).unwrap(),
+            ),
+        ];
+        for filter in [
+            vkraw_core::framing::Filter::Lanczos2,
+            vkraw_core::framing::Filter::BlackmanHarris,
+        ] {
+            for (name, crop, out_size) in cases {
+                let plan = vkraw_core::framing::Plan {
+                    crop,
+                    size: out_size,
+                    pixel_aspect: 1.,
+                };
+                let expected = plan.resample(&pixels_rgb, filter, None).unwrap();
+                let screen = [out_size.width as u32, out_size.height as u32];
+                let placement = Placement {
+                    origin: [0., 0.],
+                    zoom: 1.,
+                    aspect: 1.,
+                };
+                let quads = layout_size(
+                    out_size.width,
+                    out_size.height,
+                    placement,
+                    [0., 0., screen[0] as f32, screen[1] as f32],
+                );
+                let mut renderer = ImageRenderer::new(&device, format);
+                renderer.prepare(
+                    &device,
+                    &queue,
+                    Frame {
+                        screen,
+                        view: &v,
+                        image_id: (1, 0),
+                        comparison_image: None,
+                        quads: &quads,
+                        display,
+                        lut: None,
+                        correction: None,
+                        framing: Some(FramedView { plan, filter }),
+                    },
+                );
+                let got = read_prepared(&device, &queue, format, &renderer, screen);
+                for y in 0..out_size.height {
+                    for x in 0..out_size.width {
+                        let idx = y * out_size.width + x;
+                        let px = got[idx];
+                        for c in 0..3 {
+                            let target = (expected[c][idx].clamp(0., 1.) * 255.).round() as i32;
+                            assert!(
+                                (i32::from(px[c]) - target).abs() <= 2,
+                                "{filter:?} {name} ({x},{y}) c={c}: got {px:?} expected {target}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Magnifying past 100% shows the crisp resampled output pixels
+        // (4x4 uniform blocks for a 4x zoom of an 8x6 output).
+        let plan = vkraw_core::framing::Plan {
+            crop: Rect {
+                x: 8,
+                y: 6,
+                width: 48,
+                height: 36,
+            },
+            size: Size::new(8, 6).unwrap(),
+            pixel_aspect: 1.,
+        };
+        let filter = vkraw_core::framing::Filter::Lanczos2;
+        let expected = plan.resample(&pixels_rgb, filter, None).unwrap();
+        let placement = Placement {
+            origin: [0., 0.],
+            zoom: 4.,
+            aspect: 1.,
+        };
+        let screen = [32u32, 24u32];
+        let quads = layout_size(8, 6, placement, [0., 0., 32., 24.]);
+        let mut renderer = ImageRenderer::new(&device, format);
+        renderer.prepare(
+            &device,
+            &queue,
+            Frame {
+                screen,
+                view: &v,
+                image_id: (1, 0),
+                comparison_image: None,
+                quads: &quads,
+                display,
+                lut: None,
+                correction: None,
+                framing: Some(FramedView { plan, filter }),
+            },
+        );
+        let got = read_prepared(&device, &queue, format, &renderer, screen);
+        for oy in 0..6usize {
+            for ox in 0..8usize {
+                let idx = oy * 8 + ox;
+                let top_left = got[(oy * 4) * 32 + (ox * 4)];
+                for c in 0..3 {
+                    let target = (expected[c][idx].clamp(0., 1.) * 255.).round() as i32;
+                    assert!(
+                        (i32::from(top_left[c]) - target).abs() <= 2,
+                        "4x block ({ox},{oy}) c={c}: got {top_left:?} expected {target}"
+                    );
+                }
+                for dy in 0..4usize {
+                    for dx in 0..4usize {
+                        assert_eq!(
+                            got[(oy * 4 + dy) * 32 + (ox * 4 + dx)],
+                            top_left,
+                            "4x magnified output pixel ({ox},{oy}) should stay crisp"
+                        );
+                    }
+                }
+            }
+        }
+        // Resident GPU frames with an initial crop offset also resample
+        // identically to the CPU plan.
+        #[cfg(feature = "vulkan")]
+        {
+            let dev_crop = Rect {
+                x: 6,
+                y: 4,
+                width: 52,
+                height: 40,
+            };
+            let (_, mut kept) = rgb_view(64, 48, dev_crop, sample);
+            for level in &mut kept.levels {
+                level.rgb = Vec::new();
+            }
+            kept.gpu = Some(resident(&device, &queue, &v));
+            let plan = vkraw_core::framing::Plan {
+                crop: Rect {
+                    x: 4,
+                    y: 4,
+                    width: 40,
+                    height: 30,
+                },
+                size: Size::new(20, 15).unwrap(),
+                pixel_aspect: 1.,
+            };
+            let cpu_plan = vkraw_core::framing::Plan {
+                crop: Rect {
+                    x: dev_crop.x + plan.crop.x,
+                    y: dev_crop.y + plan.crop.y,
+                    width: plan.crop.width,
+                    height: plan.crop.height,
+                },
+                size: plan.size,
+                pixel_aspect: 1.,
+            };
+            let expected = cpu_plan.resample(&pixels_rgb, filter, None).unwrap();
+            let screen = [20u32, 15u32];
+            let placement = Placement {
+                origin: [0., 0.],
+                zoom: 1.,
+                aspect: 1.,
+            };
+            let quads = layout_size(20, 15, placement, [0., 0., 20., 15.]);
+            let mut renderer = ImageRenderer::new(&device, format);
+            renderer.prepare(
+                &device,
+                &queue,
+                Frame {
+                    screen,
+                    view: &kept,
+                    image_id: (2, 0),
+                    comparison_image: None,
+                    quads: &quads,
+                    display,
+                    lut: None,
+                    correction: None,
+                    framing: Some(FramedView { plan, filter }),
+                },
+            );
+            let got = read_prepared(&device, &queue, format, &renderer, screen);
+            for y in 0..15usize {
+                for x in 0..20usize {
+                    let idx = y * 20 + x;
+                    let px = got[idx];
+                    for c in 0..3 {
+                        let target = (expected[c][idx].clamp(0., 1.) * 255.).round() as i32;
+                        assert!(
+                            (i32::from(px[c]) - target).abs() <= 2,
+                            "resident resample ({x},{y}) c={c}: got {px:?} expected {target}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

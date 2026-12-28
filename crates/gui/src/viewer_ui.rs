@@ -1,6 +1,8 @@
 //! The single viewer: docked in the main window, or floating with the
 //! settings as a child viewport with a stable id.
-use crate::render::{ImageCallback, ImageRenderer, Placement, layout};
+use crate::render::{
+    FramedView, ImageCallback, ImageRenderer, Placement, layout, layout_cropped, layout_size,
+};
 use eframe::egui::{self, Color32, RichText, Sense, Ui, ViewportBuilder, ViewportId, pos2, vec2};
 use std::{path::PathBuf, sync::Arc};
 use vkraw_app::{
@@ -941,7 +943,6 @@ I and O mark the in and out points at the frame shown; Ctrl+click left of the pl
         paint_readout(ui, track, x, text, drag_id);
     }
 }
-/// The frame a dragged marker is on, in a tag above the time bar.
 /// `framing` of the whole developed image, or None when it frames nothing.
 fn output_plan(
     framing: OutputFraming,
@@ -952,42 +953,6 @@ fn output_plan(
     vkraw_core::framing::plan(&framing, vkraw_core::image::Rect::full(size), aspect)
         .ok()
         .flatten()
-}
-/// Darken the image outside the output `crop` and outline it.
-fn paint_crop(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    placement: Placement,
-    crop: vkraw_core::image::Rect,
-    ppp: f32,
-) {
-    let point = |x: usize, y: usize| {
-        let [px, py] = placement.screen_point([x as f32, y as f32]);
-        pos2(px / ppp, py / ppp)
-    };
-    let inner = egui::Rect::from_min_max(
-        point(crop.x, crop.y),
-        point(crop.x + crop.width, crop.y + crop.height),
-    );
-    let shade = Color32::from_black_alpha(150);
-    let painter = painter.with_clip_rect(rect);
-    let outside = rect.expand(1.);
-    for band in [
-        egui::Rect::from_x_y_ranges(outside.x_range(), outside.top()..=inner.top()),
-        egui::Rect::from_x_y_ranges(outside.x_range(), inner.bottom()..=outside.bottom()),
-        egui::Rect::from_x_y_ranges(outside.left()..=inner.left(), inner.y_range()),
-        egui::Rect::from_x_y_ranges(inner.right()..=outside.right(), inner.y_range()),
-    ] {
-        if band.is_positive() {
-            painter.rect_filled(band, 0., shade);
-        }
-    }
-    painter.rect_stroke(
-        inner,
-        0.,
-        egui::Stroke::new(1_f32, Color32::from_white_alpha(160)),
-        egui::StrokeKind::Middle,
-    );
 }
 fn paint_readout(ui: &Ui, track: egui::Rect, x: f32, text: String, id: egui::Id) {
     let painter = ui
@@ -1888,12 +1853,28 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
     let view = &image.view;
-    let (w, h) = (view.width as f32, view.height as f32);
+    let source_aspect = view.pixel_aspect(s.pixel_aspect);
+    let framed = view
+        .mosaic
+        .is_none()
+        .then(|| output_plan(s.output_framing, view, source_aspect))
+        .flatten()
+        .map(|plan| FramedView {
+            plan,
+            filter: s.output_framing.filter,
+        });
+    let (w, h, aspect) = match framed {
+        Some(f) => (
+            f.plan.size.width as f32,
+            f.plan.size.height as f32,
+            f.plan.pixel_aspect as f32,
+        ),
+        None => (view.width as f32, view.height as f32, source_aspect as f32),
+    };
     s.rescale_view([w, h]);
     // Stored pixels are shown `aspect` times as wide as they are tall:
     // `zoom` is framebuffer pixels per stored pixel down, `zoom * aspect`
     // across, and `center` stays in stored pixels.
-    let aspect = view.pixel_aspect(s.pixel_aspect) as f32;
     let shown_w = w * aspect;
     let px = |p: egui::Pos2| [p.x * ppp, p.y * ppp];
     let [left, top] = px(rect.min);
@@ -2052,7 +2033,16 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
         aspect,
     };
     s.last_layout = Some(([left, top, right, bottom], placement));
-    let quads = layout(view, placement, [left, top, right, bottom]);
+    let quads = match framed {
+        Some(f) if !f.plan.is_crop_only() => layout_size(
+            f.plan.size.width,
+            f.plan.size.height,
+            placement,
+            [left, top, right, bottom],
+        ),
+        Some(f) => layout_cropped(view, placement, [left, top, right, bottom], f.plan.crop),
+        None => layout(view, placement, [left, top, right, bottom]),
+    };
     let applied_lut = s.applied_lut().cloned();
     let shader_correction = if applied_lut.is_some() {
         match s.lut_gamut {
@@ -2074,13 +2064,9 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
             display: s.state.display,
             lut: applied_lut,
             correction: shader_correction,
+            framing: framed,
         },
     ));
-    if let Some(plan) = output_plan(s.output_framing, view, f64::from(aspect))
-        && s.output_framing.crop_aspect.is_some()
-    {
-        paint_crop(&painter, rect, placement, plan.crop, ppp);
-    }
     if let Some(render) = &s.render_state
         && render
             .renderer
@@ -2148,22 +2134,41 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     // the host, or one texel read back from a frame kept on the GPU.
     if let Some(pointer) = response.hover_pos() {
         let p = px(pointer);
-        // Back to stored pixels, which the inspector reports.
+        // Back to stored pixels (or framed output pixels), which the inspector reports.
         let [fx, fy] = placement.image_point(p);
-        let (x, y) = (fx as usize, fy as usize);
-        let inspection = if fx < 0. || fy < 0. {
+        let inspection = if fx < 0. || fy < 0. || fx >= w || fy >= h {
             None
-        } else if let Some(texel) = view.gpu_texel(x, y) {
-            let rgb = s
-                .render_state
-                .as_ref()
-                .and_then(|render| s.probe.sample(render, image.id(), view, texel));
-            if rgb.is_none() {
-                ctx.request_repaint();
-            }
-            rgb.and_then(|rgb| view.inspect_with(x, y, |_, _| rgb))
         } else {
-            view.inspect(x, y)
+            let (ox, oy) = (fx as usize, fy as usize);
+            let (vx, vy) = match framed {
+                Some(f) if f.plan.is_crop_only() => (f.plan.crop.x + ox, f.plan.crop.y + oy),
+                Some(f) => {
+                    let cx = (((fx.floor() + 0.5) * f.plan.crop.width as f32 / w).floor() as usize)
+                        .min(f.plan.crop.width - 1);
+                    let cy = (((fy.floor() + 0.5) * f.plan.crop.height as f32 / h).floor()
+                        as usize)
+                        .min(f.plan.crop.height - 1);
+                    (f.plan.crop.x + cx, f.plan.crop.y + cy)
+                }
+                None => (ox, oy),
+            };
+            let inspected = if let Some(texel) = view.gpu_texel(vx, vy) {
+                let rgb = s
+                    .render_state
+                    .as_ref()
+                    .and_then(|render| s.probe.sample(render, image.id(), view, texel));
+                if rgb.is_none() {
+                    ctx.request_repaint();
+                }
+                rgb.and_then(|rgb| view.inspect_with(vx, vy, |_, _| rgb))
+            } else {
+                view.inspect(vx, vy)
+            };
+            inspected.map(|mut i| {
+                i.x = ox;
+                i.y = oy;
+                i
+            })
         };
         if let Some(i) = inspection {
             let rgb = correction.map_or(i.rgb, |c| c.apply(i.rgb));

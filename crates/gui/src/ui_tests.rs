@@ -3647,3 +3647,166 @@ fn queue_arrow_keys_expand_and_collapse_first_level_and_recursively() {
         assert!(!h.state().queue_view.expanded.contains(key), "{key:?}");
     }
 }
+
+/// Dependent sub-parameters hide when inactive, Crop to aspect is a checkbox,
+/// and ProRes Profile sits directly underneath File format.
+#[test]
+fn hidden_sub_parameters_crop_checkbox_and_prores_profile_order() {
+    use vkraw_app::settings::{CropAspectMode, Format, GamutMode, ResizeMode, WhiteBalanceMode};
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.step();
+
+    let visible =
+        |h: &Harness<'static, VKrawApp>, label: &str| h.query_all_by_label(label).count() > 0;
+
+    // Dependent sub-parameters under White Balance are hidden under As shot
+    // and appear when their mode is active.
+    assert!(!visible(&h, "Temperature"));
+    assert!(!visible(&h, "Tint"));
+    assert!(!visible(&h, "Gains (R G B)"));
+    h.state_mut().settings.white_balance.mode = WhiteBalanceMode::Kelvin;
+    h.step();
+    assert!(visible(&h, "Temperature"));
+    assert!(visible(&h, "Tint"));
+    assert!(!visible(&h, "Gains (R G B)"));
+    h.state_mut().settings.white_balance.mode = WhiteBalanceMode::Gains;
+    h.step();
+    assert!(visible(&h, "Gains (R G B)"));
+    assert!(!visible(&h, "Temperature"));
+
+    // Open Crop and size in Output Settings.
+    h.get_by_label("Crop and size").click_accesskit();
+    h.step();
+
+    // Crop to aspect is a checkbox; Aspect ratio is hidden until checked.
+    let crop_cb = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Crop to aspect");
+    assert!(!visible(&h, "Aspect ratio"));
+    assert!(!visible(&h, "Scale"));
+    assert!(!visible(&h, "Long edge"));
+    assert!(!visible(&h, "Filter"));
+    crop_cb.click_accesskit();
+    h.step();
+    h.step();
+    assert_eq!(
+        h.state().settings.framing.crop_aspect,
+        CropAspectMode::Custom
+    );
+    assert!(visible(&h, "Aspect ratio"));
+
+    // Resize sub-parameters appear only for the active resize mode.
+    h.state_mut().settings.framing.resize = ResizeMode::Scale;
+    h.step();
+    assert!(visible(&h, "Scale"));
+    assert!(visible(&h, "Filter"));
+    assert!(!visible(&h, "Long edge"));
+    h.state_mut().settings.framing.resize = ResizeMode::LongEdge;
+    h.step();
+    assert!(visible(&h, "Long edge"));
+    assert!(visible(&h, "Filter"));
+    assert!(!visible(&h, "Scale"));
+
+    // Gamut custom primaries/matrix stay hidden under built-in EXR gamut.
+    assert!(!visible(&h, "Primaries"));
+    assert!(!visible(&h, "RGB-to-XYZ matrix"));
+    h.state_mut().settings.gamut.mode = GamutMode::Primaries;
+    h.step();
+    assert!(visible(&h, "Primaries"));
+    assert!(!visible(&h, "RGB-to-XYZ matrix"));
+
+    // ProRes places Profile directly under File format (above Colorspace),
+    // and hides LUT output until Apply LUT is enabled with a LUT.
+    h.state_mut().settings.format = Format::ProRes;
+    h.step();
+    let format_rect = h.get_by_label("File format").rect();
+    let profile_rect = h.get_by_label("Profile").rect();
+    let colorspace_rect = h.get_by_label("Colorspace").rect();
+    assert!(
+        profile_rect.top() > format_rect.top() && profile_rect.top() < colorspace_rect.top(),
+        "Profile ({profile_rect:?}) should sit between File format ({format_rect:?}) and Colorspace ({colorspace_rect:?})"
+    );
+    assert!(!visible(&h, "LUT output"));
+    let lut_path = d.path().join("id.cube");
+    std::fs::write(
+        &lut_path,
+        "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+    )
+    .unwrap();
+    h.state_mut().settings.display.lut = Some(lut_path);
+    h.state_mut().settings.display.apply_lut = true;
+    h.step();
+    assert!(visible(&h, "LUT output"));
+}
+
+/// Enabling crop and resize in Crop and size immediately frames the viewer
+/// around the output dimensions and pixel aspect without re-developing.
+#[test]
+fn the_viewer_frames_crop_and_resize_live() {
+    use vkraw_app::settings::{CropAspectMode, ResizeMode};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("shoot");
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("squeezed.dng");
+    std::fs::write(
+        &file,
+        dng::fixture_with_default_scale(200, 150, 1, [(2, 1), (1, 1)]),
+    )
+    .unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().pending_view = Some(file.canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    for _ in 0..3 {
+        h.step();
+    }
+    let revision = viewer(h.state()).state.image().unwrap().revision;
+    let layout = |h: &Harness<'static, VKrawApp>| viewer(h.state()).last_layout.unwrap();
+
+    // Unframed Fit frames 200x150 @ PAR 2.0 (displayed 400x150).
+    let (area, unframed) = layout(&h);
+    let room = [area[2] - area[0], area[3] - area[1]];
+    assert_eq!(unframed.aspect, 2.);
+
+    // Crop to 2:1 and resize long edge to 100 -> 100x100 @ PAR 2.0 (displayed 200x100).
+    {
+        let framing = &mut h.state_mut().settings.framing;
+        framing.crop_aspect = CropAspectMode::Custom;
+        framing.crop_aspect_ratio = 2.;
+        framing.resize = ResizeMode::LongEdge;
+        framing.resize_long_edge = 100;
+    }
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(
+        viewer(h.state()).state.image().unwrap().revision,
+        revision,
+        "framing updates live without re-developing"
+    );
+    let (_, cropped) = layout(&h);
+    assert_eq!(cropped.aspect, 2.);
+    let shown = [100. * cropped.zoom * 2., 100. * cropped.zoom];
+    assert!(
+        (shown[0] - room[0]).abs() <= 1. || (shown[1] - room[1]).abs() <= 1.,
+        "Fit should frame the 100x100 @ PAR 2.0 output: {shown:?} in {room:?}"
+    );
+
+    // Enable square pixels -> 100x50 @ PAR 1.0 (viewer aspect drops to 1.0).
+    h.state_mut().settings.framing.square_pixels = true;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    let (_, squared) = layout(&h);
+    assert_eq!(squared.aspect, 1.);
+    let shown = [100. * squared.zoom, 50. * squared.zoom];
+    assert!(
+        (shown[0] - room[0]).abs() <= 1. || (shown[1] - room[1]).abs() <= 1.,
+        "Fit should frame the 100x50 @ PAR 1.0 output: {shown:?} in {room:?}"
+    );
+}
