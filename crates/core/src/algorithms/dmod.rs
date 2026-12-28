@@ -7,17 +7,22 @@
 //!
 //! Along any row or column of a Bayer mosaic the colours alternate, so the
 //! colour difference C − G between the line's chroma colour and green rides on
-//! the Nyquist carrier (−1)^x. Demodulating it (multiply by the carrier,
-//! low-pass with a 7-tap binomial whose even and odd taps each sum to one)
-//! gives ΔH and ΔV, the colour difference at every pixel along rows and down
-//! columns. At each red/blue photosite, four one-sided triangular means of Δ
-//! over five pixels (N, S, W, E) are green candidates C − Δ, weighted by the
-//! inverse square of their roughness (the sum of |first differences| over the
-//! run). Four diagonal candidates, green alone interpolated along the diagonal
-//! of greens beside the site, follow lines near 45°, held back on dense
-//! texture by a prior from the relative pixel-scale contrast around the pixel,
-//! relaxed on edges and lines by the fine ratio. Red and blue are green plus the colour difference interpolated
-//! linearly on its own lattice, so all of their high frequencies are green's.
+//! the Nyquist carrier (−1)^x. Low-passing with a 7-tap binomial whose even and
+//! odd taps each sum to one yields matched-bandwidth (C_lp, G_lp) along rows
+//! and down columns. A 9x9 sublattice-matched colour-ratio slope from
+//! φ(u) = u / √(u² + TOE²) + TOE_REG scales the high-frequency difference in
+//! the log transfer's linear toe (and in dark minor channels) while returning
+//! to 1 above the knee; horizontal passes pair R with Gb and B with Gr (same
+//! columns) and vertical passes pair R with Gr and B with Gb (same rows), so
+//! 1-D Nyquist gratings stay alias-free. At each red/blue photosite, four
+//! one-sided triangular runs over five pixels (N, S, W, E) form green
+//! candidates weighted by the inverse square of their roughness. Four diagonal
+//! candidates, green alone interpolated along the diagonal of greens beside the
+//! site, follow lines near 45°, held back on dense texture by a prior from the
+//! relative pixel-scale contrast around the pixel, relaxed on edges and lines
+//! by the fine ratio. Red and blue are completed from immediate own-colour
+//! neighbours with the same sublattice slopes, so all of their high frequencies
+//! are green's.
 //!
 //! Three passes, identical on CPU and GPU: texture row sums (diag only), green
 //! at the chroma sites, chroma. ΔH and ΔV are recomputed where they are needed
@@ -54,18 +59,16 @@ static SETTINGS: [Setting; 1] = [Setting {
     slider: None,
 }];
 
-/// Demodulation low-pass [1 6 15 20 15 6 1]/32 with alternating signs: the
-/// carrier (+1 at chroma sites, −1 at greens) folded into the taps, so the
-/// filter runs on the mosaic itself. At a chroma site the demodulated value
-/// `o` pixels away carries the carrier sign (−1)^o.
-const DEMOD: [f32; 7] = [
-    -1. / 32.,
+/// Demodulation low-pass [1 6 15 20 15 6 1]/32: even taps sum to 1 and odd taps
+/// sum to 1, giving matched-bandwidth (C_lp, G_lp) along rows and columns.
+const G7: [f32; 7] = [
+    1. / 32.,
     6. / 32.,
-    -15. / 32.,
+    15. / 32.,
     20. / 32.,
-    -15. / 32.,
+    15. / 32.,
     6. / 32.,
-    -1. / 32.,
+    1. / 32.,
 ];
 /// One-sided triangular mean over SPAN + 1 = 5 pixels, from the pixel outwards.
 pub(super) const TRI: [f32; 5] = [5. / 15., 4. / 15., 3. / 15., 2. / 15., 1. / 15.];
@@ -84,7 +87,7 @@ const EPS: f32 = 1e-6;
 /// Texture prior: the diagonals' weight halves at this relative pixel-scale
 /// contrast (tuned under the log transfer; 0.03 under sRGB).
 const DTEX: f32 = 0.02;
-/// Half-width of the texture-density window.
+/// Half-width of the texture-density and sublattice-slope window.
 const DTEXR: usize = 4;
 /// Texture prior: the density times fine_ratio^FINE, so edges and lines a few
 /// pixels wide relax it.
@@ -95,10 +98,73 @@ const FINE_EPS: f32 = 1e-12;
 /// reference's level floor 1e-4 per site (reflection keeps the Bayer phase, so
 /// the count is exact at every border).
 const LEVEL_FLOOR: f32 = 1e-4 * 40.;
+/// Knee of the sublattice-matched colour-ratio slope φ(u) = u / √(u² + TOE²) + TOE_REG.
+const TOE: f32 = 0.15;
+/// Floor of φ(u), keeping ratios smooth down to black.
+const TOE_REG: f32 = 0.03;
+/// Bound on the sublattice slope ratio φ(C) / φ(G).
+const TOE_CAP: f32 = 2.2;
+const TOE_INV_CAP: f32 = 1. / TOE_CAP;
 /// Mosaic window the green pass reads: demodulation 3 + one-sided reach 5.
 const REACH: usize = 8;
 /// Rows per parallel band; each band pads its rows once.
 const BAND: usize = 16;
+
+#[inline]
+fn toe_phi(u: f32) -> f32 {
+    u / (u * u + TOE * TOE).sqrt() + TOE_REG
+}
+#[inline]
+fn clamp_ratio(a: f32, b: f32) -> f32 {
+    (a / b).clamp(TOE_INV_CAP, TOE_CAP)
+}
+
+/// Horizontal parity sums of max(m, 0) over a band of `bh` rows plus DTEXR rows
+/// above and below: `same[r*w + x]` sums dx in {-4,-2,0,2,4}, `other[r*w + x]`
+/// sums dx in {-3,-1,1,3}. Calling `sublattice_phi` at band row `i` then sums
+/// vertically over 9 rows to get the exact 9x9 means (self, same-row, same-col,
+/// diagonal) without any full-image scratch planes.
+fn sublattice_row_sums(
+    m: &[f32],
+    stride: usize,
+    w: usize,
+    bh: usize,
+    ry: usize,
+    rx: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let rows = bh + 2 * DTEXR;
+    let mut same = vec![0f32; rows * w];
+    let mut other = vec![0f32; rows * w];
+    for r in 0..rows {
+        let row = &m[(r + ry - DTEXR) * stride..];
+        let s_out = &mut same[r * w..(r + 1) * w];
+        let o_out = &mut other[r * w..(r + 1) * w];
+        for x in 0..w {
+            let p = x + rx;
+            s_out[x] = row[p - 4].max(0.)
+                + row[p - 2].max(0.)
+                + row[p].max(0.)
+                + row[p + 2].max(0.)
+                + row[p + 4].max(0.);
+            o_out[x] =
+                row[p - 3].max(0.) + row[p - 1].max(0.) + row[p + 1].max(0.) + row[p + 3].max(0.);
+        }
+    }
+    (same, other)
+}
+/// Exact 9x9 sublattice φ values (self, same-row, same-col, diagonal) at band
+/// row `i` and column `x` (W >= 2, H >= 2, where reflection preserves parity).
+#[inline]
+fn sublattice_phi(same: &[f32], other: &[f32], w: usize, i: usize, x: usize) -> [f32; 4] {
+    let r = i + DTEXR;
+    let s = |dr: isize| same[(r as isize + dr) as usize * w + x];
+    let o = |dr: isize| other[(r as isize + dr) as usize * w + x];
+    let u_self = (s(-4) + s(-2) + s(0) + s(2) + s(4)) / 25.;
+    let u_h = (o(-4) + o(-2) + o(0) + o(2) + o(4)) / 20.;
+    let u_v = (s(-3) + s(-1) + s(1) + s(3)) / 20.;
+    let u_diag = (o(-3) + o(-1) + o(1) + o(3)) / 16.;
+    [toe_phi(u_self), toe_phi(u_h), toe_phi(u_v), toe_phi(u_diag)]
+}
 
 impl DemosaicAlgorithm for Dmod {
     fn name(&self) -> &'static str {
@@ -279,6 +345,8 @@ fn green_plane(mosaic: &Plane, phase: Phase, texture: Option<&[Plane; 3]>) -> Pl
         .zip(bands(h))
         .for_each(|(out, (y0, y1))| {
             let (m, stride) = band(mosaic, y0, y1, REACH, REACH);
+            let (sub_same, sub_other) = sublattice_row_sums(&m, stride, w, y1 - y0, REACH, REACH);
+            let use_toe = w >= 2 && h >= 2;
             for (i, row) in out.chunks_exact_mut(w).enumerate() {
                 let y = y0 + i;
                 for (x, g) in row.iter_mut().enumerate() {
@@ -290,6 +358,12 @@ fn green_plane(mosaic: &Plane, phase: Phase, texture: Option<&[Plane; 3]>) -> Pl
                         m: &m,
                         stride,
                         origin: (i + REACH) * stride + x + REACH,
+                    };
+                    let (kh, kv) = if use_toe {
+                        let [ps, ph, pv, _] = sublattice_phi(&sub_same, &sub_other, w, i, x);
+                        (1. / clamp_ratio(ps, pv), 1. / clamp_ratio(ps, ph))
+                    } else {
+                        (1., 1.)
                     };
                     let prior = texture.map(|[lap, lvl, mid]| {
                         let mut lap_sum = 0.;
@@ -311,7 +385,7 @@ fn green_plane(mosaic: &Plane, phase: Phase, texture: Option<&[Plane; 3]>) -> Pl
                     let neighbours = |i: usize, n: usize| -> [isize; 3] {
                         [-1, 0, 1].map(|d| reflect(i as isize + d, n) as isize - i as isize)
                     };
-                    *g = green_at(window, prior, neighbours(x, w), neighbours(y, h));
+                    *g = green_at(window, kh, kv, prior, neighbours(x, w), neighbours(y, h));
                 }
             }
         });
@@ -329,42 +403,54 @@ impl Window<'_> {
     fn at(self, dx: isize, dy: isize) -> f32 {
         self.m[(self.origin as isize + dy * self.stride as isize + dx) as usize]
     }
-    /// ΔH at `o` pixels along the row: the demodulated colour difference.
+    /// Matched-bandwidth low-passed (C_lp, G_lp) `o` pixels along the row.
     #[inline]
-    fn dh(self, o: isize) -> f32 {
-        let mut d = 0.;
-        for (k, t) in DEMOD.iter().enumerate() {
-            d += t * self.at(o + k as isize - 3, 0);
-        }
-        if o & 1 == 0 { d } else { -d }
+    fn cg_h(self, o: isize) -> (f32, f32) {
+        let even = G7[1] * self.at(o - 2, 0) + G7[3] * self.at(o, 0) + G7[5] * self.at(o + 2, 0);
+        let odd = G7[0] * self.at(o - 3, 0)
+            + G7[2] * self.at(o - 1, 0)
+            + G7[4] * self.at(o + 1, 0)
+            + G7[6] * self.at(o + 3, 0);
+        if o & 1 == 0 { (even, odd) } else { (odd, even) }
     }
+    /// Matched-bandwidth low-passed (C_lp, G_lp) `o` pixels down the column.
     #[inline]
-    fn dv(self, o: isize) -> f32 {
-        let mut d = 0.;
-        for (k, t) in DEMOD.iter().enumerate() {
-            d += t * self.at(0, o + k as isize - 3);
-        }
-        if o & 1 == 0 { d } else { -d }
+    fn cg_v(self, o: isize) -> (f32, f32) {
+        let even = G7[1] * self.at(0, o - 2) + G7[3] * self.at(0, o) + G7[5] * self.at(0, o + 2);
+        let odd = G7[0] * self.at(0, o - 3)
+            + G7[2] * self.at(0, o - 1)
+            + G7[4] * self.at(0, o + 1)
+            + G7[6] * self.at(0, o + 3);
+        if o & 1 == 0 { (even, odd) } else { (odd, even) }
     }
 }
 /// Green at a chroma site: the roughness-weighted blend of the four one-sided
-/// candidates and, with a texture `prior`, the four diagonal ones.
-fn green_at(win: Window<'_>, prior: Option<f32>, nx: [isize; 3], ny: [isize; 3]) -> f32 {
+/// candidates (with sublattice toe slopes `kh`, `kv`) and, with a texture
+/// `prior`, the four diagonal ones.
+fn green_at(
+    win: Window<'_>,
+    kh: f32,
+    kv: f32,
+    prior: Option<f32>,
+    nx: [isize; 3],
+    ny: [isize; 3],
+) -> f32 {
     let c = win.at(0, 0);
     let mut est = [0f32; 8];
     let mut rough = [0f32; 8];
-    // Sides N, S, W, E: one-sided triangular mean of Δ outwards along the
-    // side and the sum of |first differences| over the same run.
+    // Sides N, S, W, E: one-sided triangular means of (C_lp, G_lp) outwards
+    // along the side and the sum of |ΔG_lp − k·ΔC_lp| over the same run.
     for (d, (vertical, sign)) in [(true, -1), (true, 1), (false, -1), (false, 1)]
         .into_iter()
         .enumerate()
     {
-        let (e, z) = if vertical {
-            one_sided(|o| win.dv(o), sign)
+        let k = if vertical { kv } else { kh };
+        let (ec, eg, z) = if vertical {
+            one_sided_cg(|o| win.cg_v(o), sign, k)
         } else {
-            one_sided(|o| win.dh(o), sign)
+            one_sided_cg(|o| win.cg_h(o), sign, k)
         };
-        est[d] = c - e;
+        est[d] = eg + k * (c - ec);
         rough[d] = z;
     }
     let mut count = 4;
@@ -421,6 +507,23 @@ fn green_at(win: Window<'_>, prior: Option<f32>, nx: [isize; 3], ny: [isize; 3])
     sum / total
 }
 
+/// A one-sided run of `(C_lp, G_lp)` towards `sign` with slope `k`: the
+/// [`TRI`] means over five pixels outwards and Σ|ΔG_lp − k·ΔC_lp|.
+#[inline]
+fn one_sided_cg(at: impl Fn(isize) -> (f32, f32), sign: isize, k: f32) -> (f32, f32, f32) {
+    let (mut hc, mut hg) = at(0);
+    let (mut ec, mut eg, mut rough) = (0., 0., 0.);
+    for (j, t) in TRI.iter().enumerate() {
+        let (nc, ng) = at(sign * (j as isize + 1));
+        ec += t * hc;
+        eg += t * hg;
+        rough += ((ng - hg) - k * (nc - hc)).abs();
+        hc = nc;
+        hg = ng;
+    }
+    (ec, eg, rough)
+}
+
 /// A one-sided run of a Δ given by `at(offset)` towards `sign`: the [`TRI`]
 /// mean over five pixels outwards and the sum of |first differences|.
 #[inline]
@@ -436,22 +539,21 @@ pub(super) fn one_sided(at: impl Fn(isize) -> f32, sign: isize) -> (f32, f32) {
     (estimate, rough)
 }
 
-/// Pass 3: red and blue from the mosaic and green. The colour difference is
-/// exact at own photosites; the greens between them along the own rows take
-/// the mean of their two row neighbours, and every other row the mean of the
-/// rows above and below (the four diagonal own sites at the opposite chroma).
+/// Pass 3: red and blue from the mosaic and green, using the local 9x9
+/// sublattice slopes `(ah, av)` so colour differences scale cleanly in the toe.
 fn chroma_planes(mosaic: &Plane, green: &Plane, phase: Phase) -> (Plane, Plane) {
     let size = mosaic.size();
     let (w, h) = (size.width, size.height);
     let mut red = vec![0f32; size.pixels()];
     let mut blue = vec![0f32; size.pixels()];
+    let use_toe = w >= 2 && h >= 2;
     red.par_chunks_mut(w * BAND)
         .zip(blue.par_chunks_mut(w * BAND))
         .zip(bands(h))
         .for_each(|((red_out, blue_out), (y0, y1))| {
-            let (m, stride) = band(mosaic, y0, y1, 1, 1);
-            let (g, _) = band(green, y0, y1, 1, 1);
-            let diff = |p: usize| m[p] - g[p];
+            let (m, m_stride) = band(mosaic, y0, y1, DTEXR, DTEXR);
+            let (g, g_stride) = band(green, y0, y1, 1, 1);
+            let (sub_same, sub_other) = sublattice_row_sums(&m, m_stride, w, y1 - y0, DTEXR, DTEXR);
             for (i, (red_row, blue_row)) in red_out
                 .chunks_exact_mut(w)
                 .zip(blue_out.chunks_exact_mut(w))
@@ -460,21 +562,37 @@ fn chroma_planes(mosaic: &Plane, green: &Plane, phase: Phase) -> (Plane, Plane) 
                 let y = y0 + i;
                 let red_row_here = (y & 1) == phase.red_row;
                 for (x, (r, b)) in red_row.iter_mut().zip(blue_row.iter_mut()).enumerate() {
-                    let p = (i + 1) * stride + x + 1;
+                    let mp = (i + DTEXR) * m_stride + x + DTEXR;
+                    let gp = (i + 1) * g_stride + x + 1;
+                    let is_g = phase.is_green(x as isize, y as isize);
+                    let (ah, av) = if use_toe {
+                        let [_, ph, pv, pd] = sublattice_phi(&sub_same, &sub_other, w, i, x);
+                        if is_g {
+                            (clamp_ratio(ph, pd), clamp_ratio(pv, pd))
+                        } else {
+                            (clamp_ratio(pd, ph), clamp_ratio(pd, pv))
+                        }
+                    } else {
+                        (1., 1.)
+                    };
                     let (same_row, other_row);
-                    if phase.is_green(x as isize, y as isize) {
-                        // Along the own row from the two row neighbours;
-                        // across rows from the sites directly above and below.
-                        let along = g[p] + (diff(p - 1) + diff(p + 1)) / 2.;
-                        let across = g[p] + (diff(p - stride) + diff(p + stride)) / 2.;
+                    if is_g {
+                        let g_lr = (g[gp - 1] + g[gp + 1]) / 2.;
+                        let g_ud = (g[gp - g_stride] + g[gp + g_stride]) / 2.;
+                        let along = (m[mp - 1] + m[mp + 1]) / 2. + ah * (g[gp] - g_lr);
+                        let across =
+                            (m[mp - m_stride] + m[mp + m_stride]) / 2. + av * (g[gp] - g_ud);
                         (same_row, other_row) = (along, across);
                     } else {
-                        // Own site: measured. Opposite site: the four diagonals.
-                        let corners = g[p]
-                            + ((diff(p - stride - 1) + diff(p - stride + 1)) / 2.
-                                + (diff(p + stride - 1) + diff(p + stride + 1)) / 2.)
-                                / 2.;
-                        (same_row, other_row) = (m[p], corners);
+                        let c_corners = ((m[mp - m_stride - 1] + m[mp - m_stride + 1])
+                            + (m[mp + m_stride - 1] + m[mp + m_stride + 1]))
+                            / 4.;
+                        let g_corners = ((g[gp - g_stride - 1] + g[gp - g_stride + 1])
+                            + (g[gp + g_stride - 1] + g[gp + g_stride + 1]))
+                            / 4.;
+                        let g_ud = (g[gp - g_stride] + g[gp + g_stride]) / 2.;
+                        let corners = c_corners + ah * (g_ud - g_corners) + av * (g[gp] - g_ud);
+                        (same_row, other_row) = (m[mp], corners);
                     }
                     if red_row_here {
                         *r = same_row;

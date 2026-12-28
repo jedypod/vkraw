@@ -29,10 +29,17 @@ smoother and potentially easier to interpolate.
 
 Approach: along any row or column of a Bayer mosaic the colours alternate, so
 the colour difference between the line's chroma colour and green rides on the
-Nyquist carrier (−1)^x. Multiplying by the carrier and low-passing with a 7-tap
-binomial recovers that difference at every pixel, along rows and down columns.
-At each red and blue photosite, four one-sided triangular means of the
-difference (towards N, S, W and E over five pixels) are green candidates,
+Nyquist carrier (−1)^x. Low-passing with a 7-tap binomial whose even and odd
+taps each sum to one yields matched-bandwidth (C_lp, G_lp) along rows and down
+columns. Near and below the log transfer's linear toe (or in the dark minor
+channel of a saturated colour), a 9×9 sublattice-matched channel slope from
+φ(u) = u / √(u² + 0.15²) + 0.03 (bounded to [1/2.2, 2.2]) scales the
+high-frequency difference so C / G stays steady on thin high-contrast shadow
+features while returning to 1 above the knee; horizontal passes pair R with Gb
+and B with Gr (same columns) and vertical passes pair R with Gr and B with Gb
+(same rows), keeping 1-D Nyquist gratings alias-free.
+At each red and blue photosite, four one-sided triangular runs
+(towards N, S, W and E over five pixels) form green candidates,
 weighted by the inverse square of their roughness, the sum of absolute first
 differences over the run: a side that crosses an edge of any kind is rough and
 loses its vote. Four diagonal candidates (the `diag` setting, on by default)
@@ -44,9 +51,9 @@ prior, the relative pixel-scale contrast in a 9×9 window, holds them back where
 dense texture would alias through them; the contrast is scaled by the squared
 fine ratio (pixel-pitch energy over two-pixel-step energy), which relaxes the
 prior on edges and lines a few pixels wide and tightens it on pitch-scale
-texture. Red and blue are green plus
-the colour difference interpolated linearly on its own lattice, so all of their
-high frequencies are green's.
+texture. Red and blue are completed from their immediate own-colour neighbours
+with the same local sublattice slopes, so all of their high frequencies are
+green's.
 
 Advantages: zipper and false colour are treated at their source, the leak of
 luminance near Nyquist through the demodulation filter, instead of being
@@ -58,7 +65,8 @@ Limitations: the diagonals can bead very dense periodic texture near the Bayer
 pitch when the texture prior does not catch it (`-a dmod:diag=0` disables them);
 chroma edges sharper than the five-pixel runs are blurred slightly. Fixed
 constants: SPAN 4, 7 taps, roughness power 2, diagonal span 1 (roughness), texture
-prior 0.02 under the log transfer, fine exponent 2.
+prior 0.02 under the log transfer, fine exponent 2, toe knee 0.15 (floor 0.03,
+ratio cap 2.2).
 
 Source: this project's method (demosaic-dev/DMOD_v1), ported from its
 Python reference; `crates/core/tests/data/dmod-linear.csv` freezes that reference.
