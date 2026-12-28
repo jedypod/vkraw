@@ -377,9 +377,20 @@ impl Queue {
             while self.undo.len() > UNDO_LIMIT {
                 self.undo.pop_front();
             }
+            self.prune_unused_roots();
             self.changed();
         }
         outcome
+    }
+    /// Drop roots not referenced by any queued or undoable frame.
+    pub fn prune_unused_roots(&mut self) {
+        let used: HashSet<RootId> = self
+            .frames
+            .values()
+            .chain(self.undo.iter().flatten())
+            .filter_map(|f| f.root)
+            .collect();
+        self.roots.retain(|r| used.contains(&r.id));
     }
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
@@ -531,6 +542,35 @@ impl Queue {
         }
         nodes.retain(|n| !n.children.is_empty());
         nodes
+    }
+    /// Every folder key currently present in the unfiltered queue tree.
+    pub fn folder_keys(&self, lift_sequences: bool) -> HashSet<NodeKey> {
+        let mut keys = HashSet::new();
+        for frame in self.frames.values() {
+            let flattened = lift_sequences
+                && frame.source.index.is_none()
+                && self.sequence_for(frame.id).is_some();
+            let root = frame.root.and_then(|r| self.root(r));
+            let lifted =
+                flattened && root.is_some_and(|r| frame.located.parent() == Some(r.path.as_path()));
+            let Some(root) = root.filter(|_| !lifted) else {
+                keys.insert(NodeKey::Loose);
+                continue;
+            };
+            keys.insert(NodeKey::Root(root.id));
+            if let Ok(relative) = frame.located.strip_prefix(&root.path) {
+                let mut components: Vec<_> = relative.components().collect();
+                if flattened && components.len() >= 2 {
+                    components.remove(components.len() - 2);
+                }
+                let mut folder = PathBuf::new();
+                for component in &components[..components.len().saturating_sub(1)] {
+                    folder.push(component);
+                    keys.insert(NodeKey::Folder(root.id, folder.clone()));
+                }
+            }
+        }
+        keys
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

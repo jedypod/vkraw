@@ -928,6 +928,12 @@ impl Settings {
     pub fn movie(&self) -> bool {
         self.format == Format::ProRes && self.developed()
     }
+    /// Whether queued file sequences are shown outside their source folder,
+    /// where their outputs go: a movie takes the folder's place, and so do
+    /// frames named without a folder of their own.
+    pub fn lift_sequences(&self) -> bool {
+        self.movie() || Template::parse(&self.sequence_name).is_ok_and(|t| !t.has_folder())
+    }
     /// JPEG files are made from developed output.
     pub fn jpeg(&self) -> bool {
         self.format == Format::Jpeg && self.developed()

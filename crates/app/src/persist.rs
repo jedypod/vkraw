@@ -625,13 +625,8 @@ enum StoredKey {
     Root(u32),
     Folder(u32, StoredPath),
     Loose,
-    Sequence {
-        directory: StoredPath,
-        prefix: StoredPath,
-        extension: StoredPath,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        clip: bool,
-    },
+    /// Legacy: sequences are no longer expandable folders, accepted on read.
+    Sequence(toml::Value),
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -736,6 +731,16 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
     session_snapshot(session)?.text()
 }
 pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
+    let used_roots: std::collections::HashSet<_> =
+        session.queue.frames().filter_map(|f| f.root).collect();
+    let live_folders = session.queue.folder_keys(session.settings.lift_sequences());
+    let mut expanded: Vec<&NodeKey> = session
+        .expanded
+        .iter()
+        .filter(|k| live_folders.contains(*k))
+        .collect();
+    expanded.sort();
+    expanded.dedup();
     let file = SessionFile {
         format: FORMAT.into(),
         version: VERSION,
@@ -745,26 +750,20 @@ pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
         display: session.display,
         viewer: session.viewer,
         viewer_open: session.viewer_open,
-        expanded: session
-            .expanded
-            .iter()
+        expanded: expanded
+            .into_iter()
             .filter_map(|k| match k {
                 NodeKey::Root(r) => Some(StoredKey::Root(*r)),
                 NodeKey::Folder(r, p) => Some(StoredKey::Folder(*r, StoredPath::new(p))),
                 NodeKey::Loose => Some(StoredKey::Loose),
-                NodeKey::Sequence(k) => Some(StoredKey::Sequence {
-                    directory: StoredPath::new(&k.directory),
-                    prefix: StoredPath::from_os(&k.prefix),
-                    extension: StoredPath::from_os(&k.extension),
-                    clip: k.clip,
-                }),
-                NodeKey::Frame(_) => None,
+                NodeKey::Sequence(_) | NodeKey::Frame(_) => None,
             })
             .collect(),
         roots: session
             .queue
             .roots()
             .iter()
+            .filter(|r| used_roots.contains(&r.id))
             .map(|r| StoredRoot {
                 id: r.id,
                 path: StoredPath::new(&r.path),
@@ -875,6 +874,8 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
     if missing > 0 {
         info.push(format!("{missing} queued source file(s) are missing"));
     }
+    queue.prune_unused_roots();
+    let live_folders = queue.folder_keys(settings.lift_sequences());
     let expanded = file
         .expanded
         .iter()
@@ -882,18 +883,9 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             StoredKey::Root(r) => Some(NodeKey::Root(*r)),
             StoredKey::Folder(r, p) => p.path().ok().map(|p| NodeKey::Folder(*r, p)),
             StoredKey::Loose => Some(NodeKey::Loose),
-            StoredKey::Sequence {
-                directory,
-                prefix,
-                extension,
-                clip,
-            } => Some(NodeKey::Sequence(crate::sequence::Key {
-                clip: *clip,
-                directory: directory.path().ok()?,
-                prefix: prefix.os().ok()?,
-                extension: extension.os().ok()?,
-            })),
+            StoredKey::Sequence(_) => None,
         })
+        .filter(|k| live_folders.contains(k))
         .collect();
     let mut clip_exposures = ClipExposures::default();
     for stored in &file.clip_exposure {
@@ -1293,22 +1285,7 @@ mod tests {
         queue.frame_mut(ids[1]).unwrap().status = Status::Failed("bad".into());
         std::fs::remove_file(root.join("2.dng")).unwrap();
         queue.set_detect_sequences(false);
-        let expanded = [
-            NodeKey::Root(0),
-            NodeKey::Folder(0, "a".into()),
-            NodeKey::Sequence(crate::sequence::Key {
-                directory: root.clone(),
-                prefix: "clip_".into(),
-                extension: "dng".into(),
-                clip: false,
-            }),
-            NodeKey::Sequence(crate::sequence::Key {
-                directory: root.clone(),
-                prefix: "A001".into(),
-                extension: "mlv".into(),
-                clip: true,
-            }),
-        ];
+        let expanded = [NodeKey::Root(0), NodeKey::Folder(0, "a".into())];
         let display = Display {
             exposure: -1.5,
             gamma: 1.8,
@@ -1546,5 +1523,107 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+    }
+    #[test]
+    fn sessions_omit_unreferenced_roots_and_stale_expanded_keys() {
+        let mut queue = Queue::new();
+        let old = queue.add_root("/old".into(), "old".into());
+        let old_frame = match queue.add(Candidate {
+            source: PathBuf::from("/old/sub/1.dng").into(),
+            located: PathBuf::from("/old/sub/1.dng"),
+        }) {
+            Added::New(id) => id,
+            _ => panic!(),
+        };
+        // Removing leaves the old root in undo history, not in active frames.
+        assert_eq!(queue.remove(&[old_frame]).removed, 1);
+
+        let live = queue.add_root("/live".into(), "live".into());
+        queue.add(Candidate {
+            source: PathBuf::from("/live/day1/a.dng").into(),
+            located: PathBuf::from("/live/day1/a.dng"),
+        });
+
+        let expanded = [
+            NodeKey::Root(old),
+            NodeKey::Folder(old, "sub".into()),
+            NodeKey::Loose,
+            NodeKey::Sequence(crate::sequence::Key {
+                directory: "/old".into(),
+                prefix: "clip_".into(),
+                extension: "dng".into(),
+                clip: false,
+            }),
+            NodeKey::Root(live),
+            NodeKey::Folder(live, "day1".into()),
+            NodeKey::Folder(live, "gone".into()),
+        ];
+
+        let text = session_text(&SessionRef {
+            settings: &Settings::default(),
+            queue: &queue,
+            expanded: &expanded,
+            output_directory: None,
+            display: Display::default(),
+            viewer: None,
+            viewer_open: false,
+            clip_exposures: &ClipExposures::default(),
+            clip_ranges: &ClipRanges::default(),
+        })
+        .unwrap();
+
+        assert_eq!(text.matches("[[roots]]").count(), 1, "{text}");
+        assert!(!text.contains("/old"), "{text}");
+        assert!(!text.contains("gone"), "{text}");
+        assert!(!text.contains("loose"), "{text}");
+        assert!(!text.contains("clip_"), "{text}");
+
+        let restored = parse_session(&text, &Registries::BUILTIN).unwrap().value;
+        assert_eq!(restored.queue.roots().len(), 1);
+        assert_eq!(restored.queue.roots()[0].id, live);
+        assert_eq!(
+            restored.expanded,
+            [NodeKey::Root(live), NodeKey::Folder(live, "day1".into())]
+        );
+
+        // Undo in memory still restores the removed frame under its original root.
+        assert_eq!(queue.undo(), 1);
+        assert_eq!(queue.frame(old_frame).unwrap().root, Some(old));
+    }
+    #[test]
+    fn loading_a_legacy_session_prunes_dead_roots_and_expanded_entries() {
+        let text = r#"
+format = "vkraw"
+version = 2
+platform = "unix"
+expanded = [
+    { root = 0 },
+    { folder = [0, { utf8 = "sub" }] },
+    { root = 5 },
+    { folder = [5, { utf8 = "missing" }] },
+    "loose",
+    { sequence = { directory = { utf8 = "/old" }, prefix = { utf8 = "shot_" }, extension = { utf8 = "dng" } } },
+]
+
+[[roots]]
+id = 0
+path = { utf8 = "/old" }
+namespace = { utf8 = "old" }
+
+[[roots]]
+id = 5
+path = { utf8 = "/live" }
+namespace = { utf8 = "live" }
+
+[[sources]]
+path = { utf8 = "/live/a.dng" }
+
+[settings]
+algorithm = "dmod"
+"#;
+        let loaded = parse_session(text, &Registries::BUILTIN).unwrap().value;
+        assert_eq!(loaded.queue.roots().len(), 1);
+        assert_eq!(loaded.queue.roots()[0].id, 5);
+        assert_eq!(loaded.expanded, [NodeKey::Root(5)]);
     }
 }

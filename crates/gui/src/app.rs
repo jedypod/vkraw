@@ -27,7 +27,7 @@ use vkraw_app::{
     persist,
     queue::{Added, FrameId, NodeKey, Queue, Status},
     registry::Registries,
-    sequence_name::{Naming, Template},
+    sequence_name::Naming,
     settings::{Effective, Issue, LateralCaMode, Settings},
     units,
     viewer::ViewTarget,
@@ -1112,8 +1112,7 @@ impl VKrawApp {
     /// where their outputs go: a movie takes the folder's place, and so do
     /// frames named without a folder of their own.
     pub fn lift_sequences(&self) -> bool {
-        self.settings.movie()
-            || Template::parse(&self.settings.sequence_name).is_ok_and(|t| !t.has_folder())
+        self.settings.lift_sequences()
     }
     /// The frames after and before `frame` in the queue's listed order,
     /// which the viewer steps to next.

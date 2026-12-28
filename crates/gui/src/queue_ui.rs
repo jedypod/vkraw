@@ -342,10 +342,6 @@ impl QueueView {
     }
     /// Expand the folders above `frame`.
     pub fn reveal(&mut self, queue: &Queue, frame: FrameId) {
-        if let Some(sequence) = queue.sequence_for(frame) {
-            self.expanded
-                .insert(NodeKey::Sequence(sequence.key.clone()));
-        }
         let Some(f) = queue.frame(frame) else {
             return;
         };
