@@ -2499,10 +2499,20 @@ fn viewer_lut_previews_in_exr_with_independent_shaper_and_optional_prores_baking
     assert!(!h.state().settings.display.apply_lut);
     assert_eq!(viewer(h.state()).lut_gamut, LutGamut::Identity);
 
-    // Open the viewer's LUT popover and click AWG4 / LogC4 directly: converts
-    // the E-Gamut 2 preview via a gamut matrix without re-developing or
-    // altering the output colorspace.
-    h.get_by_label("Look.cube ⏷").click();
+    // Choose AWG4 / LogC4 from the inline shaper ComboBox: converts the
+    // E-Gamut 2 preview via a gamut matrix without re-developing or altering
+    // the output colorspace.
+    fn shaper_box<'a>(h: &'a Harness<'static, VKrawApp>, expected: &str) -> egui_kittest::Node<'a> {
+        h.query_all_by_role(egui::accesskit::Role::ComboBox)
+            .find(|n| n.value().as_deref() == Some(expected))
+            .unwrap()
+    }
+    assert!(
+        !shaper_box(&h, "FilmLight E-Gamut 2 / T-Log")
+            .accesskit_node()
+            .is_disabled()
+    );
+    shaper_box(&h, "FilmLight E-Gamut 2 / T-Log").click();
     h.step();
     h.get_by_label("ARRI Wide Gamut 4 / LogC4").click();
     until(&mut h, "LUT shaper changed", |app| {
@@ -2517,6 +2527,24 @@ fn viewer_lut_previews_in_exr_with_independent_shaper_and_optional_prores_baking
         viewer(h.state()).state.image().unwrap().processing_key,
         initial_key
     );
+
+    // An invalid LUT path deactivates the LUT cleanly and disables the shaper dropdown.
+    viewer(h.state()).lut_command = Some(crate::viewer_ui::LutCommand::SetPath(Some(
+        d.path().join("missing.cube"),
+    )));
+    until(&mut h, "invalid LUT deactivated", |app| {
+        viewer(app).lut.is_none() && viewer(app).lut_error.is_some()
+    });
+    assert!(viewer(h.state()).applied_lut().is_none());
+    assert!(
+        shaper_box(&h, "ARRI Wide Gamut 4 / LogC4")
+            .accesskit_node()
+            .is_disabled()
+    );
+
+    // Restoring a valid path re-enables the LUT.
+    viewer(h.state()).lut_command = Some(crate::viewer_ui::LutCommand::SetPath(Some(lut.clone())));
+    until(&mut h, "LUT re-enabled", |app| viewer(app).lut.is_some());
 
     // Switching to ProRes keeps Apply LUT off (output stays E-Gamut 2 / T-Log)
     // until Apply LUT is explicitly enabled, which bakes using the LUT shaper.
@@ -2547,8 +2575,8 @@ fn viewer_lut_previews_in_exr_with_independent_shaper_and_optional_prores_baking
     );
     assert!(h.state().settings.inactive("colorspace").is_some());
 
-    // Clearing the LUT via the viewer command also turns Apply LUT back off.
-    viewer(h.state()).lut_command = Some(crate::viewer_ui::LutCommand::Clear);
+    // Clearing the LUT path via the viewer command also turns Apply LUT back off.
+    viewer(h.state()).lut_command = Some(crate::viewer_ui::LutCommand::SetPath(None));
     until(&mut h, "LUT cleared", |app| viewer(app).lut.is_none());
     assert!(!h.state().settings.display.apply_lut);
 }

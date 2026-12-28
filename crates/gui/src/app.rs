@@ -1499,7 +1499,7 @@ impl VKrawApp {
                     self.dialogs
                         .open(ctx, crate::dialogs::Request::LoadLut, directory, None);
                 }
-                viewer_ui::LutCommand::Clear => self.set_lut(None),
+                viewer_ui::LutCommand::SetPath(path) => self.set_lut(path),
                 viewer_ui::LutCommand::SetShaper(id) => {
                     crate::settings_ui::set(
                         self,
@@ -1711,22 +1711,25 @@ impl VKrawApp {
             }
             Some(Ok((colorspace, path))) => {
                 if self.viewer_lut.as_ref().map(|(k, _)| k) != key.as_ref() {
-                    let loaded = vkraw_core::color::cube::Cube::read(&path)
-                        .map(|cube| {
-                            Arc::new(crate::render::ViewerLut::new(
-                                colorspace,
-                                vkraw_core::color::output::Transform {
-                                    curve: vkraw_core::color::curve::CurveTable::new(
-                                        colorspace.curve,
-                                    ),
-                                    cube: Some(cube),
-                                },
-                            ))
-                        })
-                        .map_err(|e| format!("{e:#}"));
-                    if let Err(err) = &loaded {
-                        self.info(Level::Error, format!("LUT not shown: {err}"));
-                    }
+                    let loaded = if !vkraw_app::settings::is_cube(&path) {
+                        Err(format!("not a .cube LUT: {}", path.display()))
+                    } else if !path.is_file() {
+                        Err(format!("LUT file not found: {}", path.display()))
+                    } else {
+                        vkraw_core::color::cube::Cube::read(&path)
+                            .map(|cube| {
+                                Arc::new(crate::render::ViewerLut::new(
+                                    colorspace,
+                                    vkraw_core::color::output::Transform {
+                                        curve: vkraw_core::color::curve::CurveTable::new(
+                                            colorspace.curve,
+                                        ),
+                                        cube: Some(cube),
+                                    },
+                                ))
+                            })
+                            .map_err(|e| format!("{e:#}"))
+                    };
                     let path_changed = previous_path.as_ref() != Some(&path);
                     let ok = loaded.is_ok();
                     self.viewer_lut = Some(((colorspace.id, path), loaded));

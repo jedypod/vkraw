@@ -171,7 +171,7 @@ pub struct ViewerShared {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LutCommand {
     LoadDialog,
-    Clear,
+    SetPath(Option<PathBuf>),
     SetShaper(String),
 }
 /// A change to the viewed clip's in or out point: the frame number marked,
@@ -1156,8 +1156,8 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
     }
     ui.add_space(2.);
 }
-/// The LUT preview toggle and its file / shaper popover, to the right of
-/// `tonescale` in the viewer controls bar.
+/// Inline LUT preview controls to the right of `tonescale`:
+/// LUT toggle checkbox, filepath input (with browse button), and shaper dropdown.
 fn lut_controls(ui: &mut Ui, s: &mut ViewerShared) {
     let lut_available = s.lut.is_some() && s.lut_gamut != LutGamut::Unavailable;
     let enabled_tip = if s.lut_baked {
@@ -1167,12 +1167,12 @@ fn lut_controls(ui: &mut Ui, s: &mut ViewerShared) {
     };
     let disabled_tip = if s.cfa_mode {
         "LUT preview applies to developed images; turn off CFA export first."
-    } else if s.lut_error.is_some() {
-        "The loaded LUT could not be read; open the LUT menu for details."
+    } else if let Some(err) = &s.lut_error {
+        err.as_str()
     } else if s.lut.is_some() && s.lut_gamut == LutGamut::Unavailable {
         "This frame has no colour calibration profile to convert into the LUT's shaper gamut."
     } else {
-        "Load a .cube LUT from the menu beside this box (or drop one on the window) to preview it."
+        "Enter or browse for a valid .cube LUT file (or drop one on the window) to preview it."
     };
     ui.add_enabled(
         lut_available,
@@ -1181,116 +1181,94 @@ fn lut_controls(ui: &mut Ui, s: &mut ViewerShared) {
     .on_hover_text(enabled_tip)
     .on_disabled_hover_text(disabled_tip);
 
-    let button_label = match &s.lut_path {
-        Some(path) => {
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into(),
-            );
-            format!("{} ⏷", truncate_label(&name, 26))
-        }
-        None => "None ⏷".into(),
-    };
-    let mut button = egui::Button::new(button_label);
-    if s.lut_error.is_some() {
-        button = button.stroke(egui::Stroke::new(1_f32, ui.visuals().error_fg_color));
-    }
-    let response = ui.add(button).on_hover_text(match &s.lut_path {
-        Some(path) => {
-            let shaper = vkraw_core::color::colorspace::Colorspace::by_id(&s.lut_shaper)
-                .map_or(s.lut_shaper.as_str(), |c| c.label);
-            format!(
-                "{}\nShaper: {shaper}\nClick to change LUT or shaper colorspace",
-                path.display()
-            )
-        }
-        None => "Load a .cube LUT and choose its shaper colorspace".into(),
-    });
-    egui::Popup::menu(&response)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            ui.set_min_width(280.);
-            ui.horizontal(|ui| {
-                ui.label("File");
-                let name = s.lut_path.as_deref().map_or("None".into(), |p| {
-                    p.file_name()
-                        .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into())
-                });
-                let shown = ui.label(RichText::new(name).monospace());
-                if let Some(p) = &s.lut_path {
-                    shown.on_hover_text(p.display().to_string());
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Load…").clicked() {
-                    s.lut_command = Some(LutCommand::LoadDialog);
-                    ui.close();
-                }
-                if s.lut_path.is_some() && ui.button("Clear").clicked() {
-                    s.lut_command = Some(LutCommand::Clear);
-                    ui.close();
-                }
-            });
-            ui.separator();
-            ui.label(RichText::new("Shaper").strong()).on_hover_text(
-                "The camera log gamut and curve the .cube LUT expects, independent of the EXR output gamut and ProRes/JPEG output colorspace.",
-            );
-            let mut chosen: Option<String> = None;
-            egui::ScrollArea::vertical()
-                .id_salt("vkraw-viewer-lut-shaper")
-                .max_height(220.)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for space in &vkraw_core::color::colorspace::COLORSPACES {
-                        if ui
-                            .selectable_label(s.lut_shaper == space.id, space.label)
-                            .clicked()
-                        {
-                            chosen = Some(space.id.to_owned());
-                        }
-                    }
-                });
-            if let Some(id) = chosen
-                && id != s.lut_shaper
-            {
-                s.lut_shaper = id.clone();
-                s.lut_command = Some(LutCommand::SetShaper(id));
-            }
-            ui.separator();
-            if let Some(err) = &s.lut_error {
-                ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {err}"));
-            }
-            if s.cfa_mode {
-                ui.label(
-                    RichText::new("Preview disabled while CFA export is active.")
-                        .small()
-                        .weak(),
-                );
-            } else if s.lut_baked {
-                ui.label(
-                    RichText::new("Apply LUT is on: ProRes/JPEG exports bake this LUT.")
-                        .small()
-                        .weak(),
-                );
-            } else {
-                ui.label(
-                    RichText::new(
-                        "Preview only. Enable Apply LUT in ProRes/JPEG Output Settings to bake.",
-                    )
-                    .small()
-                    .weak(),
-                );
-            }
+    let id = egui::Id::new("vkraw-viewer-lut-path");
+    let mut text = ui.data_mut(|d| d.get_temp::<String>(id).unwrap_or_default());
+    let focused = ui.memory(|m| m.has_focus(id));
+    if !focused {
+        text = s.lut_path.as_deref().map_or_else(String::new, |p| {
+            p.file_name()
+                .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into())
         });
-}
-fn truncate_label(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_owned();
     }
-    let keep = max_chars.saturating_sub(1);
-    let prefix: String = text.chars().take(keep).collect();
-    format!("{prefix}…")
+    let error_color = s.lut_error.is_some().then(|| ui.visuals().error_fg_color);
+    let edit_hover = match (&s.lut_path, &s.lut_error) {
+        (Some(p), Some(err)) => format!("⚠ {err}\n{}", p.display()),
+        (Some(p), None) => format!("{}\nClick to edit path or paste a .cube file", p.display()),
+        (None, _) => "Paste a .cube LUT filepath, click … to browse, or drop a file".into(),
+    };
+    let response = ui
+        .add(
+            egui::TextEdit::singleline(&mut text)
+                .id(id)
+                .font(egui::TextStyle::Monospace)
+                .hint_text(".cube LUT path")
+                .text_color_opt(error_color)
+                .desired_width(210.),
+        )
+        .on_hover_text(edit_hover);
+    if response.gained_focus() {
+        text = s
+            .lut_path
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(text.chars().count()),
+            )));
+        state.store(ui.ctx(), id);
+    }
+    if response.changed() {
+        let trimmed = text.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+        let path = (!trimmed.is_empty()).then(|| {
+            let p = PathBuf::from(trimmed);
+            std::path::absolute(&p).unwrap_or(p)
+        });
+        s.lut_command = Some(LutCommand::SetPath(path));
+    }
+    ui.data_mut(|d| d.insert_temp(id, text));
+
+    if ui
+        .button("…")
+        .on_hover_text("Browse for a .cube LUT file")
+        .clicked()
+    {
+        s.lut_command = Some(LutCommand::LoadDialog);
+    }
+
+    let lut_active = s.applied_lut().is_some();
+    ui.add_enabled_ui(lut_active, |ui| {
+        let selected_label = vkraw_core::color::colorspace::Colorspace::by_id(&s.lut_shaper)
+            .map_or(s.lut_shaper.as_str(), |c| c.label);
+        let mut chosen: Option<String> = None;
+        egui::ComboBox::from_id_salt("vkraw-viewer-lut-shaper")
+            .selected_text(selected_label)
+            .width(195.)
+            .show_ui(ui, |ui| {
+                for space in &vkraw_core::color::colorspace::COLORSPACES {
+                    if ui
+                        .selectable_label(s.lut_shaper == space.id, space.label)
+                        .clicked()
+                    {
+                        chosen = Some(space.id.to_owned());
+                    }
+                }
+            })
+            .response
+            .on_hover_text(
+                "Shaper colorspace (gamut and log curve) the .cube LUT expects, independent of the EXR output gamut and ProRes/JPEG output colorspace.",
+            )
+            .on_disabled_hover_text("Enable a valid LUT to choose its shaper colorspace.");
+        if let Some(id) = chosen
+            && id != s.lut_shaper
+        {
+            s.lut_shaper = id.clone();
+            s.lut_command = Some(LutCommand::SetShaper(id));
+        }
+    });
 }
 /// The gamma field and slider. Edits `lut_gamma` (default 1.0, applied after
 /// the LUT) when a LUT is active, and `gamma` (default 2.2) otherwise.
