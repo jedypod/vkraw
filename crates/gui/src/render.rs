@@ -37,18 +37,23 @@ struct Uniforms {
     lut_size: u32,
     _padding: [u32; 3],
 }
-/// A movie LUT as the viewer shows it: the colorspace's curve table and the LUT.
-/// `id` differs whenever either does.
+/// A preview LUT as the viewer shows it: its shaper colorspace (gamut and
+/// curve table) and the 3D LUT. `id` differs whenever either does.
 pub struct ViewerLut {
     pub id: u64,
+    pub colorspace: &'static vkraw_core::color::colorspace::Colorspace,
     pub transform: Transform,
 }
 impl ViewerLut {
-    pub fn new(transform: Transform) -> Self {
+    pub fn new(
+        colorspace: &'static vkraw_core::color::colorspace::Colorspace,
+        transform: Transform,
+    ) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         assert!(transform.cube.is_some(), "a viewer LUT has a cube");
         Self {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            colorspace,
             transform,
         }
     }
@@ -1498,10 +1503,13 @@ mod tests {
             ];
             text += &format!("{} {} {}\n", out[0], out[1], out[2]);
         }
-        let lut = ViewerLut::new(Transform {
-            curve: CurveTable::new(Curve::LogC3),
-            cube: Some(Cube::parse(&text).unwrap()),
-        });
+        let lut = ViewerLut::new(
+            vkraw_core::color::colorspace::Colorspace::by_id("awg3-logc3").unwrap(),
+            Transform {
+                curve: CurveTable::new(Curve::LogC3),
+                cube: Some(Cube::parse(&text).unwrap()),
+            },
+        );
         // Colourful samples spanning shadows to HDR, and a NaN.
         let samples: Vec<[f32; 3]> = vec![
             [0., 0., 0.],

@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 use vkraw_app::{
     coordinator::{FrameTimings, PreviewImage},
     display::{self, Channels},
-    live_color::Correction,
+    live_color::{Correction, LutGamut},
     persist::Geometry,
     playback::Direction,
     queue::FrameId,
@@ -123,9 +123,19 @@ pub struct ViewerShared {
     scrub: Option<(f32, usize)>,
     /// The time bar's slider is being dragged.
     time_bar_drag: bool,
-    /// The loaded movie LUT, shown in place of tonescale and gamma while the
+    /// The loaded preview LUT, shown in place of tonescale and gamma while the
     /// display's LUT switch is on ([`ViewerShared::applied_lut`]).
     pub lut: Option<Arc<crate::render::ViewerLut>>,
+    /// How the currently displayed image maps into `lut`'s shaper gamut.
+    pub lut_gamut: LutGamut,
+    /// Mirrors of the global LUT settings for the viewer's LUT popover.
+    pub lut_path: Option<PathBuf>,
+    pub lut_shaper: String,
+    pub lut_error: Option<String>,
+    pub lut_baked: bool,
+    pub cfa_mode: bool,
+    /// Action requested from the viewer's LUT popover, handled by the main window.
+    pub lut_command: Option<LutCommand>,
     /// The pixel aspect ratio setting the image is shown with.
     pub pixel_aspect: PixelAspect,
     /// The output's crop and size: a crop aspect is outlined over the
@@ -154,6 +164,13 @@ pub struct ViewerShared {
     /// I, O, Alt+I, Alt+O, `\`, a Ctrl+click or drag on the time bar or
     /// its context menu, for the main window.
     pub mark: Option<Mark>,
+}
+/// LUT controls acted on in the viewer toolbar, handled by the main window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LutCommand {
+    LoadDialog,
+    Clear,
+    SetShaper(String),
 }
 /// A change to the viewed clip's in or out point: the frame number marked,
 /// or None to clear the point; or clearing both.
@@ -211,6 +228,12 @@ struct Shown {
     sequence: Option<vkraw_app::sequence::Key>,
     display: display::Display,
     lut: Option<u64>,
+    lut_gamut: LutGamut,
+    lut_path: Option<PathBuf>,
+    lut_shaper: String,
+    lut_error: Option<String>,
+    lut_baked: bool,
+    cfa_mode: bool,
     view: (Framing, f32, [f32; 2]),
     pixel_aspect: PixelAspect,
     output_framing: OutputFraming,
@@ -264,6 +287,13 @@ impl ViewerShared {
             scrub: None,
             time_bar_drag: false,
             lut: None,
+            lut_gamut: LutGamut::Identity,
+            lut_path: None,
+            lut_shaper: vkraw_app::settings::DisplaySettings::default().lut_shaper,
+            lut_error: None,
+            lut_baked: false,
+            cfa_mode: false,
+            lut_command: None,
             pixel_aspect: PixelAspect::Auto,
             output_framing: OutputFraming::default(),
             native: false,
@@ -385,9 +415,12 @@ impl ViewerShared {
         self.state.display = display::Display::default();
         self.sync_display_text();
     }
-    /// The loaded LUT while the LUT switch applies it.
+    /// The loaded LUT while the LUT switch applies it and the displayed
+    /// image can map into its shaper gamut.
     pub fn applied_lut(&self) -> Option<&Arc<crate::render::ViewerLut>> {
-        self.lut.as_ref().filter(|_| self.state.display.lut)
+        self.lut
+            .as_ref()
+            .filter(|_| self.state.display.lut && self.lut_gamut != LutGamut::Unavailable)
     }
     pub fn sync_display_text(&mut self) {
         self.exposure_text = format!("{:+.2}", self.state.display.exposure);
@@ -426,6 +459,7 @@ pub fn view(ui: &mut Ui, s: &mut ViewerShared, native: bool) {
 /// Requests the main window handles at the start of its next frame.
 pub fn pending(s: &ViewerShared) -> bool {
     s.snapshot_command.is_some()
+        || s.lut_command.is_some()
         || s.step != 0
         || s.clip_step != 0
         || s.clip_exposure_delta != 0.
@@ -445,6 +479,12 @@ pub fn changed(s: &mut ViewerShared) -> bool {
         sequence: s.sequence.as_ref().map(|q| q.key.clone()),
         display: s.state.display,
         lut: s.lut.as_ref().map(|l| l.id),
+        lut_gamut: s.lut_gamut,
+        lut_path: s.lut_path.clone(),
+        lut_shaper: s.lut_shaper.clone(),
+        lut_error: s.lut_error.clone(),
+        lut_baked: s.lut_baked,
+        cfa_mode: s.cfa_mode,
         view: (s.framing, s.zoom, s.center),
         pixel_aspect: s.pixel_aspect,
         output_framing: s.output_framing,
@@ -1076,16 +1116,14 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
             s.reset_display();
         }
         ui.separator();
-        let lut_loaded = s.lut.is_some();
-        ui.add_enabled(lut_loaded, egui::Checkbox::new(&mut s.state.display.lut, "LUT"))
-            .on_hover_text("Shows the ProRes LUT: exposure, then the output colorspace's curve as the shaper, then the LUT, shown as it is without tonescale or gamma. Preview only; the export applies the LUT regardless.")
-            .on_disabled_hover_text("Load a .cube LUT in the ProRes settings (or drop one on the window) to preview it.");
         ui.add_enabled(
             !lut_applied,
             egui::Checkbox::new(&mut s.state.display.tonescale, "tonescale"),
         )
         .on_hover_text("Compresses highlights to help with image preview and evaluation. Applied after exposure and before gamma; preview only, exports are unchanged.")
         .on_disabled_hover_text("The LUT replaces the tonescale. Untick LUT to use it.");
+        ui.separator();
+        lut_controls(ui, s);
     });
     for error in [&s.exposure_error, &s.gamma_error].into_iter().flatten() {
         ui.colored_label(
@@ -1094,6 +1132,144 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         );
     }
     ui.add_space(2.);
+}
+/// The LUT preview toggle and its file / shaper popover, to the right of
+/// `tonescale` in the viewer controls bar.
+fn lut_controls(ui: &mut Ui, s: &mut ViewerShared) {
+    let lut_available = s.lut.is_some() && s.lut_gamut != LutGamut::Unavailable;
+    let enabled_tip = if s.lut_baked {
+        "Previews the loaded .cube LUT through its shaper colorspace, without tonescale or gamma. Preview toggle only; Apply LUT is on in Output Settings so display-referred exports still bake it."
+    } else {
+        "Previews the loaded .cube LUT through its shaper colorspace (converting from the preview gamut as needed), without tonescale or gamma. Preview only; exports are unchanged unless Apply LUT is enabled for ProRes or JPEG."
+    };
+    let disabled_tip = if s.cfa_mode {
+        "LUT preview applies to developed images; turn off CFA export first."
+    } else if s.lut_error.is_some() {
+        "The loaded LUT could not be read; open the LUT menu for details."
+    } else if s.lut.is_some() && s.lut_gamut == LutGamut::Unavailable {
+        "This frame has no colour calibration profile to convert into the LUT's shaper gamut."
+    } else {
+        "Load a .cube LUT from the menu beside this box (or drop one on the window) to preview it."
+    };
+    ui.add_enabled(
+        lut_available,
+        egui::Checkbox::new(&mut s.state.display.lut, "LUT"),
+    )
+    .on_hover_text(enabled_tip)
+    .on_disabled_hover_text(disabled_tip);
+
+    let button_label = match &s.lut_path {
+        Some(path) => {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into(),
+            );
+            format!("{} ⏷", truncate_label(&name, 26))
+        }
+        None => "None ⏷".into(),
+    };
+    let mut button = egui::Button::new(button_label);
+    if s.lut_error.is_some() {
+        button = button.stroke(egui::Stroke::new(1_f32, ui.visuals().error_fg_color));
+    }
+    let response = ui.add(button).on_hover_text(match &s.lut_path {
+        Some(path) => {
+            let shaper = vkraw_core::color::colorspace::Colorspace::by_id(&s.lut_shaper)
+                .map_or(s.lut_shaper.as_str(), |c| c.label);
+            format!(
+                "{}\nShaper: {shaper}\nClick to change LUT or shaper colorspace",
+                path.display()
+            )
+        }
+        None => "Load a .cube LUT and choose its shaper colorspace".into(),
+    });
+    egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(280.);
+            ui.horizontal(|ui| {
+                ui.label("File");
+                let name = s.lut_path.as_deref().map_or("None".into(), |p| {
+                    p.file_name()
+                        .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into())
+                });
+                let shown = ui.label(RichText::new(name).monospace());
+                if let Some(p) = &s.lut_path {
+                    shown.on_hover_text(p.display().to_string());
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Load…").clicked() {
+                    s.lut_command = Some(LutCommand::LoadDialog);
+                    ui.close();
+                }
+                if s.lut_path.is_some() && ui.button("Clear").clicked() {
+                    s.lut_command = Some(LutCommand::Clear);
+                    ui.close();
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Shaper").on_hover_text(
+                    "The camera log gamut and curve the .cube LUT expects, independent of the EXR output gamut and ProRes/JPEG output colorspace.",
+                );
+                let selected_label = vkraw_core::color::colorspace::Colorspace::by_id(&s.lut_shaper)
+                    .map_or(s.lut_shaper.as_str(), |c| c.label);
+                let mut chosen: Option<String> = None;
+                egui::ComboBox::from_id_salt("vkraw-viewer-lut-shaper")
+                    .selected_text(selected_label)
+                    .width(220.)
+                    .show_ui(ui, |ui| {
+                        for space in &vkraw_core::color::colorspace::COLORSPACES {
+                            if ui
+                                .selectable_label(s.lut_shaper == space.id, space.label)
+                                .clicked()
+                            {
+                                chosen = Some(space.id.to_owned());
+                            }
+                        }
+                    });
+                if let Some(id) = chosen
+                    && id != s.lut_shaper
+                {
+                    s.lut_shaper = id.clone();
+                    s.lut_command = Some(LutCommand::SetShaper(id));
+                }
+            });
+            if let Some(err) = &s.lut_error {
+                ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {err}"));
+            }
+            if s.cfa_mode {
+                ui.label(
+                    RichText::new("Preview disabled while CFA export is active.")
+                        .small()
+                        .weak(),
+                );
+            } else if s.lut_baked {
+                ui.label(
+                    RichText::new("Apply LUT is on: ProRes/JPEG exports bake this LUT.")
+                        .small()
+                        .weak(),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Preview only. Enable Apply LUT in ProRes/JPEG Output Settings to bake.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+        });
+}
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let prefix: String = text.chars().take(keep).collect();
+    format!("{prefix}…")
 }
 /// The gamma field and slider.
 fn gamma_controls(ui: &mut Ui, s: &mut ViewerShared) {
@@ -1864,6 +2040,15 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     };
     s.last_layout = Some(([left, top, right, bottom], placement));
     let quads = layout(view, placement, [left, top, right, bottom]);
+    let applied_lut = s.applied_lut().cloned();
+    let shader_correction = if applied_lut.is_some() {
+        match s.lut_gamut {
+            LutGamut::Matrix(m) => Some(m),
+            LutGamut::Identity | LutGamut::Unavailable => None,
+        }
+    } else {
+        correction
+    };
     painter.add(egui_wgpu::Callback::new_paint_callback(
         rect,
         ImageCallback {
@@ -1874,8 +2059,8 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
                 .and_then(|snapshot| snapshot.cached.as_ref().map(|(image, _)| image.id())),
             quads,
             display: s.state.display,
-            lut: s.applied_lut().cloned(),
-            correction,
+            lut: applied_lut,
+            correction: shader_correction,
         },
     ));
     if let Some(plan) = output_plan(s.output_framing, view, f64::from(aspect))

@@ -1250,7 +1250,7 @@ static FIELDS: &[Field] = &[
         id: "colorspace",
         label: "Colorspace",
         group: Group::Display,
-        help: "The camera log encoding of display-referred output: its gamut replaces the output gamut, and its log curve encodes scene-linear values. A LUT's input.",
+        help: "The camera log encoding of display-referred output: its gamut replaces the output gamut, and its log curve encodes scene-linear values.",
         kind: |_| {
             Kind::Choice(
                 COLORSPACES
@@ -1264,26 +1264,71 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Choice(s.display.colorspace.clone()),
         set: |s, v| v.choice().map(|c| s.display.colorspace = c),
-        inactive: display_only,
+        inactive: |s| {
+            display_only(s).or_else(|| {
+                s.lut_baked()
+                    .then_some("Output uses the LUT's shaper colorspace")
+            })
+        },
+    },
+    Field {
+        id: "apply-lut",
+        label: "Apply LUT",
+        group: Group::Display,
+        help: "Bake the loaded .cube LUT into display-referred output, using the LUT's shaper colorspace instead of the output log colorspace.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.display.apply_lut),
+        set: |s, v| v.bool().map(|b| s.display.apply_lut = b),
+        inactive: |s| {
+            display_only(s).or_else(|| {
+                s.display
+                    .lut
+                    .is_none()
+                    .then_some("Load a .cube LUT in the viewer first")
+            })
+        },
     },
     Field {
         id: "lut",
         label: "LUT",
         group: Group::Display,
-        help: "A 3D .cube LUT from the colorspace's log codes to display code values; without one the output holds log codes. The viewer previews through it. Drop a .cube file on the window to load it.",
+        help: "A 3D .cube LUT from the shaper colorspace's log codes to display code values. Previews in the viewer regardless of format; enable Apply LUT to bake into ProRes or JPEG. Drop a .cube file on the window to load it.",
         kind: |_| Kind::Path(&["cube"]),
         unit: "",
         advanced: false,
         hidden: false,
         get: |s| Value::Path(s.display.lut.clone()),
         set: |s, v| v.path().map(|p| s.display.lut = p),
-        inactive: display_only,
+        inactive: |s| (s.mode != Mode::Developed).then_some("Applies to developed output"),
+    },
+    Field {
+        id: "lut-shaper",
+        label: "LUT shaper",
+        group: Group::Display,
+        help: "The camera log encoding the .cube LUT expects: its gamut and log curve shape scene-linear RGB before the LUT, independent of the output gamut or log colorspace.",
+        kind: |_| {
+            Kind::Choice(
+                COLORSPACES
+                    .iter()
+                    .map(|c| choice(c.id, c.label, ""))
+                    .collect(),
+            )
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.display.lut_shaper.clone()),
+        set: |s, v| v.choice().map(|c| s.display.lut_shaper = c),
+        inactive: |s| (s.mode != Mode::Developed).then_some("Applies to developed output"),
     },
     Field {
         id: "lut-output",
         label: "LUT output",
         group: Group::Display,
-        help: "The display the LUT encodes for. Sets only the movie's colour tags; without a LUT movies are tagged unspecified.",
+        help: "The display the LUT encodes for. Sets only the movie's colour tags; without a baked LUT movies are tagged unspecified.",
         kind: |_| {
             Kind::Choice(
                 LutOutput::ALL
@@ -1300,7 +1345,8 @@ static FIELDS: &[Field] = &[
             find(&LutOutput::ALL, LutOutput::id, &v.choice()?).map(|o| s.display.lut_output = o)
         },
         inactive: |s| {
-            prores_only(s).or_else(|| s.display.lut.is_none().then_some("Applies with a LUT"))
+            prores_only(s)
+                .or_else(|| (!s.lut_baked()).then_some("Applies when Apply LUT is enabled"))
         },
     },
     Field {

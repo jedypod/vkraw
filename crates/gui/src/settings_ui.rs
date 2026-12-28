@@ -214,11 +214,16 @@ impl SettingsView {
                 plan(app, ui);
                 // The file format, then the chosen format's own settings:
                 // EXR's output gamut, or a display-referred format's
-                // colorspace and LUT in its place, then its own settings.
+                // colorspace and Apply LUT controls, then its own settings.
+                // The LUT file and shaper live in the viewer bar.
                 let mut format = members(Group::Exr);
                 if app.settings.display_referred() {
                     format.retain(|d| d.id == "format");
-                    format.extend(members(Group::Display));
+                    format.extend(
+                        members(Group::Display)
+                            .into_iter()
+                            .filter(|d| !matches!(d.id.as_str(), "lut" | "lut-shaper")),
+                    );
                     format.extend(members(if app.settings.jpeg() {
                         Group::Jpeg
                     } else {
@@ -597,6 +602,25 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     {
                         set(app, &d.id, Value::Bool(on));
                     }
+                    if d.id == "apply-lut"
+                        && let Some(path) = &app.settings.display.lut
+                    {
+                        let name = path.file_name().map_or_else(
+                            || path.display().to_string(),
+                            |n| n.to_string_lossy().into(),
+                        );
+                        let shaper = vkraw_core::color::colorspace::Colorspace::by_id(
+                            &app.settings.display.lut_shaper,
+                        )
+                        .map_or(app.settings.display.lut_shaper.as_str(), |c| c.label);
+                        ui.end_row();
+                        ui.label(
+                            RichText::new(format!("   {name} · {shaper}"))
+                                .small()
+                                .weak(),
+                        )
+                        .on_hover_text(path.display().to_string());
+                    }
                 }
                 (
                     Kind::Float {
@@ -804,7 +828,10 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
             let issues = app.effective.as_ref().err()?;
             issues
                 .iter()
-                .find(|i| i.field == d.id)
+                .find(|i| {
+                    i.field == d.id
+                        || (d.id == "apply-lut" && matches!(i.field.as_str(), "lut" | "lut-shaper"))
+                })
                 .map(|i| i.message.as_str())
         });
     if let Some(message) = error

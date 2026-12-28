@@ -213,6 +213,34 @@ impl PreviewImage {
     /// The matrix showing this image in `effective`'s colour while its develop
     /// runs, when colour is all that differs.
     pub fn correction(&self, effective: &Effective) -> Option<Correction> {
+        self.colour_only_differs(effective)
+            .then(|| self.live.as_ref()?.correction(&effective.develop))
+            .flatten()
+    }
+    /// How this image maps into `gamut` for LUT previewing. When `waiting`
+    /// with a colour-only edit in `effective`, composes that live edit too.
+    pub fn lut_gamut(
+        &self,
+        effective: Option<&Effective>,
+        waiting: bool,
+        gamut: &vkraw_core::color::gamut::Gamut,
+    ) -> crate::live_color::LutGamut {
+        let Some(live) = self.live.as_ref() else {
+            return crate::live_color::LutGamut::Unavailable;
+        };
+        let matrix = match effective {
+            Some(effective) if waiting && self.colour_only_differs(effective) => {
+                live.correction_in_gamut(&effective.develop, gamut)
+            }
+            _ => live.to_gamut(gamut),
+        };
+        match matrix {
+            Some(c) if c.is_identity() => crate::live_color::LutGamut::Identity,
+            Some(c) => crate::live_color::LutGamut::Matrix(c),
+            None => crate::live_color::LutGamut::Unavailable,
+        }
+    }
+    fn colour_only_differs(&self, effective: &Effective) -> bool {
         let others = |processing: &'_ [(String, String)]| {
             processing
                 .iter()
@@ -220,9 +248,7 @@ impl PreviewImage {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        (others(&self.processing) == others(&effective.processing))
-            .then(|| self.live.as_ref()?.correction(&effective.develop))
-            .flatten()
+        others(&self.processing) == others(&effective.processing)
     }
 }
 impl std::fmt::Debug for PreviewImage {

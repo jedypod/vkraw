@@ -375,15 +375,20 @@ impl LutOutput {
     }
 }
 /// How every display-referred format turns developed scene-linear RGB into
-/// code values: a camera log encoding, then an optional LUT. vkraw adds no
-/// display transform of its own.
+/// code values: a camera log encoding, or a 3D LUT with its own shaper
+/// colorspace when baked. vkraw adds no display transform of its own.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct DisplaySettings {
-    /// A [`Colorspace`] id: the output's gamut and log curve.
+    /// A [`Colorspace`] id: the output's gamut and log curve when not baking a LUT.
     pub colorspace: String,
-    /// A 3D `.cube` LUT applied to the log codes, making the output display-referred.
+    /// A 3D `.cube` LUT for viewer preview and optional display-referred baking.
     pub lut: Option<PathBuf>,
+    /// A [`Colorspace`] id: the gamut and log curve the LUT expects as input,
+    /// independent of the EXR output gamut and display-referred log colorspace.
+    pub lut_shaper: String,
+    /// Bake the loaded LUT into display-referred exports (ProRes / JPEG).
+    pub apply_lut: bool,
     /// The display the LUT encodes for: a movie's colour tags.
     pub lut_output: LutOutput,
 }
@@ -392,6 +397,8 @@ impl Default for DisplaySettings {
         Self {
             colorspace: "egamut2-tlog".into(),
             lut: None,
+            lut_shaper: "egamut2-tlog".into(),
+            apply_lut: false,
             lut_output: LutOutput::default(),
         }
     }
@@ -938,10 +945,15 @@ impl Settings {
     pub fn jpeg(&self) -> bool {
         self.format == Format::Jpeg && self.developed()
     }
-    /// Whether the output is display-referred, through the colorspace and
-    /// LUT of [`Self::display`]: developed output in such a format.
+    /// Whether the output is display-referred, through the colorspace or
+    /// baked LUT of [`Self::display`]: developed output in such a format.
     pub fn display_referred(&self) -> bool {
         self.format.display_referred() && self.developed()
+    }
+    /// Whether display-referred output bakes the loaded LUT using its shaper
+    /// colorspace rather than writing the format's log colorspace.
+    pub fn lut_baked(&self) -> bool {
+        self.display_referred() && self.display.apply_lut && self.display.lut.is_some()
     }
     /// The pixel aspect ratio setting, as the viewer and the EXR apply it.
     pub fn pixel_aspect(&self) -> PixelAspect {
@@ -1219,12 +1231,18 @@ impl Settings {
         };
         let movie = self.movie();
         let display_referred = self.display_referred();
+        let lut_baked = self.lut_baked();
         let colorspace = if display_referred {
-            let space = Colorspace::by_id(&self.display.colorspace);
+            let (field, id) = if lut_baked {
+                ("lut-shaper", &self.display.lut_shaper)
+            } else {
+                ("colorspace", &self.display.colorspace)
+            };
+            let space = Colorspace::by_id(id);
             if let Err(e) = &space {
-                issue("colorspace", format!("{e:#}"));
+                issue(field, format!("{e:#}"));
             }
-            record("colorspace", self.display.colorspace.clone());
+            record("colorspace", id.clone());
             space.ok()
         } else {
             None
@@ -1360,9 +1378,10 @@ impl Settings {
                 issue("prores-profile", format!("{e:#}"));
             }
             let d = &self.display;
-            let tags = match d.lut {
-                Some(_) => d.lut_output.tags(),
-                None => ColorTags::UNSPECIFIED,
+            let tags = if lut_baked {
+                d.lut_output.tags()
+            } else {
+                ColorTags::UNSPECIFIED
             };
             export.push(("prores-profile".into(), p.profile.clone()));
             export.push(("fps".into(), self.fps.to_string()));
@@ -1630,15 +1649,21 @@ impl Settings {
         export: &mut Vec<(String, String)>,
     ) -> Option<DisplayOptions> {
         let d = &self.display;
-        if let Some(lut) = &d.lut {
+        let lut = d.lut.as_ref().filter(|_| self.lut_baked());
+        if let Some(lut) = lut {
             if !is_cube(lut) {
                 issue("lut", format!("not a .cube LUT: {}", lut.display()));
             } else if !lut.is_file() {
                 issue("lut", format!("LUT file not found: {}", lut.display()));
             }
         }
-        export.push(("colorspace".into(), d.colorspace.clone()));
-        if let Some(lut) = &d.lut {
+        let space_id = if lut.is_some() {
+            &d.lut_shaper
+        } else {
+            &d.colorspace
+        };
+        export.push(("colorspace".into(), space_id.clone()));
+        if let Some(lut) = lut {
             export.push(("lut".into(), lut.display().to_string()));
             // Only a movie's colour tags record what the LUT outputs.
             if self.movie() {
@@ -1647,7 +1672,7 @@ impl Settings {
         }
         Some(DisplayOptions {
             colorspace: colorspace?,
-            lut: d.lut.clone(),
+            lut: lut.cloned(),
         })
     }
 }
@@ -2118,20 +2143,34 @@ mod tests {
         assert_eq!(movie.settings.tags, ColorTags::UNSPECIFIED);
         assert_eq!(movie.settings.rate, FrameRate::new(24, 1).unwrap());
         let (processing, export) = (e.processing_key(), e.export_key());
+        // Loading a LUT without Apply LUT leaves ProRes log-encoded in its own colorspace.
         s.display.lut = Some(lut.clone());
+        s.display.lut_shaper = "awg4-logc4".into();
         s.display.lut_output = LutOutput::Rec2100Hlg;
         let e = resolved(&s);
         assert_eq!(e.processing_key(), processing);
+        assert_eq!(e.export_key(), export);
+        assert_eq!(
+            e.movie.as_ref().unwrap().settings.tags,
+            ColorTags::UNSPECIFIED
+        );
+        assert!(e.movie.unwrap().display.transform().unwrap().cube.is_none());
+        // Enabling Apply LUT bakes it using the LUT's shaper colorspace (independent
+        // of display.colorspace) and sets the movie's LUT output tags.
+        s.display.apply_lut = true;
+        let e = resolved(&s);
+        assert_ne!(e.processing_key(), processing);
         assert_ne!(e.export_key(), export);
+        assert_eq!(e.develop.gamut.as_ref().unwrap().name, "awg4");
+        assert_eq!(
+            e.movie.as_ref().unwrap().display.colorspace.id,
+            "awg4-logc4"
+        );
         assert_eq!(
             e.movie.as_ref().unwrap().settings.tags,
             LutOutput::Rec2100Hlg.tags()
         );
         assert!(e.movie.unwrap().display.transform().unwrap().cube.is_some());
-        s.display.colorspace = "awg4-logc4".into();
-        let e = resolved(&s);
-        assert_ne!(e.processing_key(), processing);
-        assert_eq!(e.develop.gamut.unwrap().name, "awg4");
         // Invalid movie settings are reported against their own fields.
         s.display.lut = Some(dir.path().join("missing.cube"));
         s.fps = 0.;
@@ -2144,11 +2183,27 @@ mod tests {
             .map(|i| i.field)
             .collect();
         assert_eq!(fields, ["fps", "prores-profile", "lut"]);
+        // Without Apply LUT, a missing preview LUT does not block ProRes export.
+        s.display.apply_lut = false;
+        s.fps = 24.;
+        s.prores.profile = "hq".into();
+        let e = resolved(&s);
+        assert_eq!(
+            e.movie.as_ref().unwrap().display.colorspace.id,
+            "egamut2-tlog"
+        );
+        assert!(e.movie.unwrap().display.lut.is_none());
+        // EXR export ignores the LUT even when Apply LUT is on and the file is missing.
+        s.display.apply_lut = true;
+        s.format = Format::Exr;
+        s.gamut.mode = GamutMode::Native;
+        s.compression = "zips".into();
+        let e = resolved(&s);
+        assert!(e.movie.is_none());
         // CFA export writes EXR and ignores the movie settings; the frame
         // rate is a project setting, checked whatever the output.
-        s.fps = 24.;
+        s.format = Format::ProRes;
         s.mode = Mode::Cfa;
-        s.compression = "zips".into();
         let e = resolved(&s);
         assert!(e.movie.is_none());
         assert!(e.export.contains(&("format".into(), "exr".into())));
@@ -2211,10 +2266,13 @@ mod tests {
         ];
         let exr_fields = ["sample-type", "compression"];
         let jpeg = with(Format::Jpeg);
-        for id in jpeg_fields.iter().chain(&["colorspace", "lut"]) {
+        for id in jpeg_fields
+            .iter()
+            .chain(&["colorspace", "lut", "lut-shaper"])
+        {
             assert_eq!(jpeg.inactive(id), None, "{id}");
         }
-        for id in exr_fields.iter().chain(&["lut-output"]) {
+        for id in exr_fields.iter().chain(&["apply-lut", "lut-output"]) {
             assert!(jpeg.inactive(id).is_some(), "{id}");
         }
         // JPEG files are named like EXR frames, unlike movies.
@@ -2235,15 +2293,27 @@ mod tests {
         let mut prores = with(Format::ProRes);
         prores.display.lut = Some("look.cube".into());
         assert_eq!(prores.inactive("colorspace"), None);
+        assert_eq!(prores.inactive("apply-lut"), None);
+        assert!(prores.inactive("lut-output").is_some());
+        prores.display.apply_lut = true;
+        assert!(prores.inactive("colorspace").is_some());
         assert_eq!(prores.inactive("lut-output"), None);
         assert!(prores.inactive("sequence-name").is_some());
         assert!(prores.inactive("start-frame").is_some());
         let exr = with(Format::Exr);
         assert!(exr.inactive("colorspace").is_some());
-        assert!(exr.inactive("lut").is_some());
+        assert!(exr.inactive("apply-lut").is_some());
+        assert_eq!(exr.inactive("lut"), None);
+        assert_eq!(exr.inactive("lut-shaper"), None);
         for id in exr_fields {
             assert_eq!(exr.inactive(id), None, "{id}");
         }
+        let cfa = Settings {
+            mode: Mode::Cfa,
+            ..Default::default()
+        };
+        assert!(cfa.inactive("lut").is_some());
+        assert!(cfa.inactive("lut-shaper").is_some());
     }
     #[test]
     fn inactive_values_are_retained_but_never_validated_or_applied() {

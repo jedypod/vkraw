@@ -637,6 +637,14 @@ fn settings(c: &Cli) -> Result<Settings> {
         ),
         ("colorspace", c.colorspace.as_deref().map(choice)),
         ("lut", c.lut.clone().map(|p| Value::Path(Some(p)))),
+        ("apply-lut", c.lut.is_some().then_some(Value::Bool(true))),
+        (
+            "lut-shaper",
+            c.lut
+                .is_some()
+                .then(|| c.colorspace.as_deref().map(choice))
+                .flatten(),
+        ),
         ("lut-output", c.lut_output.as_deref().map(choice)),
         (
             "jpeg-quality",
@@ -752,10 +760,15 @@ fn settings(c: &Cli) -> Result<Settings> {
         ],
     )?;
     for id in movie_given {
-        // The frame rate also drives playback in the GUI, but on the command
-        // line it only matters to movies.
+        if matches!(id, "apply-lut" | "lut-shaper") {
+            continue;
+        }
+        // The frame rate also drives playback in the GUI, and a LUT can
+        // preview in any format there, but on the command line they only
+        // apply to their export formats.
         let applies = match id {
             "fps" | "use-clip-fps" => settings.movie(),
+            "colorspace" | "lut" => settings.display_referred(),
             _ => settings.inactive(id).is_none(),
         };
         let requires = match id {

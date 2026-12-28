@@ -2408,7 +2408,7 @@ fn number_fields_round_for_display_and_omit_units() {
 }
 
 #[test]
-fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
+fn a_dropped_cube_loads_the_preview_lut_without_changing_format_and_imports_the_rest() {
     let d = tempfile::tempdir().unwrap();
     let Some(mut h) = harness(&d.path().join("out")) else {
         return;
@@ -2433,7 +2433,9 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
         app.queue.ordered().len() == 1 && viewer(app).lut.is_some()
     });
     let app = h.state();
-    assert_eq!(app.settings.format, vkraw_app::settings::Format::ProRes);
+    // Dropping a LUT keeps EXR format and defaults Apply LUT to off (preview only).
+    assert_eq!(app.settings.format, vkraw_app::settings::Format::Exr);
+    assert!(!app.settings.display.apply_lut);
     assert_eq!(app.settings.display.lut.as_deref(), Some(lut.as_path()));
     // The LUT applies in place of the gamma, which is kept for when it is off.
     assert!(viewer(app).applied_lut().is_some());
@@ -2454,6 +2456,89 @@ fn a_dropped_cube_becomes_the_movie_lut_and_the_rest_is_imported() {
     h.step();
     h.step();
     assert!(h.state().settings.display.lut.is_none());
+}
+
+#[test]
+fn viewer_lut_previews_in_exr_with_independent_shaper_and_optional_prores_baking() {
+    use vkraw_app::{live_color::LutGamut, settings::Format};
+    let d = tempfile::tempdir().unwrap();
+    let raw = shoot(d.path(), 1).join("f0.dng");
+    let lut = d.path().join("Look.cube");
+    let mut text = "LUT_3D_SIZE 2\n".to_string();
+    for i in 0..8 {
+        text += &format!("{} {} {}\n", i & 1, i >> 1 & 1, i >> 2 & 1);
+    }
+    std::fs::write(&lut, text).unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().settings.gamut.mode = vkraw_app::settings::GamutMode::Builtin;
+    h.state_mut().settings.gamut.builtin = "egamut2".into();
+    h.state_mut().settings_changed();
+    h.state_mut().pending_view = Some(raw.canonicalize().unwrap());
+    add(&mut h, vec![raw]);
+    until(&mut h, "EXR preview ready", |app| {
+        viewer(app).state.image().is_some()
+    });
+    let initial_key = viewer(h.state()).state.image().unwrap().processing_key;
+
+    // Load the LUT in EXR mode: preview activates without changing format or baking.
+    h.state_mut().set_lut(Some(lut.clone()));
+    until(&mut h, "LUT loaded in EXR", |app| viewer(app).lut.is_some());
+    assert_eq!(h.state().settings.format, Format::Exr);
+    assert!(!h.state().settings.display.apply_lut);
+    assert_eq!(viewer(h.state()).lut_gamut, LutGamut::Identity);
+
+    // Changing the LUT shaper to AWG4 / LogC4 converts the E-Gamut 2 preview via
+    // a gamut matrix without re-developing or altering the output colorspace.
+    viewer(h.state()).lut_command =
+        Some(crate::viewer_ui::LutCommand::SetShaper("awg4-logc4".into()));
+    until(&mut h, "LUT shaper changed", |app| {
+        viewer(app)
+            .lut
+            .as_ref()
+            .is_some_and(|l| l.colorspace.id == "awg4-logc4")
+    });
+    assert_eq!(h.state().settings.display.colorspace, "egamut2-tlog");
+    assert!(matches!(viewer(h.state()).lut_gamut, LutGamut::Matrix(_)));
+    assert_eq!(
+        viewer(h.state()).state.image().unwrap().processing_key,
+        initial_key
+    );
+
+    // Switching to ProRes keeps Apply LUT off (output stays E-Gamut 2 / T-Log)
+    // until Apply LUT is explicitly enabled, which bakes using the LUT shaper.
+    h.state_mut().settings.format = Format::ProRes;
+    h.state_mut().settings_changed();
+    h.step();
+    let eff = h.state().effective.as_ref().unwrap();
+    assert_eq!(
+        eff.movie.as_ref().unwrap().display.colorspace.id,
+        "egamut2-tlog"
+    );
+    assert!(eff.movie.as_ref().unwrap().display.lut.is_none());
+
+    crate::settings_ui::set(
+        h.state_mut(),
+        "apply-lut",
+        vkraw_app::schema::Value::Bool(true),
+    );
+    h.step();
+    let eff = h.state().effective.as_ref().unwrap();
+    assert_eq!(
+        eff.movie.as_ref().unwrap().display.colorspace.id,
+        "awg4-logc4"
+    );
+    assert_eq!(
+        eff.movie.as_ref().unwrap().display.lut.as_deref(),
+        Some(lut.as_path())
+    );
+    assert!(h.state().settings.inactive("colorspace").is_some());
+
+    // Clearing the LUT via the viewer command also turns Apply LUT back off.
+    viewer(h.state()).lut_command = Some(crate::viewer_ui::LutCommand::Clear);
+    until(&mut h, "LUT cleared", |app| viewer(app).lut.is_none());
+    assert!(!h.state().settings.display.apply_lut);
 }
 
 #[test]

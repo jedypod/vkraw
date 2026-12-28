@@ -274,8 +274,8 @@ pub struct VKrawApp {
     pub(crate) pending_view: Option<PathBuf>,
     /// The viewer frame the queue selection was last matched to.
     synced_target: Option<FrameId>,
-    /// The movie LUT the viewer shows: its colorspace and file, and the loaded LUT.
-    viewer_lut: Option<(LutKey, Option<Arc<crate::render::ViewerLut>>)>,
+    /// The preview LUT the viewer shows: its shaper colorspace and file, and the loaded LUT or error.
+    viewer_lut: Option<(LutKey, Result<Arc<crate::render::ViewerLut>, String>)>,
     /// The docked viewer's area in the last frame; its keys take precedence there.
     pub(crate) docked_viewer: Option<egui::Rect>,
     /// The frame last viewed in each sequence, to return to it.
@@ -1232,6 +1232,7 @@ impl VKrawApp {
             viewer.output_framing = e.exr.framing;
         }
         viewer.correction = effective.as_ref().and_then(|e| viewer.state.correction(e));
+        self.sync_viewer_lut_gamut(viewer, effective.as_ref());
         viewer.clip_exposure = self
             .clip_exposure_row_of(viewer)
             .map(|row| ClipExposureStatus {
@@ -1472,7 +1473,7 @@ impl VKrawApp {
             let shared = self.viewer.clone();
             self.update_preview(ctx, &mut shared.lock().unwrap());
         }
-        let (requested, step, clip_step, current, drops, exposure_drag) = {
+        let (requested, step, clip_step, current, drops, exposure_drag, lut_command) = {
             let mut viewer = self.viewer.lock().unwrap();
             let current = viewer.state.target().map(|t| t.frame);
             (
@@ -1482,8 +1483,32 @@ impl VKrawApp {
                 current,
                 std::mem::take(&mut viewer.drops),
                 std::mem::take(&mut viewer.clip_exposure_delta),
+                viewer.lut_command.take(),
             )
         };
+        if let Some(command) = lut_command {
+            match command {
+                viewer_ui::LutCommand::LoadDialog => {
+                    let directory = self
+                        .settings
+                        .display
+                        .lut
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .map(Into::into);
+                    self.dialogs
+                        .open(ctx, crate::dialogs::Request::LoadLut, directory, None);
+                }
+                viewer_ui::LutCommand::Clear => self.set_lut(None),
+                viewer_ui::LutCommand::SetShaper(id) => {
+                    crate::settings_ui::set(
+                        self,
+                        "lut-shaper",
+                        vkraw_app::schema::Value::Choice(id),
+                    );
+                }
+            }
+        }
         if exposure_drag != 0. {
             self.apply_clip_exposure_drag(exposure_drag);
         }
@@ -1648,46 +1673,93 @@ impl VKrawApp {
             }
         }));
     }
-    /// Show the output LUT in the viewer while display-referred output has one,
-    /// loading it when its file or colorspace changes. A newly loaded LUT
-    /// switches the viewer's LUT preview on.
+    /// Show the loaded LUT in the viewer whenever developed mode has one
+    /// (regardless of output format), loading it when its file or shaper
+    /// colorspace changes. A newly loaded LUT file switches the viewer's LUT
+    /// preview on.
     fn sync_viewer_lut(&mut self, viewer: &mut ViewerShared) {
         let d = &self.settings.display;
-        let wanted = match (&d.lut, self.settings.display_referred()) {
-            (Some(path), true) => vkraw_core::color::colorspace::Colorspace::by_id(&d.colorspace)
-                .ok()
-                .map(|c| (c, path.clone())),
+        let cfa = self.settings.cfa().is_some();
+        viewer.lut_path = d.lut.clone();
+        viewer.lut_shaper = d.lut_shaper.clone();
+        viewer.lut_baked = self.settings.lut_baked();
+        viewer.cfa_mode = cfa;
+        let wanted = match (&d.lut, cfa) {
+            (Some(path), false) => {
+                match vkraw_core::color::colorspace::Colorspace::by_id(&d.lut_shaper) {
+                    Ok(c) => Some(Ok((c, path.clone()))),
+                    Err(e) => Some(Err(format!("{e:#}"))),
+                }
+            }
             _ => None,
         };
-        let key = wanted.as_ref().map(|(c, path)| (c.id, path.clone()));
-        if self.viewer_lut.as_ref().map(|(k, _)| k) != key.as_ref() {
-            self.viewer_lut = wanted.map(|(colorspace, path)| {
-                let loaded = vkraw_core::color::cube::Cube::read(&path).map(|cube| {
-                    Arc::new(crate::render::ViewerLut::new(
-                        vkraw_core::color::output::Transform {
-                            curve: vkraw_core::color::curve::CurveTable::new(colorspace.curve),
-                            cube: Some(cube),
-                        },
-                    ))
-                });
-                let loaded = match loaded {
-                    Ok(lut) => Some(lut),
-                    Err(e) => {
-                        self.info(Level::Error, format!("LUT not shown: {e:#}"));
-                        None
+        let key = match &wanted {
+            Some(Ok((c, path))) => Some((c.id, path.clone())),
+            _ => None,
+        };
+        let previous_path = self.viewer_lut.as_ref().map(|((_, p), _)| p.clone());
+        match wanted {
+            None => {
+                self.viewer_lut = None;
+                viewer.lut = None;
+                viewer.lut_error = None;
+            }
+            Some(Err(err)) => {
+                self.viewer_lut = None;
+                viewer.lut = None;
+                viewer.lut_error = Some(err);
+            }
+            Some(Ok((colorspace, path))) => {
+                if self.viewer_lut.as_ref().map(|(k, _)| k) != key.as_ref() {
+                    let loaded = vkraw_core::color::cube::Cube::read(&path)
+                        .map(|cube| {
+                            Arc::new(crate::render::ViewerLut::new(
+                                colorspace,
+                                vkraw_core::color::output::Transform {
+                                    curve: vkraw_core::color::curve::CurveTable::new(
+                                        colorspace.curve,
+                                    ),
+                                    cube: Some(cube),
+                                },
+                            ))
+                        })
+                        .map_err(|e| format!("{e:#}"));
+                    if let Err(err) = &loaded {
+                        self.info(Level::Error, format!("LUT not shown: {err}"));
                     }
-                };
-                ((colorspace.id, path), loaded)
-            });
-            if self
-                .viewer_lut
-                .as_ref()
-                .is_some_and(|(_, lut)| lut.is_some())
-            {
-                viewer.state.display.lut = true;
+                    let path_changed = previous_path.as_ref() != Some(&path);
+                    let ok = loaded.is_ok();
+                    self.viewer_lut = Some(((colorspace.id, path), loaded));
+                    if ok && path_changed {
+                        viewer.state.display.lut = true;
+                    }
+                }
+                match self.viewer_lut.as_ref().map(|(_, res)| res) {
+                    Some(Ok(lut)) => {
+                        viewer.lut = Some(lut.clone());
+                        viewer.lut_error = None;
+                    }
+                    Some(Err(err)) => {
+                        viewer.lut = None;
+                        viewer.lut_error = Some(err.clone());
+                    }
+                    None => {
+                        viewer.lut = None;
+                        viewer.lut_error = None;
+                    }
+                }
             }
         }
-        viewer.lut = self.viewer_lut.as_ref().and_then(|(_, lut)| lut.clone());
+    }
+    fn sync_viewer_lut_gamut(
+        &self,
+        viewer: &mut ViewerShared,
+        effective: Option<&vkraw_app::settings::Effective>,
+    ) {
+        viewer.lut_gamut = match &viewer.lut {
+            Some(lut) => viewer.state.lut_gamut(effective, &lut.colorspace.gamut()),
+            None => vkraw_app::live_color::LutGamut::Identity,
+        };
     }
     /// Files dropped on a window: one `.cube` loads the movie LUT, the rest are imported.
     pub(crate) fn drop_paths(
@@ -1730,26 +1802,19 @@ impl VKrawApp {
         if self.settings.cfa().is_some() {
             self.info(
                 Level::Error,
-                "LUTs apply to display-referred output of developed frames; turn off CFA export first",
+                "LUT preview applies to developed images; turn off CFA export first",
             );
             return;
-        }
-        if !self.settings.display_referred() {
-            crate::settings_ui::set(
-                self,
-                "format",
-                vkraw_app::schema::Value::Choice(vkraw_app::settings::Format::ProRes.id().into()),
-            );
-            self.info(
-                Level::Info,
-                "Export format switched to ProRes: LUTs apply to display-referred output",
-            );
         }
         self.info(Level::Info, format!("LUT {}", lut.display()));
         self.set_lut(Some(lut));
     }
-    /// Load or clear the output LUT.
+    /// Load or clear the global LUT. Clearing also turns off Apply LUT so a
+    /// later preview LUT does not unexpectedly bake into display-referred output.
     pub(crate) fn set_lut(&mut self, lut: Option<PathBuf>) {
+        if lut.is_none() && self.settings.display.apply_lut {
+            crate::settings_ui::set(self, "apply-lut", vkraw_app::schema::Value::Bool(false));
+        }
         crate::settings_ui::set(self, "lut", vkraw_app::schema::Value::Path(lut));
     }
     fn on_dialog(&mut self, ctx: &egui::Context, request: Request, paths: Vec<PathBuf>) {
@@ -1965,6 +2030,8 @@ impl eframe::App for VKrawApp {
             }
             if self.is_playing() {
                 self.update_playback(ctx, &mut viewer);
+                self.sync_viewer_lut(&mut viewer);
+                self.sync_viewer_lut_gamut(&mut viewer, None);
             } else {
                 self.follow_selection(&mut viewer);
                 self.update_preview(ctx, &mut viewer);

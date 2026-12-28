@@ -228,6 +228,21 @@ fn settings_from(mut raw: toml::Value, registries: &Registries) -> Result<(Setti
             table.insert("display".into(), display.into());
         }
     }
+    // Before the global preview LUT, any loaded LUT always baked into
+    // display-referred output using display.colorspace as its shaper.
+    if let toml::Value::Table(table) = &mut raw
+        && let Some(toml::Value::Table(display)) = table.get_mut("display")
+        && display.contains_key("lut")
+    {
+        if !display.contains_key("lut-shaper")
+            && let Some(space) = display.get("colorspace").cloned()
+        {
+            display.insert("lut-shaper".into(), space);
+        }
+        if !display.contains_key("apply-lut") {
+            display.insert("apply-lut".into(), toml::Value::Boolean(true));
+        }
+    }
     let settings: Settings = raw.clone().try_into().context("invalid settings values")?;
     if let (toml::Value::Table(found), toml::Value::Table(known)) =
         (&raw, toml::Value::try_from(&settings)?)
@@ -1002,6 +1017,8 @@ mod tests {
         s.fps = 24000. / 1001.;
         s.display.colorspace = "awg3-logc3".into();
         s.display.lut = Some("/looks/show.cube".into());
+        s.display.lut_shaper = "awg4-logc4".into();
+        s.display.apply_lut = true;
         s.display.lut_output = crate::settings::LutOutput::Rec2100Pq;
         let text = preset_text("movie", &s).unwrap();
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
@@ -1030,11 +1047,27 @@ mod tests {
         let s = loaded.value.1;
         assert_eq!(s.prores.profile, "4444");
         assert_eq!(s.display.colorspace, "awg3-logc3");
+        assert_eq!(s.display.lut_shaper, "awg3-logc3");
+        assert!(s.display.apply_lut);
         assert_eq!(
             s.display.lut.as_deref(),
             Some(Path::new("/looks/show.cube"))
         );
         assert_eq!(s.display.lut_output, crate::settings::LutOutput::Rec2100Pq);
+    }
+    #[test]
+    fn legacy_display_lut_migrates_shaper_and_apply_lut() {
+        let old = format!(
+            "format = \"{FORMAT}\"\nversion = 2\nname = \"legacy\"\n[settings]\nformat = \"prores\"\n\
+             [settings.display]\ncolorspace = \"awg4-logc4\"\n\
+             lut = \"/looks/show.cube\"\nlut-output = \"rec709\"\n"
+        );
+        let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        let d = &loaded.value.1.display;
+        assert_eq!(d.colorspace, "awg4-logc4");
+        assert_eq!(d.lut_shaper, "awg4-logc4");
+        assert!(d.apply_lut);
     }
     #[test]
     fn pixel_aspect_round_trips_in_presets_and_sessions_and_defaults_to_auto() {

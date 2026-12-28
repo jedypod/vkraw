@@ -214,6 +214,22 @@ impl ViewerState {
             && self.error.is_none();
         waiting.then(|| image.correction(effective)).flatten()
     }
+    /// How the displayed image maps into a preview LUT's shaper `gamut`.
+    pub fn lut_gamut(
+        &self,
+        effective: Option<&Effective>,
+        gamut: &vkraw_core::color::gamut::Gamut,
+    ) -> crate::live_color::LutGamut {
+        let Some(image) = self.image.as_ref() else {
+            return crate::live_color::LutGamut::Identity;
+        };
+        let waiting = effective.is_some_and(|e| {
+            self.target.as_ref().is_some_and(|t| t.frame == image.frame)
+                && image.processing_key != e.processing_key()
+                && self.error.is_none()
+        });
+        image.lut_gamut(effective, waiting, gamut)
+    }
     /// The developing stage, and whether a batch is running.
     pub fn stage(&self) -> Option<(Stage, bool)> {
         self.stage
