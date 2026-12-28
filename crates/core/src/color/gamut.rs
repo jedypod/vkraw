@@ -40,7 +40,7 @@ impl Gamut {
     /// Presentation name of a built-in gamut, or its identifier.
     pub fn builtin_label(name: &str) -> &str {
         match name {
-            "egamut2" => "E-Gamut 2",
+            "egamut2" => "FilmLight E-Gamut 2",
             "acescg" => "ACEScg (AP1)",
             "rec2020" => "Rec.2020",
             "awg3" => "ARRI Wide Gamut 3",
@@ -48,12 +48,12 @@ impl Gamut {
             "dwg" => "DaVinci Wide Gamut",
             "xyz-d65" => "CIE XYZ (D65), stored in RGB",
             "ap0" => "ACES 2065-1 (AP0)",
-            "egamut" => "E-Gamut",
-            "sgamut3" => "S-Gamut3",
-            "sgamut3cine" => "S-Gamut3.Cine",
-            "rwg" => "REDWideGamutRGB",
+            "egamut" => "FilmLight E-Gamut",
+            "sgamut3" => "Sony S-Gamut3",
+            "sgamut3cine" => "Sony S-Gamut3.Cine",
+            "rwg" => "RED Wide Gamut RGB",
             "cgamut" => "Canon Cinema Gamut",
-            "vgamut" => "V-Gamut",
+            "vgamut" => "Panasonic V-Gamut",
             "dgamut" => "DJI D-Gamut",
             "bmdwg5" => "Blackmagic Wide Gamut (Gen 5)",
             other => other,
