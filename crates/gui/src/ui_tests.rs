@@ -350,7 +350,7 @@ fn sequences_scrub_existing_frames_preserve_group_selection_and_export_every_mem
     });
     let run = h.state().run.as_ref().unwrap();
     assert_eq!((run.submitted, run.succeeded, run.failed), (4, 4, 0));
-    for stem in ["take.00001", "take.00003", "take.00004", "take.00005"] {
+    for stem in ["take.01001", "take.01003", "take.01004", "take.01005"] {
         assert!(out.join("take").join(format!("{stem}.exr")).is_file());
     }
 }
@@ -3365,7 +3365,7 @@ fn playback_loops_between_the_in_and_out_points_and_only_they_export() {
     let run = h.state().run.as_ref().unwrap();
     assert_eq!((run.submitted, run.succeeded, run.failed), (2, 2, 0));
     let out = d.path().join("out").join("take");
-    for stem in ["take.00003", "take.00004"] {
+    for stem in ["take.01003", "take.01004"] {
         assert!(out.join(format!("{stem}.exr")).is_file(), "{stem}");
     }
     assert_eq!(files(&out), 2);

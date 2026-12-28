@@ -1070,6 +1070,20 @@ mod tests {
         assert!(d.apply_lut);
     }
     #[test]
+    fn start_frame_defaults_to_1001_and_round_trips_auto_and_numbers() {
+        assert_eq!(Settings::default().start_frame, Some(1001));
+        for start in [None, Some(0), Some(1), Some(1001)] {
+            let s = Settings {
+                start_frame: start,
+                ..Default::default()
+            };
+            let text = preset_text("start", &s).unwrap();
+            let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+            assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+            assert_eq!(loaded.value.1.start_frame, start);
+        }
+    }
+    #[test]
     fn pixel_aspect_round_trips_in_presets_and_sessions_and_defaults_to_auto() {
         use crate::settings::PixelAspectMode;
         let s = Settings {

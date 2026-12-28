@@ -1467,7 +1467,7 @@ static FIELDS: &[Field] = &[
         id: "start-frame",
         label: "Start frame",
         group: Group::Output,
-        help: "Number of each sequence's first frame. Auto keeps file sequences' own numbers and starts clips at 1001.",
+        help: "Number of each sequence's first frame (default 1001). Auto keeps file sequences' own numbers and starts clips at 1001.",
         kind: |_| Kind::Integer {
             min: 0,
             max: u32::MAX as u64,

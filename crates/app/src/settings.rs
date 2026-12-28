@@ -701,8 +701,9 @@ pub struct Settings {
     /// Play a clip, and write its movie, at the rate the clip records, when
     /// it records one; otherwise at [`Self::fps`].
     pub use_clip_fps: bool,
-    /// First output frame number; None keeps file sequences' numbers and
-    /// starts clips at 1001.
+    /// First output frame number (default 1001); None (`auto`) keeps file
+    /// sequences' own numbers and starts clips at 1001.
+    #[serde(with = "start_frame_serde")]
     pub start_frame: Option<u64>,
     /// Where the declared pixel aspect ratio comes from.
     pub pixel_aspect: PixelAspectMode,
@@ -775,7 +776,7 @@ impl Default for Settings {
             sequence_name: crate::sequence_name::DEFAULT.into(),
             fps: 24.,
             use_clip_fps: true,
-            start_frame: None,
+            start_frame: Some(crate::sequence_name::CLIP_START),
             pixel_aspect: PixelAspectMode::Auto,
             pixel_aspect_ratio: 1.,
             existing: Existing::Skip,
@@ -1676,6 +1677,31 @@ impl Settings {
         })
     }
 }
+mod start_frame_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Number(u64),
+        Auto(String),
+    }
+    pub fn serialize<S: Serializer>(value: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(n) => s.serialize_u64(*n),
+            None => s.serialize_str("auto"),
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        match Repr::deserialize(d)? {
+            Repr::Number(n) => Ok(Some(n)),
+            Repr::Auto(s) if s.eq_ignore_ascii_case("auto") => Ok(None),
+            Repr::Auto(s) => Err(serde::de::Error::custom(format!(
+                "expected a start frame number or \"auto\", got {s:?}"
+            ))),
+        }
+    }
+}
+
 /// A Bayer layout by name, ignoring ASCII case.
 pub fn parse_cfa_layout(name: &str) -> Option<BayerPattern> {
     BayerPattern::ALL

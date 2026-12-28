@@ -666,10 +666,14 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                     if let Some(auto) = auto {
                         let mut is_auto = current.is_none();
                         if ui.checkbox(&mut is_auto, *auto).changed() {
+                            let fallback = match d.default {
+                                Value::Integer(Some(n)) => n,
+                                _ => *min.max(&1),
+                            };
                             set(
                                 app,
                                 &d.id,
-                                Value::Integer(if is_auto { None } else { Some(*min.max(&1)) }),
+                                Value::Integer(if is_auto { None } else { Some(fallback) }),
                             );
                         }
                     }

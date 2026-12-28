@@ -296,13 +296,13 @@ is its folder. Tokens: `{name}` (the clip's stem, or the files' prefix without
 trailing separators), `{dir}` (the folder holding the frames or clip),
 `{width}` and `{height}` (recorded resolution), and the frame number as `%05d`,
 `%d` or `#####` (one `#` per digit). Folders are separated by `/`.
-`--start-frame N` renumbers each sequence from N; by default clips start at
-1001 and file sequences keep their own numbers.
+`--start-frame N` renumbers each sequence from N (default 1001); `--start-frame auto`
+keeps file sequences' own numbers and starts clips at 1001.
 
 | Source | `{name}/{name}.%05d` (default) | `{name}.%05d` |
 | --- | --- | --- |
 | `shoot/A001.MLV`, frame 0 | `shoot/A001/A001.01001.exr` | `shoot/A001.01001.exr` |
-| `shoot/A001/A001_0001.dng` | `shoot/A001/A001.00001.exr` | `shoot/A001.00001.exr` |
+| `shoot/A001/A001_0001.dng` | `shoot/A001/A001.01001.exr` | `shoot/A001.01001.exr` |
 
 `{width}x{height}/{name}.%05d` sorts outputs into resolution folders. A name
 that still ends in `.exr`, `.jpg` or `.jpeg`, as names did before JPEG output,

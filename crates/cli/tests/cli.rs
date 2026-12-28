@@ -669,9 +669,9 @@ fn failed_frames_warn_and_a_serial_batch_continues_to_later_valid_frames() {
         log.contains("warning:") && log.contains("frame1.DNG") && log.contains("1 frame errors"),
         "{log}"
     );
-    // The frames form a sequence, which takes raw/'s place as frame/.
-    assert!(!output.join("frame/frame.00001.exr").exists());
-    for frame in ["frame.00002.exr", "frame.00003.exr"] {
+    // The frames form a sequence, which takes raw/'s place as frame/, starting at 1001.
+    assert!(!output.join("frame/frame.01001.exr").exists());
+    for frame in ["frame.01002.exr", "frame.01003.exr"] {
         exr::prelude::read_first_flat_layer_from_file(output.join("frame").join(frame)).unwrap();
     }
 }

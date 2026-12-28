@@ -176,8 +176,8 @@ fn sequence_detection_renames_frames_and_bypass_keeps_names_with_identical_pixel
     let source = d.path().join("take");
     std::fs::create_dir(&source).unwrap();
     let names = ["clip_000001", "clip_2", "clip_000003"];
-    // The default sequence name with sequences detected.
-    let renamed = ["clip.00001", "clip.00002", "clip.00003"];
+    // The default sequence name (starting at 1001) with sequences detected.
+    let renamed = ["clip.01001", "clip.01002", "clip.01003"];
     for name in names {
         std::fs::write(
             source.join(format!("{name}.DNG")),

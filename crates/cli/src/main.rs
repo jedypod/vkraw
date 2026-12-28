@@ -70,8 +70,8 @@ struct Cli {
     ignore_orientation: bool,
     #[arg(long, value_name = "TEMPLATE", help_heading = "Output", help = help("sequence-name"))]
     sequence_name: Option<String>,
-    #[arg(long, value_name = "N", help_heading = "Output", help = help("start-frame"))]
-    start_frame: Option<u64>,
+    #[arg(long, value_name = "N|auto", value_parser = parse_start_frame, help_heading = "Output", help = help("start-frame"))]
+    start_frame: Option<StartFrameArg>,
     #[arg(long, value_name = "auto|RATIO", value_parser = pixel_aspect, help_heading = "Output",
         help = pixel_aspect_help())]
     pixel_aspect: Option<PixelAspect>,
@@ -444,6 +444,23 @@ fn fps(text: &str) -> std::result::Result<f64, String> {
 }
 /// `auto`, or a custom ratio such as 2 or 1.33; the range is checked when
 /// settings resolve.
+#[derive(Clone, Copy)]
+enum StartFrameArg {
+    Auto,
+    Number(u64),
+}
+fn parse_start_frame(text: &str) -> std::result::Result<StartFrameArg, String> {
+    if text.eq_ignore_ascii_case("auto") {
+        return Ok(StartFrameArg::Auto);
+    }
+    let n: u64 = text
+        .parse()
+        .map_err(|_| format!("invalid start frame '{text}': expected a whole number or auto"))?;
+    if n > u32::MAX as u64 {
+        return Err(format!("start frame must be at most {}", u32::MAX));
+    }
+    Ok(StartFrameArg::Number(n))
+}
 fn pixel_aspect(text: &str) -> std::result::Result<PixelAspect, String> {
     if text.eq_ignore_ascii_case("auto") {
         return Ok(PixelAspect::Auto);
@@ -571,7 +588,11 @@ fn settings(c: &Cli) -> Result<Settings> {
         values.push(("sequence-name", Value::Text(template.clone())));
     }
     if let Some(start) = c.start_frame {
-        values.push(("start-frame", Value::Integer(Some(start))));
+        let value = match start {
+            StartFrameArg::Auto => None,
+            StartFrameArg::Number(n) => Some(n),
+        };
+        values.push(("start-frame", Value::Integer(value)));
     }
     if let Some(PixelAspect::Custom(ratio)) = c.pixel_aspect {
         values.extend([
