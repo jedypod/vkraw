@@ -24,7 +24,7 @@ pub struct PostFilter {
 /// The 9 taps as float32, shared by the CPU filter and the device shader.
 pub type Taps = [f32; 9];
 impl PostFilter {
-    pub const DEFAULT: Self = Self { sharpen: 0.15 };
+    pub const DEFAULT: Self = Self { sharpen: 0.1 };
     /// Dependency radius each pass adds per side.
     pub const RADIUS: usize = 4;
     /// Where the raised cosine starts and ends, in cycles per pixel.
@@ -173,7 +173,7 @@ pub static SHARPEN: Setting = Setting {
         min_exclusive: false,
         log: false,
     },
-    default: 0.15,
+    default: 0.1,
     unit: "",
     slider: Some((0., 0.5)),
 };

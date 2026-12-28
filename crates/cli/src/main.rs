@@ -615,11 +615,13 @@ fn settings(c: &Cli) -> Result<Settings> {
     match c.resize {
         None | Some(Resize::Native) => {}
         Some(Resize::Scale(s)) => values.extend([
-            ("resize", choice("scale")),
+            ("resize", Value::Bool(true)),
+            ("resize-method", choice("scale")),
             ("resize-scale", Value::Float(s)),
         ]),
         Some(Resize::LongEdge(l)) => values.extend([
-            ("resize", choice("long-edge")),
+            ("resize", Value::Bool(true)),
+            ("resize-method", choice("long-edge")),
             ("resize-long-edge", Value::Integer(Some(l as u64))),
         ]),
     }
@@ -1866,7 +1868,7 @@ mod tests {
         assert_eq!(on.develop.algorithm.setting_values(), [1.]);
         assert_eq!(
             on.develop.algorithm.post_filter().map(|f| f.sharpen),
-            Some(0.15)
+            Some(0.1)
         );
         assert!(Cli::try_parse_from(["vkraw", "--cfa", "--sharpen", "0.3", "frame.DNG"]).is_err());
     }

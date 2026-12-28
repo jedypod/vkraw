@@ -866,7 +866,7 @@ fn lowpass_stays_enabled_for_half_size() {
         assert_eq!(effective.develop.algorithm.name(), "half");
         effective.develop.algorithm.post_filter()
     };
-    assert_eq!(filter(&h).map(|f| f.sharpen), Some(0.15));
+    assert_eq!(filter(&h).map(|f| f.sharpen), Some(0.1));
     // Clicking it turns the filter off, as on any other algorithm.
     lowpass.click();
     h.step();
@@ -3681,9 +3681,11 @@ fn hidden_sub_parameters_crop_checkbox_and_prores_profile_order() {
     h.get_by_label("Crop and size").click_accesskit();
     h.step();
 
-    // Crop to aspect is a checkbox; Aspect ratio is hidden until checked.
+    // Crop to aspect and Resize are checkboxes; their sub-parameters stay
+    // hidden until checked.
     let crop_cb = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Crop to aspect");
     assert!(!visible(&h, "Aspect ratio"));
+    assert!(!visible(&h, "Resize method"));
     assert!(!visible(&h, "Scale"));
     assert!(!visible(&h, "Long edge"));
     assert!(!visible(&h, "Filter"));
@@ -3696,14 +3698,19 @@ fn hidden_sub_parameters_crop_checkbox_and_prores_profile_order() {
     );
     assert!(visible(&h, "Aspect ratio"));
 
-    // Resize sub-parameters appear only for the active resize mode.
-    h.state_mut().settings.framing.resize = ResizeMode::Scale;
+    // Enabling Resize via its checkbox reveals Resize method, Scale, and Filter.
+    let resize_cb = h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Resize");
+    resize_cb.click_accesskit();
     h.step();
+    h.step();
+    assert_eq!(h.state().settings.framing.resize, ResizeMode::Scale);
+    assert!(visible(&h, "Resize method"));
     assert!(visible(&h, "Scale"));
     assert!(visible(&h, "Filter"));
     assert!(!visible(&h, "Long edge"));
     h.state_mut().settings.framing.resize = ResizeMode::LongEdge;
     h.step();
+    assert!(visible(&h, "Resize method"));
     assert!(visible(&h, "Long edge"));
     assert!(visible(&h, "Filter"));
     assert!(!visible(&h, "Scale"));

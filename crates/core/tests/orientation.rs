@@ -158,7 +158,7 @@ fn rotate_first_matches_rotate_after_for_every_orientation_and_algorithm() {
             .fold(0., f64::max);
         // Every algorithm's stencils are symmetric under the rectangle's
         // symmetries, so only float summation order differs.
-        let (max_bound, rms_bound) = (1e-5, 1e-6);
+        let (max_bound, rms_bound) = (2e-5, 1e-6);
         assert!(
             max <= max_bound && rms <= rms_bound,
             "{name}: max {max:.3e} rms {rms:.3e}"

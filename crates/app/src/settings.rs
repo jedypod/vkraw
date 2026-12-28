@@ -442,6 +442,29 @@ impl ResizeMode {
         }
     }
 }
+/// Which active resize mode is selected when Resize is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResizeMethod {
+    #[default]
+    Scale,
+    LongEdge,
+}
+impl ResizeMethod {
+    pub const ALL: [Self; 2] = [Self::Scale, Self::LongEdge];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Scale => "scale",
+            Self::LongEdge => "long-edge",
+        }
+    }
+    pub fn mode(self) -> ResizeMode {
+        match self {
+            Self::Scale => ResizeMode::Scale,
+            Self::LongEdge => ResizeMode::LongEdge,
+        }
+    }
+}
 /// Output crop and size, for every format ([`Framing`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -451,6 +474,7 @@ pub struct FramingSettings {
     pub crop_aspect_ratio: f64,
     pub square_pixels: bool,
     pub resize: ResizeMode,
+    pub resize_method: ResizeMethod,
     pub resize_scale: f64,
     pub resize_long_edge: u64,
     /// A [`Filter`] name.
@@ -463,6 +487,7 @@ impl Default for FramingSettings {
             crop_aspect_ratio: 2.39,
             square_pixels: false,
             resize: ResizeMode::Native,
+            resize_method: ResizeMethod::Scale,
             resize_scale: 0.5,
             resize_long_edge: 1920,
             resize_filter: Filter::default().name().into(),
@@ -2081,7 +2106,7 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.algorithm, "dmod");
         assert!(s.lowpass);
-        assert_eq!(s.sharpen, 0.15);
+        assert_eq!(s.sharpen, 0.1);
         assert_eq!(s.demosaic_transfer, "log");
         assert_eq!(s.highlight, "rhi");
         assert_eq!(s.compression, "zips");
@@ -2100,7 +2125,7 @@ mod tests {
         assert_eq!(e.develop.algorithm.setting_values(), [1.]);
         assert_eq!(
             e.develop.algorithm.post_filter(),
-            Some(vkraw_core::postfilter::PostFilter { sharpen: 0.15 })
+            Some(vkraw_core::postfilter::PostFilter { sharpen: 0.1 })
         );
     }
     #[test]
@@ -2124,7 +2149,7 @@ mod tests {
         s.sharpen = 1.5;
         let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
         assert_eq!(issues[0].field, "sharpen");
-        s.sharpen = 0.15;
+        s.sharpen = 0.1;
         s.set_algorithm_value("dmod", "diag", 0.5);
         let issues = s.resolve(&Registries::BUILTIN).err().unwrap();
         assert_eq!(issues[0].field, "algorithm.dmod.diag");
@@ -2143,7 +2168,7 @@ mod tests {
         assert_eq!(e.develop.algorithm.name(), "half");
         assert_eq!(
             e.develop.algorithm.post_filter().map(|f| f.sharpen),
-            Some(0.15)
+            Some(0.1)
         );
     }
     #[test]

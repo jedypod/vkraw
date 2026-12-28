@@ -12,7 +12,9 @@ fn variant(name: &str) -> Algorithm {
     match name {
         "diag" => Arc::new(DMOD),
         "nodiag" => Arc::new(Dmod { diag: false }),
-        "default" => Filtered::wrap(Arc::new(DMOD), PostFilter::DEFAULT),
+        // The frozen dmod-linear.csv fixture's "default" variant was generated
+        // with post_taps(0.15).
+        "default" => Filtered::wrap(Arc::new(DMOD), PostFilter { sharpen: 0.15 }),
         _ => panic!("variant {name}"),
     }
 }

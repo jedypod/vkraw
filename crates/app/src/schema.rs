@@ -10,7 +10,7 @@ use crate::{
     settings::{
         BackendChoice, ClipExposureMode, Crop, CropAspectMode, DecoderDownscale, Existing, Format,
         GamutMode, GpuMemory, Inactive, KELVIN, LateralCaMode, LutOutput, Mode, PixelAspectMode,
-        ResizeMode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
+        ResizeMethod, ResizeMode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use std::path::PathBuf;
@@ -1599,23 +1599,39 @@ static FIELDS: &[Field] = &[
     },
     Field {
         id: "resize",
-        label: "Size",
+        label: "Resize",
         group: Group::Framing,
         help: "Resample to a new size of the same shape. EXRs resample their scene-linear RGB; ProRes and JPEG their colorspace's log codes, before the LUT.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.framing.resize != ResizeMode::Native),
+        set: |s, v| {
+            v.bool().map(|on| {
+                s.framing.resize = if on {
+                    s.framing.resize_method.mode()
+                } else {
+                    ResizeMode::Native
+                };
+            })
+        },
+        inactive: framed,
+    },
+    Field {
+        id: "resize-method",
+        label: "Resize method",
+        group: Group::Framing,
+        help: "How the resampled output size is specified: by scale factor or by long edge in pixels.",
         kind: |_| {
             Kind::Choice(vec![
                 choice(
-                    ResizeMode::Native.id(),
-                    "Native",
-                    "The cropped frame's own size.",
-                ),
-                choice(
-                    ResizeMode::Scale.id(),
+                    ResizeMethod::Scale.id(),
                     "Scale",
                     "Both dimensions times a factor.",
                 ),
                 choice(
-                    ResizeMode::LongEdge.id(),
+                    ResizeMethod::LongEdge.id(),
                     "Long edge",
                     "The longer dimension in pixels.",
                 ),
@@ -1624,11 +1640,27 @@ static FIELDS: &[Field] = &[
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Choice(s.framing.resize.id().into()),
-        set: |s, v| {
-            find(&ResizeMode::ALL, ResizeMode::id, &v.choice()?).map(|m| s.framing.resize = m)
+        get: |s| {
+            let method = match s.framing.resize {
+                ResizeMode::Scale => ResizeMethod::Scale,
+                ResizeMode::LongEdge => ResizeMethod::LongEdge,
+                ResizeMode::Native => s.framing.resize_method,
+            };
+            Value::Choice(method.id().into())
         },
-        inactive: framed,
+        set: |s, v| {
+            find(&ResizeMethod::ALL, ResizeMethod::id, &v.choice()?).map(|m| {
+                s.framing.resize_method = m;
+                if s.framing.resize != ResizeMode::Native {
+                    s.framing.resize = m.mode();
+                }
+            })
+        },
+        inactive: |s| {
+            framed(s).or_else(|| {
+                (s.framing.resize == ResizeMode::Native).then_some("Enable Resize to use")
+            })
+        },
     },
     Field {
         id: "resize-scale",
@@ -1877,6 +1909,7 @@ pub fn inactive_behavior(id: &str) -> InactiveBehavior {
         | "lut-output"
         | "pixel-aspect-ratio"
         | "crop-aspect-ratio"
+        | "resize-method"
         | "resize-scale"
         | "resize-long-edge"
         | "resize-filter" => InactiveBehavior::Hide,
@@ -2213,6 +2246,36 @@ mod tests {
         assert_eq!(s.framing.crop_aspect, CropAspectMode::Off);
         assert_eq!(s.get(&registries, "crop-aspect"), Some(Value::Bool(false)));
 
+        let resize = find("resize");
+        assert!(matches!(resize.kind, Kind::Bool));
+        assert_eq!(resize.default, Value::Bool(false));
+        assert_eq!(resize.inactive_behavior, InactiveBehavior::Disable);
+        let resize_method = find("resize-method");
+        let Kind::Choice(ref methods) = resize_method.kind else {
+            panic!("resize-method should be a choice");
+        };
+        assert_eq!(
+            methods.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["scale", "long-edge"]
+        );
+        s.set(&registries, "resize", Value::Bool(true)).unwrap();
+        assert_eq!(s.framing.resize, ResizeMode::Scale);
+        s.set(
+            &registries,
+            "resize-method",
+            Value::Choice("long-edge".into()),
+        )
+        .unwrap();
+        assert_eq!(s.framing.resize, ResizeMode::LongEdge);
+        s.set(&registries, "resize", Value::Bool(false)).unwrap();
+        assert_eq!(s.framing.resize, ResizeMode::Native);
+        s.set(&registries, "resize", Value::Bool(true)).unwrap();
+        assert_eq!(
+            s.framing.resize,
+            ResizeMode::LongEdge,
+            "re-enabling Resize restores the chosen method"
+        );
+
         for id in [
             "sharpen",
             "wb-gains",
@@ -2221,6 +2284,7 @@ mod tests {
             "gamut-primaries",
             "gamut-matrix",
             "crop-aspect-ratio",
+            "resize-method",
             "resize-scale",
             "resize-long-edge",
             "resize-filter",
