@@ -5,11 +5,11 @@
 //! [0, 1], then apply display gamma G in [0.2, 4] as X^(1/G).
 //! The result is the encoded SDR value at the final presentation boundary.
 //!
-//! With a movie LUT loaded (an export setting the viewer mirrors), the scaled
-//! sample is encoded by the movie colorspace's curve table and looked up in the
-//! LUT instead of being tonescaled and gamma encoded; the LUT output is
-//! clamped to [0, 1] and shown as it is. The LUT can be switched off to see the
-//! tonescale and gamma again.
+//! With a preview LUT active, the scaled sample is encoded by the LUT's shaper
+//! curve table and looked up in the 3D LUT instead of being tonescaled, then
+//! clamped to [0, 1] and encoded by the post-LUT display gamma (`lut_gamma`,
+//! default 1.0). The LUT can be switched off to see the tonescale and linear
+//! gamma (`gamma`, default 2.2) again.
 //! Display controls never change processing or exports.
 use vkraw_core::color::output::Transform;
 
@@ -29,6 +29,7 @@ pub fn tonescale(x: f32) -> f32 {
 pub const GAMMA_MIN: f32 = 0.2;
 pub const GAMMA_MAX: f32 = 4.0;
 pub const GAMMA_DEFAULT: f32 = 2.2;
+pub const LUT_GAMMA_DEFAULT: f32 = 1.0;
 pub const EXPOSURE_MIN: f32 = -6.;
 pub const EXPOSURE_MAX: f32 = 6.;
 /// Slider ticks in stops; quarter-track positions.
@@ -119,9 +120,13 @@ impl Channels {
 pub struct Display {
     pub exposure: f32,
     pub gamma: f32,
+    /// Post-LUT display gamma (default 1.0), applied after the 3D LUT while
+    /// LUT preview is active. Separate from `gamma` (default 2.2) so toggling
+    /// the LUT on and off preserves each mode's gamma.
+    pub lut_gamma: f32,
     pub tonescale: bool,
     pub channels: Channels,
-    /// Apply the movie LUT, when one is loaded, in place of tonescale and gamma.
+    /// Apply the preview LUT, when one is loaded, in place of tonescale.
     pub lut: bool,
 }
 impl Default for Display {
@@ -129,6 +134,7 @@ impl Default for Display {
         Self {
             exposure: 0.,
             gamma: GAMMA_DEFAULT,
+            lut_gamma: LUT_GAMMA_DEFAULT,
             tonescale: true,
             channels: Channels::Rgb,
             lut: true,
@@ -150,13 +156,14 @@ impl Display {
     }
 }
 impl Display {
-    /// D for one pixel through a LUT, which already encodes for display, so
-    /// no gamma applies; None for a nonfinite sample.
+    /// D for one pixel through a LUT: exposure before the shaper curve and
+    /// 3D LUT, clamp to [0, 1], then post-LUT gamma (`lut_gamma`); None for a
+    /// nonfinite sample.
     pub fn encode_lut(&self, rgb: [f32; 3], transform: &Transform) -> Option<[f32; 3]> {
         rgb.iter().all(|v| v.is_finite()).then(|| {
             let scale = self.scale();
             let x = self.channels.select(rgb).map(|v| v * scale);
-            transform.apply(x).map(|d| d.clamp(0., 1.))
+            transform.apply(x).map(|d| encode(d, 1., self.lut_gamma))
         })
     }
 }
@@ -257,19 +264,29 @@ mod tests {
         };
         let rgb = [0.05, 0.09, 0.4];
         let codes = [0.8, 0.18, 0.1].map(|v| transform.curve.apply(v));
+        // Default lut_gamma is 1.0, so non-LUT gamma (2.4) does not double-gamma the LUT.
         let shown = display.encode_lut(rgb, &transform).unwrap();
         for (a, b) in shown.into_iter().zip(codes) {
             assert!((a - b).abs() < 1e-6, "{shown:?} vs {codes:?}");
         }
+        // Adjusting lut_gamma applies power-law gamma after the LUT.
+        display.lut_gamma = 2.0;
+        let gamma_shown = display.encode_lut(rgb, &transform).unwrap();
+        for (a, b) in gamma_shown.into_iter().zip(codes) {
+            let expected = b.clamp(0., 1.).sqrt();
+            assert!((a - expected).abs() < 1e-6, "{gamma_shown:?} vs {expected}");
+        }
+        display.lut_gamma = LUT_GAMMA_DEFAULT;
         display.channels = Channels::Green;
         let grey = display.encode_lut(rgb, &transform).unwrap();
         assert_eq!(grey, [transform.curve.apply(0.18); 3]);
         assert!(display.encode_lut([f32::NAN, 0., 0.], &transform).is_none());
         // Sessions written before the LUT switch apply a loaded LUT, and ones
-        // that saved a gamma to restore after it still load.
+        // that saved a gamma to restore after it still load with lut_gamma 1.0.
         let old: Display =
             toml::from_str("exposure = 0.0\ngamma = 1.0\ngamma-before-lut = 2.2\n").unwrap();
         assert!(old.lut);
+        assert_eq!(old.lut_gamma, 1.0);
         for lut in [false, true] {
             let display = Display {
                 lut,

@@ -93,6 +93,8 @@ pub struct ViewerShared {
     fresh: bool,
     exposure_text: String,
     gamma_text: String,
+    /// Whether `gamma_text` currently mirrors `lut_gamma` rather than `gamma`.
+    gamma_for_lut: bool,
     exposure_error: Option<String>,
     gamma_error: Option<String>,
     pub render_state: Option<egui_wgpu::RenderState>,
@@ -270,6 +272,7 @@ impl ViewerShared {
             fresh: true,
             exposure_text: String::new(),
             gamma_text: String::new(),
+            gamma_for_lut: false,
             exposure_error: None,
             gamma_error: None,
             render_state: None,
@@ -422,9 +425,27 @@ impl ViewerShared {
             .as_ref()
             .filter(|_| self.state.display.lut && self.lut_gamut != LutGamut::Unavailable)
     }
+    pub fn active_gamma(&self) -> f32 {
+        if self.applied_lut().is_some() {
+            self.state.display.lut_gamma
+        } else {
+            self.state.display.gamma
+        }
+    }
+    fn active_gamma_mut(&mut self) -> (&mut f32, f32) {
+        if self.applied_lut().is_some() {
+            (
+                &mut self.state.display.lut_gamma,
+                display::LUT_GAMMA_DEFAULT,
+            )
+        } else {
+            (&mut self.state.display.gamma, display::GAMMA_DEFAULT)
+        }
+    }
     pub fn sync_display_text(&mut self) {
         self.exposure_text = format!("{:+.2}", self.state.display.exposure);
-        self.gamma_text = format!("{:.2}", self.state.display.gamma);
+        self.gamma_for_lut = self.applied_lut().is_some();
+        self.gamma_text = format!("{:.2}", self.active_gamma());
         self.exposure_error = None;
         self.gamma_error = None;
     }
@@ -1106,11 +1127,13 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
         }
         ui.separator();
         let lut_applied = s.applied_lut().is_some();
-        ui.add_enabled_ui(!lut_applied, |ui| gamma_controls(ui, s));
+        gamma_controls(ui, s, lut_applied);
         ui.separator();
         if ui
             .button("Reset display")
-            .on_hover_text("Exposure 0 EV, LUT on, tonescale on, gamma 2.2, RGB (Shift+R)")
+            .on_hover_text(
+                "Exposure 0 EV, LUT on, tonescale on, gamma 2.2 (1.0 with LUT), RGB (Shift+R)",
+            )
             .clicked()
         {
             s.reset_display();
@@ -1138,9 +1161,9 @@ fn controls(ui: &mut Ui, s: &mut ViewerShared) {
 fn lut_controls(ui: &mut Ui, s: &mut ViewerShared) {
     let lut_available = s.lut.is_some() && s.lut_gamut != LutGamut::Unavailable;
     let enabled_tip = if s.lut_baked {
-        "Previews the loaded .cube LUT through its shaper colorspace, without tonescale or gamma. Preview toggle only; Apply LUT is on in Output Settings so display-referred exports still bake it."
+        "Previews the loaded .cube LUT through its shaper colorspace (exposure before the LUT, gamma after it, no tonescale). Preview toggle only; Apply LUT is on in Output Settings so display-referred exports still bake it."
     } else {
-        "Previews the loaded .cube LUT through its shaper colorspace (converting from the preview gamut as needed), without tonescale or gamma. Preview only; exports are unchanged unless Apply LUT is enabled for ProRes or JPEG."
+        "Previews the loaded .cube LUT through its shaper colorspace (exposure before the LUT, gamma after it, no tonescale). Preview only; exports are unchanged unless Apply LUT is enabled for ProRes or JPEG."
     };
     let disabled_tip = if s.cfa_mode {
         "LUT preview applies to developed images; turn off CFA export first."
@@ -1209,33 +1232,31 @@ fn lut_controls(ui: &mut Ui, s: &mut ViewerShared) {
                 }
             });
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Shaper").on_hover_text(
-                    "The camera log gamut and curve the .cube LUT expects, independent of the EXR output gamut and ProRes/JPEG output colorspace.",
-                );
-                let selected_label = vkraw_core::color::colorspace::Colorspace::by_id(&s.lut_shaper)
-                    .map_or(s.lut_shaper.as_str(), |c| c.label);
-                let mut chosen: Option<String> = None;
-                egui::ComboBox::from_id_salt("vkraw-viewer-lut-shaper")
-                    .selected_text(selected_label)
-                    .width(220.)
-                    .show_ui(ui, |ui| {
-                        for space in &vkraw_core::color::colorspace::COLORSPACES {
-                            if ui
-                                .selectable_label(s.lut_shaper == space.id, space.label)
-                                .clicked()
-                            {
-                                chosen = Some(space.id.to_owned());
-                            }
+            ui.label(RichText::new("Shaper").strong()).on_hover_text(
+                "The camera log gamut and curve the .cube LUT expects, independent of the EXR output gamut and ProRes/JPEG output colorspace.",
+            );
+            let mut chosen: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("vkraw-viewer-lut-shaper")
+                .max_height(220.)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for space in &vkraw_core::color::colorspace::COLORSPACES {
+                        if ui
+                            .selectable_label(s.lut_shaper == space.id, space.label)
+                            .clicked()
+                        {
+                            chosen = Some(space.id.to_owned());
                         }
-                    });
-                if let Some(id) = chosen
-                    && id != s.lut_shaper
-                {
-                    s.lut_shaper = id.clone();
-                    s.lut_command = Some(LutCommand::SetShaper(id));
-                }
-            });
+                    }
+                });
+            if let Some(id) = chosen
+                && id != s.lut_shaper
+            {
+                s.lut_shaper = id.clone();
+                s.lut_command = Some(LutCommand::SetShaper(id));
+            }
+            ui.separator();
             if let Some(err) = &s.lut_error {
                 ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {err}"));
             }
@@ -1271,49 +1292,65 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     let prefix: String = text.chars().take(keep).collect();
     format!("{prefix}…")
 }
-/// The gamma field and slider.
-fn gamma_controls(ui: &mut Ui, s: &mut ViewerShared) {
-    ui.label("Gamma").on_hover_text(
-            "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2.",
-        );
+/// The gamma field and slider. Edits `lut_gamma` (default 1.0, applied after
+/// the LUT) when a LUT is active, and `gamma` (default 2.2) otherwise.
+fn gamma_controls(ui: &mut Ui, s: &mut ViewerShared, lut_applied: bool) {
+    if s.gamma_for_lut != lut_applied {
+        s.gamma_for_lut = lut_applied;
+        s.gamma_text = format!("{:.2}", s.active_gamma());
+        s.gamma_error = None;
+    }
+    let default = if lut_applied {
+        display::LUT_GAMMA_DEFAULT
+    } else {
+        display::GAMMA_DEFAULT
+    };
+    let label_help = if lut_applied {
+        "Power-law display gamma applied after the LUT, D = X^(1/G). Separate from the non-LUT gamma. Ctrl-click the slider or value to reset to 1.0."
+    } else {
+        "Pure power-law display encoding, D = X^(1/G). Separate from the demosaic interpolation transfer. Ctrl-click the slider or value to reset to 2.2."
+    };
+    let edit_help = format!(
+        "Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets to {default:.1}"
+    );
+    let slider_help =
+        format!("Ctrl-click resets to {default:.1}. Hold Y and drag over the image to adjust.");
+    ui.label("Gamma").on_hover_text(label_help);
     let edit = crate::numeric::edit(
         ui,
         &mut s.gamma_text,
         egui::Id::new("vkraw-viewer-gamma"),
         44.,
     );
-    let r = edit
-            .response
-            .on_hover_text("Up/Down or the wheel step the digit at the cursor; Alt-drag steps; Ctrl-click resets to 2.2");
+    let r = edit.response.on_hover_text(edit_help);
     if edit.reset {
-        s.state.display.gamma = display::GAMMA_DEFAULT;
+        let (target, reset_to) = s.active_gamma_mut();
+        *target = reset_to;
         s.sync_display_text();
     } else if edit.changed {
         match display::parse_gamma(&s.gamma_text) {
             Ok(v) => {
-                s.state.display.gamma = v;
+                *s.active_gamma_mut().0 = v;
                 s.gamma_error = None;
             }
             Err(e) => s.gamma_error = Some(e),
         }
     }
     if r.lost_focus() && s.gamma_error.is_none() {
-        s.gamma_text = format!("{:.2}", s.state.display.gamma);
+        s.gamma_text = format!("{:.2}", s.active_gamma());
     }
-    let mut g = s.state.display.gamma;
+    let mut g = s.active_gamma();
     let r = crate::numeric::slider(
         ui,
         egui::Slider::new(&mut g, display::GAMMA_MIN..=display::GAMMA_MAX).show_value(false),
     )
-    .on_hover_text("Ctrl-click resets to 2.2. Hold Y and drag over the image to adjust.")
-    .on_disabled_hover_text(
-        "The LUT encodes for display, so no gamma applies. Untick LUT to adjust it.",
-    );
+    .on_hover_text(slider_help);
     if crate::settings_ui::reset_click(ui, &r) {
-        s.state.display.gamma = display::GAMMA_DEFAULT;
+        let (target, reset_to) = s.active_gamma_mut();
+        *target = reset_to;
         s.sync_display_text();
     } else if r.changed() {
-        s.state.display.gamma = g;
+        *s.active_gamma_mut().0 = g;
         s.gamma_text = format!("{g:.2}");
         s.gamma_error = None;
     }
@@ -1803,7 +1840,7 @@ fn adjusting_label(s: &ViewerShared, adjusting: Adjusting) -> (String, Color32) 
             Color32::WHITE,
         ),
         (Adjusting::Gamma, _) => (
-            format!("Gamma {:.2} (preview only)", s.state.display.gamma),
+            format!("Gamma {:.2} (preview only)", s.active_gamma()),
             Color32::WHITE,
         ),
         (Adjusting::Clip, Some(status)) => match &status.disabled {
@@ -1944,8 +1981,6 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
     // Holding E or Y while dragging adjusts exposure or gamma instead of
     // panning: left lowers, right raises.
     let (hold_e, hold_y) = ui.input(|i| (i.key_down(egui::Key::E), i.key_down(egui::Key::Y)));
-    // Gamma is fixed at 1 under an applied LUT.
-    let hold_y = hold_y && s.applied_lut().is_none();
     let adjusting = !typing && !ctrl && (hold_e || hold_y);
     // Shift+E changes the clip's exposure, which develops with the image;
     // E alone stays the display exposure.
@@ -1965,8 +2000,8 @@ fn image_area(ui: &mut Ui, s: &mut ViewerShared) {
                 s.state.display.exposure = (s.state.display.exposure + dx * DRAG_EXPOSURE)
                     .clamp(display::EXPOSURE_MIN, display::EXPOSURE_MAX);
             } else {
-                s.state.display.gamma = (s.state.display.gamma + dx * DRAG_GAMMA)
-                    .clamp(display::GAMMA_MIN, display::GAMMA_MAX);
+                let target = s.active_gamma_mut().0;
+                *target = (*target + dx * DRAG_GAMMA).clamp(display::GAMMA_MIN, display::GAMMA_MAX);
             }
             s.sync_display_text();
         }

@@ -625,9 +625,9 @@ impl ImageRenderer {
             let (lut_min, lut_scale, lut_size) = cube.map_or(([0.; 3], [1.; 3], 2), |c| {
                 (c.domain().0, c.scale(), c.size() as u32)
             });
-            // A LUT encodes for display itself: no tonescale or gamma.
+            // A LUT replaces tonescale; post-LUT gamma (default 1.0) applies after the LUT.
             let (flags, inv_gamma) = if cube.is_some() {
-                (4, 1.)
+                (4, 1. / display.lut_gamma)
             } else {
                 (u32::from(display.tonescale) << 1, 1. / display.gamma)
             };
@@ -1545,12 +1545,15 @@ mod tests {
             wgpu::TextureFormat::Rgba8Unorm,
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
-            for (exposure, gamma, tonescale) in
-                [(0., 1., true), (1.5, 2.2, false), (-2., 1., false)]
-            {
+            for (exposure, gamma, lut_gamma, tonescale) in [
+                (0., 2.2, 1., true),
+                (1.5, 2.2, 1.6, false),
+                (-2., 1., 0.7, false),
+            ] {
                 let display = Display {
                     exposure,
                     gamma,
+                    lut_gamma,
                     tonescale,
                     ..Default::default()
                 };

@@ -2437,15 +2437,25 @@ fn a_dropped_cube_loads_the_preview_lut_without_changing_format_and_imports_the_
     assert_eq!(app.settings.format, vkraw_app::settings::Format::Exr);
     assert!(!app.settings.display.apply_lut);
     assert_eq!(app.settings.display.lut.as_deref(), Some(lut.as_path()));
-    // The LUT applies in place of the gamma, which is kept for when it is off.
+    // The LUT uses its own post-LUT gamma (default 1.0) while preserving the
+    // non-LUT gamma (2.4) for when the LUT is off.
     assert!(viewer(app).applied_lut().is_some());
+    assert_eq!(viewer(app).active_gamma(), 1.0);
     assert_eq!(viewer(app).state.display.gamma, 2.4);
+    viewer(h.state()).state.display.lut_gamma = 1.4;
+    h.step();
+    assert_eq!(viewer(h.state()).active_gamma(), 1.4);
     viewer(h.state()).state.display.lut = false;
     h.step();
     assert!(viewer(h.state()).applied_lut().is_none());
+    assert_eq!(viewer(h.state()).active_gamma(), 2.4);
+    viewer(h.state()).state.display.lut = true;
+    h.step();
+    assert_eq!(viewer(h.state()).active_gamma(), 1.4);
     h.state_mut().set_lut(None);
     until(&mut h, "LUT cleared", |app| viewer(app).lut.is_none());
     assert_eq!(viewer(h.state()).state.display.gamma, 2.4);
+    assert_eq!(viewer(h.state()).active_gamma(), 2.4);
     // Two LUTs in one drop load neither.
     h.input_mut()
         .dropped_files
@@ -2489,10 +2499,12 @@ fn viewer_lut_previews_in_exr_with_independent_shaper_and_optional_prores_baking
     assert!(!h.state().settings.display.apply_lut);
     assert_eq!(viewer(h.state()).lut_gamut, LutGamut::Identity);
 
-    // Changing the LUT shaper to AWG4 / LogC4 converts the E-Gamut 2 preview via
-    // a gamut matrix without re-developing or altering the output colorspace.
-    viewer(h.state()).lut_command =
-        Some(crate::viewer_ui::LutCommand::SetShaper("awg4-logc4".into()));
+    // Open the viewer's LUT popover and click AWG4 / LogC4 directly: converts
+    // the E-Gamut 2 preview via a gamut matrix without re-developing or
+    // altering the output colorspace.
+    h.get_by_label("Look.cube ⏷").click();
+    h.step();
+    h.get_by_label("ARRI Wide Gamut 4 / LogC4").click();
     until(&mut h, "LUT shaper changed", |app| {
         viewer(app)
             .lut

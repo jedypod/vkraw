@@ -1,8 +1,8 @@
 // Float image presentation: a colour correction while a white balance or gamut
 // edit develops (vkraw_app::live_color), exposure, optional tonescale, clamp,
 // gamma per channel;
-// or, with a movie LUT, exposure, the colorspace curve table and the 3D LUT before
-// the clamp, with gamma 1 (vkraw_app::display::Display::encode_lut).
+// or, with a preview LUT, exposure, the shaper curve table and the 3D LUT
+// before the clamp and post-LUT gamma (vkraw_app::display::Display::encode_lut).
 // Tiles hold scene-linear RGB with a one-texel apron; alpha 0 marks a
 // nonfinite source sample. Samples are read with textureLoad: nearest at
 // 100% and above, manual bilinear on the box pyramid below 100%.
