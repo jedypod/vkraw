@@ -145,6 +145,14 @@ pub enum Value {
     Path(Option<PathBuf>),
     Text(String),
 }
+/// How the GUI treats a setting whose [`Settings::inactive`] returns `Some`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InactiveBehavior {
+    /// Keep the control visible, disabled, with the inactive reason below it.
+    Disable,
+    /// Omit the control from the UI while inactive (dependent sub-parameters).
+    Hide,
+}
 #[derive(Clone, Debug)]
 pub struct Descriptor {
     pub id: String,
@@ -159,6 +167,8 @@ pub struct Descriptor {
     /// Not shown by front ends (hidden command-line options); still part of
     /// the settings model, presets and validation.
     pub hidden: bool,
+    /// Whether the GUI disables or hides this control while it is inactive.
+    pub inactive_behavior: InactiveBehavior,
 }
 impl Descriptor {
     /// Case-insensitive search over labels, help, ids and choice labels.
@@ -1534,24 +1544,20 @@ static FIELDS: &[Field] = &[
         id: "crop-aspect",
         label: "Crop to aspect",
         group: Group::Framing,
-        help: "Crop every frame to a centred rectangle of this displayed width over height (2.39 for scope), within the sensor crop and after orientation. Anamorphic pixels count at their displayed width.",
-        kind: |_| {
-            Kind::Choice(vec![
-                choice(CropAspectMode::Off.id(), "Off", "Keep the developed crop."),
-                choice(
-                    CropAspectMode::Custom.id(),
-                    "Custom",
-                    "Crop to the ratio below.",
-                ),
-            ])
-        },
+        help: "Crop every frame to a centred rectangle of the aspect ratio below (2.39 for scope), within the sensor crop and after orientation. Anamorphic pixels count at their displayed width.",
+        kind: |_| Kind::Bool,
         unit: "",
         advanced: false,
         hidden: false,
-        get: |s| Value::Choice(s.framing.crop_aspect.id().into()),
+        get: |s| Value::Bool(s.framing.crop_aspect == CropAspectMode::Custom),
         set: |s, v| {
-            find(&CropAspectMode::ALL, CropAspectMode::id, &v.choice()?)
-                .map(|m| s.framing.crop_aspect = m)
+            v.bool().map(|on| {
+                s.framing.crop_aspect = if on {
+                    CropAspectMode::Custom
+                } else {
+                    CropAspectMode::Off
+                };
+            })
         },
         inactive: framed,
     },
@@ -1843,6 +1849,41 @@ impl<'a> Owned<'a> {
     }
 }
 
+/// Whether the GUI hides a field when it is inactive (dependent sub-parameters)
+/// or keeps it visible and disabled with an explanation (top-level controls).
+pub fn inactive_behavior(id: &str) -> InactiveBehavior {
+    if Owned::parse(id).is_some() {
+        return InactiveBehavior::Hide;
+    }
+    match id {
+        "hot-pixel-color-difference"
+        | "hot-pixel-threshold"
+        | "axial-ca-radius"
+        | "axial-ca-mode"
+        | "axial-ca-sharp-gate"
+        | "cfa-level"
+        | "cfa-layout"
+        | "cfa-clip-normalize"
+        | "sharpen"
+        | "wb-gains"
+        | "wb-kelvin"
+        | "wb-tint"
+        | "clip-exposure-ev"
+        | "gamut-builtin"
+        | "gamut-primaries"
+        | "gamut-matrix"
+        | "dwa-level"
+        | "lj2k-quality"
+        | "lut-output"
+        | "pixel-aspect-ratio"
+        | "crop-aspect-ratio"
+        | "resize-scale"
+        | "resize-long-edge"
+        | "resize-filter" => InactiveBehavior::Hide,
+        _ => InactiveBehavior::Disable,
+    }
+}
+
 /// Every setting: the fixed ones in table order, with each registered
 /// algorithm's settings before the post-filter (lowpass, sharpen) that runs
 /// after demosaicing, then each highlight method's own settings.
@@ -1860,6 +1901,7 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
             unit: f.unit,
             advanced: f.advanced,
             hidden: f.hidden,
+            inactive_behavior: inactive_behavior(f.id),
         })
         .collect();
     let owned =
@@ -1873,6 +1915,7 @@ pub fn descriptors(registries: &Registries) -> Vec<Descriptor> {
             unit: setting.unit,
             advanced: false,
             hidden: false,
+            inactive_behavior: InactiveBehavior::Hide,
         };
     for algorithm in registries.algorithms {
         for setting in algorithm.settings() {
@@ -2147,6 +2190,66 @@ mod tests {
             for (id, _) in e.processing.iter().chain(&e.export) {
                 assert!(ids.contains(id), "{id}");
             }
+        }
+    }
+    #[test]
+    fn inactive_behavior_and_crop_aspect_checkbox() {
+        let registries = Registries::BUILTIN;
+        let list = descriptors(&registries);
+        let find = |id: &str| list.iter().find(|d| d.id == id).unwrap();
+
+        let crop_aspect = find("crop-aspect");
+        assert!(matches!(crop_aspect.kind, Kind::Bool));
+        assert_eq!(crop_aspect.default, Value::Bool(false));
+        assert_eq!(crop_aspect.inactive_behavior, InactiveBehavior::Disable);
+
+        let mut s = Settings::default();
+        s.set(&registries, "crop-aspect", Value::Bool(true))
+            .unwrap();
+        assert_eq!(s.framing.crop_aspect, CropAspectMode::Custom);
+        assert_eq!(s.get(&registries, "crop-aspect"), Some(Value::Bool(true)));
+        s.set(&registries, "crop-aspect", Value::Bool(false))
+            .unwrap();
+        assert_eq!(s.framing.crop_aspect, CropAspectMode::Off);
+        assert_eq!(s.get(&registries, "crop-aspect"), Some(Value::Bool(false)));
+
+        for id in [
+            "sharpen",
+            "wb-gains",
+            "wb-kelvin",
+            "wb-tint",
+            "gamut-primaries",
+            "gamut-matrix",
+            "crop-aspect-ratio",
+            "resize-scale",
+            "resize-long-edge",
+            "resize-filter",
+            "lut-output",
+            "algorithm.dmod.diag",
+            "highlight.rhi.iterations",
+        ] {
+            assert_eq!(
+                find(id).inactive_behavior,
+                InactiveBehavior::Hide,
+                "{id} should hide when inactive"
+            );
+        }
+        for id in [
+            "algorithm",
+            "highlight",
+            "white-balance",
+            "gamut",
+            "format",
+            "apply-lut",
+            "crop-aspect",
+            "resize",
+            "square-pixels",
+        ] {
+            assert_eq!(
+                find(id).inactive_behavior,
+                InactiveBehavior::Disable,
+                "{id} should disable rather than hide when inactive"
+            );
         }
     }
 }

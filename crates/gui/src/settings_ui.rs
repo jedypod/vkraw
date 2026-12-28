@@ -12,7 +12,7 @@ use std::{path::PathBuf, rc::Rc};
 use vkraw_app::{
     output::Action,
     registry::Registries,
-    schema::{self, Descriptor, Group, Kind, Value},
+    schema::{self, Descriptor, Group, InactiveBehavior, Kind, Value},
     settings::{GpuMemory, Settings},
     units,
 };
@@ -162,10 +162,17 @@ impl SettingsView {
             alt_drag(ui);
             let search = app.settings_view.search.trim().to_owned();
             let descriptors = app.settings_view.descriptors.clone();
+            let layout = app.viewed_layout();
             for group in Group::ALL {
                 let members: Vec<&Descriptor> = descriptors
                     .iter()
-                    .filter(|d| d.group == group && !d.hidden && d.matches(&search))
+                    .filter(|d| {
+                        d.group == group
+                            && !d.hidden
+                            && d.matches(&search)
+                            && (d.inactive_behavior == InactiveBehavior::Disable
+                                || app.settings.inactive_for(&d.id, layout).is_none())
+                    })
                     .collect();
                 if members.is_empty() || OUTPUT_GROUPS.contains(&group) {
                     continue;
@@ -213,22 +220,32 @@ impl SettingsView {
                 }
                 plan(app, ui);
                 // The file format, then the chosen format's own settings:
-                // EXR's output gamut, or a display-referred format's
-                // colorspace and Apply LUT controls, then its own settings.
-                // The LUT file and shaper live in the viewer bar.
+                // EXR's output gamut, or a display-referred format's settings
+                // (ProRes places Profile directly under Format, then
+                // colorspace and Apply LUT controls, then remaining ProRes
+                // settings). The LUT file and shaper live in the viewer bar.
                 let mut format = members(Group::Exr);
                 if app.settings.display_referred() {
                     format.retain(|d| d.id == "format");
-                    format.extend(
-                        members(Group::Display)
-                            .into_iter()
-                            .filter(|d| !matches!(d.id.as_str(), "lut" | "lut-shaper")),
-                    );
-                    format.extend(members(if app.settings.jpeg() {
-                        Group::Jpeg
+                    if app.settings.jpeg() {
+                        format.extend(
+                            members(Group::Display)
+                                .into_iter()
+                                .filter(|d| !matches!(d.id.as_str(), "lut" | "lut-shaper")),
+                        );
+                        format.extend(members(Group::Jpeg));
                     } else {
-                        Group::ProRes
-                    }));
+                        let mut prores = members(Group::ProRes);
+                        if let Some(pos) = prores.iter().position(|d| d.id == "prores-profile") {
+                            format.push(prores.remove(pos));
+                        }
+                        format.extend(
+                            members(Group::Display)
+                                .into_iter()
+                                .filter(|d| !matches!(d.id.as_str(), "lut" | "lut-shaper")),
+                        );
+                        format.extend(prores);
+                    }
                 } else {
                     format.extend(members(Group::Gamut));
                 }
@@ -285,7 +302,15 @@ fn section(
         header = header.open(Some(true));
     }
     header.show(ui, |ui| {
-        let (common, advanced): (Vec<_>, Vec<_>) = members
+        let layout = app.viewed_layout();
+        let visible: Vec<_> = members
+            .into_iter()
+            .filter(|d| {
+                d.inactive_behavior == InactiveBehavior::Disable
+                    || app.settings.inactive_for(&d.id, layout).is_none()
+            })
+            .collect();
+        let (common, advanced): (Vec<_>, Vec<_>) = visible
             .into_iter()
             .partition(|d| !d.advanced || !search.is_empty());
         for d in common {
@@ -508,6 +533,9 @@ fn sequence_name_example(ui: &mut Ui, template: &str, start: Option<u64>) {
 }
 fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
     let inactive = app.settings.inactive_for(&d.id, app.viewed_layout());
+    if d.inactive_behavior == InactiveBehavior::Hide && inactive.is_some() {
+        return;
+    }
     let Some(value) = app.settings.get(&app.registries, &d.id) else {
         return;
     };
@@ -515,7 +543,8 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
         lateral_ca_control(app, ui, d, &value, inactive);
         return;
     }
-    // Reconstruction is a checkbox; Off is not offered as a method.
+    // Reconstruction is a checkbox; Off is not offered as a method, and the
+    // method selector hides while reconstruction is unchecked.
     let highlight = d.id == "highlight";
     let highlight_on = value != Value::Choice(HIGHLIGHT_OFF.into());
     if highlight {
@@ -537,6 +566,12 @@ fn control(app: &mut VKrawApp, ui: &mut Ui, d: &Descriptor) {
                 HIGHLIGHT_OFF.to_owned()
             };
             set(app, &d.id, Value::Choice(method));
+            return;
+        }
+        if !highlight_on {
+            if let Some(reason) = inactive {
+                ui.label(RichText::new(format!("   {reason}")).small().weak());
+            }
             return;
         }
     }

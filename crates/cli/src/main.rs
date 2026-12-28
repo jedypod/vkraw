@@ -602,7 +602,7 @@ fn settings(c: &Cli) -> Result<Settings> {
     }
     if let Some(ratio) = c.crop_aspect {
         values.extend([
-            ("crop-aspect", choice("custom")),
+            ("crop-aspect", Value::Bool(true)),
             ("crop-aspect-ratio", Value::Float(ratio)),
         ]);
     }
