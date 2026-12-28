@@ -3,7 +3,7 @@ use super::{Layout, Probed};
 use crate::image::Size;
 use anyhow::{Result, ensure};
 use rawler::{
-    decoders::{Decoder, WellKnownIFD, dng::DngDecoder},
+    decoders::{Decoder, RawDecodeParams, WellKnownIFD, dng::DngDecoder},
     formats::tiff::{GenericTiffReader, IFD, reader::TiffReader},
     rawsource::RawSource,
     tags::DngTag,
@@ -12,7 +12,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::Path,
-    rc::Rc,
+    sync::Arc,
 };
 
 /// Bytes read up front: DNG writers place the IFDs and tag values before the
@@ -79,18 +79,16 @@ impl<R: Seek> Seek for Head<R> {
 }
 
 /// The raw IFD rawler would select, read with seeks.
-pub(super) fn raw_ifd(reader: &mut (impl Read + Seek)) -> Result<Option<Rc<IFD>>> {
+pub(super) fn raw_ifd(reader: &mut (impl Read + Seek)) -> Result<Option<Arc<IFD>>> {
     let tiff = GenericTiffReader::new(reader, 0, 0, None, &[])?;
     ensure!(tiff.has_entry(DngTag::DNGVersion), "not a DNG");
-    // rawler 0.8's constructor only stores the parsed TIFF and loader; it does
-    // not access source bytes. Reuse its raw-IFD selection without mapping the
-    // whole file with RawSource::new's populate/WillNeed behaviour.
-    let decoder = DngDecoder::new(
-        &RawSource::new_from_slice(&[]),
-        tiff,
-        rawler::global_loader(),
-    )?;
-    Ok(decoder.ifd(WellKnownIFD::Raw)?)
+    // rawler 0.9's constructor and WellKnownIFD::Raw lookup only use the parsed
+    // TIFF and loader; they do not access source bytes. Reuse its raw-IFD
+    // selection without mapping the whole file with RawSource::new's
+    // populate/WillNeed behaviour.
+    let empty = RawSource::new_from_slice(&[]);
+    let decoder = DngDecoder::new(&empty, tiff, rawler::global_loader())?;
+    Ok(decoder.ifd(&empty, &RawDecodeParams::default(), WellKnownIFD::Raw)?)
 }
 
 pub(super) fn probe(reader: &mut (impl Read + Seek)) -> Result<Option<Probed>> {
@@ -215,9 +213,10 @@ mod tests {
     #[test]
     fn dng_metadata_probe_skips_payload_and_uses_rawler_raw_ifd() {
         let bytes = fixture();
-        let legacy = rawler::get_decoder(&RawSource::new_from_slice(&bytes))
+        let source = RawSource::new_from_slice(&bytes);
+        let legacy = rawler::get_decoder(&source)
             .unwrap()
-            .ifd(WellKnownIFD::Raw)
+            .ifd(&source, &RawDecodeParams::default(), WellKnownIFD::Raw)
             .unwrap()
             .unwrap();
         let mut reader = MetadataOnly {

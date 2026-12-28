@@ -9,6 +9,7 @@ use crate::image::{
 use anyhow::{Context, Result, bail, ensure};
 use rawler::{
     RawImageData,
+    cfa::CFALayout,
     decoders::{Decoder, RawDecodeParams, WellKnownIFD},
     formats::tiff::Value,
     imgop::raw::apply_linearization_table,
@@ -328,7 +329,7 @@ fn is_dng(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dng"))
 }
 fn decoder_size(source: &RawSource, decoder: &dyn Decoder) -> Result<Option<Probed>> {
-    if let Some(ifd) = decoder.ifd(WellKnownIFD::Raw)?
+    if let Some(ifd) = decoder.ifd(source, &RawDecodeParams::default(), WellKnownIFD::Raw)?
         && let Some(probed) = dng_probe::ifd_probe(&ifd)?
     {
         return Ok(Some(probed));
@@ -401,10 +402,6 @@ pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Resul
     {
         apply_linearization_table(samples, raw.width * raw.cpp, &table);
     }
-    ensure!(
-        raw.fuji_rotation_width.is_none(),
-        "unsupported rotated sensor"
-    );
     if raw.cpp == 3 && matches!(raw.photometric, RawPhotometricInterpretation::LinearRaw) {
         return decode_rgb(&source, &*decoder, &raw, normalize, orient).map(Decoded::Rgb);
     }
@@ -412,9 +409,13 @@ pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Resul
     let RawPhotometricInterpretation::Cfa(config) = &raw.photometric else {
         bail!("only RGB Bayer and X-Trans sensors are supported");
     };
+    ensure!(
+        config.layout == CFALayout::Rectangular,
+        "unsupported rotated sensor"
+    );
     let pattern = cfa_pattern(&config.cfa)?;
     let (size, active, crop) = areas(&raw)?;
-    let mut metadata = camera_metadata(decoder.as_ref(), &raw)?;
+    let mut metadata = camera_metadata(decoder.as_ref(), &source, &raw)?;
     let source_orientation = orientation(decoder.as_ref(), &source, &raw, &mut metadata)?;
     validate_levels(&raw, size, 1)?;
     let levels = &raw.whitelevel.0;
@@ -666,7 +667,7 @@ fn decode_rgb(
     orient: OrientOptions,
 ) -> Result<RgbFrame> {
     let (size, active, crop) = areas(raw)?;
-    let mut metadata = camera_metadata(decoder, raw)?;
+    let mut metadata = camera_metadata(decoder, source, raw)?;
     let white_level = validate_levels(raw, size, 3)?;
     ensure!(
         [1, 3].contains(&raw.whitelevel.0.len()),
@@ -867,7 +868,11 @@ fn areas(raw: &rawler::RawImage) -> Result<(Size, Rect, Rect)> {
     let crop = raw.crop_area.map(rect).unwrap_or(active);
     Ok((size, active, crop))
 }
-fn camera_metadata(decoder: &dyn Decoder, raw: &rawler::RawImage) -> Result<CameraMetadata> {
+fn camera_metadata(
+    decoder: &dyn Decoder,
+    source: &RawSource,
+    raw: &rawler::RawImage,
+) -> Result<CameraMetadata> {
     let wb = raw.wb_coeffs;
     let mut metadata = CameraMetadata {
         make: raw.clean_make.clone(),
@@ -879,8 +884,9 @@ fn camera_metadata(decoder: &dyn Decoder, raw: &rawler::RawImage) -> Result<Came
         metadata.as_shot_gains =
             Some([wb[0] as f64 / wb[1] as f64, 1., wb[2] as f64 / wb[1] as f64]);
     }
+    let params = RawDecodeParams::default();
     for kind in [WellKnownIFD::Root, WellKnownIFD::Raw] {
-        if let Some(ifd) = decoder.ifd(kind)? {
+        if let Some(ifd) = decoder.ifd(source, &params, kind)? {
             for &tag in TAGS {
                 if let Some(entry) = ifd.get_entry(tag)
                     && let Some(n) = numbers(&entry.value)

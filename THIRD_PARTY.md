@@ -38,11 +38,10 @@ disable publishing.
   notice is in [licenses/mucolor-MIT.txt](licenses/mucolor-MIT.txt).
 - Robertson isotemperature data comes from Robertson (1968), as tabulated by
   Wyszecki & Stiles (2000), table 1(3.11).
-- rawler 0.8.0 (dnglab `main` at revision
-  `923e6afca17ef686d988a0c1dd5a09727573d57e`) is LGPL-2.1; its license text is in
+- rawler v0.9.0 is LGPL-2.1; its license text is in
   [licenses/rawler-LGPL-2.1.txt](licenses/rawler-LGPL-2.1.txt). Release binaries
   link it statically. Its complete source is available from
-  [dnglab 923e6af](https://github.com/dnglab/dnglab/tree/923e6afca17ef686d988a0c1dd5a09727573d57e/rawler) and under
+  [dnglab v0.9.0](https://github.com/dnglab/dnglab/tree/v0.9.0/rawler) and under
   `vendor/` in each release's source archive, so vkraw can be rebuilt against a
   modified rawler.
 - option-ext 0.2.0, used unmodified by rawler through `dirs`, is MPL-2.0; its
