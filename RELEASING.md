@@ -10,8 +10,8 @@ uses GitHub's built-in token, with release write access only in the publish job.
 
 | Target | Archive | Build environment |
 | --- | --- | --- |
-| Linux x64 | `vkraw-vVERSION-x86_64-unknown-linux-gnu.tar.xz` | Ubuntu 22.04; glibc 2.35 or newer |
-| Windows x64 | `vkraw-vVERSION-x86_64-pc-windows-msvc.zip` | Windows Server 2022, native MSVC |
+| Linux x64 | `vkraw-vVERSION-x86_64-unknown-linux-gnu.tar.xz` | `quay.io/pypa/manylinux_2_28_x86_64` on Ubuntu 24.04; glibc 2.28 or newer |
+| Windows x64 | `vkraw-vVERSION-x86_64-pc-windows-msvc.zip` | Windows Server 2025, native MSVC |
 | macOS Intel | `vkraw-vVERSION-x86_64-apple-darwin.tar.xz` | macOS 15 Intel, deployment target 13.0 |
 | macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.xz` | macOS 15 ARM64, deployment target 13.0 |
 
@@ -67,12 +67,20 @@ cargo build -p vkraw --profile optimized --locked --offline
    Temporary Actions artifacts expire after one day; the release assets remain
    available.
 
-## Retry
+## Dry-run and retry
 
-Use Actions → Release → Run workflow, choose main and enter the existing tag, or:
+To test all four platform builds (including `manylinux_2_28` glibc verification)
+without publishing a release or requiring a tag:
 
 ```sh
-gh workflow run release.yml --ref main -f tag=v0.1.0
+gh workflow run release.yml --ref main
+```
+
+To publish or retry from an existing tag, set `publish=true` (and optionally
+`tag` if different from `v<Cargo.toml version>`):
+
+```sh
+gh workflow run release.yml --ref main -f publish=true -f tag=v0.1.0
 ```
 
 A retry may replace assets on an incomplete draft and publish when complete.

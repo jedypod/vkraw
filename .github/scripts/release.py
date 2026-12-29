@@ -25,6 +25,16 @@ UNIX = (["vkraw", "vkraw-gui"], {
     "crates/gui/assets/vkraw.desktop": "vkraw.desktop",
     "crates/gui/assets/vkraw.png": "vkraw.png",
 })
+LINUX_ALLOWED_LIBS = frozenset({
+    "libc.so.6",
+    "libm.so.6",
+    "libdl.so.2",
+    "libpthread.so.0",
+    "librt.so.1",
+    "libgcc_s.so.1",
+    "ld-linux-x86-64.so.2",
+})
+LINUX_MAX_GLIBC = (2, 28)
 WINDOWS = (["vkraw.exe", "vkraw-gui.exe"], {})
 MACOS = (["vkraw.app/Contents/MacOS/vkraw", "vkraw.app/Contents/MacOS/vkraw-gui"],
          {"docs/MACOS.md": "README-macOS.txt"})
@@ -34,6 +44,11 @@ TAG = re.compile(
     rf"v{NUMBER}\.{NUMBER}\.{NUMBER}"
     rf"(?:-(?P<prerelease>{IDENTIFIERS}))?(?:\+{IDENTIFIERS})?"
 )
+
+
+def cargo_version(root=ROOT):
+    with (root / "Cargo.toml").open("rb") as manifest:
+        return tomllib.load(manifest)["workspace"]["package"]["version"]
 
 
 def version_from_tag(tag, root=ROOT):
@@ -46,8 +61,7 @@ def version_from_tag(tag, root=ROOT):
         for part in prerelease.split(".")
     ):
         raise ValueError("numeric prerelease identifiers cannot have leading zeros")
-    with (root / "Cargo.toml").open("rb") as manifest:
-        version = tomllib.load(manifest)["workspace"]["package"]["version"]
+    version = cargo_version(root)
     if tag != f"v{version}":
         raise ValueError(f"tag {tag} does not match Cargo workspace version {version}")
     return version, bool(prerelease)
@@ -57,7 +71,15 @@ def git(*args, root=ROOT):
     return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
 
-def metadata(tag, root=ROOT):
+def metadata(tag=None, root=ROOT, dry_run=False):
+    if dry_run:
+        tag = tag or f"v{cargo_version(root)}"
+        version, prerelease = version_from_tag(tag, root)
+        sha = git("rev-parse", "HEAD", root=root)
+        return {"tag": tag, "version": version, "sha": sha,
+                "prerelease": str(prerelease).lower()}
+    if not tag:
+        raise ValueError("release tag is required unless --dry-run is set")
     version, prerelease = version_from_tag(tag, root)
     sha = git("rev-parse", "HEAD", root=root)
     if git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}", root=root) != sha:
@@ -186,29 +208,81 @@ def checksums(tag, output, root=ROOT):
     (output / "SHA256SUMS").write_text("".join(lines), encoding="utf-8")
 
 
+def verify_linux_elf(binary, dynamic_out, version_out,
+                     allowed_libs=LINUX_ALLOWED_LIBS,
+                     max_glibc=LINUX_MAX_GLIBC):
+    needed = re.findall(r"Shared library: \[([^\]]+)\]", dynamic_out)
+    unexpected = sorted(set(needed) - set(allowed_libs))
+    if unexpected:
+        raise ValueError(f"{binary}: unexpected shared libraries: {', '.join(unexpected)}")
+    tags = re.findall(r"Name:\s+(GLIBC_\S+)", version_out)
+    if not tags:
+        raise ValueError(f"{binary}: no GLIBC version tags found")
+    versions = []
+    for tag in tags:
+        match = re.fullmatch(r"GLIBC_([0-9]+(?:\.[0-9]+)*)", tag)
+        if not match:
+            raise ValueError(f"{binary}: unexpected GLIBC version tag: {tag}")
+        versions.append(tuple(int(part) for part in match.group(1).split(".")))
+    highest = max(versions)
+    if highest > max_glibc:
+        got = ".".join(map(str, highest))
+        limit = ".".join(map(str, max_glibc))
+        raise ValueError(f"{binary}: requires GLIBC_{got} > GLIBC_{limit}")
+    return needed, highest
+
+
+def verify_linux(binaries, allowed_libs=LINUX_ALLOWED_LIBS,
+                 max_glibc=LINUX_MAX_GLIBC):
+    results = []
+    for binary in binaries:
+        dynamic_out = subprocess.check_output(["readelf", "-dW", str(binary)], text=True)
+        version_out = subprocess.check_output(["readelf", "-VW", str(binary)], text=True)
+        needed, highest = verify_linux_elf(binary, dynamic_out, version_out,
+                                           allowed_libs, max_glibc)
+        results.append((str(binary), needed, highest))
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["metadata", "package", "source", "checksums"])
-    parser.add_argument("--tag", required=True)
+    parser.add_argument(
+        "command",
+        choices=["metadata", "package", "source", "checksums", "verify-linux"],
+    )
+    parser.add_argument("--tag")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--output", type=Path, default=Path("dist"))
+    parser.add_argument("binaries", nargs="*", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "metadata":
-            values = metadata(args.tag)
+            values = metadata(args.tag, dry_run=args.dry_run)
             print(json.dumps(values))
             if output := os.environ.get("GITHUB_OUTPUT"):
                 with open(output, "a", encoding="utf-8") as file:
                     for key, value in values.items():
                         file.write(f"{key}={value}\n")
+        elif args.command == "verify-linux":
+            if not args.binaries:
+                parser.error("verify-linux requires at least one binary path")
+            for binary, needed, highest in verify_linux(args.binaries):
+                print(f"{binary}: NEEDED={needed}, max GLIBC={'.'.join(map(str, highest))}")
         elif args.command == "package":
+            if not args.tag:
+                parser.error("package requires --tag")
             if args.target is None:
                 parser.error("package requires --target")
             check_host(args.target)
             print(package(args.tag, args.target, args.output.resolve()))
         elif args.command == "source":
+            if not args.tag:
+                parser.error("source requires --tag")
             print(source(args.tag, args.output.resolve()))
         else:
+            if not args.tag:
+                parser.error("checksums requires --tag")
             checksums(args.tag, args.output.resolve())
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"release: {error}\n")

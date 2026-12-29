@@ -196,6 +196,44 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "extra="):
             release.checksums("v1.2.3", output, self.root)
 
+    def test_dry_run_metadata_does_not_require_tag(self):
+        self.git("tag", "-d", "v1.2.3")
+        values = release.metadata(root=self.root, dry_run=True)
+        self.assertEqual(values["tag"], "v1.2.3")
+        self.assertEqual(values["version"], "1.2.3")
+        self.assertEqual(values["sha"], self.git("rev-parse", "HEAD"))
+        self.assertEqual(values["prerelease"], "false")
+
+    def test_verify_linux_elf_accepts_manylinux_2_28_binary(self):
+        dynamic = (
+            " 0x0000000000000001 (NEEDED) Shared library: [libgcc_s.so.1]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libm.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [ld-linux-x86-64.so.2]\n"
+        )
+        version = (
+            "  0x0020:   Name: GLIBC_2.17  Flags: none  Version: 3\n"
+            "  0x0030:   Name: GLIBC_2.28  Flags: none  Version: 4\n"
+        )
+        needed, highest = release.verify_linux_elf("vkraw", dynamic, version)
+        self.assertEqual(needed, ["libgcc_s.so.1", "libm.so.6", "libc.so.6", "ld-linux-x86-64.so.2"])
+        self.assertEqual(highest, (2, 28))
+
+    def test_verify_linux_elf_rejects_newer_glibc(self):
+        dynamic = " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+        version = "  0x0020:   Name: GLIBC_2.35  Flags: none  Version: 3\n"
+        with self.assertRaisesRegex(ValueError, "GLIBC_2.35 > GLIBC_2.28"):
+            release.verify_linux_elf("vkraw", dynamic, version)
+
+    def test_verify_linux_elf_rejects_unexpected_shared_library(self):
+        dynamic = (
+            " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]\n"
+            " 0x0000000000000001 (NEEDED) Shared library: [libX11.so.6]\n"
+        )
+        version = "  0x0020:   Name: GLIBC_2.28  Flags: none  Version: 3\n"
+        with self.assertRaisesRegex(ValueError, "unexpected shared libraries: libX11.so.6"):
+            release.verify_linux_elf("vkraw-gui", dynamic, version)
+
 
 if __name__ == "__main__":
     unittest.main()
