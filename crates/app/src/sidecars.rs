@@ -169,11 +169,10 @@ pub fn plan(
         .collect();
     ordered.extend(scopes.iter().filter(|s| s.only_matching_files.is_none()));
 
-    let mut pair_index: HashMap<(PathBuf, PathBuf), (usize, bool)> = HashMap::new();
+    let mut pair_index: HashMap<(PathBuf, PathBuf), (usize, usize)> = HashMap::new();
     let mut planned: Vec<PlannedSidecar> = Vec::new();
 
     for scope in ordered {
-        let is_explicit = scope.only_matching_files.is_some();
         if canonical_key(&scope.src_dir) == canonical_key(&scope.dst_dir) {
             continue;
         }
@@ -181,7 +180,7 @@ pub fn plan(
             Ok(entries) => entries,
             Err(_) => continue,
         };
-        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut candidates: Vec<(PathBuf, usize)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -193,16 +192,20 @@ pub fn plan(
             if !is_allowlisted_sidecar(&path) {
                 continue;
             }
-            if let Some(ref files) = scope.only_matching_files
-                && !matches_any_frame(&path, files)
-            {
-                continue;
-            }
-            candidates.push(path);
+            let specificity = match scope.only_matching_files {
+                Some(ref files) => {
+                    let Some(spec) = frame_match_specificity(&path, files) else {
+                        continue;
+                    };
+                    spec
+                }
+                None => 0,
+            };
+            candidates.push((path, specificity));
         }
-        candidates.sort();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for src in candidates {
+        for (src, specificity) in candidates {
             let src_key = canonical_key(&src);
             let Some(name) = src.file_name() else {
                 continue;
@@ -213,12 +216,14 @@ pub fn plan(
                 continue;
             }
             let pair = (src_key.clone(), dst_key.clone());
-            if let Some(&(idx, claimed_explicit)) = pair_index.get(&pair) {
-                // Explicit frame-specific ownership takes precedence over
-                // directory-wide discovery; otherwise accumulate all sharing
-                // owners so any succeeding owner still publishes the sidecar.
-                if (is_explicit || !claimed_explicit) && !planned[idx].groups.contains(&scope.group)
-                {
+            if let Some(&mut (idx, ref mut best_spec)) = pair_index.get_mut(&pair) {
+                // Most specific matching frame (longest matched stem/filename)
+                // takes ownership precedence; equal specificity accumulates
+                // owners (e.g. genuinely directory-wide sidecars at spec=0).
+                if specificity > *best_spec {
+                    *best_spec = specificity;
+                    planned[idx].groups = vec![scope.group];
+                } else if specificity == *best_spec && !planned[idx].groups.contains(&scope.group) {
                     planned[idx].groups.push(scope.group);
                 }
                 continue;
@@ -252,7 +257,7 @@ pub fn plan(
                 }
             };
             let idx = planned.len();
-            pair_index.insert(pair, (idx, is_explicit));
+            pair_index.insert(pair, (idx, specificity));
             planned.push(PlannedSidecar {
                 source: src,
                 output: dst,
@@ -362,27 +367,29 @@ fn is_allowlisted_sidecar(path: &Path) -> bool {
     ALLOWLIST.contains(&lower.as_str())
 }
 
-fn matches_any_frame(sidecar: &Path, frames: &[PathBuf]) -> bool {
-    let Some(sc_name) = sidecar.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
+/// Returns the longest matched frame prefix length (`> 0`) if `sidecar` matches
+/// any frame filename (`frame.ext.sidecar`) or stem (`frame.sidecar`), or `None`.
+fn frame_match_specificity(sidecar: &Path, frames: &[PathBuf]) -> Option<usize> {
+    let sc_name = sidecar.file_name().and_then(|n| n.to_str())?;
     let sc_lower = sc_name.to_ascii_lowercase();
-    frames.iter().any(|frame| {
-        let fname = frame
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        let stem = frame
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .map(|s| s.to_ascii_lowercase());
-        fname
-            .as_deref()
-            .is_some_and(|f| sc_lower.starts_with(&format!("{f}.")))
-            || stem
-                .as_deref()
-                .is_some_and(|s| sc_lower.starts_with(&format!("{s}.")))
-    })
+    frames
+        .iter()
+        .filter_map(|frame| {
+            let fname_match = frame
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|f| sc_lower.starts_with(&format!("{f}.")))
+                .map(|f| f.len());
+            let stem_match = frame
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .filter(|s| sc_lower.starts_with(&format!("{s}.")))
+                .map(|s| s.len());
+            fname_match.max(stem_match)
+        })
+        .max()
 }
 
 fn canonical_key(path: &Path) -> PathBuf {
@@ -588,6 +595,8 @@ mod tests {
         fs::write(src.join("shared.wav"), b"AUDIO").unwrap();
         fs::write(src.join("a_0001.xmp"), b"NEW-A-XMP").unwrap();
         fs::write(dst.join("a_0001.xmp"), b"OLD-A-XMP").unwrap();
+        fs::write(src.join("a_0001.0001.xmp"), b"NEW-OVERLAP-XMP").unwrap();
+        fs::write(dst.join("a_0001.0001.xmp"), b"OLD-OVERLAP-XMP").unwrap();
         fs::write(src.join("lone.xmp"), b"NEW-XMP").unwrap();
         fs::write(dst.join("lone.xmp"), b"OLD-XMP").unwrap();
 
@@ -595,12 +604,16 @@ mod tests {
         let a2 = src.join("a_0002.DNG");
         let b1 = src.join("b_0001.DNG");
         let b2 = src.join("b_0002.DNG");
+        let c1 = src.join("a_0001.0001.DNG");
+        let c2 = src.join("a_0001.0002.DNG");
         let lone = src.join("lone.DNG");
 
         let oa1 = dst.join("a_0001.DNG");
         let oa2 = dst.join("a_0002.DNG");
         let ob1 = dst.join("b_0001.DNG");
         let ob2 = dst.join("b_0002.DNG");
+        let oc1 = dst.join("a_0001.0001.DNG");
+        let oc2 = dst.join("a_0001.0002.DNG");
         let olone = dst.join("lone.DNG");
 
         let items = [
@@ -633,6 +646,20 @@ mod tests {
                 sequence_total_members: 2,
             },
             ScopeItem {
+                source_path: &c1,
+                output_path: &oc1,
+                sequence: Some(2),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &c2,
+                output_path: &oc2,
+                sequence: Some(2),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
                 source_path: &lone,
                 output_path: &olone,
                 sequence: None,
@@ -640,13 +667,11 @@ mod tests {
                 sequence_total_members: 0,
             },
         ];
-        let scopes = build_scopes(&items, 2);
+        let scopes = build_scopes(&items, 3);
         let planned = plan(&scopes, &[], true).unwrap();
 
-        // Sequence 0 fails, sequence 1 succeeds, standalone frame `lone` fails.
-        // Shared `shared.wav` must still be copied (owned by both seq 0 and seq 1),
-        // while `a_0001.xmp` (seq 0 frame sidecar) and `lone.xmp` (standalone frame
-        // sidecar) must NOT be overwritten by sequence 1's success.
+        // Sequence 0 (`a_0001`) fails, sequence 1 (`b_0001`) succeeds,
+        // sequence 2 (`a_0001.0001`) fails, standalone frame `lone` fails.
         let mut ok = HashSet::new();
         ok.insert(1);
         let cancel = AtomicBool::new(false);
@@ -654,6 +679,23 @@ mod tests {
         assert!(summary.errors.is_empty());
         assert_eq!(fs::read(dst.join("shared.wav")).unwrap(), b"AUDIO");
         assert_eq!(fs::read(dst.join("a_0001.xmp")).unwrap(), b"OLD-A-XMP");
+        assert_eq!(
+            fs::read(dst.join("a_0001.0001.xmp")).unwrap(),
+            b"OLD-OVERLAP-XMP"
+        );
         assert_eq!(fs::read(dst.join("lone.xmp")).unwrap(), b"OLD-XMP");
+
+        // Now sequence 0 (`a_0001`) succeeds while overlapping sequence 2
+        // (`a_0001.0001`) still fails: `a_0001.xmp` IS updated, while
+        // `a_0001.0001.xmp` remains owned exclusively by sequence 2 (longest stem).
+        let mut ok_a = HashSet::new();
+        ok_a.insert(0);
+        let summary_a = execute(&planned, &ok_a, true, &cancel);
+        assert!(summary_a.errors.is_empty());
+        assert_eq!(fs::read(dst.join("a_0001.xmp")).unwrap(), b"NEW-A-XMP");
+        assert_eq!(
+            fs::read(dst.join("a_0001.0001.xmp")).unwrap(),
+            b"OLD-OVERLAP-XMP"
+        );
     }
 }

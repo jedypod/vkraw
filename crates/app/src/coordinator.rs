@@ -1784,14 +1784,12 @@ fn run_dng(
         started: bool,
         finished: bool,
         inner: Option<(mpsc::Sender<Event>, Repaint, u64)>,
-        pending_writes: Vec<(FrameId, PathBuf)>,
+        pending_writes: HashMap<FrameId, PathBuf>,
         summary: RunSummary,
     }
     impl RunningGuard {
         fn mark_done(&mut self, frame: FrameId) {
-            if let Some(pos) = self.pending_writes.iter().position(|(id, _)| *id == frame) {
-                self.pending_writes.swap_remove(pos);
-            }
+            self.pending_writes.remove(&frame);
         }
     }
     impl Drop for RunningGuard {
@@ -1802,7 +1800,7 @@ fn run_dng(
             {
                 if self.started {
                     let msg = "internal panic during DNG export".to_owned();
-                    for (frame, output) in self.pending_writes.drain(..) {
+                    for (frame, output) in self.pending_writes.drain() {
                         self.summary.failed += 1;
                         let _ = tx.send(Event::Export(ExportEvent::Frame {
                             run,
@@ -1837,7 +1835,7 @@ fn run_dng(
         started: false,
         finished: false,
         inner: Some((inner.events.clone(), Arc::clone(&inner.repaint), run)),
-        pending_writes: Vec::new(),
+        pending_writes: HashMap::new(),
         summary: RunSummary::default(),
     };
     let reject = |guard: &mut RunningGuard, message: String| {
@@ -1929,7 +1927,7 @@ fn run_dng(
     }
 
     guard.started = true;
-    guard.pending_writes = writes.clone();
+    guard.pending_writes = writes.iter().cloned().collect();
     guard.summary = RunSummary {
         submitted: spec.frames.len(),
         skipped: skipped.len(),
