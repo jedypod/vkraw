@@ -265,14 +265,16 @@ impl LinearPlan {
 ///
 /// The encoding ceiling covers the maximum of:
 /// - every declared `WhiteLevel`,
-/// - the source bit depth range `(1 << bps) - 1`, and
-/// - the maximum output of any existing `LinearizationTable`,
-///   so super-white pixels above `WhiteLevel` are never clipped.
+/// - the smallest power-of-two bit-depth range covering `WhiteLevel` (so
+///   super-white pixels above a camera's declared `WhiteLevel`, e.g. `3900`
+///   inside a 12-bit sensor, are never clipped, while a 12-bit sensor stored in
+///   a 16-bit uncompressed container does not waste codes on `4096..=65535`),
+/// - the maximum output of any existing `LinearizationTable`, and
+/// - any actual decoded integer samples (when not a dummy metadata probe).
 pub fn source_linear_bounds(rawimage: &RawImage) -> Result<(u16, u16, u16)> {
-    ensure!(
-        matches!(rawimage.data, RawImageData::Integer(_)),
-        "quantization requires integer image data"
-    );
+    let RawImageData::Integer(ref samples) = rawimage.data else {
+        bail!("quantization requires integer image data");
+    };
     ensure!(
         (1..=16).contains(&rawimage.bps),
         "unsupported integer bit depth {}",
@@ -287,7 +289,19 @@ pub fn source_linear_bounds(rawimage: &RawImage) -> Result<(u16, u16, u16)> {
         .and_then(|t| t.iter().copied().max())
         .map(u32::from)
         .unwrap_or(0);
-    let ceiling_u32 = max_white.max(bps_max).max(lut_max);
+    // Smallest bit-depth ceiling `(1 << k) - 1` >= max_white (capped at container bps).
+    let effective_max = if max_white > 0 {
+        let bits = (32 - max_white.leading_zeros()).min(rawimage.bps as u32);
+        (1u32 << bits) - 1
+    } else {
+        bps_max
+    };
+    let sample_max = if rawimage.linearization_table.is_none() {
+        samples.iter().copied().max().map(u32::from).unwrap_or(0)
+    } else {
+        0
+    };
+    let ceiling_u32 = max_white.max(effective_max).max(lut_max).max(sample_max);
     ensure!(
         ceiling_u32 > 0 && ceiling_u32 <= u32::from(u16::MAX),
         "source linear ceiling {ceiling_u32} exceeds 16-bit integer range"

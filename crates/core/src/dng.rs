@@ -1,3 +1,906 @@
 //! DNG recompression, bit-depth / `XLog Lin Ext` quantization, and RAW-to-DNG transcoding.
 
 pub mod quantize;
+
+use crate::encoding::{PendingFile, temporary_beside};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use quantize::{LinearPlan, XLogPlan, source_linear_bounds};
+use rawler::{
+    Orientation, RawImage, RawImageData, Software,
+    compressors::jpegxl::libjxl_version,
+    decoders::{RawDecodeParams, RawMetadata, WellKnownIFD},
+    dng::{
+        CompressionParams, CropMode, DNG_VERSION_V1_7_1, DngCompression, DngPhotometricConversion,
+        JxlParams, opcodes::OpcodeStage, writer::DngWriter,
+    },
+    formats::tiff::{SRational, Value},
+    rawimage::RawPhotometricInterpretation,
+    rawsource::RawSource,
+    tags::{DngTag, ExifTag, TiffCommonTag},
+};
+use std::{
+    io::BufWriter,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant, SystemTime},
+};
+
+/// CinemaDNG root tags preserved alongside standard DNG/EXIF metadata.
+const CINEMA_DNG_ROOT_TAGS: &[u16] = &[
+    TiffCommonTag::TimeCodes as u16,  // 0xC763
+    TiffCommonTag::FrameFrate as u16, // 0xC764
+    TiffCommonTag::TStop as u16,      // 0xC772
+    0xC789,                           // ReelName
+    0xC7A1,                           // CameraLabel
+];
+
+/// Depth descriptors excluded from `VirtualDngRootTags` because depth SubIFDs
+/// are not recreated by the transcoder.
+const EXCLUDED_ROOT_TAGS: &[u16] = &[
+    DngTag::DepthFormat as u16,
+    DngTag::DepthNear as u16,
+    DngTag::DepthFar as u16,
+    DngTag::DepthUnits as u16,
+    DngTag::DepthMeasureType as u16,
+];
+
+const OPCODE_LIST_TAGS: &[u16] = &[
+    DngTag::OpcodeList1 as u16,
+    DngTag::OpcodeList2 as u16,
+    DngTag::OpcodeList3 as u16,
+];
+
+const PREVIEW_JPEG_QUALITY: f32 = 0.75;
+
+/// Target DNG compression codec.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compression {
+    /// Lossless JPEG-92 (TIFF compression 7), predictor `1..=7`.
+    Lj92 { predictor: u8 },
+    /// DNG 1.7 / 1.7.1 lossless modular JPEG XL (`distance = 0.0`), effort `1..=9`.
+    JxlLossless { effort: u8 },
+    /// DNG 1.7 / 1.7.1 lossy XYB JPEG XL (16-bit), `distance > 0.0`.
+    JxlLossy {
+        distance: f32,
+        effort: u8,
+        decode_speed: u8,
+    },
+    /// Standard 16-bit uncompressed DNG.
+    Uncompressed,
+}
+
+impl Default for Compression {
+    fn default() -> Self {
+        Self::Lj92 { predictor: 7 }
+    }
+}
+
+impl Compression {
+    pub fn is_jxl(self) -> bool {
+        matches!(self, Self::JxlLossless { .. } | Self::JxlLossy { .. })
+    }
+
+    pub fn is_lossy_jxl(self) -> bool {
+        matches!(self, Self::JxlLossy { .. })
+    }
+
+    fn rawler_compression(self) -> (DngCompression, CompressionParams) {
+        match self {
+            Self::Lj92 { predictor } => (
+                DngCompression::Lossless,
+                CompressionParams {
+                    ljpeg92_predictor: predictor,
+                    ..Default::default()
+                },
+            ),
+            Self::JxlLossless { effort } => (
+                DngCompression::JpegXl,
+                CompressionParams {
+                    jxl: JxlParams {
+                        distance: 0.0,
+                        effort,
+                        decode_speed: 4,
+                    },
+                    ..Default::default()
+                },
+            ),
+            Self::JxlLossy {
+                distance,
+                effort,
+                decode_speed,
+            } => (
+                DngCompression::JpegXl,
+                CompressionParams {
+                    jxl: JxlParams {
+                        distance,
+                        effort,
+                        decode_speed,
+                    },
+                    ..Default::default()
+                },
+            ),
+            Self::Uncompressed => (DngCompression::Uncompressed, CompressionParams::default()),
+        }
+    }
+}
+
+/// Bit-depth / linearization quantization mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Quantization {
+    /// Keep original sample codes, bit depth, and any existing `LinearizationTable`.
+    #[default]
+    Preserve,
+    /// Use `XLog Lin Ext` when `bits` requires compression; otherwise preserve
+    /// linear samples (expanding an existing LUT when the linear range fits).
+    Auto { bits: u8 },
+    /// Require `XLog Lin Ext` quantization into `bits` (fails if `bits` is not smaller).
+    XLog { bits: u8 },
+    /// Uniform endpoint-preserving linear scaling into `bits` (no `LinearizationTable`).
+    Linear { bits: u8 },
+}
+
+/// How DNG `BaselineExposure` (tag 50730) is written.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum BaselineExposurePolicy {
+    /// Keep the source file's recorded `BaselineExposure` (or absence).
+    #[default]
+    Preserve,
+    /// Write an explicit absolute EV into `BaselineExposure`.
+    Set(f64),
+}
+
+/// Validated options for DNG recompression / RAW-to-DNG transcoding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecompressOptions {
+    pub compression: Compression,
+    pub quantization: Quantization,
+    pub baseline_exposure: BaselineExposurePolicy,
+    pub thumbnail: bool,
+    pub preview: bool,
+    pub overwrite: bool,
+    pub capture_time: bool,
+    pub verify_digest: bool,
+}
+
+impl Default for RecompressOptions {
+    fn default() -> Self {
+        Self {
+            compression: Compression::default(),
+            quantization: Quantization::Preserve,
+            baseline_exposure: BaselineExposurePolicy::Preserve,
+            thumbnail: false,
+            preview: false,
+            overwrite: false,
+            capture_time: true,
+            verify_digest: true,
+        }
+    }
+}
+
+impl RecompressOptions {
+    /// Validate option combinations before starting work.
+    pub fn validate(&self) -> Result<()> {
+        match self.compression {
+            Compression::Lj92 { predictor } => {
+                ensure!(
+                    (1..=7).contains(&predictor),
+                    "lj92 predictor must be in 1..=7, got {predictor}"
+                );
+            }
+            Compression::JxlLossless { effort } => {
+                ensure!(
+                    (1..=9).contains(&effort),
+                    "JXL effort must be in 1..=9, got {effort}"
+                );
+            }
+            Compression::JxlLossy {
+                distance,
+                effort,
+                decode_speed,
+            } => {
+                ensure!(
+                    distance.is_finite() && distance > 0.0 && distance <= 25.0,
+                    "lossy JXL distance must be in (0, 25], got {distance}"
+                );
+                ensure!(
+                    (1..=9).contains(&effort),
+                    "JXL effort must be in 1..=9, got {effort}"
+                );
+                ensure!(
+                    (1..=4).contains(&decode_speed),
+                    "JXL decode speed must be in 1..=4, got {decode_speed}"
+                );
+                ensure!(
+                    self.quantization == Quantization::Preserve,
+                    "lossy JXL always uses its own 16-bit perceptual encoding and cannot be combined with bit-depth quantization"
+                );
+            }
+            Compression::Uncompressed => {
+                ensure!(
+                    self.quantization == Quantization::Preserve,
+                    "uncompressed DNG writes 16-bit samples; bit-depth quantization requires lj92 or lossless jxl"
+                );
+            }
+        }
+        match self.quantization {
+            Quantization::Preserve => {}
+            Quantization::Auto { bits }
+            | Quantization::XLog { bits }
+            | Quantization::Linear { bits } => {
+                ensure!(
+                    [10, 12, 14, 16].contains(&bits),
+                    "DNG target bit depth must be 10, 12, 14, or 16, got {bits}"
+                );
+            }
+        }
+        if let BaselineExposurePolicy::Set(ev) = self.baseline_exposure {
+            ensure!(
+                ev.is_finite() && (-16.0..=16.0).contains(&ev),
+                "baseline exposure must be finite and within -16..=16 EV, got {ev}"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Check whether `libjxl` is loadable by `rawler` at runtime.
+pub fn jxl_available() -> Result<(u32, u32, u32)> {
+    libjxl_version().map_err(|msg| anyhow!("{msg}"))
+}
+
+/// Conservative host-memory estimate (bytes) for scheduling admission of one
+/// in-flight DNG recompression frame.
+pub fn estimate_host_bytes(
+    width: usize,
+    height: usize,
+    cpp: usize,
+    compression: Compression,
+) -> usize {
+    let sample_bytes = width
+        .saturating_mul(height)
+        .saturating_mul(cpp.max(1))
+        .saturating_mul(std::mem::size_of::<u16>());
+    // Raw decode buffer + work buffer; JXL also constructs interleaved planes,
+    // tile buffers, and (for lossy) padded CFA fields.
+    let multiplier = match compression {
+        Compression::Uncompressed => 2,
+        Compression::Lj92 { .. } => 3,
+        Compression::JxlLossless { .. } => 5,
+        Compression::JxlLossy { .. } => 6,
+    };
+    sample_bytes.saturating_mul(multiplier).max(4 * 1024 * 1024)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum ResolvedQuantization {
+    Preserve,
+    /// Expand an existing source `LinearizationTable` into exact linear codes
+    /// at `dst_bps` without re-quantizing.
+    ExpandLinear {
+        dst_bps: u8,
+    },
+    XLog(XLogPlan),
+    Linear(LinearPlan),
+}
+
+/// Immutable per-sequence quantization contract resolved once from the first
+/// valid frame so all frames share one flicker-free `LinearizationTable`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SequenceEncoding {
+    src_bps: usize,
+    src_ceiling: u16,
+    has_src_lut: bool,
+    plan: ResolvedQuantization,
+}
+
+impl SequenceEncoding {
+    /// Resolve quantization from a decoded `RawImage` (dummy or full).
+    pub fn resolve_from_image(rawimage: &RawImage, quantization: Quantization) -> Result<Self> {
+        let has_src_lut = rawimage.linearization_table.is_some();
+        if quantization == Quantization::Preserve {
+            return Ok(Self {
+                src_bps: rawimage.bps,
+                src_ceiling: 0,
+                has_src_lut,
+                plan: ResolvedQuantization::Preserve,
+            });
+        }
+        let (black_min, black_max, ceiling) = source_linear_bounds(rawimage)?;
+        let plan = match quantization {
+            Quantization::Preserve => ResolvedQuantization::Preserve,
+            Quantization::Auto { bits } => {
+                let dst_max = ((1u32 << bits) - 1) as u16;
+                if has_src_lut && ceiling <= dst_max {
+                    ResolvedQuantization::ExpandLinear { dst_bps: bits }
+                } else if !has_src_lut && usize::from(bits) >= rawimage.bps && ceiling <= dst_max {
+                    ResolvedQuantization::Preserve
+                } else {
+                    match XLogPlan::build(black_min, black_max, ceiling, bits)? {
+                        Some(plan) => ResolvedQuantization::XLog(plan),
+                        None if has_src_lut => ResolvedQuantization::ExpandLinear { dst_bps: bits },
+                        None => ResolvedQuantization::Preserve,
+                    }
+                }
+            }
+            Quantization::XLog { bits } => {
+                match XLogPlan::build(black_min, black_max, ceiling, bits)? {
+                    Some(plan) => ResolvedQuantization::XLog(plan),
+                    None => bail!(
+                        "target {bits}-bit already holds [black={black_max}..={ceiling}] 1:1 without log compression"
+                    ),
+                }
+            }
+            Quantization::Linear { bits } => {
+                ResolvedQuantization::Linear(LinearPlan::build(ceiling, bits)?)
+            }
+        };
+        Ok(Self {
+            src_bps: rawimage.bps,
+            src_ceiling: ceiling,
+            has_src_lut,
+            plan,
+        })
+    }
+
+    /// Resolve quantization from the first valid frame on disk using rawler's
+    /// metadata-only (`dummy = true`) decode path (zero pixel decompression).
+    pub fn resolve_from_file(path: &Path, quantization: Quantization) -> Result<Self> {
+        if quantization == Quantization::Preserve {
+            return Ok(Self {
+                src_bps: 0,
+                src_ceiling: 0,
+                has_src_lut: false,
+                plan: ResolvedQuantization::Preserve,
+            });
+        }
+        let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
+        let decoder = rawler::get_decoder(&source)
+            .with_context(|| format!("decode header {}", path.display()))?;
+        let params = RawDecodeParams::default();
+        let dummy = decoder
+            .raw_image(&source, &params, true)
+            .with_context(|| format!("probe raw metadata {}", path.display()))?;
+        Self::resolve_from_image(&dummy, quantization)
+    }
+
+    /// The `XLog` toe `s`, if this sequence plan uses `XLog`.
+    pub fn solved_toe(&self) -> Option<f64> {
+        match &self.plan {
+            ResolvedQuantization::XLog(plan) => Some(plan.solved_toe),
+            _ => None,
+        }
+    }
+
+    fn modifies_samples(&self) -> bool {
+        !matches!(self.plan, ResolvedQuantization::Preserve)
+    }
+
+    fn apply_to_image(&self, rawimage: &mut RawImage) -> Result<()> {
+        if matches!(self.plan, ResolvedQuantization::Preserve) {
+            return Ok(());
+        }
+        let (bmin, bmax, ceiling) = source_linear_bounds(rawimage)?;
+        ensure!(
+            rawimage.bps == self.src_bps
+                && rawimage.linearization_table.is_some() == self.has_src_lut,
+            "frame format ({}-bit, lut={}) differs from sequence anchor ({}-bit, lut={})",
+            rawimage.bps,
+            rawimage.linearization_table.is_some(),
+            self.src_bps,
+            self.has_src_lut
+        );
+        ensure!(
+            ceiling <= self.src_ceiling,
+            "frame linear ceiling ({ceiling}) exceeds sequence anchor ceiling ({})",
+            self.src_ceiling
+        );
+        match &self.plan {
+            ResolvedQuantization::Preserve => Ok(()),
+            ResolvedQuantization::ExpandLinear { dst_bps } => {
+                if let (Some(table), RawImageData::Integer(samples)) =
+                    (rawimage.linearization_table.take(), &mut rawimage.data)
+                    && let Some(&last) = table.last()
+                {
+                    for v in samples.iter_mut() {
+                        *v = table.get(usize::from(*v)).copied().unwrap_or(last);
+                    }
+                }
+                rawimage.bps = usize::from(*dst_bps);
+                Ok(())
+            }
+            ResolvedQuantization::XLog(plan) => {
+                // Verify per-frame black stays inside the sequence's 1:1 shadow band.
+                let band_lo = plan.black_min.saturating_sub(plan.neg_margin);
+                ensure!(
+                    bmin >= band_lo && bmax <= plan.src_ceiling,
+                    "frame black level [{bmin}, {bmax}] falls outside sequence XLog anchor band [{band_lo}, {}]",
+                    plan.src_ceiling
+                );
+                plan.apply_to_image(rawimage)
+            }
+            ResolvedQuantization::Linear(plan) => plan.apply_to_image(rawimage),
+        }
+    }
+}
+
+/// Decoupled input representation for the DNG writer, constructible from
+/// `rawler`, MLV, or ProRes RAW frames.
+pub struct DngInput {
+    pub rawimage: RawImage,
+    pub metadata: Option<RawMetadata>,
+    pub extra_root_tags: Vec<(u16, Value)>,
+    pub extra_raw_tags: Vec<(u16, Value)>,
+    pub xmp: Option<Vec<u8>>,
+    pub drop_makernotes: bool,
+    pub raw_data_unique_id: Option<Value>,
+    pub capture_time: Option<SystemTime>,
+    pub warnings: Vec<String>,
+}
+
+/// Timing and compression statistics for one recompressed DNG frame.
+#[derive(Clone, Debug)]
+pub struct DngReport {
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub src_bps: usize,
+    pub dst_bps: usize,
+    /// Actual TIFF `BitsPerSample` written (always 16 for JXL and uncompressed).
+    pub stored_bps: usize,
+    pub solved_toe: Option<f64>,
+    pub decode: Duration,
+    pub quantize: Duration,
+    pub encode: Duration,
+    pub warnings: Vec<String>,
+}
+
+/// Decode any `rawler`-supported RAW file into a [`DngInput`] plus optional
+/// embedded preview/thumbnail writers (keeping `image` out of `vkraw-core`'s
+/// public API).
+pub fn decode_rawler_input(
+    path: &Path,
+    verify_digest: bool,
+    need_preview: bool,
+    need_thumbnail: bool,
+) -> Result<(DngInput, EmbeddedPreviews)> {
+    let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
+    let decoder = rawler::get_decoder(&source)
+        .with_context(|| format!("identify raw format {}", path.display()))?;
+    let mut warnings = Vec::new();
+    let image_count = decoder.raw_image_count().unwrap_or(1);
+    if image_count > 1 {
+        warnings.push(format!(
+            "source contains {image_count} raw images; recompressing image 0 only"
+        ));
+    }
+
+    let params = RawDecodeParams {
+        image_index: 0,
+        verify_digest,
+    };
+    let rawimage = decoder
+        .raw_image(&source, &params, false)
+        .with_context(|| format!("decode raw image {}", path.display()))?;
+    let metadata = decoder
+        .raw_metadata(&source, &params)
+        .with_context(|| format!("read raw metadata {}", path.display()))?;
+
+    let mut extra_raw_tags = Vec::new();
+    if let Some(dng_raw) = decoder.ifd(&source, &params, WellKnownIFD::VirtualDngRawTags)? {
+        for (tag, val) in dng_raw.value_iter() {
+            if !OPCODE_LIST_TAGS.contains(tag) {
+                extra_raw_tags.push((*tag, val.clone()));
+            }
+        }
+    }
+
+    let mut extra_root_tags = Vec::new();
+    let mut drop_makernotes = false;
+    if let Some(dng_root) = decoder.ifd(&source, &params, WellKnownIFD::VirtualDngRootTags)? {
+        if let Some(entry) = dng_root.get_entry(DngTag::MakerNoteSafety)
+            && entry.force_u32(0) == 0
+        {
+            drop_makernotes = true;
+        }
+        for (tag, val) in dng_root.value_iter() {
+            if !EXCLUDED_ROOT_TAGS.contains(tag) {
+                extra_root_tags.push((*tag, val.clone()));
+            }
+        }
+    }
+
+    let mut raw_data_unique_id = None;
+    let mut xmp = decoder.xpacket(&source, &params)?;
+    if let Some(tiff_root) = decoder.ifd(&source, &params, WellKnownIFD::Root)? {
+        for &tag in CINEMA_DNG_ROOT_TAGS {
+            if let Some(entry) = tiff_root.get_entry(tag) {
+                extra_root_tags.push((tag, entry.value.clone()));
+            }
+        }
+        if let Some(entry) = tiff_root.get_entry(DngTag::RawDataUniqueID) {
+            raw_data_unique_id = Some(entry.value.clone());
+        }
+        // DngDecoder does not override Decoder::xpacket(); read IFD0 tag 700 directly.
+        if xmp.is_none()
+            && let Some(entry) = tiff_root.get_entry(ExifTag::ApplicationNotes)
+            && let Ok(bytes) = entry.value.get_data()
+        {
+            xmp = Some(bytes.to_vec());
+        }
+    }
+
+    let capture_time = metadata
+        .capture_time()
+        .ok()
+        .flatten()
+        .or_else(|| metadata.last_modified().ok().flatten());
+
+    let previews = if need_preview || need_thumbnail {
+        let preview = if need_preview {
+            decoder.preview_image(&source, &params).ok().flatten()
+        } else {
+            None
+        };
+        let thumbnail = if need_thumbnail {
+            decoder
+                .thumbnail_image(&source, &params)
+                .ok()
+                .flatten()
+                .or_else(|| preview.clone())
+                .or_else(|| decoder.preview_image(&source, &params).ok().flatten())
+        } else {
+            None
+        };
+        let write_preview = preview.map(|img| {
+            Box::new(
+                move |dng: &mut DngWriter<BufWriter<&std::fs::File>>| -> Result<()> {
+                    let mut sub = dng.subframe(1);
+                    sub.preview(&img, PREVIEW_JPEG_QUALITY, None)
+                        .context("write DNG preview")?;
+                    sub.finalize().context("finalize DNG preview IFD")?;
+                    Ok(())
+                },
+            ) as PreviewWriterFn
+        });
+        let write_thumbnail = thumbnail.map(|img| {
+            Box::new(
+                move |dng: &mut DngWriter<BufWriter<&std::fs::File>>| -> Result<()> {
+                    dng.thumbnail(&img, None).context("write DNG thumbnail")?;
+                    Ok(())
+                },
+            ) as PreviewWriterFn
+        });
+        EmbeddedPreviews {
+            write_preview,
+            write_thumbnail,
+        }
+    } else {
+        EmbeddedPreviews::default()
+    };
+
+    Ok((
+        DngInput {
+            rawimage,
+            metadata: Some(metadata),
+            extra_root_tags,
+            extra_raw_tags,
+            xmp,
+            drop_makernotes,
+            raw_data_unique_id,
+            capture_time,
+            warnings,
+        },
+        previews,
+    ))
+}
+
+type PreviewWriterFn = Box<dyn FnOnce(&mut DngWriter<BufWriter<&std::fs::File>>) -> Result<()>>;
+
+/// Optional embedded preview/thumbnail writers fetched from the source decoder.
+#[derive(Default)]
+pub struct EmbeddedPreviews {
+    write_preview: Option<PreviewWriterFn>,
+    write_thumbnail: Option<PreviewWriterFn>,
+}
+
+/// Recompress a `rawler`-supported RAW file to `output` atomically.
+pub fn recompress_file(
+    input: &Path,
+    output: &Path,
+    options: &RecompressOptions,
+    sequence: Option<&SequenceEncoding>,
+    cancel: &AtomicBool,
+) -> Result<DngReport> {
+    let (pending, report) = recompress_file_pending(input, output, options, sequence, cancel)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    pending.finish()?;
+    Ok(report)
+}
+
+/// [`recompress_file`] returning an unpublished [`PendingFile`].
+pub fn recompress_file_pending(
+    input: &Path,
+    output: &Path,
+    options: &RecompressOptions,
+    sequence: Option<&SequenceEncoding>,
+    cancel: &AtomicBool,
+) -> Result<(PendingFile, DngReport)> {
+    options.validate()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    if options.compression.is_jxl() {
+        jxl_available().context("JPEG XL compression requires libjxl >= 0.11")?;
+    }
+
+    let input_bytes = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+    let t_dec = Instant::now();
+    let (dng_input, previews) = decode_rawler_input(
+        input,
+        options.verify_digest,
+        options.preview,
+        options.thumbnail,
+    )?;
+    let decode = t_dec.elapsed();
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    write_dng_pending(
+        dng_input,
+        previews,
+        input_bytes,
+        decode,
+        output,
+        options,
+        sequence,
+        cancel,
+    )
+}
+
+/// Quantize and write any [`DngInput`] (from `rawler`, MLV, or ProRes RAW) into
+/// a [`PendingFile`].
+#[allow(clippy::too_many_arguments)]
+pub fn write_dng_pending(
+    mut input: DngInput,
+    previews: EmbeddedPreviews,
+    input_bytes: u64,
+    decode: Duration,
+    output: &Path,
+    options: &RecompressOptions,
+    sequence: Option<&SequenceEncoding>,
+    cancel: &AtomicBool,
+) -> Result<(PendingFile, DngReport)> {
+    options.validate()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    let src_bps = input.rawimage.bps;
+    validate_representation(&input.rawimage, options)?;
+
+    // Resolve quantization (sequence-wide if supplied, else per-frame).
+    let local_encoding;
+    let encoding = match sequence {
+        Some(seq) => seq,
+        None => {
+            local_encoding =
+                SequenceEncoding::resolve_from_image(&input.rawimage, options.quantization)?;
+            &local_encoding
+        }
+    };
+
+    let t_quant = Instant::now();
+    let modifies_samples = encoding.modifies_samples() || options.compression.is_lossy_jxl();
+
+    // Stage 1 opcodes operate on stored pre-linearization codes; apply them
+    // before changing bit depth / LinearizationTable or running lossy JXL.
+    if modifies_samples
+        && input
+            .rawimage
+            .opcode_list(OpcodeStage::List1)
+            .is_some_and(|l| !l.is_empty())
+    {
+        input
+            .rawimage
+            .apply_opcode_list(OpcodeStage::List1)
+            .context("apply OpcodeList1 before quantization")?;
+    }
+
+    if encoding.modifies_samples() {
+        encoding.apply_to_image(&mut input.rawimage)?;
+    }
+    let quantize = t_quant.elapsed();
+
+    // Re-validate stored sample bounds after quantization.
+    validate_post_quantize(&input.rawimage, options.compression)?;
+
+    // Apply BaselineExposure policy.
+    if let BaselineExposurePolicy::Set(ev) = options.baseline_exposure {
+        let num = (ev * 1000.0).round() as i32;
+        input.rawimage.baseline_exposure = Some(SRational::new(num, 1000));
+    }
+
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    let t_enc = Instant::now();
+    let temp = temporary_beside(output)?;
+    let (dng_comp, comp_params) = options.compression.rawler_compression();
+
+    let has_thumb = options.thumbnail && previews.write_thumbnail.is_some();
+
+    {
+        let writer = BufWriter::new(temp.as_file());
+        let mut dng = DngWriter::new_with_version(writer, DNG_VERSION_V1_7_1, DNG_VERSION_V1_7_1)
+            .context("initialize DNG writer")?;
+
+        // Write raw image: IFD0 directly unless a thumbnail occupies IFD0.
+        let mut raw = if has_thumb {
+            dng.subframe(0)
+        } else {
+            dng.subframe_on_root(0)
+        };
+        raw.raw_image(
+            &input.rawimage,
+            CropMode::Best,
+            dng_comp,
+            DngPhotometricConversion::Original,
+            &comp_params,
+        )
+        .context("encode raw DNG image")?;
+        for (tag, val) in &input.extra_raw_tags {
+            raw.ifd_mut().copy(std::iter::once((tag, val)));
+        }
+        raw.finalize().context("finalize raw DNG IFD")?;
+
+        if options.preview
+            && let Some(write_prev) = previews.write_preview
+        {
+            write_prev(&mut dng)?;
+        }
+        if has_thumb && let Some(write_thumb) = previews.write_thumbnail {
+            write_thumb(&mut dng)?;
+        }
+
+        dng.load_base_tags(&input.rawimage)
+            .context("write base DNG tags")?;
+        if let Some(ref meta) = input.metadata {
+            dng.load_metadata(meta).context("write EXIF metadata")?;
+        }
+
+        // Always record a valid IFD0 Orientation without rotating raw samples.
+        let orientation = input.rawimage.orientation.unwrap_or(Orientation::Normal);
+        dng.root_ifd_mut()
+            .add_tag(ExifTag::Orientation, orientation.to_u16());
+
+        for (tag, val) in &input.extra_root_tags {
+            dng.root_ifd_mut().copy(std::iter::once((tag, val)));
+        }
+        if !modifies_samples && let Some(ref id) = input.raw_data_unique_id {
+            dng.root_ifd_mut()
+                .copy(std::iter::once((&(DngTag::RawDataUniqueID as u16), id)));
+        }
+        if input.drop_makernotes {
+            dng.exif_ifd_mut().remove_tag(ExifTag::MakerNotes);
+        }
+        if let Some(ref xmp) = input.xmp {
+            dng.xpacket(xmp).context("write XMP packet")?;
+        }
+
+        let software = Software {
+            name: "vkraw".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        dng.root_ifd_mut()
+            .add_tag(TiffCommonTag::Software, software.to_string().as_str());
+        dng.root_ifd_mut().add_tag(
+            ExifTag::ModifyDate,
+            chrono::Local::now().format("%Y:%m:%d %H:%M:%S").to_string(),
+        );
+
+        dng.close().context("finalize DNG file")?;
+    }
+    let encode = t_enc.elapsed();
+    let output_bytes = temp.as_file().metadata().map(|m| m.len()).unwrap_or(0);
+
+    let dst_bps = input.rawimage.bps;
+    let stored_bps = match options.compression {
+        Compression::Lj92 { .. } => dst_bps,
+        Compression::JxlLossless { .. } | Compression::JxlLossy { .. } => 16,
+        Compression::Uncompressed => match input.rawimage.data {
+            RawImageData::Integer(_) => 16,
+            RawImageData::Float(_) => 32,
+        },
+    };
+
+    let modified = options.capture_time.then_some(input.capture_time).flatten();
+    let pending = PendingFile::new(temp, output, options.overwrite).modified(modified);
+
+    let report = DngReport {
+        input_bytes,
+        output_bytes,
+        src_bps,
+        dst_bps,
+        stored_bps,
+        solved_toe: encoding.solved_toe(),
+        decode,
+        quantize,
+        encode,
+        warnings: input.warnings,
+    };
+    Ok((pending, report))
+}
+
+/// Validate decoded `RawImage` invariants before quantization and DNG writing.
+fn validate_representation(rawimage: &RawImage, options: &RecompressOptions) -> Result<()> {
+    ensure!(
+        rawimage.width > 0 && rawimage.height > 0 && rawimage.cpp > 0,
+        "invalid raw dimensions {}x{} (cpp={})",
+        rawimage.width,
+        rawimage.height,
+        rawimage.cpp
+    );
+    let expected_len = rawimage
+        .width
+        .checked_mul(rawimage.height)
+        .and_then(|n| n.checked_mul(rawimage.cpp))
+        .ok_or_else(|| anyhow!("raw image sample count overflows usize"))?;
+    let actual_len = match &rawimage.data {
+        RawImageData::Integer(v) => v.len(),
+        RawImageData::Float(v) => v.len(),
+    };
+    ensure!(
+        actual_len == expected_len,
+        "raw sample count mismatch: got {actual_len}, expected {expected_len}"
+    );
+    ensure!(
+        rawimage.whitelevel.0.len() == rawimage.cpp,
+        "white level count ({}) does not match samples per pixel ({})",
+        rawimage.whitelevel.0.len(),
+        rawimage.cpp
+    );
+
+    if matches!(rawimage.data, RawImageData::Float(_)) {
+        ensure!(
+            options.quantization == Quantization::Preserve,
+            "integer bit-depth quantization does not support floating-point DNG sources"
+        );
+        ensure!(
+            !matches!(options.compression, Compression::Lj92 { .. }),
+            "lj92 compression does not support floating-point DNG sources"
+        );
+    }
+
+    if options.compression.is_jxl() {
+        ensure!(
+            rawimage.cpp == 1 || rawimage.cpp == 3,
+            "JPEG XL compression requires 1 or 3 samples per pixel, got {}",
+            rawimage.cpp
+        );
+    }
+
+    if let RawPhotometricInterpretation::Cfa(ref config) = rawimage.photometric {
+        ensure!(
+            rawimage.cpp == 1,
+            "CFA image must have 1 sample per pixel, got {}",
+            rawimage.cpp
+        );
+        ensure!(config.cfa.is_valid(), "invalid CFA pattern in source image");
+    }
+
+    Ok(())
+}
+
+fn validate_post_quantize(rawimage: &RawImage, compression: Compression) -> Result<()> {
+    if let RawImageData::Integer(ref samples) = rawimage.data
+        && matches!(compression, Compression::Lj92 { .. })
+    {
+        ensure!(
+            (2..=16).contains(&rawimage.bps),
+            "lj92 requires bit depth in 2..=16, got {}",
+            rawimage.bps
+        );
+        let max_allowed = ((1u32 << rawimage.bps) - 1) as u16;
+        if let Some(&max_val) = samples.iter().max() {
+            ensure!(
+                max_val <= max_allowed,
+                "stored sample {max_val} exceeds {}-bit range (max {max_allowed})",
+                rawimage.bps
+            );
+        }
+    }
+    Ok(())
+}

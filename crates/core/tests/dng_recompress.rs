@@ -1,0 +1,334 @@
+//! Integration tests for DNG recompression, XLog quantization, metadata fidelity,
+//! and corrupt-file handling.
+
+use rawler::{
+    CFA, RawImage, RawImageData,
+    decoders::{Camera, RawDecodeParams, WellKnownIFD},
+    dng::{
+        CompressionParams, CropMode, DNG_VERSION_V1_4, DngCompression, DngPhotometricConversion,
+        opcodes::{FixBadPixelsConstant, Opcode, OpcodeList},
+        writer::DngWriter,
+    },
+    formats::tiff::{Rational, SRational},
+    imgop::{Dim2, Point, Rect},
+    pixarray::PixU16,
+    rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel},
+    rawsource::RawSource,
+    tags::{DngTag, ExifTag, TiffCommonTag},
+};
+use std::{io::Cursor, path::Path, sync::atomic::AtomicBool};
+use vkraw_core::{
+    dng::{
+        BaselineExposurePolicy, Compression, Quantization, RecompressOptions, SequenceEncoding,
+        jxl_available, recompress_file,
+    },
+    raw,
+};
+
+const CINEMA_REEL_NAME: u16 = 0xC789;
+const CINEMA_CAMERA_LABEL: u16 = 0xC7A1;
+
+/// Build a synthetic 12-bit Sigma-fp-like DNG with fractional BlackLevel,
+/// DefaultCrop, BaselineExposure, CinemaDNG tags, XMP, RawDataUniqueID, and
+/// optional OpcodeList1 / OpcodeList3.
+fn write_synthetic_12bit_dng(path: &Path, black_num: u32, with_op1: bool) -> Vec<u16> {
+    let (w, h) = (256, 256);
+    let mut cam = Camera::new();
+    cam.cfa = CFA::new("RGGB");
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let v = match (x, y) {
+                (0, 0) => 250,  // below black noise
+                (1, 0) => 256,  // right at black
+                (2, 0) => 260,  // deep shadow
+                (3, 0) => 4095, // peak white
+                _ => 256 + ((x * 8 + y * 7) % 3840),
+            };
+            pixels.push(v as u16);
+        }
+    }
+    let mut img = RawImage::new(
+        cam.clone(),
+        PixU16::new_with(pixels.clone(), w, h),
+        1,
+        [2.0, 1.0, 1.5, f32::NAN],
+        RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+        Some(BlackLevel::new(
+            &[
+                Rational::new(black_num, 1024),
+                Rational::new(black_num, 1024),
+                Rational::new(black_num, 1024),
+                Rational::new(black_num, 1024),
+            ],
+            2,
+            2,
+            1,
+        )),
+        Some(WhiteLevel::new(vec![4095])),
+        false,
+    );
+    img.bps = 12;
+    img.clean_make = "SIGMA".into();
+    img.clean_model = "fp".into();
+    img.active_area = Some(Rect::new(Point::new(0, 0), Dim2::new(w, h)));
+    img.crop_area = Some(Rect::new(Point::new(4, 2), Dim2::new(w - 8, h - 4)));
+    img.baseline_exposure = Some(SRational::new(3, 1));
+    if with_op1 {
+        img.dng_opcodes_1 = Some(OpcodeList::new(vec![Opcode::FixBadPixelsConstant(
+            FixBadPixelsConstant {
+                version: 0x0103_0000,
+                flags: 0,
+                constant: 0,
+                bayer_phase: 0,
+            },
+        )]));
+    }
+
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4).unwrap();
+    dng.load_base_tags(&img).unwrap();
+    dng.root_ifd_mut()
+        .add_tag(TiffCommonTag::TimeCodes, [1u8, 2, 3, 4, 5, 6, 7, 8]);
+    dng.root_ifd_mut()
+        .add_tag(TiffCommonTag::FrameFrate, SRational::new(24, 1));
+    dng.root_ifd_mut()
+        .add_tag(TiffCommonTag::TStop, Rational::new(4, 1));
+    dng.root_ifd_mut().add_untyped_tag(CINEMA_REEL_NAME, "A002");
+    dng.root_ifd_mut().add_untyped_tag(CINEMA_CAMERA_LABEL, "A");
+    dng.root_ifd_mut()
+        .add_tag(DngTag::RawDataUniqueID, [0x11u8; 16]);
+    dng.xpacket(b"<x:xmpmeta>test-xmp</x:xmpmeta>").unwrap();
+
+    let mut frame = dng.subframe_on_root(0);
+    frame
+        .raw_image(
+            &img,
+            CropMode::Best,
+            DngCompression::Uncompressed,
+            DngPhotometricConversion::Original,
+            &CompressionParams::default(),
+        )
+        .unwrap();
+    frame.finalize().unwrap();
+    dng.close().unwrap();
+
+    std::fs::write(path, buf.into_inner()).unwrap();
+    pixels
+}
+
+#[test]
+fn lj92_source_preserving_roundtrip_keeps_pixels_and_all_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("src.DNG");
+    let dst_path = dir.path().join("dst.DNG");
+    let orig_pixels = write_synthetic_12bit_dng(&src_path, 262_118, false);
+
+    let opts = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Preserve,
+        baseline_exposure: BaselineExposurePolicy::Preserve,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let report = recompress_file(&src_path, &dst_path, &opts, None, &cancel).unwrap();
+    // Uncompressed DNG fixture is written at 16-bit container precision by DngWriter.
+    assert_eq!(report.src_bps, 16);
+    assert_eq!(report.dst_bps, 16);
+    assert_eq!(report.stored_bps, 16);
+    assert!(report.output_bytes < report.input_bytes);
+
+    let src = RawSource::new(&dst_path).unwrap();
+    let dec = rawler::get_decoder(&src).unwrap();
+    let params = RawDecodeParams {
+        image_index: 0,
+        verify_digest: true,
+    };
+    let decoded = dec.raw_image(&src, &params, false).unwrap();
+    assert_eq!(decoded.bps, 16);
+    assert_eq!(
+        decoded.crop_area,
+        Some(Rect::new(Point::new(4, 2), Dim2::new(248, 252)))
+    );
+    assert_eq!(decoded.baseline_exposure, Some(SRational::new(3, 1)));
+    assert_eq!(decoded.blacklevel.levels[0], Rational::new(262_118, 1024));
+    let RawImageData::Integer(pix) = &decoded.data else {
+        panic!("integer");
+    };
+    assert_eq!(pix, &orig_pixels);
+
+    // Verify CinemaDNG tags, XMP (tag 700), and RawDataUniqueID survived.
+    let root = dec.ifd(&src, &params, WellKnownIFD::Root).unwrap().unwrap();
+    assert!(root.get_entry(TiffCommonTag::TimeCodes).is_some());
+    assert!(root.get_entry(TiffCommonTag::FrameFrate).is_some());
+    assert!(root.get_entry(TiffCommonTag::TStop).is_some());
+    assert!(root.get_entry(CINEMA_REEL_NAME).is_some());
+    assert!(root.get_entry(CINEMA_CAMERA_LABEL).is_some());
+    assert!(root.get_entry(DngTag::RawDataUniqueID).is_some());
+    let xmp_bytes = root
+        .get_entry(ExifTag::ApplicationNotes)
+        .unwrap()
+        .value
+        .get_data()
+        .unwrap();
+    assert_eq!(xmp_bytes, b"<x:xmpmeta>test-xmp</x:xmpmeta>");
+}
+
+#[test]
+fn lj92_10bit_xlog_preserves_shadows_updates_baseline_exposure_and_applies_opcodelist1() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("src_op1.DNG");
+    let dst_path = dir.path().join("dst_10b.DNG");
+    let orig_pixels = write_synthetic_12bit_dng(&src_path, 262_118, true);
+
+    let seq =
+        SequenceEncoding::resolve_from_file(&src_path, Quantization::Auto { bits: 10 }).unwrap();
+    assert!(seq.solved_toe().is_some());
+
+    let opts = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Auto { bits: 10 },
+        baseline_exposure: BaselineExposurePolicy::Set(1.75),
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let report = recompress_file(&src_path, &dst_path, &opts, Some(&seq), &cancel).unwrap();
+    assert_eq!(report.dst_bps, 10);
+    assert_eq!(report.stored_bps, 10);
+
+    let src = RawSource::new(&dst_path).unwrap();
+    let dec = rawler::get_decoder(&src).unwrap();
+    let params = RawDecodeParams::default();
+    let decoded = dec.raw_image(&src, &params, false).unwrap();
+    assert_eq!(decoded.bps, 10);
+    assert_eq!(decoded.baseline_exposure, Some(SRational::new(1750, 1000)));
+    // OpcodeList1 must have been applied and stripped.
+    assert!(decoded.dng_opcodes_1.is_none());
+    // Original RawDataUniqueID should NOT be reused for quantized pixel data.
+    let root = dec.ifd(&src, &params, WellKnownIFD::Root).unwrap().unwrap();
+    assert!(root.get_entry(DngTag::RawDataUniqueID).is_none());
+
+    // Exact shadow reconstruction through vkraw's own reader.
+    let frame = raw::load(&dst_path).unwrap();
+    let bl = 262_118.0_f32 / 1024.0;
+    let scale = 4095.0 - bl;
+    for (i, &orig) in orig_pixels.iter().enumerate() {
+        let got_dn = frame.mosaic.samples()[i] * scale + bl;
+        if orig <= 260 {
+            assert!(
+                (got_dn - f32::from(orig)).abs() < 1e-3,
+                "shadow pixel {i} (orig={orig}) drifted to {got_dn}"
+            );
+        } else {
+            assert!(
+                (got_dn - f32::from(orig)).abs() <= 6.0,
+                "highlight pixel {i} (orig={orig}) error too high: {got_dn}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sequence_encoding_stays_identical_across_half_dn_blacklevel_crossing() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = dir.path().join("f1.DNG");
+    let f2 = dir.path().join("f2.DNG");
+    let out1 = dir.path().join("out1.DNG");
+    let out2 = dir.path().join("out2.DNG");
+    // Frame 1 has BL = 255.48 (< .5), Frame 2 has BL = 255.52 (> .5).
+    write_synthetic_12bit_dng(&f1, 261_612, false);
+    write_synthetic_12bit_dng(&f2, 261_652, false);
+
+    let seq = SequenceEncoding::resolve_from_file(&f1, Quantization::Auto { bits: 10 }).unwrap();
+    let opts = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Auto { bits: 10 },
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    recompress_file(&f1, &out1, &opts, Some(&seq), &cancel).unwrap();
+    recompress_file(&f2, &out2, &opts, Some(&seq), &cancel).unwrap();
+
+    let read_lut = |p: &Path| {
+        let src = RawSource::new(p).unwrap();
+        let dec = rawler::get_decoder(&src).unwrap();
+        dec.raw_image(&src, &RawDecodeParams::default(), false)
+            .unwrap()
+            .linearization_table
+            .unwrap()
+    };
+    assert_eq!(read_lut(&out1), read_lut(&out2));
+}
+
+#[test]
+fn corrupt_all_zero_dng_fails_cleanly_without_leaving_output_or_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("zeroed.DNG");
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let dst = out_dir.join("zeroed.DNG");
+    std::fs::write(&bad, vec![0u8; 64 * 1024]).unwrap();
+
+    let opts = RecompressOptions::default();
+    let cancel = AtomicBool::new(false);
+    assert!(recompress_file(&bad, &dst, &opts, None, &cancel).is_err());
+    assert!(!dst.exists());
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn jxl_lossless_and_lossy_roundtrip_when_libjxl_present() {
+    if jxl_available().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("src.DNG");
+    let orig_pixels = write_synthetic_12bit_dng(&src_path, 262_118, false);
+    let cancel = AtomicBool::new(false);
+
+    // Lossless 10-bit XLog JXL (16-bit container).
+    let dst_ll = dir.path().join("ll_10b.DNG");
+    let opts_ll = RecompressOptions {
+        compression: Compression::JxlLossless { effort: 3 },
+        quantization: Quantization::Auto { bits: 10 },
+        ..Default::default()
+    };
+    let rep_ll = recompress_file(&src_path, &dst_ll, &opts_ll, None, &cancel).unwrap();
+    assert_eq!(rep_ll.dst_bps, 10);
+    assert_eq!(rep_ll.stored_bps, 16);
+    let frame = raw::load(&dst_ll).unwrap();
+    let bl = 262_118.0_f32 / 1024.0;
+    let scale = 4095.0 - bl;
+    for (i, &orig) in orig_pixels.iter().enumerate() {
+        let got_dn = frame.mosaic.samples()[i] * scale + bl;
+        if orig <= 260 {
+            assert!((got_dn - f32::from(orig)).abs() < 1e-3);
+        }
+    }
+
+    // Lossy JXL (16-bit XYB).
+    let dst_lossy = dir.path().join("lossy.DNG");
+    let opts_lossy = RecompressOptions {
+        compression: Compression::JxlLossy {
+            distance: 0.5,
+            effort: 7,
+            decode_speed: 4,
+        },
+        quantization: Quantization::Preserve,
+        ..Default::default()
+    };
+    recompress_file(&src_path, &dst_lossy, &opts_lossy, None, &cancel).unwrap();
+    assert!(raw::load(&dst_lossy).is_ok());
+
+    // Invalid: lossy JXL + quantization rejected.
+    let bad_opts = RecompressOptions {
+        compression: Compression::JxlLossy {
+            distance: 0.5,
+            effort: 7,
+            decode_speed: 4,
+        },
+        quantization: Quantization::Auto { bits: 10 },
+        ..Default::default()
+    };
+    assert!(bad_opts.validate().is_err());
+}
