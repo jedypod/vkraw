@@ -637,15 +637,42 @@ fn vulkan_tiling_matches_full_frames_and_keeps_auto_on_gpu() {
             }
         }
     }
-    // A cap below even a useful halo still permits bounded CPU fallback.
-    auto.gpu.as_mut().unwrap().memory_policy = MemoryPolicy::Fixed(1);
-    let size = Size::new(5, 5).unwrap();
-    let input = CfaImage::new(Plane::from_fn(size, |_, _| 0.5), BayerPattern::Rggb).unwrap();
-    let limited = MemoryLimitedBackend::new(&auto, 1024 * 1024);
-    let actual = limited.demosaic(&RI, &input).unwrap();
-    // Out of memory costs only this frame the GPU.
-    assert_eq!(auto.name(), "gpu");
-    assert_eq!(actual.get(2, 2), [0.5; 3]);
+    // A cap below even an efficient tile (or 0 free VRAM under NVML pressure)
+    // falls back cleanly to the host for real frames, not only 5x5 tiles,
+    // including haloed (MHC, DMOD, RI) and untiled (HALF) algorithms.
+    for cap in [0, 1] {
+        auto.gpu.as_mut().unwrap().memory_policy = MemoryPolicy::Fixed(cap);
+        for size in [Size::new(5, 5).unwrap(), Size::new(241, 233).unwrap()] {
+            let linear = CfaImage::<Linear>::new(
+                Plane::from_fn(size, |x, y| ((x + y) % 17) as f32 / 17.),
+                BayerPattern::Rggb,
+            )
+            .unwrap();
+            let input = transfer::encode_bayer(linear.clone(), &LOG);
+            let color = PixelColor::new([2., 1., 1.5], vkraw_core::color::matrix::IDENTITY);
+            let limited = MemoryLimitedBackend::new(&auto, 64 * 1024 * 1024);
+            for alg in [
+                &MHC as &dyn DemosaicAlgorithm,
+                &vkraw_core::algorithms::DMOD,
+                &RI,
+                &vkraw_core::algorithms::HALF,
+            ] {
+                assert!(
+                    limited
+                        .try_develop(alg, &linear, &LOG, &color, Output::Half)
+                        .unwrap()
+                        .is_none(),
+                    "cap={cap} size={size:?} alg={}",
+                    alg.name()
+                );
+                let actual = limited.demosaic(alg, &input).unwrap();
+                let expected = CpuBackend.demosaic(alg, &input).unwrap();
+                assert_eq!(actual.planes()[1].data(), expected.planes()[1].data());
+                // Out of memory costs only this frame the GPU.
+                assert_eq!(auto.name(), "gpu");
+            }
+        }
+    }
 }
 impl ComputeBackend for ResidualAdmission {
     fn name(&self) -> &'static str {

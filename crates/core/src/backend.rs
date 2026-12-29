@@ -1008,6 +1008,11 @@ pub trait ComputeBackend: Send + Sync {
     fn validate_frame(&self, _: Size, _: &dyn DemosaicAlgorithm) -> Result<()> {
         Ok(())
     }
+    /// Host fallback when this backend's device limits reject every efficient
+    /// plan for a frame (for example, when live device memory is exhausted).
+    fn fallback_backend(&self) -> Option<&dyn ComputeBackend> {
+        None
+    }
     /// Only resource failures may be retried using smaller tiles.
     fn is_memory_error(&self, _: &anyhow::Error) -> bool {
         false

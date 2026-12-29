@@ -778,23 +778,13 @@ impl ComputeBackend for AutoBackend {
             && !self.disabled.load(Ordering::Relaxed)
             && gpu.supports(algorithm)
         {
-            match gpu.validate_frame(size, algorithm) {
-                Ok(()) => Ok(()),
-                // Let the minimum useful source tile take the ordinary CPU
-                // fallback path if even its halo cannot fit this device.
-                Err(_)
-                    if algorithm.descriptor().halo.is_some_and(|radius| {
-                        size.width <= radius.saturating_mul(2).saturating_add(1)
-                            && size.height <= radius.saturating_mul(2).saturating_add(1)
-                    }) =>
-                {
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
+            gpu.validate_frame(size, algorithm)
         } else {
             Ok(())
         }
+    }
+    fn fallback_backend(&self) -> Option<&dyn ComputeBackend> {
+        (self.gpu.is_some() && !self.disabled.load(Ordering::Relaxed)).then_some(&CpuBackend)
     }
     /// The device route alone: a transfer failure returns None, and the
     /// caller re-plans the host route rather than reusing this tile size.

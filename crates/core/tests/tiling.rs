@@ -408,3 +408,156 @@ fn a_device_failure_mid_frame_replans_host_tiles_within_the_allowance() {
         }
     }
 }
+
+/// A device backend with a host fallback (mirroring `AutoBackend` under
+/// transient VRAM exhaustion where `validate_frame` rejects every tile, or
+/// declines a tile mid-frame without disabling the device).
+struct ExhaustedDeviceWithFallback {
+    decline_mid_frame: bool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+impl ComputeBackend for ExhaustedDeviceWithFallback {
+    fn name(&self) -> &'static str {
+        "auto-exhausted"
+    }
+    fn supports(&self, _: &dyn DemosaicAlgorithm) -> bool {
+        true
+    }
+    fn supports_transfer(&self, _: &dyn DemosaicAlgorithm, _: &dyn DemosaicTransfer) -> bool {
+        true
+    }
+    fn working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+    ) -> anyhow::Result<usize> {
+        CpuBackend.working_bytes(size, algorithm)
+    }
+    fn transfer_working_bytes(
+        &self,
+        size: Size,
+        algorithm: &dyn DemosaicAlgorithm,
+        _: &dyn DemosaicTransfer,
+    ) -> anyhow::Result<usize> {
+        Ok(CpuBackend.working_bytes(size, algorithm)? / 2)
+    }
+    fn validate_frame(&self, size: Size, _: &dyn DemosaicAlgorithm) -> anyhow::Result<()> {
+        if self.decline_mid_frame {
+            // Force tiles, then decline transfer on tile 2 without disabling GPU.
+            anyhow::ensure!(size.pixels() <= 18_000, "whole frame exceeds VRAM");
+            Ok(())
+        } else {
+            anyhow::bail!("GPU memory limit is 0 bytes")
+        }
+    }
+    fn fallback_backend(&self) -> Option<&dyn ComputeBackend> {
+        Some(&CpuBackend)
+    }
+    fn try_demosaic_with_transfer(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<vkraw_core::image::Linear>,
+        curve: &dyn DemosaicTransfer,
+        _: &mut vkraw_core::trace::Route,
+    ) -> anyhow::Result<Option<RgbImage<vkraw_core::image::Linear>>> {
+        if !self.decline_mid_frame
+            || self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        {
+            return Ok(None);
+        }
+        let encoded = transfer::encode_bayer(
+            CfaImage::new(
+                Plane::new(input.size(), input.samples().to_vec())?,
+                input.pattern,
+            )?,
+            curve,
+        );
+        Ok(Some(transfer::decode_rgb(
+            CpuBackend.demosaic(algorithm, &encoded)?,
+            curve,
+        )))
+    }
+    fn demosaic(
+        &self,
+        algorithm: &dyn DemosaicAlgorithm,
+        input: &CfaImage<Interpolation>,
+    ) -> anyhow::Result<RgbImage<Interpolation>> {
+        CpuBackend.demosaic(algorithm, input)
+    }
+}
+
+#[test]
+fn exhausted_device_vram_falls_back_to_host_full_frame_and_host_tiles() {
+    use vkraw_core::{
+        algorithms::{DMOD, HALF, MHC},
+        color::processing::PixelColor,
+    };
+    let size = Size::new(241, 233).unwrap();
+    let linear = CfaImage::<vkraw_core::image::Linear>::new(
+        Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 97.),
+        BayerPattern::Rggb,
+    )
+    .unwrap();
+    let encoded = transfer::encode_bayer(linear.clone(), &LOG);
+    let color = PixelColor::new([2., 1., 1.5], [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
+
+    let exhausted = ExhaustedDeviceWithFallback {
+        decline_mid_frame: false,
+        calls: Default::default(),
+    };
+
+    // 1. Roomy host limit (like 57 GB) with 0 free VRAM: MHC, DMOD, and untiled HALF all succeed via CPU fallback.
+    let roomy = MemoryLimitedBackend::new(&exhausted, 1 << 30);
+    for alg in [&MHC as &dyn DemosaicAlgorithm, &DMOD, &HALF] {
+        let actual = roomy.demosaic(alg, &encoded).unwrap();
+        let expected = CpuBackend.demosaic(alg, &encoded).unwrap();
+        for (a, b) in actual.planes().iter().zip(expected.planes()) {
+            assert_eq!(a.data(), b.data(), "{}", alg.name());
+        }
+        assert!(
+            roomy
+                .try_develop(alg, &linear, &LOG, &color, Output::Half)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 2. Tight host limit AND 0 free VRAM: plans and runs efficient host tiles on CpuBackend.
+    let host_tile = CpuBackend
+        .working_bytes(Size::new(140, 120).unwrap(), &MLRI)
+        .unwrap();
+    let tight_host = MemoryLimitedBackend {
+        inner: &exhausted,
+        workspace_limit: 0,
+        half_tiles: Some(size.pixels() * 10 + host_tile),
+        transfer: Some(&LOG),
+        cancel: None,
+    };
+    let developed = tight_host
+        .try_develop(&MLRI, &linear, &LOG, &color, Output::Half)
+        .unwrap()
+        .expect("host half tiles");
+    assert!(matches!(developed, Developed::Half(_)));
+
+    // 3. Mid-frame transient VRAM decline (GPU stays enabled, transfer_working_bytes stays < working_bytes):
+    // retry switches to Route::Generic so host tiles fit without BackendChanged failure.
+    let transient = ExhaustedDeviceWithFallback {
+        decline_mid_frame: true,
+        calls: Default::default(),
+    };
+    let transient_limited = MemoryLimitedBackend {
+        inner: &transient,
+        workspace_limit: 0,
+        half_tiles: Some(size.pixels() * 10 + host_tile),
+        transfer: Some(&LOG),
+        cancel: None,
+    };
+    let developed = transient_limited
+        .try_develop(&MLRI, &linear, &LOG, &color, Output::Half)
+        .unwrap()
+        .expect("replanned generic tiles");
+    assert!(matches!(developed, Developed::Half(_)));
+}
