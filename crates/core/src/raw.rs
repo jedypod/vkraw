@@ -12,7 +12,6 @@ use rawler::{
     cfa::CFALayout,
     decoders::{Decoder, RawDecodeParams, WellKnownIFD},
     formats::tiff::Value,
-    imgop::raw::apply_linearization_table,
     rawimage::RawPhotometricInterpretation,
     rawsource::RawSource,
 };
@@ -396,11 +395,16 @@ pub fn decode(path: &Path, normalize: Normalize, orient: OrientOptions) -> Resul
     let source = RawSource::new(path).with_context(|| format!("open {}", path.display()))?;
     let decoder = rawler::get_decoder(&source)?;
     let mut raw = decoder.raw_image(&source, &RawDecodeParams::default(), false)?;
-    // rawler leaves a DNG LinearizationTable for the caller to apply.
+    // DNG spec Ch. 5 defines LinearizationTable as an exact table lookup.
+    // rawler's apply_linearization_table adds biased dithering (-0.75 DN on
+    // unit-step regions); index the table directly instead.
     if let (Some(table), RawImageData::Integer(samples)) =
         (raw.linearization_table.take(), &mut raw.data)
+        && let Some(&last) = table.last()
     {
-        apply_linearization_table(samples, raw.width * raw.cpp, &table);
+        for v in samples.iter_mut() {
+            *v = table.get(*v as usize).copied().unwrap_or(last);
+        }
     }
     if raw.cpp == 3 && matches!(raw.photometric, RawPhotometricInterpretation::LinearRaw) {
         return decode_rgb(&source, &*decoder, &raw, normalize, orient).map(Decoded::Rgb);

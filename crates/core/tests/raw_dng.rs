@@ -290,3 +290,77 @@ fn xtrans_dng_loads_its_6x6_pattern_normalized_and_oriented() {
         }
     }
 }
+
+#[test]
+fn linearization_table_uses_exact_lookup_without_dither_bias() {
+    use rawler::{
+        CFA, RawImage,
+        dng::{
+            CompressionParams, CropMode, DNG_VERSION_V1_4, DngCompression,
+            DngPhotometricConversion, writer::DngWriter,
+        },
+        pixarray::PixU16,
+        rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel},
+    };
+    use std::io::Cursor;
+
+    let (w, h) = (64, 4);
+    let mut cam = rawler::decoders::Camera::new();
+    cam.cfa = CFA::new("RGGB");
+    // 10-bit stored codes with an identity unit-step region around black=256
+    // (table[39..=41] = [255, 256, 257]), where rawler's dither shifts ~75% of
+    // code-40 pixels down to 255.
+    let mut table: Vec<u16> = (0..1024u16).map(|c| 216 + c).collect();
+    table[1023] = 4095;
+    let pixels = vec![40u16; w * h];
+    let mut img = RawImage::new(
+        cam.clone(),
+        PixU16::new_with(pixels, w, h),
+        1,
+        [1.0, 1.0, 1.0, f32::NAN],
+        RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+        Some(BlackLevel::new(&[256u32, 256, 256, 256], 2, 2, 1)),
+        Some(WhiteLevel::new(vec![4095])),
+        false,
+    );
+    img.bps = 10;
+    img.linearization_table = Some(table);
+
+    let mut buf = Cursor::new(Vec::new());
+    let mut writer = DngWriter::new(&mut buf, DNG_VERSION_V1_4).unwrap();
+    writer.load_base_tags(&img).unwrap();
+    let mut frame = writer.subframe_on_root(0);
+    frame
+        .raw_image(
+            &img,
+            CropMode::None,
+            DngCompression::Lossless,
+            DngPhotometricConversion::Original,
+            &CompressionParams::default(),
+        )
+        .unwrap();
+    frame.finalize().unwrap();
+    writer.close().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unit-step-lut.DNG");
+    std::fs::write(&path, buf.into_inner()).unwrap();
+
+    let decoded = sensor_layout(&path);
+    assert!(
+        decoded.mosaic.samples().iter().all(|&s| s == 0.0),
+        "every code-40 pixel must decode to exact 0.0 (256 - 256), got range [{}, {}]",
+        decoded
+            .mosaic
+            .samples()
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min),
+        decoded
+            .mosaic
+            .samples()
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max),
+    );
+}
