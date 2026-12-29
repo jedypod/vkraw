@@ -27,3 +27,25 @@ Two changes, both in `wgpu-hal/src/metal/device.rs`:
 
 Drop the copy when wgpu offers both as options, and update it together with the
 pinned wgpu.
+
+## winit
+
+winit 0.30.13 from crates.io (Apache-2.0, notice in `winit/LICENSE`), without
+its examples, integration tests and development dependencies.
+
+Changes in `winit/src/platform_impl/linux/x11/` (`atoms.rs`, `dnd.rs`,
+`event_processor.rs`) fix X11 multi-file/folder drag-and-drop from GTK2/Lazarus
+file managers such as Double Commander:
+
+- `parse_uri_list` accepts both `\r\n` and `\n` line endings, strips trailing
+  NUL bytes, ignores RFC 2483 `#` comments, accepts `file://localhost/` and
+  local hostname URIs, and percent-decodes each URI individually after line
+  splitting.
+- `send_status` and `send_finished` negotiate `XdndActionCopy` instead of
+  `XdndActionPrivate`.
+- `XdndEnter` resets stale state, and `XdndDrop` requests `XdndSelection` and
+  completes the drop on `SelectionNotify` if selection data was not yet
+  delivered during `XdndPosition`.
+
+Drop the copy when an upstream winit release (compatible with egui-winit) fixes
+X11 XDnD `text/uri-list` parsing and selection timing.

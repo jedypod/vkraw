@@ -4,7 +4,7 @@ members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan", "crates/g
 # `cargo build -p vkraw-gui`. Workspace-wide checks use `--workspace`.
 default-members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan"]
 resolver = "3"
-exclude = ["third_party/wgpu-hal"]
+exclude = ["third_party/wgpu-hal", "third_party/winit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -106,3 +106,4 @@ all = "warn"
 # see third_party/README.md.
 [patch.crates-io]
 wgpu-hal = { path = "third_party/wgpu-hal" }
+winit = { path = "third_party/winit" }
