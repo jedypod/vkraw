@@ -189,7 +189,11 @@ impl SettingsView {
             }
             if search.is_empty() {
                 ui.add_space(8.);
-                ui.weak("Live preview shows float data before half rounding and EXR compression.");
+                if app.settings.dng() {
+                    ui.weak("DNG export writes raw sensor data; the live viewer shows a developed preview with your clip exposure and show LUT.");
+                } else {
+                    ui.weak("Live preview shows float data before half rounding and EXR compression.");
+                }
             }
         });
     }
@@ -225,7 +229,10 @@ impl SettingsView {
                 // colorspace and Apply LUT controls, then remaining ProRes
                 // settings). The LUT file and shaper live in the viewer bar.
                 let mut format = members(Group::Exr);
-                if app.settings.display_referred() {
+                if app.settings.dng() {
+                    format.retain(|d| d.id == "format");
+                    format.extend(members(Group::Dng));
+                } else if app.settings.display_referred() {
                     format.retain(|d| d.id == "format");
                     if app.settings.jpeg() {
                         format.extend(
@@ -274,7 +281,7 @@ impl SettingsView {
     }
 }
 /// Groups shown with the output settings rather than the process settings.
-const OUTPUT_GROUPS: [Group; 8] = [
+const OUTPUT_GROUPS: [Group; 9] = [
     Group::Output,
     Group::Framing,
     Group::Exr,
@@ -282,6 +289,7 @@ const OUTPUT_GROUPS: [Group; 8] = [
     Group::Display,
     Group::ProRes,
     Group::Jpeg,
+    Group::Dng,
     Group::Performance,
 ];
 /// A collapsible group of settings, with its advanced settings behind a

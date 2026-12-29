@@ -3823,3 +3823,40 @@ fn the_viewer_frames_crop_and_resize_live() {
         "Fit should frame the 100x50 @ PAR 1.0 output: {shown:?} in {room:?}"
     );
 }
+
+#[test]
+fn dng_format_keeps_developed_preview_and_clip_exposure_live_while_disabling_process_controls() {
+    use vkraw_app::settings::{DngBitDepth, Format};
+
+    let d = tempfile::tempdir().unwrap();
+    let root = shoot(d.path(), 2);
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.state_mut().pending_view = Some(root.join("f0.dng").canonicalize().unwrap());
+    add(&mut h, vec![root]);
+    until(&mut h, "preview", |a| viewer(a).state.image().is_some());
+    let rev_before = viewer(h.state()).state.image().unwrap().revision;
+
+    h.state_mut().settings.format = Format::Dng;
+    h.state_mut().settings.dng.bit_depth = DngBitDepth::Bits10;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+
+    let app = h.state();
+    assert!(app.settings.dng());
+    assert!(app.effective.as_ref().unwrap().dng.is_some());
+    // Switching to DNG does not invalidate the developed preview cache.
+    assert_eq!(viewer(app).state.image().unwrap().revision, rev_before);
+    // Process settings are inactive, while clip exposure and viewer LUT stay active.
+    assert!(app.settings.inactive("algorithm").is_some());
+    assert!(app.settings.inactive("white-balance").is_some());
+    assert!(app.settings.inactive("mode").is_some());
+    assert_eq!(app.settings.inactive("clip-exposure"), None);
+    assert_eq!(app.settings.inactive("lut"), None);
+    assert_eq!(app.settings.inactive("dng-compression"), None);
+    assert_eq!(app.settings.inactive("dng-bit-depth"), None);
+    assert_eq!(app.settings.inactive("dng-linearization"), None);
+}

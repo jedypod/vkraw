@@ -218,8 +218,8 @@ struct Cli {
     #[arg(long, default_value = "half", value_parser = choices("sample-type"),
         help_heading = "EXR", help = help("sample-type"))]
     sample_type: String,
-    #[arg(long, default_value = "exr", value_parser = choices("format"),
-        help_heading = "Format", help = help("format"))]
+    #[arg(long, default_value = "exr", value_parser = develop_format_choices(),
+        help_heading = "Format", help = develop_format_help())]
     format: String,
     #[arg(long, value_parser = choices("prores-profile"),
         help_heading = "ProRes", help = help_with_default("prores-profile"))]
@@ -296,6 +296,27 @@ fn help_with_default(id: &str) -> String {
         other => format!("{other:?}"),
     };
     format!("{} [default: {default}]", d.help)
+}
+/// Root develop `--format` values: excludes `dng`, which is handled by the
+/// dedicated `vkraw recompress` subcommand.
+fn develop_format_choices() -> PossibleValuesParser {
+    let Kind::Choice(choices) = &descriptor("format").kind else {
+        panic!("format is not a choice")
+    };
+    PossibleValuesParser::new(choices.iter().filter(|c| c.id != "dng").map(|c| {
+        let value = PossibleValue::new(&c.id);
+        if c.help.is_empty() {
+            value.help(&c.label)
+        } else {
+            value.help(format!("{}. {}", c.label, c.help))
+        }
+    }))
+}
+fn develop_format_help() -> String {
+    format!(
+        "{} On the command line, use `vkraw recompress` for DNG output.",
+        help("format")
+    )
 }
 /// A choice setting's values, with their shared labels and help.
 fn choices(id: &str) -> PossibleValuesParser {
@@ -720,6 +741,10 @@ fn settings(c: &Cli) -> Result<Settings> {
     ];
     let rhi_given = rhi.iter().any(|(_, v)| v.is_some());
     values.extend(rhi.into_iter().filter_map(|(id, v)| Some((id, v?))));
+    ensure!(
+        !c.format.eq_ignore_ascii_case("dng"),
+        "DNG recompression uses `vkraw recompress`"
+    );
     let mut settings = Settings::default();
     for (id, value) in values {
         settings

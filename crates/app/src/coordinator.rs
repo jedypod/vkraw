@@ -22,13 +22,14 @@ use crate::{
     queue::FrameId,
     sequence::Sequence,
     sequence_name::{self, Naming},
-    settings::{Effective, Existing},
+    settings::{DngExportOptions, Effective, Existing},
+    sidecars::{self, SidecarScope},
     stages,
     view::ViewImage,
 };
 use anyhow::Result;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -288,6 +289,9 @@ pub struct PlanRequest {
     pub overwrite: bool,
     /// Plan one movie per sequence instead of one EXR per frame.
     pub movie: bool,
+    /// When set, plan DNG recompression outputs; the bool controls whether
+    /// original DNG filenames/case are preserved verbatim.
+    pub dng_preserve_names: Option<bool>,
 }
 #[derive(Clone, Debug)]
 pub struct PlanOutcome {
@@ -614,6 +618,26 @@ impl Inner {
             .filter(|a| a.running.load(Ordering::Acquire))
             .and_then(|a| a.backend.clone())
     }
+    /// Shared resources configured for `effective` where possible, without
+    /// initializing a compute/GPU backend (used by CPU-only DNG recompression).
+    fn shared_resources(&self, effective: &Effective) -> Result<Arc<SharedResources>> {
+        let mut r = self.resources.lock().unwrap();
+        let schedule = effective.schedule(Default::default());
+        let shared = match &r.shared {
+            Some(shared) => {
+                if !shared.matches(&schedule) {
+                    shared.reconfigure(&schedule)?;
+                }
+                shared.clone()
+            }
+            None => {
+                let shared = Arc::new(SharedResources::new(&schedule)?);
+                r.shared = Some(shared.clone());
+                shared
+            }
+        };
+        Ok(shared)
+    }
     /// Shared resources configured for `effective` where possible, and a
     /// backend. While a batch owns a backend, previews use it too, so the
     /// viewer never creates an independent processing workspace.
@@ -884,7 +908,7 @@ fn named(
     sequences: &[Arc<Sequence<FrameId>>],
     naming: &Naming,
 ) -> Result<Vec<DiscoveredInput>> {
-    let index: std::collections::HashMap<_, _> = frames
+    let index: HashMap<_, _> = frames
         .iter()
         .enumerate()
         .map(|(i, (f, _))| (*f, i))
@@ -892,6 +916,22 @@ fn named(
     let mut inputs: Vec<_> = frames.iter().map(|(_, i)| i.clone()).collect();
     let groups = sequence_name::groups(sequences, |f| index.get(&f).copied());
     sequence_name::apply(&mut inputs, naming, &groups)?;
+    Ok(inputs)
+}
+fn named_dng(
+    frames: &[(FrameId, DiscoveredInput)],
+    sequences: &[Arc<Sequence<FrameId>>],
+    naming: &Naming,
+    preserve_names: bool,
+) -> Result<Vec<DiscoveredInput>> {
+    let index: HashMap<_, _> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, (f, _))| (*f, i))
+        .collect();
+    let mut inputs: Vec<_> = frames.iter().map(|(_, i)| i.clone()).collect();
+    let groups = sequence_name::groups(sequences, |f| index.get(&f).copied());
+    sequence_name::apply_dng(&mut inputs, naming, &groups, preserve_names)?;
     Ok(inputs)
 }
 fn run_plan(request: PlanRequest) -> PlanOutcome {
@@ -902,6 +942,30 @@ fn run_plan(request: PlanRequest) -> PlanOutcome {
         movie::plan(&inputs, &request.directory, existing(request.overwrite))
             .map(|plan| movie_outputs(&request.frames, &plan))
             .map_err(|e| format!("{e:#}"))
+    } else if let Some(preserve) = request.dng_preserve_names {
+        named_dng(
+            &request.frames,
+            &request.sequences,
+            &request.naming,
+            preserve,
+        )
+        .and_then(|inputs| {
+            output::plan(
+                &inputs,
+                Destination::Directory(&request.directory),
+                existing(request.overwrite),
+                Collisions::Reject,
+            )
+        })
+        .map(|plan| {
+            request
+                .frames
+                .iter()
+                .zip(plan.entries)
+                .map(|((id, _), e)| (*id, e.output, e.action))
+                .collect()
+        })
+        .map_err(|e| format!("{e:#}"))
     } else {
         named(&request.frames, &request.sequences, &request.naming)
             .and_then(|inputs| {
@@ -1332,6 +1396,9 @@ fn run_export(inner: &Inner, spec: RunSpec, cancel: Arc<AtomicBool>, running: Ar
     if let Some(options) = &spec.effective.movie {
         return run_movies(inner, &spec, &inputs, options, cancel, running, start);
     }
+    if let Some(options) = &spec.effective.dng {
+        return run_dng(inner, &spec, options, cancel, running, start);
+    }
     let plan =
         match named(&spec.frames, &spec.sequences, &spec.effective.naming).and_then(|inputs| {
             output::plan(
@@ -1691,6 +1758,244 @@ fn run_movies(
             }
         }
     }
+    summary.elapsed = start.elapsed();
+    summary.cancel_requested = cancel.load(Ordering::Relaxed);
+    running.store(false, Ordering::Release);
+    inner.emit(Event::Export(ExportEvent::Finished { run, summary }));
+}
+
+/// [`run_export`] for DNG recompression: runs on CPU workers governed by
+/// [`SharedResources`] without allocating a GPU compute backend, resolving
+/// sequence-wide XLog LUTs and per-clip `BaselineExposure` values.
+fn run_dng(
+    inner: &Inner,
+    spec: &RunSpec,
+    options: &DngExportOptions,
+    cancel: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    start: Instant,
+) {
+    use vkraw_core::{
+        color::exposure::ClipExposure,
+        dng::{
+            self, BaselineExposurePolicy, BatchJob, BatchOutcome, Quantization, SequenceEncoding,
+        },
+    };
+    let run = spec.id;
+    let reject = |message: String| {
+        running.store(false, Ordering::Release);
+        inner.emit(Event::Export(ExportEvent::Rejected { run, message }));
+    };
+    let overwrite = options.options.overwrite;
+    let plan = match named_dng(
+        &spec.frames,
+        &spec.sequences,
+        &spec.effective.naming,
+        options.preserve_names,
+    )
+    .and_then(|inputs| {
+        output::plan(
+            &inputs,
+            Destination::Directory(&spec.directory),
+            existing(overwrite),
+            Collisions::Reject,
+        )
+    }) {
+        Ok(plan) => plan,
+        Err(e) => return reject(format!("{e:#}")),
+    };
+
+    // Map each submitted FrameId to its sequence index in `spec.sequences`.
+    let mut seq_of: HashMap<FrameId, usize> = HashMap::new();
+    for (seq_idx, seq) in spec.sequences.iter().enumerate() {
+        for m in &seq.members {
+            seq_of.insert(m.id, seq_idx);
+        }
+    }
+
+    let planned_sidecars = if options.copy_sidecars {
+        let mut scopes = Vec::new();
+        let mut handled_seqs = HashSet::new();
+        for ((frame_id, input), entry) in spec.frames.iter().zip(&plan.entries) {
+            let Some(src_dir) = input.source.path.parent() else {
+                continue;
+            };
+            let Some(dst_dir) = entry.output.parent() else {
+                continue;
+            };
+            if let Some(&seq_idx) = seq_of.get(frame_id) {
+                if handled_seqs.insert(seq_idx) && !spec.sequences[seq_idx].key.clip {
+                    scopes.push(SidecarScope {
+                        src_dir: src_dir.to_path_buf(),
+                        dst_dir: dst_dir.to_path_buf(),
+                        only_matching_files: None,
+                        group: Some(seq_idx),
+                    });
+                }
+            } else {
+                scopes.push(SidecarScope {
+                    src_dir: src_dir.to_path_buf(),
+                    dst_dir: dst_dir.to_path_buf(),
+                    only_matching_files: Some(vec![input.source.path.clone()]),
+                    group: None,
+                });
+            }
+        }
+        let frame_outputs: Vec<PathBuf> = plan.entries.iter().map(|e| e.output.clone()).collect();
+        match sidecars::plan(&scopes, &frame_outputs, overwrite) {
+            Ok(p) => p,
+            Err(e) => return reject(format!("{e:#}")),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut writes = Vec::new();
+    let mut skipped = Vec::new();
+    let mut succeeded_seqs: HashSet<usize> = HashSet::new();
+    for ((id, _), entry) in spec.frames.iter().zip(&plan.entries) {
+        match entry.action {
+            Action::Write => writes.push((*id, entry.output.clone())),
+            Action::Skip => {
+                skipped.push((*id, entry.output.clone()));
+                if let Some(&seq_idx) = seq_of.get(id) {
+                    succeeded_seqs.insert(seq_idx);
+                }
+            }
+        }
+    }
+
+    let shared = if writes.is_empty() {
+        None
+    } else {
+        match inner.shared_resources(&spec.effective) {
+            Ok(shared) => Some(shared),
+            Err(e) => return reject(format!("{e:#}")),
+        }
+    };
+    if let Err(e) = plan.create_directories() {
+        return reject(format!("{e:#}"));
+    }
+
+    inner.emit(Event::Export(ExportEvent::Started {
+        run,
+        writes: writes.clone(),
+        skipped: skipped.clone(),
+        backend: "dng (cpu)".into(),
+    }));
+
+    let mut summary = RunSummary {
+        submitted: spec.frames.len(),
+        skipped: skipped.len(),
+        ..Default::default()
+    };
+
+    if let Some(shared) = shared {
+        // Resolve one SequenceEncoding per sequence from its earliest available frame.
+        let frame_sources: HashMap<FrameId, &FrameSource> = spec
+            .frames
+            .iter()
+            .map(|(id, input)| (*id, &input.source))
+            .collect();
+        let mut seq_encodings: Vec<Option<Arc<SequenceEncoding>>> =
+            vec![None; spec.sequences.len()];
+        if options.options.quantization != Quantization::Preserve {
+            for (seq_idx, seq) in spec.sequences.iter().enumerate() {
+                for m in &seq.members {
+                    let Some(&src) = frame_sources.get(&m.id) else {
+                        continue;
+                    };
+                    if let Ok(enc) =
+                        SequenceEncoding::resolve_from_source(src, options.options.quantization)
+                    {
+                        seq_encodings[seq_idx] = Some(Arc::new(enc));
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut jobs = Vec::with_capacity(writes.len());
+        let mut job_meta: Vec<(FrameId, Option<usize>)> = Vec::with_capacity(writes.len());
+        for ((frame_id, _), entry) in spec.frames.iter().zip(&plan.entries) {
+            if entry.action != Action::Write {
+                continue;
+            }
+            let seq_idx = seq_of.get(frame_id).copied();
+            let mut frame_opts = options.options.clone();
+            frame_opts.baseline_exposure = if options.write_baseline_exposure {
+                match spec.effective.develop.for_frame(&entry.input).clip_exposure {
+                    ClipExposure::Metadata => BaselineExposurePolicy::Preserve,
+                    ClipExposure::Off => BaselineExposurePolicy::Set(0.0),
+                    ClipExposure::Custom(ev) => BaselineExposurePolicy::Set(ev),
+                }
+            } else {
+                BaselineExposurePolicy::Preserve
+            };
+            jobs.push(BatchJob {
+                source: entry.input.clone(),
+                output: entry.output.clone(),
+                options: frame_opts,
+                sequence: seq_idx.and_then(|s| seq_encodings[s].clone()),
+            });
+            job_meta.push((*frame_id, seq_idx));
+        }
+
+        let batch = dng::run_batch(&jobs, &shared, &cancel, |idx, outcome| {
+            let (frame_id, seq_idx) = job_meta[idx];
+            let output = jobs[idx].output.clone();
+            let frame_outcome = match outcome {
+                BatchOutcome::Succeeded(r) => {
+                    summary.succeeded += 1;
+                    if let Some(s) = seq_idx {
+                        succeeded_seqs.insert(s);
+                    }
+                    FrameOutcome::Succeeded(FrameTimings {
+                        decode: r.decode,
+                        encode: r.quantize + r.encode,
+                        warnings: r.warnings.clone(),
+                        ..Default::default()
+                    })
+                }
+                BatchOutcome::Failed(err) => {
+                    summary.failed += 1;
+                    FrameOutcome::Failed(err.clone())
+                }
+                BatchOutcome::Cancelled => {
+                    summary.cancelled += 1;
+                    FrameOutcome::Cancelled
+                }
+            };
+            inner.emit(Event::Export(ExportEvent::Frame {
+                run,
+                frame: frame_id,
+                output,
+                outcome: frame_outcome,
+            }));
+        });
+        if batch.input_bytes > 0 && batch.output_bytes > 0 {
+            let ratio = 100.0 * (batch.output_bytes as f64) / (batch.input_bytes as f64);
+            summary.notes.push(format!(
+                "DNG size: {:.2} MB -> {:.2} MB ({ratio:.1}%)",
+                batch.input_bytes as f64 / 1e6,
+                batch.output_bytes as f64 / 1e6
+            ));
+        }
+    }
+
+    if !cancel.load(Ordering::Relaxed) && !planned_sidecars.is_empty() {
+        let sc = sidecars::execute(&planned_sidecars, &succeeded_seqs, overwrite);
+        if sc.copied > 0 || sc.skipped > 0 {
+            summary.notes.push(format!(
+                "Sidecars: {} copied, {} skipped",
+                sc.copied, sc.skipped
+            ));
+        }
+        for err in sc.errors {
+            summary.notes.push(format!("Sidecar error: {err}"));
+        }
+    }
+
     summary.elapsed = start.elapsed();
     summary.cancel_requested = cancel.load(Ordering::Relaxed);
     running.store(false, Ordering::Release);

@@ -1341,6 +1341,17 @@ fn recompress_subcommand_writes_dngs_with_baseline_exposure_and_sidecars() {
         !escaped_err.contains("vkraw recompress"),
         "expected develop error, got: {escaped_err}"
     );
+
+    // Root develop `--format dng` is rejected (users must use `vkraw recompress`).
+    let bad_fmt = run(&[
+        arg(&out1),
+        "--format",
+        "dng",
+        "-o",
+        arg(&d.path().join("nope")),
+    ]);
+    assert!(!bad_fmt.status.success());
+    assert!(!d.path().join("nope").exists());
 }
 
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {

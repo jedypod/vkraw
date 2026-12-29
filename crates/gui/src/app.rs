@@ -1011,6 +1011,16 @@ impl VKrawApp {
             .map(|e| e.exr.overwrite)
             .unwrap_or(false);
         let movie = self.effective.as_ref().is_ok_and(|e| e.movie.is_some());
+        let dng_preserve_names = self
+            .effective
+            .as_ref()
+            .ok()
+            .and_then(|e| e.dng.as_ref().map(|d| d.preserve_names));
+        let dng_bits = match dng_preserve_names {
+            None => 0u64,
+            Some(false) => 1u64,
+            Some(true) => 2u64,
+        };
         // Unresolvable settings keep the last valid naming's default.
         let naming = self
             .effective
@@ -1018,7 +1028,7 @@ impl VKrawApp {
             .map_or_else(|_| Naming::default(), |e| e.naming.clone());
         let key = (
             self.queue.revision(),
-            u64::from(overwrite) | u64::from(movie) << 1,
+            u64::from(overwrite) | (u64::from(movie) << 1) | (dng_bits << 2),
             naming.clone(),
             self.output_directory.clone(),
         );
@@ -1054,6 +1064,7 @@ impl VKrawApp {
             directory,
             overwrite,
             movie,
+            dng_preserve_names,
         });
     }
 

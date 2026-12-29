@@ -1673,4 +1673,26 @@ algorithm = "dmod"
         assert_eq!(loaded.queue.roots()[0].id, 5);
         assert_eq!(loaded.expanded, [NodeKey::Root(5)]);
     }
+    #[test]
+    fn dng_settings_round_trip_through_presets_and_legacy_presets_default_cleanly() {
+        use crate::settings::{DngBitDepth, DngCodec, DngLinearization, Format};
+        let mut s = Settings {
+            format: Format::Dng,
+            ..Default::default()
+        };
+        s.dng.compression = DngCodec::Lj92;
+        s.dng.bit_depth = DngBitDepth::Bits10;
+        s.dng.linearization = DngLinearization::Log;
+        s.dng.lj92_predictor = 4;
+        s.dng.baseline_exposure = false;
+        s.dng.preserve_names = false;
+        s.dng.copy_sidecars = false;
+        s.dng.thumbnail = true;
+        s.dng.preview = true;
+        let text = preset_text("Sigma FP 10-bit", &s).unwrap();
+        let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
+        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
+        assert_eq!(loaded.value.0, "Sigma FP 10-bit");
+        assert_eq!(loaded.value.1, s);
+    }
 }

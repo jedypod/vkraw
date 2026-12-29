@@ -304,6 +304,7 @@ fn collisions_are_rejected_before_any_directory_is_created() {
         directory: out.clone(),
         overwrite: true,
         movie: false,
+        dng_preserve_names: None,
     });
     let plan = h.until(|e| matches!(e, Event::Plan(_)));
     let Some(Event::Plan(plan)) = plan.last() else {
@@ -637,6 +638,7 @@ fn prores_exports_one_movie_per_sequence_and_skips_other_frames() {
         directory: out.clone(),
         overwrite: false,
         movie: true,
+        dng_preserve_names: None,
     });
     let events = h.until(|e| matches!(e, Event::Plan(_)));
     let Some(Event::Plan(plan)) = events.last() else {
@@ -732,6 +734,95 @@ fn jpeg_exports_one_file_per_frame_named_like_exr_frames() {
         let bytes = std::fs::read(d.path().join("jpeg").join(name)).unwrap();
         assert_eq!(bytes[..3], [0xFF, 0xD8, 0xFF], "{name:?}");
     }
+}
+
+#[test]
+fn dng_export_preserves_names_copies_sidecars_and_writes_clip_baseline_exposure() {
+    use vkraw_app::clip_exposure::{ClipExposures, ClipKey};
+    use vkraw_app::settings::{DngBitDepth, DngCodec};
+
+    let d = tempfile::tempdir().unwrap();
+    let (queue, ids) = shoot(d.path(), &["A001_0001.DNG", "A001_0002.DNG"]);
+    let src_dir = queue.frame(ids[0]).unwrap().source.path.parent().unwrap();
+    std::fs::write(src_dir.join("A001.wav"), b"RIFF0000WAVE").unwrap();
+    std::fs::write(src_dir.join("SPP_metadata.xmp"), b"<xmp/>").unwrap();
+
+    let out = d.path().join("dng_out");
+    let mut s = settings();
+    s.format = Format::Dng;
+    s.dng.compression = DngCodec::Lj92;
+    s.dng.bit_depth = DngBitDepth::Bits10;
+    s.dng.baseline_exposure = true;
+    s.dng.preserve_names = true;
+    s.dng.copy_sidecars = true;
+
+    let mut exposures = ClipExposures::default();
+    let seq_key = ClipKey::of(&queue, ids[0]).unwrap();
+    exposures.set(seq_key, 1.75);
+
+    let effective = s
+        .resolve(&Registries::BUILTIN)
+        .unwrap()
+        .with_clip_exposures(&exposures, &queue);
+    let h = Harness::new();
+
+    // Prospective plan keeps original uppercase .DNG filenames.
+    h.coordinator.request_plan(PlanRequest {
+        revision: 7,
+        sequences: queue.sequences().to_vec(),
+        naming: effective.naming.clone(),
+        frames: ids.iter().map(|&f| (f, queue.input(f).unwrap())).collect(),
+        directory: out.clone(),
+        overwrite: false,
+        movie: false,
+        dng_preserve_names: Some(true),
+    });
+    let events = h.until(|e| matches!(e, Event::Plan(_)));
+    let Some(Event::Plan(plan)) = events.last() else {
+        panic!()
+    };
+    let planned_names: Vec<_> = plan
+        .result
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|(_, p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(planned_names, ["A001_0001.DNG", "A001_0002.DNG"]);
+
+    let run_spec = RunSpec {
+        id: 1,
+        kind: RunKind::Queue,
+        frames: ids.iter().map(|&f| (f, queue.input(f).unwrap())).collect(),
+        sequences: queue.sequences().to_vec(),
+        directory: out.clone(),
+        effective,
+        lateral_ca_source: None,
+    };
+    h.coordinator.submit(run_spec).ok().unwrap();
+    let (_, summary) = h.finish(1);
+    assert_eq!(
+        (summary.succeeded, summary.skipped, summary.failed),
+        (2, 0, 0),
+        "{summary:?}"
+    );
+
+    let out_files = files(&out);
+    assert!(out_files.iter().any(|p| p.ends_with("A001_0001.DNG")));
+    assert!(out_files.iter().any(|p| p.ends_with("A001_0002.DNG")));
+    assert!(out_files.iter().any(|p| p.ends_with("A001.wav")));
+    assert!(out_files.iter().any(|p| p.ends_with("SPP_metadata.xmp")));
+
+    let out_dng = out_files
+        .iter()
+        .find(|p| p.ends_with("A001_0001.DNG"))
+        .unwrap();
+    let decoded = vkraw_core::raw::load(out_dng).unwrap();
+    assert!(
+        (decoded.metadata.exposure_ev.unwrap() - 1.75).abs() < 1e-4,
+        "{:?}",
+        decoded.metadata.exposure_ev
+    );
 }
 
 /// A timed request develops again a frame whose finished preview is

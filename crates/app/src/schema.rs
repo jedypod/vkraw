@@ -8,9 +8,10 @@
 use crate::{
     registry::Registries,
     settings::{
-        BackendChoice, ClipExposureMode, Crop, CropAspectMode, DecoderDownscale, Existing, Format,
-        GamutMode, GpuMemory, Inactive, KELVIN, LateralCaMode, LutOutput, Mode, PixelAspectMode,
-        ResizeMethod, ResizeMode, SampleType, Settings, WhiteBalanceMode, parse_cfa_layout,
+        BackendChoice, ClipExposureMode, Crop, CropAspectMode, DecoderDownscale, DngBitDepth,
+        DngCodec, DngLinearization, Existing, Format, GamutMode, GpuMemory, Inactive, KELVIN,
+        LateralCaMode, LutOutput, Mode, PixelAspectMode, ResizeMethod, ResizeMode, SampleType,
+        Settings, WhiteBalanceMode, parse_cfa_layout,
     },
 };
 use std::path::PathBuf;
@@ -39,12 +40,13 @@ pub enum Group {
     Display,
     ProRes,
     Jpeg,
+    Dng,
     Framing,
     Output,
     Performance,
 }
 impl Group {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Sensor,
         Self::Demosaic,
         Self::Highlights,
@@ -57,6 +59,7 @@ impl Group {
         Self::Display,
         Self::ProRes,
         Self::Jpeg,
+        Self::Dng,
         Self::Framing,
         Self::Output,
         Self::Performance,
@@ -75,6 +78,7 @@ impl Group {
             Self::Display => "Colorspace and LUT",
             Self::ProRes => "ProRes",
             Self::Jpeg => "JPEG",
+            Self::Dng => "DNG",
             Self::Framing => "Crop and size",
             Self::Output => "Output",
             Self::Performance => "Performance",
@@ -336,9 +340,28 @@ fn applies(_: &Settings) -> Inactive {
 fn cfa_only(s: &Settings) -> Inactive {
     (s.mode == Mode::Developed).then_some("Enable Export CFA to use")
 }
+fn dng_only(s: &Settings) -> Inactive {
+    (!s.dng()).then_some("Applies to DNG output")
+}
+fn dng_bypasses(s: &Settings) -> Inactive {
+    s.dng().then_some("DNG export writes raw sensor data")
+}
+fn dng_quant_off(s: &Settings) -> Inactive {
+    dng_only(s).or_else(|| {
+        if s.dng.compression == DngCodec::Uncompressed {
+            Some("Uncompressed DNG keeps source bit depth")
+        } else if s.dng.compression == DngCodec::Jxl && s.dng.jxl_distance > 0.0 {
+            Some("Lossy JPEG XL always encodes 16-bit XYB")
+        } else {
+            None
+        }
+    })
+}
 fn demosaic_bypassed(s: &Settings) -> Inactive {
-    (s.mode != Mode::Developed)
-        .then_some("CFA export bypasses demosaicing and highlight reconstruction")
+    if s.mode != Mode::Developed {
+        return Some("CFA export bypasses demosaicing and highlight reconstruction");
+    }
+    dng_bypasses(s)
 }
 /// A setting of vkraw's own demosaic or the mosaic before it, which a
 /// clip decoded to RGB at a decoder downscale level skips.
@@ -365,10 +388,15 @@ fn axial_ca_off(s: &Settings) -> Inactive {
     raw_cfa(s).or_else(|| (!s.axial_ca).then_some("Enable axial CA correction to use"))
 }
 fn raw_cfa(s: &Settings) -> Inactive {
-    (s.cfa() == Some(CfaMode::Raw))
-        .then_some("CFA level 1 keeps raw sensor values, so repair is bypassed")
+    if s.cfa() == Some(CfaMode::Raw) {
+        return Some("CFA level 1 keeps raw sensor values, so repair is bypassed");
+    }
+    dng_bypasses(s)
 }
 fn white_balance_off(s: &Settings) -> Inactive {
+    if let Some(reason) = dng_bypasses(s) {
+        return Some(reason);
+    }
     (!s.white_balance_applies())
         .then_some("White balance applies to developed output and CFA levels 3–4")
 }
@@ -390,13 +418,16 @@ fn clip_exposure_choice(mode: ClipExposureMode) -> Choice {
     choice(mode.id(), label, help)
 }
 fn gamut_off(s: &Settings) -> Inactive {
+    if let Some(reason) = dng_bypasses(s) {
+        return Some(reason);
+    }
     if s.display_referred() {
         return Some("Display-referred output uses its colorspace's gamut");
     }
     (!s.gamut_applies()).then_some("Gamut conversion applies to developed output and CFA level 4")
 }
 fn exr_only(s: &Settings) -> Inactive {
-    s.display_referred().then_some("Applies to EXR output")
+    (s.mode == Mode::Developed && s.format != Format::Exr).then_some("Applies to EXR output")
 }
 fn image_files_only(s: &Settings) -> Inactive {
     s.movie()
@@ -409,7 +440,10 @@ fn display_only(s: &Settings) -> Inactive {
     (!s.display_referred()).then_some("Applies to display-referred output")
 }
 fn framed(s: &Settings) -> Inactive {
-    (s.mode != Mode::Developed).then_some("CFA export writes the mosaic as it is")
+    if s.mode != Mode::Developed {
+        return Some("CFA export writes the mosaic as it is");
+    }
+    dng_bypasses(s)
 }
 fn resampled(s: &Settings) -> Inactive {
     framed(s)
@@ -662,7 +696,9 @@ static FIELDS: &[Field] = &[
             v.bool()
                 .map(|cfa| s.mode = if cfa { Mode::Cfa } else { Mode::Developed })
         },
-        inactive: applies,
+        inactive: |s| {
+            (s.format == Format::Dng).then_some("DNG format cannot be combined with CFA export")
+        },
     },
     Field {
         id: "cfa-level",
@@ -1022,7 +1058,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Choice(s.crop.id().into()),
         set: |s, v| find(&Crop::ALL, Crop::id, &v.choice()?).map(|c| s.crop = c),
-        inactive: applies,
+        inactive: dng_bypasses,
     },
     Field {
         id: "ignore-orientation",
@@ -1035,7 +1071,7 @@ static FIELDS: &[Field] = &[
         hidden: false,
         get: |s| Value::Bool(s.orientation.ignore_metadata),
         set: |s, v| v.bool().map(|b| s.orientation.ignore_metadata = b),
-        inactive: applies,
+        inactive: dng_bypasses,
     },
     Field {
         id: "cfa-layout",
@@ -1093,7 +1129,7 @@ static FIELDS: &[Field] = &[
         id: "format",
         label: "File format",
         group: Group::Exr,
-        help: "EXR writes one scene-linear file per frame. ProRes and JPEG are display-referred, through the colorspace and LUT: ProRes writes one QuickTime movie per image sequence and skips frames outside a sequence; JPEG writes one 8-bit file per frame.",
+        help: "EXR writes one scene-linear file per frame. ProRes and JPEG are display-referred, through the colorspace and LUT: ProRes writes one QuickTime movie per image sequence and skips frames outside a sequence; JPEG writes one 8-bit file per frame. DNG recompresses raw sensor data into compact DNG files while preserving metadata and optional BaselineExposure.",
         kind: |_| {
             Kind::Choice(vec![
                 choice(Format::Exr.id(), "EXR", "One scene-linear EXR per frame."),
@@ -1106,6 +1142,11 @@ static FIELDS: &[Field] = &[
                     Format::Jpeg.id(),
                     "JPEG",
                     "One display-referred 8-bit JPEG per frame.",
+                ),
+                choice(
+                    Format::Dng.id(),
+                    "DNG",
+                    "Recompress raw sensor data into compact DNG.",
                 ),
             ])
         },
@@ -1427,6 +1468,270 @@ static FIELDS: &[Field] = &[
         inactive: jpeg_only,
     },
     Field {
+        id: "dng-compression",
+        label: "Compression",
+        group: Group::Dng,
+        help: "DNG compression codec. LJ92 is lossless JPEG-92 (universal reader compatibility). JPEG XL supports lossless modular (distance 0) and lossy 16-bit XYB (distance > 0). Uncompressed preserves 16-bit samples.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(
+                    DngCodec::Lj92.id(),
+                    "LJ92 (Lossless JPEG)",
+                    "Lossless JPEG-92, universally supported.",
+                ),
+                choice(
+                    DngCodec::Jxl.id(),
+                    "JPEG XL",
+                    "DNG 1.7 lossless modular or lossy 16-bit XYB.",
+                ),
+                choice(
+                    DngCodec::Uncompressed.id(),
+                    "Uncompressed",
+                    "16-bit uncompressed DNG.",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.dng.compression.id().into()),
+        set: |s, v| find(&DngCodec::ALL, DngCodec::id, &v.choice()?).map(|c| s.dng.compression = c),
+        inactive: dng_only,
+    },
+    Field {
+        id: "dng-lj92-predictor",
+        label: "LJ92 predictor",
+        group: Group::Dng,
+        help: "Lossless JPEG-92 predictor mode (1–7; 7 is the default).",
+        kind: |_| Kind::Integer {
+            min: 1,
+            max: 7,
+            auto: None,
+            slider: Some((1., 7.)),
+        },
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Integer(Some(s.dng.lj92_predictor.into())),
+        set: |s, v| {
+            v.integer()?
+                .map(|n| s.dng.lj92_predictor = u8::try_from(n).unwrap_or(u8::MAX))
+        },
+        inactive: |s| {
+            dng_only(s).or_else(|| {
+                (s.dng.compression != DngCodec::Lj92).then_some("Applies to LJ92 compression")
+            })
+        },
+    },
+    Field {
+        id: "dng-jxl-distance",
+        label: "JPEG XL distance",
+        group: Group::Dng,
+        help: "Butteraugli distance: 0 is mathematically lossless modular; values > 0 use lossy 16-bit XYB compression (0.5–1.5 is high quality).",
+        kind: |_| Kind::Float {
+            min: 0.,
+            max: 25.,
+            log: false,
+            slider: Some((0., 3.)),
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Float(vkraw_core::backend::widen(s.dng.jxl_distance)),
+        set: |s, v| v.float().map(|v| s.dng.jxl_distance = v as f32),
+        inactive: |s| {
+            dng_only(s).or_else(|| {
+                (s.dng.compression != DngCodec::Jxl).then_some("Applies to JPEG XL compression")
+            })
+        },
+    },
+    Field {
+        id: "dng-jxl-effort",
+        label: "JPEG XL effort",
+        group: Group::Dng,
+        help: "Encoder effort from 1 (fastest) to 9 (smallest). 3 is the lossless speed/size sweet spot.",
+        kind: |_| Kind::Integer {
+            min: 1,
+            max: 9,
+            auto: None,
+            slider: Some((1., 9.)),
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Integer(Some(s.dng.jxl_effort.into())),
+        set: |s, v| {
+            v.integer()?
+                .map(|n| s.dng.jxl_effort = u8::try_from(n).unwrap_or(u8::MAX))
+        },
+        inactive: |s| {
+            dng_only(s).or_else(|| {
+                (s.dng.compression != DngCodec::Jxl).then_some("Applies to JPEG XL compression")
+            })
+        },
+    },
+    Field {
+        id: "dng-jxl-decode-speed",
+        label: "JPEG XL decode speed",
+        group: Group::Dng,
+        help: "Decoding speed tier for lossy JPEG XL (1–4; 4 decodes fastest).",
+        kind: |_| Kind::Integer {
+            min: 1,
+            max: 4,
+            auto: None,
+            slider: Some((1., 4.)),
+        },
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Integer(Some(s.dng.jxl_decode_speed.into())),
+        set: |s, v| {
+            v.integer()?
+                .map(|n| s.dng.jxl_decode_speed = u8::try_from(n).unwrap_or(u8::MAX))
+        },
+        inactive: |s| {
+            dng_only(s).or_else(|| {
+                (s.dng.compression != DngCodec::Jxl || s.dng.jxl_distance == 0.0)
+                    .then_some("Applies to lossy JPEG XL (distance > 0)")
+            })
+        },
+    },
+    Field {
+        id: "dng-bit-depth",
+        label: "Bit depth",
+        group: Group::Dng,
+        help: "Target sample bit depth. Source keeps the original bit depth and LinearizationTable. Lower bit depths apply an automatic shadow-preserving log curve to save space.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(
+                    DngBitDepth::Source.id(),
+                    "Source",
+                    "Keep original bit depth and samples.",
+                ),
+                choice(DngBitDepth::Bits16.id(), "16-bit", "16-bit sensor samples."),
+                choice(DngBitDepth::Bits14.id(), "14-bit", "14-bit sensor samples."),
+                choice(DngBitDepth::Bits12.id(), "12-bit", "12-bit sensor samples."),
+                choice(
+                    DngBitDepth::Bits10.id(),
+                    "10-bit",
+                    "10-bit log sensor samples.",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.dng.bit_depth.id().into()),
+        set: |s, v| {
+            find(&DngBitDepth::ALL, DngBitDepth::id, &v.choice()?).map(|b| s.dng.bit_depth = b)
+        },
+        inactive: dng_quant_off,
+    },
+    Field {
+        id: "dng-linearization",
+        label: "Linearization",
+        group: Group::Dng,
+        help: "How samples are quantized when reducing bit depth: Auto uses a shadow-preserving XLog LinearizationTable when compression is needed; None scales linearly.",
+        kind: |_| {
+            Kind::Choice(vec![
+                choice(
+                    DngLinearization::Auto.id(),
+                    "Auto (XLog)",
+                    "Use shadow-preserving XLog when reducing bit depth.",
+                ),
+                choice(
+                    DngLinearization::Log.id(),
+                    "Log (XLog)",
+                    "Require XLog LinearizationTable.",
+                ),
+                choice(
+                    DngLinearization::None.id(),
+                    "Linear (none)",
+                    "Uniform linear scaling without a LinearizationTable.",
+                ),
+            ])
+        },
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Choice(s.dng.linearization.id().into()),
+        set: |s, v| {
+            find(&DngLinearization::ALL, DngLinearization::id, &v.choice()?)
+                .map(|l| s.dng.linearization = l)
+        },
+        inactive: |s| {
+            dng_quant_off(s).or_else(|| {
+                (s.dng.bit_depth == DngBitDepth::Source)
+                    .then_some("Choose an explicit target bit depth to configure linearization")
+            })
+        },
+    },
+    Field {
+        id: "dng-baseline-exposure",
+        label: "Write clip exposure to BaselineExposure",
+        group: Group::Dng,
+        help: "Write each clip's resolved vkraw exposure into the DNG BaselineExposure tag (50730) without altering raw sensor pixels. Off preserves the source tag.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.dng.baseline_exposure),
+        set: |s, v| v.bool().map(|b| s.dng.baseline_exposure = b),
+        inactive: dng_only,
+    },
+    Field {
+        id: "dng-preserve-names",
+        label: "Keep original DNG filenames",
+        group: Group::Dng,
+        help: "Preserve source DNG filenames and extension case verbatim (keeps SPP_metadata.xmp references intact). Clip containers (MLV, ProRes RAW) still use the sequence name.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.dng.preserve_names),
+        set: |s, v| v.bool().map(|b| s.dng.preserve_names = b),
+        inactive: dng_only,
+    },
+    Field {
+        id: "dng-copy-sidecars",
+        label: "Copy sidecar files",
+        group: Group::Dng,
+        help: "Copy recognized sidecar files (.wav, .xmp, .gcsv, .json, .pp3, .cube, .txt) into the output folder alongside recompressed DNGs.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: false,
+        hidden: false,
+        get: |s| Value::Bool(s.dng.copy_sidecars),
+        set: |s, v| v.bool().map(|b| s.dng.copy_sidecars = b),
+        inactive: dng_only,
+    },
+    Field {
+        id: "dng-thumbnail",
+        label: "Embed RGB thumbnail",
+        group: Group::Dng,
+        help: "Write an embedded RGB thumbnail into IFD0. Off by default for smaller files and faster encoding.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Bool(s.dng.thumbnail),
+        set: |s, v| v.bool().map(|b| s.dng.thumbnail = b),
+        inactive: dng_only,
+    },
+    Field {
+        id: "dng-preview",
+        label: "Embed JPEG preview",
+        group: Group::Dng,
+        help: "Write an embedded JPEG preview SubIFD. Off by default for smaller files and faster encoding.",
+        kind: |_| Kind::Bool,
+        unit: "",
+        advanced: true,
+        hidden: false,
+        get: |s| Value::Bool(s.dng.preview),
+        set: |s, v| v.bool().map(|b| s.dng.preview = b),
+        inactive: dng_only,
+    },
+    Field {
         id: "existing",
         label: "Replace existing files",
         group: Group::Output,
@@ -1518,7 +1823,7 @@ static FIELDS: &[Field] = &[
             find(&PixelAspectMode::ALL, PixelAspectMode::id, &v.choice()?)
                 .map(|m| s.pixel_aspect = m)
         },
-        inactive: applies,
+        inactive: dng_bypasses,
     },
     Field {
         id: "pixel-aspect-ratio",
@@ -1537,7 +1842,9 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Float(s.pixel_aspect_ratio),
         set: |s, v| v.float().map(|v| s.pixel_aspect_ratio = v),
         inactive: |s| {
-            (s.pixel_aspect != PixelAspectMode::Custom).then_some("Applies to a custom ratio")
+            dng_bypasses(s).or_else(|| {
+                (s.pixel_aspect != PixelAspectMode::Custom).then_some("Applies to a custom ratio")
+            })
         },
     },
     Field {
@@ -1847,7 +2154,7 @@ static FIELDS: &[Field] = &[
             v.integer()
                 .map(|n| s.encoder_blocks = n.map(|n| n as usize))
         },
-        inactive: applies,
+        inactive: exr_only,
     },
 ];
 fn field(id: &str) -> Option<&'static Field> {
@@ -1906,6 +2213,12 @@ pub fn inactive_behavior(id: &str) -> InactiveBehavior {
         | "gamut-matrix"
         | "dwa-level"
         | "lj2k-quality"
+        | "dng-lj92-predictor"
+        | "dng-jxl-distance"
+        | "dng-jxl-effort"
+        | "dng-jxl-decode-speed"
+        | "dng-bit-depth"
+        | "dng-linearization"
         | "lut-output"
         | "pixel-aspect-ratio"
         | "crop-aspect-ratio"
@@ -2088,6 +2401,9 @@ impl Settings {
                 if self.mode != Mode::Developed {
                     return Some("CFA export bypasses demosaicing");
                 }
+                if let Some(reason) = dng_bypasses(self) {
+                    return Some(reason);
+                }
                 if let Some(reason) = decoder_downscales(self) {
                     return Some(reason);
                 }
@@ -2096,6 +2412,9 @@ impl Settings {
             Owned::Highlight(name, _) => {
                 if self.mode != Mode::Developed {
                     return Some("CFA export bypasses highlight reconstruction");
+                }
+                if let Some(reason) = dng_bypasses(self) {
+                    return Some(reason);
                 }
                 (name != self.highlight).then_some("Only configures its own highlight method")
             }

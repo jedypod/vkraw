@@ -288,14 +288,17 @@ pub enum Format {
     ProRes,
     /// One display-referred 8-bit JPEG per frame.
     Jpeg,
+    /// One recompressed DNG per frame (raw sensor data).
+    Dng,
 }
 impl Format {
-    pub const ALL: [Self; 3] = [Self::Exr, Self::ProRes, Self::Jpeg];
+    pub const ALL: [Self; 4] = [Self::Exr, Self::ProRes, Self::Jpeg, Self::Dng];
     pub fn id(self) -> &'static str {
         match self {
             Self::Exr => "exr",
             Self::ProRes => "prores",
             Self::Jpeg => "jpeg",
+            Self::Dng => "dng",
         }
     }
     /// The extension of its files, without the dot.
@@ -304,16 +307,139 @@ impl Format {
             Self::Exr => "exr",
             Self::ProRes => "mov",
             Self::Jpeg => "jpg",
+            Self::Dng => "dng",
         }
     }
     /// Whether the format holds display-referred code values, made by the
     /// [`DisplaySettings`] colorspace and LUT, rather than scene-linear RGB.
     pub fn display_referred(self) -> bool {
         match self {
-            Self::Exr => false,
+            Self::Exr | Self::Dng => false,
             Self::ProRes | Self::Jpeg => true,
         }
     }
+}
+/// DNG recompression codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DngCodec {
+    #[default]
+    Lj92,
+    Jxl,
+    Uncompressed,
+}
+impl DngCodec {
+    pub const ALL: [Self; 3] = [Self::Lj92, Self::Jxl, Self::Uncompressed];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Lj92 => "lj92",
+            Self::Jxl => "jxl",
+            Self::Uncompressed => "uncompressed",
+        }
+    }
+}
+/// Target bit depth for DNG recompression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DngBitDepth {
+    #[default]
+    #[serde(rename = "source")]
+    Source,
+    #[serde(rename = "16")]
+    Bits16,
+    #[serde(rename = "14")]
+    Bits14,
+    #[serde(rename = "12")]
+    Bits12,
+    #[serde(rename = "10")]
+    Bits10,
+}
+impl DngBitDepth {
+    pub const ALL: [Self; 5] = [
+        Self::Source,
+        Self::Bits16,
+        Self::Bits14,
+        Self::Bits12,
+        Self::Bits10,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Bits16 => "16",
+            Self::Bits14 => "14",
+            Self::Bits12 => "12",
+            Self::Bits10 => "10",
+        }
+    }
+    pub fn bits(self) -> Option<u8> {
+        match self {
+            Self::Source => None,
+            Self::Bits16 => Some(16),
+            Self::Bits14 => Some(14),
+            Self::Bits12 => Some(12),
+            Self::Bits10 => Some(10),
+        }
+    }
+}
+/// Linearization curve mode when reducing DNG bit depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DngLinearization {
+    #[default]
+    Auto,
+    Log,
+    None,
+}
+impl DngLinearization {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Log, Self::None];
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Log => "log",
+            Self::None => "none",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct DngSettings {
+    pub compression: DngCodec,
+    pub bit_depth: DngBitDepth,
+    pub linearization: DngLinearization,
+    pub lj92_predictor: u8,
+    pub jxl_distance: f32,
+    pub jxl_effort: u8,
+    pub jxl_decode_speed: u8,
+    pub baseline_exposure: bool,
+    pub preserve_names: bool,
+    pub copy_sidecars: bool,
+    pub thumbnail: bool,
+    pub preview: bool,
+}
+impl Default for DngSettings {
+    fn default() -> Self {
+        Self {
+            compression: DngCodec::Lj92,
+            bit_depth: DngBitDepth::Source,
+            linearization: DngLinearization::Auto,
+            lj92_predictor: 7,
+            jxl_distance: 0.0,
+            jxl_effort: 3,
+            jxl_decode_speed: 4,
+            baseline_exposure: true,
+            preserve_names: true,
+            copy_sidecars: true,
+            thumbnail: false,
+            preview: false,
+        }
+    }
+}
+/// A resolved DNG recompression export: one DNG per frame.
+#[derive(Clone, Debug)]
+pub struct DngExportOptions {
+    pub options: vkraw_core::dng::RecompressOptions,
+    pub write_baseline_exposure: bool,
+    pub preserve_names: bool,
+    pub copy_sidecars: bool,
 }
 /// The display a LUT's output is encoded for: only the movie's colour tags.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -715,6 +841,7 @@ pub struct Settings {
     pub display: DisplaySettings,
     pub prores: ProResSettings,
     pub jpeg: JpegSettings,
+    pub dng: DngSettings,
     /// Output crop and size, for every developed format.
     pub framing: FramingSettings,
     /// Output name template for image-sequence frames; see
@@ -797,6 +924,7 @@ impl Default for Settings {
             display: DisplaySettings::default(),
             prores: ProResSettings::default(),
             jpeg: JpegSettings::default(),
+            dng: DngSettings::default(),
             framing: FramingSettings::default(),
             sequence_name: crate::sequence_name::DEFAULT.into(),
             fps: 24.,
@@ -846,6 +974,8 @@ pub struct Effective {
     pub movie: Option<MovieOptions>,
     /// Set for JPEG output.
     pub jpeg: Option<JpegOptions>,
+    /// Set for DNG recompression output.
+    pub dng: Option<DngExportOptions>,
     /// How EXR sequence frames are named.
     pub naming: Naming,
     pub memory_policy: MemoryPolicy,
@@ -965,11 +1095,18 @@ impl Settings {
     /// where their outputs go: a movie takes the folder's place, and so do
     /// frames named without a folder of their own.
     pub fn lift_sequences(&self) -> bool {
+        if self.dng() && self.dng.preserve_names {
+            return false;
+        }
         self.movie() || Template::parse(&self.sequence_name).is_ok_and(|t| !t.has_folder())
     }
     /// JPEG files are made from developed output.
     pub fn jpeg(&self) -> bool {
         self.format == Format::Jpeg && self.developed()
+    }
+    /// DNG recompression writes raw sensor data; mutually exclusive with CFA.
+    pub fn dng(&self) -> bool {
+        self.format == Format::Dng && self.developed()
     }
     /// Whether the output is display-referred, through the colorspace or
     /// baked LUT of [`Self::display`]: developed output in such a format.
@@ -1035,6 +1172,12 @@ impl Settings {
         let cfa = self.cfa();
         if self.mode == Mode::Cfa && cfa.is_none() {
             issue("cfa-level", "CFA level must be 1, 2, 3 or 4".into());
+        }
+        if self.mode == Mode::Cfa && self.format == Format::Dng {
+            issue(
+                "format",
+                "DNG format cannot be combined with CFA export".into(),
+            );
         }
         record(
             "mode",
@@ -1387,12 +1530,13 @@ impl Settings {
         let sample_type = self.sample_type.core();
         let mut movie_options = None;
         let mut jpeg_options = None;
+        let mut dng_options = None;
         let rate = FrameRate::from_fps(self.fps);
         if let Err(e) = &rate {
             issue("fps", format!("{e:#}"));
         }
-        // A CFA export writes the mosaic as it is.
-        let framing = if self.developed() {
+        // CFA and DNG exports write the raw mosaic as it is (never resampled).
+        let framing = if self.developed() && format != Format::Dng {
             self.framing(&mut issue, &mut export)
         } else {
             Framing::default()
@@ -1458,6 +1602,118 @@ impl Settings {
                     display,
                 });
             }
+        } else if format == Format::Dng {
+            use vkraw_core::dng::{
+                BaselineExposurePolicy, Compression as DngComp, Quantization, RecompressOptions,
+            };
+            let d = &self.dng;
+            export.push(("dng-compression".into(), d.compression.id().into()));
+            let mut valid = true;
+            let dng_comp = match d.compression {
+                DngCodec::Lj92 => {
+                    if !(1..=7).contains(&d.lj92_predictor) {
+                        issue("dng-lj92-predictor", "LJ92 predictor must be 1–7".into());
+                        valid = false;
+                    }
+                    export.push(("dng-lj92-predictor".into(), d.lj92_predictor.to_string()));
+                    DngComp::Lj92 {
+                        predictor: d.lj92_predictor,
+                    }
+                }
+                DngCodec::Jxl => {
+                    if let Err(e) = vkraw_core::dng::jxl_available() {
+                        issue(
+                            "dng-compression",
+                            format!("JPEG XL compression requires libjxl >= 0.11: {e:#}"),
+                        );
+                        valid = false;
+                    }
+                    if !(d.jxl_distance.is_finite() && (0.0..=25.0).contains(&d.jxl_distance)) {
+                        issue(
+                            "dng-jxl-distance",
+                            "JPEG XL distance must be finite and within 0–25".into(),
+                        );
+                        valid = false;
+                    }
+                    if !(1..=9).contains(&d.jxl_effort) {
+                        issue("dng-jxl-effort", "JPEG XL effort must be 1–9".into());
+                        valid = false;
+                    }
+                    export.push(("dng-jxl-distance".into(), d.jxl_distance.to_string()));
+                    export.push(("dng-jxl-effort".into(), d.jxl_effort.to_string()));
+                    if d.jxl_distance == 0.0 {
+                        DngComp::JxlLossless {
+                            effort: d.jxl_effort,
+                        }
+                    } else {
+                        if !(1..=4).contains(&d.jxl_decode_speed) {
+                            issue(
+                                "dng-jxl-decode-speed",
+                                "JPEG XL decode speed must be 1–4".into(),
+                            );
+                            valid = false;
+                        }
+                        export.push((
+                            "dng-jxl-decode-speed".into(),
+                            d.jxl_decode_speed.to_string(),
+                        ));
+                        DngComp::JxlLossy {
+                            distance: d.jxl_distance,
+                            effort: d.jxl_effort,
+                            decode_speed: d.jxl_decode_speed,
+                        }
+                    }
+                }
+                DngCodec::Uncompressed => DngComp::Uncompressed,
+            };
+            let quant_applies = d.compression != DngCodec::Uncompressed && !dng_comp.is_lossy_jxl();
+            let quantization = if quant_applies {
+                export.push(("dng-bit-depth".into(), d.bit_depth.id().into()));
+                match d.bit_depth.bits() {
+                    None => Quantization::Preserve,
+                    Some(bits) => {
+                        export.push(("dng-linearization".into(), d.linearization.id().into()));
+                        match d.linearization {
+                            DngLinearization::Auto => Quantization::Auto { bits },
+                            DngLinearization::Log => Quantization::XLog { bits },
+                            DngLinearization::None => Quantization::Linear { bits },
+                        }
+                    }
+                }
+            } else {
+                Quantization::Preserve
+            };
+            export.push((
+                "dng-baseline-exposure".into(),
+                d.baseline_exposure.to_string(),
+            ));
+            export.push(("dng-preserve-names".into(), d.preserve_names.to_string()));
+            export.push(("dng-copy-sidecars".into(), d.copy_sidecars.to_string()));
+            export.push(("dng-thumbnail".into(), d.thumbnail.to_string()));
+            export.push(("dng-preview".into(), d.preview.to_string()));
+            let opts = RecompressOptions {
+                compression: dng_comp,
+                quantization,
+                baseline_exposure: BaselineExposurePolicy::Preserve,
+                thumbnail: d.thumbnail,
+                preview: d.preview,
+                overwrite: self.existing == Existing::Replace,
+                capture_time: self.capture_time,
+                verify_digest: true,
+            };
+            if valid {
+                match opts.validate() {
+                    Ok(()) => {
+                        dng_options = Some(DngExportOptions {
+                            options: opts,
+                            write_baseline_exposure: d.baseline_exposure,
+                            preserve_names: d.preserve_names,
+                            copy_sidecars: d.copy_sidecars,
+                        });
+                    }
+                    Err(e) => issue("dng-compression", format!("{e:#}")),
+                }
+            }
         } else {
             compression = match ExrCompression::parse(&self.compression) {
                 Ok(c) if registries.compressions.contains(&c) => c,
@@ -1492,14 +1748,15 @@ impl Settings {
             }
             export.push(("sample-type".into(), sample_type.name().into()));
         }
-        // Every format records it: EXR as `pixelAspectRatio`, ProRes as `pasp`,
-        // JPEG as its JFIF density.
-        export.push(("pixel-aspect".into(), self.pixel_aspect.id().into()));
-        if self.pixel_aspect == PixelAspectMode::Custom {
-            export.push((
-                "pixel-aspect-ratio".into(),
-                self.pixel_aspect_ratio.to_string(),
-            ));
+        // Every developed raster format records pixel aspect; DNG preserves source tags.
+        if format != Format::Dng {
+            export.push(("pixel-aspect".into(), self.pixel_aspect.id().into()));
+            if self.pixel_aspect == PixelAspectMode::Custom {
+                export.push((
+                    "pixel-aspect-ratio".into(),
+                    self.pixel_aspect_ratio.to_string(),
+                ));
+            }
         }
         // The viewer applies a custom ratio for every format.
         if self.pixel_aspect == PixelAspectMode::Custom
@@ -1602,6 +1859,7 @@ impl Settings {
             },
             movie: movie_options,
             jpeg: jpeg_options,
+            dng: dng_options,
             memory_policy,
             max_inflight: self.parallel,
             threads: self
@@ -2365,6 +2623,70 @@ mod tests {
         };
         assert!(cfa.inactive("lut").is_some());
         assert!(cfa.inactive("lut-shaper").is_some());
+
+        // DNG disables develop/EXR/framing/CFA controls while keeping clip exposure and viewer LUT active.
+        let mut dng = with(Format::Dng);
+        for id in [
+            "dng-compression",
+            "dng-lj92-predictor",
+            "dng-bit-depth",
+            "dng-baseline-exposure",
+            "dng-preserve-names",
+            "dng-copy-sidecars",
+            "dng-thumbnail",
+            "dng-preview",
+            "clip-exposure",
+            "lut",
+            "lut-shaper",
+        ] {
+            assert_eq!(dng.inactive(id), None, "{id}");
+        }
+        for id in [
+            "mode",
+            "algorithm",
+            "highlight",
+            "white-balance",
+            "gamut",
+            "sample-type",
+            "compression",
+            "crop-aspect",
+            "resize",
+            "dng-linearization",
+            "dng-jxl-distance",
+            "dng-jxl-effort",
+            "dng-jxl-decode-speed",
+        ] {
+            assert!(dng.inactive(id).is_some(), "{id}");
+        }
+        dng.dng.bit_depth = DngBitDepth::Bits10;
+        assert_eq!(dng.inactive("dng-linearization"), None);
+        dng.dng.compression = DngCodec::Jxl;
+        assert_eq!(dng.inactive("dng-jxl-distance"), None);
+        assert_eq!(dng.inactive("dng-jxl-effort"), None);
+        assert!(dng.inactive("dng-jxl-decode-speed").is_some());
+        dng.dng.jxl_distance = 1.0;
+        assert_eq!(dng.inactive("dng-jxl-decode-speed"), None);
+        assert!(dng.inactive("dng-bit-depth").is_some());
+        assert!(dng.inactive("dng-linearization").is_some());
+
+        // DNG and CFA are mutually exclusive even if combined in persisted settings.
+        let both = Settings {
+            mode: Mode::Cfa,
+            format: Format::Dng,
+            ..Default::default()
+        };
+        let issues = both.resolve(&Registries::BUILTIN).err().unwrap();
+        assert!(issues.iter().any(|i| i.field == "format"), "{issues:?}");
+
+        // Changing DNG export parameters changes export_key, never processing_key.
+        let base_dng = with(Format::Dng);
+        let eff_a = resolved(&base_dng);
+        assert!(eff_a.dng.is_some());
+        let mut tweaked = base_dng.clone();
+        tweaked.dng.bit_depth = DngBitDepth::Bits10;
+        let eff_b = resolved(&tweaked);
+        assert_eq!(eff_a.processing_key(), eff_b.processing_key());
+        assert_ne!(eff_a.export_key(), eff_b.export_key());
     }
     #[test]
     fn inactive_values_are_retained_but_never_validated_or_applied() {
