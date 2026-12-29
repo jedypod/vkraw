@@ -388,15 +388,16 @@ fn execute(cli: RecompressCli) -> Result<()> {
     }
 
     // Plan sidecar copies alongside frame outputs (rejecting any collision up front).
-    // Determine actual on-disk sequence completeness so passing a partial subset
-    // of numbered files (e.g. `clip_0001.dng clip_0002.dng` out of 50) does not
-    // copy unrelated directory-wide sidecars.
+    // Count matching on-disk sibling keys via `sequence::parse` (independent of
+    // `MIN_FILL` density eligibility), treating unreadable directories as partial
+    // so passing a subset of numbered files never copies unrelated directory sidecars.
     let seq_count = sequences.len();
-    let mut on_disk_seq_totals: Vec<usize> = sequences.iter().map(|s| s.members.len()).collect();
+    let mut on_disk_seq_totals: Vec<usize> = vec![usize::MAX; seq_count];
     if cli.copy_sidecars {
-        let mut dir_cache: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        let mut dir_cache: HashMap<PathBuf, Option<HashMap<sequence::Key, usize>>> = HashMap::new();
         for (seq_idx, seq) in sequences.iter().enumerate() {
             if seq.key.clip {
+                on_disk_seq_totals[seq_idx] = seq.members.len();
                 continue;
             }
             let Some(first_id) = seq.members.first().map(|m| m.id) else {
@@ -405,24 +406,33 @@ fn execute(cli: RecompressCli) -> Result<()> {
             let Some(src_dir) = inputs[first_id].source.path.parent() else {
                 continue;
             };
-            let siblings = dir_cache.entry(src_dir.to_path_buf()).or_insert_with(|| {
-                std::fs::read_dir(src_dir)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.is_file() && discovery::supported(p))
-                    .collect()
+            let counts = dir_cache.entry(src_dir.to_path_buf()).or_insert_with(|| {
+                let entries = std::fs::read_dir(src_dir).ok()?;
+                let mut map: HashMap<sequence::Key, usize> = HashMap::new();
+                for entry in entries {
+                    let entry = entry.ok()?;
+                    let path = entry.path();
+                    if path.is_file()
+                        && discovery::supported(&path)
+                        && let Some((key, _, _)) = sequence::parse(&path)
+                    {
+                        *map.entry(key).or_insert(0) += 1;
+                    }
+                }
+                Some(map)
             });
-            let detected = sequence::detect(
-                siblings
+            if let Some(map) = counts {
+                // Compare by prefix/extension (directory already matched `src_dir`).
+                let count = map
                     .iter()
-                    .enumerate()
-                    .map(|(idx, p)| (idx, p.as_path(), None)),
-            );
-            if let Some(full) = detected.iter().find(|s| s.key == seq.key) {
-                on_disk_seq_totals[seq_idx] = full.members.len().max(seq.members.len());
+                    .filter(|(k, _)| {
+                        !k.clip && k.prefix == seq.key.prefix && k.extension == seq.key.extension
+                    })
+                    .map(|(_, &c)| c)
+                    .sum::<usize>();
+                if count > 0 {
+                    on_disk_seq_totals[seq_idx] = count.max(seq.members.len());
+                }
             }
         }
     }

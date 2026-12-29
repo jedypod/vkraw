@@ -1307,6 +1307,38 @@ fn recompress_subcommand_writes_dngs_with_baseline_exposure_and_sidecars() {
         decoded.metadata.exposure_ev
     );
 
+    // Sparse sibling on disk (`A001_0100.DNG` makes on-disk range sparse under MIN_FILL):
+    // submitting only `0001` and `0002` must still be treated as partial and must NOT
+    // copy unrelated directory-wide sidecars (`A001.wav`, `SPP_metadata.xmp`).
+    fs::write(
+        shoot.join("A001_0100.DNG"),
+        dng::fixture_with_size(256, 256),
+    )
+    .unwrap();
+    fs::write(shoot.join("A001_0001.xmp"), b"<frame1/>").unwrap();
+    let sparse_out = d.path().join("sparse_partial");
+    let sparse_res = run_ok(&[
+        "recompress",
+        arg(&shoot.join("A001_0001.DNG")),
+        arg(&shoot.join("A001_0002.DNG")),
+        "-o",
+        arg(&sparse_out),
+        "-c",
+        "lj92",
+        "-b",
+        "10",
+    ]);
+    let sparse_log = stderr(&sparse_res);
+    assert!(sparse_log.contains("2 ok"), "{sparse_log}");
+    assert!(sparse_out.join("A001_0001.DNG").is_file(), "{sparse_log}");
+    assert!(sparse_out.join("A001_0002.DNG").is_file(), "{sparse_log}");
+    assert!(sparse_out.join("A001_0001.xmp").is_file(), "{sparse_log}");
+    assert!(!sparse_out.join("A001.wav").exists(), "{sparse_log}");
+    assert!(
+        !sparse_out.join("SPP_metadata.xmp").exists(),
+        "{sparse_log}"
+    );
+
     // Recompressing an MLV clip writes numbered .dng frames.
     let clip_dir = d.path().join("clips");
     fs::create_dir(&clip_dir).unwrap();

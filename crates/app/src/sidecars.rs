@@ -101,6 +101,20 @@ pub fn build_scopes(items: &[ScopeItem<'_>], sequence_count: usize) -> Vec<Sidec
             } else if members.len() >= item.sequence_total_members
                 && item.sequence_total_members > 0
             {
+                // Claim frame-specific sidecars (e.g. `a_0001.xmp`) exclusively
+                // for this sequence before directory-wide discovery so another
+                // complete sequence sharing the same directories cannot overwrite
+                // them if this sequence fails.
+                let files = members
+                    .iter()
+                    .map(|&m| items[m].source_path.to_path_buf())
+                    .collect();
+                scopes.push(SidecarScope {
+                    src_dir: src_dir.to_path_buf(),
+                    dst_dir: dst_dir.to_path_buf(),
+                    only_matching_files: Some(files),
+                    group: seq_idx,
+                });
                 scopes.push(SidecarScope {
                     src_dir: src_dir.to_path_buf(),
                     dst_dir: dst_dir.to_path_buf(),
@@ -572,6 +586,8 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
 
         fs::write(src.join("shared.wav"), b"AUDIO").unwrap();
+        fs::write(src.join("a_0001.xmp"), b"NEW-A-XMP").unwrap();
+        fs::write(dst.join("a_0001.xmp"), b"OLD-A-XMP").unwrap();
         fs::write(src.join("lone.xmp"), b"NEW-XMP").unwrap();
         fs::write(dst.join("lone.xmp"), b"OLD-XMP").unwrap();
 
@@ -629,13 +645,15 @@ mod tests {
 
         // Sequence 0 fails, sequence 1 succeeds, standalone frame `lone` fails.
         // Shared `shared.wav` must still be copied (owned by both seq 0 and seq 1),
-        // while `lone.xmp` must NOT be overwritten because `lone` owns it exclusively.
+        // while `a_0001.xmp` (seq 0 frame sidecar) and `lone.xmp` (standalone frame
+        // sidecar) must NOT be overwritten by sequence 1's success.
         let mut ok = HashSet::new();
         ok.insert(1);
         let cancel = AtomicBool::new(false);
         let summary = execute(&planned, &ok, true, &cancel);
         assert!(summary.errors.is_empty());
         assert_eq!(fs::read(dst.join("shared.wav")).unwrap(), b"AUDIO");
+        assert_eq!(fs::read(dst.join("a_0001.xmp")).unwrap(), b"OLD-A-XMP");
         assert_eq!(fs::read(dst.join("lone.xmp")).unwrap(), b"OLD-XMP");
     }
 }

@@ -1784,6 +1784,15 @@ fn run_dng(
         started: bool,
         finished: bool,
         inner: Option<(mpsc::Sender<Event>, Repaint, u64)>,
+        pending_writes: Vec<(FrameId, PathBuf)>,
+        summary: RunSummary,
+    }
+    impl RunningGuard {
+        fn mark_done(&mut self, frame: FrameId) {
+            if let Some(pos) = self.pending_writes.iter().position(|(id, _)| *id == frame) {
+                self.pending_writes.swap_remove(pos);
+            }
+        }
     }
     impl Drop for RunningGuard {
         fn drop(&mut self) {
@@ -1791,18 +1800,28 @@ fn run_dng(
             if !self.finished
                 && let Some((tx, repaint, run)) = self.inner.take()
             {
-                let event = if self.started {
-                    ExportEvent::Finished {
-                        run,
-                        summary: RunSummary::default(),
+                if self.started {
+                    let msg = "internal panic during DNG export".to_owned();
+                    for (frame, output) in self.pending_writes.drain(..) {
+                        self.summary.failed += 1;
+                        let _ = tx.send(Event::Export(ExportEvent::Frame {
+                            run,
+                            frame,
+                            output,
+                            outcome: FrameOutcome::Failed(msg.clone()),
+                        }));
                     }
+                    self.summary.notes.push(msg);
+                    let _ = tx.send(Event::Export(ExportEvent::Finished {
+                        run,
+                        summary: std::mem::take(&mut self.summary),
+                    }));
                 } else {
-                    ExportEvent::Rejected {
+                    let _ = tx.send(Event::Export(ExportEvent::Rejected {
                         run,
                         message: "internal panic during DNG export".into(),
-                    }
-                };
-                let _ = tx.send(Event::Export(event));
+                    }));
+                }
                 repaint();
             }
         }
@@ -1818,6 +1837,8 @@ fn run_dng(
         started: false,
         finished: false,
         inner: Some((inner.events.clone(), Arc::clone(&inner.repaint), run)),
+        pending_writes: Vec::new(),
+        summary: RunSummary::default(),
     };
     let reject = |guard: &mut RunningGuard, message: String| {
         guard.finished = true;
@@ -1908,18 +1929,18 @@ fn run_dng(
     }
 
     guard.started = true;
+    guard.pending_writes = writes.clone();
+    guard.summary = RunSummary {
+        submitted: spec.frames.len(),
+        skipped: skipped.len(),
+        ..Default::default()
+    };
     inner.emit(Event::Export(ExportEvent::Started {
         run,
         writes: writes.clone(),
         skipped: skipped.clone(),
         backend: "dng (cpu)".into(),
     }));
-
-    let mut summary = RunSummary {
-        submitted: spec.frames.len(),
-        skipped: skipped.len(),
-        ..Default::default()
-    };
 
     if let Some(shared) = shared {
         // Resolve one SequenceEncoding per sequence from its deterministic
@@ -1981,7 +2002,8 @@ fn run_dng(
             let group = seq_idx.unwrap_or(seq_count + idx);
 
             if cancel.load(Ordering::Relaxed) {
-                summary.cancelled += 1;
+                guard.summary.cancelled += 1;
+                guard.mark_done(*frame_id);
                 inner.emit(Event::Export(ExportEvent::Frame {
                     run,
                     frame: *frame_id,
@@ -1994,7 +2016,8 @@ fn run_dng(
             let sequence = match seq_idx.and_then(|s| seq_encodings[s].as_ref()) {
                 Some(Ok(enc)) => Some(Arc::clone(enc)),
                 Some(Err(err)) => {
-                    summary.failed += 1;
+                    guard.summary.failed += 1;
+                    guard.mark_done(*frame_id);
                     inner.emit(Event::Export(ExportEvent::Frame {
                         run,
                         frame: *frame_id,
@@ -2032,7 +2055,7 @@ fn run_dng(
             let output = jobs[idx].output.clone();
             let frame_outcome = match outcome {
                 BatchOutcome::Succeeded(r) => {
-                    summary.succeeded += 1;
+                    guard.summary.succeeded += 1;
                     succeeded_groups.insert(group);
                     FrameOutcome::Succeeded(FrameTimings {
                         decode: r.decode,
@@ -2042,14 +2065,15 @@ fn run_dng(
                     })
                 }
                 BatchOutcome::Failed(err) => {
-                    summary.failed += 1;
+                    guard.summary.failed += 1;
                     FrameOutcome::Failed(err.clone())
                 }
                 BatchOutcome::Cancelled => {
-                    summary.cancelled += 1;
+                    guard.summary.cancelled += 1;
                     FrameOutcome::Cancelled
                 }
             };
+            guard.mark_done(frame_id);
             inner.emit(Event::Export(ExportEvent::Frame {
                 run,
                 frame: frame_id,
@@ -2059,7 +2083,7 @@ fn run_dng(
         });
         if batch.input_bytes > 0 && batch.output_bytes > 0 {
             let ratio = 100.0 * (batch.output_bytes as f64) / (batch.input_bytes as f64);
-            summary.notes.push(format!(
+            guard.summary.notes.push(format!(
                 "DNG size: {:.2} MB -> {:.2} MB ({ratio:.1}%)",
                 batch.input_bytes as f64 / 1e6,
                 batch.output_bytes as f64 / 1e6
@@ -2070,18 +2094,19 @@ fn run_dng(
     if !cancel.load(Ordering::Relaxed) && !planned_sidecars.is_empty() {
         let sc = sidecars::execute(&planned_sidecars, &succeeded_groups, overwrite, &cancel);
         if sc.copied > 0 || sc.skipped > 0 {
-            summary.notes.push(format!(
+            guard.summary.notes.push(format!(
                 "Sidecars: {} copied, {} skipped",
                 sc.copied, sc.skipped
             ));
         }
         for err in sc.errors {
-            summary.notes.push(format!("Sidecar error: {err}"));
+            guard.summary.notes.push(format!("Sidecar error: {err}"));
         }
     }
 
-    summary.elapsed = start.elapsed();
-    summary.cancel_requested = cancel.load(Ordering::Relaxed);
+    guard.summary.elapsed = start.elapsed();
+    guard.summary.cancel_requested = cancel.load(Ordering::Relaxed);
+    let summary = std::mem::take(&mut guard.summary);
     guard.finished = true;
     running.store(false, Ordering::Release);
     inner.emit(Event::Export(ExportEvent::Finished { run, summary }));

@@ -478,43 +478,43 @@ impl SequenceEncoding {
 
     /// Resolve quantization from `source` under [`crate::scheduling::SharedResources`]
     /// admission, shared Rayon pool execution, unknown-size reconciliation,
-    /// panic containment, and cooperative cancellation.
+    /// full panic containment (including probing and admission), and cooperative
+    /// cancellation.
     pub fn resolve_from_source_admitted(
         source: &crate::source::FrameSource,
         quantization: Quantization,
         shared: &crate::scheduling::SharedResources,
         cancel: &Arc<AtomicBool>,
     ) -> Result<Self> {
-        Self::validate_bits(quantization)?;
-        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        if quantization.is_preserve() {
-            return Ok(Self {
-                has_anchor: false,
-                src_bps: 0,
-                src_ceiling: 0,
-                has_src_lut: false,
-                src_lut: None,
-                plan: ResolvedQuantization::Preserve,
-            });
-        }
-        let (_lease, dng_input, _previews, _input_bytes, _decode) = decode_dng_admitted(
-            source,
-            Compression::Uncompressed,
-            false,
-            false,
-            false,
-            shared,
-            &shared.pool(),
-            cancel,
-        )?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            Self::resolve_from_image(&dng_input.rawimage, quantization)
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Self> {
+            Self::validate_bits(quantization)?;
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            if quantization.is_preserve() {
+                return Ok(Self {
+                    has_anchor: false,
+                    src_bps: 0,
+                    src_ceiling: 0,
+                    has_src_lut: false,
+                    src_lut: None,
+                    plan: ResolvedQuantization::Preserve,
+                });
+            }
+            let (_lease, dng_input, _previews, _input_bytes, _decode) = decode_dng_admitted(
+                source,
+                Compression::Uncompressed,
+                false,
+                false,
+                false,
+                shared,
+                &shared.pool(),
+                cancel,
+            )?;
+            let resolved = Self::resolve_from_image(&dng_input.rawimage, quantization)?;
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            Ok(resolved)
         }));
         match result {
-            Ok(res) => {
-                ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-                res
-            }
+            Ok(res) => res,
             Err(payload) => {
                 anyhow::bail!("panic during anchor resolution: {}", panic_message(payload))
             }
