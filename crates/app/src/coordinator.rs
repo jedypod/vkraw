@@ -1777,9 +1777,7 @@ fn run_dng(
 ) {
     use vkraw_core::{
         color::exposure::ClipExposure,
-        dng::{
-            self, BaselineExposurePolicy, BatchJob, BatchOutcome, Quantization, SequenceEncoding,
-        },
+        dng::{self, BaselineExposurePolicy, BatchJob, BatchOutcome, SequenceEncoding},
     };
     let run = spec.id;
     let reject = |message: String| {
@@ -1899,7 +1897,7 @@ fn run_dng(
             .collect();
         let mut seq_encodings: Vec<Option<Arc<SequenceEncoding>>> =
             vec![None; spec.sequences.len()];
-        if options.options.quantization != Quantization::Preserve {
+        if !options.options.quantization.is_preserve() {
             for (seq_idx, seq) in spec.sequences.iter().enumerate() {
                 for m in &seq.members {
                     let Some(&src) = frame_sources.get(&m.id) else {

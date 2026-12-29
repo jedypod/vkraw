@@ -130,7 +130,7 @@ fn lj92_source_preserving_roundtrip_keeps_pixels_and_all_metadata() {
 
     let opts = RecompressOptions {
         compression: Compression::Lj92 { predictor: 7 },
-        quantization: Quantization::Preserve,
+        quantization: Quantization::Source { bits: None },
         baseline_exposure: BaselineExposurePolicy::Preserve,
         ..Default::default()
     };
@@ -185,13 +185,13 @@ fn lj92_10bit_xlog_preserves_shadows_updates_baseline_exposure_and_applies_opcod
     let dst_path = dir.path().join("dst_10b.DNG");
     let orig_pixels = write_synthetic_12bit_dng(&src_path, 262_118, true);
 
-    let seq =
-        SequenceEncoding::resolve_from_file(&src_path, Quantization::Auto { bits: 10 }).unwrap();
+    let seq = SequenceEncoding::resolve_from_file(&src_path, Quantization::Log { bits: Some(10) })
+        .unwrap();
     assert!(seq.solved_toe().is_some());
 
     let opts = RecompressOptions {
         compression: Compression::Lj92 { predictor: 7 },
-        quantization: Quantization::Auto { bits: 10 },
+        quantization: Quantization::Log { bits: Some(10) },
         baseline_exposure: BaselineExposurePolicy::Set(1.75),
         ..Default::default()
     };
@@ -243,10 +243,11 @@ fn sequence_encoding_stays_identical_across_half_dn_blacklevel_crossing() {
     write_synthetic_12bit_dng(&f1, 261_612, false);
     write_synthetic_12bit_dng(&f2, 261_652, false);
 
-    let seq = SequenceEncoding::resolve_from_file(&f1, Quantization::Auto { bits: 10 }).unwrap();
+    let seq =
+        SequenceEncoding::resolve_from_file(&f1, Quantization::Log { bits: Some(10) }).unwrap();
     let opts = RecompressOptions {
         compression: Compression::Lj92 { predictor: 7 },
-        quantization: Quantization::Auto { bits: 10 },
+        quantization: Quantization::Log { bits: Some(10) },
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);
@@ -294,7 +295,7 @@ fn jxl_lossless_and_lossy_roundtrip_when_libjxl_present() {
     let dst_ll = dir.path().join("ll_10b.DNG");
     let opts_ll = RecompressOptions {
         compression: Compression::JxlLossless { effort: 3 },
-        quantization: Quantization::Auto { bits: 10 },
+        quantization: Quantization::Log { bits: Some(10) },
         ..Default::default()
     };
     let rep_ll = recompress_file(&src_path, &dst_ll, &opts_ll, None, &cancel).unwrap();
@@ -318,7 +319,7 @@ fn jxl_lossless_and_lossy_roundtrip_when_libjxl_present() {
             effort: 7,
             decode_speed: 4,
         },
-        quantization: Quantization::Preserve,
+        quantization: Quantization::Source { bits: None },
         ..Default::default()
     };
     recompress_file(&src_path, &dst_lossy, &opts_lossy, None, &cancel).unwrap();
@@ -331,10 +332,67 @@ fn jxl_lossless_and_lossy_roundtrip_when_libjxl_present() {
             effort: 7,
             decode_speed: 4,
         },
-        quantization: Quantization::Auto { bits: 10 },
+        quantization: Quantization::Log { bits: Some(10) },
         ..Default::default()
     };
     assert!(bad_opts.validate().is_err());
+}
+
+#[test]
+fn source_linearization_preserves_existing_table_and_linear_expands_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_12 = dir.path().join("src12.DNG");
+    let src_10_log = dir.path().join("src10_log.DNG");
+    write_synthetic_12bit_dng(&src_12, 262_118, false);
+
+    let cancel = AtomicBool::new(false);
+    // First create a 10-bit XLog DNG with a LinearizationTable.
+    let opts_make_lut = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Log { bits: Some(10) },
+        ..Default::default()
+    };
+    recompress_file(&src_12, &src_10_log, &opts_make_lut, None, &cancel).unwrap();
+
+    let read_lut = |p: &Path| {
+        let s = RawSource::new(p).unwrap();
+        let d = rawler::get_decoder(&s).unwrap();
+        let img = d.raw_image(&s, &RawDecodeParams::default(), false).unwrap();
+        (img.bps, img.linearization_table)
+    };
+    let (lut_bps, orig_lut) = read_lut(&src_10_log);
+    assert_eq!(lut_bps, 10);
+    let orig_lut = orig_lut.expect("source 10-bit log should have a LinearizationTable");
+
+    // Source linearization at 12-bit keeps the source LUT verbatim.
+    let dst_keep = dir.path().join("keep_lut.DNG");
+    let opts_keep = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Source { bits: Some(12) },
+        ..Default::default()
+    };
+    recompress_file(&src_10_log, &dst_keep, &opts_keep, None, &cancel).unwrap();
+    let (kept_bps, kept_lut) = read_lut(&dst_keep);
+    assert_eq!(kept_bps, 12);
+    assert_eq!(kept_lut.as_deref(), Some(orig_lut.as_slice()));
+
+    // Linearization::Source rejects reducing 12-bit linear codes into 10-bit.
+    assert!(
+        SequenceEncoding::resolve_from_file(&src_12, Quantization::Source { bits: Some(10) })
+            .is_err()
+    );
+
+    // Linear with Source bit depth expands the source LUT into linear samples with no table.
+    let dst_lin = dir.path().join("expanded_lin.DNG");
+    let opts_lin = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Linear { bits: None },
+        ..Default::default()
+    };
+    recompress_file(&src_10_log, &dst_lin, &opts_lin, None, &cancel).unwrap();
+    let (lin_bps, lin_lut) = read_lut(&dst_lin);
+    assert_eq!(lin_bps, 12);
+    assert!(lin_lut.is_none());
 }
 
 #[test]
@@ -362,7 +420,7 @@ fn prores_raw_clip_transcodes_to_dng_matching_direct_decode() {
     let dst = dir.path().join("clip_0000.DNG");
     let opts = RecompressOptions {
         compression: Compression::Lj92 { predictor: 7 },
-        quantization: Quantization::Preserve,
+        quantization: Quantization::Source { bits: None },
         ..Default::default()
     };
     let cancel = AtomicBool::new(false);

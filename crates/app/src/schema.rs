@@ -1631,23 +1631,23 @@ static FIELDS: &[Field] = &[
         id: "dng-linearization",
         label: "Linearization",
         group: Group::Dng,
-        help: "How samples are quantized when reducing bit depth: Auto uses a shadow-preserving XLog LinearizationTable when compression is needed; None scales linearly.",
+        help: "Linearization table mode: Log uses a shadow-preserving XLog table when reducing bit depth (keeping linear when the range fits); Linear writes linear samples with no LinearizationTable; Source keeps the source file's LinearizationTable and raw codes verbatim.",
         kind: |_| {
             Kind::Choice(vec![
                 choice(
-                    DngLinearization::Auto.id(),
-                    "Auto (XLog)",
-                    "Use shadow-preserving XLog when reducing bit depth.",
-                ),
-                choice(
                     DngLinearization::Log.id(),
-                    "Log (XLog)",
-                    "Require XLog LinearizationTable.",
+                    "Log",
+                    "Shadow-preserving XLog when reducing bit depth; linear when the range fits.",
                 ),
                 choice(
-                    DngLinearization::None.id(),
-                    "Linear (none)",
-                    "Uniform linear scaling without a LinearizationTable.",
+                    DngLinearization::Linear.id(),
+                    "Linear",
+                    "Linear samples with no LinearizationTable.",
+                ),
+                choice(
+                    DngLinearization::Source.id(),
+                    "Source",
+                    "Use the source file's LinearizationTable and raw codes verbatim.",
                 ),
             ])
         },
@@ -1659,12 +1659,7 @@ static FIELDS: &[Field] = &[
             find(&DngLinearization::ALL, DngLinearization::id, &v.choice()?)
                 .map(|l| s.dng.linearization = l)
         },
-        inactive: |s| {
-            dng_quant_off(s).or_else(|| {
-                (s.dng.bit_depth == DngBitDepth::Source)
-                    .then_some("Choose an explicit target bit depth to configure linearization")
-            })
-        },
+        inactive: dng_quant_off,
     },
     Field {
         id: "dng-baseline-exposure",

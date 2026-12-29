@@ -1682,7 +1682,7 @@ algorithm = "dmod"
         };
         s.dng.compression = DngCodec::Lj92;
         s.dng.bit_depth = DngBitDepth::Bits10;
-        s.dng.linearization = DngLinearization::Log;
+        s.dng.linearization = DngLinearization::Source;
         s.dng.lj92_predictor = 4;
         s.dng.baseline_exposure = false;
         s.dng.preserve_names = false;

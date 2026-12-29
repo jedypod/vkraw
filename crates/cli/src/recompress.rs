@@ -52,9 +52,9 @@ enum BitDepthArg {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum LinearizationArg {
-    Auto,
     Log,
-    None,
+    Linear,
+    Source,
 }
 
 #[derive(Parser, Debug)]
@@ -110,10 +110,10 @@ struct RecompressCli {
 
     #[arg(
         long,
-        default_value = "auto",
+        default_value = "log",
         value_enum,
         help_heading = "Compression",
-        help = "Linearization table mode when reducing bit depth (auto = XLog when compressing, none = linear)"
+        help = "Linearization table mode: log (XLog when reducing bit depth), linear (no table), or source (keep source table)"
     )]
     linearization: LinearizationArg,
 
@@ -272,28 +272,17 @@ fn build_options(cli: &RecompressCli) -> Result<RecompressOptions> {
         CodecArg::Uncompressed => Compression::Uncompressed,
     };
 
-    let quantization = match cli.bit_depth {
-        BitDepthArg::Source => {
-            ensure!(
-                matches!(cli.linearization, LinearizationArg::Auto),
-                "--linearization requires an explicit --bit-depth (10, 12, 14, or 16)"
-            );
-            Quantization::Preserve
-        }
-        depth => {
-            let bits = match depth {
-                BitDepthArg::Bits16 => 16,
-                BitDepthArg::Bits14 => 14,
-                BitDepthArg::Bits12 => 12,
-                BitDepthArg::Bits10 => 10,
-                BitDepthArg::Source => unreachable!(),
-            };
-            match cli.linearization {
-                LinearizationArg::Auto => Quantization::Auto { bits },
-                LinearizationArg::Log => Quantization::XLog { bits },
-                LinearizationArg::None => Quantization::Linear { bits },
-            }
-        }
+    let bits = match cli.bit_depth {
+        BitDepthArg::Source => None,
+        BitDepthArg::Bits16 => Some(16),
+        BitDepthArg::Bits14 => Some(14),
+        BitDepthArg::Bits12 => Some(12),
+        BitDepthArg::Bits10 => Some(10),
+    };
+    let quantization = match cli.linearization {
+        LinearizationArg::Log => Quantization::Log { bits },
+        LinearizationArg::Linear => Quantization::Linear { bits },
+        LinearizationArg::Source => Quantization::Source { bits },
     };
 
     let baseline_exposure = match cli.baseline_exposure {
@@ -437,7 +426,7 @@ fn execute(cli: RecompressCli) -> Result<()> {
 
     // Resolve one SequenceEncoding per sequence from its first readable frame.
     let mut seq_encodings: Vec<Option<Arc<SequenceEncoding>>> = vec![None; sequences.len()];
-    if options.quantization != Quantization::Preserve {
+    if !options.quantization.is_preserve() {
         for (seq_idx, seq) in sequences.iter().enumerate() {
             for m in &seq.members {
                 if let Ok(enc) = SequenceEncoding::resolve_from_source(
@@ -597,7 +586,7 @@ mod tests {
         .unwrap();
         let opts = build_options(&cli).unwrap();
         assert_eq!(opts.compression, Compression::Lj92 { predictor: 7 });
-        assert_eq!(opts.quantization, Quantization::Auto { bits: 10 });
+        assert_eq!(opts.quantization, Quantization::Log { bits: Some(10) });
         assert_eq!(opts.baseline_exposure, BaselineExposurePolicy::Set(-1.5));
         assert_eq!(cli.parallel, Some(2));
     }

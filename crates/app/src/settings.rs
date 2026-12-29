@@ -380,22 +380,25 @@ impl DngBitDepth {
         }
     }
 }
-/// Linearization curve mode when reducing DNG bit depth.
+/// Linearization table mode for DNG recompression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum DngLinearization {
+    /// Shadow-preserving XLog when reducing bit depth; linear when the range fits.
     #[default]
-    Auto,
     Log,
-    None,
+    /// Linear samples with no LinearizationTable.
+    Linear,
+    /// Keep the source file's LinearizationTable (if any) and raw codes verbatim.
+    Source,
 }
 impl DngLinearization {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Log, Self::None];
+    pub const ALL: [Self; 3] = [Self::Log, Self::Linear, Self::Source];
     pub fn id(self) -> &'static str {
         match self {
-            Self::Auto => "auto",
             Self::Log => "log",
-            Self::None => "none",
+            Self::Linear => "linear",
+            Self::Source => "source",
         }
     }
 }
@@ -420,7 +423,7 @@ impl Default for DngSettings {
         Self {
             compression: DngCodec::Lj92,
             bit_depth: DngBitDepth::Source,
-            linearization: DngLinearization::Auto,
+            linearization: DngLinearization::Log,
             lj92_predictor: 7,
             jxl_distance: 0.0,
             jxl_effort: 3,
@@ -1669,19 +1672,15 @@ impl Settings {
             let quant_applies = d.compression != DngCodec::Uncompressed && !dng_comp.is_lossy_jxl();
             let quantization = if quant_applies {
                 export.push(("dng-bit-depth".into(), d.bit_depth.id().into()));
-                match d.bit_depth.bits() {
-                    None => Quantization::Preserve,
-                    Some(bits) => {
-                        export.push(("dng-linearization".into(), d.linearization.id().into()));
-                        match d.linearization {
-                            DngLinearization::Auto => Quantization::Auto { bits },
-                            DngLinearization::Log => Quantization::XLog { bits },
-                            DngLinearization::None => Quantization::Linear { bits },
-                        }
-                    }
+                export.push(("dng-linearization".into(), d.linearization.id().into()));
+                let bits = d.bit_depth.bits();
+                match d.linearization {
+                    DngLinearization::Log => Quantization::Log { bits },
+                    DngLinearization::Linear => Quantization::Linear { bits },
+                    DngLinearization::Source => Quantization::Source { bits },
                 }
             } else {
-                Quantization::Preserve
+                Quantization::Source { bits: None }
             };
             export.push((
                 "dng-baseline-exposure".into(),
@@ -2630,6 +2629,7 @@ mod tests {
             "dng-compression",
             "dng-lj92-predictor",
             "dng-bit-depth",
+            "dng-linearization",
             "dng-baseline-exposure",
             "dng-preserve-names",
             "dng-copy-sidecars",
@@ -2651,7 +2651,6 @@ mod tests {
             "compression",
             "crop-aspect",
             "resize",
-            "dng-linearization",
             "dng-jxl-distance",
             "dng-jxl-effort",
             "dng-jxl-decode-speed",

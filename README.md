@@ -734,13 +734,16 @@ vkraw recompress A001.MLV -o dngs -c lj92 -b 12 --baseline-exposure -0.5
   lossless modular DNGs; `--jxl-distance > 0` writes lossy 16-bit XYB DNGs
   (`--jxl-decode-speed` 1–4, default 4). `--jxl-effort` 1–9 (default 3).
 - `-b` / `--bit-depth`: `source` (default), `16`, `14`, `12`, or `10`.
-- `--linearization`: `auto` (default), `log`, or `none`. When reducing bit depth
-  with `auto` or `log`, vkraw builds an automatic 3-zone `XLog Lin Ext`
-  `LinearizationTable` calibrated to the sequence's black/white levels: a coarse
-  floor below the shadow noise band, an exact 1:1 shadow/below-black band that
-  preserves every shadow code without clipping, and a $C^1$-continuous log body
-  up to white. Sequences share one table across all frames so quantization does
-  not flicker.
+- `--linearization`: `log` (default), `linear`, or `source`. `log` builds an
+  automatic 3-zone `XLog Lin Ext` `LinearizationTable` calibrated to the
+  sequence's black/white levels whenever reducing bit depth (keeping linear
+  samples when the range already fits): a coarse floor below the shadow noise
+  band, an exact 1:1 shadow/below-black band that preserves every shadow code
+  without clipping, and a $C^1$-continuous log body up to white. Sequences share
+  one table across all frames so quantization does not flicker. `linear` writes
+  linear samples with no `LinearizationTable` (expanding any source table).
+  `source` preserves the source file's `LinearizationTable` and raw codes
+  verbatim.
 - `--baseline-exposure EV`: sets DNG `BaselineExposure` (tag 50730) to an
   absolute stop offset without altering raw pixel samples. In the GUI, **Write
   clip exposure to BaselineExposure** writes each clip's resolved vkraw exposure

@@ -3,7 +3,7 @@
 pub mod quantize;
 
 use crate::encoding::{PendingFile, temporary_beside};
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use quantize::{LinearPlan, XLogPlan, source_linear_bounds};
 use rawler::{
     Orientation, RawImage, RawImageData, Software,
@@ -129,18 +129,40 @@ impl Compression {
 }
 
 /// Bit-depth / linearization quantization mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quantization {
-    /// Keep original sample codes, bit depth, and any existing `LinearizationTable`.
-    #[default]
-    Preserve,
-    /// Use `XLog Lin Ext` when `bits` requires compression; otherwise preserve
-    /// linear samples (expanding an existing LUT when the linear range fits).
-    Auto { bits: u8 },
-    /// Require `XLog Lin Ext` quantization into `bits` (fails if `bits` is not smaller).
-    XLog { bits: u8 },
-    /// Uniform endpoint-preserving linear scaling into `bits` (no `LinearizationTable`).
-    Linear { bits: u8 },
+    /// Keep the source file's `LinearizationTable` (if any) and raw sample
+    /// codes verbatim. `bits: None` keeps the source bit depth; `Some(b)`
+    /// requires the source codes to fit in `b`-bit without re-quantizing.
+    Source { bits: Option<u8> },
+    /// Automatic shadow-preserving `XLog Lin Ext` when `bits` is smaller than
+    /// the source linear range; when the range already fits in `bits`, writes
+    /// exact linear samples (expanding any source LUT). `bits: None` preserves
+    /// the source as-is.
+    Log { bits: Option<u8> },
+    /// Linear samples with no `LinearizationTable`: expands any source LUT and
+    /// scales uniformly into `bits` (or keeps the expanded linear bit depth
+    /// when `bits` is `None`).
+    Linear { bits: Option<u8> },
+}
+
+impl Default for Quantization {
+    fn default() -> Self {
+        Self::Source { bits: None }
+    }
+}
+
+impl Quantization {
+    /// Whether this mode leaves source samples and bit depth untouched.
+    pub fn is_preserve(self) -> bool {
+        matches!(self, Self::Source { bits: None } | Self::Log { bits: None })
+    }
+
+    pub fn target_bits(self) -> Option<u8> {
+        match self {
+            Self::Source { bits } | Self::Log { bits } | Self::Linear { bits } => bits,
+        }
+    }
 }
 
 /// How DNG `BaselineExposure` (tag 50730) is written.
@@ -170,7 +192,7 @@ impl Default for RecompressOptions {
     fn default() -> Self {
         Self {
             compression: Compression::default(),
-            quantization: Quantization::Preserve,
+            quantization: Quantization::default(),
             baseline_exposure: BaselineExposurePolicy::Preserve,
             thumbnail: false,
             preview: false,
@@ -215,27 +237,22 @@ impl RecompressOptions {
                     "JXL decode speed must be in 1..=4, got {decode_speed}"
                 );
                 ensure!(
-                    self.quantization == Quantization::Preserve,
-                    "lossy JXL always uses its own 16-bit perceptual encoding and cannot be combined with bit-depth quantization"
+                    self.quantization.is_preserve(),
+                    "lossy JXL always uses its own 16-bit perceptual encoding and cannot be combined with bit-depth or linearization changes"
                 );
             }
             Compression::Uncompressed => {
                 ensure!(
-                    self.quantization == Quantization::Preserve,
-                    "uncompressed DNG writes 16-bit samples; bit-depth quantization requires lj92 or lossless jxl"
+                    self.quantization.is_preserve(),
+                    "uncompressed DNG writes 16-bit samples; bit-depth or linearization changes require lj92 or lossless jxl"
                 );
             }
         }
-        match self.quantization {
-            Quantization::Preserve => {}
-            Quantization::Auto { bits }
-            | Quantization::XLog { bits }
-            | Quantization::Linear { bits } => {
-                ensure!(
-                    [10, 12, 14, 16].contains(&bits),
-                    "DNG target bit depth must be 10, 12, 14, or 16, got {bits}"
-                );
-            }
+        if let Some(bits) = self.quantization.target_bits() {
+            ensure!(
+                [10, 12, 14, 16].contains(&bits),
+                "DNG target bit depth must be 10, 12, 14, or 16, got {bits}"
+            );
         }
         if let BaselineExposurePolicy::Set(ev) = self.baseline_exposure {
             ensure!(
@@ -278,6 +295,11 @@ pub fn estimate_host_bytes(
 #[derive(Clone, Debug, PartialEq)]
 enum ResolvedQuantization {
     Preserve,
+    /// Keep raw sample codes and any existing source `LinearizationTable`
+    /// verbatim, updating only the declared bit depth (`dst_bps >= src_bps`).
+    PreserveWithBps {
+        dst_bps: u8,
+    },
     /// Expand an existing source `LinearizationTable` into exact linear codes
     /// at `dst_bps` without re-quantizing.
     ExpandLinear {
@@ -301,7 +323,7 @@ impl SequenceEncoding {
     /// Resolve quantization from a decoded `RawImage` (dummy or full).
     pub fn resolve_from_image(rawimage: &RawImage, quantization: Quantization) -> Result<Self> {
         let has_src_lut = rawimage.linearization_table.is_some();
-        if quantization == Quantization::Preserve {
+        if quantization.is_preserve() {
             return Ok(Self {
                 src_bps: rawimage.bps,
                 src_ceiling: 0,
@@ -311,8 +333,27 @@ impl SequenceEncoding {
         }
         let (black_min, black_max, ceiling) = source_linear_bounds(rawimage)?;
         let plan = match quantization {
-            Quantization::Preserve => ResolvedQuantization::Preserve,
-            Quantization::Auto { bits } => {
+            Quantization::Source { bits: None } | Quantization::Log { bits: None } => {
+                ResolvedQuantization::Preserve
+            }
+            Quantization::Source { bits: Some(bits) } => {
+                let dst_max = (1u32 << bits) - 1;
+                let src_code_max = if let Some(ref table) = rawimage.linearization_table {
+                    table.len().saturating_sub(1) as u32
+                } else {
+                    u32::from(ceiling)
+                };
+                ensure!(
+                    src_code_max <= dst_max,
+                    "cannot preserve source linearization/codes (max {src_code_max}) in {bits}-bit (max {dst_max}); choose Log or Linear"
+                );
+                if usize::from(bits) == rawimage.bps {
+                    ResolvedQuantization::Preserve
+                } else {
+                    ResolvedQuantization::PreserveWithBps { dst_bps: bits }
+                }
+            }
+            Quantization::Log { bits: Some(bits) } => {
                 let dst_max = ((1u32 << bits) - 1) as u16;
                 if has_src_lut && ceiling <= dst_max {
                     ResolvedQuantization::ExpandLinear { dst_bps: bits }
@@ -326,15 +367,18 @@ impl SequenceEncoding {
                     }
                 }
             }
-            Quantization::XLog { bits } => {
-                match XLogPlan::build(black_min, black_max, ceiling, bits)? {
-                    Some(plan) => ResolvedQuantization::XLog(plan),
-                    None => bail!(
-                        "target {bits}-bit already holds [black={black_max}..={ceiling}] 1:1 without log compression"
-                    ),
+            Quantization::Linear { bits: None } => {
+                if !has_src_lut {
+                    ResolvedQuantization::Preserve
+                } else {
+                    let dst_bps = [10u8, 12, 14, 16]
+                        .into_iter()
+                        .find(|&b| u32::from(ceiling) < (1u32 << b))
+                        .unwrap_or(16);
+                    ResolvedQuantization::ExpandLinear { dst_bps }
                 }
             }
-            Quantization::Linear { bits } => {
+            Quantization::Linear { bits: Some(bits) } => {
                 ResolvedQuantization::Linear(LinearPlan::build(ceiling, bits)?)
             }
         };
@@ -349,7 +393,7 @@ impl SequenceEncoding {
     /// Resolve quantization from the first valid frame on disk using rawler's
     /// metadata-only (`dummy = true`) decode path (zero pixel decompression).
     pub fn resolve_from_file(path: &Path, quantization: Quantization) -> Result<Self> {
-        if quantization == Quantization::Preserve {
+        if quantization.is_preserve() {
             return Ok(Self {
                 src_bps: 0,
                 src_ceiling: 0,
@@ -374,7 +418,7 @@ impl SequenceEncoding {
         source: &crate::source::FrameSource,
         quantization: Quantization,
     ) -> Result<Self> {
-        if quantization == Quantization::Preserve {
+        if quantization.is_preserve() {
             return Ok(Self {
                 src_bps: 0,
                 src_ceiling: 0,
@@ -400,11 +444,18 @@ impl SequenceEncoding {
     }
 
     fn modifies_samples(&self) -> bool {
-        !matches!(self.plan, ResolvedQuantization::Preserve)
+        !matches!(
+            self.plan,
+            ResolvedQuantization::Preserve | ResolvedQuantization::PreserveWithBps { .. }
+        )
     }
 
     fn apply_to_image(&self, rawimage: &mut RawImage) -> Result<()> {
         if matches!(self.plan, ResolvedQuantization::Preserve) {
+            return Ok(());
+        }
+        if let ResolvedQuantization::PreserveWithBps { dst_bps } = self.plan {
+            rawimage.bps = usize::from(dst_bps);
             return Ok(());
         }
         let (bmin, bmax, ceiling) = source_linear_bounds(rawimage)?;
@@ -423,7 +474,7 @@ impl SequenceEncoding {
             self.src_ceiling
         );
         match &self.plan {
-            ResolvedQuantization::Preserve => Ok(()),
+            ResolvedQuantization::Preserve | ResolvedQuantization::PreserveWithBps { .. } => Ok(()),
             ResolvedQuantization::ExpandLinear { dst_bps } => {
                 if let (Some(table), RawImageData::Integer(samples)) =
                     (rawimage.linearization_table.take(), &mut rawimage.data)
@@ -785,9 +836,7 @@ pub fn write_dng_pending(
             .context("apply OpcodeList1 before quantization")?;
     }
 
-    if encoding.modifies_samples() {
-        encoding.apply_to_image(&mut input.rawimage)?;
-    }
+    encoding.apply_to_image(&mut input.rawimage)?;
     let quantize = t_quant.elapsed();
 
     // Re-validate stored sample bounds after quantization.
@@ -940,7 +989,7 @@ fn validate_representation(rawimage: &RawImage, options: &RecompressOptions) -> 
 
     if matches!(rawimage.data, RawImageData::Float(_)) {
         ensure!(
-            options.quantization == Quantization::Preserve,
+            options.quantization.is_preserve(),
             "integer bit-depth quantization does not support floating-point DNG sources"
         );
         ensure!(
