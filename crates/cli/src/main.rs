@@ -1,3 +1,5 @@
+mod recompress;
+
 use anyhow::{Context, Result, ensure};
 use clap::{
     CommandFactory, Parser,
@@ -1380,7 +1382,20 @@ fn solve(cli: &Cli) -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse_from(normalized_cli_args(std::env::args_os()));
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.get(1).is_some_and(|arg| arg == "recompress") {
+        let mut sub_args = Vec::with_capacity(raw_args.len().saturating_sub(1));
+        sub_args.push(std::ffi::OsString::from("vkraw recompress"));
+        sub_args.extend(raw_args.into_iter().skip(2));
+        return match recompress::run(sub_args) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    let cli = Cli::parse_from(normalized_cli_args(raw_args));
     if cli.paths.is_empty() {
         Cli::command().print_help().expect("write help");
         return std::process::ExitCode::SUCCESS;

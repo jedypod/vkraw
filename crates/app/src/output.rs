@@ -174,6 +174,7 @@ pub fn plan(
     }
     let sources: HashSet<_> = inputs.iter().map(|i| key(&i.source.path)).collect();
     let mut names = HashSet::new();
+    let mut dirs = HashSet::new();
     let mut entries: Vec<Planned> = Vec::new();
     let mut planned = HashMap::<PathBuf, usize>::new();
     for input in inputs {
@@ -204,13 +205,15 @@ pub fn plan(
             ),
         }
         ensure!(
-            !absolute.ancestors().skip(1).any(|a| names.contains(a))
-                && !names
-                    .iter()
-                    .any(|n| n != &absolute && n.starts_with(&absolute)),
+            !dirs.contains(&absolute) && !absolute.ancestors().skip(1).any(|a| names.contains(a)),
             "output file/directory collision: {}",
             output.display()
         );
+        for ancestor in absolute.ancestors().skip(1) {
+            if !dirs.insert(ancestor.to_path_buf()) {
+                break;
+            }
+        }
         let action = match fs::metadata(&output) {
             Ok(metadata) => {
                 ensure!(

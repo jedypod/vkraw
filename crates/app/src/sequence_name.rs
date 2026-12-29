@@ -20,7 +20,7 @@ use vkraw_core::{raw::Samples, source};
 
 pub const DEFAULT: &str = "{name}/{name}.%05d";
 /// Extensions a template may end in, which the format's replaces.
-const IGNORED_EXTENSIONS: [&str; 3] = [".exr", ".jpg", ".jpeg"];
+const IGNORED_EXTENSIONS: [&str; 4] = [".exr", ".jpg", ".jpeg", ".dng"];
 /// The output number of a clip's first frame unless a start frame is set.
 pub const CLIP_START: u64 = 1001;
 
@@ -244,6 +244,65 @@ pub fn apply(inputs: &mut [DiscoveredInput], naming: &Naming, groups: &[Group]) 
     for input in inputs.iter_mut() {
         input.relative_output.set_extension(naming.extension);
     }
+    apply_groups(inputs, naming, groups)
+}
+
+/// Name outputs for DNG recompression.
+///
+/// When `preserve_dng_names` is true, non-clip DNG inputs keep their exact
+/// original filename and `.dng`/`.DNG` case (preserving `SPP_metadata.xmp`
+/// references), non-DNG stills get `<stem>.dng`, and clip containers
+/// (MLV / ProRes RAW) are named using `naming`. When false, every sequence in
+/// `groups` is renamed using `naming`.
+pub fn apply_dng(
+    inputs: &mut [DiscoveredInput],
+    naming: &Naming,
+    groups: &[Group],
+    preserve_dng_names: bool,
+) -> Result<()> {
+    if !preserve_dng_names {
+        return apply(inputs, naming, groups);
+    }
+    for input in inputs.iter_mut() {
+        if input.source.index.is_some() {
+            input.relative_output.set_extension(naming.extension);
+            continue;
+        }
+        let orig_name = input
+            .source
+            .path
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| input.relative_output.clone());
+        let is_dng = input
+            .source
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dng"));
+        let file_name = if is_dng {
+            orig_name
+        } else {
+            orig_name.with_extension(naming.extension)
+        };
+        input.relative_output = match input.relative_output.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(file_name),
+            _ => file_name,
+        };
+    }
+    let clip_groups: Vec<Group> = groups
+        .iter()
+        .filter(|g| g.key.clip)
+        .map(|g| Group {
+            key: g.key,
+            first: g.first,
+            members: g.members.clone(),
+        })
+        .collect();
+    apply_groups(inputs, naming, &clip_groups)
+}
+
+fn apply_groups(inputs: &mut [DiscoveredInput], naming: &Naming, groups: &[Group]) -> Result<()> {
     for group in groups {
         let name = sequence_name(group.key);
         for &(id, number) in &group.members {

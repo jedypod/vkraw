@@ -209,7 +209,7 @@ struct Budget {
     /// the cache, then the state.
     cache: Mutex<preview_cache::Cache>,
 }
-struct Lease {
+pub(crate) struct Lease {
     budget: Arc<Budget>,
     share: Share,
     exclusive: bool,
@@ -843,6 +843,20 @@ impl SharedResources {
     /// The shared compute pool.
     pub fn pool(&self) -> Arc<rayon::ThreadPool> {
         self.pool.lock().unwrap().1.clone()
+    }
+    /// Current maximum in-flight frames limit.
+    pub(crate) fn max_inflight(&self) -> usize {
+        self.budget.limits().inflight
+    }
+    /// Reserve host memory for a batch frame (used by DNG recompression).
+    pub(crate) fn acquire_batch_host(
+        &self,
+        bytes: usize,
+        exclusive: bool,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Lease> {
+        self.budget
+            .acquire_for(bytes, 0, exclusive, || {}, cancel, Priority::Batch)
     }
     /// The fixed limit, or the automatic ceiling measured now.
     pub fn memory_limit(&self) -> usize {

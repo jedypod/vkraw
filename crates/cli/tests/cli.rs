@@ -1250,6 +1250,99 @@ fn sequence_lateral_ca_shares_a_solve_unless_sequences_are_off() {
     assert_ne!(alone[0], alone[1]);
     assert_ne!(alone[0], alone[2]);
 }
+
+#[test]
+fn recompress_subcommand_writes_dngs_with_baseline_exposure_and_sidecars() {
+    let d = tempfile::tempdir().unwrap();
+    let shoot = d.path().join("A001");
+    fs::create_dir(&shoot).unwrap();
+    for n in 1..=2 {
+        fs::write(
+            shoot.join(format!("A001_{n:04}.DNG")),
+            dng::fixture_with_size(256, 256),
+        )
+        .unwrap();
+    }
+    fs::write(shoot.join("A001.wav"), b"RIFF0000WAVE").unwrap();
+    fs::write(shoot.join("SPP_metadata.xmp"), b"<xmp/>").unwrap();
+    fs::write(shoot.join(".DS_Store"), b"ignored").unwrap();
+
+    let out = d.path().join("recompressed");
+    let result = run_ok(&[
+        "recompress",
+        arg(&shoot),
+        "-o",
+        arg(&out),
+        "-c",
+        "lj92",
+        "-b",
+        "10",
+        "--baseline-exposure",
+        "-1.25",
+        "-p",
+        "2",
+    ]);
+    let log = stderr(&result);
+    assert!(log.contains("2 ok"), "{log}");
+    assert!(log.contains("sidecars: 2 copied"), "{log}");
+
+    // Original DNG filenames (including uppercase .DNG) and recognized sidecars are preserved.
+    let out1 = out.join("A001/A001_0001.DNG");
+    let out2 = out.join("A001/A001_0002.DNG");
+    assert!(out1.is_file(), "{log}");
+    assert!(out2.is_file(), "{log}");
+    assert!(out.join("A001/A001.wav").is_file());
+    assert!(out.join("A001/SPP_metadata.xmp").is_file());
+    assert!(!out.join("A001/.DS_Store").exists());
+
+    // Output DNGs decode cleanly and carry the updated BaselineExposure.
+    let decoded = vkraw_core::raw::load(&out1).unwrap();
+    assert_eq!(
+        (decoded.mosaic.size().width, decoded.mosaic.size().height),
+        (256, 256)
+    );
+    assert!(
+        (decoded.metadata.exposure_ev.unwrap() - (-1.25)).abs() < 1e-4,
+        "{:?}",
+        decoded.metadata.exposure_ev
+    );
+
+    // Recompressing an MLV clip writes numbered .dng frames.
+    let clip_dir = d.path().join("clips");
+    fs::create_dir(&clip_dir).unwrap();
+    mlv::write_clip(&clip_dir.join("M001.MLV"), 2);
+    let mlv_out = d.path().join("mlv_dngs");
+    let mlv_res = run_ok(&[
+        "recompress",
+        arg(&clip_dir),
+        "-o",
+        arg(&mlv_out),
+        "-c",
+        "lj92",
+        "-b",
+        "12",
+    ]);
+    assert!(
+        mlv_out.join("clips/M001/M001.01001.dng").is_file(),
+        "{}",
+        stderr(&mlv_res)
+    );
+    assert!(
+        mlv_out.join("clips/M001/M001.01002.dng").is_file(),
+        "{}",
+        stderr(&mlv_res)
+    );
+
+    // `-- recompress` is not intercepted as the subcommand; it passes to develop.
+    let escaped = run(&["--", "recompress"]);
+    assert!(!escaped.status.success());
+    let escaped_err = stderr(&escaped);
+    assert!(
+        !escaped_err.contains("vkraw recompress"),
+        "expected develop error, got: {escaped_err}"
+    );
+}
+
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {

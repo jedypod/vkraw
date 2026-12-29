@@ -20,8 +20,12 @@ use rawler::{
 };
 use std::{
     io::BufWriter,
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -984,4 +988,164 @@ fn validate_post_quantize(rawimage: &RawImage, compression: Compression) -> Resu
         }
     }
     Ok(())
+}
+
+/// One frame in a DNG recompression batch.
+#[derive(Clone, Debug)]
+pub struct BatchJob {
+    pub source: crate::source::FrameSource,
+    pub output: PathBuf,
+    pub options: RecompressOptions,
+    pub sequence: Option<Arc<SequenceEncoding>>,
+}
+
+/// Result of one frame in [`run_batch`].
+#[derive(Clone, Debug)]
+pub enum BatchOutcome {
+    Succeeded(DngReport),
+    Failed(String),
+    Cancelled,
+}
+
+/// Totals of a [`run_batch`] run.
+#[derive(Clone, Debug, Default)]
+pub struct BatchSummary {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub elapsed: Duration,
+}
+
+/// Execute `jobs` across bounded OS worker threads sharing `shared`'s host
+/// memory budget and Rayon compute pool. Rayon threads are never blocked on
+/// memory admission while nested tile encoders run.
+pub fn run_batch(
+    jobs: &[BatchJob],
+    shared: &crate::scheduling::SharedResources,
+    cancel: &Arc<AtomicBool>,
+    mut on_frame: impl FnMut(usize, &BatchOutcome),
+) -> BatchSummary {
+    let start = Instant::now();
+    let mut summary = BatchSummary::default();
+    if jobs.is_empty() {
+        return summary;
+    }
+
+    let workers = shared.max_inflight().min(jobs.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let pool = shared.pool();
+
+    let (tx, rx) = mpsc::channel::<(usize, BatchOutcome)>();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            let pool = Arc::clone(&pool);
+            scope.spawn(move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    let job = &jobs[idx];
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send((idx, BatchOutcome::Cancelled));
+                        continue;
+                    }
+                    let outcome = run_one_job(job, shared, &pool, cancel);
+                    let _ = tx.send((idx, outcome));
+                }
+            });
+        }
+        drop(tx);
+
+        for (idx, outcome) in rx {
+            match &outcome {
+                BatchOutcome::Succeeded(r) => {
+                    summary.succeeded += 1;
+                    summary.input_bytes += r.input_bytes;
+                    summary.output_bytes += r.output_bytes;
+                }
+                BatchOutcome::Failed(_) => summary.failed += 1,
+                BatchOutcome::Cancelled => summary.cancelled += 1,
+            }
+            on_frame(idx, &outcome);
+        }
+    });
+
+    summary.elapsed = start.elapsed();
+    summary
+}
+
+fn run_one_job(
+    job: &BatchJob,
+    shared: &crate::scheduling::SharedResources,
+    pool: &rayon::ThreadPool,
+    cancel: &Arc<AtomicBool>,
+) -> BatchOutcome {
+    let (bytes, exclusive) = match crate::source::probe(&job.source, crate::raw::Samples::Mosaic) {
+        Ok(Some(probed)) => {
+            let cpp = match probed.layout {
+                crate::raw::Layout::Mosaic => 1,
+                crate::raw::Layout::Rgb => 3,
+            };
+            (
+                estimate_host_bytes(
+                    probed.size.width,
+                    probed.size.height,
+                    cpp,
+                    job.options.compression,
+                ),
+                false,
+            )
+        }
+        _ => (0, true),
+    };
+
+    let _lease = match shared.acquire_batch_host(bytes, exclusive, cancel) {
+        Ok(lease) => lease,
+        Err(e) => {
+            if cancel.load(Ordering::Relaxed) {
+                return BatchOutcome::Cancelled;
+            }
+            return BatchOutcome::Failed(format!("{e:#}"));
+        }
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        return BatchOutcome::Cancelled;
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.install(|| {
+            recompress_source(
+                &job.source,
+                &job.output,
+                &job.options,
+                job.sequence.as_deref(),
+                cancel,
+            )
+        })
+    }));
+
+    match result {
+        Ok(Ok(report)) => BatchOutcome::Succeeded(report),
+        Ok(Err(e)) => {
+            if cancel.load(Ordering::Relaxed) {
+                BatchOutcome::Cancelled
+            } else {
+                BatchOutcome::Failed(format!("{e:#}"))
+            }
+        }
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("internal panic");
+            BatchOutcome::Failed(format!("panic while recompressing: {msg}"))
+        }
+    }
 }

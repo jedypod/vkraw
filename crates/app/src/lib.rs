@@ -24,6 +24,7 @@ pub mod scrub;
 pub mod sequence;
 pub mod sequence_name;
 pub mod settings;
+pub mod sidecars;
 pub mod stages;
 pub mod units;
 pub mod view;
