@@ -452,16 +452,19 @@ fn prores_raw_clip_transcodes_to_dng_matching_direct_decode() {
         direct.metadata.exposure_ev.map(|v| (v * 100.0).round()),
         "baseline exposure"
     );
-    if let (Some(a), Some(b)) = (
-        direct.metadata.as_shot_gains,
-        via_dng.metadata.as_shot_gains,
-    ) {
-        for c in 0..3 {
-            assert!(
-                (a[c] - b[c]).abs() < 1e-3,
-                "WB gain[{c}] mismatch: direct={a:?} via_dng={b:?}"
-            );
-        }
+    let a = direct
+        .metadata
+        .as_shot_gains
+        .expect("direct ProRes RAW decode must provide as_shot_gains");
+    let b = via_dng
+        .metadata
+        .as_shot_gains
+        .expect("transcoded DNG must provide as_shot_gains");
+    for c in 0..3 {
+        assert!(
+            (a[c] - b[c]).abs() < 1e-3,
+            "WB gain[{c}] mismatch: direct={a:?} via_dng={b:?}"
+        );
     }
     let direct_cm = direct.metadata.tags.get(&50721).unwrap();
     let dng_cm = via_dng.metadata.tags.get(&50721).unwrap();
@@ -722,5 +725,189 @@ fn float_dng_rejected_for_lossless_jxl_and_cr3_unique_id_stripped_on_quantize() 
     assert!(
         root.get_entry(DngTag::RawDataUniqueID).is_none(),
         "RawMetadata::unique_image_id must be stripped when samples are quantized"
+    );
+}
+
+#[test]
+fn jxl_lossy_shaper_respects_baseline_exposure_override_and_preserves_shadows() {
+    if vkraw_core::dng::jxl_available().is_err() {
+        eprintln!("skipping lossy JXL override test: libjxl not available");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (w, h) = (128usize, 128usize);
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            if y < h / 2 {
+                // Smooth shadow ramp from -5 EV (1035 DN) to -2 EV (1110 DN) at +3 EV.
+                let t = x as f64 / (w - 1) as f64;
+                pixels.push((1035.0 + t * 75.0).round() as u16);
+            } else {
+                // Zero-mean uniform read noise centered at B=1024 (±8 DN).
+                let hash = ((x as u32).wrapping_mul(374761393)
+                    ^ (y as u32).wrapping_mul(668265263))
+                .wrapping_mul(1274126177);
+                let u = ((hash >> 24) as i32) - 128;
+                let delta = (u * 8) / 128;
+                pixels.push((1024 + delta) as u16);
+            }
+        }
+    }
+
+    let write_fixture = |name: &str, ev: i32| -> std::path::PathBuf {
+        let p = dir.path().join(name);
+        let mut cam = Camera::new();
+        cam.cfa = CFA::new("RGGB");
+        let mut raw = RawImage::new(
+            cam.clone(),
+            PixU16::new_with(pixels.clone(), w, h),
+            1,
+            [1.0, 1.0, 1.0, f32::NAN],
+            RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+            Some(BlackLevel::new(&[1024u32], 1, 1, 1)),
+            Some(WhiteLevel::new(vec![16383])),
+            false,
+        );
+        raw.bps = 14;
+        raw.baseline_exposure = Some(SRational::new(ev, 1));
+        let mut f = std::fs::File::create(&p).unwrap();
+        let mut writer =
+            DngWriter::new_with_version(&mut f, DNG_VERSION_V1_4, DNG_VERSION_V1_4).unwrap();
+        let mut sub = writer.subframe_on_root(0);
+        sub.raw_image(
+            &raw,
+            CropMode::None,
+            DngCompression::Uncompressed,
+            DngPhotometricConversion::Original,
+            &CompressionParams::default(),
+        )
+        .unwrap();
+        sub.finalize().unwrap();
+        writer.load_base_tags(&raw).unwrap();
+        writer.close().unwrap();
+        p
+    };
+
+    let src_0 = write_fixture("src_0ev.DNG", 0);
+    let src_3 = write_fixture("src_3ev.DNG", 3);
+    let out_0 = dir.path().join("out_0ev.DNG");
+    let out_override = dir.path().join("out_override_3ev.DNG");
+    let out_3 = dir.path().join("out_preserved_3ev.DNG");
+    let cancel = AtomicBool::new(false);
+
+    let base_opts = RecompressOptions {
+        compression: Compression::JxlLossy {
+            distance: 0.5,
+            effort: 3,
+            decode_speed: 4,
+        },
+        quantization: Quantization::Source { bits: None },
+        ..Default::default()
+    };
+
+    recompress_file(
+        &src_0,
+        &out_0,
+        &RecompressOptions {
+            baseline_exposure: BaselineExposurePolicy::Preserve,
+            ..base_opts.clone()
+        },
+        None,
+        &cancel,
+    )
+    .unwrap();
+    recompress_file(
+        &src_0,
+        &out_override,
+        &RecompressOptions {
+            baseline_exposure: BaselineExposurePolicy::Set(3.0),
+            ..base_opts.clone()
+        },
+        None,
+        &cancel,
+    )
+    .unwrap();
+    recompress_file(
+        &src_3,
+        &out_3,
+        &RecompressOptions {
+            baseline_exposure: BaselineExposurePolicy::Preserve,
+            ..base_opts
+        },
+        None,
+        &cancel,
+    )
+    .unwrap();
+
+    let decode_raw = |p: &std::path::Path| {
+        let src = RawSource::new(p).unwrap();
+        let dec = rawler::get_decoder(&src).unwrap();
+        dec.raw_image(&src, &RawDecodeParams::default(), false)
+            .unwrap()
+    };
+    let dec_0 = decode_raw(&out_0);
+    let dec_ov = decode_raw(&out_override);
+    let dec_3 = decode_raw(&out_3);
+
+    let t0 = dec_0.linearization_table.as_ref().expect("t0");
+    let tov = dec_ov.linearization_table.as_ref().expect("tov");
+    let t3 = dec_3.linearization_table.as_ref().expect("t3");
+    assert_eq!(
+        tov, t3,
+        "BaselineExposure::Set(3.0) must produce the same shaper LUT as preserved +3 EV"
+    );
+    assert_ne!(
+        tov, t0,
+        "BaselineExposure::Set(3.0) must differ from 0 EV shaper LUT"
+    );
+
+    let ov_ev = dec_ov
+        .baseline_exposure
+        .expect("override BaselineExposure tag")
+        .as_f32();
+    assert!(
+        (ov_ev - 3.0).abs() < 1e-3,
+        "unexpected override BaselineExposure: {ov_ev}"
+    );
+
+    // Verify shadow RMSE (< 0.06 EV) and two-sided dark-patch bias (< 1.0 DN)
+    // via exact LinearizationTable lookup on the override output.
+    let RawImageData::Integer(ref dec_px) = dec_ov.data else {
+        panic!("expected integer data");
+    };
+    let dec_w = dec_ov.width;
+    let mut sq_ev = 0.0_f64;
+    let mut n_shadow = 0usize;
+    for y in 4..(h / 2 - 4) {
+        for x in 4..(w - 4) {
+            let orig_dn = f64::from(pixels[y * w + x]) - 1024.0;
+            let dec_dn = (f64::from(tov[dec_px[y * dec_w + x] as usize]) - 1024.0).max(0.5);
+            let err = (dec_dn / orig_dn).log2();
+            sq_ev += err * err;
+            n_shadow += 1;
+        }
+    }
+    let shadow_rmse = (sq_ev / n_shadow as f64).sqrt();
+    assert!(
+        shadow_rmse < 0.06,
+        "shadow RMSE too high: {shadow_rmse:.4} EV"
+    );
+
+    let mut sum_diff = 0.0_f64;
+    let mut n_dark = 0usize;
+    for y in (h / 2 + 4)..(h - 4) {
+        for x in 4..(w - 4) {
+            let orig_dn = f64::from(pixels[y * w + x]);
+            let dec_dn = f64::from(tov[dec_px[y * dec_w + x] as usize]);
+            sum_diff += dec_dn - orig_dn;
+            n_dark += 1;
+        }
+    }
+    let signed_bias = sum_diff / n_dark as f64;
+    assert!(
+        signed_bias.abs() < 1.0,
+        "dark bias too high: {signed_bias:+.4} DN"
     );
 }
