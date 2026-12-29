@@ -270,6 +270,23 @@ fn reduced_decodes_come_straight_from_the_bitstream() {
                 assert_eq!(decoded.rgb.get(x, y), want);
             }
         }
+        let developed = vkraw_core::develop::develop_rgb(
+            decoded,
+            &vkraw_core::develop::DevelopOptions {
+                samples,
+                ..Default::default()
+            },
+            &CpuBackend,
+        )
+        .unwrap();
+        assert!(
+            !developed
+                .warnings
+                .iter()
+                .any(|w| w.contains("stored demosaiced")),
+            "downscaled ProRes RAW must not claim to be stored demosaiced: {:?}",
+            developed.warnings
+        );
     }
 }
 

@@ -2132,10 +2132,12 @@ fn rgb_color(
             }
         }
         None => {
-            warnings.push(format!(
-                "source is stored demosaiced; {} demosaic is not applied",
-                options.algorithm.label()
-            ));
+            if !metadata.exif.contains_key("decoder-downscale") {
+                warnings.push(format!(
+                    "source is stored demosaiced; {} demosaic is not applied",
+                    options.algorithm.label()
+                ));
+            }
             let color = camera::compile_with_camera(
                 metadata,
                 &options.white_balance,
@@ -2309,8 +2311,13 @@ fn rgb_highlights(
             .push("highlights", solves.route(), start.elapsed());
     }
     let Some(entries) = applied else {
+        let reason = if frame.metadata.exif.contains_key("decoder-downscale") {
+            "decoder downscale returns RGB"
+        } else {
+            "source is stored demosaiced"
+        };
         warnings.push(format!(
-            "source is stored demosaiced; highlight reconstruction ({}) is disabled",
+            "{reason}; highlight reconstruction ({}) is disabled",
             method.name()
         ));
         return Ok(("bypass".into(), Vec::new()));
