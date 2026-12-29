@@ -388,7 +388,44 @@ fn execute(cli: RecompressCli) -> Result<()> {
     }
 
     // Plan sidecar copies alongside frame outputs (rejecting any collision up front).
+    // Determine actual on-disk sequence completeness so passing a partial subset
+    // of numbered files (e.g. `clip_0001.dng clip_0002.dng` out of 50) does not
+    // copy unrelated directory-wide sidecars.
     let seq_count = sequences.len();
+    let mut on_disk_seq_totals: Vec<usize> = sequences.iter().map(|s| s.members.len()).collect();
+    if cli.copy_sidecars {
+        let mut dir_cache: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+        for (seq_idx, seq) in sequences.iter().enumerate() {
+            if seq.key.clip {
+                continue;
+            }
+            let Some(first_id) = seq.members.first().map(|m| m.id) else {
+                continue;
+            };
+            let Some(src_dir) = inputs[first_id].source.path.parent() else {
+                continue;
+            };
+            let siblings = dir_cache.entry(src_dir.to_path_buf()).or_insert_with(|| {
+                std::fs::read_dir(src_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && discovery::supported(p))
+                    .collect()
+            });
+            let detected = sequence::detect(
+                siblings
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| (idx, p.as_path(), None)),
+            );
+            if let Some(full) = detected.iter().find(|s| s.key == seq.key) {
+                on_disk_seq_totals[seq_idx] = full.members.len().max(seq.members.len());
+            }
+        }
+    }
     let planned_sidecars = if cli.copy_sidecars {
         let items: Vec<ScopeItem<'_>> = inputs
             .iter()
@@ -397,7 +434,7 @@ fn execute(cli: RecompressCli) -> Result<()> {
             .map(|(i, (input, entry))| {
                 let seq_idx = seq_of.get(&i).copied();
                 let (is_clip, total) = seq_idx.map_or((false, 0), |s| {
-                    (sequences[s].key.clip, sequences[s].members.len())
+                    (sequences[s].key.clip, on_disk_seq_totals[s])
                 });
                 ScopeItem {
                     source_path: &input.source.path,

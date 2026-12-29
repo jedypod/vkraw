@@ -1781,6 +1781,7 @@ fn run_dng(
 ) {
     struct RunningGuard {
         running: Arc<AtomicBool>,
+        started: bool,
         finished: bool,
         inner: Option<(mpsc::Sender<Event>, Repaint, u64)>,
     }
@@ -1790,10 +1791,18 @@ fn run_dng(
             if !self.finished
                 && let Some((tx, repaint, run)) = self.inner.take()
             {
-                let _ = tx.send(Event::Export(ExportEvent::Rejected {
-                    run,
-                    message: "internal panic during DNG export".into(),
-                }));
+                let event = if self.started {
+                    ExportEvent::Finished {
+                        run,
+                        summary: RunSummary::default(),
+                    }
+                } else {
+                    ExportEvent::Rejected {
+                        run,
+                        message: "internal panic during DNG export".into(),
+                    }
+                };
+                let _ = tx.send(Event::Export(event));
                 repaint();
             }
         }
@@ -1806,6 +1815,7 @@ fn run_dng(
     let run = spec.id;
     let mut guard = RunningGuard {
         running: Arc::clone(&running),
+        started: false,
         finished: false,
         inner: Some((inner.events.clone(), Arc::clone(&inner.repaint), run)),
     };
@@ -1897,6 +1907,7 @@ fn run_dng(
         return reject(&mut guard, format!("{e:#}"));
     }
 
+    guard.started = true;
     inner.emit(Event::Export(ExportEvent::Started {
         run,
         writes: writes.clone(),

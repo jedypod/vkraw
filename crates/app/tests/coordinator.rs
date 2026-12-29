@@ -753,7 +753,12 @@ fn dng_export_preserves_names_copies_sidecars_and_writes_clip_baseline_exposure(
     use vkraw_app::settings::{DngBitDepth, DngCodec};
 
     let d = tempfile::tempdir().unwrap();
-    let (queue, ids) = shoot(d.path(), &["A001_0001.DNG", "A001_0002.DNG"]);
+    // Give frame 1 and frame 2 slightly different black levels (256 vs 258,
+    // within the +4 DN sequence drift headroom) so frame 2 succeeds under
+    // frame 1's LUT while an independent LUT resolved from frame 2 differs.
+    let (queue, ids) = shoot_with(d.path(), &["A001_0001.DNG", "A001_0002.DNG"], |i| {
+        dng::fixture_with_black(24, 16, if i == 0 { 256 } else { 258 })
+    });
     let src_dir = queue.frame(ids[0]).unwrap().source.path.parent().unwrap();
     std::fs::write(src_dir.join("A001.wav"), b"RIFF0000WAVE").unwrap();
     std::fs::write(src_dir.join("SPP_metadata.xmp"), b"<xmp/>").unwrap();
@@ -862,6 +867,51 @@ fn dng_export_preserves_names_copies_sidecars_and_writes_clip_baseline_exposure(
         .unwrap();
     // Partial selection must NOT copy unrelated directory sidecars (e.g. A001.wav / SPP_metadata.xmp).
     assert!(!files(&partial_out).iter().any(|p| p.ends_with("A001.wav")));
+    // Verify independently resolved LUTs for frame 1 and frame 2 actually differ,
+    // then confirm the partial run of frame 2 exported the exact same
+    // LinearizationTable as the full sequence run (anchored to frame 1).
+    let quant = vkraw_core::dng::Quantization::Log { bits: Some(10) };
+    let enc_f1 = vkraw_core::dng::SequenceEncoding::resolve_from_file(
+        &queue.frame(ids[0]).unwrap().source.path,
+        quant,
+    )
+    .unwrap();
+    let enc_f2 = vkraw_core::dng::SequenceEncoding::resolve_from_file(
+        &queue.frame(ids[1]).unwrap().source.path,
+        quant,
+    )
+    .unwrap();
+    assert_ne!(
+        enc_f1.solved_toe(),
+        enc_f2.solved_toe(),
+        "test fixture requires distinct per-frame LUTs to detect anchor substitution"
+    );
+    let full_lut = vkraw_core::source::decode_dng_input(
+        &vkraw_core::source::FrameSource::still(&full_f2),
+        false,
+        false,
+        false,
+    )
+    .unwrap()
+    .0
+    .rawimage
+    .linearization_table
+    .expect("full export LinearizationTable");
+    let part_lut = vkraw_core::source::decode_dng_input(
+        &vkraw_core::source::FrameSource::still(&part_f2),
+        false,
+        false,
+        false,
+    )
+    .unwrap()
+    .0
+    .rawimage
+    .linearization_table
+    .expect("partial export LinearizationTable");
+    assert_eq!(
+        full_lut, part_lut,
+        "partial selection must reuse sequence anchor LUT"
+    );
     assert_eq!(
         vkraw_core::raw::load(&full_f2).unwrap().mosaic.samples(),
         vkraw_core::raw::load(&part_f2).unwrap().mosaic.samples()

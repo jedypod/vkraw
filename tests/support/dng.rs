@@ -58,6 +58,25 @@ pub fn fixture_with_magnification(width: u32, height: u32, red: f64, blue: f64) 
     }
     file
 }
+/// [`fixture_with_size`] with a uniform `BlackLevel` across all 4 Bayer phases.
+#[allow(dead_code)]
+pub fn fixture_with_black(width: u32, height: u32, black: i32) -> Vec<u8> {
+    build(
+        width,
+        height,
+        [0, 0],
+        [width - 1, height - 1],
+        6,
+        &[0, 1, 1, 2],
+        false,
+        vec![(
+            50714,
+            5,
+            4,
+            rationals(&[(black, 1), (black, 1), (black, 1), (black, 1)]),
+        )],
+    )
+}
 /// [`fixture_with_crop`] recording EXIF `orientation` (1–8) instead of 6.
 pub fn fixture_with_orientation(
     width: u32,
@@ -227,7 +246,10 @@ fn build(
             }
         }
     }
-    tags.extend(extra);
+    for ext in extra {
+        tags.retain(|t| t.0 != ext.0);
+        tags.push(ext);
+    }
     tags.sort_by_key(|t| t.0);
     let count = tags.len();
     let mut file = vec![0u8; 8 + 2 + 12 * count + 4];

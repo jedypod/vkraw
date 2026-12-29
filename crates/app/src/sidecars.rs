@@ -23,10 +23,11 @@ pub struct PlannedSidecar {
     pub source: PathBuf,
     pub output: PathBuf,
     pub action: Action,
-    /// Owning group key (sequence index or standalone frame key); the sidecar
-    /// is published only if at least one frame in this group succeeded or was
-    /// intentionally skipped as existing.
-    pub group: usize,
+    /// Owning group keys (sequence indices or standalone frame keys); the sidecar
+    /// is published if at least one owning group succeeded or was intentionally
+    /// skipped as existing. Explicit frame-specific ownership takes precedence
+    /// over directory-wide sequence discovery.
+    pub groups: Vec<usize>,
 }
 
 /// Scope of sidecars to collect for a batch unit.
@@ -144,10 +145,21 @@ pub fn plan(
         .iter()
         .map(|p| (canonical_key(p), p.clone()))
         .collect();
-    let mut seen_pair = HashSet::new();
-    let mut planned = Vec::new();
+    // Process explicit frame-specific scopes before directory-wide sequence
+    // scopes so a standalone frame's sidecar (e.g. `lone.xmp`) is owned solely
+    // by that frame rather than claimed by a complete sequence sharing the
+    // same source and destination directories.
+    let mut ordered: Vec<&SidecarScope> = scopes
+        .iter()
+        .filter(|s| s.only_matching_files.is_some())
+        .collect();
+    ordered.extend(scopes.iter().filter(|s| s.only_matching_files.is_none()));
 
-    for scope in scopes {
+    let mut pair_index: HashMap<(PathBuf, PathBuf), (usize, bool)> = HashMap::new();
+    let mut planned: Vec<PlannedSidecar> = Vec::new();
+
+    for scope in ordered {
+        let is_explicit = scope.only_matching_files.is_some();
         if canonical_key(&scope.src_dir) == canonical_key(&scope.dst_dir) {
             continue;
         }
@@ -186,7 +198,15 @@ pub fn plan(
             if src_key == dst_key {
                 continue;
             }
-            if !seen_pair.insert((src_key.clone(), dst_key.clone())) {
+            let pair = (src_key.clone(), dst_key.clone());
+            if let Some(&(idx, claimed_explicit)) = pair_index.get(&pair) {
+                // Explicit frame-specific ownership takes precedence over
+                // directory-wide discovery; otherwise accumulate all sharing
+                // owners so any succeeding owner still publishes the sidecar.
+                if (is_explicit || !claimed_explicit) && !planned[idx].groups.contains(&scope.group)
+                {
+                    planned[idx].groups.push(scope.group);
+                }
                 continue;
             }
             if let Some(prev) = taken.insert(dst_key, src.clone()) {
@@ -217,11 +237,13 @@ pub fn plan(
                     return Err(e).with_context(|| format!("inspect sidecar {}", dst.display()));
                 }
             };
+            let idx = planned.len();
+            pair_index.insert(pair, (idx, is_explicit));
             planned.push(PlannedSidecar {
                 source: src,
                 output: dst,
                 action,
-                group: scope.group,
+                groups: vec![scope.group],
             });
         }
     }
@@ -250,7 +272,7 @@ pub fn execute(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if !succeeded_groups.contains(&item.group) {
+        if !item.groups.iter().any(|g| succeeded_groups.contains(g)) {
             continue;
         }
         if item.action == Action::Skip {
@@ -539,5 +561,81 @@ mod tests {
         assert!(out_b.join("note.txt").is_file());
         assert!(out_clip.join("M001.WAV").is_file());
         assert!(!out_clip.join("note.txt").exists());
+    }
+
+    #[test]
+    fn shared_dir_accumulates_owners_and_gives_frame_sidecars_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+
+        fs::write(src.join("shared.wav"), b"AUDIO").unwrap();
+        fs::write(src.join("lone.xmp"), b"NEW-XMP").unwrap();
+        fs::write(dst.join("lone.xmp"), b"OLD-XMP").unwrap();
+
+        let a1 = src.join("a_0001.DNG");
+        let a2 = src.join("a_0002.DNG");
+        let b1 = src.join("b_0001.DNG");
+        let b2 = src.join("b_0002.DNG");
+        let lone = src.join("lone.DNG");
+
+        let oa1 = dst.join("a_0001.DNG");
+        let oa2 = dst.join("a_0002.DNG");
+        let ob1 = dst.join("b_0001.DNG");
+        let ob2 = dst.join("b_0002.DNG");
+        let olone = dst.join("lone.DNG");
+
+        let items = [
+            ScopeItem {
+                source_path: &a1,
+                output_path: &oa1,
+                sequence: Some(0),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &a2,
+                output_path: &oa2,
+                sequence: Some(0),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &b1,
+                output_path: &ob1,
+                sequence: Some(1),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &b2,
+                output_path: &ob2,
+                sequence: Some(1),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &lone,
+                output_path: &olone,
+                sequence: None,
+                is_clip: false,
+                sequence_total_members: 0,
+            },
+        ];
+        let scopes = build_scopes(&items, 2);
+        let planned = plan(&scopes, &[], true).unwrap();
+
+        // Sequence 0 fails, sequence 1 succeeds, standalone frame `lone` fails.
+        // Shared `shared.wav` must still be copied (owned by both seq 0 and seq 1),
+        // while `lone.xmp` must NOT be overwritten because `lone` owns it exclusively.
+        let mut ok = HashSet::new();
+        ok.insert(1);
+        let cancel = AtomicBool::new(false);
+        let summary = execute(&planned, &ok, true, &cancel);
+        assert!(summary.errors.is_empty());
+        assert_eq!(fs::read(dst.join("shared.wav")).unwrap(), b"AUDIO");
+        assert_eq!(fs::read(dst.join("lone.xmp")).unwrap(), b"OLD-XMP");
     }
 }

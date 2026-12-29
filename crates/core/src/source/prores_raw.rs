@@ -648,12 +648,24 @@ impl Clip for ProResRaw {
         rawimage.camera_profiles.push(profile);
 
         let captured_str = self.track.creation_time.map(timestamp);
-        let capture_time = captured_str.as_deref().and_then(super::local_time);
+        const MAC_TO_UNIX_EPOCH: u64 = 2_082_844_800;
+        let capture_time = self.track.creation_time.and_then(|secs| {
+            if secs >= MAC_TO_UNIX_EPOCH {
+                std::time::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(secs - MAC_TO_UNIX_EPOCH))
+            } else {
+                std::time::UNIX_EPOCH
+                    .checked_sub(std::time::Duration::from_secs(MAC_TO_UNIX_EPOCH - secs))
+            }
+        });
+        let utc_offset = captured_str.as_ref().map(|_| "+00:00".to_owned());
         let metadata = RawMetadata {
             exif: Exif {
                 orientation: Some(orient_u16),
                 date_time_original: captured_str.clone(),
                 create_date: captured_str,
+                offset_time_original: utc_offset.clone(),
+                offset_time_digitized: utc_offset,
                 ..Default::default()
             },
             make: vendor,

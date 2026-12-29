@@ -477,7 +477,8 @@ impl SequenceEncoding {
     }
 
     /// Resolve quantization from `source` under [`crate::scheduling::SharedResources`]
-    /// admission and cooperative cancellation.
+    /// admission, shared Rayon pool execution, unknown-size reconciliation,
+    /// panic containment, and cooperative cancellation.
     pub fn resolve_from_source_admitted(
         source: &crate::source::FrameSource,
         quantization: Quantization,
@@ -496,12 +497,28 @@ impl SequenceEncoding {
                 plan: ResolvedQuantization::Preserve,
             });
         }
-        let (bytes, exclusive) = probe_admission_bytes(source, Compression::Uncompressed);
-        let _lease = shared.acquire_batch_host(bytes, exclusive, cancel)?;
-        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        let resolved = Self::resolve_from_source(source, quantization)?;
-        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        Ok(resolved)
+        let (_lease, dng_input, _previews, _input_bytes, _decode) = decode_dng_admitted(
+            source,
+            Compression::Uncompressed,
+            false,
+            false,
+            false,
+            shared,
+            &shared.pool(),
+            cancel,
+        )?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Self::resolve_from_image(&dng_input.rawimage, quantization)
+        }));
+        match result {
+            Ok(res) => {
+                ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+                res
+            }
+            Err(payload) => {
+                anyhow::bail!("panic during anchor resolution: {}", panic_message(payload))
+            }
+        }
     }
 
     /// The `XLog` toe `s`, if this sequence plan uses `XLog` log compression.
@@ -777,8 +794,10 @@ pub fn decode_rawler_input(
     ))
 }
 
-type PreviewWriterFn =
-    Box<dyn for<'a, 'b> FnOnce(&mut DngWriter<&'a mut BufWriter<&'b std::fs::File>>) -> Result<()>>;
+type PreviewWriterFn = Box<
+    dyn for<'a, 'b> FnOnce(&mut DngWriter<&'a mut BufWriter<&'b std::fs::File>>) -> Result<()>
+        + Send,
+>;
 
 /// Optional embedded preview/thumbnail writers fetched from the source decoder.
 #[derive(Default)]
@@ -929,7 +948,10 @@ pub fn write_dng_pending(
     let quantize = t_quant.elapsed();
 
     // Re-validate stored sample bounds after quantization.
-    validate_post_quantize(&input.rawimage, options.compression)?;
+    // Newly generated XLog tables must cover all stored codes; source-preserved
+    // tables may be short (clamping to the last entry per DNG spec / rawler).
+    let require_full_lut = matches!(encoding.plan, ResolvedQuantization::XLog(_));
+    validate_post_quantize(&input.rawimage, options.compression, require_full_lut)?;
 
     // Apply BaselineExposure policy.
     if let BaselineExposurePolicy::Set(ev) = options.baseline_exposure {
@@ -1117,7 +1139,11 @@ fn validate_representation(rawimage: &RawImage, options: &RecompressOptions) -> 
     Ok(())
 }
 
-fn validate_post_quantize(rawimage: &RawImage, compression: Compression) -> Result<()> {
+fn validate_post_quantize(
+    rawimage: &RawImage,
+    compression: Compression,
+    require_full_lut: bool,
+) -> Result<()> {
     if let RawImageData::Integer(ref samples) = rawimage.data
         && matches!(
             compression,
@@ -1142,11 +1168,14 @@ fn validate_post_quantize(rawimage: &RawImage, compression: Compression) -> Resu
                 rawimage.bps
             );
             if let Some(ref table) = rawimage.linearization_table {
-                ensure!(
-                    usize::from(max_val) < table.len(),
-                    "stored sample {max_val} exceeds LinearizationTable length ({})",
-                    table.len()
-                );
+                ensure!(!table.is_empty(), "LinearizationTable is empty");
+                if require_full_lut {
+                    ensure!(
+                        usize::from(max_val) < table.len(),
+                        "stored sample {max_val} exceeds LinearizationTable length ({})",
+                        table.len()
+                    );
+                }
             }
         }
     }
@@ -1261,6 +1290,72 @@ fn probe_admission_bytes(
     }
 }
 
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "internal panic".to_owned())
+}
+
+/// Shared admitted, panic-contained, unknown-size-reconciled DNG decode helper
+/// used by both sequence-anchor resolution and batch frame workers.
+#[allow(clippy::too_many_arguments)]
+fn decode_dng_admitted(
+    source: &crate::source::FrameSource,
+    compression: Compression,
+    verify_digest: bool,
+    preview: bool,
+    thumbnail: bool,
+    shared: &crate::scheduling::SharedResources,
+    pool: &rayon::ThreadPool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(
+    crate::scheduling::Lease,
+    DngInput,
+    EmbeddedPreviews,
+    u64,
+    Duration,
+)> {
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    let (bytes, exclusive) = probe_admission_bytes(source, compression);
+    let mut lease = shared.acquire_batch_host(bytes, exclusive, cancel)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pool.install(|| -> Result<(DngInput, EmbeddedPreviews, u64, Duration)> {
+            let input_bytes = match source.index {
+                None => std::fs::metadata(&source.path)
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                Some(_) => crate::source::stored_bytes(source).unwrap_or(0) as u64,
+            };
+            let t_dec = Instant::now();
+            let (dng_input, previews) =
+                crate::source::decode_dng_input(source, verify_digest, preview, thumbnail)?;
+            let decode = t_dec.elapsed();
+            Ok((dng_input, previews, input_bytes, decode))
+        })
+    }));
+    let (dng_input, previews, input_bytes, decode) = match decoded {
+        Ok(res) => res?,
+        Err(payload) => anyhow::bail!("panic during DNG decode: {}", panic_message(payload)),
+    };
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    if exclusive {
+        let actual_bytes = estimate_host_bytes(
+            dng_input.rawimage.width,
+            dng_input.rawimage.height,
+            dng_input.rawimage.cpp,
+            compression,
+        );
+        lease.reconcile_host(actual_bytes)?;
+    }
+
+    Ok((lease, dng_input, previews, input_bytes, decode))
+}
+
 fn run_one_job(
     job: &BatchJob,
     shared: &crate::scheduling::SharedResources,
@@ -1274,39 +1369,18 @@ fn run_one_job(
             jxl_available().context("JPEG XL compression requires libjxl >= 0.11")?;
         }
 
-        let (bytes, exclusive) = probe_admission_bytes(&job.source, job.options.compression);
-        let mut lease = shared.acquire_batch_host(bytes, exclusive, cancel)?;
-        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        let (_lease, dng_input, previews, input_bytes, decode) = decode_dng_admitted(
+            &job.source,
+            job.options.compression,
+            job.options.verify_digest,
+            job.options.preview,
+            job.options.thumbnail,
+            shared,
+            pool,
+            cancel,
+        )?;
 
         pool.install(|| {
-            let input_bytes = match job.source.index {
-                None => std::fs::metadata(&job.source.path)
-                    .map(|m| m.len())
-                    .unwrap_or(0),
-                Some(_) => crate::source::stored_bytes(&job.source).unwrap_or(0) as u64,
-            };
-            let t_dec = Instant::now();
-            let (dng_input, previews) = crate::source::decode_dng_input(
-                &job.source,
-                job.options.verify_digest,
-                job.options.preview,
-                job.options.thumbnail,
-            )?;
-            let decode = t_dec.elapsed();
-            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-
-            // Reconcile unknown-size exclusive placeholder against real decoded
-            // dimensions before quantization and encoding allocate buffers.
-            if exclusive {
-                let actual_bytes = estimate_host_bytes(
-                    dng_input.rawimage.width,
-                    dng_input.rawimage.height,
-                    dng_input.rawimage.cpp,
-                    job.options.compression,
-                );
-                lease.reconcile_host(actual_bytes)?;
-            }
-
             let (pending, report) = write_dng_pending(
                 dng_input,
                 previews,
@@ -1332,13 +1406,9 @@ fn run_one_job(
                 BatchOutcome::Failed(format!("{e:#}"))
             }
         }
-        Err(payload) => {
-            let msg = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("internal panic");
-            BatchOutcome::Failed(format!("panic while recompressing: {msg}"))
-        }
+        Err(payload) => BatchOutcome::Failed(format!(
+            "panic while recompressing: {}",
+            panic_message(payload)
+        )),
     }
 }
