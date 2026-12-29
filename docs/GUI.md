@@ -39,10 +39,10 @@ compiled unless you build `-p vkraw-gui` or the whole workspace.
 - **Output** (right column, below the settings, with a draggable divider): the output folder, *Replace existing files*, *Set modified time to capture time* (on by default),
   the *Frame rate* of playback and movies (a clip's own recorded rate is used while *Use clip frame rate* is on, which is the default),
   the sequence name and start frame, a summary of the outputs to write, then
-  the file format with its output gamut (EXR) or, for display-referred
-  output, its colorspace and LUT followed by the ProRes or JPEG settings, and
-  performance. *Retry failed*, *Cancel batch* and **Render queue** are
-  pinned at the bottom.
+  the file format with its output gamut (EXR), its DNG recompression settings
+  (DNG), or, for display-referred output, its colorspace and LUT followed by
+  the ProRes or JPEG settings, and performance. *Retry failed*, *Cancel batch*
+  and **Render queue** are pinned at the bottom.
 - With the viewer floated, the main window shows the queue at the left and
   the output settings at the right; the process settings stay beside the
   floating viewer.
@@ -215,7 +215,18 @@ choice is disabled while *Export CFA* is on.
 CFA export is a checkbox, *Export CFA*, in the CFA export group; while it is
 on, the level, layout and clip-normalization settings apply and settings that
 the chosen level does not use (demosaic, highlights, and white balance or
-gamut below levels 3 and 4) are disabled. Settings that do not apply are
+gamut below levels 3 and 4) are disabled.
+
+**DNG format** (*Format → DNG* in Output Settings) recompresses queued raw
+frames, sequences and MLV/ProRes RAW clips into compact DNG files using LJ92,
+JPEG XL (lossless modular or lossy 16-bit XYB), or Uncompressed, with optional
+bit-depth reduction (`16`/`14`/`12`/`10`-bit `XLog` linearization) and sidecar
+copying. Selecting DNG disables non-applicable develop, framing and CFA
+controls, while keeping the live developed viewer, show LUT and **Clip
+exposure** active so you can dial per-clip exposure and write it losslessly
+into each DNG's `BaselineExposure` tag (*Write clip exposure to
+BaselineExposure*). Original DNG filenames and case are kept verbatim by
+default (*Keep original DNG filenames*). Settings that do not apply are
 disabled with the reason beside them (for example white balance during a
 level-2 CFA export) and are kept for when
 you switch back; they never cause errors. Numeric fields accept exact values

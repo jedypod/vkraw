@@ -1101,7 +1101,10 @@ fn run_one_job(
                 false,
             )
         }
-        _ => (0, true),
+        Ok(None) | Err(_) => {
+            let limit = shared.memory_limit();
+            ((16 * 1024 * 1024).min(limit).max(1), true)
+        }
     };
 
     let _lease = match shared.acquire_batch_host(bytes, exclusive, cancel) {

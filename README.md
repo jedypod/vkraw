@@ -25,6 +25,8 @@ vkraw /media/raw/2026 -o renders --memory-limit 16G --gpu-memory-limit 2G
 vkraw frame.DNG -o comparison.exr --crop none --highlight off \
   --compression piz --sample-type float
 vkraw A001.MLV -o review --format jpeg --colorspace acescct --lut look.cube
+vkraw recompress /media/raw/A002_001 -o compressed -c lj92 -b 10
+vkraw recompress /media/raw/A002_001 -o compressed -c jxl -b 10 --baseline-exposure +1.0
 ```
 
 ## Desktop GUI
@@ -707,6 +709,51 @@ Progressive and optimized-Huffman files are coded on one thread.
   files. It is off by default: zune-jpeg 0.5 (image-rs's JPEG decoder)
   misreads some baseline files coded this way, which libjpeg and FFmpeg
   decode correctly.
+
+## DNG recompression (`vkraw recompress`)
+
+`vkraw recompress` recompresses camera RAW files and sequences (DNG, CR3, CR2,
+NEF, ARW, RAF, RW2, ORF, and other rawler formats, plus Magic Lantern MLV and
+Apple ProRes RAW clips; Blackmagic RAW is rejected because it stores demosaiced
+RGB rather than a Bayer mosaic) into compact DNGs without demosaicing. In the
+GUI, choose **Format → DNG** in Output Settings to use the same engine while
+keeping the developed viewer, show LUT and per-clip exposure active.
+
+```sh
+vkraw recompress /media/raw/A002_001 -o compact -c lj92 -b 10
+vkraw recompress /media/raw/A002_001 -o compact -c jxl --jxl-effort 3 -b 10
+vkraw recompress /media/raw/A002_001 -o compact -c jxl --jxl-distance 1.0
+vkraw recompress A001.MLV -o dngs -c lj92 -b 12 --baseline-exposure -0.5
+```
+
+- `-c` / `--compression`: `lj92` (default; Lossless JPEG-92 with `--predictor`
+  1–7, default 7), `jxl` (DNG 1.7 JPEG XL via runtime `libjxl >= 0.11`, set
+  `RAWLER_LIBJXL` if installed under another soname), or `uncompressed` (16-bit
+  source-preserving).
+- JPEG XL parameters: `--jxl-distance 0` (default) writes mathematically
+  lossless modular DNGs; `--jxl-distance > 0` writes lossy 16-bit XYB DNGs
+  (`--jxl-decode-speed` 1–4, default 4). `--jxl-effort` 1–9 (default 3).
+- `-b` / `--bit-depth`: `source` (default), `16`, `14`, `12`, or `10`.
+- `--linearization`: `auto` (default), `log`, or `none`. When reducing bit depth
+  with `auto` or `log`, vkraw builds an automatic 3-zone `XLog Lin Ext`
+  `LinearizationTable` calibrated to the sequence's black/white levels: a coarse
+  floor below the shadow noise band, an exact 1:1 shadow/below-black band that
+  preserves every shadow code without clipping, and a $C^1$-continuous log body
+  up to white. Sequences share one table across all frames so quantization does
+  not flicker.
+- `--baseline-exposure EV`: sets DNG `BaselineExposure` (tag 50730) to an
+  absolute stop offset without altering raw pixel samples. In the GUI, **Write
+  clip exposure to BaselineExposure** writes each clip's resolved vkraw exposure
+  (including per-clip overrides).
+- Metadata and sidecars: source EXIF, DNG calibration, CinemaDNG tags
+  (`TimeCodes`, `FrameRate`, `TStop`, `ReelName`, `CameraLabel`), XMP, and
+  `OpcodeList2`/`3` are preserved (`OpcodeList1` is applied before pixel
+  quantization and stripped). Embedded thumbnails (`--thumbnail`) and previews
+  (`--preview`) are omitted by default. Original DNG filenames and `.DNG` case
+  are preserved verbatim by default (`--sequence-name` opts into renaming; clips
+  are named into `.dng` frame sequences). Recognized sidecar files (`.wav`,
+  `.xmp`, `.gcsv`, `.json`, `.pp3`, `.cube`, `.txt`) are copied by default
+  (`--copy-sidecars false` disables).
 
 ## Bayer export and EXR settings
 

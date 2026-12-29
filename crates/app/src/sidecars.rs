@@ -179,10 +179,14 @@ fn copy_atomic(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let mut temp = tempfile::Builder::new()
-        .prefix(".vkraw-sidecar-")
-        .suffix(".tmp")
-        .tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".vkraw-sidecar-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut temp = builder.tempfile_in(parent)?;
     let mut reader = fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
     std::io::copy(&mut reader, temp.as_file_mut())
         .with_context(|| format!("copy {}", src.display()))?;
