@@ -47,6 +47,9 @@ fn write_synthetic_12bit_dng(path: &Path, black_num: u32, with_op1: bool) -> Vec
                 (1, 0) => 256,  // right at black
                 (2, 0) => 260,  // deep shadow
                 (3, 0) => 4095, // peak white
+                // Actual 0-valued bad pixel when with_op1 is true so FixBadPixelsConstant(0)
+                // is exercised and verified (surrounded by ~600 DN neighbours).
+                (8, 8) if with_op1 => 0,
                 _ => 256 + ((x * 8 + y * 7) % 3840),
             };
             pixels.push(v as u16);
@@ -212,11 +215,21 @@ fn lj92_10bit_xlog_preserves_shadows_updates_baseline_exposure_and_applies_opcod
     let root = dec.ifd(&src, &params, WellKnownIFD::Root).unwrap().unwrap();
     assert!(root.get_entry(DngTag::RawDataUniqueID).is_none());
 
-    // Exact shadow reconstruction through vkraw's own reader.
+    // Exact shadow reconstruction through vkraw's own reader, plus verify that
+    // the actual 0-valued bad pixel at (8, 8) was repaired by OpcodeList1.
     let frame = raw::load(&dst_path).unwrap();
     let bl = 262_118.0_f32 / 1024.0;
     let scale = 4095.0 - bl;
+    let bad_idx = 8 * 256 + 8;
+    let repaired_dn = frame.mosaic.samples()[bad_idx] * scale + bl;
+    assert!(
+        repaired_dn > 300.0,
+        "bad pixel at (8,8) was not repaired by OpcodeList1: got {repaired_dn}"
+    );
     for (i, &orig) in orig_pixels.iter().enumerate() {
+        if i == bad_idx {
+            continue;
+        }
         let got_dn = frame.mosaic.samples()[i] * scale + bl;
         if orig <= 260 {
             assert!(
@@ -430,6 +443,32 @@ fn prores_raw_clip_transcodes_to_dng_matching_direct_decode() {
     assert_eq!(via_dng.mosaic.size(), direct.mosaic.size());
     assert_eq!(via_dng.mosaic.pattern, direct.mosaic.pattern);
     assert_eq!(via_dng.crop, direct.crop);
+    assert_eq!(
+        via_dng.source_orientation, direct.source_orientation,
+        "orientation"
+    );
+    assert_eq!(
+        via_dng.metadata.exposure_ev.map(|v| (v * 100.0).round()),
+        direct.metadata.exposure_ev.map(|v| (v * 100.0).round()),
+        "baseline exposure"
+    );
+    if let (Some(a), Some(b)) = (
+        direct.metadata.as_shot_gains,
+        via_dng.metadata.as_shot_gains,
+    ) {
+        for c in 0..3 {
+            assert!(
+                (a[c] - b[c]).abs() < 1e-3,
+                "WB gain[{c}] mismatch: direct={a:?} via_dng={b:?}"
+            );
+        }
+    }
+    let direct_cm = direct.metadata.tags.get(&50721).unwrap();
+    let dng_cm = via_dng.metadata.tags.get(&50721).unwrap();
+    assert_eq!(direct_cm.len(), dng_cm.len());
+    for (i, (&a, &b)) in direct_cm.iter().zip(dng_cm).enumerate() {
+        assert!((a - b).abs() < 1e-3, "CM[{i}] mismatch: {a} vs {b}");
+    }
     for (i, (&a, &b)) in direct
         .mosaic
         .samples()
@@ -439,4 +478,249 @@ fn prores_raw_clip_transcodes_to_dng_matching_direct_decode() {
     {
         assert!((a - b).abs() < 1e-5, "sample {i}: direct={a} vs dng={b}");
     }
+}
+
+#[test]
+fn uncompressed_roundtrip_16bit_container_to_12bit_and_superwhite_xlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_16 = dir.path().join("src16_wl4095.DNG");
+    // Write a 16-bit uncompressed container holding 12-bit WhiteLevel=4095 and
+    // a super-white pixel at 4150.
+    let (w, h) = (64, 64);
+    let mut cam = Camera::new();
+    cam.cfa = CFA::new("RGGB");
+    let mut pixels = vec![1024u16; w * h];
+    pixels[0] = 250;
+    pixels[1] = 256;
+    pixels[2] = 4095;
+    pixels[3] = 4150; // super-white above WhiteLevel
+    let mut img = RawImage::new(
+        cam.clone(),
+        PixU16::new_with(pixels.clone(), w, h),
+        1,
+        [2.0, 1.0, 1.5, f32::NAN],
+        RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+        Some(BlackLevel::new(&[256u32, 256, 256, 256], 2, 2, 1)),
+        Some(WhiteLevel::new(vec![4095])),
+        false,
+    );
+    img.bps = 16;
+    img.clean_make = "TEST".into();
+    img.clean_model = "CAM".into();
+    img.active_area = Some(Rect::new(Point::new(0, 0), Dim2::new(w, h)));
+    let mut buf = Cursor::new(Vec::new());
+    let mut dng = DngWriter::new(&mut buf, DNG_VERSION_V1_4).unwrap();
+    dng.load_base_tags(&img).unwrap();
+    let mut raw_sub = dng.subframe_on_root(0);
+    raw_sub
+        .raw_image(
+            &img,
+            CropMode::Best,
+            DngCompression::Uncompressed,
+            DngPhotometricConversion::Original,
+            &CompressionParams::default(),
+        )
+        .unwrap();
+    raw_sub.finalize().unwrap();
+    dng.close().unwrap();
+    std::fs::write(&src_16, buf.into_inner()).unwrap();
+
+    let cancel = AtomicBool::new(false);
+
+    // 1. Uncompressed round-trip preserves every pixel bit-for-bit.
+    let dst_uncomp = dir.path().join("uncomp.DNG");
+    let opts_uncomp = RecompressOptions {
+        compression: Compression::Uncompressed,
+        quantization: Quantization::Source { bits: None },
+        ..Default::default()
+    };
+    recompress_file(&src_16, &dst_uncomp, &opts_uncomp, None, &cancel).unwrap();
+    let src_u = RawSource::new(&dst_uncomp).unwrap();
+    let dec_u = rawler::get_decoder(&src_u)
+        .unwrap()
+        .raw_image(&src_u, &RawDecodeParams::default(), false)
+        .unwrap();
+    let RawImageData::Integer(got_u) = dec_u.data else {
+        panic!("expected int");
+    };
+    assert_eq!(got_u, pixels);
+
+    // 2. Super-white 4150 survives 10-bit XLog without failing or clipping to 4095.
+    let dst_sw = dir.path().join("superwhite_10b.DNG");
+    let seq_sw =
+        SequenceEncoding::resolve_from_file(&src_16, Quantization::Log { bits: Some(10) }).unwrap();
+    let opts_sw = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Log { bits: Some(10) },
+        ..Default::default()
+    };
+    recompress_file(&src_16, &dst_sw, &opts_sw, Some(&seq_sw), &cancel).unwrap();
+    let frame_sw = raw::load(&dst_sw).unwrap();
+    let sw_dn = frame_sw.mosaic.samples()[3] * (4095.0 - 256.0) + 256.0;
+    assert!(
+        (sw_dn - 4150.0).abs() <= 6.0,
+        "super-white pixel 4150 clipped or drifted: {sw_dn}"
+    );
+
+    // 3. 16-bit container holding <=4095 codes with `-b 12` writes actual 12-bit LJ92.
+    let src_16_clean = dir.path().join("src16_clean.DNG");
+    pixels[3] = 4095;
+    let mut img2 = RawImage::new(
+        cam.clone(),
+        PixU16::new_with(pixels, w, h),
+        1,
+        [2.0, 1.0, 1.5, f32::NAN],
+        RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+        Some(BlackLevel::new(&[256u32, 256, 256, 256], 2, 2, 1)),
+        Some(WhiteLevel::new(vec![4095])),
+        false,
+    );
+    img2.bps = 16;
+    img2.active_area = Some(Rect::new(Point::new(0, 0), Dim2::new(w, h)));
+    let mut buf2 = Cursor::new(Vec::new());
+    let mut dng2 = DngWriter::new(&mut buf2, DNG_VERSION_V1_4).unwrap();
+    dng2.load_base_tags(&img2).unwrap();
+    let mut raw_sub2 = dng2.subframe_on_root(0);
+    raw_sub2
+        .raw_image(
+            &img2,
+            CropMode::Best,
+            DngCompression::Uncompressed,
+            DngPhotometricConversion::Original,
+            &CompressionParams::default(),
+        )
+        .unwrap();
+    raw_sub2.finalize().unwrap();
+    dng2.close().unwrap();
+    std::fs::write(&src_16_clean, buf2.into_inner()).unwrap();
+
+    let dst_12 = dir.path().join("out_12b.DNG");
+    let opts_12 = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Log { bits: Some(12) },
+        ..Default::default()
+    };
+    let rep_12 = recompress_file(&src_16_clean, &dst_12, &opts_12, None, &cancel).unwrap();
+    assert_eq!(rep_12.dst_bps, 12);
+    assert_eq!(rep_12.stored_bps, 12);
+    let src_12 = RawSource::new(&dst_12).unwrap();
+    let dec_12 = rawler::get_decoder(&src_12)
+        .unwrap()
+        .raw_image(&src_12, &RawDecodeParams::default(), false)
+        .unwrap();
+    assert_eq!(dec_12.bps, 12);
+}
+
+#[test]
+fn float_dng_rejected_for_lossless_jxl_and_cr3_unique_id_stripped_on_quantize() {
+    use rawler::{decoders::RawMetadata, exif::Exif, rawimage::RawImageData};
+    use vkraw_core::dng::{DngInput, EmbeddedPreviews, write_dng_pending};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cam = Camera::new();
+    cam.cfa = CFA::new("RGGB");
+    let cancel = AtomicBool::new(false);
+
+    // Float DNG rejected for lossless JXL (even without libjxl installed).
+    let mut fimg = RawImage::new(
+        cam.clone(),
+        PixU16::new_with(vec![0u16; 16 * 16], 16, 16),
+        1,
+        [1.0; 4],
+        RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+        Some(BlackLevel::new(&[0u32], 1, 1, 1)),
+        Some(WhiteLevel::new(vec![1])),
+        false,
+    );
+    fimg.data = RawImageData::Float(vec![0.123_456_79_f32; 16 * 16]);
+    fimg.bps = 32;
+    let float_input = DngInput {
+        rawimage: fimg,
+        metadata: None,
+        extra_root_tags: Vec::new(),
+        extra_raw_tags: Vec::new(),
+        xmp: None,
+        drop_makernotes: false,
+        raw_data_unique_id: None,
+        capture_time: None,
+        warnings: Vec::new(),
+    };
+    let opts_ll_jxl = RecompressOptions {
+        compression: Compression::JxlLossless { effort: 3 },
+        quantization: Quantization::Source { bits: None },
+        ..Default::default()
+    };
+    let err = write_dng_pending(
+        float_input,
+        EmbeddedPreviews::default(),
+        0,
+        Default::default(),
+        &dir.path().join("float.DNG"),
+        &opts_ll_jxl,
+        None,
+        &cancel,
+    )
+    .err()
+    .expect("lossless JXL must reject floating-point DNG sources");
+    assert!(err.to_string().contains("floating-point"), "{err}");
+
+    // Populated RawMetadata::unique_image_id (CR3 path) is stripped when samples change.
+    let mut cr3_img = RawImage::new(
+        cam.clone(),
+        PixU16::new_with(vec![1000u16; 64 * 64], 64, 64),
+        1,
+        [2.0, 1.0, 1.5, f32::NAN],
+        RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+        Some(BlackLevel::new(&[256u32, 256, 256, 256], 2, 2, 1)),
+        Some(WhiteLevel::new(vec![4095])),
+        false,
+    );
+    cr3_img.bps = 12;
+    let cr3_meta = RawMetadata {
+        exif: Exif::default(),
+        make: "Canon".into(),
+        model: "EOS R5".into(),
+        lens: None,
+        unique_image_id: Some(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210),
+        rating: None,
+    };
+    let cr3_input = DngInput {
+        rawimage: cr3_img,
+        metadata: Some(cr3_meta),
+        extra_root_tags: Vec::new(),
+        extra_raw_tags: Vec::new(),
+        xmp: None,
+        drop_makernotes: false,
+        raw_data_unique_id: None,
+        capture_time: None,
+        warnings: Vec::new(),
+    };
+    let cr3_out = dir.path().join("cr3_quant.DNG");
+    let opts_10b = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Log { bits: Some(10) },
+        ..Default::default()
+    };
+    let (pending, _) = write_dng_pending(
+        cr3_input,
+        EmbeddedPreviews::default(),
+        0,
+        Default::default(),
+        &cr3_out,
+        &opts_10b,
+        None,
+        &cancel,
+    )
+    .unwrap();
+    pending.finish().unwrap();
+    let src = RawSource::new(&cr3_out).unwrap();
+    let dec = rawler::get_decoder(&src).unwrap();
+    let root = dec
+        .ifd(&src, &RawDecodeParams::default(), WellKnownIFD::Root)
+        .unwrap()
+        .unwrap();
+    assert!(
+        root.get_entry(DngTag::RawDataUniqueID).is_none(),
+        "RawMetadata::unique_image_id must be stripped when samples are quantized"
+    );
 }

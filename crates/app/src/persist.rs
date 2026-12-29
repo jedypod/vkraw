@@ -1694,5 +1694,24 @@ algorithm = "dmod"
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
         assert_eq!(loaded.value.0, "Sigma FP 10-bit");
         assert_eq!(loaded.value.1, s);
+
+        // Genuine pre-DNG legacy preset TOML (no `[settings.dng]` table) loads cleanly.
+        let legacy = r#"
+format = "vkraw"
+version = 1
+name = "Pre-DNG Legacy"
+
+[settings]
+algorithm = "dmod"
+format = "exr"
+compression = "zips"
+"#;
+        let legacy_loaded = parse_preset(legacy, &Registries::BUILTIN).unwrap();
+        assert!(legacy_loaded.notes.is_empty(), "{:?}", legacy_loaded.notes);
+        assert_eq!(legacy_loaded.value.1.format, Format::Exr);
+        assert_eq!(
+            legacy_loaded.value.1.dng,
+            crate::settings::DngSettings::default()
+        );
     }
 }

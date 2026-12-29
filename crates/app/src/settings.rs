@@ -1778,7 +1778,7 @@ impl Settings {
             }
             .into(),
         ));
-        if self.encoder_blocks == Some(0) {
+        if format == Format::Exr && self.encoder_blocks == Some(0) {
             issue(
                 "encoder-blocks",
                 "parallel EXR block limit must be positive".into(),

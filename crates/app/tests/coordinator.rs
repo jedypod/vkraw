@@ -107,6 +107,16 @@ fn shoot_with(
     (queue, ids)
 }
 fn spec(id: u64, queue: &Queue, frames: &[FrameId], directory: PathBuf, s: &Settings) -> RunSpec {
+    let sequences = queue.sequences().to_vec();
+    let sequence_anchors = sequences
+        .iter()
+        .map(|seq| {
+            seq.members
+                .first()
+                .and_then(|m| queue.frame(m.id))
+                .map(|f| f.source.clone())
+        })
+        .collect();
     RunSpec {
         id,
         kind: RunKind::Queue,
@@ -114,7 +124,8 @@ fn spec(id: u64, queue: &Queue, frames: &[FrameId], directory: PathBuf, s: &Sett
             .iter()
             .map(|&f| (f, queue.input(f).unwrap()))
             .collect(),
-        sequences: queue.sequences().to_vec(),
+        sequences,
+        sequence_anchors,
         directory,
         effective: s.resolve(&Registries::BUILTIN).unwrap(),
         lateral_ca_source: None,
@@ -795,6 +806,16 @@ fn dng_export_preserves_names_copies_sidecars_and_writes_clip_baseline_exposure(
         kind: RunKind::Queue,
         frames: ids.iter().map(|&f| (f, queue.input(f).unwrap())).collect(),
         sequences: queue.sequences().to_vec(),
+        sequence_anchors: queue
+            .sequences()
+            .iter()
+            .map(|seq| {
+                seq.members
+                    .first()
+                    .and_then(|m| queue.frame(m.id))
+                    .map(|f| f.source.clone())
+            })
+            .collect(),
         directory: out.clone(),
         effective,
         lateral_ca_source: None,
@@ -822,6 +843,28 @@ fn dng_export_preserves_names_copies_sidecars_and_writes_clip_baseline_exposure(
         (decoded.metadata.exposure_ev.unwrap() - 1.75).abs() < 1e-4,
         "{:?}",
         decoded.metadata.exposure_ev
+    );
+
+    // Partial selection / retry of only frame 2 must resolve the exact same
+    // sequence LUT via `sequence_anchors` (anchored to frame 1).
+    let partial_out = d.path().join("dng_partial");
+    let partial_spec = spec(2, &queue, &ids[1..2], partial_out.clone(), &s);
+    h.coordinator.submit(partial_spec).ok().unwrap();
+    let (_, partial_summary) = h.finish(2);
+    assert_eq!(partial_summary.succeeded, 1, "{partial_summary:?}");
+    let full_f2 = files(&out)
+        .into_iter()
+        .find(|p| p.ends_with("A001_0002.DNG"))
+        .unwrap();
+    let part_f2 = files(&partial_out)
+        .into_iter()
+        .find(|p| p.ends_with("A001_0002.DNG"))
+        .unwrap();
+    // Partial selection must NOT copy unrelated directory sidecars (e.g. A001.wav / SPP_metadata.xmp).
+    assert!(!files(&partial_out).iter().any(|p| p.ends_with("A001.wav")));
+    assert_eq!(
+        vkraw_core::raw::load(&full_f2).unwrap().mosaic.samples(),
+        vkraw_core::raw::load(&part_f2).unwrap().mosaic.samples()
     );
 }
 

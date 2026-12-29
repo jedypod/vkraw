@@ -8,7 +8,9 @@ use anyhow::{Context, Result, ensure};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Recognized sidecar extensions copied alongside recompressed RAW sequences
@@ -21,9 +23,10 @@ pub struct PlannedSidecar {
     pub source: PathBuf,
     pub output: PathBuf,
     pub action: Action,
-    /// Optional group key (e.g. sequence index) so sequence-wide sidecars are
-    /// only published when at least one frame of that sequence succeeded.
-    pub group: Option<usize>,
+    /// Owning group key (sequence index or standalone frame key); the sidecar
+    /// is published only if at least one frame in this group succeeded or was
+    /// intentionally skipped as existing.
+    pub group: usize,
 }
 
 /// Scope of sidecars to collect for a batch unit.
@@ -33,12 +36,101 @@ pub struct SidecarScope {
     pub src_dir: PathBuf,
     /// Destination directory where the frame(s) are written.
     pub dst_dir: PathBuf,
-    /// If `Some(stems)`, only copy sidecars matching one of those filenames or
-    /// stems (for single stills or partial selections). If `None`, copy all
-    /// allowlisted regular non-symlink sidecars in `src_dir` (complete sequence).
+    /// If `Some(files)`, only copy sidecars matching one of those filenames or
+    /// stems (for single stills, clip containers, or partial sequence
+    /// selections). If `None`, copy all allowlisted regular non-symlink
+    /// sidecars in `src_dir` (complete file sequence).
     pub only_matching_files: Option<Vec<PathBuf>>,
-    /// Group key matching frame outcomes (None = always publish if non-empty).
-    pub group: Option<usize>,
+    /// Owning group key matching frame outcomes.
+    pub group: usize,
+}
+
+/// One submitted frame entry for [`build_scopes`].
+pub struct ScopeItem<'a> {
+    pub source_path: &'a Path,
+    pub output_path: &'a Path,
+    /// Sequence index (`0..sequence_count`) if this frame belongs to a sequence.
+    pub sequence: Option<usize>,
+    /// True when the sequence is a clip container (MLV / ProRes RAW).
+    pub is_clip: bool,
+    /// Total member count of the full sequence (used to distinguish complete
+    /// sequences from partial selections).
+    pub sequence_total_members: usize,
+}
+
+/// Build [`SidecarScope`]s for a batch, distinguishing:
+/// - complete file sequences (all allowlisted directory sidecars),
+/// - partial file sequence selections (only sidecars matching submitted frames),
+/// - clip containers (only sidecars matching the clip filename/stem), and
+/// - standalone stills (only sidecars matching that still, with its own group key).
+///
+/// Group keys are `seq_idx` for sequences/clips (`0..sequence_count`) and
+/// `sequence_count + item_idx` for standalone frames.
+pub fn build_scopes(items: &[ScopeItem<'_>], sequence_count: usize) -> Vec<SidecarScope> {
+    let mut seq_submitted: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(seq_idx) = item.sequence {
+            seq_submitted.entry(seq_idx).or_default().push(idx);
+        }
+    }
+
+    let mut scopes = Vec::new();
+    let mut handled_seqs = HashSet::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        let Some(src_dir) = item.source_path.parent() else {
+            continue;
+        };
+        let Some(dst_dir) = item.output_path.parent() else {
+            continue;
+        };
+
+        if let Some(seq_idx) = item.sequence {
+            if !handled_seqs.insert(seq_idx) {
+                continue;
+            }
+            let members = &seq_submitted[&seq_idx];
+            if item.is_clip {
+                scopes.push(SidecarScope {
+                    src_dir: src_dir.to_path_buf(),
+                    dst_dir: dst_dir.to_path_buf(),
+                    only_matching_files: Some(vec![item.source_path.to_path_buf()]),
+                    group: seq_idx,
+                });
+            } else if members.len() >= item.sequence_total_members
+                && item.sequence_total_members > 0
+            {
+                scopes.push(SidecarScope {
+                    src_dir: src_dir.to_path_buf(),
+                    dst_dir: dst_dir.to_path_buf(),
+                    only_matching_files: None,
+                    group: seq_idx,
+                });
+            } else {
+                // Partial file-sequence selection: only copy sidecars matching
+                // the selected frame files, not unrelated directory files.
+                let files = members
+                    .iter()
+                    .map(|&m| items[m].source_path.to_path_buf())
+                    .collect();
+                scopes.push(SidecarScope {
+                    src_dir: src_dir.to_path_buf(),
+                    dst_dir: dst_dir.to_path_buf(),
+                    only_matching_files: Some(files),
+                    group: seq_idx,
+                });
+            }
+        } else {
+            scopes.push(SidecarScope {
+                src_dir: src_dir.to_path_buf(),
+                dst_dir: dst_dir.to_path_buf(),
+                only_matching_files: Some(vec![item.source_path.to_path_buf()]),
+                group: sequence_count + idx,
+            });
+        }
+    }
+
+    scopes
 }
 
 /// Plan sidecar copies for `scopes`, rejecting collisions against `frame_outputs`
@@ -52,7 +144,7 @@ pub fn plan(
         .iter()
         .map(|p| (canonical_key(p), p.clone()))
         .collect();
-    let mut seen_src = HashSet::new();
+    let mut seen_pair = HashSet::new();
     let mut planned = Vec::new();
 
     for scope in scopes {
@@ -86,15 +178,15 @@ pub fn plan(
 
         for src in candidates {
             let src_key = canonical_key(&src);
-            if !seen_src.insert(src_key.clone()) {
-                continue;
-            }
             let Some(name) = src.file_name() else {
                 continue;
             };
             let dst = scope.dst_dir.join(name);
             let dst_key = canonical_key(&dst);
             if src_key == dst_key {
+                continue;
+            }
+            if !seen_pair.insert((src_key.clone(), dst_key.clone())) {
                 continue;
             }
             if let Some(prev) = taken.insert(dst_key, src.clone()) {
@@ -146,25 +238,28 @@ pub struct CopySummary {
 }
 
 /// Execute planned sidecar copies atomically, skipping groups with no
-/// successful frames in `succeeded_groups`.
+/// successful frames in `succeeded_groups` and stopping cooperatively on `cancel`.
 pub fn execute(
     planned: &[PlannedSidecar],
     succeeded_groups: &HashSet<usize>,
     overwrite: bool,
+    cancel: &AtomicBool,
 ) -> CopySummary {
     let mut summary = CopySummary::default();
     for item in planned {
-        if let Some(g) = item.group
-            && !succeeded_groups.contains(&g)
-        {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !succeeded_groups.contains(&item.group) {
             continue;
         }
         if item.action == Action::Skip {
             summary.skipped += 1;
             continue;
         }
-        match copy_atomic(&item.source, &item.output, overwrite) {
-            Ok(()) => summary.copied += 1,
+        match copy_atomic(&item.source, &item.output, overwrite, cancel) {
+            Ok(true) => summary.copied += 1,
+            Ok(false) => break, // cancelled mid-file; temp dropped cleanly
             Err(e) => summary
                 .errors
                 .push(format!("{}: {e:#}", item.source.display())),
@@ -173,7 +268,9 @@ pub fn execute(
     summary
 }
 
-fn copy_atomic(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
+/// Copy `src` to `dst` atomically in cancellable 1 MiB chunks.
+/// Returns `Ok(true)` if published, `Ok(false)` if cancelled before publish.
+fn copy_atomic(src: &Path, dst: &Path, overwrite: bool, cancel: &AtomicBool) -> Result<bool> {
     let parent = dst
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -188,18 +285,37 @@ fn copy_atomic(src: &Path, dst: &Path, overwrite: bool) -> Result<()> {
     }
     let mut temp = builder.tempfile_in(parent)?;
     let mut reader = fs::File::open(src).with_context(|| format!("open {}", src.display()))?;
-    std::io::copy(&mut reader, temp.as_file_mut())
-        .with_context(|| format!("copy {}", src.display()))?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("read {}", src.display()))?;
+        if n == 0 {
+            break;
+        }
+        temp.as_file_mut()
+            .write_all(&buf[..n])
+            .with_context(|| format!("write {}", dst.display()))?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
     if let Ok(modified) = fs::metadata(src).and_then(|m| m.modified()) {
         let _ = temp.as_file().set_modified(modified);
     }
     temp.as_file().sync_all()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
     if overwrite {
         temp.persist(dst)?;
     } else {
         temp.persist_noclobber(dst)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn is_allowlisted_sidecar(path: &Path) -> bool {
@@ -265,7 +381,7 @@ mod tests {
             src_dir: src.clone(),
             dst_dir: dst.clone(),
             only_matching_files: None,
-            group: Some(0),
+            group: 0,
         }];
         let planned = plan(&scopes, &[dst.join("frame_0001.DNG")], false).unwrap();
         let names: Vec<_> = planned
@@ -276,7 +392,8 @@ mod tests {
 
         let mut ok = HashSet::new();
         ok.insert(0);
-        let summary = execute(&planned, &ok, false);
+        let cancel = AtomicBool::new(false);
+        let summary = execute(&planned, &ok, false, &cancel);
         assert_eq!(summary.copied, 3);
         assert!(summary.errors.is_empty());
         assert!(dst.join("A002_001.WAV").is_file());
@@ -299,13 +416,13 @@ mod tests {
                 src_dir: s1,
                 dst_dir: flat.clone(),
                 only_matching_files: None,
-                group: Some(0),
+                group: 0,
             },
             SidecarScope {
                 src_dir: s2,
                 dst_dir: flat,
                 only_matching_files: None,
-                group: Some(1),
+                group: 1,
             },
         ];
         let err = plan(&scopes, &[], true).unwrap_err();
@@ -313,29 +430,114 @@ mod tests {
     }
 
     #[test]
-    fn still_scope_copies_only_matching_stem_sidecars() {
+    fn still_scope_copies_only_matching_stem_sidecars_and_respects_failure_ownership() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src");
         let dst = dir.path().join("dst");
         fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
         let frame = src.join("frame_0001.DNG");
         fs::write(&frame, b"raw").unwrap();
-        fs::write(src.join("frame_0001.DNG.pp3"), b"pp3").unwrap();
-        fs::write(src.join("frame_0001.xmp"), b"xmp").unwrap();
+        fs::write(src.join("frame_0001.DNG.pp3"), b"new-pp3").unwrap();
+        fs::write(src.join("frame_0001.xmp"), b"new-xmp").unwrap();
         fs::write(src.join("SPP_metadata.xmp"), b"clip-wide").unwrap();
         fs::write(src.join("clip.WAV"), b"audio").unwrap();
+        // Pre-existing destination sidecar must stay untouched if the still fails.
+        fs::write(dst.join("frame_0001.xmp"), b"keep-existing").unwrap();
 
         let scopes = vec![SidecarScope {
             src_dir: src,
             dst_dir: dst.clone(),
             only_matching_files: Some(vec![frame]),
-            group: None,
+            group: 42,
         }];
-        let planned = plan(&scopes, &[], false).unwrap();
+        let planned = plan(&scopes, &[], true).unwrap();
         let names: Vec<_> = planned
             .iter()
             .map(|p| p.output.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["frame_0001.DNG.pp3", "frame_0001.xmp"]);
+
+        let empty_ok = HashSet::new();
+        let cancel = AtomicBool::new(false);
+        let summary = execute(&planned, &empty_ok, true, &cancel);
+        assert_eq!(summary.copied, 0);
+        assert_eq!(
+            fs::read(dst.join("frame_0001.xmp")).unwrap(),
+            b"keep-existing"
+        );
+    }
+
+    #[test]
+    fn shared_source_folder_copies_sidecars_to_separate_sequence_outputs_and_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("shared");
+        let out_a = dir.path().join("out/seqA");
+        let out_b = dir.path().join("out/seqB");
+        let out_clip = dir.path().join("out/M001");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("note.txt"), b"shared-note").unwrap();
+        fs::write(src.join("M001.WAV"), b"clip-wav").unwrap();
+
+        let a1 = src.join("a_0001.DNG");
+        let a2 = src.join("a_0002.DNG");
+        let b1 = src.join("b_0001.DNG");
+        let b2 = src.join("b_0002.DNG");
+        let clip = src.join("M001.MLV");
+
+        let oa1 = out_a.join("a_0001.DNG");
+        let oa2 = out_a.join("a_0002.DNG");
+        let ob1 = out_b.join("b_0001.DNG");
+        let ob2 = out_b.join("b_0002.DNG");
+        let oc1 = out_clip.join("M001.01001.dng");
+
+        let items = [
+            ScopeItem {
+                source_path: &a1,
+                output_path: &oa1,
+                sequence: Some(0),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &a2,
+                output_path: &oa2,
+                sequence: Some(0),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &b1,
+                output_path: &ob1,
+                sequence: Some(1),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &b2,
+                output_path: &ob2,
+                sequence: Some(1),
+                is_clip: false,
+                sequence_total_members: 2,
+            },
+            ScopeItem {
+                source_path: &clip,
+                output_path: &oc1,
+                sequence: Some(2),
+                is_clip: true,
+                sequence_total_members: 1,
+            },
+        ];
+        let scopes = build_scopes(&items, 3);
+        let planned = plan(&scopes, &[], false).unwrap();
+        let mut ok = HashSet::new();
+        ok.extend([0, 1, 2]);
+        let cancel = AtomicBool::new(false);
+        let summary = execute(&planned, &ok, false, &cancel);
+        assert!(summary.errors.is_empty());
+        assert!(out_a.join("note.txt").is_file());
+        assert!(out_b.join("note.txt").is_file());
+        assert!(out_clip.join("M001.WAV").is_file());
+        assert!(!out_clip.join("note.txt").exists());
     }
 }

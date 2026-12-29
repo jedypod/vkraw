@@ -19,7 +19,7 @@ use rawler::{
     tags::{DngTag, ExifTag, TiffCommonTag},
 };
 use std::{
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -313,21 +313,36 @@ enum ResolvedQuantization {
 /// valid frame so all frames share one flicker-free `LinearizationTable`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SequenceEncoding {
+    has_anchor: bool,
     src_bps: usize,
     src_ceiling: u16,
     has_src_lut: bool,
+    src_lut: Option<Vec<u16>>,
     plan: ResolvedQuantization,
 }
 
 impl SequenceEncoding {
-    /// Resolve quantization from a decoded `RawImage` (dummy or full).
+    fn validate_bits(quantization: Quantization) -> Result<()> {
+        if let Some(bits) = quantization.target_bits() {
+            ensure!(
+                [10, 12, 14, 16].contains(&bits),
+                "DNG target bit depth must be 10, 12, 14, or 16, got {bits}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Resolve quantization from a decoded `RawImage`.
     pub fn resolve_from_image(rawimage: &RawImage, quantization: Quantization) -> Result<Self> {
+        Self::validate_bits(quantization)?;
         let has_src_lut = rawimage.linearization_table.is_some();
         if quantization.is_preserve() {
             return Ok(Self {
+                has_anchor: false,
                 src_bps: rawimage.bps,
                 src_ceiling: 0,
                 has_src_lut,
+                src_lut: None,
                 plan: ResolvedQuantization::Preserve,
             });
         }
@@ -339,7 +354,14 @@ impl SequenceEncoding {
             Quantization::Source { bits: Some(bits) } => {
                 let dst_max = (1u32 << bits) - 1;
                 let src_code_max = if let Some(ref table) = rawimage.linearization_table {
-                    table.len().saturating_sub(1) as u32
+                    let lut_max_idx = table.len().saturating_sub(1) as u32;
+                    let sample_max = match &rawimage.data {
+                        RawImageData::Integer(s) => {
+                            s.iter().copied().max().map(u32::from).unwrap_or(0)
+                        }
+                        RawImageData::Float(_) => 0,
+                    };
+                    lut_max_idx.max(sample_max)
                 } else {
                     u32::from(ceiling)
                 };
@@ -357,12 +379,19 @@ impl SequenceEncoding {
                 let dst_max = ((1u32 << bits) - 1) as u16;
                 if has_src_lut && ceiling <= dst_max {
                     ResolvedQuantization::ExpandLinear { dst_bps: bits }
-                } else if !has_src_lut && usize::from(bits) >= rawimage.bps && ceiling <= dst_max {
-                    ResolvedQuantization::Preserve
+                } else if !has_src_lut && ceiling <= dst_max {
+                    if usize::from(bits) == rawimage.bps {
+                        ResolvedQuantization::Preserve
+                    } else {
+                        ResolvedQuantization::PreserveWithBps { dst_bps: bits }
+                    }
                 } else {
                     match XLogPlan::build(black_min, black_max, ceiling, bits)? {
                         Some(plan) => ResolvedQuantization::XLog(plan),
                         None if has_src_lut => ResolvedQuantization::ExpandLinear { dst_bps: bits },
+                        None if usize::from(bits) != rawimage.bps => {
+                            ResolvedQuantization::PreserveWithBps { dst_bps: bits }
+                        }
                         None => ResolvedQuantization::Preserve,
                     }
                 }
@@ -382,22 +411,32 @@ impl SequenceEncoding {
                 ResolvedQuantization::Linear(LinearPlan::build(ceiling, bits)?)
             }
         };
+        let src_lut = if matches!(quantization, Quantization::Source { bits: Some(_) }) {
+            rawimage.linearization_table.clone()
+        } else {
+            None
+        };
         Ok(Self {
+            has_anchor: true,
             src_bps: rawimage.bps,
             src_ceiling: ceiling,
             has_src_lut,
+            src_lut,
             plan,
         })
     }
 
-    /// Resolve quantization from the first valid frame on disk using rawler's
-    /// metadata-only (`dummy = true`) decode path (zero pixel decompression).
+    /// Resolve quantization from the first valid frame on disk, decoding real
+    /// samples so super-white pixels above `WhiteLevel` are accounted for.
     pub fn resolve_from_file(path: &Path, quantization: Quantization) -> Result<Self> {
+        Self::validate_bits(quantization)?;
         if quantization.is_preserve() {
             return Ok(Self {
+                has_anchor: false,
                 src_bps: 0,
                 src_ceiling: 0,
                 has_src_lut: false,
+                src_lut: None,
                 plan: ResolvedQuantization::Preserve,
             });
         }
@@ -405,24 +444,26 @@ impl SequenceEncoding {
         let decoder = rawler::get_decoder(&source)
             .with_context(|| format!("decode header {}", path.display()))?;
         let params = RawDecodeParams::default();
-        let dummy = decoder
-            .raw_image(&source, &params, true)
-            .with_context(|| format!("probe raw metadata {}", path.display()))?;
-        Self::resolve_from_image(&dummy, quantization)
+        let raw = decoder
+            .raw_image(&source, &params, false)
+            .with_context(|| format!("decode anchor frame {}", path.display()))?;
+        Self::resolve_from_image(&raw, quantization)
     }
 
     /// Resolve quantization from the first valid [`FrameSource`] (still RAW,
-    /// MLV frame, or ProRes RAW frame). Still RAW files use rawler's fast
-    /// metadata-only (`dummy = true`) path.
+    /// MLV frame, or ProRes RAW frame).
     pub fn resolve_from_source(
         source: &crate::source::FrameSource,
         quantization: Quantization,
     ) -> Result<Self> {
+        Self::validate_bits(quantization)?;
         if quantization.is_preserve() {
             return Ok(Self {
+                has_anchor: false,
                 src_bps: 0,
                 src_ceiling: 0,
                 has_src_lut: false,
+                src_lut: None,
                 plan: ResolvedQuantization::Preserve,
             });
         }
@@ -435,10 +476,38 @@ impl SequenceEncoding {
         }
     }
 
-    /// The `XLog` toe `s`, if this sequence plan uses `XLog`.
+    /// Resolve quantization from `source` under [`crate::scheduling::SharedResources`]
+    /// admission and cooperative cancellation.
+    pub fn resolve_from_source_admitted(
+        source: &crate::source::FrameSource,
+        quantization: Quantization,
+        shared: &crate::scheduling::SharedResources,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Self> {
+        Self::validate_bits(quantization)?;
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        if quantization.is_preserve() {
+            return Ok(Self {
+                has_anchor: false,
+                src_bps: 0,
+                src_ceiling: 0,
+                has_src_lut: false,
+                src_lut: None,
+                plan: ResolvedQuantization::Preserve,
+            });
+        }
+        let (bytes, exclusive) = probe_admission_bytes(source, Compression::Uncompressed);
+        let _lease = shared.acquire_batch_host(bytes, exclusive, cancel)?;
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        let resolved = Self::resolve_from_source(source, quantization)?;
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        Ok(resolved)
+    }
+
+    /// The `XLog` toe `s`, if this sequence plan uses `XLog` log compression.
     pub fn solved_toe(&self) -> Option<f64> {
         match &self.plan {
-            ResolvedQuantization::XLog(plan) => Some(plan.solved_toe),
+            ResolvedQuantization::XLog(plan) => plan.solved_toe,
             _ => None,
         }
     }
@@ -451,11 +520,7 @@ impl SequenceEncoding {
     }
 
     fn apply_to_image(&self, rawimage: &mut RawImage) -> Result<()> {
-        if matches!(self.plan, ResolvedQuantization::Preserve) {
-            return Ok(());
-        }
-        if let ResolvedQuantization::PreserveWithBps { dst_bps } = self.plan {
-            rawimage.bps = usize::from(dst_bps);
+        if !self.has_anchor && matches!(self.plan, ResolvedQuantization::Preserve) {
             return Ok(());
         }
         let (bmin, bmax, ceiling) = source_linear_bounds(rawimage)?;
@@ -468,13 +533,32 @@ impl SequenceEncoding {
             self.src_bps,
             self.has_src_lut
         );
+        if let Some(ref expected_lut) = self.src_lut {
+            ensure!(
+                rawimage.linearization_table.as_deref() == Some(expected_lut.as_slice()),
+                "frame LinearizationTable differs from sequence anchor"
+            );
+        }
         ensure!(
             ceiling <= self.src_ceiling,
             "frame linear ceiling ({ceiling}) exceeds sequence anchor ceiling ({})",
             self.src_ceiling
         );
         match &self.plan {
-            ResolvedQuantization::Preserve | ResolvedQuantization::PreserveWithBps { .. } => Ok(()),
+            ResolvedQuantization::Preserve => Ok(()),
+            ResolvedQuantization::PreserveWithBps { dst_bps } => {
+                let dst_max = ((1u32 << *dst_bps) - 1) as u16;
+                if let RawImageData::Integer(ref samples) = rawimage.data
+                    && let Some(&max_val) = samples.iter().max()
+                {
+                    ensure!(
+                        max_val <= dst_max,
+                        "frame sample {max_val} exceeds target {dst_bps}-bit range (max {dst_max})"
+                    );
+                }
+                rawimage.bps = usize::from(*dst_bps);
+                Ok(())
+            }
             ResolvedQuantization::ExpandLinear { dst_bps } => {
                 if let (Some(table), RawImageData::Integer(samples)) =
                     (rawimage.linearization_table.take(), &mut rawimage.data)
@@ -488,12 +572,13 @@ impl SequenceEncoding {
                 Ok(())
             }
             ResolvedQuantization::XLog(plan) => {
-                // Verify per-frame black stays inside the sequence's 1:1 shadow band.
+                // Verify per-frame black stays strictly inside the sequence's
+                // guaranteed 1:1 shadow band `[black_min - neg_margin, exact_hi]`.
                 let band_lo = plan.black_min.saturating_sub(plan.neg_margin);
                 ensure!(
-                    bmin >= band_lo && bmax <= plan.src_ceiling,
-                    "frame black level [{bmin}, {bmax}] falls outside sequence XLog anchor band [{band_lo}, {}]",
-                    plan.src_ceiling
+                    bmin >= band_lo && bmax <= plan.exact_hi,
+                    "frame black level [{bmin}, {bmax}] falls outside sequence XLog 1:1 shadow band [{band_lo}, {}]",
+                    plan.exact_hi
                 );
                 plan.apply_to_image(rawimage)
             }
@@ -615,23 +700,43 @@ pub fn decode_rawler_input(
 
     let previews = if need_preview || need_thumbnail {
         let preview = if need_preview {
-            decoder.preview_image(&source, &params).ok().flatten()
+            match decoder.preview_image(&source, &params) {
+                Ok(img) => img,
+                Err(e) => {
+                    warnings.push(format!("requested preview could not be decoded: {e}"));
+                    None
+                }
+            }
         } else {
             None
         };
         let thumbnail = if need_thumbnail {
-            decoder
-                .thumbnail_image(&source, &params)
-                .ok()
-                .flatten()
-                .or_else(|| preview.clone())
-                .or_else(|| decoder.preview_image(&source, &params).ok().flatten())
+            match decoder.thumbnail_image(&source, &params) {
+                Ok(Some(img)) => Some(img),
+                Ok(None) => {
+                    preview
+                        .clone()
+                        .or_else(|| match decoder.preview_image(&source, &params) {
+                            Ok(img) => img,
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "requested thumbnail fallback preview could not be decoded: {e}"
+                                ));
+                                None
+                            }
+                        })
+                }
+                Err(e) => {
+                    warnings.push(format!("requested thumbnail could not be decoded: {e}"));
+                    preview.clone()
+                }
+            }
         } else {
             None
         };
         let write_preview = preview.map(|img| {
             Box::new(
-                move |dng: &mut DngWriter<BufWriter<&std::fs::File>>| -> Result<()> {
+                move |dng: &mut DngWriter<&mut BufWriter<&std::fs::File>>| -> Result<()> {
                     let mut sub = dng.subframe(1);
                     sub.preview(&img, PREVIEW_JPEG_QUALITY, None)
                         .context("write DNG preview")?;
@@ -642,7 +747,7 @@ pub fn decode_rawler_input(
         });
         let write_thumbnail = thumbnail.map(|img| {
             Box::new(
-                move |dng: &mut DngWriter<BufWriter<&std::fs::File>>| -> Result<()> {
+                move |dng: &mut DngWriter<&mut BufWriter<&std::fs::File>>| -> Result<()> {
                     dng.thumbnail(&img, None).context("write DNG thumbnail")?;
                     Ok(())
                 },
@@ -672,7 +777,8 @@ pub fn decode_rawler_input(
     ))
 }
 
-type PreviewWriterFn = Box<dyn FnOnce(&mut DngWriter<BufWriter<&std::fs::File>>) -> Result<()>>;
+type PreviewWriterFn =
+    Box<dyn for<'a, 'b> FnOnce(&mut DngWriter<&'a mut BufWriter<&'b std::fs::File>>) -> Result<()>>;
 
 /// Optional embedded preview/thumbnail writers fetched from the source decoder.
 #[derive(Default)]
@@ -746,10 +852,13 @@ pub fn recompress_file(
     sequence: Option<&SequenceEncoding>,
     cancel: &AtomicBool,
 ) -> Result<DngReport> {
-    let (pending, report) = recompress_file_pending(input, output, options, sequence, cancel)?;
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-    pending.finish()?;
-    Ok(report)
+    recompress_source(
+        &crate::source::FrameSource::still(input),
+        output,
+        options,
+        sequence,
+        cancel,
+    )
 }
 
 /// [`recompress_file`] returning an unpublished [`PendingFile`].
@@ -760,28 +869,8 @@ pub fn recompress_file_pending(
     sequence: Option<&SequenceEncoding>,
     cancel: &AtomicBool,
 ) -> Result<(PendingFile, DngReport)> {
-    options.validate()?;
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-    if options.compression.is_jxl() {
-        jxl_available().context("JPEG XL compression requires libjxl >= 0.11")?;
-    }
-
-    let input_bytes = std::fs::metadata(input).map(|m| m.len()).unwrap_or(0);
-    let t_dec = Instant::now();
-    let (dng_input, previews) = decode_rawler_input(
-        input,
-        options.verify_digest,
-        options.preview,
-        options.thumbnail,
-    )?;
-    let decode = t_dec.elapsed();
-    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-
-    write_dng_pending(
-        dng_input,
-        previews,
-        input_bytes,
-        decode,
+    recompress_source_pending(
+        &crate::source::FrameSource::still(input),
         output,
         options,
         sequence,
@@ -857,9 +946,10 @@ pub fn write_dng_pending(
     let has_thumb = options.thumbnail && previews.write_thumbnail.is_some();
 
     {
-        let writer = BufWriter::new(temp.as_file());
-        let mut dng = DngWriter::new_with_version(writer, DNG_VERSION_V1_7_1, DNG_VERSION_V1_7_1)
-            .context("initialize DNG writer")?;
+        let mut writer = BufWriter::new(temp.as_file());
+        let mut dng =
+            DngWriter::new_with_version(&mut writer, DNG_VERSION_V1_7_1, DNG_VERSION_V1_7_1)
+                .context("initialize DNG writer")?;
 
         // Write raw image: IFD0 directly unless a thumbnail occupies IFD0.
         let mut raw = if has_thumb {
@@ -903,7 +993,11 @@ pub fn write_dng_pending(
         for (tag, val) in &input.extra_root_tags {
             dng.root_ifd_mut().copy(std::iter::once((tag, val)));
         }
-        if !modifies_samples && let Some(ref id) = input.raw_data_unique_id {
+        if modifies_samples {
+            // Ensure neither DNG nor CR3 RawMetadata::unique_image_id survives
+            // when raw samples were modified or lossily encoded.
+            dng.root_ifd_mut().remove_tag(DngTag::RawDataUniqueID);
+        } else if let Some(ref id) = input.raw_data_unique_id {
             dng.root_ifd_mut()
                 .copy(std::iter::once((&(DngTag::RawDataUniqueID as u16), id)));
         }
@@ -926,6 +1020,7 @@ pub fn write_dng_pending(
         );
 
         dng.close().context("finalize DNG file")?;
+        writer.flush().context("flush DNG output buffer")?;
     }
     let encode = t_enc.elapsed();
     let output_bytes = temp.as_file().metadata().map(|m| m.len()).unwrap_or(0);
@@ -996,6 +1091,10 @@ fn validate_representation(rawimage: &RawImage, options: &RecompressOptions) -> 
             !matches!(options.compression, Compression::Lj92 { .. }),
             "lj92 compression does not support floating-point DNG sources"
         );
+        ensure!(
+            !matches!(options.compression, Compression::JxlLossless { .. }),
+            "lossless JXL does not preserve arbitrary 32-bit floating-point DNG sources without precision loss (use uncompressed or lossy JXL)"
+        );
     }
 
     if options.compression.is_jxl() {
@@ -1020,11 +1119,19 @@ fn validate_representation(rawimage: &RawImage, options: &RecompressOptions) -> 
 
 fn validate_post_quantize(rawimage: &RawImage, compression: Compression) -> Result<()> {
     if let RawImageData::Integer(ref samples) = rawimage.data
-        && matches!(compression, Compression::Lj92 { .. })
+        && matches!(
+            compression,
+            Compression::Lj92 { .. } | Compression::JxlLossless { .. }
+        )
     {
+        let min_bps = if matches!(compression, Compression::Lj92 { .. }) {
+            2
+        } else {
+            1
+        };
         ensure!(
-            (2..=16).contains(&rawimage.bps),
-            "lj92 requires bit depth in 2..=16, got {}",
+            (min_bps..=16).contains(&rawimage.bps),
+            "target codec requires bit depth in {min_bps}..=16, got {}",
             rawimage.bps
         );
         let max_allowed = ((1u32 << rawimage.bps) - 1) as u16;
@@ -1034,6 +1141,13 @@ fn validate_post_quantize(rawimage: &RawImage, compression: Compression) -> Resu
                 "stored sample {max_val} exceeds {}-bit range (max {max_allowed})",
                 rawimage.bps
             );
+            if let Some(ref table) = rawimage.linearization_table {
+                ensure!(
+                    usize::from(max_val) < table.len(),
+                    "stored sample {max_val} exceeds LinearizationTable length ({})",
+                    table.len()
+                );
+            }
         }
     }
     Ok(())
@@ -1128,57 +1242,84 @@ pub fn run_batch(
     summary
 }
 
-fn run_one_job(
-    job: &BatchJob,
-    shared: &crate::scheduling::SharedResources,
-    pool: &rayon::ThreadPool,
-    cancel: &Arc<AtomicBool>,
-) -> BatchOutcome {
-    let (bytes, exclusive) = match crate::source::probe(&job.source, crate::raw::Samples::Mosaic) {
+fn probe_admission_bytes(
+    source: &crate::source::FrameSource,
+    compression: Compression,
+) -> (usize, bool) {
+    match crate::source::probe(source, crate::raw::Samples::Mosaic) {
         Ok(Some(probed)) => {
             let cpp = match probed.layout {
                 crate::raw::Layout::Mosaic => 1,
                 crate::raw::Layout::Rgb => 3,
             };
             (
-                estimate_host_bytes(
-                    probed.size.width,
-                    probed.size.height,
-                    cpp,
-                    job.options.compression,
-                ),
+                estimate_host_bytes(probed.size.width, probed.size.height, cpp, compression),
                 false,
             )
         }
-        Ok(None) | Err(_) => {
-            let limit = shared.memory_limit();
-            ((16 * 1024 * 1024).min(limit).max(1), true)
-        }
-    };
-
-    let _lease = match shared.acquire_batch_host(bytes, exclusive, cancel) {
-        Ok(lease) => lease,
-        Err(e) => {
-            if cancel.load(Ordering::Relaxed) {
-                return BatchOutcome::Cancelled;
-            }
-            return BatchOutcome::Failed(format!("{e:#}"));
-        }
-    };
-
-    if cancel.load(Ordering::Relaxed) {
-        return BatchOutcome::Cancelled;
+        Ok(None) | Err(_) => (16 * 1024 * 1024, true),
     }
+}
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+fn run_one_job(
+    job: &BatchJob,
+    shared: &crate::scheduling::SharedResources,
+    pool: &rayon::ThreadPool,
+    cancel: &Arc<AtomicBool>,
+) -> BatchOutcome {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<DngReport> {
+        job.options.validate()?;
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+        if job.options.compression.is_jxl() {
+            jxl_available().context("JPEG XL compression requires libjxl >= 0.11")?;
+        }
+
+        let (bytes, exclusive) = probe_admission_bytes(&job.source, job.options.compression);
+        let mut lease = shared.acquire_batch_host(bytes, exclusive, cancel)?;
+        ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
         pool.install(|| {
-            recompress_source(
+            let input_bytes = match job.source.index {
+                None => std::fs::metadata(&job.source.path)
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                Some(_) => crate::source::stored_bytes(&job.source).unwrap_or(0) as u64,
+            };
+            let t_dec = Instant::now();
+            let (dng_input, previews) = crate::source::decode_dng_input(
                 &job.source,
+                job.options.verify_digest,
+                job.options.preview,
+                job.options.thumbnail,
+            )?;
+            let decode = t_dec.elapsed();
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+            // Reconcile unknown-size exclusive placeholder against real decoded
+            // dimensions before quantization and encoding allocate buffers.
+            if exclusive {
+                let actual_bytes = estimate_host_bytes(
+                    dng_input.rawimage.width,
+                    dng_input.rawimage.height,
+                    dng_input.rawimage.cpp,
+                    job.options.compression,
+                );
+                lease.reconcile_host(actual_bytes)?;
+            }
+
+            let (pending, report) = write_dng_pending(
+                dng_input,
+                previews,
+                input_bytes,
+                decode,
                 &job.output,
                 &job.options,
                 job.sequence.as_deref(),
                 cancel,
-            )
+            )?;
+            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+            pending.finish()?;
+            Ok(report)
         })
     }));
 

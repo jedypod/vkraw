@@ -641,6 +641,15 @@ impl VKrawApp {
         let id = self.next_run;
         self.next_run += 1;
         let sequences = self.queue.sequences().to_vec();
+        let sequence_anchors = sequences
+            .iter()
+            .map(|s| {
+                s.members
+                    .first()
+                    .and_then(|m| self.queue.frame(m.id))
+                    .map(|f| f.source.clone())
+            })
+            .collect();
         // The export fills the session's clip slots and reads those the
         // viewer filled, so previews and outputs share each clip's solve.
         let lateral_ca_source = (self.settings.lateral_ca == LateralCaMode::Sequence).then(|| {
@@ -656,6 +665,7 @@ impl VKrawApp {
                 .filter_map(|f| Some((*f, self.queue.input(*f)?)))
                 .collect(),
             sequences,
+            sequence_anchors,
             directory,
             effective: effective.clone(),
             lateral_ca_source,

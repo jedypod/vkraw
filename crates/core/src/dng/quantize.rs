@@ -25,11 +25,16 @@ pub struct XLogPlan {
     pub src_ceiling: u16,
     pub black_min: u16,
     pub black_max: u16,
+    /// Upper end of the guaranteed exact 1:1 band (`>= black_max`), giving
+    /// frame-to-frame optical-black drift headroom without leaving the 1:1 zone.
+    pub exact_hi: u16,
     pub dst_bps: u8,
     pub neg_margin: u16,
     pub coarse_codes: u16,
     pub black_code: u16,
-    pub solved_toe: f64,
+    /// Solved log toe `s`, or `None` when the positive range fits 1:1 above a
+    /// coarse dead-pixel floor.
+    pub solved_toe: Option<f64>,
     /// Inverse `LinearizationTable` (`0..=N` -> linear DN in `[0, src_ceiling]`).
     pub inv_lut: Vec<u16>,
     /// Forward lookup (`0..=src_ceiling` -> stored code in `0..=N`).
@@ -41,8 +46,8 @@ impl XLogPlan {
     /// integer linear data in `0..=src_ceiling` with optical-black anchor
     /// `[black_min, black_max]`, targeting `dst_bps` (`8..=16`).
     ///
-    /// Returns `Ok(None)` when `dst_bps` already has enough codes above
-    /// `black_max` for exact `1:1` linear storage without log compression.
+    /// Returns `Ok(None)` ONLY when `0..=src_ceiling` already fits `1:1` in
+    /// `dst_bps` without needing any `LinearizationTable`.
     pub fn build(
         black_min: u16,
         black_max: u16,
@@ -63,6 +68,10 @@ impl XLogPlan {
         );
 
         let n_max = (1u32 << dst_bps) - 1;
+        if u32::from(src_ceiling) <= n_max {
+            return Ok(None);
+        }
+
         // Default below-black 1:1 noise margin: ~1/128 of source range (32 DN on
         // 12-bit, 128 DN on 14-bit), capped at 1/16 of target codes so 10-bit
         // reserves at most 63 codes below black.
@@ -72,51 +81,85 @@ impl XLogPlan {
         let coarse_codes = floor_span.min(8);
 
         let inter_black_span = u32::from(black_max - black_min);
-        let linear_span = neg_margin + inter_black_span;
-        let black_code = coarse_codes + linear_span;
+        let base_black_code = coarse_codes + neg_margin + inter_black_span;
         ensure!(
-            black_code < n_max,
-            "black band ({black_code} codes) exhausts {dst_bps}-bit target range (max {n_max})"
+            base_black_code < n_max,
+            "black band ({base_black_code} codes) exhausts {dst_bps}-bit target range (max {n_max})"
         );
 
-        let pos_codes = n_max - black_code;
-        let pos_span = u32::from(src_ceiling - black_max);
-        if pos_codes >= pos_span {
-            return Ok(None);
-        }
+        // Reserve up to 4 DN of exact 1:1 headroom above black_max so minor
+        // per-frame optical-black drift (including .5 rounding crossings) stays
+        // strictly inside the 1:1 band.
+        let max_pos_headroom =
+            (n_max - base_black_code - 1).min(u32::from(src_ceiling - black_max).saturating_sub(1));
+        let pos_margin = 4u32.min(max_pos_headroom);
+        let exact_hi_u32 = u32::from(black_max) + pos_margin;
+        let exact_hi = exact_hi_u32 as u16;
+        let linear_span = neg_margin + inter_black_span + pos_margin;
+        let exact_hi_code = coarse_codes + linear_span;
 
-        let target_g = f64::from(pos_codes) / f64::from(pos_span);
-        let s = solve_toe(target_g)?;
-        let ln_denom = (1.0 / s).ln_1p();
-
+        let pos_codes = n_max - exact_hi_code;
+        let pos_span = u32::from(src_ceiling) - exact_hi_u32;
         let n_codes = (n_max + 1) as usize;
         let mut inv_lut = vec![0u16; n_codes];
 
-        // Zone 1: coarse floor `0..coarse_codes` -> `0..floor_span`
-        if coarse_codes > 0 {
-            for c in 0..coarse_codes {
-                let dn = (f64::from(c) * f64::from(floor_span) / f64::from(coarse_codes)).round();
-                inv_lut[c as usize] = dn as u16;
-            }
-        }
-        inv_lut[0] = 0;
+        let (final_coarse, final_neg_margin, final_black_code, final_exact_hi, solved_toe) =
+            if pos_codes >= pos_span {
+                // Absolute codes exceed target bit depth (src_ceiling > n_max),
+                // yet everything from below black up to src_ceiling fits 1:1
+                // once a coarse dead-pixel floor absorbs the excess below black.
+                let c = floor_span.clamp(1, 8);
+                let f_span = u32::from(src_ceiling) - n_max + c;
+                ensure!(
+                    f_span <= u32::from(black_min),
+                    "cannot fit [0..={src_ceiling}] into {dst_bps}-bit with black_min={black_min}"
+                );
+                for code in 0..c {
+                    let dn = (f64::from(code) * f64::from(f_span) / f64::from(c)).round();
+                    inv_lut[code as usize] = dn as u16;
+                }
+                inv_lut[0] = 0;
+                for code in c..=n_max {
+                    inv_lut[code as usize] = (f_span + (code - c)) as u16;
+                }
+                let actual_neg = u32::from(black_min) - f_span;
+                let actual_black_code = c + actual_neg + inter_black_span;
+                debug_assert_eq!(inv_lut[actual_black_code as usize], black_max);
+                (c, actual_neg, actual_black_code, src_ceiling, None)
+            } else {
+                let target_g = f64::from(pos_codes) / f64::from(pos_span);
+                let s = solve_toe(target_g)?;
+                let ln_denom = (1.0 / s).ln_1p();
 
-        // Zone 2: exact 1:1 below-black & inter-black band `coarse_codes..=black_code`
-        for i in 0..=linear_span {
-            inv_lut[(coarse_codes + i) as usize] = (floor_span + i) as u16;
-        }
-        debug_assert_eq!(inv_lut[black_code as usize], black_max);
+                // Zone 1: coarse floor `0..coarse_codes` -> `0..floor_span`
+                if coarse_codes > 0 {
+                    for c in 0..coarse_codes {
+                        let dn = (f64::from(c) * f64::from(floor_span) / f64::from(coarse_codes))
+                            .round();
+                        inv_lut[c as usize] = dn as u16;
+                    }
+                }
+                inv_lut[0] = 0;
 
-        // Zone 3: C1 log body `(black_code + 1)..=n_max` -> `(black_max + 1)..=src_ceiling`
-        for c in (black_code + 1)..=n_max {
-            let y = f64::from(c - black_code) / f64::from(pos_codes);
-            let x = s * (y * ln_denom).exp_m1();
-            let dn = (f64::from(black_max) + f64::from(pos_span) * x)
-                .round()
-                .clamp(f64::from(black_max), f64::from(src_ceiling));
-            inv_lut[c as usize] = dn as u16;
-        }
-        inv_lut[n_max as usize] = src_ceiling;
+                // Zone 2: exact 1:1 shadow & optical-black band `coarse_codes..=exact_hi_code`
+                for i in 0..=linear_span {
+                    inv_lut[(coarse_codes + i) as usize] = (floor_span + i) as u16;
+                }
+                debug_assert_eq!(inv_lut[base_black_code as usize], black_max);
+                debug_assert_eq!(inv_lut[exact_hi_code as usize], exact_hi);
+
+                // Zone 3: C1 log body `(exact_hi_code + 1)..=n_max` -> `(exact_hi + 1)..=src_ceiling`
+                for c in (exact_hi_code + 1)..=n_max {
+                    let y = f64::from(c - exact_hi_code) / f64::from(pos_codes);
+                    let x = s * (y * ln_denom).exp_m1();
+                    let dn = (f64::from(exact_hi) + f64::from(pos_span) * x)
+                        .round()
+                        .clamp(f64::from(exact_hi), f64::from(src_ceiling));
+                    inv_lut[c as usize] = dn as u16;
+                }
+                inv_lut[n_max as usize] = src_ceiling;
+                (coarse_codes, neg_margin, base_black_code, exact_hi, Some(s))
+            };
 
         // Verify strict monotonicity (guaranteed by slope <= 1 and C <= floor_span).
         for c in 1..n_codes {
@@ -134,11 +177,12 @@ impl XLogPlan {
             src_ceiling,
             black_min,
             black_max,
+            exact_hi: final_exact_hi,
             dst_bps,
-            neg_margin: neg_margin as u16,
-            coarse_codes: coarse_codes as u16,
-            black_code: black_code as u16,
-            solved_toe: s,
+            neg_margin: final_neg_margin as u16,
+            coarse_codes: final_coarse as u16,
+            black_code: final_black_code as u16,
+            solved_toe,
             inv_lut,
             fwd_lut,
         }))
@@ -319,8 +363,29 @@ pub fn source_linear_bounds(rawimage: &RawImage) -> Result<(u16, u16, u16)> {
         bmin = 0.0;
         bmax = 0.0;
     }
-    let black_min = bmin.round().clamp(0.0, f64::from(ceiling)) as u16;
-    let black_max = bmax.round().clamp(0.0, f64::from(ceiling)) as u16;
+    // Include horizontal and vertical BlackLevelDelta arrays in the effective
+    // black range so row/column black offsets never fall outside the 1:1 band.
+    let delta_bounds = |arr: &[SRational]| -> Result<(f64, f64)> {
+        if arr.is_empty() {
+            return Ok((0.0, 0.0));
+        }
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for r in arr {
+            let v = f64::from(r.as_f32());
+            ensure!(v.is_finite(), "non-finite BlackLevelDelta in source image");
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        Ok((lo, hi))
+    };
+    let (dh_min, dh_max) = delta_bounds(&rawimage.blacklevel.delta_h)?;
+    let (dv_min, dv_max) = delta_bounds(&rawimage.blacklevel.delta_v)?;
+    let black_min = (bmin + dh_min + dv_min)
+        .floor()
+        .clamp(0.0, f64::from(ceiling)) as u16;
+    let black_max = (bmax + dh_max + dv_max)
+        .ceil()
+        .clamp(0.0, f64::from(ceiling)) as u16;
 
     Ok((black_min, black_max, ceiling))
 }
@@ -440,9 +505,10 @@ mod tests {
                 assert!(pair[1] > pair[0], "{b}->{w}@{dst}: {:?}", pair);
             }
 
-            // Every DN in [b - margin, b] round-trips bit-for-bit exactly.
+            // Every DN in [b - margin, exact_hi] round-trips bit-for-bit exactly.
+            assert!(plan.exact_hi >= b);
             let start = b - plan.neg_margin;
-            for dn in start..=b {
+            for dn in start..=plan.exact_hi {
                 let code = plan.fwd_lut[dn as usize];
                 assert_eq!(
                     plan.inv_lut[code as usize], dn,
@@ -480,6 +546,51 @@ mod tests {
 
         // 12-bit into 12-bit needs no log compression.
         assert!(XLogPlan::build(256, 256, 4095, 12).unwrap().is_none());
+
+        // High black (3200) with ceiling 4095 into 10-bit: positive span fits 1:1
+        // once a coarse dead-pixel floor absorbs codes below black.
+        let high = XLogPlan::build(3200, 3200, 4095, 10).unwrap().unwrap();
+        assert_eq!(high.inv_lut.len(), 1024);
+        assert!(high.solved_toe.is_none());
+        assert_eq!(high.inv_lut[0], 0);
+        assert_eq!(high.inv_lut[high.black_code as usize], 3200);
+        assert_eq!(*high.inv_lut.last().unwrap(), 4095);
+        for c in 1..1024 {
+            assert!(high.inv_lut[c] > high.inv_lut[c - 1]);
+        }
+        for dn in 3200..=4095u16 {
+            assert_eq!(high.inv_lut[high.fwd_lut[dn as usize] as usize], dn);
+        }
+    }
+
+    #[test]
+    fn source_linear_bounds_includes_black_level_deltas() {
+        use rawler::{
+            CFA,
+            decoders::Camera,
+            pixarray::PixU16,
+            rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel},
+        };
+        let mut cam = Camera::new();
+        cam.cfa = CFA::new("RGGB");
+        let mut bl = BlackLevel::new(&[256u32, 256, 256, 256], 2, 2, 1);
+        bl.delta_h = vec![SRational::new(-5, 1), SRational::new(3, 1)];
+        bl.delta_v = vec![SRational::new(-2, 1), SRational::new(4, 1)];
+        let mut img = RawImage::new(
+            cam.clone(),
+            PixU16::new_with(vec![250, 256, 2000, 4095], 2, 2),
+            1,
+            [1.0; 4],
+            RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+            Some(bl),
+            Some(WhiteLevel::new(vec![4095])),
+            false,
+        );
+        img.bps = 12;
+        let (bmin, bmax, ceiling) = source_linear_bounds(&img).unwrap();
+        assert_eq!(bmin, 249);
+        assert_eq!(bmax, 263);
+        assert_eq!(ceiling, 4095);
     }
 
     #[test]

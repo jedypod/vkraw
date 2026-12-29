@@ -372,8 +372,9 @@ impl Mlv {
         use rawler::{
             CFA, RawImage,
             camera_profile::CameraProfile,
-            decoders::{Camera, DefaultScale},
-            formats::tiff::{SRational, Value},
+            decoders::{Camera, DefaultScale, RawMetadata},
+            exif::Exif,
+            formats::tiff::{Rational, SRational, Value},
             imgop::{Dim2, Point, Rect as RRect, xyz::Illuminant},
             pixarray::PixU16,
             rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel},
@@ -451,6 +452,57 @@ impl Mlv {
             rawimage.camera_profiles.push(profile);
         }
 
+        let captured_str = info.recorded_at.as_ref().map(|t| {
+            format!(
+                "{:04}:{:02}:{:02} {:02}:{:02}:{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            )
+        });
+        let capture_time = captured_str.as_deref().and_then(super::local_time);
+
+        let mut exif = Exif {
+            orientation: Some(1),
+            date_time_original: captured_str.clone(),
+            create_date: captured_str,
+            ..Default::default()
+        };
+        if let Some(exp) = &meta.exposure {
+            if exp.shutter_us > 0
+                && let Ok(us) = u32::try_from(exp.shutter_us)
+            {
+                exif.exposure_time = Some(Rational::new(us, 1_000_000));
+            }
+            if exp.iso_value > 0 {
+                exif.iso_speed = Some(exp.iso_value);
+                if let Ok(iso16) = u16::try_from(exp.iso_value) {
+                    exif.iso_speed_ratings = Some(iso16);
+                }
+            }
+        }
+        if let Some(lens) = &meta.lens {
+            let lens_name = lens.name_str().trim();
+            if !lens_name.is_empty() {
+                exif.lens_model = Some(lens_name.to_owned());
+            }
+            if lens.aperture_x100 > 0 {
+                exif.fnumber = Some(Rational::new(u32::from(lens.aperture_x100), 100));
+            }
+            if lens.focal_length_mm > 0 {
+                exif.focal_length = Some(Rational::new(u32::from(lens.focal_length_mm), 1));
+            }
+        }
+        if !info.camera.serial.is_empty() {
+            exif.serial_number = Some(info.camera.serial.clone());
+        }
+        let metadata = RawMetadata {
+            exif,
+            make: make.into(),
+            model: model.into(),
+            lens: None,
+            unique_image_id: None,
+            rating: None,
+        };
+
         let mut extra_root_tags = Vec::new();
         let (fps_n, fps_d) = info.fps_rational;
         if fps_n > 0 && fps_d > 0 {
@@ -468,13 +520,13 @@ impl Mlv {
 
         Ok(crate::dng::DngInput {
             rawimage,
-            metadata: None,
+            metadata: Some(metadata),
             extra_root_tags,
             extra_raw_tags: Vec::new(),
             xmp: None,
             drop_makernotes: false,
             raw_data_unique_id: None,
-            capture_time: None,
+            capture_time,
             warnings: self.warnings.clone(),
         })
     }

@@ -55,6 +55,7 @@ fn gui_export(input: &Path, output: &Path, settings: &Settings) -> PathBuf {
             kind: RunKind::Selection,
             frames: vec![(id, queue.input(id).unwrap())],
             sequences: queue.sequences().to_vec(),
+            sequence_anchors: Vec::new(),
             directory: output.to_owned(),
             effective: settings.resolve(&Registries::BUILTIN).unwrap(),
             lateral_ca_source: None,

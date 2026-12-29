@@ -565,7 +565,8 @@ impl Clip for ProResRaw {
         use rawler::{
             CFA, RawImage,
             camera_profile::CameraProfile,
-            decoders::Camera,
+            decoders::{Camera, RawMetadata},
+            exif::Exif,
             formats::tiff::{SRational, Value},
             imgop::{Dim2, Point, Rect as RRect, xyz::Illuminant},
             pixarray::PixU16,
@@ -613,7 +614,7 @@ impl Clip for ProResRaw {
         rawimage.bps = bps;
         let vendor = make(frame.header.vendor);
         rawimage.clean_make = vendor.clone();
-        rawimage.make = vendor;
+        rawimage.make = vendor.clone();
         rawimage.clean_model = "ProRes RAW".into();
         rawimage.model = "ProRes RAW".into();
         rawimage.active_area = Some(RRect::new(
@@ -624,7 +625,8 @@ impl Clip for ProResRaw {
             Point::new(crop_rect.x, crop_rect.y),
             Dim2::new(crop_rect.width, crop_rect.height),
         ));
-        rawimage.orientation = Some(rawler::Orientation::Normal);
+        let orient_u16 = u16::from(self.track.orientation.exif());
+        rawimage.orientation = rawler::Orientation::from_u16(orient_u16);
 
         let gain_ev = f64::from(frame.header.gain).log2();
         if gain_ev.is_finite() && (-16.0..=16.0).contains(&gain_ev) {
@@ -645,6 +647,22 @@ impl Clip for ProResRaw {
         );
         rawimage.camera_profiles.push(profile);
 
+        let captured_str = self.track.creation_time.map(timestamp);
+        let capture_time = captured_str.as_deref().and_then(super::local_time);
+        let metadata = RawMetadata {
+            exif: Exif {
+                orientation: Some(orient_u16),
+                date_time_original: captured_str.clone(),
+                create_date: captured_str,
+                ..Default::default()
+            },
+            make: vendor,
+            model: "ProRes RAW".into(),
+            lens: None,
+            unique_image_id: None,
+            rating: None,
+        };
+
         let mut extra_root_tags = Vec::new();
         let (fps_n, fps_d) = self.track.fps;
         if fps_n > 0 && fps_d > 0 {
@@ -659,13 +677,13 @@ impl Clip for ProResRaw {
 
         Ok(crate::dng::DngInput {
             rawimage,
-            metadata: None,
+            metadata: Some(metadata),
             extra_root_tags,
             extra_raw_tags: Vec::new(),
             xmp: None,
             drop_makernotes: false,
             raw_data_unique_id: None,
-            capture_time: None,
+            capture_time,
             warnings,
         })
     }

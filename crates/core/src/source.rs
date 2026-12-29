@@ -381,7 +381,7 @@ pub fn captured_at(source: &FrameSource) -> Option<SystemTime> {
     local_time(&shot_info(source).ok()?.captured?)
 }
 /// `recorded`, as `YYYY:MM:DD HH:MM:SS` wall-clock time, in the local zone.
-fn local_time(recorded: &str) -> Option<SystemTime> {
+pub(crate) fn local_time(recorded: &str) -> Option<SystemTime> {
     let time = chrono::NaiveDateTime::parse_from_str(recorded, "%Y:%m:%d %H:%M:%S").ok()?;
     Some(time.and_local_timezone(chrono::Local).earliest()?.into())
 }

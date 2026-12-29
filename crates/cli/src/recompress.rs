@@ -19,7 +19,7 @@ use vkraw_app::{
     sequence,
     sequence_name::{self, Naming, Template},
     settings::Existing,
-    sidecars::{self, SidecarScope},
+    sidecars::{self, ScopeItem},
 };
 use vkraw_core::{
     dng::{
@@ -388,34 +388,27 @@ fn execute(cli: RecompressCli) -> Result<()> {
     }
 
     // Plan sidecar copies alongside frame outputs (rejecting any collision up front).
+    let seq_count = sequences.len();
     let planned_sidecars = if cli.copy_sidecars {
-        let mut scopes = Vec::new();
-        let mut handled_seqs = HashSet::new();
-        for (i, (input, entry)) in inputs.iter().zip(&plan.entries).enumerate() {
-            let Some(src_dir) = input.source.path.parent() else {
-                continue;
-            };
-            let Some(dst_dir) = entry.output.parent() else {
-                continue;
-            };
-            if let Some(&seq_idx) = seq_of.get(&i) {
-                if handled_seqs.insert(seq_idx) && !sequences[seq_idx].key.clip {
-                    scopes.push(SidecarScope {
-                        src_dir: src_dir.to_path_buf(),
-                        dst_dir: dst_dir.to_path_buf(),
-                        only_matching_files: None,
-                        group: Some(seq_idx),
-                    });
-                }
-            } else {
-                scopes.push(SidecarScope {
-                    src_dir: src_dir.to_path_buf(),
-                    dst_dir: dst_dir.to_path_buf(),
-                    only_matching_files: Some(vec![input.source.path.clone()]),
-                    group: None,
+        let items: Vec<ScopeItem<'_>> = inputs
+            .iter()
+            .zip(&plan.entries)
+            .enumerate()
+            .map(|(i, (input, entry))| {
+                let seq_idx = seq_of.get(&i).copied();
+                let (is_clip, total) = seq_idx.map_or((false, 0), |s| {
+                    (sequences[s].key.clip, sequences[s].members.len())
                 });
-            }
-        }
+                ScopeItem {
+                    source_path: &input.source.path,
+                    output_path: &entry.output,
+                    sequence: seq_idx,
+                    is_clip,
+                    sequence_total_members: total,
+                }
+            })
+            .collect();
+        let scopes = sidecars::build_scopes(&items, seq_count);
         let frame_outputs: Vec<PathBuf> = plan.entries.iter().map(|e| e.output.clone()).collect();
         sidecars::plan(&scopes, &frame_outputs, cli.overwrite)?
     } else {
@@ -423,45 +416,6 @@ fn execute(cli: RecompressCli) -> Result<()> {
     };
 
     plan.create_directories()?;
-
-    // Resolve one SequenceEncoding per sequence from its first readable frame.
-    let mut seq_encodings: Vec<Option<Arc<SequenceEncoding>>> = vec![None; sequences.len()];
-    if !options.quantization.is_preserve() {
-        for (seq_idx, seq) in sequences.iter().enumerate() {
-            for m in &seq.members {
-                if let Ok(enc) = SequenceEncoding::resolve_from_source(
-                    &inputs[m.id].source,
-                    options.quantization,
-                ) {
-                    seq_encodings[seq_idx] = Some(Arc::new(enc));
-                    break;
-                }
-            }
-        }
-    }
-
-    let mut jobs = Vec::new();
-    let mut job_seq: Vec<Option<usize>> = Vec::new();
-    let mut skipped = 0usize;
-    let mut succeeded_seqs: HashSet<usize> = HashSet::new();
-
-    for (i, entry) in plan.entries.iter().enumerate() {
-        let sidx = seq_of.get(&i).copied();
-        if entry.action == Action::Skip {
-            skipped += 1;
-            if let Some(s) = sidx {
-                succeeded_seqs.insert(s);
-            }
-            continue;
-        }
-        jobs.push(BatchJob {
-            source: entry.input.clone(),
-            output: entry.output.clone(),
-            options: options.clone(),
-            sequence: sidx.and_then(|s| seq_encodings[s].clone()),
-        });
-        job_seq.push(sidx);
-    }
 
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -484,6 +438,79 @@ fn execute(cli: RecompressCli) -> Result<()> {
     }
     let shared = SharedResources::new(&schedule)?;
 
+    // Resolve one SequenceEncoding per sequence from its first frame under
+    // shared admission and cancellation; propagate anchor errors honestly.
+    let active_seqs: HashSet<usize> = plan
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.action == Action::Write)
+        .filter_map(|(i, _)| seq_of.get(&i).copied())
+        .collect();
+    let mut seq_encodings: Vec<Option<Result<Arc<SequenceEncoding>, String>>> =
+        vec![None; seq_count];
+    if !options.quantization.is_preserve() {
+        for (seq_idx, seq) in sequences.iter().enumerate() {
+            if !active_seqs.contains(&seq_idx) {
+                continue;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(first) = seq.members.first() {
+                let res = SequenceEncoding::resolve_from_source_admitted(
+                    &inputs[first.id].source,
+                    options.quantization,
+                    &shared,
+                    &cancel,
+                )
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}"));
+                seq_encodings[seq_idx] = Some(res);
+            }
+        }
+    }
+
+    let mut jobs = Vec::new();
+    let mut job_group: Vec<usize> = Vec::new();
+    let mut skipped = 0usize;
+    let mut pre_failed = 0usize;
+    let mut pre_cancelled = 0usize;
+    let mut succeeded_groups: HashSet<usize> = HashSet::new();
+
+    for (i, entry) in plan.entries.iter().enumerate() {
+        let sidx = seq_of.get(&i).copied();
+        let group = sidx.unwrap_or(seq_count + i);
+        if entry.action == Action::Skip {
+            skipped += 1;
+            succeeded_groups.insert(group);
+            continue;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            pre_cancelled += 1;
+            continue;
+        }
+        let sequence = match sidx.and_then(|s| seq_encodings[s].as_ref()) {
+            Some(Ok(enc)) => Some(Arc::clone(enc)),
+            Some(Err(err)) => {
+                pre_failed += 1;
+                eprintln!(
+                    "FAILED {}: sequence quantization anchor failed: {err}",
+                    entry.input
+                );
+                continue;
+            }
+            None => None,
+        };
+        jobs.push(BatchJob {
+            source: entry.input.clone(),
+            output: entry.output.clone(),
+            options: options.clone(),
+            sequence,
+        });
+        job_group.push(group);
+    }
+
     let total_write = jobs.len();
     let mut done = 0usize;
     let summary = dng::run_batch(&jobs, &shared, &cancel, |idx, outcome| {
@@ -491,9 +518,7 @@ fn execute(cli: RecompressCli) -> Result<()> {
         let job = &jobs[idx];
         match outcome {
             BatchOutcome::Succeeded(r) => {
-                if let Some(s) = job_seq[idx] {
-                    succeeded_seqs.insert(s);
-                }
+                succeeded_groups.insert(job_group[idx]);
                 let pct = if r.input_bytes > 0 {
                     100.0 * (r.output_bytes as f64) / (r.input_bytes as f64)
                 } else {
@@ -518,7 +543,7 @@ fn execute(cli: RecompressCli) -> Result<()> {
     });
 
     let sc_summary = if !cancel.load(Ordering::Relaxed) && !planned_sidecars.is_empty() {
-        sidecars::execute(&planned_sidecars, &succeeded_seqs, cli.overwrite)
+        sidecars::execute(&planned_sidecars, &succeeded_groups, cli.overwrite, &cancel)
     } else {
         sidecars::CopySummary::default()
     };
@@ -526,6 +551,8 @@ fn execute(cli: RecompressCli) -> Result<()> {
         eprintln!("sidecar error: {err}");
     }
 
+    let total_failed = summary.failed + pre_failed;
+    let total_cancelled = summary.cancelled + pre_cancelled;
     let ratio = if summary.input_bytes > 0 {
         100.0 * (summary.output_bytes as f64) / (summary.input_bytes as f64)
     } else {
@@ -535,8 +562,8 @@ fn execute(cli: RecompressCli) -> Result<()> {
         "done: {} ok, {} skipped, {} failed, {} cancelled | {:.2} MB -> {:.2} MB ({ratio:.1}%) in {:.2}s{}",
         summary.succeeded,
         skipped,
-        summary.failed,
-        summary.cancelled,
+        total_failed,
+        total_cancelled,
         summary.input_bytes as f64 / 1e6,
         summary.output_bytes as f64 / 1e6,
         summary.elapsed.as_secs_f64(),
@@ -550,10 +577,10 @@ fn execute(cli: RecompressCli) -> Result<()> {
         }
     );
 
-    if summary.failed > 0 || !sc_summary.errors.is_empty() {
+    if total_failed > 0 || !sc_summary.errors.is_empty() {
         bail!(
             "{} frame(s) and {} sidecar(s) failed",
-            summary.failed,
+            total_failed,
             sc_summary.errors.len()
         );
     }

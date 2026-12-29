@@ -23,7 +23,7 @@ use crate::{
     sequence::Sequence,
     sequence_name::{self, Naming},
     settings::{DngExportOptions, Effective, Existing},
-    sidecars::{self, SidecarScope},
+    sidecars::{self, ScopeItem},
     stages,
     view::ViewImage,
 };
@@ -65,6 +65,10 @@ pub struct RunSpec {
     /// The queue's sequences, so submitted frames are named as members of
     /// their whole sequence.
     pub sequences: Vec<Arc<Sequence<FrameId>>>,
+    /// Anchor source (first frame) for each sequence in [`Self::sequences`],
+    /// so partial selections and retries resolve the exact same sequence-wide
+    /// DNG quantization plan as a full-queue export.
+    pub sequence_anchors: Vec<Option<FrameSource>>,
     /// The output folder; frames keep their source tree beneath it.
     pub directory: PathBuf,
     pub effective: Effective,
@@ -1775,12 +1779,38 @@ fn run_dng(
     running: Arc<AtomicBool>,
     start: Instant,
 ) {
+    struct RunningGuard {
+        running: Arc<AtomicBool>,
+        finished: bool,
+        inner: Option<(mpsc::Sender<Event>, Repaint, u64)>,
+    }
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            self.running.store(false, Ordering::Release);
+            if !self.finished
+                && let Some((tx, repaint, run)) = self.inner.take()
+            {
+                let _ = tx.send(Event::Export(ExportEvent::Rejected {
+                    run,
+                    message: "internal panic during DNG export".into(),
+                }));
+                repaint();
+            }
+        }
+    }
+
     use vkraw_core::{
         color::exposure::ClipExposure,
         dng::{self, BaselineExposurePolicy, BatchJob, BatchOutcome, SequenceEncoding},
     };
     let run = spec.id;
-    let reject = |message: String| {
+    let mut guard = RunningGuard {
+        running: Arc::clone(&running),
+        finished: false,
+        inner: Some((inner.events.clone(), Arc::clone(&inner.repaint), run)),
+    };
+    let reject = |guard: &mut RunningGuard, message: String| {
+        guard.finished = true;
         running.store(false, Ordering::Release);
         inner.emit(Event::Export(ExportEvent::Rejected { run, message }));
     };
@@ -1800,7 +1830,7 @@ fn run_dng(
         )
     }) {
         Ok(plan) => plan,
-        Err(e) => return reject(format!("{e:#}")),
+        Err(e) => return reject(&mut guard, format!("{e:#}")),
     };
 
     // Map each submitted FrameId to its sequence index in `spec.sequences`.
@@ -1811,38 +1841,31 @@ fn run_dng(
         }
     }
 
+    let seq_count = spec.sequences.len();
     let planned_sidecars = if options.copy_sidecars {
-        let mut scopes = Vec::new();
-        let mut handled_seqs = HashSet::new();
-        for ((frame_id, input), entry) in spec.frames.iter().zip(&plan.entries) {
-            let Some(src_dir) = input.source.path.parent() else {
-                continue;
-            };
-            let Some(dst_dir) = entry.output.parent() else {
-                continue;
-            };
-            if let Some(&seq_idx) = seq_of.get(frame_id) {
-                if handled_seqs.insert(seq_idx) && !spec.sequences[seq_idx].key.clip {
-                    scopes.push(SidecarScope {
-                        src_dir: src_dir.to_path_buf(),
-                        dst_dir: dst_dir.to_path_buf(),
-                        only_matching_files: None,
-                        group: Some(seq_idx),
-                    });
-                }
-            } else {
-                scopes.push(SidecarScope {
-                    src_dir: src_dir.to_path_buf(),
-                    dst_dir: dst_dir.to_path_buf(),
-                    only_matching_files: Some(vec![input.source.path.clone()]),
-                    group: None,
+        let items: Vec<ScopeItem<'_>> = spec
+            .frames
+            .iter()
+            .zip(&plan.entries)
+            .map(|((frame_id, input), entry)| {
+                let seq_idx = seq_of.get(frame_id).copied();
+                let (is_clip, total) = seq_idx.map_or((false, 0), |s| {
+                    (spec.sequences[s].key.clip, spec.sequences[s].members.len())
                 });
-            }
-        }
+                ScopeItem {
+                    source_path: &input.source.path,
+                    output_path: &entry.output,
+                    sequence: seq_idx,
+                    is_clip,
+                    sequence_total_members: total,
+                }
+            })
+            .collect();
+        let scopes = sidecars::build_scopes(&items, seq_count);
         let frame_outputs: Vec<PathBuf> = plan.entries.iter().map(|e| e.output.clone()).collect();
         match sidecars::plan(&scopes, &frame_outputs, overwrite) {
             Ok(p) => p,
-            Err(e) => return reject(format!("{e:#}")),
+            Err(e) => return reject(&mut guard, format!("{e:#}")),
         }
     } else {
         Vec::new()
@@ -1850,15 +1873,14 @@ fn run_dng(
 
     let mut writes = Vec::new();
     let mut skipped = Vec::new();
-    let mut succeeded_seqs: HashSet<usize> = HashSet::new();
-    for ((id, _), entry) in spec.frames.iter().zip(&plan.entries) {
+    let mut succeeded_groups: HashSet<usize> = HashSet::new();
+    for (idx, ((id, _), entry)) in spec.frames.iter().zip(&plan.entries).enumerate() {
+        let group = seq_of.get(id).copied().unwrap_or(seq_count + idx);
         match entry.action {
             Action::Write => writes.push((*id, entry.output.clone())),
             Action::Skip => {
                 skipped.push((*id, entry.output.clone()));
-                if let Some(&seq_idx) = seq_of.get(id) {
-                    succeeded_seqs.insert(seq_idx);
-                }
+                succeeded_groups.insert(group);
             }
         }
     }
@@ -1868,11 +1890,11 @@ fn run_dng(
     } else {
         match inner.shared_resources(&spec.effective) {
             Ok(shared) => Some(shared),
-            Err(e) => return reject(format!("{e:#}")),
+            Err(e) => return reject(&mut guard, format!("{e:#}")),
         }
     };
     if let Err(e) = plan.create_directories() {
-        return reject(format!("{e:#}"));
+        return reject(&mut guard, format!("{e:#}"));
     }
 
     inner.emit(Event::Export(ExportEvent::Started {
@@ -1889,37 +1911,92 @@ fn run_dng(
     };
 
     if let Some(shared) = shared {
-        // Resolve one SequenceEncoding per sequence from its earliest available frame.
+        // Resolve one SequenceEncoding per sequence from its deterministic
+        // full-sequence anchor under shared admission and cancellation.
         let frame_sources: HashMap<FrameId, &FrameSource> = spec
             .frames
             .iter()
             .map(|(id, input)| (*id, &input.source))
             .collect();
-        let mut seq_encodings: Vec<Option<Arc<SequenceEncoding>>> =
-            vec![None; spec.sequences.len()];
+        let active_seqs: HashSet<usize> = spec
+            .frames
+            .iter()
+            .zip(&plan.entries)
+            .filter(|(_, e)| e.action == Action::Write)
+            .filter_map(|((id, _), _)| seq_of.get(id).copied())
+            .collect();
+
+        let mut seq_encodings: Vec<Option<Result<Arc<SequenceEncoding>, String>>> =
+            vec![None; seq_count];
         if !options.options.quantization.is_preserve() {
-            for (seq_idx, seq) in spec.sequences.iter().enumerate() {
-                for m in &seq.members {
-                    let Some(&src) = frame_sources.get(&m.id) else {
-                        continue;
-                    };
-                    if let Ok(enc) =
-                        SequenceEncoding::resolve_from_source(src, options.options.quantization)
-                    {
-                        seq_encodings[seq_idx] = Some(Arc::new(enc));
-                        break;
-                    }
+            for (seq_idx, slot) in seq_encodings.iter_mut().enumerate() {
+                if !active_seqs.contains(&seq_idx) {
+                    continue;
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let anchor = spec
+                    .sequence_anchors
+                    .get(seq_idx)
+                    .and_then(|a| a.as_ref())
+                    .or_else(|| {
+                        spec.sequences[seq_idx]
+                            .members
+                            .iter()
+                            .find_map(|m| frame_sources.get(&m.id).copied())
+                    });
+                if let Some(src) = anchor {
+                    let res = SequenceEncoding::resolve_from_source_admitted(
+                        src,
+                        options.options.quantization,
+                        &shared,
+                        &cancel,
+                    )
+                    .map(Arc::new)
+                    .map_err(|e| format!("{e:#}"));
+                    *slot = Some(res);
                 }
             }
         }
 
         let mut jobs = Vec::with_capacity(writes.len());
-        let mut job_meta: Vec<(FrameId, Option<usize>)> = Vec::with_capacity(writes.len());
-        for ((frame_id, _), entry) in spec.frames.iter().zip(&plan.entries) {
+        let mut job_meta: Vec<(FrameId, usize)> = Vec::with_capacity(writes.len());
+        for (idx, ((frame_id, _), entry)) in spec.frames.iter().zip(&plan.entries).enumerate() {
             if entry.action != Action::Write {
                 continue;
             }
             let seq_idx = seq_of.get(frame_id).copied();
+            let group = seq_idx.unwrap_or(seq_count + idx);
+
+            if cancel.load(Ordering::Relaxed) {
+                summary.cancelled += 1;
+                inner.emit(Event::Export(ExportEvent::Frame {
+                    run,
+                    frame: *frame_id,
+                    output: entry.output.clone(),
+                    outcome: FrameOutcome::Cancelled,
+                }));
+                continue;
+            }
+
+            let sequence = match seq_idx.and_then(|s| seq_encodings[s].as_ref()) {
+                Some(Ok(enc)) => Some(Arc::clone(enc)),
+                Some(Err(err)) => {
+                    summary.failed += 1;
+                    inner.emit(Event::Export(ExportEvent::Frame {
+                        run,
+                        frame: *frame_id,
+                        output: entry.output.clone(),
+                        outcome: FrameOutcome::Failed(format!(
+                            "sequence quantization anchor failed: {err}"
+                        )),
+                    }));
+                    continue;
+                }
+                None => None,
+            };
+
             let mut frame_opts = options.options.clone();
             frame_opts.baseline_exposure = if options.write_baseline_exposure {
                 match spec.effective.develop.for_frame(&entry.input).clip_exposure {
@@ -1934,20 +2011,18 @@ fn run_dng(
                 source: entry.input.clone(),
                 output: entry.output.clone(),
                 options: frame_opts,
-                sequence: seq_idx.and_then(|s| seq_encodings[s].clone()),
+                sequence,
             });
-            job_meta.push((*frame_id, seq_idx));
+            job_meta.push((*frame_id, group));
         }
 
         let batch = dng::run_batch(&jobs, &shared, &cancel, |idx, outcome| {
-            let (frame_id, seq_idx) = job_meta[idx];
+            let (frame_id, group) = job_meta[idx];
             let output = jobs[idx].output.clone();
             let frame_outcome = match outcome {
                 BatchOutcome::Succeeded(r) => {
                     summary.succeeded += 1;
-                    if let Some(s) = seq_idx {
-                        succeeded_seqs.insert(s);
-                    }
+                    succeeded_groups.insert(group);
                     FrameOutcome::Succeeded(FrameTimings {
                         decode: r.decode,
                         encode: r.quantize + r.encode,
@@ -1982,7 +2057,7 @@ fn run_dng(
     }
 
     if !cancel.load(Ordering::Relaxed) && !planned_sidecars.is_empty() {
-        let sc = sidecars::execute(&planned_sidecars, &succeeded_seqs, overwrite);
+        let sc = sidecars::execute(&planned_sidecars, &succeeded_groups, overwrite, &cancel);
         if sc.copied > 0 || sc.skipped > 0 {
             summary.notes.push(format!(
                 "Sidecars: {} copied, {} skipped",
@@ -1996,6 +2071,7 @@ fn run_dng(
 
     summary.elapsed = start.elapsed();
     summary.cancel_requested = cancel.load(Ordering::Relaxed);
+    guard.finished = true;
     running.store(false, Ordering::Release);
     inner.emit(Event::Export(ExportEvent::Finished { run, summary }));
 }

@@ -451,6 +451,25 @@ impl Budget {
         cancel: &Arc<AtomicBool>,
         priority: Priority,
     ) -> Result<Lease> {
+        self.acquire_for_inner(
+            bytes,
+            workspace,
+            exclusive,
+            Some(&release_cache),
+            cancel,
+            priority,
+        )
+    }
+
+    fn acquire_for_inner(
+        self: &Arc<Self>,
+        bytes: usize,
+        workspace: usize,
+        exclusive: bool,
+        release_cache: Option<&dyn Fn()>,
+        cancel: &Arc<AtomicBool>,
+        priority: Priority,
+    ) -> Result<Lease> {
         ensure!(workspace <= bytes, "workspace exceeds frame reservation");
         let limits = self.limits();
         // An exclusive request's bytes are a placeholder, clamped below.
@@ -490,7 +509,8 @@ impl Budget {
             {
                 break Err(anyhow::anyhow!("no room to prefetch"));
             }
-            if s.count == 0
+            if let Some(release_cache) = release_cache
+                && s.count == 0
                 && s.cache_bytes > 0
                 && (exclusive || additional > available_limit.saturating_sub(s.bytes))
             {
@@ -531,10 +551,11 @@ impl Budget {
                 ));
             }
             // Without processing leases nothing else will finish, so retained
-            // results that leave too little room are an error, not a wait.
+            // results (or an unreleasable backend workspace) that leave too
+            // little room are an error, not a wait.
             if s.count == 0
                 && s.bytes > 0
-                && s.cache_bytes == 0
+                && (s.cache_bytes == 0 || release_cache.is_none())
                 && !exclusive
                 && additional > available_limit.saturating_sub(s.bytes)
             {
@@ -615,6 +636,37 @@ impl Budget {
             counted: true,
             priority: Priority::Prefetch,
         })
+    }
+}
+impl Lease {
+    /// Reconcile an exclusive unknown-size host lease against the actual
+    /// post-decode byte requirement before encoding starts.
+    pub(crate) fn reconcile_host(&mut self, actual_bytes: usize) -> Result<()> {
+        let limits = self.budget.limits();
+        let mut s = self.budget.state.lock().unwrap();
+        let available_limit = self.budget.ceiling(limits, &s, 0);
+        let other_bytes = s.bytes.saturating_sub(self.share.host);
+        if actual_bytes > available_limit.saturating_sub(other_bytes) {
+            anyhow::bail!(
+                "frame requires {}, available memory budget is {}",
+                format_bytes(actual_bytes),
+                format_bytes(available_limit.saturating_sub(other_bytes))
+            );
+        }
+        let next = Share {
+            host: actual_bytes,
+            workspace: self.share.workspace,
+        };
+        s.reshare(Some(self.share), Some(next));
+        self.share = next;
+        if self.exclusive {
+            self.exclusive = false;
+            s.exclusive = false;
+        }
+        s.peak_bytes = s.peak_bytes.max(s.bytes);
+        drop(s);
+        self.budget.changed.notify_all();
+        Ok(())
     }
 }
 impl Drop for Lease {
@@ -849,6 +901,8 @@ impl SharedResources {
         self.budget.limits().inflight
     }
     /// Reserve host memory for a batch frame (used by DNG recompression).
+    /// Passes no backend-workspace release callback so any retained preview
+    /// backend storage remains honestly accounted against the budget.
     pub(crate) fn acquire_batch_host(
         &self,
         bytes: usize,
@@ -856,7 +910,7 @@ impl SharedResources {
         cancel: &Arc<AtomicBool>,
     ) -> Result<Lease> {
         self.budget
-            .acquire_for(bytes, 0, exclusive, || {}, cancel, Priority::Batch)
+            .acquire_for_inner(bytes, 0, exclusive, None, cancel, Priority::Batch)
     }
     /// The fixed limit, or the automatic ceiling measured now.
     pub fn memory_limit(&self) -> usize {
@@ -3486,5 +3540,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn batch_host_admission_preserves_retained_cache_and_reconciles_unknown_size() {
+        let mib = 1024 * 1024;
+        let opts = ScheduleOptions {
+            memory_policy: MemoryPolicy::Fixed(16 * mib),
+            memory_limit: 16 * mib,
+            max_inflight: 2,
+            threads: 1,
+            ..Default::default()
+        };
+        let shared = SharedResources::new(&opts).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Simulate 12 MiB of retained backend workspace cache from a preview.
+        shared.budget.set_cache(12 * mib);
+        assert_eq!(shared.reserved_bytes(), 12 * mib);
+
+        // An 8 MiB batch host request cannot fit alongside 12 MiB retained cache
+        // inside a 16 MiB budget, and MUST NOT silently clear cache_bytes.
+        assert!(shared.acquire_batch_host(8 * mib, false, &cancel).is_err());
+        assert_eq!(shared.reserved_bytes(), 12 * mib);
+
+        // Clearing the backend cache explicitly makes room; an exclusive
+        // unknown-size lease must still reject a reconciled size > 16 MiB.
+        shared.budget.set_cache(0);
+        let mut lease = shared.acquire_batch_host(4 * mib, true, &cancel).unwrap();
+        assert!(lease.reconcile_host(20 * mib).is_err());
+        lease.reconcile_host(10 * mib).unwrap();
+        assert_eq!(shared.reserved_bytes(), 10 * mib);
+        drop(lease);
+        assert_eq!(shared.reserved_bytes(), 0);
     }
 }

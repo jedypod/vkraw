@@ -1818,7 +1818,7 @@ static FIELDS: &[Field] = &[
             find(&PixelAspectMode::ALL, PixelAspectMode::id, &v.choice()?)
                 .map(|m| s.pixel_aspect = m)
         },
-        inactive: dng_bypasses,
+        inactive: applies,
     },
     Field {
         id: "pixel-aspect-ratio",
@@ -1837,9 +1837,7 @@ static FIELDS: &[Field] = &[
         get: |s| Value::Float(s.pixel_aspect_ratio),
         set: |s, v| v.float().map(|v| s.pixel_aspect_ratio = v),
         inactive: |s| {
-            dng_bypasses(s).or_else(|| {
-                (s.pixel_aspect != PixelAspectMode::Custom).then_some("Applies to a custom ratio")
-            })
+            (s.pixel_aspect != PixelAspectMode::Custom).then_some("Applies to a custom ratio")
         },
     },
     Field {
