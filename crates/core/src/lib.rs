@@ -5,6 +5,7 @@ pub mod axial_ca;
 pub mod backend;
 pub mod color;
 pub mod develop;
+pub mod dng;
 pub mod encoding;
 pub mod framing;
 pub mod gpu_status;
