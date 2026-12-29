@@ -1476,23 +1476,23 @@ static FIELDS: &[Field] = &[
         id: "dng-compression",
         label: "Compression",
         group: Group::Dng,
-        help: "DNG compression codec. LJ92 is lossless JPEG-92 (universal reader compatibility). JPEG XL supports lossless modular (distance 0) and lossy 16-bit XYB (distance > 0). Uncompressed preserves 16-bit samples.",
+        help: "DNG compression codec. LJ92 is lossless JPEG-92 (universal reader compatibility). JXL (JPEG XL, DNG 1.7) supports lossless modular (distance 0) and lossy 16-bit XYB (distance > 0). Uncompressed preserves 16-bit samples.",
         kind: |_| {
             Kind::Choice(vec![
                 choice(
                     DngCodec::Lj92.id(),
-                    "LJ92 (Lossless JPEG)",
-                    "Lossless JPEG-92, universally supported.",
+                    "LJ92",
+                    "Lossless JPEG-92, universally supported by DNG readers.",
                 ),
                 choice(
                     DngCodec::Jxl.id(),
-                    "JPEG XL",
-                    "DNG 1.7 lossless modular or lossy 16-bit XYB.",
+                    "JXL",
+                    "JPEG XL (DNG 1.7): lossless modular (distance 0) or lossy 16-bit XYB (distance > 0).",
                 ),
                 choice(
                     DngCodec::Uncompressed.id(),
                     "Uncompressed",
-                    "16-bit uncompressed DNG.",
+                    "16-bit uncompressed DNG; preserves source samples with no compression.",
                 ),
             ])
         },
