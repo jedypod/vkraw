@@ -153,6 +153,10 @@ pub trait Clip: Send + Sync {
     fn stored_bytes(&self, index: u32) -> Result<usize>;
     /// Files this clip holds open.
     fn open_files(&self) -> usize;
+    /// Decode frame `index` into a raw [`crate::dng::DngInput`] for DNG transcoding.
+    fn decode_dng_input(&self, _index: u32) -> Result<crate::dng::DngInput> {
+        anyhow::bail!("DNG export does not support this clip container")
+    }
 }
 /// A clip container format.
 struct Format {
@@ -336,6 +340,24 @@ pub fn decode_deferred_with(
         return Ok(Decoded::Deferred(frame));
     }
     decode_on(source, request, backend, route)
+}
+/// Decode `source` (still RAW, MLV frame, or ProRes RAW frame) into a
+/// [`crate::dng::DngInput`] for DNG recompression / transcoding.
+pub fn decode_dng_input(
+    source: &FrameSource,
+    verify_digest: bool,
+    preview: bool,
+    thumbnail: bool,
+) -> Result<(crate::dng::DngInput, crate::dng::EmbeddedPreviews)> {
+    match source.index {
+        None => crate::dng::decode_rawler_input(still(source)?, verify_digest, preview, thumbnail),
+        Some(i) => {
+            let input = clip_frame(source, i)?
+                .decode_dng_input(i)
+                .with_context(|| format!("decode {source} for DNG export"))?;
+            Ok((input, crate::dng::EmbeddedPreviews::default()))
+        }
+    }
 }
 /// Dimensions and layout from metadata of what [`decode`] yields for
 /// `samples`; see [`raw::probe`].

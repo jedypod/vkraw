@@ -147,6 +147,9 @@ impl Clip for LazyMlv {
             .get()
             .map_or(0, |mlv| mlv.clip.info().chunk_count)
     }
+    fn decode_dng_input(&self, index: u32) -> Result<crate::dng::DngInput> {
+        self.index()?.decode_dng_input(index)
+    }
 }
 
 struct Mlv {
@@ -364,5 +367,115 @@ impl Mlv {
             .get(index as usize)
             .context("frame out of range")?;
         Ok(frame.data_len as usize)
+    }
+    fn decode_dng_input(&self, index: u32) -> Result<crate::dng::DngInput> {
+        use rawler::{
+            CFA, RawImage,
+            camera_profile::CameraProfile,
+            decoders::{Camera, DefaultScale},
+            formats::tiff::{SRational, Value},
+            imgop::{Dim2, Point, Rect as RRect, xyz::Illuminant},
+            pixarray::PixU16,
+            rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel},
+            tags::{DngTag, TiffCommonTag},
+        };
+        let meta = self.clip.frame_meta(index as usize)?;
+        let mut samples = vec![0u16; self.size.pixels()];
+        self.clip.read_frame(index as usize, &mut samples)?;
+        let info = self.clip.info();
+
+        let cfa_str = match self.pattern {
+            CfaPattern::Bayer(BayerPattern::Rggb) => "RGGB",
+            CfaPattern::Bayer(BayerPattern::Bggr) => "BGGR",
+            CfaPattern::Bayer(BayerPattern::Grbg) => "GRBG",
+            CfaPattern::Bayer(BayerPattern::Gbrg) => "GBRG",
+            CfaPattern::XTrans(_) => anyhow::bail!("unexpected X-Trans pattern in MLV clip"),
+        };
+        let mut cam = Camera::new();
+        cam.cfa = CFA::new(cfa_str);
+        if let Some(aspect) = self.pixel_aspect
+            && aspect.is_finite()
+            && aspect > 0.0
+        {
+            cam.default_scale =
+                DefaultScale([[((aspect * 1000.0).round() as u32).max(1), 1000], [1, 1]]);
+        }
+        let wb_coeffs = if let Some(wb) = &meta.white_balance
+            && [wb.gain_r, wb.gain_g, wb.gain_b].iter().all(|&g| g > 0)
+        {
+            let g = wb.gain_g as f32;
+            [g / wb.gain_r as f32, 1.0, g / wb.gain_b as f32, f32::NAN]
+        } else {
+            [1.0, 1.0, 1.0, f32::NAN]
+        };
+
+        let mut rawimage = RawImage::new(
+            cam.clone(),
+            PixU16::new_with(samples, self.size.width, self.size.height),
+            1,
+            wb_coeffs,
+            RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+            Some(BlackLevel::new(&[info.black_level], 1, 1, 1)),
+            Some(WhiteLevel::new(vec![info.white_level])),
+            false,
+        );
+        rawimage.bps = (info.bits_per_pixel as usize).clamp(8, 16);
+        let name = info.camera.name.trim();
+        let (make, model) = name.split_once(' ').unwrap_or(("", name));
+        rawimage.clean_make = make.into();
+        rawimage.clean_model = model.into();
+        rawimage.make = make.into();
+        rawimage.model = model.into();
+        rawimage.active_area = Some(RRect::new(
+            Point::new(self.active.x, self.active.y),
+            Dim2::new(self.active.width, self.active.height),
+        ));
+        rawimage.crop_area = Some(RRect::new(
+            Point::new(self.crop.x, self.crop.y),
+            Dim2::new(self.crop.width, self.crop.height),
+        ));
+        rawimage.orientation = Some(rawler::Orientation::Normal);
+
+        if let Some(matrix) = info.color_matrix {
+            let illum = if info.calibration_illuminant == 0 {
+                Illuminant::D65
+            } else {
+                u16::try_from(info.calibration_illuminant)
+                    .ok()
+                    .and_then(|code| Illuminant::try_from(code).ok())
+                    .unwrap_or(Illuminant::D65)
+            };
+            let mut profile = CameraProfile::default();
+            profile.calibration_illuminant[0] = Some(illum);
+            profile.color_matrix[0] = Some(matrix.iter().map(|&v| v as f32).collect());
+            rawimage.camera_profiles.push(profile);
+        }
+
+        let mut extra_root_tags = Vec::new();
+        let (fps_n, fps_d) = info.fps_rational;
+        if fps_n > 0 && fps_d > 0 {
+            extra_root_tags.push((
+                TiffCommonTag::FrameFrate as u16,
+                Value::SRational(vec![SRational::new(fps_n as i32, fps_d as i32)]),
+            ));
+        }
+        if !info.camera.serial.is_empty() {
+            extra_root_tags.push((
+                DngTag::CameraSerialNumber as u16,
+                Value::from(info.camera.serial.as_str()),
+            ));
+        }
+
+        Ok(crate::dng::DngInput {
+            rawimage,
+            metadata: None,
+            extra_root_tags,
+            extra_raw_tags: Vec::new(),
+            xmp: None,
+            drop_makernotes: false,
+            raw_data_unique_id: None,
+            capture_time: None,
+            warnings: self.warnings.clone(),
+        })
     }
 }

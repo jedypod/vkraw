@@ -1,6 +1,9 @@
 //! Integration tests for DNG recompression, XLog quantization, metadata fidelity,
 //! and corrupt-file handling.
 
+#[path = "../../../tests/support/prores_raw.rs"]
+mod prores_raw_support;
+
 use rawler::{
     CFA, RawImage, RawImageData,
     decoders::{Camera, RawDecodeParams, WellKnownIFD},
@@ -20,9 +23,10 @@ use std::{io::Cursor, path::Path, sync::atomic::AtomicBool};
 use vkraw_core::{
     dng::{
         BaselineExposurePolicy, Compression, Quantization, RecompressOptions, SequenceEncoding,
-        jxl_available, recompress_file,
+        jxl_available, recompress_file, recompress_source,
     },
     raw,
+    source::FrameSource,
 };
 
 const CINEMA_REEL_NAME: u16 = 0xC789;
@@ -331,4 +335,50 @@ fn jxl_lossless_and_lossy_roundtrip_when_libjxl_present() {
         ..Default::default()
     };
     assert!(bad_opts.validate().is_err());
+}
+
+#[test]
+fn prores_raw_clip_transcodes_to_dng_matching_direct_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip_path = dir.path().join("clip.mov");
+    let spec = prores_raw_support::spec();
+    prores_raw_support::write_clip(&clip_path, &spec, 1, (24, 1));
+
+    let source = FrameSource::clip_frame(&clip_path, 0);
+    let direct = match vkraw_core::source::decode(
+        &source,
+        raw::DecodeRequest {
+            normalize: raw::Normalize::Yes,
+            orient: Default::default(),
+            samples: raw::Samples::Mosaic,
+        },
+    )
+    .unwrap()
+    {
+        raw::Decoded::Cfa(f) => f,
+        _ => panic!("expected CFA"),
+    };
+
+    let dst = dir.path().join("clip_0000.DNG");
+    let opts = RecompressOptions {
+        compression: Compression::Lj92 { predictor: 7 },
+        quantization: Quantization::Preserve,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(false);
+    recompress_source(&source, &dst, &opts, None, &cancel).unwrap();
+
+    let via_dng = raw::load(&dst).unwrap();
+    assert_eq!(via_dng.mosaic.size(), direct.mosaic.size());
+    assert_eq!(via_dng.mosaic.pattern, direct.mosaic.pattern);
+    assert_eq!(via_dng.crop, direct.crop);
+    for (i, (&a, &b)) in direct
+        .mosaic
+        .samples()
+        .iter()
+        .zip(via_dng.mosaic.samples())
+        .enumerate()
+    {
+        assert!((a - b).abs() < 1e-5, "sample {i}: direct={a} vs dng={b}");
+    }
 }

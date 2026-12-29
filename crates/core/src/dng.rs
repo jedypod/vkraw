@@ -363,6 +363,30 @@ impl SequenceEncoding {
         Self::resolve_from_image(&dummy, quantization)
     }
 
+    /// Resolve quantization from the first valid [`FrameSource`] (still RAW,
+    /// MLV frame, or ProRes RAW frame). Still RAW files use rawler's fast
+    /// metadata-only (`dummy = true`) path.
+    pub fn resolve_from_source(
+        source: &crate::source::FrameSource,
+        quantization: Quantization,
+    ) -> Result<Self> {
+        if quantization == Quantization::Preserve {
+            return Ok(Self {
+                src_bps: 0,
+                src_ceiling: 0,
+                has_src_lut: false,
+                plan: ResolvedQuantization::Preserve,
+            });
+        }
+        match source.index {
+            None => Self::resolve_from_file(&source.path, quantization),
+            Some(_) => {
+                let (input, _) = crate::source::decode_dng_input(source, false, false, false)?;
+                Self::resolve_from_image(&input.rawimage, quantization)
+            }
+        }
+    }
+
     /// The `XLog` toe `s`, if this sequence plan uses `XLog`.
     pub fn solved_toe(&self) -> Option<f64> {
         match &self.plan {
@@ -600,6 +624,63 @@ type PreviewWriterFn = Box<dyn FnOnce(&mut DngWriter<BufWriter<&std::fs::File>>)
 pub struct EmbeddedPreviews {
     write_preview: Option<PreviewWriterFn>,
     write_thumbnail: Option<PreviewWriterFn>,
+}
+
+/// Recompress any supported [`crate::source::FrameSource`] (still RAW, MLV
+/// frame, or ProRes RAW frame) to `output` atomically.
+pub fn recompress_source(
+    source: &crate::source::FrameSource,
+    output: &Path,
+    options: &RecompressOptions,
+    sequence: Option<&SequenceEncoding>,
+    cancel: &AtomicBool,
+) -> Result<DngReport> {
+    let (pending, report) = recompress_source_pending(source, output, options, sequence, cancel)?;
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    pending.finish()?;
+    Ok(report)
+}
+
+/// [`recompress_source`] returning an unpublished [`PendingFile`].
+pub fn recompress_source_pending(
+    source: &crate::source::FrameSource,
+    output: &Path,
+    options: &RecompressOptions,
+    sequence: Option<&SequenceEncoding>,
+    cancel: &AtomicBool,
+) -> Result<(PendingFile, DngReport)> {
+    options.validate()?;
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+    if options.compression.is_jxl() {
+        jxl_available().context("JPEG XL compression requires libjxl >= 0.11")?;
+    }
+
+    let input_bytes = match source.index {
+        None => std::fs::metadata(&source.path)
+            .map(|m| m.len())
+            .unwrap_or(0),
+        Some(_) => crate::source::stored_bytes(source).unwrap_or(0) as u64,
+    };
+    let t_dec = Instant::now();
+    let (dng_input, previews) = crate::source::decode_dng_input(
+        source,
+        options.verify_digest,
+        options.preview,
+        options.thumbnail,
+    )?;
+    let decode = t_dec.elapsed();
+    ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
+
+    write_dng_pending(
+        dng_input,
+        previews,
+        input_bytes,
+        decode,
+        output,
+        options,
+        sequence,
+        cancel,
+    )
 }
 
 /// Recompress a `rawler`-supported RAW file to `output` atomically.

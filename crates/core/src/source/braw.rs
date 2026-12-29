@@ -852,6 +852,11 @@ impl Clip for Braw {
     fn open_files(&self) -> usize {
         1
     }
+    fn decode_dng_input(&self, _index: u32) -> Result<crate::dng::DngInput> {
+        anyhow::bail!(
+            "DNG export does not support Blackmagic RAW clips (stored demosaiced RGB, not Bayer CFA)"
+        )
+    }
 }
 
 #[cfg(test)]

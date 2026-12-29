@@ -561,6 +561,114 @@ impl Clip for ProResRaw {
     fn open_files(&self) -> usize {
         1
     }
+    fn decode_dng_input(&self, index: u32) -> Result<crate::dng::DngInput> {
+        use rawler::{
+            CFA, RawImage,
+            camera_profile::CameraProfile,
+            decoders::Camera,
+            formats::tiff::{SRational, Value},
+            imgop::{Dim2, Point, Rect as RRect, xyz::Illuminant},
+            pixarray::PixU16,
+            rawimage::{BlackLevel, CFAConfig, RawPhotometricInterpretation, WhiteLevel},
+            tags::TiffCommonTag,
+        };
+        let sample = self.sample(index)?;
+        let mut packet = vec![0u8; sample.size as usize];
+        read_at(&self.file, sample.offset, &mut packet)?;
+        let frame = proresraw_rs::decode_frame(&packet)?;
+        self.check_frame(index, &frame.header)?;
+        let crop_rect = crop(&frame.header, self.size)?;
+        let linear = frame.linearize();
+
+        let cfa_str = match self.pattern {
+            BayerPattern::Rggb => "RGGB",
+            BayerPattern::Bggr => "BGGR",
+            BayerPattern::Grbg => "GRBG",
+            BayerPattern::Gbrg => "GBRG",
+        };
+        let mut cam = Camera::new();
+        cam.cfa = CFA::new(cfa_str);
+
+        let (r, b) = (frame.header.wb_red, frame.header.wb_blue);
+        let wb_coeffs = if r.is_finite() && b.is_finite() && r > 0.0 && b > 0.0 {
+            [r, 1.0, b, f32::NAN]
+        } else {
+            [1.0, 1.0, 1.0, f32::NAN]
+        };
+
+        let max_sample = linear.iter().copied().max().unwrap_or(0);
+        let max_val = u32::from(frame.header.white_level.max(max_sample).max(1));
+        let bps = (32 - max_val.leading_zeros()).clamp(10, 16) as usize;
+
+        let mut rawimage = RawImage::new(
+            cam.clone(),
+            PixU16::new_with(linear, self.size.width, self.size.height),
+            1,
+            wb_coeffs,
+            RawPhotometricInterpretation::Cfa(CFAConfig::new_from_camera(&cam)),
+            Some(BlackLevel::new(&[u32::from(BLACK_LEVEL)], 1, 1, 1)),
+            Some(WhiteLevel::new(vec![u32::from(frame.header.white_level)])),
+            false,
+        );
+        rawimage.bps = bps;
+        let vendor = make(frame.header.vendor);
+        rawimage.clean_make = vendor.clone();
+        rawimage.make = vendor;
+        rawimage.clean_model = "ProRes RAW".into();
+        rawimage.model = "ProRes RAW".into();
+        rawimage.active_area = Some(RRect::new(
+            Point::new(0, 0),
+            Dim2::new(self.size.width, self.size.height),
+        ));
+        rawimage.crop_area = Some(RRect::new(
+            Point::new(crop_rect.x, crop_rect.y),
+            Dim2::new(crop_rect.width, crop_rect.height),
+        ));
+        rawimage.orientation = Some(rawler::Orientation::Normal);
+
+        let gain_ev = f64::from(frame.header.gain).log2();
+        if gain_ev.is_finite() && (-16.0..=16.0).contains(&gain_ev) {
+            rawimage.baseline_exposure =
+                Some(SRational::new((gain_ev * 1000.0).round() as i32, 1000));
+        }
+
+        let xyz_to_camera = inverse(frame.header.color_matrix.map(|row| row.map(f64::from)))
+            .context("the frame's colour matrix is singular")?;
+        let mut profile = CameraProfile::default();
+        profile.calibration_illuminant[0] = Some(Illuminant::D65);
+        profile.color_matrix[0] = Some(
+            xyz_to_camera
+                .into_iter()
+                .flatten()
+                .map(|v| v as f32)
+                .collect(),
+        );
+        rawimage.camera_profiles.push(profile);
+
+        let mut extra_root_tags = Vec::new();
+        let (fps_n, fps_d) = self.track.fps;
+        if fps_n > 0 && fps_d > 0 {
+            extra_root_tags.push((
+                TiffCommonTag::FrameFrate as u16,
+                Value::SRational(vec![SRational::new(fps_n as i32, fps_d as i32)]),
+            ));
+        }
+
+        let mut warnings = self.warnings.clone();
+        warnings.extend(skipped_warning(index, frame.skipped_tiles.len()));
+
+        Ok(crate::dng::DngInput {
+            rawimage,
+            metadata: None,
+            extra_root_tags,
+            extra_raw_tags: Vec::new(),
+            xmp: None,
+            drop_makernotes: false,
+            raw_data_unique_id: None,
+            capture_time: None,
+            warnings,
+        })
+    }
 }
 
 #[cfg(test)]
