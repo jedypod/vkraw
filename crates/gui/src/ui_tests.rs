@@ -3859,4 +3859,18 @@ fn dng_format_keeps_developed_preview_and_clip_exposure_live_while_disabling_pro
     assert_eq!(app.settings.inactive("dng-compression"), None);
     assert_eq!(app.settings.inactive("dng-bit-depth"), None);
     assert_eq!(app.settings.inactive("dng-linearization"), None);
+    assert!(!app.settings.dng.preserve_names);
+    assert_eq!(app.settings.inactive("sequence-name"), None);
+    assert_eq!(app.settings.inactive("start-frame"), None);
+
+    h.state_mut().settings.dng.preserve_names = true;
+    h.state_mut().settings_changed();
+    for _ in 0..3 {
+        h.step();
+    }
+    let app = h.state();
+    assert!(app.settings.inactive("sequence-name").is_some());
+    assert!(app.settings.inactive("start-frame").is_some());
+    assert!(h.query_by_label("Sequence name").is_none());
+    assert!(h.query_by_label("Start frame").is_none());
 }

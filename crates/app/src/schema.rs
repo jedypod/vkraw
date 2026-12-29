@@ -430,8 +430,13 @@ fn exr_only(s: &Settings) -> Inactive {
     (s.mode == Mode::Developed && s.format != Format::Exr).then_some("Applies to EXR output")
 }
 fn image_files_only(s: &Settings) -> Inactive {
-    s.movie()
-        .then_some("Applies to image files; movies are named after their sequence")
+    if s.movie() {
+        return Some("Applies to image files; movies are named after their sequence");
+    }
+    if s.dng() && s.dng.preserve_names {
+        return Some("Applies when renaming DNG sequences");
+    }
+    None
 }
 fn jpeg_only(s: &Settings) -> Inactive {
     (!s.jpeg()).then_some("Applies to JPEG output")
@@ -1676,9 +1681,9 @@ static FIELDS: &[Field] = &[
     },
     Field {
         id: "dng-preserve-names",
-        label: "Keep original DNG filenames",
+        label: "Keep original DNG folders and filenames",
         group: Group::Dng,
-        help: "Preserve source DNG filenames and extension case verbatim (keeps SPP_metadata.xmp references intact). Clip containers (MLV, ProRes RAW) still use the sequence name.",
+        help: "Mirror source folders and preserve DNG filenames and extension case verbatim (keeps SPP_metadata.xmp references intact). Clip containers (MLV, ProRes RAW) still use the default sequence naming.",
         kind: |_| Kind::Bool,
         unit: "",
         advanced: false,
@@ -2212,6 +2217,8 @@ pub fn inactive_behavior(id: &str) -> InactiveBehavior {
         | "dng-jxl-decode-speed"
         | "dng-bit-depth"
         | "dng-linearization"
+        | "sequence-name"
+        | "start-frame"
         | "lut-output"
         | "pixel-aspect-ratio"
         | "crop-aspect-ratio"
@@ -2601,6 +2608,8 @@ mod tests {
             "resize-long-edge",
             "resize-filter",
             "lut-output",
+            "sequence-name",
+            "start-frame",
             "algorithm.dmod.diag",
             "highlight.rhi.iterations",
         ] {

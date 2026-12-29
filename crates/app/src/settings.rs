@@ -429,7 +429,7 @@ impl Default for DngSettings {
             jxl_effort: 3,
             jxl_decode_speed: 4,
             baseline_exposure: true,
-            preserve_names: true,
+            preserve_names: false,
             copy_sidecars: true,
             thumbnail: false,
             preview: false,
@@ -1804,11 +1804,19 @@ impl Settings {
                 }
             },
         };
-        let template = Template::parse(&self.sequence_name);
-        if let Err(e) = &template {
-            issue("sequence-name", format!("{e:#}"));
-        }
-        if !movie {
+        let naming_inactive = movie || (format == Format::Dng && self.dng.preserve_names);
+        let template = if naming_inactive {
+            Template::parse(crate::sequence_name::DEFAULT).expect("default template")
+        } else {
+            match Template::parse(&self.sequence_name) {
+                Ok(t) => t,
+                Err(e) => {
+                    issue("sequence-name", format!("{e:#}"));
+                    Template::parse(crate::sequence_name::DEFAULT).expect("default template")
+                }
+            }
+        };
+        if !naming_inactive {
             export.push(("sequence-name".into(), self.sequence_name.clone()));
             if let Some(start) = self.start_frame {
                 export.push(("start-frame".into(), start.to_string()));
@@ -1819,8 +1827,8 @@ impl Settings {
         }
         Ok(Effective {
             naming: Naming {
-                template: template.expect("issues are reported above"),
-                start: self.start_frame,
+                template,
+                start: (!naming_inactive).then_some(self.start_frame).flatten(),
                 extension: format.extension(),
             },
             develop: DevelopOptions {
@@ -2625,6 +2633,7 @@ mod tests {
 
         // DNG disables develop/EXR/framing/CFA controls while keeping clip exposure and viewer LUT active.
         let mut dng = with(Format::Dng);
+        assert!(!dng.dng.preserve_names);
         for id in [
             "dng-compression",
             "dng-lj92-predictor",
@@ -2635,12 +2644,21 @@ mod tests {
             "dng-copy-sidecars",
             "dng-thumbnail",
             "dng-preview",
+            "sequence-name",
+            "start-frame",
             "clip-exposure",
             "lut",
             "lut-shaper",
         ] {
             assert_eq!(dng.inactive(id), None, "{id}");
         }
+        dng.dng.preserve_names = true;
+        assert!(dng.inactive("sequence-name").is_some());
+        assert!(dng.inactive("start-frame").is_some());
+        dng.sequence_name = "invalid-without-frame-number".into();
+        assert!(dng.resolve(&Registries::BUILTIN).is_ok());
+        dng.dng.preserve_names = false;
+        dng.sequence_name = crate::sequence_name::DEFAULT.into();
         for id in [
             "mode",
             "algorithm",
