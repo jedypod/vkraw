@@ -1,8 +1,8 @@
 [workspace]
-members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan", "crates/gui"]
-# Plain `cargo build` builds the command line only; build the GUI with
-# `cargo build -p vkraw-gui`. Workspace-wide checks use `--workspace`.
-default-members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan"]
+members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan", "crates/gui", "crates/win-stub"]
+# Plain `cargo build` builds vkraw (with both CLI and GUI) and its supporting
+# crates. Workspace-wide checks use `--workspace`.
+default-members = ["crates/core", "crates/app", "crates/cli", "crates/vulkan", "crates/gui"]
 resolver = "3"
 exclude = ["third_party/wgpu-hal", "third_party/winit"]
 

@@ -96,7 +96,7 @@ class ReleaseTests(unittest.TestCase):
         binary.parent.mkdir(parents=True, exist_ok=True)
         binary.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
                           '  echo "vkraw 1.2.3"\n'
-                          'elif [ "$1" = "--help" ]; then\n  exit 0\n'
+                          'elif [ "$1" = "--help" ] || [ "$1 $2" = "gui --help" ]; then\n  exit 0\n'
                           'else\n  exit 1\nfi\n')
         binary.chmod(0o755)
         return binary
@@ -109,11 +109,10 @@ class ReleaseTests(unittest.TestCase):
         stem = f"vkraw-v1.2.3-{target}"
         self.assertEqual(archive_path.name, f"{stem}.tar.xz")
         with tarfile.open(archive_path, "r:xz") as archive:
-            for name in ("vkraw", "vkraw-gui"):
-                self.assertEqual(archive.getmember(f"{stem}/{name}").mode & 0o777, 0o755)
+            self.assertEqual(archive.getmember(f"{stem}/vkraw").mode & 0o777, 0o755)
             archive.extractall(self.root / "extracted", filter="data")
         payload = self.root / "extracted" / stem
-        release.smoke(payload / "vkraw", payload / "vkraw-gui", "1.2.3")
+        release.smoke(payload / "vkraw", "1.2.3")
         self.assertTrue((payload / "vkraw.desktop").is_file())
         self.assertFalse((payload / "README-macOS.txt").exists())
         self.assertEqual((payload / "licenses/notice.txt").read_text(), "retained notice\n")
@@ -132,9 +131,8 @@ class ReleaseTests(unittest.TestCase):
             stem = f"vkraw-v1.2.3-{target}"
             with tarfile.open(archive_path, "r:xz") as archive:
                 names = archive.getnames()
-                for name in ("vkraw", "vkraw-gui"):
-                    member = archive.getmember(f"{stem}/vkraw.app/Contents/MacOS/{name}")
-                    self.assertEqual(member.mode & 0o777, 0o755)
+                member = archive.getmember(f"{stem}/vkraw.app/Contents/MacOS/vkraw")
+                self.assertEqual(member.mode & 0o777, 0o755)
             self.assertIn(f"{stem}/vkraw.app/Contents/Info.plist", names)
             self.assertIn(f"{stem}/README-macOS.txt", names)
             self.assertNotIn(f"{stem}/vkraw", names)
@@ -147,7 +145,7 @@ class ReleaseTests(unittest.TestCase):
                                            self.built(target), self.root)
         stem = f"vkraw-v1.2.3-{target}"
         with zipfile.ZipFile(archive_path) as archive:
-            for name in ("vkraw.exe", "vkraw-gui.exe"):
+            for name in ("vkraw.exe", "vkraw.com"):
                 self.assertEqual(archive.read(f"{stem}/{name}"),
                                  (self.root / "built" / name).read_bytes())
             self.assertEqual(archive.read(f"{stem}/licenses/notice.txt"), b"retained notice\n")
@@ -157,7 +155,7 @@ class ReleaseTests(unittest.TestCase):
     def test_wrong_binary_version_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "binary version"):
             fixture = self.fixture_binary(self.root / "fixture")
-            release.smoke(fixture, fixture, "1.2.4")
+            release.smoke(fixture, "1.2.4")
 
     def test_missing_binary_is_rejected(self):
         with self.assertRaises(FileNotFoundError):

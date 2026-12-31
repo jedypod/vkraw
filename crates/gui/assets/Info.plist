@@ -7,7 +7,7 @@
 	<key>CFBundleIdentifier</key>
 	<string>io.github.jedypod.vkraw</string>
 	<key>CFBundleExecutable</key>
-	<string>vkraw-gui</string>
+	<string>vkraw</string>
 	<key>CFBundleIconFile</key>
 	<string>vkraw</string>
 	<key>CFBundlePackageType</key>

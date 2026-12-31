@@ -1,3 +1,7 @@
+#![cfg_attr(
+    all(not(debug_assertions), feature = "gui"),
+    windows_subsystem = "windows"
+)]
 mod recompress;
 
 use anyhow::{Context, Result, ensure};
@@ -27,7 +31,9 @@ use vkraw_core::{
 #[command(
     version,
     about = "Develop camera RAW files into scene-linear OpenEXR images",
-    after_help = "By default RHI (ratio harmonic infill) restores clipped Bayer and X-Trans samples before demosaicing. \
+    after_help = "Run `vkraw` with no arguments (when a display is available) or `vkraw gui` \
+        to open the graphical interface.\n\n\
+        By default RHI (ratio harmonic infill) restores clipped Bayer and X-Trans samples before demosaicing. \
         Frames are rotated to the recorded orientation as they are decoded \
         (--ignore-orientation keeps the sensor layout), then demosaiced, white \
         balanced, converted to the output gamut and cropped. --cfa bypasses \
@@ -1406,8 +1412,66 @@ fn solve(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// On Windows GUI-subsystem builds, attach to the parent process's console
+/// (such as `vkraw.com` or an interactive terminal) before writing CLI output.
+/// Redirected pipes are already valid standard handles and are left intact.
+#[cfg(all(windows, not(debug_assertions), feature = "gui"))]
+#[allow(unsafe_code)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // SAFETY: AttachConsole is a standard Win32 API that accepts a process ID
+    // or ATTACH_PARENT_PROCESS; failure (e.g. no parent console) is harmless.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions), feature = "gui")))]
+fn attach_parent_console() {}
+
+fn run_gui_command(args: Vec<std::ffi::OsString>) -> std::process::ExitCode {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        attach_parent_console();
+    }
+    #[cfg(feature = "gui")]
+    {
+        match vkraw_gui::run(args) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                attach_parent_console();
+                eprintln!("error: {e:#}");
+                std::process::ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = args;
+        attach_parent_console();
+        eprintln!("error: this build of vkraw was compiled without GUI support");
+        std::process::ExitCode::FAILURE
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.len() == 1 {
+        #[cfg(feature = "gui")]
+        if vkraw_gui::has_display() {
+            return run_gui_command(Vec::new());
+        }
+        attach_parent_console();
+        Cli::command().print_help().expect("write help");
+        println!();
+        return std::process::ExitCode::SUCCESS;
+    }
+    if raw_args.get(1).is_some_and(|arg| arg == "gui") {
+        return run_gui_command(raw_args.into_iter().skip(2).collect());
+    }
+    attach_parent_console();
     if raw_args.get(1).is_some_and(|arg| arg == "recompress") {
         let mut sub_args = Vec::with_capacity(raw_args.len().saturating_sub(1));
         sub_args.push(std::ffi::OsString::from("vkraw recompress"));

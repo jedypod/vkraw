@@ -1,0 +1,20 @@
+[package]
+name = "vkraw-win-stub"
+description = "Console-subsystem launcher stub (vkraw.com) for vkraw.exe on Windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vkraw-com"
+path = "src/main.rs"
+
+# The workspace's lints, except that `unsafe` is denied rather than
+# forbidden: main.rs allows it for SetConsoleCtrlHandler on Windows.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

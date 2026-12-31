@@ -2514,7 +2514,7 @@ impl VKrawApp {
             egui::Window::new("About vkraw")
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    ui.label(format!("vkraw-gui {}", env!("CARGO_PKG_VERSION")));
+                    ui.label(format!("vkraw {}", env!("CARGO_PKG_VERSION")));
                     ui.label(format!("Display renderer: {}", self.render_info));
                     ui.label(format!(
                         "Processing: {} support {} in this build; the actual backend is reported per run and in the viewer",

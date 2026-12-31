@@ -137,7 +137,7 @@ jobs:
             '
       - name: Verify Linux glibc and shared library compatibility
         if: runner.os == 'Linux'
-        run: python3 .github/scripts/release.py verify-linux target/built/vkraw target/built/vkraw-gui
+        run: python3 .github/scripts/release.py verify-linux target/built/vkraw
       - uses: dtolnay/rust-toolchain@stable
         if: runner.os != 'Linux'
         with:

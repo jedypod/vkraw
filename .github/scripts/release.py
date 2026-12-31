@@ -19,9 +19,9 @@ TARGETS = {
     "x86_64-apple-darwin": "tar.xz",
     "aarch64-apple-darwin": "tar.xz",
 }
-# What `./build` makes for each platform, the command-line tool first, and the
-# tracked files shipped beside it (source path: name in the archive).
-UNIX = (["vkraw", "vkraw-gui"], {
+# What `./build` makes for each platform (the command-line entry point first),
+# and the tracked files shipped beside it (source path: name in the archive).
+UNIX = (["vkraw"], {
     "crates/gui/assets/vkraw.desktop": "vkraw.desktop",
     "crates/gui/assets/vkraw.png": "vkraw.png",
 })
@@ -35,8 +35,8 @@ LINUX_ALLOWED_LIBS = frozenset({
     "ld-linux-x86-64.so.2",
 })
 LINUX_MAX_GLIBC = (2, 28)
-WINDOWS = (["vkraw.exe", "vkraw-gui.exe"], {})
-MACOS = (["vkraw.app/Contents/MacOS/vkraw", "vkraw.app/Contents/MacOS/vkraw-gui"],
+WINDOWS = (["vkraw.com", "vkraw.exe"], {})
+MACOS = (["vkraw.app/Contents/MacOS/vkraw"],
          {"docs/MACOS.md": "README-macOS.txt"})
 NUMBER = r"(?:0|[1-9][0-9]*)"
 IDENTIFIERS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
@@ -103,13 +103,13 @@ def contents(target):
     return WINDOWS if "windows" in target else UNIX
 
 
-def smoke(cli, gui, version):
+def smoke(cli, version):
     actual = subprocess.check_output([str(cli), "--version"], text=True).strip()
     if actual != f"vkraw {version}":
         raise ValueError(f"binary version is {actual!r}, expected vkraw {version}")
-    # Both print their help and leave before they need a GPU or a display.
-    for binary in (cli, gui):
-        subprocess.run([str(binary), "--help"], check=True, stdout=subprocess.DEVNULL)
+    # Both CLI and GUI help print and leave before needing a GPU or a display.
+    subprocess.run([str(cli), "--help"], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([str(cli), "gui", "--help"], check=True, stdout=subprocess.DEVNULL)
 
 
 def check_host(target):
@@ -153,7 +153,7 @@ def package(tag, target, output, built=None, root=ROOT):
             if "apple-darwin" in target else None,
         }
         (payload / "BUILD.json").write_text(json.dumps(info, indent=2) + "\n")
-        smoke(*(payload / exe for exe in executables), version)
+        smoke(payload / executables[0], version)
         if extension == "zip":
             shutil.make_archive(str(output / stem), "zip", scratch, stem)
         else:

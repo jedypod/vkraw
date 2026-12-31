@@ -1386,6 +1386,46 @@ fn recompress_subcommand_writes_dngs_with_baseline_exposure_and_sidecars() {
     assert!(!d.path().join("nope").exists());
 }
 
+#[test]
+fn gui_subcommand_help_and_headless_fallback() {
+    let cli_help = String::from_utf8_lossy(&run_ok(&["--help"]).stdout).into_owned();
+    assert!(
+        cli_help.contains("vkraw gui"),
+        "CLI help should mention `vkraw gui`, got:\n{cli_help}"
+    );
+
+    #[cfg(feature = "gui")]
+    {
+        let gui_help = Command::new(env!("CARGO_BIN_EXE_vkraw"))
+            .args(["gui", "--help"])
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        assert!(gui_help.status.success(), "{}", stderr(&gui_help));
+        let out = String::from_utf8_lossy(&gui_help.stdout);
+        assert!(
+            out.contains("vkraw gui [--output DIR]"),
+            "unexpected gui --help output:\n{out}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let headless = Command::new(env!("CARGO_BIN_EXE_vkraw"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap();
+        assert!(headless.status.success(), "{}", stderr(&headless));
+        let out = String::from_utf8_lossy(&headless.stdout);
+        assert!(
+            out.contains("Develop camera RAW files"),
+            "expected CLI help without DISPLAY/WAYLAND_DISPLAY, got:\n{out}"
+        );
+    }
+}
+
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).unwrap().flatten() {

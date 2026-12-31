@@ -1,6 +1,5 @@
-//! vkraw-gui: queue RAW frames, choose processing settings, inspect a frame
+//! vkraw GUI: queue RAW frames, choose processing settings, inspect a frame
 //! in the float viewer, and export one frame or the whole queue.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
 mod details_ui;
 mod dialogs;
@@ -16,8 +15,9 @@ mod ui_tests;
 mod viewer_ui;
 
 use eframe::egui;
+use std::ffi::OsString;
 
-const USAGE: &str = "vkraw-gui [--output DIR] [--view FILE] [--no-sequences] [--wayland] [PATH...]
+const USAGE: &str = "vkraw gui [--output DIR] [--view FILE] [--no-sequences] [--wayland] [PATH...]
 
 Paths are added to the queue on start (files and folders, recursively).
 Nothing is processed until you submit.
@@ -29,18 +29,29 @@ Nothing is processed until you submit.
                  when one is available so drops work.
   --help         Show this message.";
 
-/// Retains freed frame-sized buffers for reuse instead of returning them
-/// to the kernel, which re-faults them page by page (notably on macOS).
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-fn main() -> eframe::Result<()> {
-    vkraw_app::moltenvk::configure();
-    memory::retain_while_busy();
+/// Whether a graphical display is available in the current environment.
+/// On Linux this checks `DISPLAY` and `WAYLAND_DISPLAY`; desktop sessions on
+/// macOS and Windows always have a display.
+pub fn has_display() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let non_empty = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        non_empty("DISPLAY") || non_empty("WAYLAND_DISPLAY")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Run the vkraw GUI with arguments following `vkraw gui` (or empty when
+/// launched with no arguments).
+pub fn run(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     let mut wayland = false;
     let mut paths = Vec::new();
     let mut startup = app::Startup::default();
-    let mut args = std::env::args_os().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             // Other platforms have no Wayland to choose.
@@ -74,6 +85,8 @@ fn main() -> eframe::Result<()> {
             _ => paths.push(std::path::PathBuf::from(arg)),
         }
     }
+    vkraw_app::moltenvk::configure();
+    memory::retain_while_busy();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("vkraw")
@@ -94,6 +107,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::VKrawApp::new(cc, paths, startup)))),
     )
+    .map_err(|err| anyhow::anyhow!("{err}"))
 }
 
 const ICON: &[u8] = include_bytes!("../assets/vkraw.png");
@@ -181,7 +195,7 @@ mod tests {
             include_str!("queue_ui.rs"),
             include_str!("settings_ui.rs"),
             include_str!("viewer_ui.rs"),
-            include_str!("main.rs"),
+            include_str!("lib.rs"),
         ];
         let mut missing = std::collections::BTreeSet::new();
         ctx.fonts_mut(|fonts| {

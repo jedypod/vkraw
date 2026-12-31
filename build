@@ -1,38 +1,38 @@
 #!/bin/sh
-# Build vkraw binaries and copy them into an output folder.
+# Build vkraw and copy the output into a folder.
 #
-#   ./build [--optimized] [--cli | --gui] [--no-vulkan] [--compress] [OUTPUT_DIR]
+#   ./build [--optimized] [--no-vulkan] [--no-gui] [--compress] [OUTPUT_DIR]
 #
-# Builds vkraw and vkraw-gui by default into OUTPUT_DIR (default: dist in the
-# repository root), replacing any binaries already there. By default it uses
-# the release profile (full optimisation, quick to compile, larger binaries)
-# for local testing. --optimized uses the optimized profile (fat LTO,
-# size-optimised except the per-pixel crates), the same profile the release
-# workflow uses; it compiles much more slowly.
-# --compress also writes NAME.tar.xz next to each binary.
-# On macOS the binaries are also packaged as vkraw.app, signed ad hoc; with
-# --gui it lacks the command-line tool, and --cli makes none.
+# Builds vkraw by default into OUTPUT_DIR (default: dist in the repository
+# root), replacing any binary already there. On Windows (when GUI support is
+# enabled) it also builds the console-subsystem launcher stub vkraw.com next
+# to vkraw.exe. By default it uses the release profile (full optimisation,
+# quick to compile, larger binary) for local testing. --optimized uses the
+# optimized profile (fat LTO, size-optimised except the per-pixel crates),
+# the same profile the release workflow uses; it compiles much more slowly.
+# --compress also writes vkraw.tar.xz next to the binary.
+# On macOS the binary is also packaged as vkraw.app, signed ad hoc (skipped
+# with --no-gui).
 #
 # Intermediate build files stay in the cargo target folder (target, or
 # CARGO_TARGET_DIR); only the finished binaries are copied to OUTPUT_DIR.
 set -eu
 
 usage() {
-    echo "usage: $0 [--optimized] [--cli | --gui] [--no-vulkan] [--compress] [OUTPUT_DIR]" >&2
+    echo "usage: $0 [--optimized] [--no-vulkan] [--no-gui] [--compress] [OUTPUT_DIR]" >&2
     exit 2
 }
 
-binaries="vkraw vkraw-gui"
 profile=release
-features=""
+vulkan=true
+gui=true
 compress=false
 output=""
 for arg in "$@"; do
     case $arg in
         --optimized) profile=optimized ;;
-        --cli) binaries="vkraw" ;;
-        --gui) binaries="vkraw-gui" ;;
-        --no-vulkan) features="--no-default-features" ;;
+        --no-vulkan) vulkan=false ;;
+        --no-gui) gui=false ;;
         --compress) compress=true ;;
         -h|--help) usage ;;
         -*) echo "unknown option: $arg" >&2; usage ;;
@@ -40,48 +40,62 @@ for arg in "$@"; do
     esac
 done
 
+features=""
+if ! $vulkan || ! $gui; then
+    features="--no-default-features"
+    if $vulkan; then
+        features="$features --features vulkan"
+    elif $gui; then
+        features="$features --features gui"
+    fi
+fi
+
 root=$(cd "$(dirname "$0")" && pwd)
 # Resolve the output folder before leaving the caller's directory.
 mkdir -p "${output:=$root/dist}"
 output=$(cd "$output" && pwd)
 
 cd "$root"
-# One cargo invocation per binary: building both together unifies features,
-# which would give the CLI the GUI's extra wgpu backends.
-for name in $binaries; do
-    # shellcheck disable=SC2086 # features is deliberately split
-    cargo build --profile "$profile" --locked -p "$name" $features
-done
+# shellcheck disable=SC2086 # features is deliberately split
+cargo build --profile "$profile" --locked -p vkraw $features
 
 target_dir=${CARGO_TARGET_DIR:-$root/target}
-for name in $binaries; do
-    binary="$target_dir/$profile/$name"
-    [ -f "$binary" ] || binary="$binary.exe"
-    file=$(basename "$binary")
-    # Copy then rename, so an existing binary is replaced even while it runs.
-    cp "$binary" "$output/.$file.tmp"
-    mv -f "$output/.$file.tmp" "$output/$file"
-    echo "$output/$file  $(wc -c < "$output/$file" | tr -d " ") bytes"
-    if $compress; then
-        tar -C "$output" -cf - "$file" | xz -9 > "$output/.$file.tar.xz.tmp"
-        mv -f "$output/.$file.tar.xz.tmp" "$output/$file.tar.xz"
-        echo "$output/$file.tar.xz  $(wc -c < "$output/$file.tar.xz" | tr -d " ") bytes"
-    fi
-done
+binary="$target_dir/$profile/vkraw"
+windows=false
+if [ ! -f "$binary" ] && [ -f "$binary.exe" ]; then
+    binary="$binary.exe"
+    windows=true
+fi
+file=$(basename "$binary")
+# Copy then rename, so an existing binary is replaced even while it runs.
+cp "$binary" "$output/.$file.tmp"
+mv -f "$output/.$file.tmp" "$output/$file"
+echo "$output/$file  $(wc -c < "$output/$file" | tr -d " ") bytes"
+if $compress; then
+    tar -C "$output" -cf - "$file" | xz -9 > "$output/.$file.tar.xz.tmp"
+    mv -f "$output/.$file.tar.xz.tmp" "$output/$file.tar.xz"
+    echo "$output/$file.tar.xz  $(wc -c < "$output/$file.tar.xz" | tr -d " ") bytes"
+fi
 
-case "$(uname) $binaries" in
-    Darwin*vkraw-gui)
+if $windows && $gui; then
+    cargo build --profile "$profile" --locked -p vkraw-win-stub
+    stub="$target_dir/$profile/vkraw-com.exe"
+    cp "$stub" "$output/.vkraw.com.tmp"
+    mv -f "$output/.vkraw.com.tmp" "$output/vkraw.com"
+    echo "$output/vkraw.com  $(wc -c < "$output/vkraw.com" | tr -d " ") bytes"
+fi
+
+case "$(uname) $gui" in
+    Darwin*true)
         assets="$root/crates/gui/assets"
-        version=$(cargo pkgid -p vkraw-gui)
+        version=$(cargo pkgid -p vkraw)
         app="$output/.vkraw.app.tmp"
         rm -rf "$app"
         mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
         cp "$assets/vkraw.icns" "$app/Contents/Resources/"
         sed "s/@VERSION@/${version##*[#@]}/" "$assets/Info.plist" > "$app/Contents/Info.plist"
-        for name in $binaries; do
-            cp "$target_dir/$profile/$name" "$app/Contents/MacOS/"
-            codesign --force --sign - "$app/Contents/MacOS/$name"
-        done
+        cp "$target_dir/$profile/vkraw" "$app/Contents/MacOS/vkraw"
+        codesign --force --sign - "$app/Contents/MacOS/vkraw"
         # The bundle last: its signature covers the files inside.
         codesign --force --sign - "$app"
         rm -rf "$output/vkraw.app"

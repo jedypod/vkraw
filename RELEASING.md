@@ -22,10 +22,9 @@ Every binary archive contains a versioned directory with the command-line tool a
 the GUI, README, documentation, existing attribution/license files, Cargo.lock and
 BUILD.json (version, commit, target and compiler).
 
-- Linux: `vkraw`, `vkraw-gui`, and `vkraw.desktop` and `vkraw.png` for the menu
-  entry.
-- Windows: `vkraw.exe` and `vkraw-gui.exe`.
-- macOS: `vkraw.app` with both executables inside, and `README-macOS.txt`
+- Linux: `vkraw`, plus `vkraw.desktop` and `vkraw.png` for the menu entry.
+- Windows: `vkraw.exe` (GUI-subsystem binary) and `vkraw.com` (console-subsystem launcher stub).
+- macOS: `vkraw.app` containing `vkraw`, and `README-macOS.txt`
   ([docs/MACOS.md](docs/MACOS.md)), which says how to clear the quarantine flag and
   run the command-line tool. The application is signed ad hoc, not with a Developer
   ID, and is not notarized.

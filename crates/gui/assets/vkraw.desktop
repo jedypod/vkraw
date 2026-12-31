@@ -2,7 +2,7 @@
 Type=Application
 Name=vkraw
 Comment=Develop camera RAW files
-Exec=vkraw-gui %F
+Exec=vkraw gui %F
 Icon=vkraw
 StartupWMClass=vkraw
 Categories=Graphics;Photography;
