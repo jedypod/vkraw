@@ -1,4 +1,6 @@
 //! The main window: viewer, queue, settings, output planning and batch status.
+mod project;
+mod project_menu;
 mod transport;
 use crate::{
     dialogs::{Dialogs, Request},
@@ -8,6 +10,7 @@ use crate::{
     viewer_ui::{self, ClipExposureStatus, ViewerShared},
 };
 use eframe::egui;
+use project::{ProjectAction, ProjectState};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
@@ -63,34 +66,12 @@ const BROWSE_SETTLE: Duration = Duration::from_millis(350);
 const BUSY_REPAINT: Duration = Duration::from_millis(250);
 /// How long after a change a plan counts as pending.
 const PLAN_PENDING: Duration = Duration::from_millis(400);
-/// A changed session is saved this long after the last save; Ctrl+S and
-/// leaving the application save at once.
-const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
-/// What the session's save does in this frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum SaveNow {
-    /// Nothing to save.
-    No,
-    /// A change waits for the interval: look again after this long.
-    Wait(Duration),
-    Yes,
-}
-/// Whether to save a session that `changed` since its last save, which was
-/// `since` ago; `asked` is the user's own request, which never waits.
-pub(crate) fn save_now(changed: bool, asked: bool, since: Duration) -> SaveNow {
-    match (asked, changed) {
-        (true, _) => SaveNow::Yes,
-        (false, false) => SaveNow::No,
-        (false, true) if since >= AUTOSAVE_INTERVAL => SaveNow::Yes,
-        (false, true) => SaveNow::Wait(AUTOSAVE_INTERVAL - since),
-    }
-}
 /// How often quitting checks that in-flight work has finished.
 const QUIT_POLL: Duration = Duration::from_millis(100);
 /// The log keeps at most this many entries, dropping the oldest in blocks.
 const LOG_LIMIT: usize = 5000;
 const LOG_DROP: usize = 1000;
-/// The extension of every vkraw file, a session (the project) or a preset:
+/// The extension of every vkraw file, a project or a preset:
 /// TOML text that vkraw-gui opens.
 pub const FILE_EXTENSION: &str = "vkraw";
 /// Default width of the process and output settings columns.
@@ -141,19 +122,6 @@ impl RunView {
         self.succeeded + self.failed + self.skipped + self.cancelled
     }
 }
-/// The state a saved session records, compared instead of tracking each
-/// change. Statuses are saved when a run finishes.
-#[derive(PartialEq)]
-struct SessionVersion {
-    queue: u64,
-    settings: u64,
-    run: Option<(u64, bool)>,
-    output: Option<PathBuf>,
-    display: vkraw_app::display::Display,
-    geometry: Option<vkraw_app::persist::Geometry>,
-    viewer_open: bool,
-    clip_ranges: ClipRanges,
-}
 /// What the clip exposure control shows and acts on.
 pub struct ClipExposureRow {
     /// The viewed clip, as the queue names it.
@@ -172,7 +140,7 @@ pub struct Startup {
     pub detect_sequences: Option<bool>,
     pub output: Option<PathBuf>,
     pub view: Option<PathBuf>,
-    /// Neither restore nor save a session.
+    /// Ignore application preferences at startup (for tests).
     pub ephemeral: bool,
 }
 #[derive(Default)]
@@ -229,9 +197,9 @@ pub struct VKrawApp {
     /// The last scrubbing settings, for the settings revision and clip.
     scrub_effective: Option<(u64, ClipKey, Option<Effective>)>,
     pub queue: Queue,
-    /// Exposures chosen for individual clips, kept in the session.
+    /// Exposures chosen for individual clips, kept in the project.
     pub clip_exposures: ClipExposures,
-    /// In and out points chosen for clips, saved with the session.
+    /// In and out points chosen for clips, saved with the project.
     pub clip_ranges: ClipRanges,
     pub queue_view: QueueView,
     pub settings_view: SettingsView,
@@ -254,18 +222,10 @@ pub struct VKrawApp {
     shot_info: Option<(FrameId, ShotRead)>,
     about: bool,
     glob_entry: Option<String>,
-    session_path: Option<PathBuf>,
-    /// Bumped by [`Self::settings_changed`].
+    pub(crate) project_path: Option<PathBuf>,
+    recent_projects: Vec<PathBuf>,
+    project: ProjectState,
     settings_revision: u64,
-    /// What the session file last saved records; None saves at the next
-    /// autosave.
-    saved: Option<SessionVersion>,
-    last_save: Instant,
-    /// The user asked for the session to be saved now (Ctrl+S).
-    save_asked: bool,
-    saving: Option<std::thread::JoinHandle<()>>,
-    confirm_close: bool,
-    quitting: bool,
     render_info: String,
     pub render_state: Option<egui_wgpu::RenderState>,
     /// Reports late frames with `VKRAW_FRAME_LOG` set.
@@ -360,18 +320,10 @@ impl VKrawApp {
             shot_info: None,
             about: false,
             glob_entry: None,
-            session_path: if startup.ephemeral {
-                None
-            } else {
-                eframe::storage_dir("vkraw").map(|d| d.join(format!("session.{FILE_EXTENSION}")))
-            },
+            project_path: None,
+            recent_projects: Vec::new(),
+            project: ProjectState::default(),
             settings_revision: 0,
-            saved: None,
-            last_save: Instant::now(),
-            save_asked: false,
-            saving: None,
-            confirm_close: false,
-            quitting: false,
             render_info,
             render_state: cc.wgpu_render_state.clone(),
             frame_log: crate::frame_log::FrameLog::from_env(),
@@ -387,18 +339,27 @@ impl VKrawApp {
             dragging: None,
             clip_rates: Default::default(),
         };
-        app.restore_session();
-        app.saved = Some(app.session_version());
+        if !startup.ephemeral
+            && let Some(storage) = cc.storage
+        {
+            app.restore_preferences(storage);
+        }
         if let Some(enabled) = startup.detect_sequences {
             app.queue.set_detect_sequences(enabled);
+        }
+        app.mark_clean();
+        if !paths.is_empty() {
+            app.drop_paths(&cc.egui_ctx, paths, ImportSource::Paths);
+        }
+        if app.project_path.is_some()
+            && let Some(enabled) = startup.detect_sequences
+        {
+            app.set_detect_sequences(enabled);
         }
         if let Some(output) = startup.output {
             app.output_directory = Some(std::path::absolute(&output).unwrap_or(output));
         }
         app.pending_view = startup.view.and_then(|p| p.canonicalize().ok());
-        if !paths.is_empty() {
-            app.drop_paths(&cc.egui_ctx, paths, ImportSource::Paths);
-        }
         app
     }
     pub fn set_detect_sequences(&mut self, enabled: bool) {
@@ -410,6 +371,8 @@ impl VKrawApp {
             self.queue_view.selected = frames.into_iter().map(NodeKey::Frame).collect();
         }
         self.queue.set_detect_sequences(enabled);
+        self.project.group_sequences = enabled;
+        self.settings_changed();
     }
     pub fn info(&mut self, level: Level, text: impl Into<String>) {
         self.log.push(LogEntry {
@@ -650,7 +613,7 @@ impl VKrawApp {
                     .map(|f| f.source.clone())
             })
             .collect();
-        // The export fills the session's clip slots and reads those the
+        // The export fills the project's clip slots and reads those the
         // viewer filled, so previews and outputs share each clip's solve.
         let lateral_ca_source = (self.settings.lateral_ca == LateralCaMode::Sequence).then(|| {
             let queue = &self.queue;
@@ -1360,7 +1323,7 @@ impl VKrawApp {
         let frame = self.viewer.lock().unwrap().state.target()?.frame;
         Some((frame, self.queue.sequence_for(frame)?.clone()))
     }
-    /// Whether sequences share lateral CA solves held by the session.
+    /// Whether sequences share lateral CA solves held by the project.
     fn clip_solves_apply(&self) -> bool {
         self.settings.lateral_ca == LateralCaMode::Sequence
             && self.settings.inactive("lateral-ca").is_none()
@@ -1416,7 +1379,7 @@ impl VKrawApp {
         };
         scrub.or_else(|| self.view_effective(frame))
     }
-    /// Give a preview request the session's clip slots, and the clip's first
+    /// Give a preview request the project's clip slots, and the clip's first
     /// frame to solve it from unless this frame was asked to solve it.
     fn attach_clip_solves(&mut self, request: &mut PreviewRequest) {
         let measure_here = self.measure_viewed.take() == Some(request.frame);
@@ -1557,143 +1520,6 @@ impl VKrawApp {
         }
     }
 
-    // ---- session -------------------------------------------------------
-    fn restore_session(&mut self) {
-        let Some(path) = self.session_path.clone() else {
-            return;
-        };
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            // No session yet.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => {
-                self.info(
-                    Level::Warning,
-                    format!("Session {} could not be read: {e}", path.display()),
-                );
-                return;
-            }
-        };
-        match persist::parse_session(&text, &self.registries) {
-            Ok(loaded) => {
-                let s = loaded.value;
-                self.settings = s.settings;
-                self.queue = s.queue;
-                self.queue_view.expanded = s.expanded.into_iter().collect();
-                self.output_directory = s.output_directory;
-                self.clip_exposures = s.clip_exposures;
-                self.clip_exposures.retain_in_queue(&self.queue);
-                self.clip_ranges = s.clip_ranges;
-                self.clip_ranges.retain_in_queue(&self.queue);
-                {
-                    let mut viewer = self.viewer.lock().unwrap();
-                    viewer.state.display = s.display;
-                    viewer.sync_display_text();
-                    viewer.geometry = s.viewer;
-                }
-                self.compatibility = loaded.notes;
-                for note in loaded.info {
-                    self.info(Level::Warning, note);
-                }
-                if !self.queue.is_empty() {
-                    self.info(
-                        Level::Info,
-                        format!(
-                            "Restored session: {} queued frames. Nothing is processed until you submit.",
-                            self.queue.len()
-                        ),
-                    );
-                }
-                self.settings_changed();
-            }
-            Err(e) => self.info(
-                Level::Warning,
-                format!("Session {} could not be restored: {e:#}", path.display()),
-            ),
-        }
-    }
-    fn session_text(&self) -> anyhow::Result<String> {
-        self.session_snapshot()?.text()
-    }
-    /// The session as it is now, to write as text where there is time.
-    fn session_snapshot(&self) -> anyhow::Result<persist::SessionSnapshot> {
-        let viewer = self.viewer.lock().unwrap();
-        let expanded: Vec<NodeKey> = self.queue_view.expanded.iter().cloned().collect();
-        persist::session_snapshot(&persist::SessionRef {
-            settings: &self.settings,
-            queue: &self.queue,
-            expanded: &expanded,
-            output_directory: self.output_directory.as_deref(),
-            display: viewer.state.display,
-            viewer: viewer.geometry,
-            viewer_open: viewer.state.open,
-            clip_exposures: &self.clip_exposures,
-            clip_ranges: &self.clip_ranges,
-        })
-    }
-    /// Changes whenever the saved session would.
-    fn session_version(&self) -> SessionVersion {
-        let viewer = self.viewer.lock().unwrap();
-        SessionVersion {
-            queue: self.queue.revision(),
-            settings: self.settings_revision,
-            run: self.run.as_ref().map(|r| (r.id, r.finished.is_some())),
-            output: self.output_directory.clone(),
-            display: viewer.state.display,
-            geometry: viewer.geometry,
-            viewer_open: viewer.state.open,
-            clip_ranges: self.clip_ranges.clone(),
-        }
-    }
-    /// Save the session when it changed and the interval has passed, or
-    /// when the user asked, as text written on a thread of its own.
-    fn autosave(&mut self, ctx: &egui::Context) {
-        let asked = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-        self.save_asked |= asked;
-        let Some(path) = self.session_path.clone() else {
-            self.save_asked = false;
-            return;
-        };
-        let version = self.session_version();
-        let changed = self.saved.as_ref() != Some(&version);
-        match save_now(changed, self.save_asked, self.last_save.elapsed()) {
-            SaveNow::No => return,
-            SaveNow::Wait(left) => {
-                // Nothing else may repaint the window by then.
-                ctx.request_repaint_after(left);
-                return;
-            }
-            SaveNow::Yes => {}
-        }
-        if self.saving.as_ref().is_some_and(|t| !t.is_finished()) {
-            ctx.request_repaint_after(BUSY_REPAINT);
-            return;
-        }
-        if self.save_asked {
-            self.info(Level::Info, "Session saved");
-        }
-        self.save_asked = false;
-        // A failure is reported once per change, not on every attempt.
-        self.saved = Some(version);
-        self.last_save = Instant::now();
-        let snapshot = match self.session_snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                eprintln!("session autosave failed: {e:#}");
-                return;
-            }
-        };
-        // The text is written out on the thread too: not here, in the
-        // middle of a frame.
-        self.saving = Some(std::thread::spawn(move || {
-            let saved = snapshot
-                .text()
-                .and_then(|text| persist::write_atomic(&path, &text));
-            if let Err(e) = saved {
-                eprintln!("session autosave failed: {e:#}");
-            }
-        }));
-    }
     /// Show the loaded LUT in the viewer whenever developed mode has one
     /// (regardless of output format), loading it when its file or shaper
     /// colorspace changes. A newly loaded LUT file switches the viewer's LUT
@@ -1792,17 +1618,13 @@ impl VKrawApp {
         paths: Vec<PathBuf>,
         source: ImportSource,
     ) {
-        let (sessions, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| is_session(p));
-        match sessions.as_slice() {
-            [] => {}
-            [session] => self.open_session(session.clone()),
-            _ => self.info(
-                Level::Error,
-                format!(
-                    "Open one session at a time; {} .{FILE_EXTENSION} files were dropped",
-                    sessions.len()
-                ),
-            ),
+        if paths.iter().any(|path| is_project(path)) {
+            if paths.len() == 1 {
+                self.project_action(ctx, ProjectAction::Open(paths[0].clone()));
+            } else {
+                self.project_error("Open one project at a time, separately from media.");
+            }
+            return;
         }
         let (luts, rest): (Vec<_>, Vec<_>) = paths
             .into_iter()
@@ -1842,14 +1664,29 @@ impl VKrawApp {
         crate::settings_ui::set(self, "lut", vkraw_app::schema::Value::Path(lut));
     }
     fn on_dialog(&mut self, ctx: &egui::Context, request: Request, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
+        if paths.is_empty() && request != Request::SaveSession {
             return;
         }
         match request {
             Request::AddFiles | Request::AddFolders => self.import(ctx, paths, ImportSource::Paths),
             Request::OutputDirectory => self.output_directory = Some(paths[0].clone()),
             Request::SavePreset => {
-                let path = paths[0].with_extension(FILE_EXTENSION);
+                let mut path = paths[0].clone();
+                if !is_project(&path) {
+                    path.as_mut_os_string().push(format!(".{FILE_EXTENSION}"));
+                    if path.exists() {
+                        self.project_error(
+                            "Select the existing preset file to confirm replacement.",
+                        );
+                        return;
+                    }
+                }
+                if self.project_path.as_ref() == Some(&path) {
+                    self.project_error(
+                        "Choose a different file for the preset. This is the current project.",
+                    );
+                    return;
+                }
                 let name = path
                     .file_stem()
                     .map_or("preset".into(), |s| s.to_string_lossy().into_owned());
@@ -1875,32 +1712,14 @@ impl VKrawApp {
                 }
                 Err(e) => self.info(Level::Error, format!("Preset not loaded: {e:#}")),
             },
-            Request::SaveSession => match self.session_text().and_then(|text| {
-                persist::write_atomic(&paths[0].with_extension(FILE_EXTENSION), &text)
-            }) {
-                Ok(()) => self.info(Level::Info, format!("Saved session {}", paths[0].display())),
-                Err(e) => self.info(Level::Error, format!("Session not saved: {e:#}")),
-            },
+            Request::SaveSession => self.save_dialog_result(paths.into_iter().next()),
             Request::LoadLut => self.set_lut(Some(paths[0].clone())),
-            Request::OpenSession => self.open_session(paths[0].clone()),
+            Request::OpenSession => self.project_action(ctx, ProjectAction::Open(paths[0].clone())),
         }
-    }
-    /// Replace the queue and settings with those of the session at `path`.
-    fn open_session(&mut self, path: PathBuf) {
-        if self.coordinator.export_active().is_some() {
-            self.info(Level::Warning, "Open the session after the batch finishes");
-            return;
-        }
-        let previous = self.session_path.replace(path);
-        self.restore_session();
-        self.session_path = previous;
-        // Saved to this app's own session file.
-        self.saved = None;
     }
 }
 
-/// Whether `path` is a session file, by its extension.
-fn is_session(path: &std::path::Path) -> bool {
+fn is_project(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case(FILE_EXTENSION))
 }
@@ -1964,6 +1783,11 @@ pub fn duration(d: Duration) -> String {
 
 impl eframe::App for VKrawApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.project.quitting {
+            self.poll_coordinator();
+            self.update_project(ctx);
+            return;
+        }
         if let Some(log) = &mut self.frame_log {
             let working = match (
                 self.coordinator.export_active().is_some(),
@@ -2077,8 +1901,8 @@ impl eframe::App for VKrawApp {
                 ctx.request_repaint();
             }
         }
-        self.close_requests(ctx);
-        self.autosave(ctx);
+        self.project_shortcuts(ctx);
+        self.update_project(ctx);
         if self.scanning()
             || self.coordinator.export_active().is_some()
             || self
@@ -2092,63 +1916,16 @@ impl eframe::App for VKrawApp {
             log.end(ctx);
         }
     }
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.save_preferences(storage);
+    }
     fn on_exit(&mut self) {
         self.coordinator.shutdown();
-        // An autosave still writing would replace the final save below with
-        // its older snapshot.
-        if let Some(saving) = self.saving.take() {
-            let _ = saving.join();
-        }
-        if let Some(path) = &self.session_path
-            && let Err(e) = self
-                .session_text()
-                .and_then(|text| persist::write_atomic(path, &text))
-        {
-            eprintln!("session not saved on exit: {e:#}");
-        }
+        self.finish_write();
     }
 }
 
 impl VKrawApp {
-    fn close_requests(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.quitting {
-                if !self.coordinator.idle() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                }
-            } else if self.coordinator.export_active().is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.confirm_close = true;
-            }
-        }
-        if self.quitting && self.coordinator.idle() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
-        if self.quitting {
-            ctx.request_repaint_after(QUIT_POLL);
-        }
-        if self.confirm_close {
-            egui::Modal::new(egui::Id::new("confirm-close")).show(ctx, |ui| {
-                ui.heading("A batch is running");
-                ui.label(
-                    "Completed outputs are kept either way. Cancelling stops admitting frames \
-                     and waits for in-flight work to finish safely before quitting.",
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("Keep running").clicked() {
-                        self.confirm_close = false;
-                    }
-                    if ui.button("Cancel batch and quit").clicked() {
-                        self.confirm_close = false;
-                        self.quitting = true;
-                        self.cancel_batch();
-                        self.cancel_scans();
-                        self.coordinator.cancel_preview();
-                    }
-                });
-            });
-        }
-    }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         egui::TopBottomPanel::top("toolbar").show_inside(ui, |ui| {
@@ -2197,53 +1974,9 @@ impl VKrawApp {
             ui.add_space(2.);
         });
     }
-    /// Presets, sessions and diagnostics.
+    /// Viewer details and application diagnostics.
     pub(crate) fn menu(&mut self, ui: &mut egui::Ui) {
-        let ctx = &ui.ctx().clone();
         ui.menu_button("☰ Menu", |ui| {
-            if ui.button("Save processing preset…").clicked() {
-                self.dialogs.open(
-                    ctx,
-                    Request::SavePreset,
-                    None,
-                    Some(format!("preset.{FILE_EXTENSION}")),
-                );
-                ui.close();
-            }
-            if ui.button("Load processing preset…").clicked() {
-                self.dialogs.open(ctx, Request::LoadPreset, None, None);
-                ui.close();
-            }
-            ui.separator();
-            let save = egui::Button::new("Save session")
-                .shortcut_text(ctx.format_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::S,
-                )));
-            if ui
-                .add_enabled(self.session_path.is_some(), save)
-                .on_hover_text(
-                    "Save the session now. It is also saved 30 seconds after a change and when the application closes.",
-                )
-                .clicked()
-            {
-                self.save_asked = true;
-                ui.close();
-            }
-            if ui.button("Save session as…").clicked() {
-                self.dialogs.open(
-                    ctx,
-                    Request::SaveSession,
-                    None,
-                    Some(format!("session.{FILE_EXTENSION}")),
-                );
-                ui.close();
-            }
-            if ui.button("Open session…").clicked() {
-                self.dialogs.open(ctx, Request::OpenSession, None, None);
-                ui.close();
-            }
-            ui.separator();
             if ui.button(crate::details_ui::TITLE).clicked() {
                 self.viewer.lock().unwrap().details_open = true;
                 ui.close();
@@ -2257,6 +1990,13 @@ impl VKrawApp {
     fn status_strip(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
+                self.file_menu(ui);
+                ui.separator();
+                if self.saving_project() {
+                    ui.spinner();
+                    ui.label("Saving project…");
+                    ui.separator();
+                }
                 if self.scanning() {
                     ui.spinner();
                     ui.label(format!(
@@ -2454,26 +2194,32 @@ impl VKrawApp {
     /// the settings edit its state.
     fn floating_viewer(&mut self, ctx: &egui::Context) {
         let builder = viewer_ui::builder(ctx, &mut self.viewer.lock().unwrap());
-        ctx.show_viewport_immediate(viewer_ui::id(), builder, |ctx, class| {
-            if class == egui::ViewportClass::Embedded {
-                // Without native child windows the viewer is an inner window.
-                let mut open = true;
-                egui::Window::new("Viewer")
-                    .id(egui::Id::new("vkraw-viewer-embedded"))
-                    .open(&mut open)
-                    .default_size([1200., 640.])
-                    .show(ctx, |ui| self.viewer_area(ui, false, false));
-                if !open {
-                    viewer_ui::dock(&mut self.viewer.lock().unwrap());
+        let project_command =
+            ctx.show_viewport_immediate(viewer_ui::id(), builder, |ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    // Without native child windows the viewer is an inner window.
+                    let mut open = true;
+                    egui::Window::new("Viewer")
+                        .id(egui::Id::new("vkraw-viewer-embedded"))
+                        .open(&mut open)
+                        .default_size([1200., 640.])
+                        .show(ctx, |ui| self.viewer_area(ui, false, false));
+                    if !open {
+                        viewer_ui::dock(&mut self.viewer.lock().unwrap());
+                    }
+                    None
+                } else {
+                    viewer_ui::window_input(ctx, &mut self.viewer.lock().unwrap());
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| self.viewer_area(ui, true, false));
+                    viewer_ui::drop_overlay(ctx);
+                    project_menu::ProjectCommand::take_shortcut(ctx)
                 }
-            } else {
-                viewer_ui::window_input(ctx, &mut self.viewer.lock().unwrap());
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| self.viewer_area(ui, true, false));
-                viewer_ui::drop_overlay(ctx);
-            }
-        });
+            });
+        if let Some(command) = project_command {
+            command.invoke(self, ctx);
+        }
     }
     fn windows(&mut self, ctx: &egui::Context) {
         crate::details_ui::window(ctx, &mut self.viewer.lock().unwrap());
@@ -2524,8 +2270,10 @@ impl VKrawApp {
                     ui.label(
                         "The GUI renderer's GPU is independent of processing: using it is not evidence that demosaicing ran on the GPU.",
                     );
-                    if let Some(path) = &self.session_path {
-                        ui.label(format!("Session file: {}", path.display()));
+                    if let Some(path) = &self.project_path {
+                        ui.label(format!("Project file: {}", path.display()));
+                    } else {
+                        ui.label("Project: Untitled");
                     }
                     ui.label(format!(
                         "Display textures: {} resident (separate from the processing budget)",

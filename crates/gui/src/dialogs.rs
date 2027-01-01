@@ -31,6 +31,14 @@ impl Dialogs {
         let (tx, rx) = channel();
         Self { tx, rx, open: None }
     }
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+    #[cfg(test)]
+    pub fn answer(&self, request: Request, paths: Vec<PathBuf>) {
+        assert_eq!(self.open, Some(request));
+        self.tx.send(Reply { request, paths }).unwrap();
+    }
     pub fn poll(&mut self) -> Option<Reply> {
         let reply = self.rx.try_recv().ok()?;
         self.open = None;
@@ -47,6 +55,10 @@ impl Dialogs {
             return;
         }
         self.open = Some(request);
+        // The harness answers through the same channel without a native window.
+        if cfg!(test) {
+            return;
+        }
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         let run = move || {
@@ -89,7 +101,7 @@ impl Dialogs {
                     .into_iter()
                     .collect(),
                 Request::SaveSession => dialog
-                    .set_title("Save session")
+                    .set_title("Save Project As")
                     .add_filter("vkraw project", &[crate::app::FILE_EXTENSION])
                     .save_file()
                     .into_iter()
@@ -101,7 +113,7 @@ impl Dialogs {
                     .into_iter()
                     .collect(),
                 Request::OpenSession => dialog
-                    .set_title("Open session")
+                    .set_title("Open Project")
                     .add_filter("vkraw project", &[crate::app::FILE_EXTENSION])
                     .pick_file()
                     .into_iter()

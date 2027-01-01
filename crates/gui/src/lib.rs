@@ -14,12 +14,17 @@ mod settings_ui;
 mod ui_tests;
 mod viewer_ui;
 
+// The standalone GUI test binary needs the same allocator as the CLI host.
+#[cfg(test)]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use eframe::egui;
 use std::ffi::OsString;
 
 const USAGE: &str = "vkraw gui [--output DIR] [--view FILE] [--no-sequences] [--wayland] [PATH...]
 
-Paths are added to the queue on start (files and folders, recursively).
+Open one .vkraw project, or add files and folders to a new queue.
 Nothing is processed until you submit.
   --output DIR   Use DIR as the output folder.
   --view FILE    Add FILE and open it in the viewer.
@@ -100,6 +105,13 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<()> {
         persist_window: true,
         #[cfg(target_os = "linux")]
         event_loop_builder: x11_for_drops(wayland),
+        // Route Command-Q through the same unsaved-project guard as File > Quit.
+        // The default AppKit menu binds it directly to terminate:.
+        #[cfg(target_os = "macos")]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::macos::EventLoopBuilderExtMacOS;
+            builder.with_default_menu(false);
+        })),
         ..Default::default()
     };
     eframe::run_native(

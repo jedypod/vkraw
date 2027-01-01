@@ -1,15 +1,15 @@
-//! Presets and sessions as versioned TOML, with platform paths stored
+//! Presets and projects as versioned TOML, with platform paths stored
 //! without lossy conversion.
 //!
 //! Unknown settings and identifiers no longer registered are reported as
 //! compatibility notes rather than silently substituted; front ends block
-//! affected submissions until the user resolves them. Sessions hold no
+//! affected submissions until the user resolves them. Projects hold no
 //! pixels and never resume work: active frames restore as interrupted.
 use crate::{
     clip_exposure::{ClipExposures, ClipKey},
     clip_range::ClipRanges,
-    display::Display,
-    queue::{Frame, FrameId, NodeKey, Queue, Root, Status},
+    clip_solves::{ClipSolves, StoredSolves},
+    queue::{Frame, Queue, Root, Status},
     registry::Registries,
     settings::Settings,
 };
@@ -22,16 +22,16 @@ use std::{
 };
 use vkraw_core::source::FrameSource;
 
-/// The one format of every `.vkraw` file. A preset is a project that holds
-/// only settings (and a name); a session adds the queue and the rest.
+/// The common format of project and processing preset files.
 pub const FORMAT: &str = "vkraw";
-/// The newest version this build reads, and the one it writes sessions as.
-/// Version 1 sessions held one `[[frames]]` entry for every frame; version
-/// 2 holds one `[[sources]]` entry for a clip or a run of numbered files.
-pub const VERSION: u32 = 2;
-/// Presets have not changed since version 1, so they are still written as
-/// it and older builds keep reading them.
-const PRESET_VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum FileKind {
+    Preset,
+    Project,
+}
 
 /// A platform path: UTF-8 when it is valid, otherwise its native units.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +87,42 @@ impl StoredPath {
         self.os().map(PathBuf::from)
     }
 }
+/// Keep UTF-8 LUT paths readable while preserving native paths when needed.
+pub(crate) mod optional_path {
+    use super::{PathBuf, StoredPath};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Text(String),
+        Native(StoredPath),
+    }
+
+    pub fn serialize<S: Serializer>(
+        path: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        path.as_deref()
+            .map(|path| match StoredPath::new(path) {
+                StoredPath::Utf8(text) => Repr::Text(text),
+                path => Repr::Native(path),
+            })
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<PathBuf>, D::Error> {
+        Option::<Repr>::deserialize(deserializer)?
+            .map(|value| match value {
+                Repr::Text(text) => Ok(PathBuf::from(text)),
+                Repr::Native(path) => path.path().map_err(de::Error::custom),
+            })
+            .transpose()
+    }
+}
+
 pub(crate) fn platform() -> &'static str {
     if cfg!(windows) { "windows" } else { "unix" }
 }
@@ -105,30 +141,29 @@ pub struct Loaded<T> {
 struct PresetFile {
     format: String,
     version: u32,
+    kind: FileKind,
     name: String,
     settings: Settings,
 }
 pub fn preset_text(name: &str, settings: &Settings) -> Result<String> {
     Ok(toml::to_string_pretty(&PresetFile {
         format: FORMAT.into(),
-        version: PRESET_VERSION,
+        version: VERSION,
+        kind: FileKind::Preset,
         name: name.into(),
         settings: settings.clone(),
     })?)
 }
-/// Parse a preset. Returns its name and settings with compatibility notes.
+/// Read a preset or extract processing settings from a project.
 pub fn parse_preset(text: &str, registries: &Registries) -> Result<Loaded<(String, Settings)>> {
     let table: toml::Table = text.parse().context("preset is not valid TOML")?;
-    header(&table, FORMAT)?;
-    let name = table
-        .get("name")
-        .and_then(|v| v.as_str())
+    let kind = header(&table)?;
+    let name = (kind == FileKind::Preset)
+        .then(|| table.get("name").and_then(|v| v.as_str()))
+        .flatten()
         .unwrap_or("")
         .to_owned();
-    let raw = table
-        .get("settings")
-        .cloned()
-        .unwrap_or(toml::Value::Table(Default::default()));
+    let raw = table.get("settings").context("missing settings")?.clone();
     let (settings, notes) = settings_from(raw, registries)?;
     Ok(Loaded {
         value: (name, settings),
@@ -136,20 +171,25 @@ pub fn parse_preset(text: &str, registries: &Registries) -> Result<Loaded<(Strin
         info: Vec::new(),
     })
 }
-fn header(table: &toml::Table, format: &str) -> Result<()> {
+fn header(table: &toml::Table) -> Result<FileKind> {
     let found = table.get("format").and_then(|v| v.as_str());
     ensure!(
-        found == Some(format),
-        "not a {format} file (format {})",
+        found == Some(FORMAT),
+        "not a {FORMAT} file (format {})",
         found.unwrap_or("missing")
     );
     let version = table.get("version").and_then(|v| v.as_integer());
     ensure!(
-        version.is_some_and(|v| (1..=VERSION as i64).contains(&v)),
-        "{format} version {} is not supported; this build reads versions 1 to {VERSION}",
+        version == Some(i64::from(VERSION)),
+        "{FORMAT} version {} is not supported; this build reads version {VERSION}",
         version.map_or("missing".into(), |v| v.to_string())
     );
-    Ok(())
+    match table.get("kind").and_then(|v| v.as_str()) {
+        Some("preset") => Ok(FileKind::Preset),
+        Some("project") => Ok(FileKind::Project),
+        Some(kind) => bail!("unknown {FORMAT} file kind {kind:?}"),
+        None => bail!("missing {FORMAT} file kind"),
+    }
 }
 /// Report keys of `found` that are absent from `known`, the same settings
 /// as the model reads and writes them back: a key the model ignored does
@@ -170,79 +210,8 @@ fn unknown_keys(found: &toml::Table, known: &toml::Table, prefix: &str, notes: &
         }
     }
 }
-fn settings_from(mut raw: toml::Value, registries: &Registries) -> Result<(Settings, Vec<String>)> {
+fn settings_from(raw: toml::Value, registries: &Registries) -> Result<(Settings, Vec<String>)> {
     let mut notes = Vec::new();
-    // Before sequence names, flatten-sequence removed each sequence's folder.
-    if let toml::Value::Table(table) = &mut raw
-        && let Some(flatten) = table.remove("flatten-sequence")
-        && flatten.as_bool() == Some(true)
-        && !table.contains_key("sequence-name")
-    {
-        let name = "{name}.%05d";
-        table.insert("sequence-name".into(), name.into());
-        notes.push(format!(
-            "flatten-sequence is replaced by sequence-name = \"{name}\""
-        ));
-    }
-    // Before decoder downscale levels, decoder-demosaic named the sizes and
-    // could let ProRes RAW's decoder demosaic at full size.
-    if let toml::Value::Table(table) = &mut raw
-        && let Some(old) = table.remove("decoder-demosaic")
-        && !table.contains_key("decoder-downscale")
-    {
-        let level = match old.as_str() {
-            Some("half") => "1",
-            Some("quarter") => "2",
-            Some("eighth") => "3",
-            _ => "full",
-        };
-        table.insert("decoder-downscale".into(), level.into());
-        if old.as_str() == Some("full") {
-            notes.push(
-                "decoder-demosaic = \"full\" (ProRes RAW's own demosaic) is no longer \
-                 available; vkraw demosaics those clips (decoder-downscale = \"full\")"
-                    .into(),
-            );
-        }
-    }
-    // Before JPEG output, sequence names ended in .exr; the format now
-    // supplies the extension. Templates still parse with it, but it would
-    // misname a JPEG export in the settings.
-    if let toml::Value::Table(table) = &mut raw
-        && let Some(toml::Value::String(name)) = table.get_mut("sequence-name")
-        && name.to_ascii_lowercase().ends_with(".exr")
-    {
-        name.truncate(name.len() - ".exr".len());
-    }
-    // Before JPEG output, the colorspace and LUT were ProRes settings; every
-    // display-referred format now shares them.
-    if let toml::Value::Table(table) = &mut raw
-        && !table.contains_key("display")
-        && let Some(toml::Value::Table(prores)) = table.get_mut("prores")
-    {
-        let display: toml::Table = ["colorspace", "lut", "lut-output"]
-            .into_iter()
-            .filter_map(|key| Some((key.to_owned(), prores.remove(key)?)))
-            .collect();
-        if !display.is_empty() {
-            table.insert("display".into(), display.into());
-        }
-    }
-    // Before the global preview LUT, any loaded LUT always baked into
-    // display-referred output using display.colorspace as its shaper.
-    if let toml::Value::Table(table) = &mut raw
-        && let Some(toml::Value::Table(display)) = table.get_mut("display")
-        && display.contains_key("lut")
-    {
-        if !display.contains_key("lut-shaper")
-            && let Some(space) = display.get("colorspace").cloned()
-        {
-            display.insert("lut-shaper".into(), space);
-        }
-        if !display.contains_key("apply-lut") {
-            display.insert("apply-lut".into(), toml::Value::Boolean(true));
-        }
-    }
     let settings: Settings = raw.clone().try_into().context("invalid settings values")?;
     if let (toml::Value::Table(found), toml::Value::Table(known)) =
         (&raw, toml::Value::try_from(&settings)?)
@@ -325,18 +294,7 @@ struct StoredRoot {
     path: StoredPath,
     namespace: StoredPath,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-struct StoredFrame {
-    id: FrameId,
-    path: StoredPath,
-    /// The frame's index when `path` is a clip.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    index: Option<u32>,
-    located: StoredPath,
-    status: StoredStatus,
-}
-/// One queue entry of a version 2 session: a still, the frames of a clip,
+/// One queue entry of a project: a still, the frames of a clip,
 /// or a run of numbered files. Frames keep their queue order: entries are
 /// in that order, and an entry's frames ascend.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -588,12 +546,11 @@ fn restored_status(status: &StoredStatus) -> Status {
 }
 impl StoredSource {
     /// The entry's frames in order: source, placement and status.
-    fn frames(&self) -> Result<Vec<(FrameSource, PathBuf, Status)>> {
-        let path = self.path.path()?;
-        let located = match &self.located {
-            Some(located) => located.path()?,
-            None => path.clone(),
-        };
+    fn frames(
+        &self,
+        path: PathBuf,
+        located: PathBuf,
+    ) -> Result<Vec<(FrameSource, PathBuf, Status)>> {
         let mut runs = Vec::new();
         for run in &self.status {
             let ranges = run.frames.as_deref().map(parse_ranges).transpose()?;
@@ -634,15 +591,6 @@ impl StoredSource {
         Ok(frames)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum StoredKey {
-    Root(u32),
-    Folder(u32, StoredPath),
-    Loose,
-    /// Legacy: sequences are no longer expandable folders, accepted on read.
-    Sequence(toml::Value),
-}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct Geometry {
@@ -676,26 +624,14 @@ struct StoredClipRange {
 struct SessionFile {
     format: String,
     version: u32,
-    /// Empty in a preset, which holds no paths.
-    #[serde(default)]
+    kind: FileKind,
     platform: String,
-    #[serde(default)]
-    output_directory: Option<StoredPath>,
-    #[serde(default = "sequences_default")]
+    /// Grouping for this queue, which also controls sequence-level overrides.
     detect_sequences: bool,
     #[serde(default)]
-    display: Display,
-    #[serde(default)]
-    viewer: Option<Geometry>,
-    #[serde(default)]
-    viewer_open: bool,
-    #[serde(default)]
-    expanded: Vec<StoredKey>,
+    output_directory: Option<StoredPath>,
     #[serde(default)]
     roots: Vec<StoredRoot>,
-    /// Version 1's queue, one entry for every frame: read, never written.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    frames: Vec<StoredFrame>,
     #[serde(default)]
     sources: Vec<StoredSource>,
     /// Exposures chosen for individual clips, only for clips that changed.
@@ -704,34 +640,27 @@ struct SessionFile {
     /// In and out points, only for clips that have them.
     #[serde(default)]
     clip_range: Vec<StoredClipRange>,
+    #[serde(default, skip_serializing_if = "StoredSolves::is_empty")]
+    clip_solves: StoredSolves,
     settings: toml::Value,
-}
-fn sequences_default() -> bool {
-    true
 }
 
 /// Everything a session restores. Missing sources stay visible as missing.
 pub struct Session {
     pub settings: Settings,
     pub queue: Queue,
-    pub expanded: Vec<NodeKey>,
     pub output_directory: Option<PathBuf>,
-    pub display: Display,
-    pub viewer: Option<Geometry>,
-    pub viewer_open: bool,
     pub clip_exposures: ClipExposures,
     pub clip_ranges: ClipRanges,
+    pub clip_solves: ClipSolves,
 }
 pub struct SessionRef<'a> {
     pub settings: &'a Settings,
     pub queue: &'a Queue,
-    pub expanded: &'a [NodeKey],
     pub output_directory: Option<&'a Path>,
-    pub display: Display,
-    pub viewer: Option<Geometry>,
-    pub viewer_open: bool,
     pub clip_exposures: &'a ClipExposures,
     pub clip_ranges: &'a ClipRanges,
+    pub clip_solves: &'a ClipSolves,
 }
 /// A session's contents, copied out of the app so that writing them as text,
 /// which takes a second for a queue of tens of thousands of frames, can
@@ -748,32 +677,17 @@ pub fn session_text(session: &SessionRef<'_>) -> Result<String> {
 pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
     let used_roots: std::collections::HashSet<_> =
         session.queue.frames().filter_map(|f| f.root).collect();
-    let live_folders = session.queue.folder_keys(session.settings.lift_sequences());
-    let mut expanded: Vec<&NodeKey> = session
-        .expanded
-        .iter()
-        .filter(|k| live_folders.contains(*k))
-        .collect();
-    expanded.sort();
-    expanded.dedup();
+    let mut clip_solves = session.clip_solves.snapshot();
+    if !clip_solves.is_empty() {
+        clip_solves.retain_sequences(session.queue.sequences());
+    }
     let file = SessionFile {
         format: FORMAT.into(),
         version: VERSION,
+        kind: FileKind::Project,
         platform: platform().into(),
-        output_directory: session.output_directory.map(StoredPath::new),
         detect_sequences: session.queue.detect_sequences(),
-        display: session.display,
-        viewer: session.viewer,
-        viewer_open: session.viewer_open,
-        expanded: expanded
-            .into_iter()
-            .filter_map(|k| match k {
-                NodeKey::Root(r) => Some(StoredKey::Root(*r)),
-                NodeKey::Folder(r, p) => Some(StoredKey::Folder(*r, StoredPath::new(p))),
-                NodeKey::Loose => Some(StoredKey::Loose),
-                NodeKey::Sequence(_) | NodeKey::Frame(_) => None,
-            })
-            .collect(),
+        output_directory: session.output_directory.map(StoredPath::new),
         roots: session
             .queue
             .roots()
@@ -785,7 +699,6 @@ pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
                 namespace: StoredPath::from_os(&r.namespace),
             })
             .collect(),
-        frames: Vec::new(),
         sources: stored_sources(session.queue),
         clip_exposure: session
             .clip_exposures
@@ -804,21 +717,25 @@ pub fn session_snapshot(session: &SessionRef<'_>) -> Result<SessionSnapshot> {
                 end: range.end,
             })
             .collect(),
+        clip_solves,
         settings: toml::Value::try_from(session.settings)?,
     };
     Ok(SessionSnapshot(file))
 }
 pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Session>> {
-    let table: toml::Table = text.parse().context("session is not valid TOML")?;
-    header(&table, FORMAT)?;
-    let file: SessionFile = toml::Value::Table(table)
+    let table: toml::Table = text.parse().context("project is not valid TOML")?;
+    ensure!(
+        header(&table)? == FileKind::Project,
+        "this file is a processing preset; open it with Load Processing Preset"
+    );
+    let mut file: SessionFile = toml::Value::Table(table)
         .try_into()
-        .context("invalid session")?;
+        .context("invalid project")?;
     let (settings, notes) = settings_from(file.settings, registries)?;
     let mut info = Vec::new();
-    if !file.platform.is_empty() && file.platform != platform() {
+    if file.platform != platform() {
         info.push(format!(
-            "session was saved on {}; its paths may not exist on {}",
+            "project was saved on {}; its paths may not exist on {}",
             file.platform,
             platform()
         ));
@@ -859,49 +776,31 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
         });
     };
     let mut next = 0;
-    for frame in &file.frames {
-        let (Some(p), Some(located)) = (
-            path(&frame.path, &mut info),
-            path(&frame.located, &mut info),
-        ) else {
+    for stored in &file.sources {
+        let Some(source_path) = path(&stored.path, &mut info) else {
             continue;
         };
-        let source = FrameSource {
-            path: p,
-            index: frame.index,
-        };
-        next = next.max(frame.id + 1);
-        let status = restored_status(&frame.status);
-        restore(&mut queue, frame.id, source, located, status);
-    }
-    // Version 2 stores no ids: frames are numbered in their stored order.
-    for stored in &file.sources {
-        match stored.frames() {
-            Ok(frames) => {
-                for (source, located, status) in frames {
-                    restore(&mut queue, next, source, located, status);
-                    next += 1;
-                }
+        let located = match &stored.located {
+            Some(stored) => {
+                let Some(located) = path(stored, &mut info) else {
+                    continue;
+                };
+                located
             }
-            Err(e) => info.push(format!("a queue entry was not restored: {e:#}")),
+            None => source_path.clone(),
+        };
+        for (source, located, status) in stored
+            .frames(source_path, located)
+            .context("invalid project queue entry")?
+        {
+            restore(&mut queue, next, source, located, status);
+            next += 1;
         }
     }
     if missing > 0 {
         info.push(format!("{missing} queued source file(s) are missing"));
     }
     queue.prune_unused_roots();
-    let live_folders = queue.folder_keys(settings.lift_sequences());
-    let expanded = file
-        .expanded
-        .iter()
-        .filter_map(|k| match k {
-            StoredKey::Root(r) => Some(NodeKey::Root(*r)),
-            StoredKey::Folder(r, p) => p.path().ok().map(|p| NodeKey::Folder(*r, p)),
-            StoredKey::Loose => Some(NodeKey::Loose),
-            StoredKey::Sequence(_) => None,
-        })
-        .filter(|k| live_folders.contains(k))
-        .collect();
     let mut clip_exposures = ClipExposures::default();
     for stored in &file.clip_exposure {
         if let Some(p) = path(&stored.path, &mut info) {
@@ -916,17 +815,17 @@ pub fn parse_session(text: &str, registries: &Registries) -> Result<Loaded<Sessi
             clip_ranges.set_out(&key, stored.end);
         }
     }
+    if !file.clip_solves.is_empty() {
+        file.clip_solves.retain_sequences(queue.sequences());
+    }
     Ok(Loaded {
         value: Session {
             settings,
             queue,
-            expanded,
             output_directory: file.output_directory.and_then(|p| path(&p, &mut info)),
-            display: file.display,
-            viewer: file.viewer,
-            viewer_open: file.viewer_open,
             clip_exposures,
             clip_ranges,
+            clip_solves: ClipSolves::from_snapshot(file.clip_solves),
         },
         notes,
         info,
@@ -986,7 +885,7 @@ mod tests {
         assert_eq!(loaded.value.1, s);
     }
     #[test]
-    fn hot_pixel_guide_round_trips_and_older_presets_keep_it_enabled() {
+    fn hot_pixel_guide_round_trips_and_defaults_to_enabled() {
         let s = Settings {
             hot_pixel_color_difference: false,
             ..Settings::default()
@@ -1008,7 +907,7 @@ mod tests {
         );
     }
     #[test]
-    fn prores_settings_round_trip_and_old_presets_export_exr() {
+    fn prores_settings_round_trip_and_default_to_exr() {
         let mut s = Settings {
             format: crate::settings::Format::ProRes,
             ..Default::default()
@@ -1024,9 +923,8 @@ mod tests {
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
         assert_eq!(loaded.value.1, s);
-        // A preset saved before movies existed has neither key.
         let old = format!(
-            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+            "format = \"{FORMAT}\"\nversion = {VERSION}\nkind = \"preset\"\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
         );
         let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap();
         assert_eq!(loaded.value.1.format, crate::settings::Format::Exr);
@@ -1034,40 +932,6 @@ mod tests {
             loaded.value.1.prores,
             crate::settings::ProResSettings::default()
         );
-    }
-    #[test]
-    fn colorspace_and_lut_saved_as_prores_settings_load_as_display_settings() {
-        let old = format!(
-            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nformat = \"prores\"\n\
-             [settings.prores]\nprofile = \"4444\"\ncolorspace = \"awg3-logc3\"\n\
-             lut = \"/looks/show.cube\"\nlut-output = \"rec2100-pq\"\n"
-        );
-        let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap();
-        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
-        let s = loaded.value.1;
-        assert_eq!(s.prores.profile, "4444");
-        assert_eq!(s.display.colorspace, "awg3-logc3");
-        assert_eq!(s.display.lut_shaper, "awg3-logc3");
-        assert!(s.display.apply_lut);
-        assert_eq!(
-            s.display.lut.as_deref(),
-            Some(Path::new("/looks/show.cube"))
-        );
-        assert_eq!(s.display.lut_output, crate::settings::LutOutput::Rec2100Pq);
-    }
-    #[test]
-    fn legacy_display_lut_migrates_shaper_and_apply_lut() {
-        let old = format!(
-            "format = \"{FORMAT}\"\nversion = 2\nname = \"legacy\"\n[settings]\nformat = \"prores\"\n\
-             [settings.display]\ncolorspace = \"awg4-logc4\"\n\
-             lut = \"/looks/show.cube\"\nlut-output = \"rec709\"\n"
-        );
-        let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap();
-        assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
-        let d = &loaded.value.1.display;
-        assert_eq!(d.colorspace, "awg4-logc4");
-        assert_eq!(d.lut_shaper, "awg4-logc4");
-        assert!(d.apply_lut);
     }
     #[test]
     fn start_frame_defaults_to_1001_and_round_trips_auto_and_numbers() {
@@ -1100,28 +964,24 @@ mod tests {
         let session = session_text(&SessionRef {
             settings: &s,
             queue: &Queue::new(),
-            expanded: &[],
             output_directory: None,
-            display: Display::default(),
-            viewer: None,
-            viewer_open: false,
             clip_exposures: &ClipExposures::default(),
             clip_ranges: &ClipRanges::default(),
+            clip_solves: &ClipSolves::default(),
         })
         .unwrap();
         let restored = parse_session(&session, &Registries::BUILTIN).unwrap();
         assert!(restored.notes.is_empty(), "{:?}", restored.notes);
         assert_eq!(restored.value.settings, s);
-        // Presets saved before the setting existed are Auto.
         let old = format!(
-            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+            "format = \"{FORMAT}\"\nversion = {VERSION}\nkind = \"preset\"\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
         );
         let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap().value.1;
         assert_eq!(loaded.pixel_aspect, PixelAspectMode::Auto);
         assert_eq!(loaded.pixel_aspect_ratio, 1.);
     }
     #[test]
-    fn clip_exposure_round_trips_and_older_files_use_the_metadata() {
+    fn clip_exposure_round_trips_and_defaults_to_metadata() {
         use crate::settings::ClipExposureMode;
         let s = Settings {
             clip_exposure: ClipExposureMode::Custom,
@@ -1135,14 +995,14 @@ mod tests {
         assert!(loaded.notes.is_empty(), "{:?}", loaded.notes);
         assert_eq!(loaded.value.1, s);
         let old = format!(
-            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
+            "format = \"{FORMAT}\"\nversion = {VERSION}\nkind = \"preset\"\nname = \"old\"\n[settings]\nalgorithm = \"dmod\"\n"
         );
         let loaded = parse_preset(&old, &Registries::BUILTIN).unwrap().value.1;
         assert_eq!(loaded.clip_exposure, ClipExposureMode::Metadata);
         assert_eq!(loaded.clip_exposure_ev, 0.);
     }
     #[test]
-    fn clip_exposures_round_trip_in_sessions_and_older_sessions_have_none() {
+    fn clip_exposures_round_trip_in_sessions_and_default_to_empty() {
         let mut exposures = ClipExposures::default();
         exposures.set(ClipKey::File("/clips/a.braw".into()), 1.5);
         exposures.set(ClipKey::File("/clips/b c.mov".into()), -2.);
@@ -1151,13 +1011,10 @@ mod tests {
         let text = session_text(&SessionRef {
             settings: &Settings::default(),
             queue: &Queue::new(),
-            expanded: &[],
             output_directory: None,
-            display: Display::default(),
-            viewer: None,
-            viewer_open: false,
             clip_exposures: &exposures,
             clip_ranges: &ClipRanges::default(),
+            clip_solves: &ClipSolves::default(),
         })
         .unwrap();
         assert!(text.contains("[[clip-exposure]]"), "{text}");
@@ -1166,7 +1023,7 @@ mod tests {
         let restored = parse_session(&text, &Registries::BUILTIN).unwrap();
         assert!(restored.notes.is_empty(), "{:?}", restored.notes);
         assert_eq!(restored.value.clip_exposures, exposures);
-        // A session saved before per-clip exposure has none.
+        // Omitted overrides default to empty.
         let start = text.find("[[clip-exposure]]").unwrap();
         let end = text.find("[settings]").unwrap();
         let old = format!("{}{}", &text[..start], &text[end..]);
@@ -1189,13 +1046,10 @@ mod tests {
         let text = session_text(&SessionRef {
             settings: &Settings::default(),
             queue: &Queue::new(),
-            expanded: &[],
             output_directory: None,
-            display: Display::default(),
-            viewer: None,
-            viewer_open: false,
             clip_exposures: &ClipExposures::default(),
             clip_ranges: &ranges,
+            clip_solves: &ClipSolves::default(),
         })
         .unwrap();
         assert_eq!(text.matches("[[clip-range]]").count(), 2, "{text}");
@@ -1209,7 +1063,7 @@ mod tests {
     #[test]
     fn unknown_settings_and_removed_identifiers_are_reported_not_substituted() {
         let text = format!(
-            "format = \"{FORMAT}\"\nversion = 1\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
+            "format = \"{FORMAT}\"\nversion = {VERSION}\nkind = \"preset\"\nname = \"old\"\n[settings]\nalgorithm = \"amaze\"\ngrain = 3\n[settings.white-balance]\nmode = \"kelvin\"\nhue = 1\n[settings.highlight-settings.rhi]\niterations = 4\nsmoothing = 2\n"
         );
         let loaded = parse_preset(&text, &Registries::BUILTIN).unwrap();
         let (_, settings) = &loaded.value;
@@ -1233,69 +1087,10 @@ mod tests {
             .is_err()
         );
         assert!(parse_preset("[settings]\nparallel = \"x\"", &Registries::BUILTIN).is_err());
-        let invalid =
-            format!("format = \"{FORMAT}\"\nversion = 1\n[settings]\nparallel = \"four\"\n");
+        let invalid = format!(
+            "format = \"{FORMAT}\"\nversion = {VERSION}\nkind = \"preset\"\n[settings]\nparallel = \"four\"\n"
+        );
         assert!(parse_preset(&invalid, &Registries::BUILTIN).is_err());
-    }
-    #[test]
-    fn flatten_sequence_presets_become_a_sequence_name() {
-        let preset = |flatten: bool| {
-            parse_preset(
-                &format!(
-                    "format = \"{FORMAT}\"\nversion = 1\n[settings]\nflatten-sequence = {flatten}\n"
-                ),
-                &Registries::BUILTIN,
-            )
-            .unwrap()
-        };
-        let flat = preset(true);
-        assert_eq!(flat.value.1.sequence_name, "{name}.%05d");
-        assert_eq!(flat.notes.len(), 1, "{:?}", flat.notes);
-        let kept = preset(false);
-        assert_eq!(kept.value.1.sequence_name, crate::sequence_name::DEFAULT);
-        assert!(kept.notes.is_empty(), "{:?}", kept.notes);
-    }
-    #[test]
-    fn sequence_names_saved_with_exr_lose_it() {
-        for (saved, loaded) in [
-            ("{name}/{name}.%05d.exr", crate::sequence_name::DEFAULT),
-            ("{name}_####.EXR", "{name}_####"),
-            ("{name}.%05d", "{name}.%05d"),
-        ] {
-            let preset = format!(
-                "format = \"{FORMAT}\"\nversion = 1\n[settings]\nsequence-name = \"{saved}\"\n"
-            );
-            let preset = parse_preset(&preset, &Registries::BUILTIN).unwrap();
-            assert_eq!(preset.value.1.sequence_name, loaded);
-            assert!(preset.notes.is_empty(), "{:?}", preset.notes);
-        }
-    }
-    #[test]
-    fn decoder_demosaic_presets_become_a_decoder_downscale() {
-        use crate::settings::DecoderDownscale;
-        let preset = |old: &str| {
-            parse_preset(
-                &format!(
-                    "format = \"{FORMAT}\"\nversion = 1\n[settings]\ndecoder-demosaic = \"{old}\"\n"
-                ),
-                &Registries::BUILTIN,
-            )
-            .unwrap()
-        };
-        for (old, new) in [
-            ("off", DecoderDownscale::Full),
-            ("half", DecoderDownscale::Level1),
-            ("quarter", DecoderDownscale::Level2),
-            ("eighth", DecoderDownscale::Level3),
-        ] {
-            let loaded = preset(old);
-            assert_eq!(loaded.value.1.decoder_downscale, new, "{old}");
-            assert!(loaded.notes.is_empty(), "{old}: {:?}", loaded.notes);
-        }
-        // The decoder's own demosaic is gone: vkraw demosaics, with a note.
-        let full = preset("full");
-        assert_eq!(full.value.1.decoder_downscale, DecoderDownscale::Full);
-        assert_eq!(full.notes.len(), 1, "{:?}", full.notes);
     }
     #[test]
     fn sessions_restore_the_queue_in_order_missing_sources_and_interrupt_active_work() {
@@ -1332,27 +1127,13 @@ mod tests {
         queue.frame_mut(ids[1]).unwrap().status = Status::Failed("bad".into());
         std::fs::remove_file(root.join("2.dng")).unwrap();
         queue.set_detect_sequences(false);
-        let expanded = [NodeKey::Root(0), NodeKey::Folder(0, "a".into())];
-        let display = Display {
-            exposure: -1.5,
-            gamma: 1.8,
-            ..Default::default()
-        };
         let text = session_text(&SessionRef {
             settings: &Settings::default(),
             queue: &queue,
-            expanded: &expanded,
             output_directory: Some(d.path()),
-            display,
-            viewer: Some(Geometry {
-                x: 10.,
-                y: 20.,
-                width: 800.,
-                height: 600.,
-            }),
-            viewer_open: true,
             clip_exposures: &ClipExposures::default(),
             clip_ranges: &ClipRanges::default(),
+            clip_solves: &ClipSolves::default(),
         })
         .unwrap();
         let loaded = parse_session(&text, &Registries::BUILTIN).unwrap();
@@ -1360,14 +1141,6 @@ mod tests {
         assert_eq!(loaded.info, ["1 queued source file(s) are missing"]);
         let s = loaded.value;
         assert!(!s.queue.detect_sequences());
-        let legacy = text.replace("detect-sequences = false\n", "");
-        assert!(
-            parse_session(&legacy, &Registries::BUILTIN)
-                .unwrap()
-                .value
-                .queue
-                .detect_sequences()
-        );
         assert_eq!(s.queue.ordered().len(), 4);
         assert_eq!(
             s.queue.frame(ids[3]).unwrap().source,
@@ -1392,10 +1165,14 @@ mod tests {
             s.queue.input(ids[0]).unwrap().relative_output,
             Path::new("shoot/a/1.exr")
         );
-        assert_eq!(s.expanded, expanded);
-        assert_eq!(s.display, display);
         assert_eq!(s.output_directory.as_deref(), Some(d.path()));
-        assert!(s.viewer_open && s.viewer.unwrap().width == 800.);
+        let table: toml::Table = text.parse().unwrap();
+        for key in ["expanded", "display", "viewer", "viewer-open"] {
+            assert!(
+                !table.contains_key(key),
+                "{key} is an application preference"
+            );
+        }
     }
     /// The queue's frames as `(source, placement, status)`, in order.
     fn frames_of(queue: &Queue) -> Vec<(FrameSource, PathBuf, Status)> {
@@ -1408,13 +1185,10 @@ mod tests {
         session_text(&SessionRef {
             settings: &Settings::default(),
             queue,
-            expanded: &[],
             output_directory: None,
-            display: Display::default(),
-            viewer: None,
-            viewer_open: false,
             clip_exposures: &ClipExposures::default(),
             clip_ranges: &ClipRanges::default(),
+            clip_solves: &ClipSolves::default(),
         })
         .unwrap()
     }
@@ -1484,52 +1258,91 @@ mod tests {
         assert_eq!(restored.len(), 408);
         assert_eq!(restored, frames_of(&queue));
     }
-    /// Version 1 sessions, with an entry and an id for every frame, still
-    /// load, and are written back as version 2.
     #[test]
-    fn version_1_sessions_load_and_are_saved_as_version_2() {
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap();
-        let clip = root.join("A001.braw");
-        std::fs::write(&clip, []).unwrap();
-        let path = clip.to_str().unwrap();
-        let mut text =
-            String::from("format = \"vkraw\"\nversion = 1\nplatform = \"unix\"\nroots = []\n");
-        for (id, index) in [(40, 0), (41, 1), (43, 2)] {
-            let status = if index == 1 {
-                "\"skipped\""
-            } else {
-                "\"ready\""
-            };
-            text.push_str(&format!(
-                "[[frames]]\nid = {id}\nindex = {index}\nstatus = {status}\n\
-                 [frames.path]\nutf8 = {path:?}\n[frames.located]\nutf8 = {path:?}\n"
-            ));
+    fn projects_and_presets_share_a_version_but_open_for_different_purposes() {
+        let preset = preset_text("bench", &Settings::default()).unwrap();
+        let message = parse_session(&preset, &Registries::BUILTIN)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(message.contains("Load Processing Preset"), "{message}");
+
+        let project = session_of(&Queue::new());
+        let loaded = parse_preset(&project, &Registries::BUILTIN).unwrap();
+        assert_eq!(loaded.value, (String::new(), Settings::default()));
+
+        for version in [1, 2, VERSION + 1] {
+            let old_header = format!("version = {version}");
+            let current_header = format!("version = {VERSION}");
+            assert!(
+                parse_session(
+                    &project.replace(&current_header, &old_header),
+                    &Registries::BUILTIN
+                )
+                .is_err()
+            );
+            assert!(
+                parse_preset(
+                    &preset.replace(&current_header, &old_header),
+                    &Registries::BUILTIN
+                )
+                .is_err()
+            );
         }
-        text.push_str("[settings]\n");
-        let loaded = parse_session(&text, &Registries::BUILTIN).unwrap();
-        let queue = loaded.value.queue;
-        assert_eq!(
-            queue.frames().map(|f| f.id).collect::<Vec<_>>(),
-            [40, 41, 43]
-        );
-        assert_eq!(queue.frame(41).unwrap().status, Status::Skipped);
-        let saved = session_of(&queue);
-        assert!(saved.contains("version = 2") && saved.contains("clip-frames = \"0-2\""));
-        assert!(!saved.contains("[[frames]]"), "{saved}");
-        assert_eq!(
-            frames_of(
-                &parse_session(&saved, &Registries::BUILTIN)
-                    .unwrap()
-                    .value
-                    .queue
-            ),
-            frames_of(&queue)
-        );
-        // A later version is refused, not read as an empty queue.
-        let later = saved.replace("version = 2", "version = 3");
-        assert!(parse_session(&later, &Registries::BUILTIN).is_err());
     }
+    #[test]
+    fn malformed_source_ranges_reject_the_project() {
+        let text = format!(
+            r#"format = "{FORMAT}"
+version = {VERSION}
+kind = "project"
+platform = "{}"
+detect-sequences = true
+
+[[sources]]
+path = {{ utf8 = "/clips/shot_1001.dng" }}
+numbers = "1003-1001"
+
+[settings]
+"#,
+            platform()
+        );
+        assert!(parse_session(&text, &Registries::BUILTIN).is_err());
+    }
+
+    #[test]
+    fn held_clip_solve_round_trips_with_its_sequence_identity() {
+        use vkraw_core::lateral_ca::Solve;
+        let mut queue = Queue::new();
+        for index in 0..2 {
+            let path = Path::new("/clips/A001.braw");
+            queue.add(Candidate {
+                source: FrameSource::clip_frame(path, index),
+                located: path.to_owned(),
+            });
+        }
+        let key = &queue.sequences()[0].key;
+        let mut solves = ClipSolves::default();
+        let solve = Solve::from_numbers(&[0.0001; 10]).unwrap();
+        solves.slot(key).set(solve.clone()).unwrap();
+        let text = session_text(&SessionRef {
+            settings: &Settings::default(),
+            queue: &queue,
+            output_directory: None,
+            clip_exposures: &ClipExposures::default(),
+            clip_ranges: &ClipRanges::default(),
+            clip_solves: &solves,
+        })
+        .unwrap();
+        let restored = parse_session(&text, &Registries::BUILTIN).unwrap().value;
+        let restored_key = &restored.queue.sequences()[0].key;
+        assert_eq!(restored_key, key);
+        assert_eq!(
+            restored.clip_solves.solve(restored_key).unwrap().numbers(),
+            solve.numbers()
+        );
+    }
+
     #[test]
     fn frame_ranges_round_trip_and_reject_what_does_not_ascend() {
         for (numbers, text) in [
@@ -1550,7 +1363,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
-            let path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/caf\xe9.dng"));
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"/shoot/caf\xe9.dng"));
             let stored = StoredPath::new(path);
             assert!(matches!(stored, StoredPath::UnixBytes(_)));
             assert_eq!(stored.path().unwrap(), path);
@@ -1558,6 +1371,35 @@ mod tests {
         }
         let text = StoredPath::new(Path::new("/shoot/ünïcødé.dng"));
         assert_eq!(text, StoredPath::Utf8("/shoot/ünïcødé.dng".into()));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn project_and_processing_preset_preserve_native_lut_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut settings = Settings::default();
+        let lut = PathBuf::from(OsString::from_vec(b"/looks/caf\xe9.cube".to_vec()));
+        settings.display.lut = Some(lut.clone());
+        settings.display.apply_lut = true;
+        let preset = preset_text("native", &settings).unwrap();
+        let project = session_text(&SessionRef {
+            settings: &settings,
+            queue: &Queue::new(),
+            output_directory: None,
+            clip_exposures: &ClipExposures::default(),
+            clip_ranges: &ClipRanges::default(),
+            clip_solves: &ClipSolves::default(),
+        })
+        .unwrap();
+        let registries = &Registries::BUILTIN;
+        assert_eq!(parse_preset(&preset, registries).unwrap().value.1, settings);
+        assert_eq!(
+            parse_preset(&project, registries).unwrap().value.1,
+            settings
+        );
+        assert_eq!(
+            parse_session(&project, registries).unwrap().value.settings,
+            settings
+        );
     }
     #[test]
     fn atomic_writes_replace_whole_files() {
@@ -1572,7 +1414,7 @@ mod tests {
         );
     }
     #[test]
-    fn sessions_omit_unreferenced_roots_and_stale_expanded_keys() {
+    fn sessions_omit_unreferenced_roots() {
         let mut queue = Queue::new();
         let old = queue.add_root("/old".into(), "old".into());
         let old_frame = match queue.add(Candidate {
@@ -1591,31 +1433,13 @@ mod tests {
             located: PathBuf::from("/live/day1/a.dng"),
         });
 
-        let expanded = [
-            NodeKey::Root(old),
-            NodeKey::Folder(old, "sub".into()),
-            NodeKey::Loose,
-            NodeKey::Sequence(crate::sequence::Key {
-                directory: "/old".into(),
-                prefix: "clip_".into(),
-                extension: "dng".into(),
-                clip: false,
-            }),
-            NodeKey::Root(live),
-            NodeKey::Folder(live, "day1".into()),
-            NodeKey::Folder(live, "gone".into()),
-        ];
-
         let text = session_text(&SessionRef {
             settings: &Settings::default(),
             queue: &queue,
-            expanded: &expanded,
             output_directory: None,
-            display: Display::default(),
-            viewer: None,
-            viewer_open: false,
             clip_exposures: &ClipExposures::default(),
             clip_ranges: &ClipRanges::default(),
+            clip_solves: &ClipSolves::default(),
         })
         .unwrap();
 
@@ -1628,53 +1452,13 @@ mod tests {
         let restored = parse_session(&text, &Registries::BUILTIN).unwrap().value;
         assert_eq!(restored.queue.roots().len(), 1);
         assert_eq!(restored.queue.roots()[0].id, live);
-        assert_eq!(
-            restored.expanded,
-            [NodeKey::Root(live), NodeKey::Folder(live, "day1".into())]
-        );
 
         // Undo in memory still restores the removed frame under its original root.
         assert_eq!(queue.undo(), 1);
         assert_eq!(queue.frame(old_frame).unwrap().root, Some(old));
     }
     #[test]
-    fn loading_a_legacy_session_prunes_dead_roots_and_expanded_entries() {
-        let text = r#"
-format = "vkraw"
-version = 2
-platform = "unix"
-expanded = [
-    { root = 0 },
-    { folder = [0, { utf8 = "sub" }] },
-    { root = 5 },
-    { folder = [5, { utf8 = "missing" }] },
-    "loose",
-    { sequence = { directory = { utf8 = "/old" }, prefix = { utf8 = "shot_" }, extension = { utf8 = "dng" } } },
-]
-
-[[roots]]
-id = 0
-path = { utf8 = "/old" }
-namespace = { utf8 = "old" }
-
-[[roots]]
-id = 5
-path = { utf8 = "/live" }
-namespace = { utf8 = "live" }
-
-[[sources]]
-path = { utf8 = "/live/a.dng" }
-
-[settings]
-algorithm = "dmod"
-"#;
-        let loaded = parse_session(text, &Registries::BUILTIN).unwrap().value;
-        assert_eq!(loaded.queue.roots().len(), 1);
-        assert_eq!(loaded.queue.roots()[0].id, 5);
-        assert_eq!(loaded.expanded, [NodeKey::Root(5)]);
-    }
-    #[test]
-    fn dng_settings_round_trip_through_presets_and_legacy_presets_default_cleanly() {
+    fn dng_settings_round_trip_through_presets_and_default_cleanly() {
         use crate::settings::{DngBitDepth, DngCodec, DngLinearization, Format};
         let mut s = Settings {
             format: Format::Dng,
@@ -1695,22 +1479,28 @@ algorithm = "dmod"
         assert_eq!(loaded.value.0, "Sigma FP 10-bit");
         assert_eq!(loaded.value.1, s);
 
-        // Genuine pre-DNG legacy preset TOML (no `[settings.dng]` table) loads cleanly.
-        let legacy = r#"
-format = "vkraw"
-version = 1
-name = "Pre-DNG Legacy"
+        let minimal = format!(
+            r#"
+format = "{FORMAT}"
+version = {VERSION}
+kind = "preset"
+name = "Minimal"
 
 [settings]
 algorithm = "dmod"
 format = "exr"
 compression = "zips"
-"#;
-        let legacy_loaded = parse_preset(legacy, &Registries::BUILTIN).unwrap();
-        assert!(legacy_loaded.notes.is_empty(), "{:?}", legacy_loaded.notes);
-        assert_eq!(legacy_loaded.value.1.format, Format::Exr);
+"#
+        );
+        let minimal_loaded = parse_preset(&minimal, &Registries::BUILTIN).unwrap();
+        assert!(
+            minimal_loaded.notes.is_empty(),
+            "{:?}",
+            minimal_loaded.notes
+        );
+        assert_eq!(minimal_loaded.value.1.format, Format::Exr);
         assert_eq!(
-            legacy_loaded.value.1.dng,
+            minimal_loaded.value.1.dng,
             crate::settings::DngSettings::default()
         );
     }

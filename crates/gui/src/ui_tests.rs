@@ -2270,6 +2270,13 @@ fn lateral_ca_is_a_checkbox_solving_each_sequence_on_its_first_frame() {
         "{shared} is the first frame's solve {expected}"
     );
     assert_eq!(h.state().clip_solves.solve(&key), Some(shared.clone()));
+    let project = d.path().join("shot.vkraw");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.step();
+    h.state()
+        .dialogs
+        .answer(crate::dialogs::Request::SaveSession, vec![project.clone()]);
+    until(&mut h, "save automatic solve", |a| !a.modified());
     // The viewed frame's own solve replaces the clip's.
     let revision = revision(h.state());
     h.get_by_role_and_label(Role::Button, "Solve current frame")
@@ -2308,6 +2315,20 @@ fn lateral_ca_is_a_checkbox_solving_each_sequence_on_its_first_frame() {
         .parse()
         .unwrap();
     assert_eq!(model, own);
+    assert!(h.state().modified());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    until(&mut h, "save selected solve", |a| !a.modified());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::N);
+    h.step();
+    assert!(h.state().clip_solves.solve(&key).is_none());
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .drop_paths(&ctx, vec![project], ImportSource::Paths);
+    assert_eq!(h.state().clip_solves.solve(&key), Some(own.clone()));
+    h.state_mut().pending_view = Some(first.canonicalize().unwrap());
+    until(&mut h, "reopened sequence", measured);
+    assert_eq!(viewed(h.state()), own);
+    assert!(!h.state().modified());
 }
 
 /// Highlight reconstruction is a checkbox; Off is not a method to choose,
@@ -3405,19 +3426,6 @@ fn playback_loops_between_the_in_and_out_points_and_only_they_export() {
     assert_eq!(files(&out), 2);
 }
 
-/// A changed session waits for the autosave interval since the last save;
-/// the user's own save never waits, and an unchanged session is left alone.
-#[test]
-fn the_session_is_saved_at_an_interval_or_when_asked() {
-    use crate::app::{SaveNow, save_now};
-    let secs = Duration::from_secs;
-    assert_eq!(save_now(false, false, secs(3600)), SaveNow::No);
-    assert_eq!(save_now(true, false, secs(1)), SaveNow::Wait(secs(29)));
-    assert_eq!(save_now(true, false, secs(30)), SaveNow::Yes);
-    assert_eq!(save_now(true, true, secs(1)), SaveNow::Yes);
-    assert_eq!(save_now(false, true, secs(1)), SaveNow::Yes);
-}
-
 #[test]
 fn queue_copy_filepath_from_context_menu_and_shortcut() {
     let d = tempfile::tempdir().unwrap();
@@ -3873,4 +3881,183 @@ fn dng_format_keeps_developed_preview_and_clip_exposure_live_while_disabling_pro
     assert!(app.settings.inactive("start-frame").is_some());
     assert!(h.query_by_label("Sequence name").is_none());
     assert!(h.query_by_label("Start frame").is_none());
+}
+
+#[test]
+fn project_save_as_open_and_quit_follow_the_active_document() {
+    use crate::dialogs::Request;
+    use egui::{Key, Modifiers};
+    let d = tempfile::tempdir().unwrap();
+    let a = d.path().join("A.vkraw");
+    let b = d.path().join("B.vkraw");
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    add(&mut h, vec![shoot(d.path(), 2)]);
+    until(&mut h, "import", |app| !app.scanning());
+    assert!(h.state().modified());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.step();
+    h.state()
+        .dialogs
+        .answer(Request::SaveSession, vec![a.clone()]);
+    until(&mut h, "first save", |app| {
+        app.project_path.as_ref() == Some(&a)
+    });
+    let original = std::fs::read(&a).unwrap();
+    assert!(!h.state().modified());
+    let id = h.state().queue.ordered()[0];
+    let skipped = h.state().queue.frame(id).unwrap().source.clone();
+    h.state_mut().queue.frame_mut(id).unwrap().status = Status::Skipped;
+    viewer(h.state()).state.display.exposure = 1.5;
+    h.step();
+    assert!(!h.state().modified());
+    h.state_mut().output_directory = Some(d.path().join("other"));
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    h.step();
+    h.state()
+        .dialogs
+        .answer(Request::SaveSession, vec![b.clone()]);
+    until(&mut h, "save as", |app| {
+        app.project_path.as_ref() == Some(&b)
+    });
+    assert_eq!(std::fs::read(&a).unwrap(), original);
+    assert!(!h.state().modified());
+    h.state_mut().output_directory = None;
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Q);
+    h.step();
+    h.get_by_label("Cancel").click_accesskit();
+    h.step();
+    assert!(h.state().modified());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::O);
+    h.step();
+    h.state()
+        .dialogs
+        .answer(Request::OpenSession, vec![a.clone()]);
+    h.step();
+    h.get_by_label("Save").click_accesskit();
+    h.step();
+    until(&mut h, "save before open", |app| {
+        app.project_path.as_ref() == Some(&a)
+    });
+    assert_eq!(h.state().output_directory, Some(d.path().join("out")));
+    assert_eq!(viewer(h.state()).state.display.exposure, 1.5);
+    assert!(!h.state().modified());
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .drop_paths(&ctx, vec![b.clone()], ImportSource::ViewerDrop);
+    assert_eq!(h.state().output_directory, None);
+    assert_eq!(
+        h.state()
+            .queue
+            .frames()
+            .find(|f| f.source == skipped)
+            .unwrap()
+            .status_kind(),
+        StatusKind::Skipped
+    );
+    h.state_mut().output_directory = Some(d.path().join("discard"));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    h.step();
+    h.get_by_label("Don't Save").click_accesskit();
+    h.step();
+    assert!(h.state().project_path.is_none() && h.state().queue.is_empty());
+    assert!(!h.state().modified());
+}
+
+#[test]
+fn project_cancel_or_failure_keeps_the_current_edits_and_path() {
+    use crate::dialogs::Request;
+    use egui::{Key, Modifiers};
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    h.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    h.step();
+    h.get_by_label("Save").click_accesskit();
+    h.step();
+    h.state().dialogs.answer(Request::SaveSession, vec![]);
+    h.step();
+    assert_eq!(h.state().output_directory, Some(d.path().join("out")));
+    let good = d.path().join("first.vkraw");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    h.step();
+    h.state()
+        .dialogs
+        .answer(Request::SaveSession, vec![good.clone()]);
+    until(&mut h, "first save", |app| app.project_path.is_some());
+    let before = std::fs::read(&good).unwrap();
+    h.state_mut().output_directory = None;
+    h.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    h.step();
+    h.state()
+        .dialogs
+        .answer(Request::SaveSession, vec![good.join("impossible.vkraw")]);
+    for _ in 0..60 {
+        h.step();
+        if h.query_by_label("OK").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.get_by_label("OK").click_accesskit();
+    h.step();
+    assert_eq!(h.state().project_path.as_ref(), Some(&good));
+    assert!(h.state().modified());
+    let bad = d.path().join("bad.vkraw");
+    std::fs::write(&bad, "malformed").unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .drop_paths(&ctx, vec![bad], ImportSource::Paths);
+    h.step();
+    h.get_by_label("Don't Save").click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("OK").click_accesskit();
+    h.step();
+    assert!(h.state().modified());
+    assert_eq!(h.state().project_path.as_ref(), Some(&good));
+    assert_eq!(std::fs::read(&good).unwrap(), before);
+    h.get_by_label("File").click_accesskit();
+    h.step();
+    h.get_by_label("Revert Project…").click_accesskit();
+    h.step();
+    h.get_by_label("Revert").click_accesskit();
+    h.step();
+    assert_eq!(h.state().output_directory, Some(d.path().join("out")));
+    assert!(!h.state().modified());
+}
+
+#[test]
+fn project_quit_during_export_can_be_cancelled_at_either_prompt() {
+    let d = tempfile::tempdir().unwrap();
+    let Some(mut h) = harness(&d.path().join("out")) else {
+        return;
+    };
+    let root = d.path().join("batch");
+    std::fs::create_dir(&root).unwrap();
+    let fixture = dng::fixture_with_size(800, 600);
+    for i in 0..8 {
+        std::fs::write(root.join(format!("{i}.dng")), &fixture).unwrap();
+    }
+    add(&mut h, vec![root]);
+    until(&mut h, "batch import", |a| !a.scanning());
+    h.state_mut().process_queue();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+    h.step();
+    h.get_by_label("Cancel").click_accesskit();
+    h.step();
+    assert!(!h.state().run.as_ref().unwrap().cancelling);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Q);
+    h.step();
+    h.get_by_label("Don't Save").click_accesskit();
+    h.step();
+    h.step();
+    h.get_by_label("Keep running").click_accesskit();
+    h.step();
+    assert!(h.state().modified());
+    assert!(!h.state().run.as_ref().unwrap().cancelling);
+    h.state_mut().cancel_batch();
+    until(&mut h, "drain", |a| a.coordinator.idle());
 }

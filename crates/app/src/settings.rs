@@ -512,6 +512,7 @@ pub struct DisplaySettings {
     /// A [`Colorspace`] id: the output's gamut and log curve when not baking a LUT.
     pub colorspace: String,
     /// A 3D `.cube` LUT for viewer preview and optional display-referred baking.
+    #[serde(with = "crate::persist::optional_path")]
     pub lut: Option<PathBuf>,
     /// A [`Colorspace`] id: the gamut and log curve the LUT expects as input,
     /// independent of the EXR output gamut and display-referred log colorspace.
