@@ -951,8 +951,9 @@ fn processing_details_time_previews_only_while_open() {
     until(&mut h, "first preview", |a| {
         viewer(a).state.image().is_some()
     });
-    h.get_by_label("☰ Menu").click_accesskit();
+    h.get_by_label("About").click_accesskit();
     h.step();
+    h.get_by_label("About and diagnostics");
     h.get_by_label(crate::details_ui::TITLE).click_accesskit();
     h.step();
     h.get_by_label("This frame");
@@ -1319,11 +1320,7 @@ fn settings_resets_cfa_checkbox_and_output_pane() {
     h.get_by_label("Output Settings");
     h.get_by_label("Format");
     h.get_by_label("Performance");
-    let process = h.get_by_label("Process Settings").rect();
-    assert!(
-        h.get_by_label("☰ Menu").rect().top() < process.bottom(),
-        "menu in the process settings header"
-    );
+    assert!(h.query_by_label("☰ Menu").is_none());
     assert!(h.query_by_label("Existing files").is_none());
     h.get_by_role_and_label(Role::CheckBox, "Replace existing files")
         .click();
@@ -1923,6 +1920,13 @@ fn space_toggles_full_frame() {
     };
     h.step();
     let viewer_rect = h.state().docked_viewer.unwrap();
+    let file = h.get_by_label("File").rect();
+    let about = h.get_by_label("About").rect();
+    let add = h.get_by_label("✱ Add glob…").rect();
+    assert!(file.right() <= about.left());
+    assert!(file.y_range().intersects(about.y_range()));
+    assert!(file.bottom().max(about.bottom()) <= add.top());
+    assert!(about.right() < viewer_rect.left());
     let docked = viewer_rect.size();
     h.input_mut()
         .events
@@ -1934,6 +1938,8 @@ fn space_toggles_full_frame() {
     assert!(viewer(h.state()).full_frame);
     assert!(h.query_by_label("Process Settings").is_none());
     assert!(h.query_all_by_label("➕ Add files…").next().is_none());
+    assert!(h.query_by_label("File").is_none());
+    assert!(h.query_by_label("About").is_none());
     let full = h.state().docked_viewer.unwrap().size();
     assert!(full.x > docked.x, "{full:?} > {docked:?}");
     h.key_press(egui::Key::Space);
@@ -1952,6 +1958,8 @@ fn space_toggles_full_frame() {
     h.step();
     assert!(h.query_by_label("Process Settings").is_none());
     assert!(h.query_all_by_label("➕ Add files…").next().is_some());
+    h.get_by_label("File");
+    h.get_by_label("About");
 }
 
 /// F fits and H fills; 1–5 zoom in and Alt+1–5 out; the zoom menu shows the

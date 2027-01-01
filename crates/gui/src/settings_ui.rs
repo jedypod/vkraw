@@ -87,7 +87,6 @@ impl SettingsView {
         ui.horizontal(|ui| {
             ui.heading("Process Settings");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                app.menu(ui);
                 if ui
                     .button("Reset all")
                     .on_hover_text("Restore every processing, export and performance default")

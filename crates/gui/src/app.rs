@@ -1929,7 +1929,11 @@ impl VKrawApp {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         let ctx = &ui.ctx().clone();
         egui::TopBottomPanel::top("toolbar").show_inside(ui, |ui| {
-            ui.add_space(4.);
+            egui::MenuBar::new().ui(ui, |ui| {
+                self.file_menu(ui);
+                self.about_menu(ui);
+            });
+            ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("➕ Add files…")
@@ -1975,8 +1979,8 @@ impl VKrawApp {
         });
     }
     /// Viewer details and application diagnostics.
-    pub(crate) fn menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("☰ Menu", |ui| {
+    fn about_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("About", |ui| {
             if ui.button(crate::details_ui::TITLE).clicked() {
                 self.viewer.lock().unwrap().details_open = true;
                 ui.close();
@@ -1990,8 +1994,6 @@ impl VKrawApp {
     fn status_strip(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
-                self.file_menu(ui);
-                ui.separator();
                 if self.saving_project() {
                     ui.spinner();
                     ui.label("Saving project…");

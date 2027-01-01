@@ -23,8 +23,10 @@ target/release/vkraw gui --output renders --view frame.DNG
 
 ## Main window
 
-- **Toolbar** (top of the queue column): Add files, Add folder, Add glob (a pattern as `vkraw` accepts
-  it), Image sequences and the Log toggle. Use **File** at the bottom left for projects and presets. The settings menu contains diagnostics.
+- **Menu bar** at the top of the queue pane. **File** contains project and preset
+  commands. **About** contains *Processing details* and *About and diagnostics*.
+- **Toolbar** below the menu bar includes Add files, Add folder, Add glob (a pattern as `vkraw` accepts
+  it), Image sequences and the Log toggle.
 - **Queue** (left, full height, resizable): imported folders are roots with
   nested folders; files added on their own appear under *Loose files*. Rows
   show status as an icon and text, the elapsed time and a details button; the
