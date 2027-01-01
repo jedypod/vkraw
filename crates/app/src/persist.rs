@@ -24,7 +24,7 @@ use vkraw_core::source::FrameSource;
 
 /// The common format of project and processing preset files.
 pub const FORMAT: &str = "vkraw";
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1271,19 +1271,25 @@ mod tests {
         let loaded = parse_preset(&project, &Registries::BUILTIN).unwrap();
         assert_eq!(loaded.value, (String::new(), Settings::default()));
 
-        for version in [1, 2, VERSION + 1] {
-            let old_header = format!("version = {version}");
+        for text in [&project, &preset] {
+            assert_eq!(
+                text.parse::<toml::Table>().unwrap()["version"].as_integer(),
+                Some(1)
+            );
+        }
+        for version in [0, 2, 3] {
+            let unsupported = format!("version = {version}");
             let current_header = format!("version = {VERSION}");
             assert!(
                 parse_session(
-                    &project.replace(&current_header, &old_header),
+                    &project.replace(&current_header, &unsupported),
                     &Registries::BUILTIN
                 )
                 .is_err()
             );
             assert!(
                 parse_preset(
-                    &preset.replace(&current_header, &old_header),
+                    &preset.replace(&current_header, &unsupported),
                     &Registries::BUILTIN
                 )
                 .is_err()

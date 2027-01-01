@@ -609,7 +609,7 @@ Projects store full paths, including native filenames outside UTF-8.
 **Save processing preset…** writes settings alone. **Load processing preset…**
 can read settings from either a preset or a project without replacing your
 queue or changing the active file. Both use `.vkraw` TOML files with a
-file kind and version. This pre-release build reads version 3 only.
+file kind and version. This pre-release build reads version 1 only.
 vkraw does not import or update earlier sessions or presets on startup.
 
 ## Platforms
