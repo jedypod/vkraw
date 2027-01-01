@@ -31,16 +31,19 @@ vkraw recompress /media/raw/A002_001 -o compressed -c jxl -b 10 --baseline-expos
 
 ## Desktop GUI
 
-`vkraw-gui` queues files and folders by drag-and-drop or dialogs, edits every
+`vkraw gui` queues files and folders by drag-and-drop or dialogs, edits every
 setting, previews the output tree, exports one frame or the whole queue, and
 inspects a developed frame in a float viewer with exposure, optional highlight
 compression and pure power-law gamma. It uses the same library, defaults and
 validation as the command line.
-See [docs/GUI.md](docs/GUI.md).
+A new launch starts with an empty project. Use **File → Save Project**
+(Ctrl+S or Cmd+S) to choose a `.vkraw` file. See
+[Projects and presets](docs/GUI.md#presets-and-projects).
 
 ```sh
-cargo build --release --locked -p vkraw-gui
-target/release/vkraw-gui /media/raw/2026 --output renders
+cargo build --release --locked
+target/release/vkraw gui /media/raw/2026 --output renders
+target/release/vkraw gui shoot.vkraw
 ```
 
 ## Installation
@@ -306,11 +309,8 @@ keeps file sequences' own numbers and starts clips at 1001.
 | `shoot/A001.MLV`, frame 0 | `shoot/A001/A001.01001.exr` | `shoot/A001.01001.exr` |
 | `shoot/A001/A001_0001.dng` | `shoot/A001/A001.01001.exr` | `shoot/A001.01001.exr` |
 
-`{width}x{height}/{name}.%05d` sorts outputs into resolution folders. A name
-that still ends in `.exr`, `.jpg` or `.jpeg`, as names did before JPEG output,
-works unchanged: that extension is ignored, and presets and sessions drop a
-saved `.exr` when loaded. Presets and sessions saved with the former
-flatten-sequence option load as `{name}.%05d`.
+`{width}x{height}/{name}.%05d` sorts outputs into resolution folders. Extensions
+`.exr`, `.jpg` and `.jpeg` at the end of a sequence name are ignored.
 
 ### Pixel aspect ratio
 

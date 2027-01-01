@@ -1,33 +1,30 @@
-# vkraw-gui
+# vkraw desktop
 
-`vkraw-gui` is a native desktop front end for vkraw. It queues RAW frames and
+`vkraw gui` is a native desktop front end for vkraw. It queues RAW frames and
 folders, edits every processing setting, shows where outputs will be written,
 exports one frame or the whole queue, and inspects a developed frame in a
 float viewer. It uses the same processing library, defaults and validation
 as the `vkraw` command line; it never runs or parses the command line.
 
 ```sh
-cargo build --release --locked -p vkraw-gui
-target/release/vkraw-gui                         # empty queue
-target/release/vkraw-gui /media/raw/2026         # queue a folder (recursive)
-target/release/vkraw-gui --output renders --view frame.DNG
+cargo build --release --locked
+target/release/vkraw gui                         # empty queue
+target/release/vkraw gui /media/raw/2026         # queue a folder (recursive)
+target/release/vkraw gui --output renders --view frame.DNG
 ```
 
 | Option | Effect |
 | --- | --- |
-| `PATH...` | Add files and folders to the queue. Nothing is processed until you submit. |
+| `PATH...` | Open one `.vkraw` project or add files and folders to a new queue. |
 | `--output DIR` | Use `DIR` as the output folder. |
 | `--view FILE` | Add `FILE` and open it in the viewer. |
-| `--no-sequences` | Disable sequence grouping, overriding the restored session preference. |
+| `--no-sequences` | Disable sequence grouping for this launch. |
 | `--wayland` | Use native Wayland (see [Linux](#linux-wayland-and-x11)). |
-
-A plain `cargo build` builds only the command line; GUI dependencies are not
-compiled unless you build `-p vkraw-gui` or the whole workspace.
 
 ## Main window
 
 - **Toolbar** (top of the queue column): Add files, Add folder, Add glob (a pattern as `vkraw` accepts
-  it), Image sequences and the Log toggle. The menu saves and loads presets and sessions and shows diagnostics.
+  it), Image sequences and the Log toggle. Use **File** at the bottom left for projects and presets. The settings menu contains diagnostics.
 - **Queue** (left, full height, resizable): imported folders are roots with
   nested folders; files added on their own appear under *Loose files*. Rows
   show status as an icon and text, the elapsed time and a details button; the
@@ -97,7 +94,7 @@ dropped folder, such as ProRes 422 renders, are skipped. A Blackmagic RAW
 whether or not detection is on.
 
 **Image sequences** is enabled by default in the main toolbar and saved
-with the session. Files in the same directory form a sequence when their
+with the project. Files in the same directory form a sequence when their
 basenames have the same prefix followed by a final decimal frame number and
 the same extension (case-insensitive). For example,
 `A002_998_20261017_000001.DNG` through `A002_998_20261017_000190.DNG`
@@ -154,7 +151,7 @@ last frame when they are not set. Playback (J, K, L) loops between the points, s
 the in point (backwards: the out point) when the frame shown lies outside
 them, and exports of the clip leave out the frames outside them; the log says
 how many. The points are the source frame numbers, stored per clip (a clip
-file, or a file sequence as one entry) with the session, like clip exposures.
+file, or a file sequence as one entry) with the project, like clip exposures.
 
 
 ### Settings
@@ -180,7 +177,7 @@ current frame* measures the frame in the viewer instead and holds that solve
 for the clip from then on. *Copy solve* puts the viewed image's solve on the
 clipboard as the `--lateral-ca fixed --lateral-ca-model "…"` options, under a
 comment saying what the ten numbers are, ready to paste into a command line.
-Held solves belong to the session, not to saved settings. *Axial CA*, listed
+Projects save held solves by sequence. Processing presets omit them. *Axial CA*, listed
 after lateral CA because it runs after it, is a checkbox with its radius, its
 mode (both passes, transfer or spill removal) and, among the advanced
 settings, a sharpness gate (see [AXIAL_CA.md](AXIAL_CA.md)). Custom gamut
@@ -255,7 +252,7 @@ camera held it, so a frame turned a quarter by its orientation takes the
 reciprocal. ProRes movies record it as their `pasp` atom and JPEGs as their
 JFIF density, which few viewers apply; the setting also applies to the
 viewer (see [Viewer](#viewer)). The setting is
-saved with presets and sessions and is `--pixel-aspect` on the command line.
+saved with presets and projects and is `--pixel-aspect` on the command line.
 
 *Crop and size*, after the format in the output settings, frames every
 developed format the same way (see the README's *Crop and size*). *Crop to
@@ -281,7 +278,7 @@ sensor-referred). Two controls set it:
   for a source that records none), *Off* applies none (sensor-referred, as
   earlier versions), and *Custom* applies the *Custom exposure* value to all clips.
   It is `--exposure` on the command line and is saved with presets and
-  sessions.
+  projects.
 - The **Clip exposure** row at the top of the settings, framed in the accent
   colour because it belongs to the viewed clip alone, sets that clip's own
   exposure: a −6..+6 stop slider with a typed value, a tick at the default
@@ -290,7 +287,7 @@ sensor-referred). Two controls set it:
   *setting* or *custom*) and *Reset*, which also answers double-click or
   Ctrl+click on the slider. A file sequence is one clip, with one value for
   all its frames. Only clips you change keep a value, which is saved in the
-  session (see [Presets and sessions](#presets-and-sessions)): a file or clip
+  project (see [Presets and projects](#presets-and-projects)): a file or clip
   by its path, a file sequence by one entry naming its frames with the frame
   number as `%0Nd`, such as `/shoot/A_%04d.dng`, however many frames it has.
   A sequence's value applies while **Image sequences** groups it; with
@@ -403,7 +400,7 @@ Exposure, tonescale, gamma and channel selection are independent display
 controls and apply equally to both states. Zoom and pan preserve the inspected
 area, including full/half resolution comparisons. The status and pixel
 inspector describe the displayed pixels. The settings snapshot lasts until
-cleared or the application exits; it is not saved with the session. Exports use
+cleared, the project changes or the application exits. Exports use
 the active settings.
 
 ### Display contract
@@ -467,7 +464,7 @@ count is in the status line).
 Exposure, tonescale, gamma and channels are display preferences only: they
 never change processing, exports or metadata (the LUT is part of the export
 settings), and changing them only redraws
-the resident float image. They are kept across frames and sessions.
+the resident float image. They are kept across frames and projects.
 
 Fit (F or 0), 100%–400% (1–4), zoom with the scroll wheel around the cursor,
 or Ctrl+left-drag or Alt+middle-drag: right or up zooms in, around where the
@@ -576,33 +573,44 @@ every frame is read back and uploaded as tiles. Using the GPU to draw the
 window is not evidence that demosaicing ran on the GPU: see the backend shown
 per run and in the viewer.
 
-## Presets and sessions
+## Presets and projects
 
-Presets and sessions share one file type, `.vkraw`: versioned TOML text with
-stable identifiers and full numeric precision. A preset is a project that
-holds only settings, with no files; display preferences are not part of it.
-*Save/Load processing preset* writes and reads the settings of any `.vkraw`
-file, so a session can be loaded as a preset too. The session (queue,
-folders, statuses, tree expansion, settings, output folder, viewer
-preferences and geometry, the exposures chosen for individual clips and their in and out points) is
-the project file. It is saved atomically to the platform data folder
-(`session.vkraw`; About shows the path): 30 seconds after a change, at once
-with **Ctrl+S** (Cmd+S on macOS) or *Save session* in the menu, and when the
-application closes. *Save session as…* writes one anywhere. `vkraw-gui project.vkraw` opens a project, as does
-dropping it on the window, so the extension can be associated with vkraw-gui.
-The queue is stored as one entry for each still, each clip (with its queued
-frames as ranges, `clip-frames = "0-402"`) and each run of numbered files
-(its first file and `numbers = "1-240,245"`), with the frames that are not
-ready listed by status in the same ranges, so a session stays a few
-kilobytes however many frames it holds. Sessions written before this
-(version 1, one entry for every frame) still open and are saved in the new
-form; builds older than it refuse version 2 rather than misread it.
-The session is restored on start without processing anything. Missing sources are shown
-as Missing, and frames that were being processed restore as Interrupted.
-Paths are stored losslessly, including non-UTF-8 names; a session from
-another platform is reported. Unknown settings and algorithms not in this build
-are listed for review, never substituted, and block submission until
-resolved.
+vkraw starts with an empty **Untitled** project. Open a project from **File**,
+drop one `.vkraw` file onto the window, or launch `vkraw gui shot.vkraw`.
+Opening a project never starts an export. An asterisk in the window title
+marks unsaved edits. Projects are saved only on request.
+
+| File command | Shortcut | Effect |
+| --- | --- | --- |
+| New Project | Ctrl+N | Start with an empty queue and default processing settings. |
+| Open Project… | Ctrl+O | Open a project file. Open Recent lists the last ten projects. |
+| Save Project | Ctrl+S | Save to the active file. Choose a location the first time. |
+| Save Project As… | Ctrl+Shift+S | Save a new version and continue working in that file. |
+| Revert Project… | | Confirm discarding edits and reload the file on disk. |
+| Quit | Ctrl+Q | Close vkraw. A running batch needs confirmation before cancellation. |
+
+Use Cmd on macOS. Before leaving a modified project, choose **Save**,
+**Don't Save** or **Cancel**. Cancelling the file picker or a failed save
+leaves your project open. If you keep editing during a save, the asterisk
+stays until those later edits are saved too.
+
+A project stores the queue, sequence grouping, output folder, processing
+and export settings, clip exposures, in and out points and completed lateral
+CA solves. **Solve current frame** changes the project. An automatic solve
+or an export finishing leaves the modified indicator alone. Use **Save Project**
+to record their latest results. Missing sources appear as Missing and
+in-progress frames reopen as Interrupted.
+
+Window placement, viewer controls, recent files and the default grouping
+for new queues are application preferences. A project brings its own
+grouping so its sequence edits still apply. Source media stays on disk.
+Projects store full paths, including native filenames outside UTF-8.
+
+**Save processing preset…** writes settings alone. **Load processing preset…**
+can read settings from either a preset or a project without replacing your
+queue or changing the active file. Both use `.vkraw` TOML files with a
+file kind and version. This pre-release build reads version 3 only.
+vkraw does not import or update earlier sessions or presets on startup.
 
 ## Platforms
 
