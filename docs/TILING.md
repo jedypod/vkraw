@@ -61,7 +61,7 @@ radius of every copied interior pixel. Only interiors are stitched into RGB.
 | MLRI | 27 | 224 | 140 | Guided filters, residuals and GBTF/chroma reconstruction |
 | RI | 28 | 224 | 132 | Guided filters, residuals and GBTF/chroma reconstruction |
 | HALF | — | 0 | 28 | Half-size output from whole 2×2 blocks, Bayer or X-Trans; Bayer runs on the GPU, X-Trans on the CPU; never tiled |
-| HALFCD | — | 0 | — | Half-size Bayer output, red and blue centred as colour differences; CPU only, never tiled |
+| HALFCD | — | 0 | 28 | Half-size Bayer output with red and blue centred as colour differences. Never tiled |
 | DMOD (X-Trans) | 11 | 60 | 40 | X-Trans frames: one-sided runs 3 + 5, chroma fill 2 and 3×3 smoothing; CPU: eleven float32 planes of the padded domain; GPU: the mosaic and readback per pixel plus six padded float32 planes |
 
 Each algorithm declares these figures once, in its `Descriptor`

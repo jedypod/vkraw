@@ -212,12 +212,13 @@ Unlike `half` it runs in the interpolation transfer (signed log by default),
 where a colour difference is a ratio. A linear difference overshoots at edges
 between dark and bright surfaces and can go negative there;
 `--demosaic-transfer linear` is not recommended with it. The lowpass/sharpen
-post-filter then also runs in log. It costs the transfer's encode and decode,
-which the full-resolution methods pay too; the interpolation itself is one pass
-over a 5×5 neighbourhood per output pixel, on the CPU, never tiled. Saturated
+post-filter runs in the same transfer before decoding back to linear RGB.
+
+On Vulkan and the CPU, HalfCD processes whole frames without tiling. One
+pass interpolates red and blue, each from a 5×5 neighbourhood. Saturated
 colour edges, where colour differences change abruptly, gain little. Size,
-odd-edge handling, crops and `output-scale` are as for `half`. It is Bayer
-only: X-Trans frames run half's X-Trans form.
+odd-edge handling, crops and `output-scale` are as for `half`. X-Trans frames
+use the CPU implementation of `half`.
 
 Compare the two on a high-contrast edge or fine text at 100% with
 `--lowpass off`: `half` shows opposite red and blue fringes, `halfcd` keeps the

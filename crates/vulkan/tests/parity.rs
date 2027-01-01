@@ -1,5 +1,5 @@
 use vkraw_core::{
-    algorithms::{DWI, GDWI, MLRI, RI},
+    algorithms::{DWI, GDWI, HALFCD, MLRI, RI},
     backend::{ComputeBackend, CpuBackend, DemosaicAlgorithm},
     image::{BayerPattern, CfaImage, Plane, Size},
     transfer::{self, DemosaicTransfer, LINEAR, LOG},
@@ -445,6 +445,47 @@ fn stress() {
                 );
                 if kind == 0 || kind == 2 {
                     assert!(max_scaled < 0.003);
+                }
+            }
+        }
+    }
+}
+#[test]
+fn halfcd_transfer_matches_cpu_at_both_resolutions() {
+    let gpu = match VulkanBackend::new() {
+        Ok(g) => g,
+        Err(e) => {
+            assert!(std::env::var_os("VKRAW_REQUIRE_VULKAN").is_none(), "{e:#}");
+            return;
+        }
+    };
+    eprintln!("HalfCD on {}", gpu.adapter_name());
+    for pattern in BayerPattern::ALL {
+        // Odd edges change the last block's Bayer phase. Cross workgroup
+        // boundaries on both the forward and inverse transfer passes.
+        for (w, h) in [(2, 2), (3, 17), (34, 31), (65, 67)] {
+            let size = Size::new(w, h).unwrap();
+            let input = || {
+                let plane =
+                    Plane::from_fn(size, |x, y| ((x * 17 + y * 31) % 97) as f32 / 12. - 0.25);
+                CfaImage::new(plane, pattern).unwrap()
+            };
+            for curve in transfer::REGISTRY {
+                let encoded = transfer::encode_bayer(input(), curve);
+                let expected = transfer::decode_rgb(HALFCD.run_cpu(&encoded).unwrap(), curve);
+                let actual = gpu
+                    .try_demosaic_with_transfer(&HALFCD, &input(), curve, &mut Default::default())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(actual.size(), expected.size());
+                for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                    for (&a, &b) in a.data().iter().zip(b.data()) {
+                        assert!(
+                            (a - b).abs() <= 1e-5 * b.abs().max(1.),
+                            "{pattern:?} {w}x{h} {}: {a} vs {b}",
+                            curve.name()
+                        );
+                    }
                 }
             }
         }

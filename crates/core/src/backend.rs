@@ -149,6 +149,8 @@ pub enum DeviceKernel {
     Mhc,
     /// Half-resolution Bayer: [`crate::algorithms::HALF`].
     Half,
+    /// Half-resolution Bayer colour differences: [`crate::algorithms::HALFCD`].
+    HalfCd,
     Mlri,
     Ri,
     Dmod,

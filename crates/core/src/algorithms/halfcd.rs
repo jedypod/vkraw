@@ -26,13 +26,14 @@
 //! `half`: in log the difference is a ratio, which an edge between a dark
 //! and a bright surface does not disturb, whereas a linear difference
 //! overshoots there and can go negative. The post-filter then also runs in
-//! log. Each output pixel reads one 5x5 neighbourhood of the mosaic in a
-//! single pass. Output is ceil(w/2) x ceil(h/2) and an odd last row or column
+//! log. Each chroma channel reads a 5x5 neighbourhood in a single pass,
+//! with the two neighbourhoods spanning 6x6 together. Output is
+//! ceil(w/2) x ceil(h/2) and an odd last row or column
 //! reads the block one site back, as for `half`; neighbours off the frame
 //! reflect like the other algorithms', which keeps their colour. Bayer only;
 //! X-Trans frames run `half`'s X-Trans form ([`crate::algorithms::xtrans`]).
 use crate::{
-    backend::{DemosaicAlgorithm, Descriptor},
+    backend::{DemosaicAlgorithm, Descriptor, DeviceKernel, DeviceLayout},
     image::{CfaImage, CfaKind, Interpolation, Plane, RgbImage, Size, reflect},
 };
 use anyhow::Result;
@@ -65,7 +66,14 @@ impl DemosaicAlgorithm for HalfColourDifference {
             halo: None,
             scratch_bytes_per_pixel: 0,
             cfa: CfaKind::Bayer,
-            device: None,
+            device: Some(DeviceLayout {
+                // As for Half: mosaic, five full-size planes and RGB
+                // readback, rounded to 4 bytes per input photosite.
+                kernel: DeviceKernel::HalfCd,
+                bytes_per_pixel: 28,
+                fixed_bytes: 32,
+                padding: None,
+            }),
             downsample: 2,
             // Colour differences are taken in the interpolation transfer.
             linear: false,

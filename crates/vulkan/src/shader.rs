@@ -19,6 +19,7 @@ pub(crate) struct BasicPipelines {
     pub dwi: [wgpu::ComputePipeline; 3],
     pub mhc: [wgpu::ComputePipeline; 1],
     pub half: [wgpu::ComputePipeline; 1],
+    pub halfcd: [wgpu::ComputePipeline; 1],
 }
 impl BasicPipelines {
     pub fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> Self {
@@ -45,6 +46,13 @@ impl BasicPipelines {
                 "Half",
                 include_str!("half.wgsl"),
                 ["half_pass"],
+            ),
+            halfcd: super::gpu::pipelines(
+                device,
+                layout,
+                "HalfCD",
+                &source(include_str!("halfcd.wgsl")),
+                ["halfcd_pass"],
             ),
         }
     }

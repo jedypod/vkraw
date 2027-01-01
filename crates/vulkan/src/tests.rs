@@ -2,7 +2,7 @@ use super::*;
 use crate::auto::fallback_working_bytes;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use vkraw_core::{
-    algorithms::{DWI, GDWI, MHC, MLRI, RI},
+    algorithms::{DWI, GDWI, HALF, HALFCD, HALFX, MHC, MLRI, RI},
     develop::DevelopOptions,
     encoding::ExrSettings,
     image::{BayerPattern, CfaKind},
@@ -115,46 +115,49 @@ fn device_allocations_match_algorithm_descriptors() {
 fn cpu_only_algorithms_do_not_disable_the_gpu() {
     let Some(gpu) = test_gpu() else { return };
     let auto = AutoBackend::with_gpu(Some(gpu));
+    let pattern =
+        vkraw_core::image::XTransPattern::from_name("GBGGRGRGRBGBGBGGRGGRGGBGBGBRGRGRGGBG")
+            .unwrap();
     let input = CfaImage::<Interpolation>::new(
         Plane::from_fn(Size::new(9, 7).unwrap(), |x, y| (x + y) as f32 / 16.),
-        BayerPattern::Rggb,
+        pattern,
     )
     .unwrap();
-    let half = &vkraw_core::algorithms::HALFCD;
-    assert!(!auto.supports_transfer(half, &LOG));
-    let rgb = auto.demosaic(half, &input).unwrap();
+    assert!(!auto.supports_transfer(&HALFX, &LINEAR));
+    let rgb = auto.demosaic(&HALFX, &input).unwrap();
     assert_eq!(rgb.size(), Size::new(5, 4).unwrap());
     assert_eq!(auto.name(), "gpu");
 }
-/// Half size on the device is the host's mean of each 2x2 window, for every
-/// Bayer phase and for odd sizes, whose last row and column read the window
-/// one site back.
+/// Both half-size kernels match the host for every Bayer phase, including
+/// reflected borders and the phase shifts at odd rows and columns.
 #[test]
 fn half_size_demosaic_matches_the_host() {
     let Some(gpu) = test_gpu() else { return };
-    let half = &vkraw_core::algorithms::HALF;
-    assert!(gpu.supports(half));
-    assert!(!gpu.supports(&vkraw_core::algorithms::HALFX));
-    for pattern in BayerPattern::ALL {
-        for (w, h) in [(2, 2), (9, 7), (16, 10), (33, 20), (40, 47)] {
-            let size = Size::new(w, h).unwrap();
-            let input = CfaImage::<Interpolation>::new(
-                Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
-                pattern,
-            )
-            .unwrap();
-            let expected = half.run_cpu(&input).unwrap();
-            let actual = gpu.demosaic(half, &input).unwrap();
-            assert_eq!(
-                actual.size(),
-                Size::new(w.div_ceil(2), h.div_ceil(2)).unwrap()
-            );
-            for (a, b) in actual.planes().iter().zip(expected.planes()) {
-                for (&a, &b) in a.data().iter().zip(b.data()) {
-                    assert!(
-                        (a - b).abs() <= 1e-6 * b.abs().max(1.),
-                        "{pattern:?} {w}x{h}: {a} {b}"
-                    );
+    assert!(!gpu.supports(&HALFX));
+    for algorithm in [&HALF as &dyn DemosaicAlgorithm, &HALFCD] {
+        assert!(gpu.supports(algorithm));
+        for pattern in BayerPattern::ALL {
+            for (w, h) in [(2, 2), (3, 5), (9, 7), (16, 10), (33, 20), (40, 47)] {
+                let size = Size::new(w, h).unwrap();
+                let input = CfaImage::<Interpolation>::new(
+                    Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 23. - 0.05),
+                    pattern,
+                )
+                .unwrap();
+                let expected = algorithm.run_cpu(&input).unwrap();
+                let actual = gpu.demosaic(algorithm, &input).unwrap();
+                assert_eq!(
+                    actual.size(),
+                    Size::new(w.div_ceil(2), h.div_ceil(2)).unwrap()
+                );
+                for (a, b) in actual.planes().iter().zip(expected.planes()) {
+                    for (&a, &b) in a.data().iter().zip(b.data()) {
+                        assert!(
+                            (a - b).abs() <= 1e-6 * b.abs().max(1.),
+                            "{} {pattern:?} {w}x{h}: {a} {b}",
+                            algorithm.name()
+                        );
+                    }
                 }
             }
         }
@@ -197,7 +200,7 @@ fn half_size_develop_matches_the_host() {
     let size = Size::new(241, 233).unwrap();
     let frame = || vkraw_core::raw::RawFrame {
         mosaic: CfaImage::new(
-            Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 46. + 0.02),
+            Plane::from_fn(size, |x, y| ((x * 17 + y * 29) % 41) as f32 / 46. - 0.02),
             BayerPattern::Grbg,
         )
         .unwrap(),
@@ -212,14 +215,20 @@ fn half_size_develop_matches_the_host() {
         gpu_resident: None,
         trace: Default::default(),
     };
-    let plain = vkraw_core::algorithms::configure(&vkraw_core::algorithms::HALF, &[]).unwrap();
-    let filtered = vkraw_core::postfilter::Filtered::wrap(
-        plain.clone(),
-        vkraw_core::postfilter::PostFilter::DEFAULT,
-    );
-    for algorithm in [plain, filtered] {
+    let algorithms = [&HALF as &dyn DemosaicAlgorithm, &HALFCD]
+        .into_iter()
+        .flat_map(|algorithm| {
+            let plain = vkraw_core::algorithms::configure(algorithm, &[]).unwrap();
+            let filtered = vkraw_core::postfilter::Filtered::wrap(
+                plain.clone(),
+                vkraw_core::postfilter::PostFilter::DEFAULT,
+            );
+            [plain, filtered]
+        });
+    for algorithm in algorithms {
         let options = DevelopOptions {
             algorithm,
+            demosaic_transfer: &LOG,
             white_balance: vkraw_core::color::camera::WhiteBalance::None,
             highlight: std::sync::Arc::new(vkraw_core::highlight::OFF),
             ..Default::default()
@@ -231,16 +240,20 @@ fn half_size_develop_matches_the_host() {
             let vkraw_core::develop::DevelopedPixels::Rgb(rgb) = developed.pixels else {
                 panic!("float output is RGB")
             };
-            (developed.crop, rgb)
+            (developed.crop, rgb, developed.trace)
         };
-        let (device_crop, device) = run(&gpu);
-        let (host_crop, host) = run(&CpuBackend);
-        assert_eq!(gpu.name(), "gpu");
+        let (device_crop, device, trace) = run(&gpu);
+        let (host_crop, host, _) = run(&CpuBackend);
+        assert_eq!(ran(&trace, "demosaic + colour").0, Ran::Gpu, "{trace:#?}");
         assert_eq!(device_crop, host_crop);
         assert_eq!(device.size(), Size::new(121, 117).unwrap());
         for (a, b) in device.planes().iter().zip(host.planes()) {
             for (&a, &b) in a.data().iter().zip(b.data()) {
-                assert!((a - b).abs() <= 1e-5 * b.abs().max(1.), "{a} {b}");
+                assert!(
+                    (a - b).abs() <= 1e-5 * b.abs().max(1.),
+                    "{}: {a} {b}",
+                    options.algorithm.name()
+                );
             }
         }
     }
@@ -1384,7 +1397,14 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
             [0.04, -0.33, 1.29],
         ],
     };
-    for algorithm in [&DWI as &dyn DemosaicAlgorithm, &GDWI, &MHC, &MLRI, &RI] {
+    for algorithm in [
+        &DWI as &dyn DemosaicAlgorithm,
+        &GDWI,
+        &MHC,
+        &MLRI,
+        &RI,
+        &HALFCD,
+    ] {
         if !gpu.supports(algorithm) {
             continue;
         }
@@ -1408,6 +1428,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
                     .unwrap();
                 color.apply(&mut rgb).unwrap();
                 let host = HalfRgbImage::from_rgb(&rgb);
+                assert_eq!(half.size(), host.size());
                 // Device multiply-adds may contract to FMA: allow one
                 // binary16 step, and require nearly every sample exact.
                 let mut differing = 0;
@@ -1426,7 +1447,7 @@ fn half_output_matches_the_host_colour_path_for_every_algorithm() {
                     }
                 }
                 assert!(
-                    differing * 1000 <= 3 * size.pixels(),
+                    differing * 1000 <= 3 * host.size().pixels(),
                     "{} {w}x{h}: {differing} samples differ",
                     algorithm.name()
                 );

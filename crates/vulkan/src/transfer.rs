@@ -45,6 +45,23 @@ pub(crate) fn log_functions() -> String {
 }
 
 impl super::VulkanBackend {
+    pub(crate) fn transfer_frame(
+        &self,
+        state: &crate::State,
+        curve: BuiltinTransfer,
+        size: vkraw_core::image::Size,
+    ) -> Frame {
+        Frame {
+            curve,
+            parameters: self.workspace_upload(
+                state,
+                "demosaic transfer dimensions",
+                bytemuck::cast_slice(&[size.width as u32, size.height as u32, 0u32, 0u32]),
+                wgpu::BufferUsages::UNIFORM,
+            ),
+        }
+    }
+
     pub(crate) fn forward_transfer(
         &self,
         state: &crate::State,

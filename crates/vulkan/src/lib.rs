@@ -945,15 +945,7 @@ impl VulkanBackend {
         self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let operation = (|| -> Result<Readback> {
-            let transfer = curve.map(|curve| transfer::Frame {
-                curve,
-                parameters: self.workspace_upload(
-                    state,
-                    "demosaic transfer dimensions",
-                    bytemuck::cast_slice(&[size.width as u32, size.height as u32, 0u32, 0u32]),
-                    wgpu::BufferUsages::UNIFORM,
-                ),
-            });
+            let transfer = curve.map(|curve| self.transfer_frame(state, curve, size));
             let tail = Tail {
                 transfer: transfer.as_ref(),
                 post,
@@ -987,8 +979,8 @@ impl VulkanBackend {
             // after the demosaic works at that size.
             let scale = algorithm.descriptor().downsample;
             ensure!(
-                scale == 1 || curve.is_none(),
-                "a downsampling algorithm cannot run through a transfer"
+                scale == 1 || !algorithm.descriptor().linear || curve.is_none(),
+                "a scene-linear downsampling algorithm cannot run through a transfer"
             );
             let output = Size::new(size.width.div_ceil(scale), size.height.div_ceil(scale))?;
             let output_bytes = self.validate_size(output)?;
@@ -1065,6 +1057,8 @@ impl VulkanBackend {
                         &basic.mhc
                     } else if kernel(algorithm) == Some(DeviceKernel::Half) {
                         &basic.half
+                    } else if kernel(algorithm) == Some(DeviceKernel::HalfCd) {
+                        &basic.halfcd
                     } else {
                         &basic.gdwi
                     }
@@ -1073,13 +1067,19 @@ impl VulkanBackend {
                 let groups = gpu::tiles(output.width, output.height);
                 gpu::dispatch(&mut encoder, "demosaic", pipeline, &bindings, &[], groups);
             }
+            let output_transfer = curve
+                .filter(|_| output != size)
+                .map(|curve| self.transfer_frame(state, curve, output));
             self.read_rgb(
                 state,
                 encoder,
                 [&planes[3], &planes[0], &planes[4]],
                 output,
                 output_bytes,
-                tail,
+                Tail {
+                    transfer: output_transfer.as_ref().or(tail.transfer),
+                    ..tail
+                },
             )
         })();
         // Always balance scopes. They are device-wide, so they close before
@@ -1414,11 +1414,6 @@ impl VulkanBackend {
         }
         self.validate_frame(input.size(), algorithm)?;
         let limits = &self.limits;
-        // Packed half planes are bound as one buffer; beyond the binding
-        // limit, round on the host instead.
-        let half = output.half_fallback()
-            && output::packed_bytes(input.size())
-                <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         let program = curve
             .builtin()
             .filter(|curve| *curve != vkraw_core::transfer::BuiltinTransfer::Linear);
@@ -1427,6 +1422,11 @@ impl VulkanBackend {
             input.size().width.div_ceil(scale),
             input.size().height.div_ceil(scale),
         )?;
+        // Packed half planes are bound as one buffer; beyond the binding
+        // limit, round on the host instead.
+        let half = output.half_fallback()
+            && output::packed_bytes(produced)
+                <= u64::from(limits.max_storage_buffer_binding_size).min(limits.max_buffer_size);
         let epilogue = match &output {
             Output::Video(vkraw_core::backend::VideoOutput { target, crop })
                 if video::fits(target, crop.unwrap_or(Rect::full(produced)), limits) =>
