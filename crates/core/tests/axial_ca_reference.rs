@@ -96,3 +96,41 @@ fn mosaic_route_matches_the_prototype() {
         }
     }
 }
+
+#[test]
+fn transfer_corrects_a_noiseless_edge_between_flat_regions() {
+    let size = Size::new(N, N).unwrap();
+    let edge = |x: usize, y: usize, width: f32| {
+        let x = x as f32 - 64.;
+        let y = y as f32 - 64.;
+        0.4 + 0.38 * ((x + 0.31 * y - 0.3) / width).tanh()
+    };
+    let input = Plane::from_fn(size, |x, y| {
+        let green = BayerPattern::Rggb.channel(x, y) == 1;
+        edge(x, y, if green { 0.8 } else { 4.5 })
+    });
+    assert_eq!(axial_ca::green_noise(input.data(), size, 0, 0), 0.);
+    let mosaic = CfaImage::<Linear>::new(input.clone(), BayerPattern::Rggb).unwrap();
+    let error = |p: &Plane| {
+        p.data()
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v - edge(i % N, i / N, 0.8)).abs())
+            .sum::<f32>()
+    };
+    for settings in [transfer_only(), Settings::default()] {
+        let got = axial_ca::correct_mosaic(&mosaic, [1.; 3], &settings).unwrap();
+        assert!(got.data().iter().all(|v| v.is_finite()), "{settings:?}");
+        assert!(error(&got) < error(&input));
+    }
+}
+
+#[test]
+fn transfer_preserves_black_with_zero_noise_and_zero_residual() {
+    let black = Plane::new(Size::new(32, 32).unwrap(), vec![0.; 32 * 32]).unwrap();
+    let input = RgbImage::from_planes([black.clone(), black.clone(), black.clone()]).unwrap();
+    let got = axial_ca::correct(input, &transfer::LINEAR, None, &transfer_only()).unwrap();
+    for p in got.planes() {
+        assert!(p.data().iter().all(|&v| v == 0.));
+    }
+}

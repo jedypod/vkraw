@@ -358,6 +358,14 @@ pub fn coarse_noise_factor(sigma: f32, r: usize) -> f32 {
     (c[l] * c[l] - m * m).max(0.).sqrt() as f32
 }
 
+/// Noise scale for the edge and residual gates on both CPU and GPU.
+/// Flat regions can give a zero median absolute deviation even in a frame
+/// with edges. Floor the scaled noise so the edge band has positive width
+/// and a perfect fit never divides a zero residual by zero.
+pub fn transfer_noise(noise_g: f32, sigma: f32, r: usize) -> f32 {
+    (noise_g * coarse_noise_factor(sigma, r)).max(EPS)
+}
+
 /// Noise standard deviation of a log-domain plane: 1.4826 × the MAD of the
 /// fine high-pass (plane minus its 3×3 mean) over a 4× subsample.
 fn noise_level(l: &[f32], g: Grid) -> f32 {
@@ -522,7 +530,8 @@ fn spill(
         (rad / 2).max(1),
     );
     let edge = map(&box_mean(&gradient_energy(&l_g, g), g, rw), |e| {
-        smoothstep(e.sqrt(), SPILL_EDGE_LO, SPILL_EDGE_HI)
+        // Sliding sums can drift just below zero after an edge leaves the window.
+        smoothstep(e.max(0.).sqrt(), SPILL_EDGE_LO, SPILL_EDGE_HI)
     });
     // Spill is light that bled across the edge, so the excess has to be a
     // measurable amount of light: gate it against the plane's noise.
@@ -610,7 +619,7 @@ fn transfer(
         .map(|&[k, gv]| (toe_log(k), toe_log(gv)))
         .unzip();
     drop(coarse_lin);
-    let noise_c = noise_g * coarse_noise_factor(sigma, rw);
+    let noise_c = transfer_noise(noise_g, sigma, rw);
     let g_sharp = sharp_gate.then(|| {
         let sg = sharpness(&l_g, g, rw);
         let sk = sharpness(&l_k, g, rw);
@@ -663,7 +672,7 @@ fn transfer(
             // One-signedness of the linear residual over the test scale: a blur
             // mismatch integrates to zero, a structure the model cannot
             // describe does not.
-            let nt = noise_g * coarse_noise_factor(ts, rw);
+            let nt = transfer_noise(noise_g, ts, rw);
             let q: Vec<f32> = blur::<2>(g, ts, |y, row| {
                 for (x, d) in row.iter_mut().enumerate() {
                     let i = y * g.w + x;

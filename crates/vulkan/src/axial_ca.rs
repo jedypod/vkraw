@@ -360,8 +360,8 @@ impl Program {
     pub fn transfer(&mut self, g: Grid, radius: f32, noise_g: f32, sharp_gate: bool) {
         let rw = ((2. * radius).round() as usize).max(1);
         let ts = radius * axial_ca::TEST_SCALE;
-        let noise_c = noise_g * axial_ca::coarse_noise_factor(radius, rw);
-        let noise_t = noise_g * axial_ca::coarse_noise_factor(ts, rw);
+        let noise_c = axial_ca::transfer_noise(noise_g, radius, rw);
+        let noise_t = axial_ca::transfer_noise(noise_g, ts, rw);
         self.log1(g, S::Ck, S::Lk);
         self.pack2(g, L::A0, S::Ck, S::Green);
         self.blur(g, axial_ca::box_radius(radius));
