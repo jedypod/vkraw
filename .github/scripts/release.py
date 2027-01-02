@@ -93,8 +93,13 @@ def metadata(tag=None, root=ROOT, dry_run=False):
             "prerelease": str(prerelease).lower()}
 
 
+def archive_stem(tag, target):
+    platform = "linux-x86_64" if target == "x86_64-unknown-linux-gnu" else target
+    return f"vkraw-{tag}-{platform}"
+
+
 def archive_name(tag, target):
-    return f"vkraw-{tag}-{target}.{TARGETS[target]}"
+    return f"{archive_stem(tag, target)}.{TARGETS[target]}"
 
 
 def contents(target):
@@ -126,7 +131,7 @@ def package(tag, target, output, built=None, root=ROOT):
     executables, extras = contents(target)
     built = built or root / "target" / "built"
     output.mkdir(parents=True, exist_ok=True)
-    stem = f"vkraw-{tag}-{target}"
+    stem = archive_stem(tag, target)
     with tempfile.TemporaryDirectory() as scratch:
         payload = Path(scratch) / stem
         payload.mkdir()

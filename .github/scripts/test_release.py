@@ -108,7 +108,7 @@ class ReleaseTests(unittest.TestCase):
         (self.root / "docs/book").mkdir()
         (self.root / "docs/book/index.html").write_text("local preview")
         archive_path = release.package("v1.2.3", target, output, self.built(target), self.root)
-        stem = f"vkraw-v1.2.3-{target}"
+        stem = "vkraw-v1.2.3-linux-x86_64"
         self.assertEqual(archive_path.name, f"{stem}.tar.xz")
         with tarfile.open(archive_path, "r:xz") as archive:
             self.assertEqual(archive.getmember(f"{stem}/vkraw").mode & 0o777, 0o755)
@@ -181,6 +181,7 @@ class ReleaseTests(unittest.TestCase):
         release.checksums("v1.2.3", output, self.root)
         manifest = (output / "SHA256SUMS").read_text()
         self.assertEqual(len(manifest.splitlines()), 5)
+        self.assertIn("  vkraw-v1.2.3-linux-x86_64.tar.xz\n", manifest)
         for line in manifest.splitlines():
             digest, name = line.split("  ")
             self.assertEqual(digest, hashlib.sha256((output / name).read_bytes()).hexdigest())

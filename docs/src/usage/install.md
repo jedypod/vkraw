@@ -35,7 +35,7 @@ choose the archive for your platform and verify it against `SHA256SUMS`.
 
 | Platform | Archive | Minimum runtime |
 | --- | --- | --- |
-| Linux x64 | `vkraw-vVERSION-x86_64-unknown-linux-gnu.tar.xz` | glibc 2.28 or newer, Vulkan driver for GPU mode |
+| Linux x64 | `vkraw-vVERSION-linux-x86_64.tar.xz` | glibc 2.28 or newer, Vulkan driver for GPU mode |
 | Windows x64 | `vkraw-vVERSION-x86_64-pc-windows-msvc.zip` | Windows 10 or newer, Vulkan driver for GPU mode |
 | macOS Intel | `vkraw-vVERSION-x86_64-apple-darwin.tar.xz` | macOS 13 or newer (Metal built in) |
 | macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.xz` | macOS 13 or newer (Metal built in) |

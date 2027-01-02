@@ -14,7 +14,7 @@ The workflow builds four binary archives and one source archive.
 
 | Target | Archive | Build environment |
 | --- | --- | --- |
-| Linux x64 | `vkraw-vVERSION-x86_64-unknown-linux-gnu.tar.xz` | `quay.io/pypa/manylinux_2_28_x86_64` on Ubuntu 24.04; glibc 2.28 or newer |
+| Linux x64 | `vkraw-vVERSION-linux-x86_64.tar.xz` | `quay.io/pypa/manylinux_2_28_x86_64` on Ubuntu 24.04; glibc 2.28 or newer |
 | Windows x64 | `vkraw-vVERSION-x86_64-pc-windows-msvc.zip` | Windows Server 2025, native MSVC |
 | macOS Intel | `vkraw-vVERSION-x86_64-apple-darwin.tar.xz` | macOS 15 Intel, deployment target 13.0 |
 | macOS Apple silicon | `vkraw-vVERSION-aarch64-apple-darwin.tar.xz` | macOS 15 ARM64, deployment target 13.0 |
